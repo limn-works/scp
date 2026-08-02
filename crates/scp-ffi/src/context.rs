@@ -3750,6 +3750,38 @@ impl crate::scp::PyScp {
             Ok::<(), PyErr>(())
         })?;
 
+        // Register in the known-contexts discovery registry so an imported
+        // context is surfaced by `py_mcp_load_contexts`, mirroring what
+        // `context_create` and `context_join` do post-success. Encrypted
+        // contexts use the importer's derived §9.10.4 pseudonym; broadcast
+        // contexts use `broadcast_routing_id` (plain SHA-256, matching the
+        // send path). Both `local_pseudonym` ([u8; 32]) and
+        // `imported_is_broadcast` (bool) are `Copy`, so they survive the
+        // `async move` capture above and remain valid here.
+        {
+            let routing_id = if imported_is_broadcast {
+                scp_core::context::broadcast_routing_id(&context_id)
+            } else {
+                local_pseudonym
+            };
+            let relay_url = match self.transport_status() {
+                Ok(status) => status.relay_url,
+                Err(e) => {
+                    tracing::warn!(
+                        "failed to query transport status during import registration: {e}"
+                    );
+                    None
+                }
+            };
+            let known = crate::runtime::KnownContext {
+                routing_id,
+                relay_url,
+                member_did: importer_did.to_owned(),
+                last_seen: scp_clock::SystemClock.now_secs(),
+            };
+            crate::runtime::register_known_context_on(bi, &context_id, known);
+        }
+
         Ok(context_id)
     }
 
@@ -8152,6 +8184,99 @@ mod tests {
             );
 
             crate::runtime::remove_context(&bi, &ctx_id);
+        });
+    }
+
+    /// `context_import` registers a discovery `KnownContext` post-commit
+    /// (parity with `context_create` / `context_join`), so an imported context
+    /// is discoverable via `py_mcp_load_contexts`.
+    ///
+    /// Scenario: creator creates an encrypted context, exports it, then leaves
+    /// (which closes it as the sole member). On the now-empty runtime, re-import
+    /// succeeds — the export snapshot still lists the creator as a member,
+    /// satisfying `ensure_importer_is_member`. The routing id for an encrypted
+    /// import MUST be the importer's derived §9.10.4 pseudonym (not
+    /// `broadcast_routing_id` or a zero sentinel).
+    #[test]
+    #[cfg(feature = "testing")]
+    fn context_import_registers_known_context() {
+        pyo3::prepare_freethreaded_python();
+        crate::init_runtime().ok();
+
+        Python::with_gil(|py| {
+            let scp = crate::scp::PyScp::new_in_memory_for_test();
+            let bi = std::sync::Arc::clone(&scp.inner);
+
+            // Real identity with in-memory custody so pseudonym derivation,
+            // signing (for export), and key resolution (for import) all succeed.
+            let creator_identity = scp.identity_create(py, "in_memory", None).unwrap();
+            let creator_did = creator_identity.did().to_owned();
+
+            // Create an ENCRYPTED context — encrypted contexts derive per-member
+            // pseudonyms via §9.10.4; a broadcast context would use
+            // `broadcast_routing_id` instead. In-memory custody provides the
+            // signing key for export.
+            let handle = {
+                let dict = PyDict::new(py);
+                dict.set_item("mode", "encrypted").unwrap();
+                scp.context_create(&creator_did, &dict)
+                    .expect("context_create should succeed")
+            };
+            let context_id = handle.context_id.clone();
+
+            // Export BEFORE leaving so the snapshot still lists the creator as
+            // a member — `ensure_importer_is_member` checks the snapshot.
+            let export_data = scp
+                .context_export(py, &context_id)
+                .expect("context_export should succeed");
+
+            // Leave the context: the creator is the sole member so the context
+            // closes and is removed from the runtime supervisor. The subsequent
+            // import sees no existing context actor.
+            scp.context_leave(&handle, &creator_did)
+                .expect("context_leave should succeed");
+
+            // Clear the create-time discovery entry so the assertion below
+            // can only pass if the IMPORT path registers it.
+            bi.core.remove_known_context(&context_id);
+            assert!(
+                !bi.core.has_known_context(&context_id),
+                "discovery entry must be cleared before the import"
+            );
+
+            // Re-import: the export snapshot lists the creator as a member, so
+            // `ensure_importer_is_member` accepts them. Key resolution uses local
+            // in-memory custody (no DID resolver needed).
+            let imported_id = scp
+                .context_import(&export_data, &creator_did)
+                .expect("context_import should succeed");
+            assert_eq!(imported_id, context_id, "imported context id must match");
+
+            assert!(
+                bi.core.has_known_context(&context_id),
+                "context_import must register a discovery KnownContext"
+            );
+            let all_known = crate::runtime::all_known_contexts_on(&bi);
+            let entry = all_known
+                .into_iter()
+                .find(|(id, _)| id == &context_id)
+                .map(|(_, known)| known)
+                .expect("imported context must be in the discovery registry");
+            assert_eq!(
+                entry.member_did, creator_did,
+                "member_did must be the importer"
+            );
+            assert!(entry.relay_url.is_none(), "relay_url must be None");
+            assert_ne!(
+                entry.routing_id, [0u8; 32],
+                "encrypted import routing id must be a real derived pseudonym"
+            );
+            // Specifically NOT broadcast_routing_id — this is an encrypted import.
+            assert_ne!(
+                entry.routing_id,
+                scp_core::context::broadcast_routing_id(&context_id),
+                "encrypted import must NOT use the broadcast routing id"
+            );
         });
     }
 
