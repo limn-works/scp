@@ -631,11 +631,13 @@ Request bodies are limited to **64 KiB**. Requests exceeding this limit are reje
 
 ## 18.11 HTTP Broadcast Projection
 
-Broadcast contexts (§5.14) distribute content to unlimited audiences using per-author AES-256 keys instead of MLS group encryption. The content is encrypted on the wire but intended for broad consumption — subscribers decrypt using the author's broadcast key. HTTP broadcast projection decrypts and re-serves this content over standard HTTP, enabling CDN distribution, web readers, RSS aggregation, search engine crawling, and monitoring dashboards.
+Broadcast contexts (§5.14) distribute content to unlimited audiences using per-author AES-256 keys instead of MLS group encryption. The content is encrypted on the wire but intended for broad consumption — subscribers decrypt using the author's broadcast key. HTTP broadcast projection verifies, decrypts, and re-serves this content over standard HTTP, enabling CDN distribution, web readers, RSS aggregation, search engine crawling, and monitoring dashboards — while guaranteeing that every served representation remains retrievable in provenance-bearing, independently verifiable form (§18.11.13).
 
 ### 18.11.1 Design Rationale
 
 Projection is **author-side only**. The relay cannot decrypt broadcast content (§9.9.1 — relays are untrusted dumb pipes that see only encrypted blobs). The author's `ApplicationNode` holds the broadcast keys and is the only entity that can decrypt its own broadcast content for HTTP serving.
+
+**Projection does not create a trusted intermediary.** Decrypting and re-serving content over HTTP is the one point at which SCP's encryption-as-access-control boundary is deliberately crossed: browsers have neither MLS nor a DID trust anchor (§10.12.11). Left there, the model would silently degrade — TLS would prove that a consumer reached the host and prove nothing about who authored the bytes, so "untrusted dumb-pipe node" would become "trust the node for content integrity." §18.11.13 closes that gap by requiring that the act of accessing any projected representation always affords retrieval of the same content in a form verifiable against the author's DID, independent of the node. This is why the node must *verify before it serves* (§18.11.5) rather than merely decrypt.
 
 Use cases:
 
@@ -728,14 +730,24 @@ Returns the most recent messages in the broadcast context, decrypted and seriali
   "messages": [
     {
       "id": "<blob_id_hex>",
+      "context_id": "<hex>",
       "author_did": "did:dht:...",
+      "signing_key_id": "#active",
+      "sequence": 17,
+      "timestamp": 1736937000000,
       "key_epoch": 42,
       "published_at": "2025-01-15T10:30:00Z",
-      "content": "<base64-encoded decrypted content>"
+      "content": "<base64-encoded decrypted content>",
+      "provenance": { },
+      "verifiable_form": "/.scp/verify/<blob_id_hex>"
     }
   ]
 }
 ```
+
+**Every message object MUST carry `provenance` and `verifiable_form`** (§18.11.13). `provenance` is the `DataProvenance` structure from the envelope, serialized as JSON, or `null` when the envelope carries none — an explicit `null`, never an omitted key, because *"the absence of provenance is itself a signal"* and a missing key is indistinguishable from a serializer that dropped it. `verifiable_form` is the path at which the sealed envelope for this message is retrievable.
+
+**The envelope `signature` is deliberately NOT emitted here.** The `V2` signature commits to `SHA-256(encrypted_content)`, not to the plaintext, so a signature placed next to base64 plaintext could not be checked against that plaintext by any means. Emitting it would be worse than omitting it: it would present an unusable value in a position that invites a consumer to believe they had verified something. Consumers verify by fetching `verifiable_form` and following §18.11.13; that is the only correct procedure, and it is the only one the response offers.
 
 Query parameters:
 
@@ -753,17 +765,25 @@ Caching headers:
 
 `GET /scp/broadcast/<routing_id>/messages/<blob_id>`
 
-Returns a single decrypted message:
+Returns a single decrypted message, in the same object shape as a feed entry (§18.11.3), including the mandatory `provenance` and `verifiable_form` members:
 
 ```json
 {
   "id": "<blob_id_hex>",
+  "context_id": "<hex>",
   "author_did": "did:dht:...",
+  "signing_key_id": "#active",
+  "sequence": 17,
+  "timestamp": 1736937000000,
   "key_epoch": 42,
   "published_at": "2025-01-15T10:30:00Z",
-  "content": "<base64-encoded decrypted content>"
+  "content": "<base64-encoded decrypted content>",
+  "provenance": { },
+  "verifiable_form": "/.scp/verify/<blob_id_hex>"
 }
 ```
+
+The response additionally carries the `Link` headers required by §18.11.13.
 
 Caching headers:
 
@@ -783,13 +803,22 @@ The feed endpoint (§18.11.3) silently omits messages whose epoch keys have been
 
 ### 18.11.5 Decryption Architecture
 
-A `ProjectedContext` registry maps `routing_id → BroadcastKey` (per epoch):
+A `ProjectedContext` registry maps `routing_id → BroadcastKey` (per epoch) and caches resolved **author verification keys**:
 
 1. On request: look up `routing_id` in the registry.
 2. Query `BlobStorage` for the requested blob(s) using the existing `query(routing_id, since, limit)` interface.
 3. Deserialize each blob as a `BroadcastEnvelope` (§5.14).
-4. Open with the epoch-matched `BroadcastKey` from the registry.
-5. Return decrypted content in the JSON response.
+4. Resolve the author's DID document and select the verification method named by the envelope's `signing_key_id` (ADR-039). Resolution is cached per author DID and key ID with the same 60-second TTL used for validated UCANs (§18.11.6), so the cost is amortized across requests rather than paid per request.
+5. **Verify the `V2` envelope signature** (§5.14.5) — recompute `content_ciphertext_hash` from the received `encrypted_content` and verify against the resolved key — *before* decrypting.
+6. Open with the epoch-matched `BroadcastKey` from the registry.
+7. Deserialize the plaintext as `BroadcastContent` (§18.11.9).
+8. Return the content, in the representation the endpoint defines.
+
+**Verification is not optional and has no trusted-caller exemption.** The projection node holds the broadcast keys, and possessing the broadcast key is precisely the capability that enables content-attribution forgery against an author (§5.14.5): a key holder can substitute `encrypted_content` and, absent the `content_ciphertext_hash` binding, keep the author's signature valid. A projection that decrypted without verifying would therefore re-serve forged content under the real author's DID and could not detect it. Per §5.14.5 and ADR-063 §Decision 2, no decrypt-without-verify entry point exists in the protocol layer for a projection to call; this is enforced by the absence of such a function, not by a convention.
+
+**Step 5 is also what makes the two served representations provably identical.** Because the node cannot obtain plaintext without first verifying the signature over the exact ciphertext it holds, the body it serves to a browser is necessarily the body inside the artifact it serves at the verifiable-form endpoint (§18.11.13). The two representations cannot silently diverge on a correctly-functioning node, and on a compromised node the divergence is detectable by any consumer that pulls the verifiable form.
+
+**Failure handling.** If DID resolution fails, if the named verification method is absent, or if signature verification fails, the item MUST NOT be served in any representation (§18.11.13, SCP-PROVSERVE-9002). Signature failures are logged at `WARN` and return the same `404 NOT_FOUND` body as an unknown blob, for the same reason decryption failures do (§18.11.4) — the response must not distinguish "exists but failed verification" from "does not exist." Resolution failures return `503 Service Unavailable` with code `RESOLUTION_UNAVAILABLE`: a transient inability to reach the DHT is an availability failure, and reporting it as `404` would let an attacker who can partition DID resolution silently erase content from the projection.
 
 The `BlobStorage` instance is shared between the relay server and the projection handlers via `Arc<dyn BlobStorage>`. This requires `RelayServer::new` to accept `Arc<B>` so the same storage instance can be passed to both the relay and the `NodeState` (see ADR-035 for the architectural change).
 
@@ -805,8 +834,11 @@ This differs from normal key rotation (where old keys are retained for the TTL w
 
 ### 18.11.6 Security Properties
 
-- **Author's own keys only.** The node holds the broadcast keys it created. It cannot project contexts it merely subscribes to.
+- **Provenance-bearing access is guaranteed and has no operator opt-out.** See §18.11.13. Every representation this section governs is subject to it, and nothing in this section may be read as authorizing an exception.
+- **Verify before serve.** The node verifies the author's `V2` envelope signature before decrypting (§18.11.5). It cannot serve bytes it has not verified, because the protocol layer offers no decrypt-without-verify entry point (§5.14.5).
+- **Author's own keys only.** The node holds the broadcast keys it created. It cannot project contexts it merely subscribes to. Note that `enable_broadcast_projection` accepts a caller-supplied `BroadcastKey`, so a third-party projection service is structurally expressible; the guarantee is what makes that safe, because such a service holds no author signing key and therefore cannot forge (§18.11.13).
 - **Read-only.** Projection endpoints serve content; they do not accept writes. The write path remains the SCP protocol (MLS or broadcast envelope).
+- **Per-author block propagates to projection authorization.** When an author blocks a subscriber and advances the key epoch (§5.14.8), the blocked DID MUST be added to the projected context's denial set, and subsequent projection requests authenticated as that DID MUST be rejected with `401 Unauthorized` — on the content endpoints *and* on the key endpoint of §18.11.13. Without this, a blocked subscriber holding a still-valid, unrevoked `messages:read` UCAN passes the projection auth check and obtains post-block content that native key distribution denies them. This requirement is not new surface invented for the verifiable form: the divergence already exists for plaintext content today, and the projection's decryption registry already tracks epoch changes for governance bans via `propagate_ban_keys` (§18.11.5). Per-author blocks MUST use the same propagation path.
 - **Context-governed authentication.** Projection endpoints enforce authentication consistent with the context's `BroadcastAdmission` mode (§5.14.4):
   - **Open contexts** (`BroadcastAdmission::Open`): content served without authentication. Broadcast content was intended for broad distribution — the projection makes already-public content accessible via HTTP.
   - **Gated contexts** (`BroadcastAdmission::Gated`): content requires a `messagesRead` UCAN in the `Authorization: Bearer <token>` header. The projection layer performs **full cryptographic UCAN validation**: (1) JWT parse and UCAN header validation, (2) Ed25519 signature verification against the issuer's public key, (3) `exp`/`nbf` temporal bounds with clock skew tolerance, (4) capability matching (`messages:read` for the context), and (5) revocation check against the node's revocation set. The projection node maintains a cached set of valid issuer public keys derived from context membership (supplied via `enable_broadcast_projection` and updated via `update_projection_member_keys`). DID resolution is performed at registration time, not per-request — the node caches resolved public keys. Revocation status uses the same revocation set the node maintains for native protocol operations, updated via `revoke_projection_token`. Successfully validated tokens are cached briefly (60s TTL) to amortize the cost of Ed25519 verification across repeated requests. Requests with an invalid, expired, revoked, or forged UCAN receive `401 Unauthorized` with JSON error body `{"error": "...", "code": "UNAUTHORIZED"}`.
@@ -837,7 +869,8 @@ This allows URI consumers to choose between the native SCP path (relay + broadca
 - `ApplicationNode::propagate_ban_keys(context_id, ban_result)` — updates the projection key registry after a governance-level subscriber ban. Inserts post-rotation keys for each rotated author. For `Both`-scope bans, purges all pre-ban epoch keys so historical content is no longer served (§18.11.5). No-op if the context is not projected. Must be called after `execute_governance_action` returns `GovernanceActionResult::SubscriberBanned`.
 - `ApplicationNode::broadcastPublishAsset(asset: AssetEntry) -> Result<PublishResult, NodeError>` — publishes a single asset to the current deploy. Returns `{ blob_id: String, etag: String }` where `etag` is `SHA-256(body)` hex-encoded. Content-hash dedup: if a blob with the same `SHA-256(body)` already exists in the current `deploy_id`, skips re-upload and returns existing `blob_id`.
 - `ApplicationNode::broadcastPublishAssets(assets: Vec<AssetEntry>, deploy_id: Option<String>) -> Result<Vec<PublishResult>, NodeError>` — publishes a batch of assets and commits the deploy atomically. If `deploy_id` is `None`, generates a new one. Returns `Vec<{ blob_id, etag }>`. Content-hash dedup applied per asset.
-- `ApplicationNode::broadcast_projection_router() -> axum::Router` — returns the projection router for composition. Served on the public HTTPS port alongside `.well-known/scp` and `/scp/v1`.
+- `ApplicationNode::broadcast_projection_router() -> axum::Router` — returns the projection router for composition. Served on the public HTTPS port alongside `.well-known/scp` and `/scp/v1`. The router MUST include the verifiable-form and epoch-key endpoints of §18.11.13.2 and the `/.scp/` origin-root mount of §10.12.11; they are not separately mountable, so a deployment cannot compose a router that serves content without them.
+- `verify_projected_content(url) -> Result<VerifiedContent, VerifyError>` — the reference verifier required by §18.11.13.6, exposed by every SDK (Rust, Python, TypeScript, Swift, Kotlin). Given the URL of a served representation it performs §18.11.13.2 steps 1–7: fetches the verifiable form, resolves the author DID and the verification method named by `signing_key_id`, verifies the `V2` signature, fetches the epoch key, opens the envelope, deserializes `BroadcastContent`, and returns the body together with the author DID and the envelope's `DataProvenance`. It is a **consumer-side** operation and requires no node, no broadcast-context membership, and no trust in the serving host.
 
 ```rust
 /// A single asset to publish as broadcast content.
@@ -895,9 +928,9 @@ pub struct MimeType(String);
 
 **Breaking change (pre-launch, acceptable):** SDK code that currently treats decrypted bytes as raw application data must now deserialize `BroadcastContent` first.
 
-**Version detection algorithm:** After AES-256-GCM decryption, check first 3 bytes for `BROADCAST_CONTENT_MAGIC` ("SCP"). If matched, read 4th byte as version. If `version >= 1`, deserialize remaining bytes as MessagePack `BroadcastContent`. Otherwise, treat entire payload as legacy raw bytes. False-positive probability is approximately 1/2^24 for uniformly random legacy payloads. Since this is a pre-launch breaking change, all existing broadcast content should be re-published under the new format.
+**Version detection algorithm:** After AES-256-GCM decryption, check the first 3 bytes for `BROADCAST_CONTENT_MAGIC` ("SCP"). If matched, read the 4th byte as version. If `version >= 1`, deserialize the remaining bytes as MessagePack `BroadcastContent`. **Otherwise the payload is rejected** — deserialization fails and the item is not served in any representation.
 
-**Backward compatibility:** Legacy messages (no magic prefix) are served via existing JSON feed endpoints only, not path-based endpoints.
+**`BroadcastContent` is the only inner payload format. There is no legacy raw-bytes arm (ADR-063 §Decision 5).** The previous fallback — treat a non-matching payload as raw bytes and serve it through the JSON feed endpoints only — is removed, along with the notion of "backward compatibility" for broadcast payloads. A raw payload carries no `ContentMetadata`, so it cannot name its own path or content type, and therefore cannot be served in the provenance-bearing verifiable form that §18.11.13 requires of every served representation. Under SCP-PROVSERVE-9002 the correct behaviour is to fail closed, not to serve it through a carve-out. All previously published broadcast content must be re-published under this format; both this change and the `V2` envelope signature cutover (§5.14.5) require it, and the pre-launch posture permits it.
 
 **Dual version relationship:** Outer `BroadcastEnvelope.version: u16` = protocol wire format (SCP/1.0 = 0x0100). Inner `BroadcastContent.version: u8` = content format (independent lifecycle).
 
@@ -1008,3 +1041,71 @@ pub struct SiteConfig {
 `csp_override` replaces the default `Content-Security-Policy: default-src 'self'` header. Validated on assignment: must not contain `unsafe-eval`, `unsafe-inline`, `unsafe-hashes`, wildcard `*` source expressions, or `data:` / `blob:` URI schemes. Invalid CSP strings are rejected.
 
 **SPA fallback excluded** — it introduces security edge cases (CDN 404 caching, information disclosure profile change) and is a deployment convenience, not a protocol concern. Reverse proxies handle this transparently.
+
+### 18.11.13 Provenance-Bearing Access Guarantee
+
+This section is normative for every representation of broadcast content that a node serves over HTTP — the feed (§18.11.3), per-message (§18.11.4), path-based site (§18.11.10), and origin-root (§10.12.11) endpoints alike. It realizes ADR-063.
+
+#### 18.11.13.1 The guarantee
+
+**SCP-PROVSERVE-9000 (MUST).** Accessing any served representation of broadcast content MUST also afford retrieval of the same content in **verifiable form**: a form from which a consumer can, using only (a) the retrieved bytes and (b) resolution of the author's DID, establish that the content was authored by the named DID and has not been altered. Verification MUST NOT depend on trusting the serving node, its TLS certificate, its DNS, or any statement it makes about itself.
+
+**SCP-PROVSERVE-9001 (MUST NOT).** There is **no operator opt-out**. No configuration key, environment variable, build feature, CLI flag, `SiteConfig` field, `ProjectionPolicy` rule, or per-context, per-author, or per-deploy setting disables the affordance. `ProjectionPolicy` (§18.11.2.1) governs **who may access** content; it does not govern **whether accessed content is verifiable**. An implementation that offers such a switch is non-conformant.
+
+**SCP-PROVSERVE-9002 (MUST, fail closed).** If a node cannot produce the verifiable form for an item — the epoch key is absent, the author DID does not resolve, the named verification method is missing, the signature does not verify, or the payload is not `BroadcastContent` — it MUST NOT serve that item in **any** representation. It fails closed with a typed error (§18.11.5 specifies the status codes). Serving a plain representation whose verifiable counterpart is unavailable is forbidden: it would ship a false guarantee, which is worse than an honest absence, because absence is detectable and a false guarantee lies.
+
+**Why "no opt-out" is the mechanism and not ceremony.** Because the guarantee is protocol-wide and admits no per-operator variation, a consumer needs no discovery step and no per-operator policy fetch to know that a conformant SCP projection always offers the verifiable form. Absence of the affordance is therefore *positive evidence* that something is wrong — the tenet's "absence of provenance is itself a signal," made mechanical. An operator toggle would destroy exactly this: once absence can mean "the operator chose not to," it can no longer mean "someone stripped it."
+
+#### 18.11.13.2 The verifiable form
+
+The verifiable form of a broadcast item is the **`BroadcastEnvelope` exactly as published** — the same MessagePack bytes the relay stores, unmodified — served under media type `application/vnd.scp.broadcast-envelope`, together with the epoch broadcast key required to open it.
+
+| Resource | Endpoint | Media type |
+|---|---|---|
+| Sealed envelope | `GET /.scp/verify/<blob_id_hex>` | `application/vnd.scp.broadcast-envelope` |
+| Epoch decoding key | `GET /.scp/key/<routing_id_hex>/<key_epoch>` | `application/vnd.scp.broadcast-key` |
+
+Both are mounted on the same origin and the same virtual host as the content they attest, so a consumer derives them from the content URL with no discovery step. The canonical projection paths (`/scp/broadcast/<routing_id>/…`) also expose them under that prefix; the `/.scp/` origin-root form is the one advertised in `Link` headers, because the origin-root mount (§10.12.11) is where browsers and crawlers meet the content.
+
+**Consumer verification procedure:**
+
+1. `GET` the verifiable form; deserialize the `BroadcastEnvelope`.
+2. Resolve `envelope.author_did` and select the verification method named by `envelope.signing_key_id` (ADR-039). This step is what makes verification node-independent — the key comes from the DHT, not from the serving host.
+3. Recompute `content_ciphertext_hash = SHA-256(envelope.encrypted_content)`.
+4. Verify the `V2` signature over the §5.14.5 preimage. **On failure, stop:** the content is forged or tampered.
+5. `GET` the epoch key; open the envelope (§5.14.5 receive path); deserialize `BroadcastContent` (§18.11.9).
+6. Compare `content.body` byte-for-byte against the representation served on the plain path. A mismatch means the node served content differing from what the author signed.
+7. Read `envelope.provenance` (§24) as the item's origin metadata.
+
+#### 18.11.13.3 Advertisement
+
+Every plain-path response — JSON and raw-body alike — MUST carry:
+
+```
+Link: </.scp/verify/<blob_id_hex>>; rel="https://scp.limn.works/rel/verifiable-form";
+        type="application/vnd.scp.broadcast-envelope"
+Link: <did:dht:z6Mk…>; rel="https://scp.limn.works/rel/author"
+```
+
+These are RFC 8288 extension relation types expressed as URIs, which RFC 8288 §2.1.2 permits without registration. No registered IANA link relation exists for signatures or provenance, and the only attempt to register one (`draft-palmer-signature-link-relation`) expired in 2016 unadopted, so waiting on registration is not an option.
+
+The `Link` headers are an **affordance, not the guarantee**. The guarantee holds because the addresses are derivable from the spec; the headers make them discoverable from a response a consumer already has.
+
+#### 18.11.13.4 Access control on the verifiable form
+
+The verifiable form is served under **exactly the same authorization** as the content it attests — never more, never less.
+
+- **`ProjectionRule::Public`:** both endpoints are unauthenticated. Publishing the epoch key discloses nothing, because §18.11.6 already serves that author's content to anyone without authentication; the key protects no confidentiality that exists, and is here a *decoding* key rather than an access-control key.
+- **`ProjectionRule::Gated` / `AuthorChoice` resolving to gated:** both endpoints require the same `messages:read` UCAN as the content endpoints, validated identically (§18.11.6). The key is **not published**; it is delivered over the same authenticated request to a consumer whom §5.14.4 already entitles to request that key natively, so no new grant is created.
+
+A consumer denied access to the content is denied the verifiable form on the same grounds. This is not an exception to SCP-PROVSERVE-9001: the guarantee is that *access* affords verifiability, not that everyone has access.
+
+**Purged epochs.** When a `Both`-scope governance ban purges an epoch key (§18.11.5), the content is not served at all — `410 Gone` on per-message requests, silently omitted from feeds — so no representation exists and no verifiable form is owed. The key endpoint returns `410 Gone` for a purged epoch, matching the content endpoint exactly, so the two cannot be used to distinguish purge from absence.
+
+#### 18.11.13.5 Caching
+
+The verifiable form of a given `blob_id` is immutable, exactly as the per-message endpoint is: `Cache-Control: public, immutable, max-age=31536000` for public rules, `private, immutable, max-age=31536000` for gated ones, with `ETag: "<blob_id_hex>"`. The key endpoint is **not** immutable — an epoch key can be purged — and uses `max-age=0, must-revalidate`, with `private` whenever the corresponding content rule is gated.
+
+#### 18.11.13.6 Reference verifier
+
+Each SDK (Rust, Python, TypeScript, Swift, Kotlin) MUST expose a reference verifier that performs §18.11.13.2 steps 1–7 given a content URL. Verification requires MessagePack, AES-256-GCM, Ed25519, and DID resolution, which is a real barrier to independent checking; shipping the verifier is what keeps the guarantee usable rather than merely true. It is part of the guarantee's delivery, not an optional convenience.
