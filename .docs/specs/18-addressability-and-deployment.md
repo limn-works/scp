@@ -470,7 +470,9 @@ impl<...> ApplicationNodeBuilder<K, D, S, Dom, Id> {
 - The relay started by `ApplicationNode` is a standard SCP relay (ADR-004). It accepts connections from any SCP client, not just the local identity. Other identities can use this relay for their contexts.
 - DID publication happens once on `.build()` and on relay URL changes. The node does not continuously re-publish.
 - `.well-known/scp` is dynamically generated from node state. Registering a broadcast context on the node automatically makes it appear in `.well-known/scp` responses.
-- The node's identity is a full SCP identity. It can create contexts, join contexts, send messages — it is a protocol participant, not just infrastructure.
+- **The node is not a protocol participant.** Per §10.17 and ADR-053 (Decided), a `scp-node` is pure infrastructure: it stores and forwards opaque blobs, resolves and publishes DID documents, and serves projected content over HTTP. It never joins a context as itself, creates an MLS group, or signs protocol messages in its own right. Where a node deployment also participates — the `--self-host` case — that participation is performed by a **co-located SDK participant client** running inside the node process (§10.17, "bundled shape"), which is a distinct role that happens to share a process, never a second kind of participant.
+
+  > **Correction record.** This bullet previously read *"The node's identity is a full SCP identity. It can create contexts, join contexts, send messages — it is a protocol participant, not just infrastructure."* That sentence directly contradicted §10.17, which is the settled authority, and ADR-053 identifies the corresponding implementation behaviour as drift. It is corrected here rather than left standing. **This correction does not settle the open node-identity questions** parked in GitHub Discussion #2139 — whether the node holds any DID at all, and where custody for the co-located participant lives. It only removes a spec line that contradicted an already-decided section; the parked questions remain open and are not resolved from downstream.
 
 ## 18.7 Federation
 
