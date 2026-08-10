@@ -384,24 +384,31 @@ Note: `version` (position 1) commits the protocol version to the signature. `mes
 
 The outer envelope is unsigned — it contains only the routing pseudonym, recipient hint, blob TTL, and encrypted blob (§9.10.2). The full signature lives inside the encrypted payload, signed by `#active` (Active Signing Key) or `#agent` (Agent Signing Key) from the sender's DID document (ADR-039). The domain separator prevents cross-protocol hash confusion. Field-swapping attacks (e.g., moving a payload from one context to another) produce invalid signatures. Relay operators cannot verify signatures (they cannot see sender DIDs) — verification is the responsibility of context members who can decrypt the payload.
 
-**BroadcastEnvelope** — domain: `"SCP-BROADCAST-ENVELOPE-V1:"`
+**BroadcastEnvelope** — domain: `"SCP-BROADCAST-ENVELOPE-V2:"`
 
 | Order | Field | Encoding |
 |-------|-------|----------|
-| 1 | `context_id` | 4-byte BE length + UTF-8 bytes |
-| 2 | `sender_did` | 4-byte BE length + UTF-8 bytes |
-| 3 | `signing_key_id` | 4-byte BE length + UTF-8 bytes |
-| 4 | `sequence` | 8-byte BE u64 |
-| 5 | `key_epoch` | 8-byte BE u64 |
-| 6 | `timestamp` | 8-byte BE u64 |
-| 7 | `content_hash` | 32 bytes (SHA-256 of original plaintext) |
-| 8 | `provenance_hash` | 32 bytes (SHA-256 of serialized provenance, or `SHA-256(0x00)` if absent) |
+| 1 | `version` | 2-byte BE u16 |
+| 2 | `context_id` | 4-byte BE length + UTF-8 bytes |
+| 3 | `author_did` | 4-byte BE length + UTF-8 bytes |
+| 4 | `signing_key_id` | 4-byte BE length + UTF-8 bytes |
+| 5 | `sequence` | 8-byte BE u64 |
+| 6 | `key_epoch` | 8-byte BE u64 |
+| 7 | `timestamp` | 8-byte BE u64 |
+| 8 | `nonce` | 12 bytes raw (fixed width, no length prefix) |
+| 9 | `content_ciphertext_hash` | 32 bytes (SHA-256 of `encrypted_content`, i.e. `ciphertext \|\| auth_tag`) |
+| 10 | `provenance_hash` | 32 bytes (SHA-256 of serialized provenance, or `SHA-256(0x00)` if absent) |
 
-Note: the current implementation uses AEAD authentication only; the full signed structure above is the target format. The `BroadcastEnvelope` struct will be expanded to include all fields per #352.
+§5.14.5 is the normative source for this structure; this table mirrors it and MUST NOT diverge from it.
 
-The AEAD nonce is intentionally excluded from the canonical hash. The AEAD authentication tag already authenticates the nonce as part of the encryption — including it in the signed hash would be redundant and would create a second binding that must be kept consistent without providing additional security.
+**Correction record (ADR-063) — read this before treating any earlier version of this table as authority.** This entry previously specified a *different* structure from §5.14.5 on four points, and carried a stale note claiming *"the current implementation uses AEAD authentication only; the full signed structure above is the target format … per #352."* Issue #352 landed and produced a third shape. The divergences and their resolutions:
 
-The signature is verified by subscribers against the author's Active Signing Key or Agent Signing Key (resolved from the author's DID document, ADR-039).
+- **`version` was absent here and present in §5.14.5.** Resolved in favour of including it (position 1) — the protocol version must be committed so that flipping it cannot silently select different verification semantics.
+- **`content_hash` was specified here as SHA-256 of the *original plaintext*.** That construction is itself a confirmation oracle for low-entropy content, and therefore violated ADR-038: the signature is public and verification is public, so an attacker guesses a plaintext, recomputes the digest, and calls `verify` to confirm the guess — the digest never has to be transmitted for the oracle to exist. Replaced by `content_ciphertext_hash` (position 9), a digest of the already-public ciphertext, which binds content authorship without revealing anything about the plaintext.
+- **The nonce was "intentionally excluded" here and mandatory in §5.14.5.** The old rationale — that the AEAD tag already authenticates the nonce, so signing it "would be redundant" — was wrong twice over. The AEAD tag is computed by any holder of the symmetric broadcast key, so it authenticates nothing *to a third party* about who authored the content; and a signature that omits the nonce lets a key holder re-encrypt different content under a fresh nonce while reusing the author's signature. The nonce is included (position 8).
+- **`signing_key_id` was present here and absent from §5.14.5 and the implementation.** Resolved in favour of including it (position 4), matching `InnerEnvelope` position 11. It binds the signature to a specific verification method and prevents `#active`/`#agent` cross-persona confusion.
+
+The signature is verified against the author's Active Signing Key or Agent Signing Key, selected by `signing_key_id` and resolved from the author's DID document (ADR-039). **Verification is mandatory on every consumption path** — peer-to-peer subscribers and the HTTP broadcast projection (§18.11) alike. No decrypt-without-verify entry point may exist, and possession of the broadcast key is never grounds for skipping the check: the key is what enables the forgery the signature exists to prevent (§5.14.5, ADR-063 §Decision 2).
 
 **SenderKeyEpochAdvance** — domain: `"SCP-EPOCH-ADVANCE-V1:"`
 
@@ -1759,7 +1766,7 @@ All domain separators are UTF-8 strings used as prefixes in canonical hash, sign
 | Domain Separator | Used For | Spec Reference |
 |------------------|----------|----------------|
 | `"SCP-INNER-ENVELOPE-V1:"` | InnerEnvelope signing | §9.5.2 |
-| `"SCP-BROADCAST-ENVELOPE-V1:"` | BroadcastEnvelope signing | §9.5.2 |
+| `"SCP-BROADCAST-ENVELOPE-V2:"` | BroadcastEnvelope signing (binds `content_ciphertext_hash` and `signing_key_id`; ADR-063). `"SCP-BROADCAST-ENVELOPE-V1:"` is **retired** — verifiers MUST NOT accept it, since dual acceptance is a trivial downgrade to the unbound-content formula. | §9.5.2, §5.14.5 |
 | `"SCP-EPOCH-ADVANCE-V1:"` | SenderKeyEpochAdvance signing | §9.5.2 |
 | `"SCP-KEY-REQUEST-V1:"` | SenderKeyRequest signing | §9.5.2 |
 | `"SCP-ATTESTATION-V1:"` | Attestation signing | §9.5.2 |
