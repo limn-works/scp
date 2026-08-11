@@ -480,12 +480,14 @@ SCP.Broadcast.publish(
 ) → BroadcastReceipt {
   sequence: u64,
   keyEpoch: u64,
-  contentHash: [u8; 32],
+  contentCiphertextHash: [u8; 32],           // SHA-256(encrypted_content) — the value bound by the signature
   timestamp: u64
 }
 ```
 
-Send path: validate UCAN (`messagesWrite`) -> assign sequence -> generate nonce -> hash plaintext -> sign (Ed25519 over `context_id || sender_did || sequence || key_epoch || timestamp || nonce || content_hash || provenance_hash`) -> AES-256-GCM encrypt with author broadcast key -> wrap in OuterEnvelope -> relay PUBLISH.
+Send path: validate UCAN (`messagesWrite`) -> assign sequence -> generate random 12-byte nonce (`OsRng`) -> AES-256-GCM encrypt plaintext with the author broadcast key using that nonce and the §5.14.5 AAD -> hash the resulting `encrypted_content` -> hash provenance -> sign (Ed25519 over `SHA-256("SCP-BROADCAST-ENVELOPE-V2:" || version || len(context_id) || context_id || len(author_did) || author_did || len(signing_key_id) || signing_key_id || sequence || key_epoch || timestamp || nonce || content_ciphertext_hash || provenance_hash)`) -> wrap in OuterEnvelope -> relay PUBLISH.
+
+**Encrypt → hash the ciphertext → sign is the canonical order**; signing before encrypting is not expressible, because the signature commits to `content_ciphertext_hash = SHA-256(encrypted_content)` over the whole field (`ciphertext || auth_tag`). There is **no plaintext `content_hash`** in the envelope or the signature — a plaintext digest published alongside ciphertext is an ADR-038 confirmation oracle (ADR-063 Alt 3, rejected). Variable-length fields carry 4-byte BE length prefixes; `version` is 2-byte BE; `sequence`/`key_epoch`/`timestamp` are 8-byte BE; `nonce` is 12 raw bytes; both hashes are 32 raw bytes. `"SCP-BROADCAST-ENVELOPE-V1:"` is retired and MUST NOT be accepted (§5.14.5).
 
 ### Broadcast Context: Receive (§5.14.5)
 
@@ -495,17 +497,18 @@ SCP.Broadcast.receive(
   as: Identity,
   filter: .all | .byAuthor(DID)
 ) → AsyncStream<BroadcastMessage> {
-  senderDid: DID,
+  authorDid: DID,
   sequence: u64,
   keyEpoch: u64,
   content: Data,
   provenance: DataProvenance?,
-  timestamp: u64,
-  verified: Bool                            // signature + AEAD tag both valid
+  timestamp: u64
 }
 ```
 
-Receive path: transport receive -> dedup by blob hash -> deserialize -> verify Ed25519 signature -> decrypt with cached author broadcast key -> verify content_hash -> verify author UCAN -> replay check (sequence number) -> deliver.
+Receive path: transport receive -> dedup by blob hash -> deserialize -> resolve the author's DID document and select the verification method named by `signing_key_id` -> recompute `content_ciphertext_hash` from the received `encrypted_content` -> verify Ed25519 signature (pre-decryption rejection of forgeries, content forgeries included) -> decrypt with the cached author broadcast key for this epoch using the envelope nonce and reconstructed AAD -> verify author UCAN -> replay check (sequence number) -> deliver.
+
+**There is no `content_hash` check on receive** — the signature already binds the ciphertext, and nothing in the envelope digests the plaintext. The stream carries no `verified` flag because an unverified envelope is never delivered: §5.14.5 makes signature verification mandatory on every consumption path with no trusted-caller exemption, and per ADR-063 §Decision 2 no decrypt-without-verify entry point exists to call — holding the broadcast key is precisely the capability that enables the forgery the signature prevents, so possession of the key is never grounds for skipping the check.
 
 ### Broadcast Context: Rotate Key / Block (§5.14.2, §5.14.8)
 
