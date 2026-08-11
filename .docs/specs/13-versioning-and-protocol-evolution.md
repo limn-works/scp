@@ -49,15 +49,26 @@ Same pattern. The `version` field is the first field in the signed structure:
 |-------|-------|----------|
 | 1 | `version` | 2-byte BE u16 |
 | 2 | `context_id` | 4-byte BE length + UTF-8 bytes |
-| 3 | `sender_did` | 4-byte BE length + UTF-8 bytes |
+| 3 | `author_did` | 4-byte BE length + UTF-8 bytes |
 | 4 | `signing_key_id` | 4-byte BE length + UTF-8 bytes |
 | 5 | `sequence` | 8-byte BE u64 |
 | 6 | `key_epoch` | 8-byte BE u64 |
 | 7 | `timestamp` | 8-byte BE u64 |
-| 8 | `content_hash` | 32 bytes (SHA-256 of original plaintext) |
-| 9 | `provenance_hash` | 32 bytes (SHA-256 of serialized provenance, or `SHA-256(0x00)` if absent) |
+| 8 | `nonce` | 12 bytes raw (fixed width, no length prefix) |
+| 9 | `content_ciphertext_hash` | 32 bytes (SHA-256 of `encrypted_content`, i.e. `ciphertext \|\| auth_tag`) |
+| 10 | `provenance_hash` | 32 bytes (SHA-256 of serialized provenance, or `SHA-256(0x00)` if absent) |
 
-Domain separator increments to `"SCP-BROADCAST-ENVELOPE-V2:"`.
+§5.14.5 is the normative source for this structure; this table mirrors it and MUST NOT diverge from it. §9.5.2 carries the same mirror.
+
+Domain separator increments to `"SCP-BROADCAST-ENVELOPE-V2:"`. **This is a hard cutover: `"SCP-BROADCAST-ENVELOPE-V1:"` is retired from the §9.18.2 registry and implementations MUST NOT accept `V1` signatures** (§5.14.5). A verifier that accepts both during a migration window is trivially downgraded to the unbound-content formula. Because the signature now commits to the ciphertext, the send-path ordering is fixed: encrypt → hash `encrypted_content` → sign. Signing before encrypting is not expressible under `V2`.
+
+**Correction record (ADR-063) — read this before treating any earlier version of this table as authority.** This table previously specified a structure that diverged from §5.14.5 on three points *while claiming the same `"SCP-BROADCAST-ENVELOPE-V2:"` domain separator*. Two incompatible preimages under one separator is not a versioning scheme — it defeats domain separation outright, because the separator's whole job is to make "which structure was signed" unambiguous. The divergences and their resolutions:
+
+- **`content_hash` was specified here as SHA-256 of the *original plaintext*, at position 8.** That is precisely the construction ADR-063 rejects (Alternative 3): a plaintext digest published alongside the ciphertext is a confirmation oracle for low-entropy content, violating ADR-038. The signature is public and verification is public, so an attacker guesses a plaintext, recomputes the digest, and calls `verify` to confirm the guess. Replaced by `content_ciphertext_hash` (position 9) — a digest of the already-public ciphertext, which binds content authorship (ADR-063 Finding 1: without it, any holder of the symmetric broadcast key can substitute content under the author's valid signature) without revealing anything about the plaintext, and which preserves pre-decryption verification because `encrypted_content` is a cleartext envelope field. **No plaintext digest appears anywhere in the envelope or the signature.**
+- **The `nonce` was absent here and mandatory in §5.14.5.** Omitting it lets a key holder re-encrypt different content under a fresh nonce while reusing the author's signature. The nonce is included (position 8), 12 bytes raw with no length prefix.
+- **The field was named `sender_did` here and `author_did` in §5.14.5.** `author_did` is correct — broadcast contexts have authors, and the field name is load-bearing for anyone mapping this table onto the `BroadcastEnvelope` struct (§5.14.5).
+
+Do not restore any of the old rows. A future structural change increments the domain separator to `V3`; it never reuses `V2` for a different preimage.
 
 ### 13.2.3 OuterEnvelope
 
