@@ -1995,7 +1995,7 @@ Where `context_id` and `author_did` are UTF-8 bytes (4-byte BE length prefix + b
 **Signature formula:**
 ```
 Ed25519_sign(active_signing_key_or_agent_signing_key, SHA-256(
-    "SCP-BROADCAST-ENVELOPE-V2:" || version || len(context_id) || context_id || len(author_did) || author_did || len(signing_key_id) || signing_key_id || sequence || key_epoch || timestamp || nonce || content_ciphertext_hash || provenance_hash
+    "SCP-BROADCAST-ENVELOPE-V1:" || version || len(context_id) || context_id || len(author_did) || author_did || len(signing_key_id) || signing_key_id || sequence || key_epoch || timestamp || nonce || content_ciphertext_hash || provenance_hash
 ))
 ```
 
@@ -2008,17 +2008,19 @@ Where:
 - `nonce` is 12 bytes raw (fixed-size, no length prefix).
 - `content_ciphertext_hash` and `provenance_hash` are 32 bytes raw each.
 
-The domain separator `"SCP-BROADCAST-ENVELOPE-V2:"` prevents cross-protocol payload confusion; it is registered in §9.18.2.
+The domain separator `"SCP-BROADCAST-ENVELOPE-V1:"` prevents cross-protocol payload confusion; it is registered in §9.18.2.
 
 `signing_key_id` names the verification method that signed the envelope — `"#active"` or `"#agent"` (ADR-039) — and MUST be inside the signed preimage. Without it, an `#agent`-signed envelope is byte-indistinguishable from an `#active`-signed one, and a verifier that tries both keys accepts either: cross-persona confusion that `InnerEnvelope` already closes at §9.5.2 position 11.
 
 The nonce MUST be included in the signature. Note precisely what this does and does not buy: it binds the signature to the specific **nonce**, preventing a key holder from re-encrypting different content under a *fresh* nonce while reusing the author's signature. It does **not** by itself prevent re-encryption under the *same* nonce — a nonce does not determine a ciphertext — which is why `content_ciphertext_hash` is mandatory alongside it (see "Why this binding is mandatory," above).
 
-**`V2` is a hard cutover. Implementations MUST NOT accept `V1` signatures.** A verifier that accepts both formats during a migration window is trivially downgraded: an attacker mounts the key-holder substitution attack and the `V1` branch accepts it. `"SCP-BROADCAST-ENVELOPE-V1:"` is retired from the §9.18.2 registry, and all previously published broadcast content must be re-published (§18.11.9 already anticipates this).
+**There is one formula, and it is corrected in place — the separator does not increment.** `"SCP-BROADCAST-ENVELOPE-V1:"` continues to name the `BroadcastEnvelope` preimage; the preimage above *is* that separator's definition. There is no second broadcast-envelope separator, no coexisting older formula, no acceptance window, and therefore nothing for an implementation to negotiate or reject by version: a signature computed over any other field list simply fails to verify. Previously published broadcast content is unverifiable under this definition and must be re-published (§18.11.9 already anticipates this); the project is pre-release, so that costs a re-publish and nothing else.
+
+> **Correction record (ADR-063).** An earlier revision of this section defined the corrected preimage under a *new* separator `"SCP-BROADCAST-ENVELOPE-V2:"`, retired `V1`, and carried a hard-cutover rule with a dual-accept downgrade argument. That machinery described a migration between two audiences, and the older audience does not exist — the protocol is pre-release, no SDK has shipped, and nothing outside `crates/scp-protocol` ever computed a broadcast-envelope preimage. Per §13.2, a pre-release signed structure that is *wrong* is corrected under its existing separator; a separator increments only for a change a released counterparty could observe. The substantive fix — binding `content_ciphertext_hash` and `signing_key_id` — is unchanged.
 
 **Send path:** validate UCAN (`messages:write`) → assign sequence number → generate random 12-byte nonce → AES-256-GCM encrypt plaintext with author broadcast key using nonce and AAD → hash the resulting `encrypted_content` → hash provenance → sign (domain-separated hash of version, context_id, author_did, signing_key_id, sequence, key_epoch, timestamp, nonce, content_ciphertext_hash, provenance_hash) → serialize BroadcastEnvelope (cleartext metadata + encrypted payload) → wrap in OuterEnvelope → relay PUBLISH.
 
-Note the ordering change from the `V1` formula: encryption now precedes signing, because the signature commits to the ciphertext. Encrypt → hash ciphertext → sign is the canonical order; signing before encrypting is not expressible under `V2`.
+Encryption precedes signing, because the signature commits to the ciphertext. **Encrypt → hash ciphertext → sign is the canonical order**, and signing before encrypting is not expressible: the signer cannot compute `content_ciphertext_hash` before the ciphertext exists.
 
 **Receive path:** transport receive → dedup by blob hash → deserialize → resolve the author's DID document and select the verification method named by `signing_key_id` → recompute `content_ciphertext_hash` from the received `encrypted_content` → verify signature (pre-decryption rejection of forgeries, including content forgeries) → decrypt with cached author broadcast key for this epoch using envelope nonce and reconstructed AAD → verify author UCAN → replay check (sequence number) → deliver to application layer.
 
@@ -2107,7 +2109,7 @@ Broadcast contexts are discoverable through four mechanisms:
 
 Relative to Encrypted contexts, Broadcast contexts have the following security property changes:
 
-**Retained:** Ed25519 authentication, content integrity and authorship (the `V2` signature's `content_ciphertext_hash` binding, §5.14.5, plus the AES-256-GCM authentication tag), provenance, non-repudiation, UCAN authorization, event log, human accountability.
+**Retained:** Ed25519 authentication, content integrity and authorship (the envelope signature's `content_ciphertext_hash` binding, §5.14.5, plus the AES-256-GCM authentication tag), provenance, non-repudiation, UCAN authorization, event log, human accountability.
 
 > **Correction (ADR-063).** This clause previously read *"content integrity (content_hash + signature)"* — naming a field that §5.14.5 abolishes. The wording survived review because it was internally plausible, and it concealed a real gap: for as long as the signature covered no content at all, content *authorship* was not in fact retained, and any holder of an author's broadcast key could substitute content under the author's valid signature. The property is now genuinely retained, by `content_ciphertext_hash`. Do not restore the old wording.
 

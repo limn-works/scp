@@ -135,6 +135,15 @@ The `counterparties` field in `DataProvenance` reveals context membership -- a p
 
 **Provenance export.** When provenance records are exported (e.g., for external audit, cross-system transfer, or backup), counterparties MUST be pseudonymized using context-scoped pseudonyms before export. Raw DIDs MUST NOT appear in exported provenance data. This applies regardless of the source context's `counterparty_policy` -- export is always pseudonymized at minimum. Contexts with `redacted` policy produce empty counterparties in exports.
 
+**Unauthenticated projection surfaces.** Serving a provenance record to a consumer outside the source context is an **export** in the sense of the rule above, and the export rule applies to it in full. This is normative for every provenance value an SCP node emits on an HTTP broadcast projection surface (§18.11.13.7): the feed (§18.11.3), the per-message endpoint (§18.11.4), and the `ContentAttestation` document (§18.11.13.2).
+
+1. The `counterparties` field of any such value MUST be in exactly one of two forms: **pseudonymized**, via `pseudonymize_counterparties` over context-scoped pseudonyms (section 9.10.4); or **empty**, via `redact_counterparties`. There is no third form and no pass-through.
+2. Raw counterparty DIDs MUST NOT appear, **regardless of the source context's `counterparty_policy`** -- including `full`. A projection consumer has not demonstrated membership in the source context and, on a `Public` rule, has not authenticated at all, so the cross-context-query rule above applies at its strictest reading.
+3. This holds under every `ProjectionRule`, not only `Public`. A `Gated` rule authorizes a `messages:read` UCAN on the **broadcast** context; `counterparties` names the roster of the **source** context, and those are necessarily different contexts, because provenance exists only where data crossed a boundary. Broadcast-context authorization is therefore not evidence of source-context membership and does not unlock raw DIDs.
+4. Because `redact_counterparties` requires no key material, at least one permitted form is producible for every input. The rule admits no case in which a node must choose between serving a raw DID and suppressing the item.
+
+The transformation is applied at serve time by the party producing the served representation. This is possible only because no signature commits to the served provenance bytes: the `ContentAttestation` preimage (§18.11.13.2) deliberately excludes `provenance_hash` for exactly this reason. A served provenance value therefore does not hash to the `provenance_hash` bound in the BroadcastEnvelope signature (§5.14.5), and consumers MUST NOT compare it against that value. The native broadcast path is unaffected -- it is encrypted, has no public export, and keeps `provenance_hash` in the envelope preimage. See ADR-063 §Decision 7.
+
 **Quality evaluation interaction.** The `counterparty_policy` interacts with provenance quality evaluation (section 24.5.1). When counterparties are `redacted` (empty list), the "Non-empty" condition in the evaluation table is not satisfied, which may cause quality degradation to `NoProvenance` for ephemeral contexts. This is intentional -- the context chose privacy over provenance quality. When counterparties are `pseudonymized`, the non-empty condition IS satisfied (pseudonyms are present), preserving the `EphemeralKnownParties` tier. The pseudonyms attest that known parties exist without revealing their identity.
 
 ## 24.4 Chain Depth Enforcement
@@ -218,5 +227,7 @@ The protocol is honest about this. Provenanced data is the norm; unprovenanced d
 | Provenance in discovery results | Section 6.2.2B |
 | Context infection and provenance as mitigation | Section 9.2 |
 | Counterparty privacy policy (`counterparty_policy`) | Section 7.7.1 |
+| Counterparty privacy on HTTP projection surfaces | Section 18.11.13.7 |
+| Context-scoped pseudonym derivation | Section 9.10.4 |
 | Routing pseudonyms (context-scoped pseudonym derivation) | Section 9.10.4 |
 | Architectural decision | ADR-019 (`.docs/adrs/phase-4.md`) |

@@ -1110,13 +1110,13 @@ cargo test -p scp-testing --test conformance \
 
 The regenerator is `#[ignore]` by default so the default `cargo test` run does not write to disk. Fixture drift (live code changes that should but do not invalidate the JSON) is caught by `CONF-046`, which compares the on-disk file byte-for-byte to the generator's current output.
 
-## 25.25 BroadcastEnvelope V2 Signing Vectors (§5.14.5, §9.5.2)
+## 25.25 BroadcastEnvelope Signing Vectors (§5.14.5, §9.5.2)
 
-Domain: `"SCP-BROADCAST-ENVELOPE-V2:"` — supersedes the retired `"SCP-BROADCAST-ENVELOPE-V1:"` domain (ADR-063 §Decision 1, hard cutover, no dual-accept window). §5.14.5 is the normative source for the preimage; §9.5.2 and §13.2.2 mirror it.
+Domain: `"SCP-BROADCAST-ENVELOPE-V1:"` — the one and only broadcast-envelope separator. ADR-063 §Decision 1 corrected this preimage **in place** under that separator rather than bumping it, per the pre-release rule in §13.2; there is no `V2` and no superseded formula to reject. §5.14.5 is the normative source for the preimage; §9.5.2 and §13.2.2 mirror it.
 
-The `V2` preimage binds `content_ciphertext_hash = SHA-256(encrypted_content)` — the digest of the **whole** field, `ciphertext || auth_tag`, with no length-dependent slicing — and `signing_key_id`. No digest of the plaintext appears anywhere in the envelope or the signature (ADR-038 confirmation oracle; ADR-063 Alt 3, rejected). Note two encoding differences from the InnerEnvelope vectors (§25.4): the two 32-byte digests are **raw, with no `BE32(32)` length prefix**, and `nonce` is 12 raw bytes, also unprefixed.
+The preimage binds `content_ciphertext_hash = SHA-256(encrypted_content)` — the digest of the **whole** field, `ciphertext || auth_tag`, with no length-dependent slicing — and `signing_key_id`. No digest of the plaintext appears anywhere in the envelope or the signature (ADR-038 confirmation oracle; ADR-063 Alt 3, rejected). Note two encoding differences from the InnerEnvelope vectors (§25.4): the two 32-byte digests are **raw, with no `BE32(32)` length prefix**, and `nonce` is 12 raw bytes, also unprefixed.
 
-### Vector 38: BroadcastEnvelope V2 Signing Payload
+### Vector 38: BroadcastEnvelope Signing Payload
 
 ```
 Input:
@@ -1137,7 +1137,7 @@ Input:
                            = 0x6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
 
 Canonical hash input (concatenated bytes, §5.14.5 field order):
-  "SCP-BROADCAST-ENVELOPE-V2:"                 (26 bytes, no length prefix)
+  "SCP-BROADCAST-ENVELOPE-V1:"                 (26 bytes, no length prefix)
   || BE16(256)                                 (2 bytes — version, 0x01 0x00)
   || BE32(15) || "test-context-01"             (4 + 15 = 19 bytes — context_id)
   || BE32(16) || "did:dht:z6MkTest"            (4 + 16 = 20 bytes — author_did)
@@ -1159,6 +1159,6 @@ Ed25519 is deterministic (RFC 8032), so the signature bytes are reproducible on 
 
 **Provenance-present variant.** Replace the sentinel with the Vector 35 pinned value — `provenance_hash = 0x12ea6cf53e3e2fe1c851214d6c9b1acf1338e835bcb91271c8bcdf04e553ce68`, the canonical `DataProvenance` encoding of §24.3.3 — leaving every other field and the 178-byte total unchanged. The two variants MUST produce different canonical hashes.
 
-**V1 rejection.** An implementation MUST NOT accept a signature computed over the retired `"SCP-BROADCAST-ENVELOPE-V1:"` preimage (which omitted `signing_key_id` and `content_ciphertext_hash`). Its canonical hash differs from the `V2` hash for identical field values; there is no migration window in which both verify.
+**No superseded formula.** An earlier field list under this same separator omitted `signing_key_id` and `content_ciphertext_hash`. It was never released, never pinned here, and is not a version — it was a defect, corrected in place (§13.2, §5.14.5). A signature computed over it produces a different canonical hash and simply fails to verify; there is no acceptance rule to state and no version predicate for an implementation to evaluate.
 
-Reference implementation and assertions: `crates/scp-protocol/src/crypto/sender_keys/broadcast.rs`, alongside the Vector 35 provenance-hash KAT. Regenerate with `cargo test -p scp-protocol -- --nocapture`. The 32-byte canonical hash and the 64-byte signature are pinned into this section by **PBP-001** (`.docs/prds/provenance-bearing-projection.json`), whose acceptance criteria require the `V2` known-answer vector and its digest; every input above is fixed, so the expected outputs are fully determined by this section and PBP-001 records them rather than choosing them.
+Reference implementation and assertions: `crates/scp-protocol/src/crypto/sender_keys/broadcast.rs`, alongside the Vector 35 provenance-hash KAT. Regenerate with `cargo test -p scp-protocol -- --nocapture`. The 32-byte canonical hash and the 64-byte signature are pinned into this section by **PBP-001** (`.docs/prds/provenance-bearing-projection.json`), whose acceptance criteria require this known-answer vector and its digest; every input above is fixed, so the expected outputs are fully determined by this section and PBP-001 records them rather than choosing them.

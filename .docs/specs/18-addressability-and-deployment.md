@@ -747,9 +747,9 @@ Returns the most recent messages in the broadcast context, decrypted and seriali
 }
 ```
 
-**Every message object MUST carry `provenance` and `verifiable_form`** (§18.11.13). `provenance` is the `DataProvenance` structure from the envelope, serialized as JSON, or `null` when the envelope carries none — an explicit `null`, never an omitted key, because *"the absence of provenance is itself a signal"* and a missing key is indistinguishable from a serializer that dropped it. `verifiable_form` is the path at which the attestation document for this message is retrievable (§18.11.13.2).
+**Every message object MUST carry `provenance` and `verifiable_form`** (§18.11.13). `provenance` is the `DataProvenance` structure from the envelope, serialized as JSON, or `null` when the envelope carries none — an explicit `null`, never an omitted key, because *"the absence of provenance is itself a signal"* and a missing key is indistinguishable from a serializer that dropped it. Its `counterparties` field MUST be pseudonymized or empty per §18.11.13.7; raw DIDs are never served here. `verifiable_form` is the path at which the attestation document for this message is retrievable (§18.11.13.2).
 
-**The envelope `signature` is deliberately NOT emitted here.** The `V2` signature commits to `SHA-256(encrypted_content)`, not to the plaintext, so a signature placed next to base64 plaintext could not be checked against that plaintext by any means. Emitting it would be worse than omitting it: it would present an unusable value in a position that invites a consumer to believe they had verified something. The value that *is* checkable against served bytes is the `ContentAttestation`, and it is served from `verifiable_form` per §18.11.13.2 — one address, one procedure, no unusable look-alikes.
+**The envelope `signature` is deliberately NOT emitted here.** The envelope signature commits to `SHA-256(encrypted_content)`, not to the plaintext, so a signature placed next to base64 plaintext could not be checked against that plaintext by any means. Emitting it would be worse than omitting it: it would present an unusable value in a position that invites a consumer to believe they had verified something. The value that *is* checkable against served bytes is the `ContentAttestation`, and it is served from `verifiable_form` per §18.11.13.2 — one address, one procedure, no unusable look-alikes.
 
 Query parameters:
 
@@ -767,7 +767,7 @@ Caching headers:
 
 `GET /scp/broadcast/<routing_id>/messages/<blob_id>`
 
-Returns a single decrypted message, in the same object shape as a feed entry (§18.11.3), including the mandatory `provenance` and `verifiable_form` members:
+Returns a single decrypted message, in the same object shape as a feed entry (§18.11.3), including the mandatory `provenance` and `verifiable_form` members. `provenance` carries the same counterparty-privacy obligation as the feed (§18.11.13.7):
 
 ```json
 {
@@ -811,7 +811,7 @@ A `ProjectedContext` registry maps `routing_id → BroadcastKey` (per epoch) and
 2. Query `BlobStorage` for the requested blob(s) using the existing `query(routing_id, since, limit)` interface.
 3. Deserialize each blob as a `BroadcastEnvelope` (§5.14).
 4. Resolve the author's DID document and select the verification method named by the envelope's `signing_key_id` (ADR-039). Resolution is cached per author DID and key ID with the same 60-second TTL used for validated UCANs (§18.11.6), so the cost is amortized across requests rather than paid per request.
-5. **Verify the `V2` envelope signature** (§5.14.5) — recompute `content_ciphertext_hash` from the received `encrypted_content` and verify against the resolved key — *before* decrypting.
+5. **Verify the envelope signature** (§5.14.5) — recompute `content_ciphertext_hash` from the received `encrypted_content` and verify against the resolved key — *before* decrypting.
 6. Open with the epoch-matched `BroadcastKey` from the registry.
 7. Deserialize the plaintext as `BroadcastContent` (§18.11.9).
 8. **Verify the `ContentAttestation`** (§18.11.13.2) against the resolved key and the deserialized `body`. This is a distinct check from step 5: the envelope signature binds the *ciphertext*, the attestation binds the *body bytes the node is about to serve*, and only the second one is checkable by an HTTP consumer.
@@ -944,7 +944,7 @@ pub struct MimeType(String);
 
 **Version detection algorithm:** After AES-256-GCM decryption, check the first 3 bytes for `BROADCAST_CONTENT_MAGIC` ("SCP"). If matched, read the 4th byte as version. If `version >= 1`, deserialize the remaining bytes as MessagePack `BroadcastContent`. **Otherwise the payload is rejected** — deserialization fails and the item is not served in any representation.
 
-**`BroadcastContent` is the only inner payload format. There is no legacy raw-bytes arm (ADR-063 §Decision 5).** The previous fallback — treat a non-matching payload as raw bytes and serve it through the JSON feed endpoints only — is removed, along with the notion of "backward compatibility" for broadcast payloads. A raw payload carries no `ContentMetadata`, so it cannot name its own path or content type, and therefore cannot be served in the provenance-bearing verifiable form that §18.11.13 requires of every served representation. Under SCP-PROVSERVE-9002 the correct behaviour is to fail closed, not to serve it through a carve-out. All previously published broadcast content must be re-published under this format; both this change and the `V2` envelope signature cutover (§5.14.5) require it, and the pre-launch posture permits it.
+**`BroadcastContent` is the only inner payload format. There is no legacy raw-bytes arm (ADR-063 §Decision 5).** The previous fallback — treat a non-matching payload as raw bytes and serve it through the JSON feed endpoints only — is removed, along with the notion of "backward compatibility" for broadcast payloads. A raw payload carries no `ContentMetadata`, so it cannot name its own path or content type, and therefore cannot be served in the provenance-bearing verifiable form that §18.11.13 requires of every served representation. Under SCP-PROVSERVE-9002 the correct behaviour is to fail closed, not to serve it through a carve-out. All previously published broadcast content must be re-published under this format; both this change and the corrected envelope signature preimage (§5.14.5) require it, and the pre-launch posture permits it.
 
 **Dual version relationship:** Outer `BroadcastEnvelope.version: u16` = protocol wire format (SCP/1.0 = 0x0100). Inner `BroadcastContent.version: u8` = content format (independent lifecycle).
 
@@ -1108,10 +1108,15 @@ The endpoint is mounted on the same origin and virtual host as the content it at
 | 4 | `sequence` | 8-byte BE u64 |
 | 5 | `key_epoch` | 8-byte BE u64 |
 | 6 | `timestamp` | 8-byte BE u64 |
-| 7 | `path` | 4-byte BE length + UTF-8 bytes (empty when absent) |
-| 8 | `content_type` | 4-byte BE length + UTF-8 bytes (empty when absent) |
+| 7 | `path` | 4-byte BE length + UTF-8 bytes when present; the §9.5.1 **absent sentinel** (32 raw bytes, `SHA-256(0x00)`) when absent |
+| 8 | `content_type` | 4-byte BE length + UTF-8 bytes when present; the §9.5.1 **absent sentinel** (32 raw bytes, `SHA-256(0x00)`) when absent |
 | 9 | `body_sha256` | 32 bytes raw |
-| 10 | `provenance_hash` | 32 bytes raw (§5.14.5's value, `SHA-256(0x00)` when absent) |
+
+`path` and `content_type` are `Option` fields on `ContentMetadata` (§18.11.9), so absence and emptiness are distinct states and MUST encode distinguishably. Absent uses §9.5.1's absent sentinel — the same primitive `provenance_hash` uses on the envelope path, and the one the reference implementation already provides (`CanonicalField::Absent`). Encoding absence as a zero-length length-prefixed value would be byte-identical to a present-but-empty value, which is a preimage collision between two different messages: an item with no declared path and an item whose path is the empty string would produce the same signature, and one author's attestation would validate the other's document.
+
+**`provenance_hash` is deliberately NOT in this preimage.** Every field of a signed preimage is necessarily a mandatory *published* field, because a consumer who cannot reconstruct the preimage cannot verify. Signing the provenance hash would therefore force the attestation document to publish provenance in the exact byte-form the author signed — raw, unpseudonymized `counterparties` whenever the source context's `counterparty_policy` is `full` — which §24.3.5 forbids on a surface an anonymous consumer can reach, and it would make §24.3.5's retroactive `redact_counterparties` remedy permanently unimplementable for all broadcast content, since a value frozen by an immutable author signature can never be redacted afterwards. The `provenance` member of the attestation document is therefore carried **outside** the signature, pseudonymized per §18.11.13.7. See ADR-063 §Decision 3 for the full correction record.
+
+**What this means for a consumer, stated so it cannot be mistaken.** Verifying `attestation` establishes *authorship of the body bytes by the named DID, unaltered* — that is SCP-PROVSERVE-9000's claim and it is fully covered. It does **not** establish the accompanying `provenance`, which is asserted by the serving node. A verifier MUST NOT present served provenance as author-attested. The envelope preimage (§5.14.5) still binds `provenance_hash`, so provenance remains author-bound on the native path, where the reader holds the envelope and no public export takes place.
 
 The attestation is minted by the author at publish time and carried **inside** `BroadcastContent` (§18.11.9), therefore inside the AEAD ciphertext. Relays never see it and the `BroadcastEnvelope` wire format is unchanged. The node re-serves it; it never mints it, and holds no key that could.
 
@@ -1122,7 +1127,7 @@ The attestation is minted by the author at publish time and carried **inside** `
 3. Resolve `author_did` and select the verification method named by `signing_key_id` (ADR-039). This step is what makes verification node-independent — the key comes from the DHT, not from the serving host.
 4. Recompute `SHA-256(body)` over the bytes from step 1 and confirm it equals `body_sha256`. **A mismatch means the node served content differing from what the author signed.**
 5. Rebuild the canonical preimage above and verify `attestation`. **On failure, stop:** the content is forged or tampered.
-6. Read `provenance` (§24) as the item's origin metadata.
+6. Read `provenance` (§24) as the item's origin metadata — **pseudonymized (§18.11.13.7) and not covered by `attestation`**. Treat it as an assertion by the serving node, not as an author-signed value; steps 4 and 5 say nothing about it.
 
 Steps 4 and 5 are the whole verification: one SHA-256 over bytes the consumer already holds, and one Ed25519 verification. No decryption, no MessagePack, no AEAD, no key. This is deliberate — a guarantee whose check nobody can afford to perform is a guarantee in name only, and it is why browser-side verification is in scope rather than excluded (§18.11.13.6).
 
@@ -1173,3 +1178,20 @@ Shipping the verifier is part of the guarantee's delivery, not an optional conve
 **Browser-side verification is in scope.** §10.12.11 governs a website surface whose consumers are overwhelmingly browsers, so a design that only agents and crawlers could check would deliver the guarantee to everyone except the people it protects. §18.11.13.2's shape is deliberately within browser reach — one SHA-256 and one Ed25519 verification over a small JSON document, both available in `SubtleCrypto` — and the TypeScript SDK's verifier MUST function in a browser target, not only under Node.
 
 **The verifier requires no node, no broadcast-context membership, and no trust in the serving host.** It is a pure consumer-side operation over public inputs: the served bytes, the attestation document, and a DID resolution.
+
+#### 18.11.13.7 Counterparty privacy in served provenance
+
+**SCP-PROVSERVE-9003 (MUST).** Every `provenance` value a node emits on a projection surface — the feed (§18.11.3), the per-message endpoint (§18.11.4), and the attestation document (§18.11.13.2) — MUST have its `counterparties` field in one of exactly two forms:
+
+- **pseudonymized** — real DIDs replaced with context-scoped pseudonyms per §9.10.4, via §24.3.5's `pseudonymize_counterparties`; or
+- **empty** — via §24.3.5's `redact_counterparties`.
+
+**Raw counterparty DIDs MUST NOT appear in any served provenance value, regardless of the source context's `counterparty_policy` — including `full`.** There is no third form and no pass-through. This is §24.3.5's export rule, applied to projection; §24.3.5 §*Unauthenticated projection surfaces* is the normative source and this clause mirrors it.
+
+**Why this applies even to a `Gated` rule.** §18.11.13.4 grants the attestation document exactly the authorization the content has — a `messages:read` UCAN on the *broadcast* context. That establishes nothing about membership in the **source** context whose roster `counterparties` names, and those are different contexts by construction: provenance exists only because data crossed a boundary. §24.3.5 conditions raw-DID disclosure on source-context membership, which a broadcast reader does not have and cannot demonstrate to the projection. The rule is therefore unconditional across projection rules rather than keyed to authentication.
+
+**The rule is total and introduces no fail-closed case.** `redact_counterparties` requires no key material — it empties a list — so at least one permitted form is always producible for any input. A node therefore never has to suppress an item under SCP-PROVSERVE-9002 for want of a privacy-safe provenance form, and there is no input on which a raw DID could be served.
+
+**Interaction with the attestation.** This transformation happens at serve time and changes the serialized provenance bytes, so a served `provenance` value does not hash to the `provenance_hash` bound in the envelope signature (§5.14.5), and it is deliberately outside the `ContentAttestation` preimage (§18.11.13.2). A consumer MUST NOT attempt to check served provenance against either. That independence is what makes the transformation possible: see ADR-063 §Decision 3's correction record and §Decision 7.
+
+**Quality evaluation.** §24.3.5's quality-evaluation clause governs unchanged: pseudonyms satisfy the non-empty condition and preserve the `EphemeralKnownParties` tier, while redaction to empty may degrade a closed-ephemeral source to `NoProvenance` (§24.5.1). That degradation is the specified consequence of privacy, not a defect in the projection.
