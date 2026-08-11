@@ -376,17 +376,21 @@ The `BroadcastEnvelope`:
 
 ```rust
 pub struct BroadcastEnvelope {
+    pub version: u16,                   // Protocol version. SCP/1.0 = 0x0100
     pub context_id: ContextId,
-    pub sender_did: DID,           // visible to relays (authors are public)
+    pub author_did: DID,                // visible to relays (authors are public)
     pub sequence: u64,
     pub key_epoch: u64,
     pub timestamp: u64,
-    pub content_hash: [u8; 32],    // SHA-256 of plaintext
-    pub content: Vec<u8>,          // AES-256-GCM encrypted
+    pub nonce: [u8; 12],                // AES-256-GCM nonce (random, per message)
+    pub encrypted_content: Vec<u8>,     // AES-256-GCM ciphertext || auth_tag
     pub provenance: Option<DataProvenance>,
+    pub signing_key_id: String,         // "#active" or "#agent"
     pub signature: Ed25519Signature,
 }
 ```
+
+There is no plaintext `content_hash` field — a digest of the plaintext published alongside the ciphertext would be a confirmation oracle for low-entropy messages. The Ed25519 signature instead commits to `content_ciphertext_hash = SHA-256(encrypted_content)` under the domain separator `"SCP-BROADCAST-ENVELOPE-V2:"`, over `version`, `context_id`, `author_did`, `signing_key_id`, `sequence`, `key_epoch`, `timestamp`, `nonce`, `content_ciphertext_hash`, and `provenance_hash`. Binding the ciphertext is what makes the signature an authorship proof at all: the broadcast key is symmetric and every registered subscriber holds it, so the AES-256-GCM tag proves only that *some* key holder produced the ciphertext. Without the ciphertext commitment, any subscriber could keep every signed field byte-identical and substitute different content under the author's valid signature. Because `encrypted_content` is a cleartext envelope field, a receiver hashes it and checks the signature with no key material at all — forgeries are rejected before decryption. Verification is mandatory on every consumption path; there is no decrypt-without-verify entry point, and holding the broadcast key is never grounds for skipping the check. Full construction in §5.14.5.
 
 Subscriber registration uses the two-tier model from contexts with discovery tools: a bounded writer tier (MLS members, authors) and an unbounded reader tier (DID-authenticated subscribers). Open broadcasts grant keys on DID authentication alone; gated broadcasts require a `messagesRead` UCAN from the context admin, enabling paid subscriptions, invite-only communities, and tiered access.
 
