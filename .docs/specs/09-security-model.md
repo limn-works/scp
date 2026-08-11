@@ -1767,6 +1767,7 @@ All domain separators are UTF-8 strings used as prefixes in canonical hash, sign
 |------------------|----------|----------------|
 | `"SCP-INNER-ENVELOPE-V1:"` | InnerEnvelope signing | §9.5.2 |
 | `"SCP-BROADCAST-ENVELOPE-V2:"` | BroadcastEnvelope signing (binds `content_ciphertext_hash` and `signing_key_id`; ADR-063). `"SCP-BROADCAST-ENVELOPE-V1:"` is **retired** — verifiers MUST NOT accept it, since dual acceptance is a trivial downgrade to the unbound-content formula. | §9.5.2, §5.14.5 |
+| `"SCP-CONTENT-ATTESTATION-V1:"` | `ContentAttestation` signing — the author's signature over the *plaintext body bytes*, carried inside `BroadcastContent` and therefore inside the AEAD ciphertext (ADR-063). Distinct from the envelope separator above because it binds a different thing on a different path: the envelope signature binds the ciphertext and is checkable pre-decryption, while this binds the served body and is the only value an HTTP consumer of projected plaintext can verify. | §18.11.13.2, §18.11.9 |
 | `"SCP-EPOCH-ADVANCE-V1:"` | SenderKeyEpochAdvance signing | §9.5.2 |
 | `"SCP-KEY-REQUEST-V1:"` | SenderKeyRequest signing | §9.5.2 |
 | `"SCP-ATTESTATION-V1:"` | Attestation signing | §9.5.2 |
