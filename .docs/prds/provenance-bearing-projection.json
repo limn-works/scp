@@ -1,17 +1,19 @@
 {
   "project": "scp",
-  "description": "Realizes ADR-063 (Provenance-Bearing Projection). Two coupled bodies of work. (1) Protocol correctness: the BroadcastEnvelope Ed25519 signature currently covers no content at all, so any holder of an author's symmetric broadcast key \u2014 every registered subscriber, and every projecting node \u2014 can substitute encrypted_content while keeping the author's signature byte-identical and valid, producing a complete content-attribution forgery; and the only verifying decryptor, open_broadcast, has zero production callers while all four production sites call the decrypt-without-verify open_broadcast_trusted. The V2 signature binds SHA-256(encrypted_content) and signing_key_id, and the unverified decryptor is deleted so skipping verification is not expressible. (2) The guarantee: the maintainer ruled on 2026-07-14 (GitHub Discussion #2139, 'Decision: guarantee it') that access to served content always affords pulling it as provenance-bearing data, verifiable against the author's DID independent of the node, with no operator opt-out. Today crates/scp-node/src/projection.rs serves decrypted plaintext with the signature dropped and FeedMessage carries neither signature nor provenance. These stories make every HTTP-served representation verify-before-serve, mint and serve an author ContentAttestation over the body bytes, emit provenance, and ship a consumer-side reference verifier in every SDK including a browser-capable TypeScript one. No broadcast key is ever published \u2014 see ADR-063 \u00a7Decision 3's reversal record for why an earlier design that did was wrong. gate-pbp-1 and gate-pbp-2 are unblocked (a live exploitable forgery is not ratifiable subject matter); gate-pbp-3 carries #2294. Closes #2284.",
+  "description": "Realizes ADR-063 (Provenance-Bearing Projection). Two coupled bodies of work. (1) Protocol correctness: the BroadcastEnvelope Ed25519 signature currently covers no content at all, so any holder of an author's symmetric broadcast key — every registered subscriber, and every projecting node — can substitute encrypted_content while keeping the author's signature byte-identical and valid, producing a complete content-attribution forgery; and the only verifying decryptor, open_broadcast, has zero production callers while all four production sites call the decrypt-without-verify open_broadcast_trusted. The V2 signature binds SHA-256(encrypted_content) and signing_key_id, and the unverified decryptor is deleted so skipping verification is not expressible. (2) The guarantee: the maintainer ruled on 2026-07-14 (GitHub Discussion #2139, 'Decision: guarantee it') that access to served content always affords pulling it as provenance-bearing data, verifiable against the author's DID independent of the node, with no operator opt-out. Today crates/scp-node/src/projection.rs serves decrypted plaintext with the signature dropped and FeedMessage carries neither signature nor provenance. These stories make every HTTP-served representation verify-before-serve, mint and serve an author ContentAttestation over the body bytes, emit provenance, and ship a consumer-side reference verifier in every SDK including a browser-capable TypeScript one. No broadcast key is ever published — see ADR-063 §Decision 3's reversal record for why an earlier design that did was wrong. Blocking: #2294 ratifies exactly one thing — the ContentAttestation as a required BroadcastContent member plus a second domain separator across five SDKs — so the two stories that MAKE that commitment carry blockedByIssues:[2294] (PBP-002, the separator and its KAT; PBP-004, the required member and its minting). Everything downstream that merely consumes the committed format is transitively blocked through blockedBy and does not restate the issue. The V2 forgery fix, the deletion of the unverified decryptor, envelope verify-before-serve, provenance emission, and the SDK provenance parameter are split out and unblocked — a live exploitable forgery is not ratifiable subject matter (ADR-063 §Ratification). Closes #2284.",
   "gates": [
     {
       "id": "gate-pbp-1",
-      "name": "Broadcast Envelope V2 \u2014 Content-Binding Signature",
+      "name": "Broadcast Envelope V2 — Content-Binding Signature",
       "priority": "P0",
       "status": "pending",
       "stories": [
         "PBP-001",
         "PBP-002",
-        "PBP-002B",
-        "PBP-003"
+        "PBP-003",
+        "PBP-004",
+        "PBP-005",
+        "PBP-006"
       ]
     },
     {
@@ -20,11 +22,11 @@
       "priority": "P0",
       "status": "pending",
       "stories": [
-        "PBP-004",
-        "PBP-005",
-        "PBP-006",
         "PBP-007",
-        "PBP-008"
+        "PBP-008",
+        "PBP-009",
+        "PBP-010",
+        "PBP-011"
       ]
     },
     {
@@ -33,20 +35,20 @@
       "priority": "P1",
       "status": "pending",
       "stories": [
-        "PBP-009",
-        "PBP-009B",
-        "PBP-010A",
-        "PBP-010B",
-        "PBP-010C",
-        "PBP-010D",
-        "PBP-011"
+        "PBP-012",
+        "PBP-013",
+        "PBP-014",
+        "PBP-015",
+        "PBP-016",
+        "PBP-017",
+        "PBP-018"
       ]
     }
   ],
   "stories": [
     {
       "id": "PBP-001",
-      "title": "Add the V2 envelope signature and the ContentAttestation preimage, with pinned KATs",
+      "title": "Add the V2 envelope signing payload and pin its known-answer vector",
       "gate": "gate-pbp-1",
       "priority": "P0",
       "severity": "critical",
@@ -58,33 +60,29 @@
         "crates/scp-runtime/tests/test_vectors.rs",
         ".docs/specs/25-test-vectors.md"
       ],
-      "description": "The BroadcastEnvelope Ed25519 signature covers exactly eight fields (version, context_id, author_did, sequence, key_epoch, timestamp, nonce, provenance_hash) and binds neither the plaintext nor the ciphertext. Because the AES-256-GCM broadcast key is symmetric and distributed to every registered subscriber per \u00a75.14.3, any key holder can keep every signed field byte-identical \u2014 including nonce, so the signature still verifies \u2014 and replace encrypted_content with a ciphertext computed under the same key, nonce, and AAD. Both the signature check and the AEAD check pass and the receiver attributes the substituted content to the author. Per \u00a75.14.5 as amended, add `content_ciphertext_hash = SHA-256(encrypted_content)` (the whole field, ciphertext || auth_tag) and `signing_key_id` to the signing payload under the new domain separator \"SCP-BROADCAST-ENVELOPE-V2:\". The ciphertext digest is chosen over a plaintext digest specifically so ADR-038's confirmation-oracle objection does not apply (the ciphertext is already public) and so pre-decryption verification is preserved (encrypted_content is a cleartext envelope field). This story changes the protocol crate only; runtime send-path wiring is PBP-002 and the unverified-decryptor deletion is PBP-003. This story also adds the `ContentAttestation` preimage builder under the separate domain separator \"SCP-CONTENT-ATTESTATION-V1:\" (\u00a718.11.13.2), because both preimages are canonical-hash constructions in the same crate and pinning them together is what makes the two KATs a single reviewable unit. Registering both in \u00a725 is the in-scope slice of the systemic fix in ADR-063 \u00a7Enforcement; the fourteen remaining \u00a79.18.2 rows are issue #2296 and are not this story.",
+      "description": "The BroadcastEnvelope Ed25519 signature covers exactly eight fields (version, context_id, author_did, sequence, key_epoch, timestamp, nonce, provenance_hash) and binds neither the plaintext nor the ciphertext. Because the AES-256-GCM broadcast key is symmetric and distributed to every registered subscriber per §5.14.3, any key holder can keep every signed field byte-identical — including nonce, so the signature still verifies — and replace encrypted_content with a ciphertext computed under the same key, nonce, and AAD. Both the signature check and the AEAD check pass and the receiver attributes the substituted content to the author. Per §5.14.5 as amended, add `content_ciphertext_hash = SHA-256(encrypted_content)` (the whole field, ciphertext || auth_tag) and `signing_key_id` to the signing payload under the new domain separator \"SCP-BROADCAST-ENVELOPE-V2:\". The ciphertext digest is chosen over a plaintext digest specifically so ADR-038's confirmation-oracle objection does not apply (the ciphertext is already public) and so pre-decryption verification is preserved (encrypted_content is a cleartext envelope field). This story changes the protocol crate only; runtime send-path wiring is PBP-003 and the unverified-decryptor deletion is PBP-006. **This story is unblocked on purpose.** Per ADR-063 §Ratification the V2 cutover is forced by correctness — V1 is proven exploitably forgeable, and dual-accept is proven a downgrade — so it is not ratifiable subject matter and must not wait on #2294. The `ContentAttestation` preimage that ships beside it in the same crate is a separate, genuinely ratifiable commitment and is PBP-002. Registering the V2 separator in §25 is the in-scope slice of the systemic fix in ADR-063 §Enforcement; the fourteen remaining §9.18.2 rows are issue #2296 and are not this story.",
       "acceptanceCriteria": [
         "`build_broadcast_signing_payload` in crates/scp-protocol/src/crypto/sender_keys/broadcast.rs uses the domain separator \"SCP-BROADCAST-ENVELOPE-V2:\" and the string \"SCP-BROADCAST-ENVELOPE-V1:\" appears nowhere in crates/ (grep -r returns 0 matches outside .docs/)",
         "`SigningPayloadFields` carries a `content_ciphertext_hash: &[u8; 32]` field and a `signing_key_id: &str` field",
-        "The canonical field order emitted by `build_broadcast_signing_payload` is exactly: U16 version, VarBytes context_id, VarBytes author_did, VarBytes signing_key_id, U64 sequence, U64 key_epoch, U64 timestamp, RawBytes nonce, Fixed32 content_ciphertext_hash, Fixed32 provenance_hash \u2014 asserted by a unit test that constructs the payload and compares against a hardcoded expected preimage",
+        "The canonical field order emitted by `build_broadcast_signing_payload` is exactly: U16 version, VarBytes context_id, VarBytes author_did, VarBytes signing_key_id, U64 sequence, U64 key_epoch, U64 timestamp, RawBytes nonce, Fixed32 content_ciphertext_hash, Fixed32 provenance_hash — asserted by a unit test that constructs the payload and compares against a hardcoded expected preimage",
         "`BroadcastEnvelope` gains a `pub signing_key_id: String` field",
         "A `compute_content_ciphertext_hash(encrypted_content: &[u8]) -> [u8; 32]` helper exists and returns SHA-256 over the entire slice including the AEAD tag; a unit test asserts the hash of a 0-byte and a 16-byte input both succeed (no length-based slicing)",
         "A test named `key_holder_cannot_substitute_content` seals an envelope, re-encrypts different plaintext under the same key, nonce and AAD, copies the original signature verbatim, and asserts `open_broadcast` returns `SenderKeyError::VerificationFailed`",
         "A test asserts that flipping a single bit of the AEAD tag inside `encrypted_content` causes `open_broadcast` to fail with `VerificationFailed` (signature stage) and not `AuthenticationFailed` (AEAD stage)",
         "A test asserts that an envelope signed with signing_key_id \"#active\" fails verification when signing_key_id is mutated to \"#agent\" with the signature unchanged",
         "A known-answer test vector for the V2 signing payload is added alongside the existing broadcast KAT vectors and pins the 32-byte digest for fixed inputs",
-        "cargo test -p scp-protocol passes",
-        "A `build_content_attestation_payload` function exists producing the \u00a718.11.13.2 canonical order: VarBytes context_id, VarBytes author_did, VarBytes signing_key_id, U64 sequence, U64 key_epoch, U64 timestamp, VarBytes path, VarBytes content_type, Fixed32 body_sha256, Fixed32 provenance_hash, under \"SCP-CONTENT-ATTESTATION-V1:\" \u2014 asserted against a hardcoded expected preimage",
-        "A test asserts absent `path` and absent `content_type` encode as zero-length VarBytes (not omitted fields), so a message with no path cannot collide with one whose path is the empty string",
-        "A known-answer test vector for the ContentAttestation preimage is added and its digest pinned in .docs/specs/25-test-vectors.md alongside the V2 envelope vector"
+        "cargo test -p scp-protocol passes"
       ],
       "actionItems": [
-        "Add `content_ciphertext_hash` and `signing_key_id` to `SigningPayloadFields` and to `build_broadcast_signing_payload`'s CanonicalField list in the \u00a75.14.5 order",
+        "Add `content_ciphertext_hash` and `signing_key_id` to `SigningPayloadFields` and to `build_broadcast_signing_payload`'s CanonicalField list in the §5.14.5 order",
         "Change the domain separator constant to \"SCP-BROADCAST-ENVELOPE-V2:\"",
         "Add `signing_key_id: String` to the `BroadcastEnvelope` struct with serde support",
         "Add `compute_content_ciphertext_hash` next to the existing `compute_provenance_hash`",
         "Update `open_broadcast` to recompute the ciphertext hash from `envelope.encrypted_content` and to pass `envelope.signing_key_id` into the payload builder",
-        "Update `seal_broadcast` documentation to state the encrypt-then-hash-then-sign ordering required by \u00a75.14.5",
-        "Delete the doc comment on the nonce field claiming the nonce alone 'binds the signature to the specific ciphertext operation' and replace it with the \u00a75.14.5 wording",
+        "Update `seal_broadcast` documentation to state the encrypt-then-hash-then-sign ordering required by §5.14.5",
+        "Delete the doc comment on the nonce field claiming the nonce alone 'binds the signature to the specific ciphertext operation' and replace it with the §5.14.5 wording",
         "Add the forgery, tag-flip, persona-swap, and KAT tests",
-        "Add `build_content_attestation_payload` beside `build_broadcast_signing_payload`",
-        "Pin both KAT digests in `.docs/specs/25-test-vectors.md` (the V2 vector's registry entry already exists; record the computed digests)"
+        "Pin the V2 KAT digest in `.docs/specs/25-test-vectors.md` §25.25 (the registry entry already exists; record the computed 32-byte hash and 64-byte signature)"
       ],
       "blockedBy": [],
       "blockedByIssues": [],
@@ -103,22 +101,72 @@
         },
         {
           "file": ".docs/adrs/ADR-063-provenance-bearing-projection.md",
-          "section": "### Decision 1 \u2014 Bind the ciphertext into the envelope signature (`V2`)"
-        },
-        {
-          "file": ".docs/specs/18-addressability-and-deployment.md",
-          "section": "#### 18.11.13.2 The verifiable form"
+          "section": "### Decision 1 — Bind the ciphertext into the envelope signature (`V2`)"
         },
         {
           "file": ".docs/specs/25-test-vectors.md",
-          "section": "## 25.25 BroadcastEnvelope V2 Signing Vectors (\u00a75.14.5, \u00a79.5.2)"
+          "section": "## 25.25 BroadcastEnvelope V2 Signing Vectors (§5.14.5, §9.5.2)"
         }
       ],
       "details": {}
     },
     {
       "id": "PBP-002",
-      "title": "Thread provenance and signing_key_id end to end, and mint the ContentAttestation on publish",
+      "title": "Add the ContentAttestation preimage and its domain separator, with a pinned known-answer vector",
+      "gate": "gate-pbp-1",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/crypto/sender_keys/broadcast.rs",
+        "crates/scp-protocol/src/crypto/canonical.rs",
+        "crates/scp-runtime/tests/test_vectors.rs",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "Adds the `ContentAttestation` canonical preimage builder under the second domain separator \"SCP-CONTENT-ATTESTATION-V1:\" (§18.11.13.2, registered in the §9.18.2 table), and pins its known-answer vector. **This story is one half of the commitment #2294 ratifies and is blocked on it.** Per ADR-063 §Ratification the one item that genuinely needs a human signature is the `ContentAttestation` — a required new `BroadcastContent` member plus a second signature format and domain separator registered across five SDKs — because a domain separator and a wire member are permanent public commitments under the no-DOA-decisions tenet. Registering the separator and pinning its KAT is the point at which that commitment becomes irreversible, so the block belongs here rather than on the downstream stories that merely consume the format. The other half — minting the attestation and making the member required — is PBP-004. The V2 envelope separator is PBP-001 and is deliberately NOT blocked: per ADR-063 §Decision 4 the two signatures protect different things on different paths and neither is redundant, so they are separable and a live exploitable forgery is not held behind a ratification.",
+      "acceptanceCriteria": [
+        "A `build_content_attestation_payload` function exists producing the §18.11.13.2 canonical order: VarBytes context_id, VarBytes author_did, VarBytes signing_key_id, U64 sequence, U64 key_epoch, U64 timestamp, VarBytes path, VarBytes content_type, Fixed32 body_sha256, Fixed32 provenance_hash, under \"SCP-CONTENT-ATTESTATION-V1:\" — asserted against a hardcoded expected preimage",
+        "A test asserts absent `path` and absent `content_type` encode as zero-length VarBytes (not omitted fields), so a message with no path cannot collide with one whose path is the empty string",
+        "A known-answer test vector for the ContentAttestation preimage is added and its digest pinned in .docs/specs/25-test-vectors.md alongside the V2 envelope vector",
+        "The §9.18.2 domain-separator registry row for \"SCP-CONTENT-ATTESTATION-V1:\" is matched by a constant in crates/scp-protocol; a test asserts the constant's bytes equal the registry string exactly",
+        "The `ContentAttestation` preimage constant is distinct from the \"SCP-BROADCAST-ENVELOPE-V2:\" constant, asserted by a test that the two separators are not equal and that a payload built under one fails verification under the other",
+        "cargo test -p scp-protocol passes"
+      ],
+      "actionItems": [
+        "Add `build_content_attestation_payload` beside `build_broadcast_signing_payload`, emitting the §18.11.13.2 canonical field order",
+        "Add the \"SCP-CONTENT-ATTESTATION-V1:\" separator constant and the registry-match test",
+        "Add the cross-separator confusion test",
+        "Add a ContentAttestation vector section to `.docs/specs/25-test-vectors.md` beside §25.25 and pin its digest"
+      ],
+      "blockedBy": [
+        "PBP-001"
+      ],
+      "blockedByIssues": [
+        2294
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/18-addressability-and-deployment.md",
+          "section": "#### 18.11.13.2 The verifiable form"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "#### 9.18.2 Domain Separators"
+        },
+        {
+          "file": ".docs/adrs/ADR-063-provenance-bearing-projection.md",
+          "section": "### Decision 3 — The verifiable form is the plaintext plus an author `ContentAttestation`; no key is ever published"
+        },
+        {
+          "file": ".docs/adrs/ADR-063-provenance-bearing-projection.md",
+          "section": "## Ratification — what needs a human signature, and why"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PBP-003",
+      "title": "Thread provenance and signing_key_id end to end on the broadcast send path",
       "gate": "gate-pbp-1",
       "priority": "P0",
       "severity": "critical",
@@ -132,18 +180,16 @@
         "crates/scp-ffi/uniffi/src/context.rs",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "The V2 signature commits to the ciphertext, so the send path must encrypt before it signs \u2014 the reverse of the V1 ordering. \u00a75.14.5's amended send path is: assign sequence, generate nonce, AES-256-GCM encrypt, hash the resulting encrypted_content, hash provenance, sign. The author must also mint the `ContentAttestation` (\u00a718.11.13.2) over the plaintext body and place it inside `BroadcastContent` before encryption. **Provenance has no caller to thread from, and that is the real work here.** Verified at HEAD: both broadcast send paths call `compute_provenance_hash(None)` with a literal None (crates/scp-runtime/src/context/messaging_helpers.rs:410 and crates/scp-runtime/src/context/broadcast_helpers.rs:399); `build_broadcast_envelope` takes no provenance parameter; `PublishBroadcastPayload` and `PublishBroadcastContentPayload` (crates/scp-runtime/src/context/actor/commands.rs:1634-1659) carry none; and `broadcast_publish` takes only (handle, author_did, payload) on all three bridges. So every production broadcast ships the absent-provenance sentinel, \u00a75.14.12's claim that broadcast retains provenance is false, and \u00a718.11.3's mandatory `provenance` member would be permanently null \u2014 which would hollow out half the guarantee. Threading it means adding the parameter to the command payloads, the supervisor dispatch, all three bridge exports, and the capability matrix notes. The SDK wrapper surface is PBP-002b. Do NOT satisfy this story by declaring broadcast provenance structurally absent.",
+      "description": "The V2 signature commits to the ciphertext, so the send path must encrypt before it signs — the reverse of the V1 ordering. §5.14.5's amended send path is: assign sequence, generate nonce, AES-256-GCM encrypt, hash the resulting encrypted_content, hash provenance, sign. **Provenance has no caller to thread from, and that is the real work here.** Verified at HEAD: both broadcast send paths call `compute_provenance_hash(None)` with a literal None (crates/scp-runtime/src/context/messaging_helpers.rs:410 and crates/scp-runtime/src/context/broadcast_helpers.rs:399); `build_broadcast_envelope` takes no provenance parameter; `PublishBroadcastPayload` and `PublishBroadcastContentPayload` (crates/scp-runtime/src/context/actor/commands.rs:1634-1659) carry none; and `broadcast_publish` takes only (handle, author_did, payload) on all three bridges. So every production broadcast ships the absent-provenance sentinel, §5.14.12's claim that broadcast retains provenance is false, and §18.11.3's mandatory `provenance` member would be permanently null — which would hollow out half the guarantee. Threading it means adding the parameter to the command payloads, the supervisor dispatch, all three bridge exports, and the capability matrix notes. The SDK wrapper surface is PBP-005. Minting the `ContentAttestation` into `BroadcastContent` is PBP-004, which is blocked on #2294; this story is the forced V2 send-path correctness work and is not. Do NOT satisfy this story by declaring broadcast provenance structurally absent.",
       "acceptanceCriteria": [
         "`build_broadcast_envelope` accepts a `provenance: Option<DataProvenance>` parameter and passes it to the envelope; `compute_provenance_hash(None)` appears zero times in crates/scp-runtime/src/context/messaging_helpers.rs and crates/scp-runtime/src/context/broadcast_helpers.rs",
         "The broadcast send path calls the AES-256-GCM encryption step before it calls `build_broadcast_signing_payload`, verified by a test that asserts the signature verifies against the ciphertext actually produced",
         "The signing_key_id passed into the envelope equals the `SigningKeyId` used for the custody sign call, asserted by a test covering both the `#active` and `#agent` personas",
         "A test publishes a broadcast message with a populated `DataProvenance` and asserts the round-tripped envelope's `provenance` field is `Some` and equal to the input",
-        "A test publishes with `None` provenance and asserts the envelope verifies against a signing payload rebuilt with `compute_provenance_hash(None)` and fails against one rebuilt with a populated provenance \u2014 the sentinel is a signing-time intermediate, not a `BroadcastEnvelope` field",
+        "A test publishes with `None` provenance and asserts the envelope verifies against a signing payload rebuilt with `compute_provenance_hash(None)` and fails against one rebuilt with a populated provenance — the sentinel is a signing-time intermediate, not a `BroadcastEnvelope` field",
         "cargo test -p scp-runtime passes",
         "`PublishBroadcastPayload` and `PublishBroadcastContentPayload` in crates/scp-runtime/src/context/actor/commands.rs each carry a `provenance: Option<DataProvenance>` field",
         "`broadcast_publish` accepts a provenance argument on all three FFI bridges (PyO3, NAPI, UniFFI); `scripts/check-bridge-symmetry.sh` passes",
-        "A `ContentAttestation` is minted over the body and embedded in `BroadcastContent` before encryption; a test asserts the round-tripped attestation verifies against the author's verifying key",
-        "A test asserts publishing fails with a typed error when no signing key is available, rather than emitting a BroadcastContent with an absent or zero attestation",
         "`.docs/standards/sdk-capability-matrix.json` notes for the broadcast publish operation reflect the provenance parameter"
       ],
       "actionItems": [
@@ -167,17 +213,71 @@
         },
         {
           "file": ".docs/adrs/ADR-063-provenance-bearing-projection.md",
-          "section": "### Decision 1 \u2014 Bind the ciphertext into the envelope signature (`V2`)"
-        },
-        {
-          "file": ".docs/specs/18-addressability-and-deployment.md",
-          "section": "#### 18.11.13.2 The verifiable form"
+          "section": "### Decision 1 — Bind the ciphertext into the envelope signature (`V2`)"
         }
       ],
       "details": {}
     },
     {
-      "id": "PBP-002B",
+      "id": "PBP-004",
+      "title": "Mint the ContentAttestation at publish and make it a required BroadcastContent member",
+      "gate": "gate-pbp-1",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/broadcast_content.rs",
+        "crates/scp-runtime/src/context/messaging_helpers.rs",
+        "crates/scp-runtime/src/context/broadcast_helpers.rs"
+      ],
+      "description": "The author mints the `ContentAttestation` (§18.11.13.2) over the plaintext body and places it inside `BroadcastContent` before encryption, and `attestation` becomes a **required** member so a payload lacking it fails deserialization and there is no unattested value anywhere in the system to serve (ADR-063 §Enforcement item 4). **This story is the other half of the commitment #2294 ratifies and is blocked on it.** Per ADR-063 §Ratification the required new member on `BroadcastContent` is the permanent public commitment under the no-DOA-decisions tenet; once it ships, the inner payload format is committed and the ratification is a formality. It is a break to the inner payload format only — the attestation lives inside the AEAD ciphertext, so relays see nothing new and the `BroadcastEnvelope` wire format is untouched (§Non-goals). Verifying it on the serving path is PBP-009; the reference verifiers are gate-pbp-3. No broadcast key is ever published — see §Decision 3's reversal record.",
+      "acceptanceCriteria": [
+        "A `ContentAttestation` is minted over the body and embedded in `BroadcastContent` before encryption; a test asserts the round-tripped attestation verifies against the author's verifying key",
+        "A test asserts publishing fails with a typed error when no signing key is available, rather than emitting a BroadcastContent with an absent or zero attestation",
+        "`BroadcastContent` carries an `attestation` member that is not `Option`; `deserialize_broadcast_content` returns an error for a payload whose `attestation` member is absent, asserted by a test over a serialized payload with the field removed",
+        "A test asserts the minted attestation's preimage is the `build_content_attestation_payload` output for the same message — the same bytes the PBP-002 known-answer vector pins",
+        "A test asserts the attestation's `body_sha256` equals SHA-256 of the plaintext body actually encrypted, not of any re-serialization",
+        "cargo test -p scp-protocol and cargo test -p scp-runtime pass"
+      ],
+      "actionItems": [
+        "Add the required `attestation` member to `BroadcastContent`",
+        "Mint the attestation over the body in both broadcast send paths before encryption",
+        "Fail closed with a typed error when no signing key is available",
+        "Add the round-trip, preimage-agreement, body-hash, and missing-member tests"
+      ],
+      "blockedBy": [
+        "PBP-002",
+        "PBP-003"
+      ],
+      "blockedByIssues": [
+        2294
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/18-addressability-and-deployment.md",
+          "section": "#### 18.11.13.2 The verifiable form"
+        },
+        {
+          "file": ".docs/specs/18-addressability-and-deployment.md",
+          "section": "### 18.11.9 Structured Broadcast Content"
+        },
+        {
+          "file": ".docs/adrs/ADR-063-provenance-bearing-projection.md",
+          "section": "### Decision 3 — The verifiable form is the plaintext plus an author `ContentAttestation`; no key is ever published"
+        },
+        {
+          "file": ".docs/adrs/ADR-063-provenance-bearing-projection.md",
+          "section": "### Decision 4 — Why the attestation and the `V2` envelope signature are both required, and neither is redundant"
+        },
+        {
+          "file": ".docs/adrs/ADR-063-provenance-bearing-projection.md",
+          "section": "## Ratification — what needs a human signature, and why"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PBP-005",
       "title": "Expose the broadcast provenance parameter in all four language SDKs",
       "gate": "gate-pbp-1",
       "priority": "P1",
@@ -190,7 +290,7 @@
         "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/Context.kt",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "Completes the integration checklist for PBP-002: the FFI bridges gain a provenance parameter on broadcast publish, so each language SDK wrapper needs it too or the capability is half-done at the wrapper layer. Per the agent-first API design tenet the parameter must have an identical name and shape across all four \u2014 a flat named field, not a builder. Provenance is optional at the API surface (\u00a724 governs when an author populates it), but the parameter must exist so that an author who has provenance can attach it; a wrapper that silently drops it reproduces the hardcoded-None defect one layer up.",
+      "description": "Completes the integration checklist for PBP-003: the FFI bridges gain a provenance parameter on broadcast publish, so each language SDK wrapper needs it too or the capability is half-done at the wrapper layer. Per the agent-first API design tenet the parameter must have an identical name and shape across all four — a flat named field, not a builder. Provenance is optional at the API surface (§24 governs when an author populates it), but the parameter must exist so that an author who has provenance can attach it; a wrapper that silently drops it reproduces the hardcoded-None defect one layer up.",
       "acceptanceCriteria": [
         "Each of the four SDKs accepts an optional provenance argument on the broadcast publish call, with the same parameter name and the same flat named-field shape",
         "A per-SDK test publishes with populated provenance and asserts the value survives to the projected feed response's `provenance` member",
@@ -204,7 +304,7 @@
         "Add the populated and absent provenance tests per SDK"
       ],
       "blockedBy": [
-        "PBP-002"
+        "PBP-003"
       ],
       "blockedByIssues": [],
       "sources": [
@@ -224,7 +324,7 @@
       "details": {}
     },
     {
-      "id": "PBP-003",
+      "id": "PBP-006",
       "title": "Delete open_broadcast_trusted and open_broadcast_content; wire BroadcastReplayDetector",
       "gate": "gate-pbp-1",
       "priority": "P0",
@@ -238,7 +338,7 @@
         "crates/scp-testing/tests/integration/attacks.rs",
         "crates/scp-testing/tests/integration/broadcast.rs"
       ],
-      "description": "`open_broadcast` \u2014 the only function that verifies the envelope signature \u2014 has zero production callers; its three callers are unit tests. All four production decryption sites call `open_broadcast_trusted`, whose doc comment says peer-to-peer consumers MUST use `open_broadcast` while nothing does. `open_broadcast_content` has zero callers of any kind. `BroadcastReplayDetector` likewise has zero production callers even though \u00a75.14.5's receive path mandates the sequence replay check. Per ADR-063 \u00a7Decision 2 the fix is deletion, not a lint or a gate: removing the function makes unverified decryption unnameable, so the compiler enforces the invariant with zero ongoing gate surface. This mirrors ADR-062 \u00a7Decision 1, which deleted the `= InMemoryDhtClient` default type parameter so that no silent in-memory DHT default is expressible. Do NOT add a check-script as a substitute for the deletion \u2014 that is the non-convergent-enforcement anti-pattern CLAUDE.md forbids. Rewriting the projection call sites is PBP-004; this story deletes the API and updates the protocol crate's own tests.",
+      "description": "`open_broadcast` — the only function that verifies the envelope signature — has zero production callers; its three callers are unit tests. All four production decryption sites call `open_broadcast_trusted`, whose doc comment says peer-to-peer consumers MUST use `open_broadcast` while nothing does. `open_broadcast_content` has zero callers of any kind. `BroadcastReplayDetector` likewise has zero production callers even though §5.14.5's receive path mandates the sequence replay check. Per ADR-063 §Decision 2 the fix is deletion, not a lint or a gate: removing the function makes unverified decryption unnameable, so the compiler enforces the invariant with zero ongoing gate surface. This mirrors ADR-062 §Decision 1, which deleted the `= InMemoryDhtClient` default type parameter so that no silent in-memory DHT default is expressible. Do NOT add a check-script as a substitute for the deletion — that is the non-convergent-enforcement anti-pattern CLAUDE.md forbids. Rewriting the projection call sites is PBP-007; this story deletes the API and updates the protocol crate's own tests.",
       "acceptanceCriteria": [
         "`grep -rn 'open_broadcast_trusted' crates/ bindings/` returns 0 matches",
         "`grep -rn 'open_broadcast_content' crates/ bindings/` returns 0 matches",
@@ -265,7 +365,7 @@
         },
         {
           "file": ".docs/adrs/ADR-063-provenance-bearing-projection.md",
-          "section": "### Decision 2 \u2014 Delete `open_broadcast_trusted`; make unverified decryption unnameable"
+          "section": "### Decision 2 — Delete `open_broadcast_trusted`; make unverified decryption unnameable"
         },
         {
           "file": ".docs/adrs/ADR-063-provenance-bearing-projection.md",
@@ -275,7 +375,7 @@
       "details": {}
     },
     {
-      "id": "PBP-004",
+      "id": "PBP-007",
       "title": "Resolve author keys and verify before decrypt on all projection paths",
       "gate": "gate-pbp-2",
       "priority": "P0",
@@ -285,7 +385,7 @@
         "crates/scp-node/src/projection.rs",
         "crates/scp-node/src/lib.rs"
       ],
-      "description": "The feed (crates/scp-node/src/projection.rs:1474), per-message (:1934), and site (:2310) handlers, plus commit_deploy (crates/scp-node/src/lib.rs:1258), all decrypt via the deleted `open_broadcast_trusted`. Per \u00a718.11.5 as amended, each must resolve the author's DID document, select the verification method named by the envelope's signing_key_id, verify the V2 signature, and only then decrypt. The projection node holds every epoch broadcast key for every context it projects, which is precisely the capability that enables the PBP-001 forgery, so 'the caller is trusted because it holds the key' is exactly backwards and there is no trusted-caller exemption. Resolved verification keys are cached per (author DID, key ID) with the same 60-second TTL the projection already uses for validated UCANs. Failure handling is asymmetric and deliberate: signature failure returns the same 404 body as an unknown blob to avoid a verification oracle, while DID resolution failure returns 503 RESOLUTION_UNAVAILABLE, because reporting a transient DHT partition as 404 would let an attacker who can partition resolution silently erase content. Depends on SHB-008 (`.docs/prds/self-host-binary.json`), which hoists the document-verification-method extraction into scp-identity so scp-node can use it \u2014 without that, this story and SHB-008 would build two DID-resolution paths in the same crate.",
+      "description": "The feed (crates/scp-node/src/projection.rs:1474), per-message (:1934), and site (:2310) handlers, plus commit_deploy (crates/scp-node/src/lib.rs:1258), all decrypt via the deleted `open_broadcast_trusted`. Per §18.11.5 as amended, each must resolve the author's DID document, select the verification method named by the envelope's signing_key_id, verify the V2 signature, and only then decrypt. The projection node holds every epoch broadcast key for every context it projects, which is precisely the capability that enables the PBP-001 forgery, so 'the caller is trusted because it holds the key' is exactly backwards and there is no trusted-caller exemption. Resolved verification keys are cached per (author DID, key ID) with the same 60-second TTL the projection already uses for validated UCANs. Failure handling is asymmetric and deliberate: signature failure returns the same 404 body as an unknown blob to avoid a verification oracle, while DID resolution failure returns 503 RESOLUTION_UNAVAILABLE, because reporting a transient DHT partition as 404 would let an attacker who can partition resolution silently erase content. Depends on SHB-008 (`.docs/prds/self-host-binary.json`), which hoists the document-verification-method extraction into scp-identity so scp-node can use it — without that, this story and SHB-008 would build two DID-resolution paths in the same crate. This story covers the **envelope** signature only — resolve, verify V2, then decrypt. Verifying the `ContentAttestation` against the decrypted body (§18.11.5 step 8) is PBP-009, which is transitively blocked on #2294; keeping the two apart is what lets the forced verify-before-serve fix proceed immediately per ADR-063 §Ratification.",
       "acceptanceCriteria": [
         "All four call sites call `open_broadcast` (or `open_broadcast_content_verified`) with a resolved verifying key; `grep -c 'open_broadcast_trusted' crates/scp-node/src/` returns 0",
         "A `verification_key_cache` keyed by (author_did, signing_key_id) with a 60-second TTL exists in the projection state and is consulted before DID resolution",
@@ -294,19 +394,16 @@
         "A test serves the same tampered envelope through the site handler and asserts a 404 with `Cache-Control: no-store`",
         "A test with a non-resolving author DID asserts the per-message handler returns 503 with code `RESOLUTION_UNAVAILABLE`, not 404",
         "A test asserts `commit_deploy` rejects a deploy containing an envelope whose signature does not verify",
-        "cargo test -p scp-node passes",
-        "The serving path verifies the `ContentAttestation` against the deserialized body after decryption (\u00a718.11.5 step 8); a test with a valid envelope but a body whose attestation does not verify asserts the item is served by no endpoint",
-        "A test asserts a `BroadcastContent` with no `attestation` member fails deserialization and is served by no endpoint"
+        "cargo test -p scp-node passes"
       ],
       "actionItems": [
         "Add a DID-resolution + verification-method-selection helper to the projection state, backed by a TTL cache",
         "Rewrite the four decryption sites to verify before decrypting",
         "Add the RESOLUTION_UNAVAILABLE 503 error variant and its JSON body",
-        "Add the tamper, oracle-parity, resolution-failure, and commit_deploy tests",
-        "Verify the ContentAttestation after BroadcastContent deserialization, before any response is built"
+        "Add the tamper, oracle-parity, resolution-failure, and commit_deploy tests"
       ],
       "blockedBy": [
-        "PBP-003",
+        "PBP-006",
         "SHB-008"
       ],
       "blockedByIssues": [],
@@ -321,17 +418,13 @@
         },
         {
           "file": ".docs/adrs/ADR-063-provenance-bearing-projection.md",
-          "section": "### Decision 0 \u2014 The guarantee, stated normatively"
-        },
-        {
-          "file": ".docs/specs/18-addressability-and-deployment.md",
-          "section": "#### 18.11.13.2 The verifiable form"
+          "section": "### Decision 0 — The guarantee, stated normatively"
         }
       ],
       "details": {}
     },
     {
-      "id": "PBP-005",
+      "id": "PBP-008",
       "title": "Emit provenance and verifiable-form pointers on every projection response",
       "gate": "gate-pbp-2",
       "priority": "P0",
@@ -340,7 +433,7 @@
       "files": [
         "crates/scp-node/src/projection.rs"
       ],
-      "description": "`FeedMessage` (crates/scp-node/src/projection.rs:1388-1405) carries id, context_id, author_did, sequence, timestamp, key_epoch, published_at and base64 content \u2014 and no provenance and no pointer to a verifiable form \u2014 though BroadcastEnvelope carries provenance. Per \u00a718.11.3 and \u00a718.11.4 as amended, every message object must carry `provenance` (the DataProvenance as JSON, or an explicit null \u2014 never an omitted key, because a missing key is indistinguishable from a serializer that dropped it) and `verifiable_form` (the path to the attestation document), plus `signing_key_id`. Per \u00a718.11.13.3 every plain-path response \u2014 JSON and raw-body site responses alike \u2014 must carry the two Link headers. The envelope `signature` is deliberately NOT emitted next to plaintext: the V2 signature commits to SHA-256(encrypted_content), not to the plaintext, so a signature placed beside base64 plaintext could not be checked against it and would invite a consumer to believe they had verified something. Serving the endpoints themselves is PBP-006.",
+      "description": "`FeedMessage` (crates/scp-node/src/projection.rs:1388-1405) carries id, context_id, author_did, sequence, timestamp, key_epoch, published_at and base64 content — and no provenance and no pointer to a verifiable form — though BroadcastEnvelope carries provenance. Per §18.11.3 and §18.11.4 as amended, every message object must carry `provenance` (the DataProvenance as JSON, or an explicit null — never an omitted key, because a missing key is indistinguishable from a serializer that dropped it) and `verifiable_form` (the path to the attestation document), plus `signing_key_id`. Per §18.11.13.3 every plain-path response — JSON and raw-body site responses alike — must carry the two Link headers. The envelope `signature` is deliberately NOT emitted next to plaintext: the V2 signature commits to SHA-256(encrypted_content), not to the plaintext, so a signature placed beside base64 plaintext could not be checked against it and would invite a consumer to believe they had verified something. Serving the attestation endpoint itself is PBP-009.",
       "acceptanceCriteria": [
         "`FeedMessage` has `provenance: Option<DataProvenance>` serialized with an explicit null (no `skip_serializing_if`) and `verifiable_form: String` and `signing_key_id: String`",
         "`FeedMessage` has no `signature` field",
@@ -356,7 +449,7 @@
         "Add the null-provenance, round-trip, and Link-header tests"
       ],
       "blockedBy": [
-        "PBP-004"
+        "PBP-007"
       ],
       "blockedByIssues": [],
       "sources": [
@@ -376,8 +469,8 @@
       "details": {}
     },
     {
-      "id": "PBP-006",
-      "title": "Serve the ContentAttestation document endpoint",
+      "id": "PBP-009",
+      "title": "Serve the ContentAttestation document endpoint and verify the attestation before responding",
       "gate": "gate-pbp-2",
       "priority": "P0",
       "severity": "critical",
@@ -386,11 +479,13 @@
         "crates/scp-node/src/projection.rs",
         "crates/scp-node/src/http.rs"
       ],
-      "description": "Implements the single verifiable-form endpoint of \u00a718.11.13.2: `GET /.well-known/scp/attest/<blob_id_hex>` returning the attestation document under media type `application/vnd.scp.content-attestation+json`. **No key endpoint exists and no key is ever served** \u2014 an earlier design served the sealed envelope plus the epoch broadcast key, and ADR-063 \u00a7Decision 3's reversal record enumerates what that would have leaked (superseded deploys, aged-out ciphertext, blobs on relays this node does not project, everything the untrusted relay stores for that routing_id, the permanence of the \u00a718.11.5 governance-ban epoch purge, and \u00a75.14.8 per-author blocking). Do not reintroduce a key endpoint under any name. The endpoint is mounted at the `/.well-known/scp/` origin root and under the canonical `/scp/broadcast/<routing_id>/` prefix. Per \u00a718.11.8 the projection router must include it with no constructor, feature, or configuration that composes a router serving content without it \u2014 that is the router-layer realization of SCP-PROVSERVE-9001. Access control is PBP-007.",
+      "description": "Implements the single verifiable-form endpoint of §18.11.13.2: `GET /.well-known/scp/attest/<blob_id_hex>` returning the attestation document under media type `application/vnd.scp.content-attestation+json`. **No key endpoint exists and no key is ever served** — an earlier design served the sealed envelope plus the epoch broadcast key, and ADR-063 §Decision 3's reversal record enumerates what that would have leaked (superseded deploys, aged-out ciphertext, blobs on relays this node does not project, everything the untrusted relay stores for that routing_id, the permanence of the §18.11.5 governance-ban epoch purge, and §5.14.8 per-author blocking). Do not reintroduce a key endpoint under any name. The endpoint is mounted at the `/.well-known/scp/` origin root and under the canonical `/scp/broadcast/<routing_id>/` prefix. Per §18.11.8 the projection router must include it with no constructor, feature, or configuration that composes a router serving content without it — that is the router-layer realization of SCP-PROVSERVE-9001. Access control is PBP-010. This story also performs the §18.11.5 step 8 attestation check on the serving path, split out of PBP-007 so the forced envelope-verification fix is not held behind #2294; it is transitively blocked through PBP-004.",
       "acceptanceCriteria": [
+        "The serving path verifies the `ContentAttestation` against the deserialized body after decryption (§18.11.5 step 8); a test with a valid envelope but a body whose attestation does not verify asserts the item is served by no endpoint",
+        "A test asserts a `BroadcastContent` with no `attestation` member fails deserialization and is served by no endpoint",
         "`GET /.well-known/scp/attest/<blob_id_hex>` returns 200 with `Content-Type: application/vnd.scp.content-attestation+json` and a body containing author_did, signing_key_id, context_id, sequence, key_epoch, timestamp, path, content_type, body_sha256, provenance, and attestation",
         "A test asserts `SHA-256` of the body served on the plain path equals the `body_sha256` in the attestation document for the same blob_id",
-        "A test asserts the attestation document verifies against the author's verifying key using the \u00a718.11.13.2 preimage, using only the document and the key \u2014 no node state",
+        "A test asserts the attestation document verifies against the author's verifying key using the §18.11.13.2 preimage, using only the document and the key — no node state",
         "`grep -rn 'broadcast-key\\|/key/' crates/scp-node/src/projection.rs` returns 0 matches for any key-serving endpoint or media type",
         "The endpoint is also reachable under `/scp/broadcast/<routing_id_hex>/`, asserted by a test",
         "`broadcast_projection_router()` mounts the endpoint at both addresses unconditionally; a test enumerates the public constructors of the router and asserts every one routes the attestation path",
@@ -400,13 +495,15 @@
         "cargo test -p scp-node passes"
       ],
       "actionItems": [
+        "Verify the ContentAttestation after BroadcastContent deserialization, before any response is built",
         "Add the attestation handler and register the media type",
         "Mount it at the /.well-known/scp/ origin root and under the canonical projection prefix inside `broadcast_projection_router()`, with no conditional path",
-        "Apply the \u00a718.11.13.5 cache headers and conditional-GET handling",
+        "Apply the §18.11.13.5 cache headers and conditional-GET handling",
         "Add the body-hash agreement, standalone-verification, no-key-endpoint, dual-mount, constructor-enumeration, cache, purge-parity, and 404-parity tests"
       ],
       "blockedBy": [
-        "PBP-004"
+        "PBP-004",
+        "PBP-007"
       ],
       "blockedByIssues": [],
       "sources": [
@@ -421,12 +518,16 @@
         {
           "file": ".docs/specs/18-addressability-and-deployment.md",
           "section": "### 18.11.8 SDK Surface"
+        },
+        {
+          "file": ".docs/adrs/ADR-063-provenance-bearing-projection.md",
+          "section": "### Decision 3 — The verifiable form is the plaintext plus an author `ContentAttestation`; no key is ever published"
         }
       ],
       "details": {}
     },
     {
-      "id": "PBP-007",
+      "id": "PBP-010",
       "title": "Enforce access-control parity on the attestation endpoint and propagate per-author blocks",
       "gate": "gate-pbp-2",
       "priority": "P0",
@@ -435,7 +536,7 @@
       "files": [
         "crates/scp-node/src/projection.rs"
       ],
-      "description": "Per \u00a718.11.13.4 the attestation document is served under exactly the same authorization as the content it attests \u2014 never more, never less. Public rules serve it unauthenticated; gated rules require the same messages:read UCAN as the content endpoints. Because no key is disclosed, the authorization decision grants nothing beyond the content itself, so there is no broader scope to reason about. This story also closes a **pre-existing** authorization gap that the provenance guarantee did not create but would be incoherent to leave standing: a per-author block (\u00a75.14.8) advances the key epoch and denies the blocked subscriber the new key natively, but a blocked subscriber holding a still-valid unrevoked messages:read UCAN currently passes the projection auth check and reads post-block plaintext. \u00a718.11.6 as amended requires per-author blocks to propagate to the projection denial set via the same path governance bans already use (propagate_ban_keys).",
+      "description": "Per §18.11.13.4 the attestation document is served under exactly the same authorization as the content it attests — never more, never less. Public rules serve it unauthenticated; gated rules require the same messages:read UCAN as the content endpoints. Because no key is disclosed, the authorization decision grants nothing beyond the content itself, so there is no broader scope to reason about. This story also closes a **pre-existing** authorization gap that the provenance guarantee did not create but would be incoherent to leave standing: a per-author block (§5.14.8) advances the key epoch and denies the blocked subscriber the new key natively, but a blocked subscriber holding a still-valid unrevoked messages:read UCAN currently passes the projection auth check and reads post-block plaintext. §18.11.6 as amended requires per-author blocks to propagate to the projection denial set via the same path governance bans already use (propagate_ban_keys).",
       "acceptanceCriteria": [
         "A test asserts that on a Gated context `/.well-known/scp/attest/<blob_id>` returns 401 with code `UNAUTHORIZED` when no Authorization header is present",
         "A test asserts the endpoint returns 200 on a Gated context with a valid messages:read UCAN",
@@ -451,11 +552,11 @@
         "Apply `effective_projection_rule` and `check_projection_auth` to the attestation endpoint before any storage read",
         "Add the per-context denial set and `propagate_author_block`",
         "Check the denial set on all four serving paths before evaluating UCAN validity",
-        "Apply the \u00a718.11.13.5 private cache headers on gated attestation responses",
+        "Apply the §18.11.13.5 private cache headers on gated attestation responses",
         "Add the authorization-parity, per-author-override, cache-variant, and denial-set tests"
       ],
       "blockedBy": [
-        "PBP-006"
+        "PBP-009"
       ],
       "blockedByIssues": [],
       "sources": [
@@ -479,7 +580,7 @@
       "details": {}
     },
     {
-      "id": "PBP-008",
+      "id": "PBP-011",
       "title": "Remove the legacy raw-payload arm; BroadcastContent becomes the only inner format",
       "gate": "gate-pbp-2",
       "priority": "P1",
@@ -489,10 +590,9 @@
         "crates/scp-protocol/src/context/broadcast_content.rs",
         "crates/scp-node/src/projection.rs"
       ],
-      "description": "\u00a718.11.9 as amended removes the legacy raw-bytes payload arm: a payload without BROADCAST_CONTENT_MAGIC carries no ContentMetadata and no ContentAttestation, so it can name neither its own path and content type nor its author, and cannot be served in the verifiable form \u00a718.11.13 requires of every representation. Under SCP-PROVSERVE-9002 the correct behaviour is to fail closed rather than serve it through a carve-out, so the version-detection fallback is deleted and BroadcastContent becomes the only inner payload format. Note that no path-reservation rule is needed: an earlier design mounted the provenance surface at /.scp/ and required ContentPath to reject that prefix, but \u00a718.11.13.2 now uses /.well-known/scp/, which RFC 8615 already reserves.",
+      "description": "§18.11.9 as amended removes the legacy raw-bytes payload arm: a payload without BROADCAST_CONTENT_MAGIC carries no ContentMetadata and no ContentAttestation, so it can name neither its own path and content type nor its author, and cannot be served in the verifiable form §18.11.13 requires of every representation. The required-member enforcement itself is PBP-004. Under SCP-PROVSERVE-9002 the correct behaviour is to fail closed rather than serve it through a carve-out, so the version-detection fallback is deleted and BroadcastContent becomes the only inner payload format. Note that no path-reservation rule is needed: an earlier design mounted the provenance surface at /.scp/ and required ContentPath to reject that prefix, but §18.11.13.2 now uses /.well-known/scp/, which RFC 8615 already reserves.",
       "acceptanceCriteria": [
         "`deserialize_broadcast_content` returns an error for a payload lacking BROADCAST_CONTENT_MAGIC; no code path treats a non-matching payload as raw bytes",
-        "`deserialize_broadcast_content` returns an error for a payload whose `attestation` member is absent",
         "A test asserts a legacy raw payload is omitted from the feed response rather than served",
         "A test asserts a legacy raw payload returns 404 from the per-message endpoint and 404 from the site endpoint",
         "`grep -rn 'legacy' crates/scp-protocol/src/context/broadcast_content.rs` returns no match describing a raw-bytes fallback path",
@@ -500,11 +600,10 @@
       ],
       "actionItems": [
         "Delete the raw-bytes fallback branch from the version-detection logic",
-        "Make `attestation` a required member so a payload lacking it fails deserialization",
-        "Add the legacy-omission, legacy-404, and missing-attestation tests"
+        "Add the legacy-omission and legacy-404 tests"
       ],
       "blockedBy": [
-        "PBP-006"
+        "PBP-009"
       ],
       "blockedByIssues": [],
       "sources": [
@@ -514,13 +613,13 @@
         },
         {
           "file": ".docs/adrs/ADR-063-provenance-bearing-projection.md",
-          "section": "### Decision 5 \u2014 Legacy raw-payload broadcast content is removed"
+          "section": "### Decision 5 — Legacy raw-payload broadcast content is removed"
         }
       ],
       "details": {}
     },
     {
-      "id": "PBP-009",
+      "id": "PBP-012",
       "title": "Implement the consumer-side reference verifier in the Rust core",
       "gate": "gate-pbp-3",
       "priority": "P1",
@@ -531,15 +630,15 @@
         "crates/scp-runtime/src/lib.rs",
         "crates/scp-core/src/lib.rs"
       ],
-      "description": "\u00a718.11.13.6 requires every SDK to expose a reference verifier, because a guarantee whose check nobody can afford to perform is a guarantee in name only. Implement `verify_projected_content(url)` per \u00a718.11.8: fetch the plain body and the attestation document, resolve the author DID and the verification method named by signing_key_id, confirm SHA-256(body) equals body_sha256, verify the ContentAttestation, and return the body with the author DID, path, content type, and DataProvenance. **All six steps of \u00a718.11.13.2, including step 4** \u2014 the byte-for-byte body comparison is the step that catches a node serving a verifiable form and a human form that differ, so a verifier omitting it does not verify the thing the guarantee is about. It is a pure consumer-side operation requiring no node, no broadcast-context membership, no key material, and no trust in the serving host. FFI bridge exports are PBP-009B; SDK wrappers are PBP-010A..D.",
+      "description": "§18.11.13.6 requires every SDK to expose a reference verifier, because a guarantee whose check nobody can afford to perform is a guarantee in name only. Implement `verify_projected_content(url)` per §18.11.8: fetch the plain body and the attestation document, resolve the author DID and the verification method named by signing_key_id, confirm SHA-256(body) equals body_sha256, verify the ContentAttestation, and return the body with the author DID, path, content type, and DataProvenance. **All six steps of §18.11.13.2, including step 4** — the byte-for-byte body comparison is the step that catches a node serving a verifiable form and a human form that differ, so a verifier omitting it does not verify the thing the guarantee is about. It is a pure consumer-side operation requiring no node, no broadcast-context membership, no key material, and no trust in the serving host. FFI bridge exports are PBP-013; SDK wrappers are PBP-014..PBP-017. It is transitively blocked on #2294 through PBP-004, which makes the `ContentAttestation` a required member — the commitment this verifier consumes. It carries no `blockedByIssues` of its own: per the PRD standard a transitively-covered dependency is not restated.",
       "acceptanceCriteria": [
         "`verify_projected_content` exists in crates/scp-runtime and is re-exported from crates/scp-core/src/lib.rs",
         "It returns `VerifiedContent { body, author_did, provenance, content_type, path }` on success",
         "It performs the step-4 body comparison: a test in which the plain path serves bytes differing from the attested `body_sha256` returns a distinct `BodyMismatch` error and never returns content",
         "It returns a distinct typed error variant for each of: fetch failure, DID resolution failure, missing verification method, body-hash mismatch, attestation verification failure, and malformed attestation document",
         "A test asserts a tampered attestation produces the verification-failure variant and never returns content",
-        "A test asserts the verifier succeeds using only the two HTTP responses and a DID resolution \u2014 the test supplies no key material and no node handle",
-        "The HTTP client and DID resolver are injected as parameters, not constructed internally and not read from any global \u2014 asserted by the function signature taking both",
+        "A test asserts the verifier succeeds using only the two HTTP responses and a DID resolution — the test supplies no key material and no node handle",
+        "The HTTP client and DID resolver are injected as parameters, not constructed internally and not read from any global — asserted by the function signature taking both",
         "cargo test -p scp-runtime passes"
       ],
       "actionItems": [
@@ -548,11 +647,9 @@
         "Add the body-mismatch, tampered-attestation, and node-independence tests"
       ],
       "blockedBy": [
-        "PBP-006"
+        "PBP-009"
       ],
-      "blockedByIssues": [
-        2294
-      ],
+      "blockedByIssues": [],
       "sources": [
         {
           "file": ".docs/specs/18-addressability-and-deployment.md",
@@ -570,7 +667,7 @@
       "details": {}
     },
     {
-      "id": "PBP-009B",
+      "id": "PBP-013",
       "title": "Export the reference verifier from all three FFI bridges",
       "gate": "gate-pbp-3",
       "priority": "P1",
@@ -585,12 +682,12 @@
         "crates/scp-ffi/uniffi/src/lib.rs",
         "scripts/bridge-aliases.json"
       ],
-      "description": "Exports PBP-009's `verify_projected_content` from the PyO3, NAPI, and UniFFI bridges so the language SDK wrappers (PBP-010A..D) have something to call. Per the ffi-export-allowlist README a new tri-bridge export must be registered as a parity operation in scripts/bridge-aliases.json \u2014 that is an enforcement file, and this modification is the legitimate kind (registering a NEW operation, expanding coverage), but it must be called out explicitly in the PR body rather than presented as a mechanical consequence. Every typed error variant from PBP-009 must map to a distinct FFI error code, identical across the three bridges.",
+      "description": "Exports PBP-012's `verify_projected_content` from the PyO3, NAPI, and UniFFI bridges so the language SDK wrappers (PBP-014..PBP-017) have something to call. Per the ffi-export-allowlist README a new tri-bridge export must be registered as a parity operation in scripts/bridge-aliases.json — that is an enforcement file, and this modification is the legitimate kind (registering a NEW operation, expanding coverage), but it must be called out explicitly in the PR body rather than presented as a mechanical consequence. Every typed error variant from PBP-012 must map to a distinct FFI error code, identical across the three bridges.",
       "acceptanceCriteria": [
         "`verify_projected_content` is exported from crates/scp-ffi/src, crates/scp-ffi/napi/src, and crates/scp-ffi/uniffi/src",
         "A parity operation entry for it exists in scripts/bridge-aliases.json",
         "`scripts/check-bridge-symmetry.sh` passes",
-        "Each of PBP-009's typed error variants maps to a distinct error code, and the code for a given variant is byte-identical across all three bridges \u2014 asserted by a test enumerating the variants per bridge",
+        "Each of PBP-012's typed error variants maps to a distinct error code, and the code for a given variant is byte-identical across all three bridges — asserted by a test enumerating the variants per bridge",
         "cargo test --workspace passes with DYLD_LIBRARY_PATH set per CLAUDE.md"
       ],
       "actionItems": [
@@ -599,11 +696,9 @@
         "Add the cross-bridge error-code parity test"
       ],
       "blockedBy": [
-        "PBP-009"
+        "PBP-012"
       ],
-      "blockedByIssues": [
-        2294
-      ],
+      "blockedByIssues": [],
       "sources": [
         {
           "file": ".docs/specs/18-addressability-and-deployment.md",
@@ -617,7 +712,7 @@
       "details": {}
     },
     {
-      "id": "PBP-010A",
+      "id": "PBP-014",
       "title": "Wrap the reference verifier in the Python SDK",
       "gate": "gate-pbp-3",
       "priority": "P1",
@@ -628,10 +723,10 @@
         "bindings/python/scp_sdk/__init__.py",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "Completes the integration checklist for PBP-009B in the Python SDK: an FFI export without a language wrapper is half-done. \u00a718.11.13.6 names Rust, Python, TypeScript, Swift and Kotlin explicitly. Per the agent-first API design tenet the wrapper shape must be identical across all five \u2014 one canonical pattern, a flat named-field result, typed errors, no builders. The verifier is a pure consumer-side operation with no node dependency, so unlike the server surfaces it carries no platform restriction.",
+      "description": "Completes the integration checklist for PBP-013 in the Python SDK: an FFI export without a language wrapper is half-done. §18.11.13.6 names Rust, Python, TypeScript, Swift and Kotlin explicitly. Per the agent-first API design tenet the wrapper shape must be identical across all five — one canonical pattern, a flat named-field result, typed errors, no builders. The verifier is a pure consumer-side operation with no node dependency, so unlike the server surfaces it carries no platform restriction.",
       "acceptanceCriteria": [
         "The Python SDK exposes a verifier entry point returning the same five-field result shape as the Rust `VerifiedContent` (body, author_did, provenance, content_type, path)",
-        "Every typed error variant from PBP-009 maps to a distinct Python error whose code matches the code used by the other SDKs for the same variant, asserted by a test enumerating the variants",
+        "Every typed error variant from PBP-012 maps to a distinct Python error whose code matches the code used by the other SDKs for the same variant, asserted by a test enumerating the variants",
         "A test verifies a served item end to end and asserts the returned body equals the plain-path body byte-for-byte",
         "A test asserts a tampered body is rejected with the body-mismatch error and no content is returned",
         "`.docs/standards/sdk-capability-matrix.json` records the verifier operation as available for python",
@@ -645,11 +740,9 @@
         "Add the end-to-end and tamper-rejection tests"
       ],
       "blockedBy": [
-        "PBP-009B"
+        "PBP-013"
       ],
-      "blockedByIssues": [
-        2294
-      ],
+      "blockedByIssues": [],
       "sources": [
         {
           "file": ".docs/specs/18-addressability-and-deployment.md",
@@ -663,7 +756,7 @@
       "details": {}
     },
     {
-      "id": "PBP-010B",
+      "id": "PBP-015",
       "title": "Wrap the reference verifier in the TypeScript SDK",
       "gate": "gate-pbp-3",
       "priority": "P1",
@@ -674,10 +767,10 @@
         "bindings/typescript/src/index.ts",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "Completes the integration checklist for PBP-009B in the TypeScript SDK: an FFI export without a language wrapper is half-done. \u00a718.11.13.6 names Rust, Python, TypeScript, Swift and Kotlin explicitly. Per the agent-first API design tenet the wrapper shape must be identical across all five \u2014 one canonical pattern, a flat named-field result, typed errors, no builders. The verifier is a pure consumer-side operation with no node dependency, so unlike the server surfaces it carries no platform restriction. \u00a718.11.13.6 requires browser-side verification specifically \u2014 \u00a710.12.11 governs a website surface whose consumers are overwhelmingly browsers, so a verifier they cannot run would deliver the guarantee to everyone except the people it protects. The \u00a718.11.13.2 shape (one SHA-256, one Ed25519 verify over a small JSON document) is within SubtleCrypto's reach by design.",
+      "description": "Completes the integration checklist for PBP-013 in the TypeScript SDK: an FFI export without a language wrapper is half-done. §18.11.13.6 names Rust, Python, TypeScript, Swift and Kotlin explicitly. Per the agent-first API design tenet the wrapper shape must be identical across all five — one canonical pattern, a flat named-field result, typed errors, no builders. The verifier is a pure consumer-side operation with no node dependency, so unlike the server surfaces it carries no platform restriction. §18.11.13.6 requires browser-side verification specifically — §10.12.11 governs a website surface whose consumers are overwhelmingly browsers, so a verifier they cannot run would deliver the guarantee to everyone except the people it protects. The §18.11.13.2 shape (one SHA-256, one Ed25519 verify over a small JSON document) is within SubtleCrypto's reach by design.",
       "acceptanceCriteria": [
         "The TypeScript SDK exposes a verifier entry point returning the same five-field result shape as the Rust `VerifiedContent` (body, author_did, provenance, content_type, path)",
-        "Every typed error variant from PBP-009 maps to a distinct TypeScript error whose code matches the code used by the other SDKs for the same variant, asserted by a test enumerating the variants",
+        "Every typed error variant from PBP-012 maps to a distinct TypeScript error whose code matches the code used by the other SDKs for the same variant, asserted by a test enumerating the variants",
         "A test verifies a served item end to end and asserts the returned body equals the plain-path body byte-for-byte",
         "A test asserts a tampered body is rejected with the body-mismatch error and no content is returned",
         "`.docs/standards/sdk-capability-matrix.json` records the verifier operation as available for typescript",
@@ -692,11 +785,9 @@
         "Add the end-to-end and tamper-rejection tests"
       ],
       "blockedBy": [
-        "PBP-009B"
+        "PBP-013"
       ],
-      "blockedByIssues": [
-        2294
-      ],
+      "blockedByIssues": [],
       "sources": [
         {
           "file": ".docs/specs/18-addressability-and-deployment.md",
@@ -710,7 +801,7 @@
       "details": {}
     },
     {
-      "id": "PBP-010C",
+      "id": "PBP-016",
       "title": "Wrap the reference verifier in the Swift SDK",
       "gate": "gate-pbp-3",
       "priority": "P1",
@@ -720,10 +811,10 @@
         "bindings/swift/Sources/SCP/Verify.swift",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "Completes the integration checklist for PBP-009B in the Swift SDK: an FFI export without a language wrapper is half-done. \u00a718.11.13.6 names Rust, Python, TypeScript, Swift and Kotlin explicitly. Per the agent-first API design tenet the wrapper shape must be identical across all five \u2014 one canonical pattern, a flat named-field result, typed errors, no builders. The verifier is a pure consumer-side operation with no node dependency, so unlike the server surfaces it carries no platform restriction.",
+      "description": "Completes the integration checklist for PBP-013 in the Swift SDK: an FFI export without a language wrapper is half-done. §18.11.13.6 names Rust, Python, TypeScript, Swift and Kotlin explicitly. Per the agent-first API design tenet the wrapper shape must be identical across all five — one canonical pattern, a flat named-field result, typed errors, no builders. The verifier is a pure consumer-side operation with no node dependency, so unlike the server surfaces it carries no platform restriction.",
       "acceptanceCriteria": [
         "The Swift SDK exposes a verifier entry point returning the same five-field result shape as the Rust `VerifiedContent` (body, author_did, provenance, content_type, path)",
-        "Every typed error variant from PBP-009 maps to a distinct Swift error whose code matches the code used by the other SDKs for the same variant, asserted by a test enumerating the variants",
+        "Every typed error variant from PBP-012 maps to a distinct Swift error whose code matches the code used by the other SDKs for the same variant, asserted by a test enumerating the variants",
         "A test verifies a served item end to end and asserts the returned body equals the plain-path body byte-for-byte",
         "A test asserts a tampered body is rejected with the body-mismatch error and no content is returned",
         "`.docs/standards/sdk-capability-matrix.json` records the verifier operation as available for swift",
@@ -737,11 +828,9 @@
         "Add the end-to-end and tamper-rejection tests"
       ],
       "blockedBy": [
-        "PBP-009B"
+        "PBP-013"
       ],
-      "blockedByIssues": [
-        2294
-      ],
+      "blockedByIssues": [],
       "sources": [
         {
           "file": ".docs/specs/18-addressability-and-deployment.md",
@@ -755,7 +844,7 @@
       "details": {}
     },
     {
-      "id": "PBP-010D",
+      "id": "PBP-017",
       "title": "Wrap the reference verifier in the Kotlin SDK",
       "gate": "gate-pbp-3",
       "priority": "P1",
@@ -765,10 +854,10 @@
         "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/Verify.kt",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "Completes the integration checklist for PBP-009B in the Kotlin SDK: an FFI export without a language wrapper is half-done. \u00a718.11.13.6 names Rust, Python, TypeScript, Swift and Kotlin explicitly. Per the agent-first API design tenet the wrapper shape must be identical across all five \u2014 one canonical pattern, a flat named-field result, typed errors, no builders. The verifier is a pure consumer-side operation with no node dependency, so unlike the server surfaces it carries no platform restriction.",
+      "description": "Completes the integration checklist for PBP-013 in the Kotlin SDK: an FFI export without a language wrapper is half-done. §18.11.13.6 names Rust, Python, TypeScript, Swift and Kotlin explicitly. Per the agent-first API design tenet the wrapper shape must be identical across all five — one canonical pattern, a flat named-field result, typed errors, no builders. The verifier is a pure consumer-side operation with no node dependency, so unlike the server surfaces it carries no platform restriction.",
       "acceptanceCriteria": [
         "The Kotlin SDK exposes a verifier entry point returning the same five-field result shape as the Rust `VerifiedContent` (body, author_did, provenance, content_type, path)",
-        "Every typed error variant from PBP-009 maps to a distinct Kotlin error whose code matches the code used by the other SDKs for the same variant, asserted by a test enumerating the variants",
+        "Every typed error variant from PBP-012 maps to a distinct Kotlin error whose code matches the code used by the other SDKs for the same variant, asserted by a test enumerating the variants",
         "A test verifies a served item end to end and asserts the returned body equals the plain-path body byte-for-byte",
         "A test asserts a tampered body is rejected with the body-mismatch error and no content is returned",
         "`.docs/standards/sdk-capability-matrix.json` records the verifier operation as available for kotlin",
@@ -782,11 +871,9 @@
         "Add the end-to-end and tamper-rejection tests"
       ],
       "blockedBy": [
-        "PBP-009B"
+        "PBP-013"
       ],
-      "blockedByIssues": [
-        2294
-      ],
+      "blockedByIssues": [],
       "sources": [
         {
           "file": ".docs/specs/18-addressability-and-deployment.md",
@@ -800,7 +887,7 @@
       "details": {}
     },
     {
-      "id": "PBP-011",
+      "id": "PBP-018",
       "title": "Assert the guarantee end to end: pipeline wiring plus a no-opt-out conformance test",
       "gate": "gate-pbp-3",
       "priority": "P1",
@@ -811,13 +898,13 @@
         "crates/scp-testing/tests/integration/provenance_bearing_projection.rs",
         "crates/scp-testing/Cargo.toml"
       ],
-      "description": "Per the CLAUDE.md integration checklist a pipeline assertion must exist for each new protocol step. Add assertions that the projection serving path calls the verifying open and that every serving handler emits the verifiable-form Link header. Add an end-to-end integration test covering the whole guarantee: publish a site through a node, fetch a page as a browser would, follow the Link header to the verifiable form, and verify it with the PBP-009 verifier without trusting the node. The test must also assert the no-opt-out property of SCP-PROVSERVE-9001 by construction \u2014 there is no configuration path that yields a serving node without the provenance endpoints \u2014 and the fail-closed property of SCP-PROVSERVE-9002. Do not add a new check-* gate script: per ADR-063 \u00a7Enforcement the verification invariant is enforced by the type system, and a source-text check would redundantly re-check a property the compiler already enforces soundly.",
+      "description": "Per the CLAUDE.md integration checklist a pipeline assertion must exist for each new protocol step. Add assertions that the projection serving path calls the verifying open and that every serving handler emits the verifiable-form Link header. Add an end-to-end integration test covering the whole guarantee: publish a site through a node, fetch a page as a browser would, follow the Link header to the verifiable form, and verify it with the PBP-012 verifier without trusting the node. The test must also assert the no-opt-out property of SCP-PROVSERVE-9001 by construction — there is no configuration path that yields a serving node without the provenance endpoints — and the fail-closed property of SCP-PROVSERVE-9002. Do not add a new check-* gate script: per ADR-063 §Enforcement the verification invariant is enforced by the type system, and a source-text check would redundantly re-check a property the compiler already enforces soundly.",
       "acceptanceCriteria": [
         "`pipeline_wiring.rs` gains an assertion that the projection decrypt path invokes `open_broadcast` with a resolved verifying key, and it is not `#[ignore]`d",
         "`pipeline_wiring.rs` gains an assertion that the projection serve path verifies the `ContentAttestation` before building any response, and it is not `#[ignore]`d",
         "`pipeline_wiring.rs` gains an assertion that the feed, per-message, and site handlers each emit the verifiable-form Link header",
         "An integration test publishes a site, fetches a page, follows the Link header to `/.well-known/scp/attest/<blob_id>`, and verifies it via `verify_projected_content`, asserting the returned body equals the page body byte-for-byte",
-        "The integration test asserts that a node built through every public constructor exposes the attestation endpoint \u2014 enumerating the constructors rather than testing one, so the absence of an opt-out is asserted rather than assumed",
+        "The integration test asserts that a node built through every public constructor exposes the attestation endpoint — enumerating the constructors rather than testing one, so the absence of an opt-out is asserted rather than assumed",
         "The integration test asserts that an item whose author DID cannot be resolved is served by no endpoint (feed omits it, per-message 503, site 404)",
         "The integration test asserts that an item whose ContentAttestation does not verify is served by no endpoint",
         "The integration test file is registered as a `[[test]]` target in crates/scp-testing/Cargo.toml and is NOT behind `#![cfg(any())]`",
@@ -831,12 +918,10 @@
         "Register the test target and confirm it executes"
       ],
       "blockedBy": [
-        "PBP-007",
-        "PBP-009"
+        "PBP-010",
+        "PBP-012"
       ],
-      "blockedByIssues": [
-        2294
-      ],
+      "blockedByIssues": [],
       "sources": [
         {
           "file": ".docs/specs/18-addressability-and-deployment.md",
