@@ -116,7 +116,7 @@ mise installs every tool except Rust. **Never use npm or npx** (bun only). Use `
 | Specs, principles, open questions | Before changing protocol behavior | `.docs/specs/` (`01-thesis.md`, `00-open-questions.md`) |
 | ADRs | Before a design decision; most are `## ADR-NNN` sections in `phase-N.md`, some own a file — grep both | `.docs/adrs/` |
 | Stories | Before implementing or editing one | `.docs/prds/`, `.docs/standards/prd.md` |
-| Standards | Before writing code | `.docs/standards/` (`<language>.md`, `sdk-common.md`, `construction.md`, `conventions.md`, `documentation.md`, `sdk-capability-matrix.json`) |
+| Standards | Before writing code | `.docs/standards/` (`<language>.md`, `sdk-common.md`, `construction.md`, `conventions.md`, `documentation.md`, `testing.md`, `sdk-capability-matrix.json`) |
 | Writing standard | Before any prose | `.docs/standards/concrete-prose.md`, `.docs/lessons/bad-prose-and-its-rewrite.md` |
 | Architecture, sketches, scaffolds | Crate ownership, API shape, SDK layout | `.docs/architecture.md` §2.1, `.docs/sketch.md`, `.docs/scaffold/` |
 | Runbooks | Production incidents | `.docs/runbooks/` |
