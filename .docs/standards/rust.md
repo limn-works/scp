@@ -506,7 +506,8 @@ an entry on an `advisory-not-detected` from a binary whose version differs from 
 `Cargo.lock` and in `fuzz/Cargo.lock` before calling an advisory cleared: a bump that adds
 a patched version on top of unpatched duplicates leaves the unpatched ones compiling into
 the shipped artifact. `fuzz/` is a standalone crate whose own lockfile resolves the
-workspace crates through path dependencies, and no CI job runs `cargo deny` against it, so
+workspace crates through path dependencies, and job `rust-deny-fuzz` in
+`.github/workflows/ci.yml` runs `cargo deny check advisories bans sources` against it, so
 repeat every lock-only fix there with `cd fuzz && cargo update -p <crate> --precise <version>`.
 cargo-deny reports a vulnerability advisory against every affected copy, but its
 `[advisories] unsound` key decides which copies an `unsound` informational advisory
