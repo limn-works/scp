@@ -2671,7 +2671,7 @@ version = "0.1.0-beta.2"
 dependencies = [
  "async-trait",
  "base64",
- "ed25519-dalek 2.2.0",
+ "ed25519-dalek",
  "hex",
  "lru",
  "metrics",
