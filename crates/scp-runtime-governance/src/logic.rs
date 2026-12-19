@@ -292,7 +292,12 @@ async fn process_one_triggered_consequence(
     );
 
     if !enforcement.success {
-        emit_failure_escalation(
+        // The H10 escalation applies `suspend_all` (a Class-S block) to a
+        // role-state member, which owes a fail-closed persist whichever action
+        // failed; the role state refuses it for a DID it does not hold, and
+        // then nothing was written and nothing is owed. The cooldown is not
+        // recorded: a failed action does not count.
+        return emit_failure_escalation(
             state,
             args,
             consequence,
@@ -302,10 +307,6 @@ async fn process_one_triggered_consequence(
             obligation,
         )
         .await;
-        // The H10 escalation unconditionally applies `suspend_all` (a Class-S
-        // `suspended_capabilities` mutation), so this path always owes a
-        // fail-closed persist regardless of which action originally failed.
-        return true; // skip cooldown recording — failed action doesn't count
     }
 
     // Record cooldown: prevent re-firing within the rule's window. Written
@@ -541,13 +542,16 @@ fn dispatch_enforcement_action(
                     }
                 }
                 EnforcementSeverity::SuspendAccess => {
-                    // SuspendAccess: suspend all capabilities via role_state — a
-                    // `suspended_capabilities` GROW, so it is downward-auth. The
-                    // GROW method arms `obligation` when it inserts a suspension.
-                    role_state.suspend_all(member_did.as_ref(), obligation, context_id);
+                    // SuspendAccess: block the member via role_state — a GROW, so
+                    // it is downward-auth. The GROW method arms `obligation` when
+                    // it writes the block, and refuses a DID the role state does
+                    // not hold as a member (nothing written, nothing owed).
+                    let blocked = role_state
+                        .suspend_all(member_did.as_ref(), obligation, context_id)
+                        .is_ok();
                     EnforcementOutcome {
-                        success: true,
-                        downward_auth: true,
+                        success: blocked,
+                        downward_auth: blocked,
                     }
                 }
                 EnforcementSeverity::RevokeAccess { .. }
@@ -623,13 +627,16 @@ fn enforce_suspend(
     if caps.is_empty() {
         return false;
     }
-    role_state.suspend_capabilities(
-        member_did.as_ref(),
-        caps.iter().cloned(),
-        obligation,
-        context_id,
-    );
-    true
+    // A DID the role state does not hold as a member is refused, so no
+    // consequence stores a suspension that a restore refuses.
+    role_state
+        .suspend_capabilities(
+            member_did.as_ref(),
+            caps.iter().cloned(),
+            obligation,
+            context_id,
+        )
+        .is_ok()
 }
 
 /// Enforces an `AssignRole` consequence action on a member.
@@ -657,7 +664,9 @@ fn enforce_assign_role(
 /// H10 + H4: when enforcement fails, escalate to `SuspendAll` AND emit two
 /// durable event log entries (`ConsequenceEnforcementFailed` then
 /// `ConsequenceEscalatedToSuspendAll`) so an audit can reconstruct
-/// (a) which action failed and (b) that escalation was applied.
+/// (a) which action failed and (b) that escalation was applied. Returns
+/// whether the escalation blocked the member; the escalation record is
+/// written only then.
 async fn emit_failure_escalation(
     state: &mut ConsequenceStateSplit<'_>,
     args: &EnforceConsequencesCtx<'_>,
@@ -666,7 +675,7 @@ async fn emit_failure_escalation(
     action_type: &str,
     durable: bool,
     obligation: &mut Option<ClassSCommitToken>,
-) {
+) -> bool {
     let context_id = args.context_id;
     let member_did = args.member_did;
     // Recomputed from `args.context_id` (a pure SHA-256) on this RARE
@@ -683,10 +692,20 @@ async fn emit_failure_escalation(
     // H10: escalate to SuspendAll when enforcement fails. The local enforcement
     // (and its cooldown skip so the escalation fires immediately) is unconditional
     // — independent of whether the trigger is convergent. The GROW method arms
-    // `obligation` so the escalation's suspension is persisted fail-closed.
-    state
+    // `obligation` so the escalation's suspension is persisted fail-closed. It
+    // refuses a DID the role state does not hold as a member (no block is
+    // stored that a restore refuses), and then no escalation is recorded.
+    let escalated = state
         .role_state
-        .suspend_all(member_did.as_ref(), obligation, context_id);
+        .suspend_all(member_did.as_ref(), obligation, context_id)
+        .is_ok();
+    if !escalated {
+        tracing::warn!(
+            context_id,
+            member = %member_did,
+            "SuspendAll escalation not applied: the DID is not a role-state member"
+        );
+    }
 
     // The two audit records (failure then escalation) are durable Merkle leaves
     // only for convergent triggers (ADR-051 §6); for a velocity/rate trigger
@@ -711,6 +730,8 @@ async fn emit_failure_escalation(
         )
         .await;
         *state.checkpoint_events_since += 1;
+    }
+    if durable && escalated {
         let escalation_payload = consequence_event_payload(
             member_did.as_ref(),
             consequence.rule_index,
@@ -733,9 +754,10 @@ async fn emit_failure_escalation(
         context_id: context_id.to_owned(),
         member_did: member_did.clone(),
         action_type: "SuspendAll(escalated)".to_owned(),
-        success: true,
+        success: escalated,
     };
     state.emit_event(event, context_id, args.event_tx);
+    escalated
 }
 
 /// Collects event history for consequence evaluation and participation
@@ -931,10 +953,13 @@ mod convergence_tests {
             DID(ADMIN.to_owned()),
         );
         // The subject must be a member for enforcement to run; a non-member
-        // would only emit `ConsequenceTriggered` and bail.
+        // would only emit `ConsequenceTriggered` and bail. It is a member of
+        // both the membership and the role state, as an admitted member is:
+        // the role state refuses to block a DID it does not hold.
         state
             .membership
             .add_member(DID(SUBJECT.to_owned()), "member".to_owned(), Vec::new());
+        state.role_state.insert_member_for_test(SUBJECT);
 
         // ADR-056: the enforcement chain keys event-log storage by the
         // canonical digest of the context-id STRING — for a real 64-hex id
@@ -1009,6 +1034,69 @@ mod convergence_tests {
         }
 
         (root_before != root_after, saw_triggered)
+    }
+
+    /// A consequence against a DID in the membership but not in the role
+    /// state writes no block: the role state refuses it, so no record a
+    /// restore refuses is stored, no fail-closed obligation is armed, and the
+    /// enforcement reports failure.
+    #[tokio::test]
+    async fn consequence_against_a_membership_only_did_blocks_nothing() {
+        let mut state = PerContextState::new_for_test_encrypted(
+            CTX_BYTES,
+            1_700_000_000,
+            DID(ADMIN.to_owned()),
+        );
+        state
+            .membership
+            .add_member(DID(SUBJECT.to_owned()), "member".to_owned(), Vec::new());
+        let context_id_str = hex::encode(CTX_BYTES);
+        let storage_key = scp_runtime_core::context::state::context_id_to_bytes(&context_id_str);
+        let event_log = MerkleEventLogProvider::new();
+        event_log
+            .init_event_log(&storage_key)
+            .await
+            .expect("init log");
+        let (tx, mut rx) = broadcast::channel(16);
+        let rules = vec![rule(ConsequenceTrigger::WarningCount)];
+        let triggered = vec![TriggeredConsequence {
+            rule_index: 0,
+            action: rules[0].action.clone(),
+            evidence: Vec::new(),
+        }];
+        let mut obligation = None;
+        let suspended = {
+            let mut split = ConsequenceStateSplit::from_state(&mut state);
+            enforce_triggered_consequences(
+                &mut split,
+                &EnforceConsequencesCtx {
+                    context_id: &context_id_str,
+                    member_did: &DID(SUBJECT.to_owned()),
+                    now: 1_700_000_100,
+                    triggered: &triggered,
+                    rules: &rules,
+                    clock: &SystemClock,
+                    event_log: &event_log,
+                    event_tx: Some(&tx),
+                },
+                &mut obligation,
+            )
+            .await
+        };
+        assert!(!suspended, "nothing was suspended");
+        assert!(
+            obligation.is_none(),
+            "no write, so no fail-closed persist is owed"
+        );
+        assert!(state.role_state.suspended_for(SUBJECT).is_none());
+        assert!(!state.role_state.is_blocked(SUBJECT));
+        let mut successes = 0;
+        while let Ok((_ctx, event)) = rx.try_recv() {
+            if let ContextEvent::ConsequenceEnforced { success: true, .. } = event {
+                successes += 1;
+            }
+        }
+        assert_eq!(successes, 0, "no enforcement reports success");
     }
 
     #[tokio::test]

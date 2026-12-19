@@ -214,7 +214,7 @@ fn writable_encrypted_state(ctx_byte: u8, member: &str) -> state::PerContextStat
         Vec::new(),
     );
     st.members.insert(scp_did::DID(member.to_owned()));
-    st.role_state.members.insert(member.to_owned());
+    st.role_state.insert_member_for_test(member.to_owned());
     let mut caps = HashSet::new();
     caps.insert(Capability::MessagesWrite);
     st.role_state
@@ -503,7 +503,7 @@ async fn a_processed_removal_admits_the_rejoiners_lower_epoch_announcement() {
         Vec::new(),
     );
     state.members.insert(scp_did::DID(LOCAL.to_owned()));
-    state.role_state.members.insert(LOCAL.to_owned());
+    state.role_state.insert_member_for_test(LOCAL.to_owned());
     state
         .role_state
         .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(

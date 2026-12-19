@@ -40,7 +40,7 @@ allow_unencrypted_storage = []
 saga-witness-test-mint = []
 # Gates `Supervisor::test_grant_member_capability` — the test-only seam that
 # grants a member a capability its context's ceiling contains (e.g.
-# `OutletCallAll`) through the ceiling-checked signer-grant writer, bypassing the
+# `OutletCallAll`) through the ceiling-checked fixture writer, bypassing the
 # governance round-trip. This is an AUTHORITY-GRANT primitive, so it is
 # deliberately NOT implied by `testing`: a `testing`-gated grant would leak into
 # every bridge test build via `scp-ffi/testing → dep:scp-testing →
@@ -48,8 +48,10 @@ saga-witness-test-mint = []
 # back-door into test-harness builds. Enabled ONLY by the
 # `required-features` / explicit `--features` of the outlet-stream live-flow test
 # that needs to authorize a member invoker, so no production or FFI build can
-# reach it. Follows the `saga-witness-test-mint` precedent above.
-outlet-capability-test-grant = ["scp-protocol/outlet-capability-test-grant"]
+# reach it. Follows the `saga-witness-test-mint` precedent above. The fixture
+# writer it calls compiles under `scp-protocol/testing`, so the feature enables
+# that one, and every test shard resolves the same scp-protocol feature set.
+outlet-capability-test-grant = ["scp-protocol/testing"]
 
 [dependencies]
 scp-runtime-types = { workspace = true }

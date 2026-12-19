@@ -1981,7 +1981,11 @@ impl<'a> ReadOnlyInvocation<'a> {
     /// Lists all member DIDs currently in the context (PRD AC2).
     #[must_use]
     pub fn list_members(&self) -> Vec<&str> {
-        self.role_state.members.iter().map(String::as_str).collect()
+        self.role_state
+            .members()
+            .iter()
+            .map(String::as_str)
+            .collect()
     }
 
     /// Returns the role assigned to `member_did`, if any (PRD AC2).
@@ -6419,7 +6423,7 @@ mod tests {
         member_did: &str,
     ) -> ContextRoleState {
         let mut state = test_role_state(creator_did);
-        state.members.insert(member_did.to_owned());
+        state.insert_member_for_test(member_did);
         // Assign only MessagesRead/Write, no outlet invoke.
         let member_caps: HashSet<Capability> =
             [Capability::MessagesRead, Capability::MessagesWrite]
@@ -7181,7 +7185,7 @@ mod tests {
 
         // Creator (admin) registers a QUERY-kind outlet; kind round-trips.
         let mut role_state = test_role_state(creator);
-        role_state.members.insert(member.to_owned());
+        role_state.insert_member_for_test(member.to_owned());
         let registry = setup_registry_with_kind(&role_state, creator, OutletKind::Query);
         let context = active_context();
 
@@ -7245,7 +7249,7 @@ mod tests {
         let member = "did:dht:z6MkMember";
 
         let mut role_state = test_role_state(creator);
-        role_state.members.insert(member.to_owned());
+        role_state.insert_member_for_test(member.to_owned());
         // ACTION-kind outlet.
         let registry = setup_registry_with_kind(&role_state, creator, OutletKind::Action);
         let context = active_context();

@@ -1718,6 +1718,26 @@ impl PerContextState {
         &self.governance
     }
 
+    /// The signer set and threshold every governance engine call reads
+    /// (ADR-031 §6): the role state's signer set, the signers in it that are
+    /// members, and the stored threshold. The engine stores neither, so this
+    /// is the one derivation; `build_governance_context` carries it, and the
+    /// snapshot derives `governance_model_config` from it.
+    #[must_use]
+    pub fn signer_quorum(&self) -> scp_protocol::context::governance::SignerQuorum {
+        self.role_state
+            .signer_quorum(self.governance.class_s.threshold_value)
+    }
+
+    /// The governance model configuration a snapshot stores, derived from the
+    /// engine (single admin, voting window) and [`Self::signer_quorum`].
+    #[must_use]
+    pub fn governance_model_config(
+        &self,
+    ) -> scp_protocol::context::governance::GovernanceModelConfig {
+        self.governance.engine.model_config(&self.signer_quorum())
+    }
+
     /// The MLS epoch and reconnection state. Domain crates call it on a state
     /// core lent them.
     #[must_use]
@@ -1997,7 +2017,10 @@ impl PerContextState {
                 ..scp_protocol::context::ContextParams::default()
             },
         );
-        let role_state = genesis_role_state_for_test(handle.params());
+        // The role state names its context, as a created one does: restore
+        // refuses a record whose context id is not the snapshot's.
+        let mut role_state = genesis_role_state_for_test(handle.params());
+        context_id_str.clone_into(&mut role_state.context_id);
         // Routing axis mirrors the crypto axis: encrypted ⇒ pseudonymous,
         // broadcast ⇒ broadcast. Test fixtures start the pseudonymous
         // registry empty with a zero local pseudonym; a real local pseudonym
@@ -4357,7 +4380,7 @@ mod tests {
         // Membership + role.
         assert_eq!(membership.count(), 0);
         assert!(members.is_empty());
-        assert!(role_state.members.is_empty());
+        assert!(role_state.members().is_empty());
 
         // Event buffers + logs.
         assert!(event_log.is_none());

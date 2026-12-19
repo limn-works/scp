@@ -149,7 +149,7 @@ fn authorizing_role_state() -> ContextRoleState {
         &scp_clock::TestClock::new(NOW),
     )
     .expect("role state");
-    role_state.members.insert(invoker().0);
+    role_state.insert_member_for_test(invoker().0);
     role_state
         .assign_fixture_capabilities(
             &invoker().0,

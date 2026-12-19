@@ -4252,7 +4252,7 @@ mod tests {
         st.role_state.creator_did = creator.to_owned();
         // Grant the caller OutletInterface + OutletCallAll so both the outbound
         // capability gate and the ceiling (outlet_call:*) admit the proof.
-        st.role_state.members.insert(member.to_owned());
+        st.role_state.insert_member_for_test(member.to_owned());
         st.role_state
             .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
                 Capability::OutletInterface,
@@ -4412,7 +4412,7 @@ mod tests {
         // Strip the OutletInterface capability: the caller leaves and is
         // re-admitted with no role assignment, so no role gives it anything.
         st.role_state.remove_member(CALLER);
-        st.role_state.members.insert(CALLER.to_owned());
+        st.role_state.insert_member_for_test(CALLER.to_owned());
         assert!(
             !st.role_state
                 .member_has_capability(CALLER, &Capability::OutletInterface)

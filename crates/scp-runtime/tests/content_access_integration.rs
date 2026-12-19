@@ -764,6 +764,13 @@ async fn tier3_governance_revoke_write_access_broadcast() {
         .create_context(ctx_id.into(), params.clone(), alice(), None, Vec::new())
         .await
         .unwrap();
+    // The genesis signers are members, so each can vote (ADR-031 §6).
+    for signer in [bob()] {
+        manager
+            .test_insert_member(ctx_id, signer, "member")
+            .await
+            .unwrap();
+    }
 
     // Add Author as a member.
     let sk_alice = signing_key_for_did(&alice());
@@ -1494,6 +1501,13 @@ async fn governance_tier_stacking_via_context_manager() {
         .create_context(ctx_id.into(), params.clone(), alice(), None, Vec::new())
         .await
         .unwrap();
+    // The genesis signers are members, so each can vote (ADR-031 §6).
+    for signer in [bob()] {
+        manager
+            .test_insert_member(ctx_id, signer, "member")
+            .await
+            .unwrap();
+    }
 
     // Add Dave.
     let sk_alice = signing_key_for_did(&alice());

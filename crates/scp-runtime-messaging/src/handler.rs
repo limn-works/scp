@@ -190,7 +190,7 @@ pub async fn dispatch(
             member_did,
             role,
             reply,
-        } => handle_test_insert_member(cell, deps, &member_did, &role, reply),
+        } => handle_test_insert_member(cell, deps, &member_did, &role, reply).await,
         #[cfg(feature = "outlet-capability-test-grant")]
         MessagingCommand::TestGrantMemberCapability {
             context_id,
@@ -593,51 +593,41 @@ fn handle_seed_peer_pseudonym(
 /// multi-member context (e.g. exporter selection over a 2+ member membership
 /// map). Rejects an inactive context so a mis-targeted test fails loudly.
 #[cfg(feature = "testing")]
-fn handle_test_insert_member(
+async fn handle_test_insert_member(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     member_did: &scp_did::DID,
     role: &str,
     reply: oneshot::Sender<Result<(), ContextError>>,
 ) -> Outcome<()> {
-    // Coalesced Class-C structural mutation (the run loop persists on `mutated`):
-    // the member roster insert, the system role assignment, and the membership
-    // add all route through the non-persisting `class_c_view`. A member ADD is a
-    // coalesce-window-rollback-acceptable structural change (ADR-049 §9), not a
-    // downward-auth GROW, so it needs no fail-closed Class-S persist.
-    // Pre-mutation gate: an inactive context rejects BEFORE any `class_c_view`
-    // write, so nothing was mutated (`err`, mutated:false). Split OUT of the
-    // closure below so this clean reject is distinguishable from a post-mutation
-    // failure.
+    // Pre-mutation gate: an inactive context rejects BEFORE any write, so
+    // nothing was mutated (`err`, mutated:false).
     if let Err(e) = scp_runtime_core::context::state::require_active(&cell.handle) {
         let sketch = outcome_error_sketch(&e);
         let _ = reply.send(Err(e));
         return Outcome::err(sketch);
     }
-    let result = (|| {
-        let tokens = {
-            let mut view = cell.class_c_view();
-            let mut role_state = view.role_state_class_c_mut();
-            role_state.members_mut().insert(member_did.to_string());
-            role_state
-                .system_assign_role(member_did.as_ref(), role, &*deps.clock)
-                .map_err(|e| ContextError::MembershipFailed(e.to_string()))?
-        };
-        cell.class_c_view().membership_class_c_mut().add_member(
-            member_did.clone(),
-            role.to_owned(),
-            tokens,
-        );
-        Ok(())
-    })();
-    // ADR-049 §Decision 9 / finding N1: the roster insert, role assignment, and
-    // membership add are coalesced Class-C mutations with NO co-located persist —
-    // durability rides on this handler's `mutated` flag. A `mutated:false` here
-    // silently lost the inserted member on a ≤50 ms crash. The `members_mut()`
-    // insert lands BEFORE the only fallible step (`system_assign_role`), so ANY
-    // error out of the closure is a PARTIAL mutation → `err_mutated` (persist the
-    // partial state so the coalesced flush keeps the snapshot in sync); success →
-    // `ok_mutated` so the member + role survive respawn.
+    // The role-state admission goes through the one admission path,
+    // `check_admission` then `admit`, and the membership add rides the same
+    // fail-closed persist: a member the signer set names holds the signer
+    // capabilities from admission (ADR-031 §6), so the insert can grant. An
+    // undefined role refuses before any write.
+    let context_id = cell.handle.context_id().to_owned();
+    let clock = std::sync::Arc::clone(&deps.clock);
+    let result = cell
+        .commit_class_s_keep(deps, &context_id, |mut view| {
+            let state = view.rest_mut();
+            let admission = state
+                .role_state
+                .check_admission(member_did.as_ref(), role)
+                .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
+            let tokens = state.role_state.admit(admission, &*clock);
+            state
+                .membership
+                .add_member(member_did.clone(), role.to_owned(), tokens);
+            Ok(())
+        })
+        .await;
     let outcome = match &result {
         Ok(()) => Outcome::ok_mutated(()),
         Err(e) => Outcome::err_mutated(outcome_error_sketch(e)),

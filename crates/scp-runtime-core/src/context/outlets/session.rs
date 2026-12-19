@@ -469,7 +469,7 @@ mod tests {
         member_did: &str,
     ) -> ContextRoleState {
         let mut state = test_role_state(creator_did);
-        state.members.insert(member_did.to_owned());
+        state.insert_member_for_test(member_did);
         let member_caps: HashSet<Capability> =
             [Capability::MessagesRead, Capability::MessagesWrite]
                 .into_iter()
@@ -1211,7 +1211,7 @@ mod tests {
 
         // Creator (admin) registers a QUERY-kind outlet.
         let mut role_state = test_role_state(creator);
-        role_state.members.insert(member.to_owned());
+        role_state.insert_member_for_test(member.to_owned());
         let registry = setup_registry_with_kind(&role_state, creator, OutletKind::Query);
         let context = active_context();
         let mut store = SessionStore::new();

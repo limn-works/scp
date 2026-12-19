@@ -713,7 +713,7 @@ async fn final_close_checkpoint(
 ///
 /// Multi-admin contexts (any governance model other than `SingleAdmin`)
 /// MUST close through the governance path. The actor-shape body
-/// enforces that gate against `state.governance.engine.model_config()`.
+/// enforces that gate against `state.governance_model_config()`.
 ///
 /// # Errors
 ///
@@ -740,7 +740,7 @@ pub async fn close_context_with_key(
 
     // Gate: multi-admin models must use governance path (SCP-270, ADR-031).
     if !matches!(
-        cell.governance().engine.model_config(),
+        cell.governance_model_config(),
         GovernanceModelConfig::SingleAdmin { .. }
     ) {
         return Err(ContextError::PermissionDenied(
@@ -1162,10 +1162,23 @@ pub async fn join_context(
     // The same commit records the §9.10.4.1 membership trigger for the local
     // member; the rollbacks below restore `rotation_before_add` with the MLS
     // removal, so an add that does not commit triggers no rotation.
+    //
+    // The role-state admission runs in the same fail-closed step: its check
+    // runs before the add and the admission after it cannot fail, so no
+    // fallible call follows the irreversible add. A member the signer set
+    // names holds the signer capabilities from admission (ADR-031 §6), so the
+    // insert is persisted fail-closed with the add.
     let rotation_before_add = cell.class_s().pseudonym_rotation.clone();
-    let add_output = match cell
+    let (add_output, tokens) = match cell
         .commit_class_s_keep(deps, &context_id, |mut v| {
-            add_member_and_queue_distribution(v.rest_mut(), deps, &member_did, kp_bytes)
+            let state = v.rest_mut();
+            let admission = state
+                .role_state
+                .check_admission(member_did.as_ref(), "member")
+                .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
+            let add_output = add_member_and_queue_distribution(state, deps, &member_did, kp_bytes)?;
+            let tokens = state.role_state.admit(admission, &*deps.clock);
+            Ok((add_output, tokens))
         })
         .await
     {
@@ -1217,6 +1230,7 @@ pub async fn join_context(
         deps,
         &context_id,
         &member_did,
+        tokens,
         add_output,
     ) {
         // Roll back the MLS add on the actor's owned crypto (§9 Class-S).
@@ -1224,6 +1238,8 @@ pub async fn join_context(
             .commit_class_s_keep(deps, &context_id, |mut v| {
                 let s = v.rest_mut();
                 let _ = s.remove_member(&local_did, &member_did, deps.clock.as_ref());
+                // The role-state admission rode the add, so it goes with it.
+                s.role_state.remove_member(member_did.as_ref());
                 // §9.10.4.1: the add did not commit, so neither does its
                 // membership trigger.
                 s.class_s_mut().pseudonym_rotation = rotation_before_add;
@@ -1409,13 +1425,12 @@ pub async fn join_context(
 ///
 /// - [`ContextError::ContextNotActive`] if the context is no longer
 ///   Active.
-/// - Errors from `roles::system_assign_role` propagated as
-///   [`ContextError::MembershipFailed`].
 pub fn join_context_membership(
     view: &mut scp_runtime_core::context::actor::class_s::ClassCMut<'_>,
     deps: &ActorDeps,
     context_id: &str,
     member_did: &DID,
+    tokens: Vec<scp_protocol::context::roles::UcanToken>,
     add_output: scp_protocol::context::builder::AddMemberOutput,
 ) -> Result<(), ContextError> {
     state::require_active(view.handle_mut())?;
@@ -1435,26 +1450,15 @@ pub fn join_context_membership(
         );
     }
 
-    // Add member to role state + assign the default "member" role through the
-    // field-granular Class-C role view (ADR-049 §9): structural member insert +
-    // the view's `system_assign_role` (which mints and inserts the assignment and
-    // runs the SHRINK-only suspension prune through the protocol seam). No whole `&mut ContextRoleState`, no downward-auth GROW.
-    //
-    // H2: `system_assign_role` bypasses the RoleAssign capability check. The join
+    // The role-state admission (member insert + the default "member" role,
+    // whose `tokens` arrive here) ran with the MLS add, fail-closed, in
+    // `join_context`. H2: it bypasses the RoleAssign capability check. The join
     // handshake is a self-service flow that already passed economy / sybil /
     // capacity / version gates above — re-checking `RoleAssign` against the creator
     // would silently fail every join after the creator has been demoted out of an
     // admin role. The default "member" role assignment carries no ambient authority
     // (it's the protocol-defined floor), so there is nothing to authorize again.
-    let (creator_did, tokens) = {
-        let mut rs = view.role_state_class_c_mut();
-        rs.members_mut().insert(member_did.to_string());
-        let creator_did = rs.creator_did().to_owned();
-        let tokens = rs
-            .system_assign_role(member_did, "member", &*deps.clock)
-            .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
-        (creator_did, tokens)
-    };
+    let creator_did = view.role_state_class_c_mut().creator_did().to_owned();
 
     // Add to membership tracking.
     view.membership_class_c_mut()
@@ -2102,36 +2106,14 @@ pub async fn import_context(
     // with the same SCP-CTX-2092 refusal.
     crate::logic::validate_context_params_for_import(&export.snapshot.context_params)?;
 
-    // Ceiling-entry grammar enforcement on the IMPORTED ceiling (spec §5.3.1.1).
-    // The imported `role_state` is taken from a signed snapshot produced by an
-    // UNTRUSTED, possibly non-conformant peer. A valid signature authenticates the
-    // ORIGIN, not the WELL-FORMEDNESS of the payload, so a non-conformant peer's
-    // signed export could carry a malformed ceiling.
-    //
-    // Defense layering: well-formedness is primarily a TYPE-LEVEL invariant —
-    // `CapabilityCeiling` has a validating `Deserialize` (`#[serde(try_from)]`),
-    // so a malformed ceiling fails to even materialize when an export is decoded
-    // FROM BYTES (`deserialize_export` / `rmp_serde::from_slice`). This explicit
-    // re-validation is the belt-and-suspenders guard for the IN-MEMORY entry
-    // point: `Supervisor::import_context` accepts an already-deserialized
-    // `ContextExport` value (no serde at that boundary), so a programmatically
-    // constructed export reaches here without crossing the validating
-    // `Deserialize`. We re-validate and reject a malformed ceiling rather than
-    // letting it poison a conformant importer's stored ceiling. (The snapshot
-    // bypasses `ContextRoleState::new`, building `PerContextState` directly below.)
-    export
-        .snapshot
-        .role_state
-        .ceiling
-        .validate_entries()
-        .map_err(|e| ContextError::ImportRejected {
-            reason: format!("imported context ceiling has a malformed entry (spec §5.3.1.1): {e}"),
-        })?;
     // The role state is rebuilt from the record and the snapshot's genesis
-    // params, which refuses an assignment, suspension or block of a
-    // non-member, a role the genesis params do not define, a signer set or
-    // threshold the model does not allow, and a changed immutable ceiling
-    // (spec 05 §5.3.2 step 8), before any state is built from the import.
+    // params, which refuses a record naming another context, a ceiling that
+    // breaks the ceiling-entry grammar (spec §5.3.1.1: a valid signature
+    // authenticates the origin of an export, not its well-formedness), an
+    // assignment, suspension or block of a non-member, a role the genesis
+    // params do not define, a signer set or threshold the model does not
+    // allow, and a changed immutable ceiling (spec 05 §5.3.2 step 8), before
+    // any state is built from the import.
     let imported_role_state = export.snapshot.rebuild_role_state()?;
 
     // Outlet-registry validation on the IMPORTED registrations (§5.4.2, §6.2,
@@ -2141,8 +2123,8 @@ pub async fn import_context(
     // authorization grant: `actor::handlers::saga::validate_input_specificity`
     // authorizes a cross-context `PrepareB` against exactly this vector. The
     // snapshot signature authenticates who wrote those bytes and does not
-    // establish that they are well formed, which is the same reason the ceiling
-    // check above re-validates a signed ceiling. Without this call an export
+    // establish that they are well formed, which is the same reason the role-state
+    // rebuild above re-validates a signed ceiling. Without this call an export
     // installs a registry `register_outlet` would refuse: more than
     // `MAX_REGISTERED_OUTLETS` entries, an operator DID that is not a DID,
     // schemas under the specificity floor, or two entries sharing one
@@ -2946,28 +2928,15 @@ pub async fn restore_context(
     )?;
     validate_context_params_for_import(&ctx_snapshot.context_params)?;
 
-    // Ceiling-entry grammar enforcement on the RESTORED ceiling (spec §5.3.1.1).
-    // This is the self-respawn / process-restart path reading a LOCAL snapshot.
-    // The construction invariant (`ContextRoleState::new` / `set_ceiling`) means a
-    // malformed ceiling can never have been written to that snapshot in the first
-    // place, and `CapabilityCeiling`'s validating `Deserialize`
-    // (`#[serde(try_from)]`) rejects a malformed ceiling when a real on-disk
-    // provider decodes the snapshot FROM BYTES. This explicit check is the
-    // belt-and-suspenders guard for the IN-MEMORY path: a `ContextPersistence`
-    // provider's `load_context` hands back an already-typed `ContextSnapshot`
-    // value, which may not have crossed serde (e.g. an in-memory provider), so we
-    // re-validate here as defense-in-depth against on-disk corruption rather than
-    // an untrusted-peer threat. Reject a malformed restored ceiling rather than
-    // silently rehydrating an actor with a poisoned authorization envelope.
-    ctx_snapshot
-        .role_state
-        .ceiling
-        .validate_entries()
-        .map_err(|e| {
-            ContextError::PersistenceFailed(format!(
-                "restore: persisted context ceiling has a malformed entry (spec §5.3.1.1): {e}"
-            ))
-        })?;
+    // The role state is rebuilt from the record and the snapshot's genesis
+    // params, refusing a record that names another context, a ceiling that
+    // breaks the ceiling-entry grammar (spec §5.3.1.1), or a record or
+    // threshold that breaks a rule of those params or their governance model
+    // (spec 05 §5.3.2 step 8), before the governance engine, the group
+    // binding check and any other state are built from the snapshot. The
+    // engine restore below checks the stored governance configuration against
+    // this validated record.
+    let restored_role_state = ctx_snapshot.rebuild_role_state()?;
 
     let now_for_cooldown = deps.clock.now_secs();
     sanitize_cooldown_until(
@@ -3000,12 +2969,6 @@ pub async fn restore_context(
         &ctx_snapshot.mls_crypto_state,
         "restore",
     )?;
-
-    // The role state is rebuilt from the record and the snapshot's genesis
-    // params, refusing a record or threshold that breaks a rule of those params
-    // or their governance model (spec 05 §5.3.2 step 8), before the group
-    // binding check and before any state is built from the snapshot.
-    let restored_role_state = ctx_snapshot.rebuild_role_state()?;
 
     // §5.13.3 rule 1 (FFI-02, load-time binding). Verify the rehydrated group's
     // committed `scp_context_params` (`0xFF02`) extension binds the SAME
@@ -3940,11 +3903,23 @@ mod restore_reconcile_tests {
             .expect("well-formed ceiling");
         let mut cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(state);
 
+        let tokens = cell
+            .commit_class_s_keep(&deps, &ctx_id, |mut view| {
+                let state = view.rest_mut();
+                let admission = state
+                    .role_state
+                    .check_admission(joiner.as_ref(), "member")
+                    .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
+                Ok(state.role_state.admit(admission, &scp_clock::SystemClock))
+            })
+            .await
+            .expect("a named signer is admitted under a voteless ceiling");
         helpers::join_context_membership(
             &mut cell.class_c_view(),
             &deps,
             &ctx_id,
             &joiner,
+            tokens,
             scp_protocol::context::builder::AddMemberOutput::default(),
         )
         .expect("a named signer joins under a voteless ceiling");
@@ -5664,7 +5639,9 @@ mod restore_reconcile_tests {
                 admin.clone(),
             );
         // The initiator needs `ContextClose` (the `ttl::close_context` role gate).
-        state.role_state.members.insert(admin.as_ref().to_owned());
+        state
+            .role_state
+            .insert_member_for_test(admin.as_ref().to_owned());
         state
             .role_state
             .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(

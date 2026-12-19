@@ -135,6 +135,7 @@ fn governance_context(
     now: u64,
 ) -> GovernanceContext {
     GovernanceContext {
+        quorum: scp_core::context::governance::SignerQuorum::default(),
         context_id: ctx_id.to_owned(),
         members: members
             .iter()
@@ -1686,7 +1687,7 @@ async fn ucan_kid_scope_mismatch_rejected() {
 #[tokio::test]
 async fn threshold_voting_after_window_expired() {
     let signers = vec![alice_did(), bob_did(), carol_did()];
-    let mut engine = ThresholdEngine::new(signers, 2, 300, mock_resolver()).unwrap();
+    let mut engine = ThresholdEngine::new(300, mock_resolver()).unwrap();
 
     let now = 1_700_000_000;
     let ctx = governance_context(
@@ -1698,7 +1699,10 @@ async fn threshold_voting_after_window_expired() {
         ],
         &[alice_did(), bob_did(), carol_did()],
         now,
-    );
+    )
+    .with_quorum(scp_core::context::governance::SignerQuorum::all_members(
+        &signers, 2,
+    ));
 
     let (proposal, _) = engine
         .propose(
@@ -1719,7 +1723,10 @@ async fn threshold_voting_after_window_expired() {
         ],
         &[alice_did(), bob_did(), carol_did()],
         now + 301,
-    );
+    )
+    .with_quorum(scp_core::context::governance::SignerQuorum::all_members(
+        &signers, 2,
+    ));
 
     let result = engine.approve(&proposal.proposal_id, &bob_did(), &expired_ctx, &sk_for(2));
     assert!(result.is_err());

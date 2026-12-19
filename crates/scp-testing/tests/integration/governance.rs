@@ -71,6 +71,7 @@ fn governance_context_for_members(
     now: u64,
 ) -> GovernanceContext {
     GovernanceContext {
+        quorum: scp_core::context::governance::SignerQuorum::default(),
         context_id: ctx_id.to_owned(),
         members: members
             .iter()
@@ -651,7 +652,7 @@ async fn majority_min_participation() {
 async fn threshold_m_of_n() {
     // 2-of-3 threshold.
     let signers = vec![alice(), bob(), carol()];
-    let mut engine = ThresholdEngine::new(signers, 2, 86_400, mock_resolver()).unwrap();
+    let mut engine = ThresholdEngine::new(86_400, mock_resolver()).unwrap();
 
     let now = 1_700_000_000;
     let ctx = governance_context_for_members(
@@ -659,7 +660,10 @@ async fn threshold_m_of_n() {
         &[(alice(), "admin"), (bob(), "admin"), (carol(), "admin")],
         &[alice(), bob(), carol()],
         now,
-    );
+    )
+    .with_quorum(scp_core::context::governance::SignerQuorum::all_members(
+        &signers, 2,
+    ));
 
     let (proposal, _) = engine
         .propose(
@@ -767,7 +771,7 @@ async fn unanimity_single_reject() {
 #[tokio::test]
 async fn already_voted_error() {
     let signers = vec![alice(), bob(), carol()];
-    let mut engine = ThresholdEngine::new(signers, 3, 86_400, mock_resolver()).unwrap();
+    let mut engine = ThresholdEngine::new(86_400, mock_resolver()).unwrap();
 
     let now = 1_700_000_000;
     let ctx = governance_context_for_members(
@@ -775,7 +779,10 @@ async fn already_voted_error() {
         &[(alice(), "admin"), (bob(), "admin"), (carol(), "admin")],
         &[alice(), bob(), carol()],
         now,
-    );
+    )
+    .with_quorum(scp_core::context::governance::SignerQuorum::all_members(
+        &signers, 3,
+    ));
 
     let (proposal, _) = engine
         .propose(
@@ -805,7 +812,7 @@ async fn already_voted_error() {
 #[tokio::test]
 async fn voting_window_expired() {
     let signers = vec![alice(), bob(), carol()];
-    let mut engine = ThresholdEngine::new(signers, 2, 300, mock_resolver()).unwrap();
+    let mut engine = ThresholdEngine::new(300, mock_resolver()).unwrap();
 
     let now = 1_700_000_000;
     let ctx = governance_context_for_members(
@@ -813,7 +820,10 @@ async fn voting_window_expired() {
         &[(alice(), "admin"), (bob(), "admin"), (carol(), "admin")],
         &[alice(), bob(), carol()],
         now,
-    );
+    )
+    .with_quorum(scp_core::context::governance::SignerQuorum::all_members(
+        &signers, 2,
+    ));
 
     let (proposal, _) = engine
         .propose(
@@ -983,14 +993,19 @@ async fn non_conflicting_actions() {
 async fn deadlock_detection() {
     // Threshold: 3-of-3 signers, but only 2 are active members.
     let signers = vec![alice(), bob(), carol()];
-    let engine = ThresholdEngine::new(signers, 3, 86_400, mock_resolver()).unwrap();
+    let engine = ThresholdEngine::new(86_400, mock_resolver()).unwrap();
 
     let ctx = governance_context_for_members(
         "ctx-deadlock",
         &[(alice(), "admin"), (bob(), "admin")], // carol departed
         &[alice(), bob()],
         1_700_000_000,
-    );
+    )
+    .with_quorum(scp_core::context::governance::SignerQuorum {
+        signers,
+        voting: vec![alice(), bob()],
+        threshold: 3,
+    });
 
     let detection_state = DeadlockDetectionState::default();
     let conditions = detect_deadlock(&engine, &ctx, &detection_state);

@@ -1252,10 +1252,11 @@ mod tests {
         );
     }
 
-    /// #6 NO OVER-EVICTION (§5.9): `RevokeAccess{Read}` on a member suspends ONLY
-    /// `messages:read` and leaves the member in the context — it does not strip
-    /// membership or suspend any other capability (a read-revoked member stays a
-    /// member; stripping would over-evict).
+    /// #6 NO OVER-EVICTION (§5.9): `RevokeAccess{Read}` on a subscriber leaves
+    /// it in the context and revokes its read through the read exclusion list.
+    /// A subscriber is not a role-state member, so no role-state suspension is
+    /// written for it: the role state refuses a suspension of a non-member,
+    /// which a restore would refuse (spec 05 §5.3.2 step 8).
     #[tokio::test]
     async fn read_revoke_does_not_over_evict_member() {
         use scp_protocol::context::governance::AccessScope;
@@ -1284,15 +1285,14 @@ mod tests {
             cell.membership.contains(SUBSCRIBER_DID),
             "a read-revoked member MUST remain a member (§5.9 — no over-eviction)"
         );
-        let suspended = cell.role_state.suspended_for(SUBSCRIBER_DID);
         assert!(
-            suspended.is_some_and(|s| s.contains(&Capability::MessagesRead)),
-            "messages:read must be suspended after RevokeAccess{{Read}}"
+            cell.access().read_exclusion_list.contains(&m),
+            "the read revocation excludes the subscriber from reads"
         );
         assert!(
-            suspended.is_some_and(|s| s.len() == 1),
-            "ONLY messages:read may be suspended — any other held capability \
-             (e.g. governance:vote) MUST be untouched (§5.9)"
+            !cell.role_state.is_member(SUBSCRIBER_DID)
+                && cell.role_state.suspended_for(SUBSCRIBER_DID).is_none(),
+            "no role-state suspension is stored for a DID the role state does not hold"
         );
     }
 
@@ -1853,6 +1853,7 @@ mod tests {
                 &DID(CREATOR_DID.to_owned()),
                 action,
                 &GovernanceContext {
+                    quorum: scp_protocol::context::governance::SignerQuorum::default(),
                     context_id: ctx_hex.to_owned(),
                     members: vec![(DID(CREATOR_DID.to_owned()), "admin".to_owned())],
                     admin_dids: vec![DID(CREATOR_DID.to_owned())],
@@ -2116,6 +2117,7 @@ mod tests {
                     access: AccessScope::Read,
                 },
                 &GovernanceContext {
+                    quorum: scp_protocol::context::governance::SignerQuorum::default(),
                     context_id: ctx_hex.clone(),
                     members: vec![(DID(CREATOR_DID.to_owned()), "admin".to_owned())],
                     admin_dids: vec![DID(CREATOR_DID.to_owned())],
@@ -2551,8 +2553,9 @@ mod tests {
         fn check_proposer(
             &self,
             proposer: &DID,
+            context: &scp_protocol::context::governance::GovernanceContext,
         ) -> Result<(), scp_protocol::context::governance::GovernanceError> {
-            self.inner.check_proposer(proposer)
+            self.inner.check_proposer(proposer, context)
         }
 
         fn precheck_vote(
@@ -2607,8 +2610,15 @@ mod tests {
             })
         }
 
-        fn model_config(&self) -> scp_protocol::context::governance::GovernanceModelConfig {
-            self.inner.model_config()
+        fn model_config(
+            &self,
+            quorum: &scp_protocol::context::governance::SignerQuorum,
+        ) -> scp_protocol::context::governance::GovernanceModelConfig {
+            self.inner.model_config(quorum)
+        }
+
+        fn discard_votes_of(&mut self, voter: &DID) {
+            self.inner.discard_votes_of(voter);
         }
 
         fn eligible_voters(
@@ -2648,12 +2658,16 @@ mod tests {
             self.inner.invalidate_proposal(proposal_id, reason)
         }
 
-        fn checkpoint_cosignature_requirements(&self) -> (Vec<DID>, usize) {
-            self.inner.checkpoint_cosignature_requirements()
+        fn checkpoint_cosignature_requirements(
+            &self,
+            quorum: &scp_protocol::context::governance::SignerQuorum,
+        ) -> (Vec<DID>, usize) {
+            self.inner.checkpoint_cosignature_requirements(quorum)
         }
 
         fn validate_checkpoint_cosignatures(
             &self,
+            quorum: &scp_protocol::context::governance::SignerQuorum,
             cosignatures: &[scp_protocol::context::governance::CosignedCheckpoint],
             checkpoint_hash: &[u8; 32],
         ) -> Result<
@@ -2661,7 +2675,7 @@ mod tests {
             scp_protocol::context::governance::GovernanceError,
         > {
             self.inner
-                .validate_checkpoint_cosignatures(cosignatures, checkpoint_hash)
+                .validate_checkpoint_cosignatures(quorum, cosignatures, checkpoint_hash)
         }
     }
 

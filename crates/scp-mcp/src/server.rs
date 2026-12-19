@@ -169,7 +169,7 @@ impl ResourceKind {
             Self::Events | Self::Members => (!role_state
                 .member_has_capability(agent, &Capability::MessagesRead))
             .then_some("messages:read"),
-            Self::Tools => (!role_state.members.contains(agent)).then_some("membership"),
+            Self::Tools => (!role_state.members().contains(agent)).then_some("membership"),
         };
         missing.map_or(Ok(()), |requirement| {
             Err(format!(
@@ -2703,7 +2703,7 @@ mod tests {
         let outsider = "outsider";
         let mut role_state = ContextRoleState::empty_for_test();
         for agent in [reader, member, suspended] {
-            role_state.members.insert(agent.to_owned());
+            role_state.insert_member_for_test(agent.to_owned());
         }
         role_state
             .set_ceiling(scp_core::context::roles::CapabilityCeiling::new([
@@ -2719,7 +2719,9 @@ mod tests {
                 )
                 .unwrap();
         }
-        role_state.suspend_capabilities(suspended, [Capability::MessagesRead]);
+        role_state
+            .suspend_capabilities(suspended, [Capability::MessagesRead])
+            .expect("a member");
 
         for kind in [ResourceKind::Events, ResourceKind::Members] {
             assert!(kind.check_access(&role_state, reader, "ctx").is_ok());

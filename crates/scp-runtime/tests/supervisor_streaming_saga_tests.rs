@@ -309,7 +309,7 @@ fn ss_push_interface(st: &mut PerContextState, source: [u8; 32], target: [u8; 32
 fn ss_grant_outlet_caps(st: &mut PerContextState) {
     st.membership
         .add_member(ss_invoker(), "member".to_owned(), Vec::new());
-    st.role_state.members.insert(ss_invoker().0);
+    st.role_state.insert_member_for_test(ss_invoker().0);
     st.role_state
         .set_ceiling(CapabilityCeiling::new([
             Capability::OutletInterface,
@@ -401,7 +401,7 @@ fn ss_registry() -> OutletRegistry {
         &scp_clock::TestClock::new(SS_NOW),
     )
     .expect("role state");
-    role_state.members.insert(ss_invoker().0);
+    role_state.insert_member_for_test(ss_invoker().0);
     role_state
         .assign_fixture_capabilities(
             &ss_invoker().0,

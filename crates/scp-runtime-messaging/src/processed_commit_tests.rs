@@ -283,7 +283,7 @@ fn seed_member(state: &mut PerContextState, did: &str) {
         .membership
         .add_member(DID::from(did), "member".to_owned(), Vec::new());
     state.members.insert(DID::from(did));
-    state.role_state.members.insert((*did).to_owned());
+    state.role_state.insert_member_for_test((*did).to_owned());
     state
         .role_state
         .system_assign_role(did, "member", &scp_clock::SystemClock)
@@ -460,7 +460,7 @@ async fn seed_bob_for_carol(bob: &mut Member, ctx: &str, sender_key_ctx: &str) {
     bob.cell
         .commit_class_s_keep(&bob.deps, ctx, |mut v| {
             let s = v.rest_mut();
-            s.role_state.members.insert(CAROL.to_owned());
+            s.role_state.insert_member_for_test(CAROL.to_owned());
             if s.role_state.role_definition("member").is_none() {
                 s.role_state
                     .define_role_for_test(scp_protocol::context::roles::RoleDefinition {

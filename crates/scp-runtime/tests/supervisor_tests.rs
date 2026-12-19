@@ -6219,7 +6219,7 @@ async fn imported_snapshot_with_out_of_ceiling_grant_is_denied() {
         &scp_clock::SystemClock,
     )
     .expect("genesis role state");
-    role_state.members.insert(member.to_owned());
+    role_state.insert_member_for_test(member.to_owned());
     role_state
         .system_assign_role(member, "member", &scp_clock::SystemClock)
         .expect("member role");
@@ -6299,6 +6299,18 @@ fn role_state_case(
         GovernanceModel::SingleAdmin
     };
     snapshot.threshold_value = u32::from(threshold);
+    // The stored engine configuration a snapshot of these params carries.
+    snapshot.governance_model_config = Some(if threshold {
+        scp_protocol::context::governance::GovernanceModelConfig::Threshold {
+            signers: vec![DID(creator.to_owned())],
+            threshold: 1,
+            voting_window_secs: 86_400,
+        }
+    } else {
+        scp_protocol::context::governance::GovernanceModelConfig::SingleAdmin {
+            admin_did: DID(creator.to_owned()),
+        }
+    });
     let mut roles = ContextRoleState::from_genesis(
         snapshot.context_id.clone(),
         creator,
@@ -6306,7 +6318,7 @@ fn role_state_case(
         &scp_clock::SystemClock,
     )
     .expect("genesis role state");
-    roles.members.insert(REFUSAL_MEMBER.to_owned());
+    roles.insert_member_for_test(REFUSAL_MEMBER);
     roles
         .system_assign_role(REFUSAL_MEMBER, "member", &scp_clock::SystemClock)
         .expect("the member role is built in");
@@ -6402,6 +6414,7 @@ fn entry_refusals() -> Vec<RoleStateRefusal> {
 /// The cases that break a rule the governance model or the ceiling policy
 /// sets.
 fn model_refusals() -> Vec<RoleStateRefusal> {
+    use scp_protocol::context::governance::GovernanceModelConfig;
     use scp_protocol::context::roles::{Capability, CapabilityCeiling, RoleStateError};
     vec![
         RoleStateRefusal {
@@ -6453,6 +6466,39 @@ fn model_refusals() -> Vec<RoleStateRefusal> {
             }),
             want: RoleStateError::CeilingDiffersFromGenesis,
         },
+        RoleStateRefusal {
+            name: "stored engine configuration names another signer set",
+            threshold: true,
+            edit: Box::new(|s| {
+                s.governance_model_config = Some(GovernanceModelConfig::Threshold {
+                    signers: vec![DID("did:example:not-a-signer".to_owned())],
+                    threshold: 1,
+                    voting_window_secs: 86_400,
+                });
+            }),
+            want: RoleStateError::GovernanceConfigDiffers { field: "signers" },
+        },
+        RoleStateRefusal {
+            name: "stored engine configuration names another threshold",
+            threshold: true,
+            edit: Box::new(|s| {
+                if let Some(GovernanceModelConfig::Threshold { threshold, .. }) =
+                    &mut s.governance_model_config
+                {
+                    *threshold = 2;
+                }
+            }),
+            want: RoleStateError::GovernanceConfigDiffers { field: "threshold" },
+        },
+        RoleStateRefusal {
+            name: "stored engine configuration names another model",
+            threshold: true,
+            edit: Box::new(|s| {
+                let admin_did = DID(s.role_state.creator_did.clone());
+                s.governance_model_config = Some(GovernanceModelConfig::SingleAdmin { admin_did });
+            }),
+            want: RoleStateError::GovernanceConfigDiffers { field: "model" },
+        },
     ]
 }
 
@@ -6471,9 +6517,19 @@ async fn import_refuses_inconsistent_role_state() {
         ("control (Threshold)", true),
     ];
     let cases = role_state_refusal_cases();
+    // A snapshot with no stored engine configuration builds the engine from
+    // its params and role state.
+    let drop_config: Box<dyn Fn(&mut scp_runtime_core::context::state::ContextSnapshot)> =
+        Box::new(|s| s.governance_model_config = None);
     let runs = controls
         .iter()
         .map(|(name, threshold)| (*name, *threshold, None, None))
+        .chain(std::iter::once((
+            "control (Threshold, no stored engine configuration)",
+            true,
+            Some(&drop_config),
+            None,
+        )))
         .chain(
             cases
                 .iter()
@@ -6541,9 +6597,19 @@ async fn restore_refuses_inconsistent_role_state() {
         ("control (Threshold)", true),
     ];
     let cases = role_state_refusal_cases();
+    // A snapshot with no stored engine configuration builds the engine from
+    // its params and role state.
+    let drop_config: Box<dyn Fn(&mut scp_runtime_core::context::state::ContextSnapshot)> =
+        Box::new(|s| s.governance_model_config = None);
     let runs = controls
         .iter()
         .map(|(name, threshold)| (*name, *threshold, None, None))
+        .chain(std::iter::once((
+            "control (Threshold, no stored engine configuration)",
+            true,
+            Some(&drop_config),
+            None,
+        )))
         .chain(
             cases
                 .iter()
@@ -13368,7 +13434,7 @@ impl DeliverFixture {
             bob_state.members.insert(DID::from(did));
             // The receive path delivers only a sender holding
             // `messages:write`, so each member gets it.
-            bob_state.role_state.members.insert(did.to_owned());
+            bob_state.role_state.insert_member_for_test(did.to_owned());
             grant_through_genesis(
                 &mut bob_state,
                 &[],
@@ -13832,7 +13898,9 @@ fn send_heartbeat_handler_reports_mutated() {
         .membership
         .add_member(DID::from(ALICE), "member".to_owned(), Vec::new());
     alice_state.members.insert(DID::from(ALICE));
-    alice_state.role_state.members.insert(ALICE.to_owned());
+    alice_state
+        .role_state
+        .insert_member_for_test(ALICE.to_owned());
     grant_through_genesis(&mut alice_state, &[], ALICE, &[Capability::MessagesWrite]);
     let mut cell = ClassSCell::new_for_test(alice_state);
 
@@ -13927,7 +13995,9 @@ fn stalled_custody_fails_signing_handler_with_custody_timeout() {
         .membership
         .add_member(DID::from(ALICE), "member".to_owned(), Vec::new());
     alice_state.members.insert(DID::from(ALICE));
-    alice_state.role_state.members.insert(ALICE.to_owned());
+    alice_state
+        .role_state
+        .insert_member_for_test(ALICE.to_owned());
     grant_through_genesis(&mut alice_state, &[], ALICE, &[Capability::MessagesWrite]);
     let mut cell = ClassSCell::new_for_test(alice_state);
     let public_key = scp_runtime_core::crypto::mls::two_party_test_support::alice_signing_key()
@@ -16140,7 +16210,7 @@ async fn member_removal_survives_crash_before_coalesce() {
     // performs) and sync-persist via the SAME helper the production handler
     // calls before its reply.
     state.membership.remove_member(&removed);
-    state.role_state.members.remove(removed.as_ref());
+    state.role_state.remove_member(removed.as_ref());
     scp_runtime_core::context::snapshot::persist_state_best_effort(&state, &deps, &ctx_key).await;
 
     let handle = sup
@@ -17376,7 +17446,10 @@ async fn suspend_all_survives_crash_before_coalesce() {
     // Apply the `SuspendAccess` mutation (the same `suspend_all` the
     // production arm performs) and sync-persist via the SAME fail-closed
     // primitive that arm now calls before its reply.
-    state.role_state.suspend_all(target.as_ref());
+    state
+        .role_state
+        .suspend_all(target.as_ref())
+        .expect("the target is a member");
     scp_runtime_core::context::snapshot::persist_state_fail_closed(&state, &deps, &ctx_key)
         .await
         .expect("fail-closed persist of the suspend_all transition must succeed");
@@ -17802,7 +17875,7 @@ fn xctx_caller_state(caller_did: &str, creator_did: &str) -> PerContextState {
     // `is_member` reads `membership`; the outbound gate reads `role_state`.
     st.membership
         .add_member(DID(caller_did.to_owned()), "member".to_owned(), Vec::new());
-    st.role_state.members.insert(caller_did.to_owned());
+    st.role_state.insert_member_for_test(caller_did.to_owned());
     grant_through_genesis(
         &mut st,
         &[Capability::OutletInterface, Capability::OutletCallAll],
@@ -17846,7 +17919,7 @@ fn xctx_target_state(caller_did: &str, creator_did: &str) -> PerContextState {
     creator_did.clone_into(&mut st.role_state.creator_did);
     st.membership
         .add_member(DID(caller_did.to_owned()), "member".to_owned(), Vec::new());
-    st.role_state.members.insert(caller_did.to_owned());
+    st.role_state.insert_member_for_test(caller_did.to_owned());
     grant_through_genesis(
         &mut st,
         &[Capability::OutletInterface, Capability::OutletCallAll],
@@ -23397,8 +23470,15 @@ fn align_role_state_with_genesis(state: &mut PerContextState) {
     let mut record = state.role_state.to_record();
     record.ceiling =
         scp_protocol::context::roles::CapabilityCeiling::new(params.ceiling.iter().cloned());
-    state.role_state = scp_protocol::context::roles::ContextRoleState::from_record(record, &params)
-        .expect("the fixture role state is consistent with its genesis params");
+    let context_id = state.role_state.context_id.clone();
+    let threshold = state.governance().class_s.threshold_value;
+    state.role_state = scp_protocol::context::roles::ContextRoleState::from_record(
+        record,
+        &context_id,
+        threshold,
+        &params,
+    )
+    .expect("the fixture role state is consistent with its genesis params");
 }
 
 /// Gives `member` the capabilities `caps` the way a created context does:
@@ -23437,7 +23517,7 @@ fn grant_through_genesis(
             .expect("the handle returns to its lifecycle state");
     }
     align_role_state_with_genesis(state);
-    state.role_state.members.insert(member.to_owned());
+    state.role_state.insert_member_for_test(member.to_owned());
     state
         .role_state
         .system_assign_role(member, &role, &scp_clock::SystemClock)
