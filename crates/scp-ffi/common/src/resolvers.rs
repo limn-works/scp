@@ -1635,10 +1635,9 @@ mod tests {
         let (did, identity_pk, active_vk, agent_vk, value, signature) = {
             use ed25519_dalek::{Signer, SigningKey};
 
-            let mut rng = rand::thread_rng();
-            let identity_sk = SigningKey::generate(&mut rng);
-            let active_sk = SigningKey::generate(&mut rng);
-            let agent_sk = SigningKey::generate(&mut rng);
+            let identity_sk = SigningKey::from_bytes(&rand::random());
+            let active_sk = SigningKey::from_bytes(&rand::random());
+            let agent_sk = SigningKey::from_bytes(&rand::random());
 
             let identity_vk = identity_sk.verifying_key();
             let active_vk = active_sk.verifying_key();
@@ -1649,7 +1648,12 @@ mod tests {
             // Pre-rotation commitment: SHA-256 of a random next identity key.
             let pre_rotation_commitment: [u8; 32] = {
                 use sha2::{Digest, Sha256};
-                Sha256::digest(SigningKey::generate(&mut rng).verifying_key().as_bytes()).into()
+                Sha256::digest(
+                    SigningKey::from_bytes(&rand::random())
+                        .verifying_key()
+                        .as_bytes(),
+                )
+                .into()
             };
 
             let agent_key_bytes = with_agent.then(|| *agent_vk.as_bytes());

@@ -1119,7 +1119,7 @@ mod tests {
         };
 
         // Bob resolves to a key the all-zero signature does not verify under.
-        let bob_key = ed25519_dalek::SigningKey::generate(&mut OsRng).verifying_key();
+        let bob_key = ed25519_dalek::SigningKey::from_bytes(&rand::random()).verifying_key();
         let result = handle_access_key_request(
             &request,
             "ctx-1",
@@ -1157,7 +1157,7 @@ mod tests {
         assert!(matches!(freshness, Err(AccessKeyError::StaleRequest)));
 
         // And the full handler also rejects (due to sig failure):
-        let bob_key = ed25519_dalek::SigningKey::generate(&mut OsRng).verifying_key();
+        let bob_key = ed25519_dalek::SigningKey::from_bytes(&rand::random()).verifying_key();
         let result = handle_access_key_request(
             &request,
             "ctx-1",
@@ -1242,7 +1242,7 @@ mod tests {
     /// positive control.
     #[test]
     fn handle_access_key_request_rejects_another_context() {
-        let bob = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let bob = ed25519_dalek::SigningKey::from_bytes(&rand::random());
         let resolver = resolver(&[("did:dht:bob", bob.verifying_key())]);
         let access_key = generate_access_key("ctx-1", "did:dht:alice");
         let request = signed_request(&bob, "did:dht:bob", "ctx-other", pt(4), 1_700_000_000);
@@ -1281,8 +1281,8 @@ mod tests {
     /// control, and a DID that resolves to no key fails closed.
     #[test]
     fn handle_access_key_request_verifies_against_the_claimed_did() {
-        let bob = ed25519_dalek::SigningKey::generate(&mut OsRng);
-        let mallory = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let bob = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+        let mallory = ed25519_dalek::SigningKey::from_bytes(&rand::random());
         let resolver = resolver(&[
             ("did:dht:bob", bob.verifying_key()),
             ("did:dht:mallory", mallory.verifying_key()),
@@ -1337,7 +1337,7 @@ mod tests {
         let mut nonce_dedup = NonceDedup::new();
 
         // 1. Generate requester's Ed25519 keypair.
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let verifying_key = signing_key.verifying_key();
 
         // 2. Generate a DHKEM(P-256) wrapping keypair for the requester
@@ -1430,7 +1430,7 @@ mod tests {
         use ed25519_dalek::{Signer, SigningKey};
 
         let mut nonce_dedup = NonceDedup::new();
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let verifying_key = signing_key.verifying_key();
 
         let wrapping_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);

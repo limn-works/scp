@@ -1024,7 +1024,7 @@ mod tests {
     ) -> AttestorInfo {
         use ed25519_dalek::Signer;
 
-        let signing_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
         resolver.keys.insert(
             issuer.to_owned(),
             signing_key.verifying_key().to_bytes().to_vec(),

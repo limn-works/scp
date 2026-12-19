@@ -1381,7 +1381,7 @@ mod tests {
     /// exercises the anti-trap path where `init_key == encryption_key` is
     /// legitimate.
     fn valid_fixture(kind: TriggerKind) -> (KeyPackageAttestation, Truth, SigningKey) {
-        let signer = SigningKey::generate(&mut OsRng);
+        let signer = SigningKey::from_bytes(&rand::random());
         let leaf_sig = rand_key();
         let leaf_enc = rand_key();
         let leaf_wrap = rand_key();
@@ -1441,7 +1441,9 @@ mod tests {
         // A rotated-away #active key: the caller resolves a DIFFERENT current
         // key than the one that signed. Signature must fail (rotation revokes).
         let (att, mut truth, _s) = valid_fixture(TriggerKind::Add);
-        truth.signer_pubkey = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        truth.signer_pubkey = SigningKey::from_bytes(&rand::random())
+            .verifying_key()
+            .to_bytes();
         assert_eq!(
             verify_attestation(&att, &truth.ctx()),
             Err(AttestationVerifyError::SignatureInvalid)
@@ -1453,7 +1455,9 @@ mod tests {
         // Rotation revokes on an Update's resolution SUCCESS too, exactly as on
         // an Add (§9.7.1 check 1: a rotated key still rejects).
         let (att, mut truth, _s) = valid_fixture(TriggerKind::Update);
-        truth.signer_pubkey = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        truth.signer_pubkey = SigningKey::from_bytes(&rand::random())
+            .verifying_key()
+            .to_bytes();
         assert_eq!(
             verify_attestation(&att, &truth.ctx()),
             Err(AttestationVerifyError::SignatureInvalid)

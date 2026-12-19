@@ -1514,8 +1514,7 @@ mod tests {
 
     /// Creates a test signing key and returns (`signing_key`, `verifying_key_bytes`).
     fn test_keypair() -> (SigningKey, Vec<u8>) {
-        let mut rng = rand::rngs::OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let verifying_key = signing_key.verifying_key();
         (signing_key, verifying_key.to_bytes().to_vec())
     }

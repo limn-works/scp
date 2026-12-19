@@ -11314,8 +11314,7 @@ class SignOnlyCustody:
     ) {
         use pyo3::types::PyModule;
 
-        let signer =
-            std::sync::Arc::new(ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng));
+        let signer = std::sync::Arc::new(ed25519_dalek::SigningKey::from_bytes(&rand::random()));
         let signer_pk = signer.verifying_key();
 
         let signer_for_sign = Arc::clone(&signer);

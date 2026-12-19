@@ -138,8 +138,7 @@ async fn disabled_node_resolution_returns_ok_none_for_unknown_did() {
     // A well-formed-but-unpublished did:dht:z identifier.
     let did = {
         use ed25519_dalek::SigningKey;
-        let mut rng = rand::thread_rng();
-        let vk = SigningKey::generate(&mut rng).verifying_key();
+        let vk = SigningKey::from_bytes(&rand::random()).verifying_key();
         format!("did:dht:z{}", zbase32::encode(vk.as_bytes()))
     };
 
@@ -260,8 +259,7 @@ fn live_mainline_pkarr_roundtrip() {
             .into_client()
             .expect("build real Pkarr client");
 
-        let mut rng = rand::thread_rng();
-        let sk = SigningKey::generate(&mut rng);
+        let sk = SigningKey::from_bytes(&rand::random());
         let vk = sk.verifying_key();
         let value = b"live-roundtrip-did-document";
         let seq = 1u64;
