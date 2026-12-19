@@ -39,7 +39,7 @@ jobs:
       # first on PATH and openssl-src's Configure exits 2.
       - name: Test the executable exit fence
         shell: pwsh
-        run: cargo test -p scp-sqlite-pools --features rusqlite/bundled-sqlcipher-vendored-openssl --test exit_windows
+        run: cargo test -p scp-sqlite-pools --profile ci-bridge --features rusqlite/bundled-sqlcipher-vendored-openssl --test exit_windows
       - name: Create virtualenv and install dependencies
         shell: pwsh
         run: |
@@ -52,7 +52,7 @@ jobs:
       - name: Build the PyO3 extension
         shell: pwsh
         working-directory: bindings/python
-        run: maturin build --profile ci-bridge --features testing --out dist -i python3.12
+        run: maturin build --profile ci-bridge --features testing,vendored-openssl --out dist -i python3.12
       # The child imports `scp_sdk` from the source tree, as every other PyO3 consumer
       # in this workflow does, so the extension goes beside the Python package.
       - name: Place the extension beside the Python package

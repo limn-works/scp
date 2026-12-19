@@ -5506,12 +5506,16 @@ jobs:
   # terminating every other thread before SQLCipher's `DllMain` runs, which the spec
   # states as a limit, so the last step prints how 100 `python.exe` children end
   # and asserts nothing. The `rust` and `python` outputs select it because the DLL
-  # step loads scp-ffi, whose dependency closure is most of the workspace. Like the
-  # native-c-* jobs it runs on a pull_request event only.
+  # step loads scp-ffi, whose dependency closure is most of the workspace.
+  # It runs in the merge queue only, before every merge those outputs select. On a
+  # Windows runner with no cargo cache it compiles OpenSSL and SQLCipher from
+  # source, about seven minutes, and scp-ffi's closure, about five more, which a
+  # pull request's wall-time bound does not hold; both steps build under the
+  # `ci-bridge` profile, so OpenSSL and SQLCipher compile once.
   sqlite-exit-windows:
     needs: changes
     if: >-
-      github.event_name == 'pull_request' &&
+      github.event_name == 'merge_group' &&
       (needs.changes.outputs.rust == 'true' ||
       needs.changes.outputs.python == 'true')
     name: SQLCipher exit fence (x86_64-pc-windows-msvc)
@@ -5540,20 +5544,22 @@ jobs:
       # because a Windows runner has no OpenSSL for libsqlite3-sys to find.
       - name: Test the executable exit fence
         shell: pwsh
-        run: cargo test -p scp-sqlite-pools --features rusqlite/bundled-sqlcipher-vendored-openssl --test exit_windows
+        run: cargo test -p scp-sqlite-pools --profile ci-bridge --features rusqlite/bundled-sqlcipher-vendored-openssl --test exit_windows
       - name: Create virtualenv and install dependencies
         shell: pwsh
         run: |
           python -m venv .venv
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .venv\Scripts\python.exe -m pip install --require-hashes -r .github/requirements/python-test.txt
-      # `testing` compiles the in-memory identity the child uses. `-i` names the
+      # `testing` compiles the in-memory identity the child uses, and
+      # `vendored-openssl` is the wheel's own: maturin's `--features` replaces the
+      # list in pyproject.toml, and without it libsqlite3-sys finds no OpenSSL. `-i` names the
       # interpreter pyo3 builds for, because a Windows runner has no python3.12
       # command for the workflow's PYO3_PYTHON to name.
       - name: Build the PyO3 extension
         shell: pwsh
         working-directory: bindings/python
-        run: maturin build --profile ci-bridge --features testing --out dist -i python3.12
+        run: maturin build --profile ci-bridge --features testing,vendored-openssl --out dist -i python3.12
       # The child imports `scp_sdk` from the source tree, as every other PyO3 consumer
       # in this workflow does, so the extension goes beside the Python package.
       - name: Place the extension beside the Python package

@@ -884,11 +884,13 @@ NATIVE_C_JOBS = ("native-c-manylinux-aarch64", "native-c-universal2", "native-c-
 PULL_REQUEST_ONLY_FILTER_JOBS += NATIVE_C_JOBS
 
 # Jobs the `rust` and `python` outputs select whose `if:` also reads
-# `github.event_name == 'pull_request' && …`. sqlite-exit-windows runs the Windows
-# exit-fence test and records how `python.exe` children end, which a pull request
-# needs and a merge_group or push run repeats for nothing.
+# `github.event_name == 'merge_group' && …`. sqlite-exit-windows runs the Windows
+# exit-fence test and records how `python.exe` children end. It compiles OpenSSL
+# and SQLCipher from source on a Windows runner with no cargo cache, past a pull
+# request's wall-time bound, so the merge queue runs it before every merge and a
+# pull_request or push run skips it.
 SQLITE_EXIT_JOBS = ("sqlite-exit-windows",)
-PULL_REQUEST_ONLY_FILTER_JOBS += SQLITE_EXIT_JOBS
+MERGE_GROUP_ONLY_FILTER_JOBS = SQLITE_EXIT_JOBS
 
 # Jobs a `changes` filter output selects whose `if:` also reads
 # `github.event_name == 'push' && …`.
@@ -982,6 +984,8 @@ def on_event(filter_runs: dict[str, bool], event: str) -> dict[str, bool]:
     runs |= dict.fromkeys(NOT_ON_PUSH_FILTER_JOBS if push else PUSH_ONLY_FILTER_JOBS, False)
     if event != "pull_request":
         runs |= dict.fromkeys(PULL_REQUEST_ONLY_FILTER_JOBS, False)
+    if event != "merge_group":
+        runs |= dict.fromkeys(MERGE_GROUP_ONLY_FILTER_JOBS, False)
     return (
         runs
         | dict.fromkeys(EVENT_ONLY_JOBS, event == "pull_request")
