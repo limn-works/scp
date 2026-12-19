@@ -24,7 +24,8 @@
 //!   `sqlite3_config(SQLITE_CONFIG_PAGECACHE, NULL, 0, 0)` once, which sets
 //!   the count to 0 and configures no page-cache buffer, and records the
 //!   result. `SQLite` accepts the call only before it starts and returns
-//!   `SQLITE_MISUSE` after, so `SQLITE_OK` shows that `SQLite` had not started
+//!   `SQLITE_MISUSE` after, so, while no code starts `SQLite` on another
+//!   thread during the call, `SQLITE_OK` shows that `SQLite` had not started
 //!   and will start with no bulk block, whatever options compiled it. Every
 //!   open reads the record first and refuses with
 //!   [`PoolsError::SqliteStartedFirst`] unless it is `SQLITE_OK`, so code that
@@ -88,6 +89,17 @@
 //! page-cache buffer or custom page cache after `sqlite3_shutdown`, between an
 //! open's page-cache buffer check and its connection, after which that
 //! connection keeps its pages there although the check read 0.
+//!
+//! A second limit, of the recorded configuration result alone, is code in
+//! the same process that starts `SQLite` on another thread while the
+//! configuration call runs. `pcache1Init` reads the page count during
+//! `sqlite3_initialize`, which marks `SQLite` started only after it returns,
+//! and `sqlite3_config` takes no lock, so a call that lands in between
+//! returns `SQLITE_OK` and every page cache still allocates a bulk block.
+//! Every open in this crate makes the call inside the same `OnceLock` and
+//! waits for it, so only code that starts the same copy of `SQLite` without
+//! the call, such as a Swift host application's own `SQLite` calls, can be
+//! that other thread.
 //!
 //! Each constructor runs the pragma in a statement of its own and then calls
 //! [`require_memory_security`], which reads the pragma back and refuses unless
@@ -272,7 +284,8 @@ fn page_cache_configuration() -> c_int {
 }
 
 /// Only `SQLITE_OK` shows that `SQLite` had not started when the call set
-/// the page count to 0.
+/// the page count to 0, and it shows that only while no code starts `SQLite`
+/// on another thread during the call (crate docs, second limit).
 const fn require_configured(code: c_int) -> Result<(), PoolsError> {
     if code == ffi::SQLITE_OK {
         Ok(())

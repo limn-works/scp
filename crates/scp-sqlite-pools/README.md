@@ -18,8 +18,9 @@ the connection's first statement:
   `sqlite3_config(SQLITE_CONFIG_PAGECACHE, NULL, 0, 0)` once, which sets the
   count to 0 and configures no page-cache buffer, and records the result.
   SQLite accepts the call only before it starts and returns `SQLITE_MISUSE`
-  after, so `SQLITE_OK` shows that SQLite will start with no bulk block,
-  whatever options compiled it. Every open reads the record first and fails
+  after, so, while no code starts SQLite on another thread during the call,
+  `SQLITE_OK` shows that SQLite will start with no bulk block, whatever
+  options compiled it. Every open reads the record first and fails
   with `PoolsError::SqliteStartedFirst` unless it is `SQLITE_OK`, so code
   that starts the same copy of SQLite before the first open makes every open
   in the process fail. `configure_page_cache()` makes the same call for a
@@ -74,6 +75,16 @@ unwiped while the readback still returns `1`; resetting the
 `SQLITE_STATUS_PAGECACHE_USED` high-water mark; and installing a page-cache
 buffer or custom page cache after `sqlite3_shutdown`, between an open's
 page-cache buffer check and its connection.
+
+A second limit, of the recorded configuration result alone, is code in the
+same process that starts SQLite on another thread while the configuration
+call runs. SQLite reads the page count during its startup and marks itself
+started only at the end of it, and `sqlite3_config` takes no lock, so a call
+that lands in between returns `SQLITE_OK` and every page cache still
+allocates a bulk block. Every open in this crate makes the call inside one
+`OnceLock` and waits for it, so only code that starts the same copy of SQLite
+without the call, such as a Swift host application's own SQLite calls, can be
+that other thread.
 
 `lookaside_use` reports a connection's
 lookaside use, which is zero for a connection this crate opened.
