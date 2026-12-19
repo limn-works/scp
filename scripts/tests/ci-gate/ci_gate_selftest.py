@@ -463,6 +463,7 @@ Run: python3 scripts/tests/ci-gate/ci_gate_selftest.py [--group docs|rest|all]
 from __future__ import annotations
 
 import argparse
+import ast
 import copy
 import functools
 import hashlib
@@ -6466,7 +6467,7 @@ OFFLINE_FLAGS = {"--offline", "--frozen"}
 DOCKER_OFFLINE_ENV = re.compile(r"""(?:^|\s)CARGO_NET_OFFLINE(?:=|\s+)(["']?)true\1(?:\s|$)""")
 
 
-def dockerfile_instructions(text: str) -> list[tuple[str, str]]:
+def offline_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
     """Return (KEYWORD, arguments) for each instruction, continuations joined.
 
     Docker drops a comment line even inside a continuation, so this reader does too.
@@ -6505,7 +6506,7 @@ def dockerfile_offline_gaps(label: str, text: str) -> list[str]:
     scripts: set[str] = set()
     fetched = offline = False
     current = None
-    for keyword, rest in dockerfile_instructions(text):
+    for keyword, rest in offline_dockerfile_instructions(text):
         flagless = [word for word in rest.split() if not word.startswith("--")]
         if keyword == "FROM":
             base = flagless[0].lower() if flagless else ""
@@ -6814,7 +6815,7 @@ def check_offline_cargo(documents: list[tuple[Path, dict]]) -> None:
 
     # Dockerfile controls: the reader, then the image the docker-image job builds,
     # broken one way at a time.
-    read = dockerfile_instructions("RUN a \\\n# note\n    && b\nENV X=1\n")
+    read = offline_dockerfile_instructions("RUN a \\\n# note\n    && b\nENV X=1\n")
     check(
         "the Dockerfile reader joins a continuation and drops a comment line inside it",
         read == [("RUN", "a  && b"), ("ENV", "X=1")],
@@ -16596,6 +16597,80 @@ def run_test_prebuild(inputs: Inputs) -> None:
         )
 
 
+def module_rebindings(source: str) -> list[str]:
+    """Each module-level name a Python source binds a second time.
+
+    CRITERION: among the statements directly in the module body, a `def`, `async def`
+    or `class`, and every name an assignment or annotated assignment binds, binds a
+    name no earlier such statement bound.
+
+    WHY: a module of several thousand lines that two branches extend can gain two
+    helpers of one name with different bodies. Both merge without a conflict, and the
+    later one replaces the earlier for every caller, so a check written against the
+    first body runs against the second and passes or fails for the wrong reason (a
+    branch's `FAKE_CARGO` once replaced the pyo3 layout check's own). A pytest file
+    loses the earlier test outright.
+    """
+    seen: dict[str, int] = {}
+    found: list[str] = []
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = [node.name]
+        elif isinstance(node, ast.Assign):
+            names = [
+                name.id
+                for target in node.targets
+                for name in ast.walk(target)
+                if isinstance(name, ast.Name)
+            ]
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names = [node.target.id]
+        else:
+            continue
+        for name in names:
+            if name in seen:
+                found.append(f"{name} (line {seen[name]}, again at line {node.lineno})")
+            else:
+                seen[name] = node.lineno
+    return found
+
+
+def run_module_names(inputs: Inputs) -> None:
+    print("module-names — no Python script under scripts/ binds a module-level name twice")
+    own = module_rebindings(Path(__file__).read_text(encoding="utf-8"))
+    check(
+        "ci_gate_selftest.py binds each module-level function, class and constant name once",
+        not own,
+        "; ".join(own),
+    )
+    others = {
+        str(path.relative_to(REPO)): module_rebindings(path.read_text(encoding="utf-8"))
+        for path in sorted((REPO / "scripts").rglob("*.py"))
+        if "__pycache__" not in path.parts
+    }
+    check(
+        "every Python script under scripts/ binds each module-level name once",
+        not any(others.values()),
+        "; ".join(f"{path}: {', '.join(found)}" for path, found in others.items() if found),
+    )
+    # Controls: a planted second binding of each kind is reported, and a rebinding
+    # inside a function or a class is not.
+    for label, source in (
+        ("a second `def`", "def f():\n    return 1\n\n\ndef f():\n    return 2\n"),
+        ("a `class` rebinding a function", "def f():\n    pass\n\n\nclass f:\n    pass\n"),
+        ("a second constant", "FAKE_CARGO = 'a'\nFAKE_CARGO = 'b'\n"),
+        ("an annotated rebinding", "X: int = 1\nX: int = 2\n"),
+        ("a tuple target", "A = 1\nA, B = 2, 3\n"),
+    ):
+        check(f"module-names reports {label}", bool(module_rebindings(source)), source)
+    control = "def f():\n    x = 1\n    x = 2\n\n\nclass C:\n    y = 1\n    y = 2\n"
+    check(
+        "module-names leaves a rebinding inside a function or a class alone",
+        not module_rebindings(control),
+        f"{module_rebindings(control)}",
+    )
+
+
 CHECKS: dict[str, Callable[[Inputs], None]] = {
     "timeout": run_timeout,
     "action-ref": run_action_ref,
@@ -16642,6 +16717,7 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
     "verified-download": run_verified_download,
     "test-prebuild": run_test_prebuild,
     "uniffi-bindgen-script": run_uniffi_bindgen_script,
+    "module-names": run_module_names,
 }
 
 # CRITERION for GROUPS: a check belongs to `docs` when a file outside the `code`
@@ -16704,6 +16780,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "verified-download",
         "test-prebuild",
         "uniffi-bindgen-script",
+        "module-names",
     ),
 }
 
