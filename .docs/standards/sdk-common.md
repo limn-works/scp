@@ -864,9 +864,9 @@ UniFFI-generated callback interfaces invoke the foreign callback on whatever Rus
 
 The shared tokio `Runtime` created at FFI initialization (`scp_init()`) must be called exactly once. A second call from Go/C#/Java will panic or return an error. **Rule:** Guard initialization with a `Once` / `OnceCell`. Document in all cbindgen-based SDK READMEs that `init()` is not reentrant.
 
-### 4. Shutdown ordering: language cleanup before Rust runtime drop
+### 4. Shutdown ordering: the runtime is never dropped
 
-If the Rust tokio runtime is dropped while language-side objects still hold FFI handles, those objects will attempt to call into a dead runtime. **Rule:** SDKs must ensure all SCP objects are disposed/closed before the FFI runtime is shut down. Implement a shutdown hook or reference counter that blocks runtime drop until all outstanding handles are released (with a configurable timeout, default 5 seconds). No bridge registers an exit hook for SQLCipher, because the instance's `ConnectionFence` fences its connections at process exit (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment 2026-12-19).
+Each bridge keeps its tokio `Runtime` in a `static`, and Rust never drops a `static`, so no bridge drops its runtime at exit and no language object can call into a dropped runtime. The runtime's tasks keep running while the host exits, and no hook waits for them. **Rule:** an SDK flushes an instance's contexts and closes its store only through `shutdown(timeout)`, and its `shutdown` documentation states what exiting without it does: exit waits up to 10 seconds for a store operation in progress, the transaction in progress is lost, and a connection lock still held at that bound ends the process with status 70. No bridge registers an exit hook for SQLCipher or for its runtime, because the instance's `ConnectionFence` fences its connections at process exit (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment 2026-12-19; ADR-013, ADR-021 and ADR-022, each amended 2026-12-19; §17.6 of the persistence and storage spec, Connections at Process Exit).
 
 ### 5. An async NAPI export owns what its future reads
 

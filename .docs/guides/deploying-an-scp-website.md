@@ -32,9 +32,11 @@ for the example.
 
 What changes between deployments is **not the code** — it's a few `HostSiteConfig` fields plus
 the surrounding network plumbing. The same `host_site` call powers all three recipes below; each
-recipe lists only the option deltas and the external infrastructure. Each recipe also passes a
-`scp_sqlite_pools::ConnectionFence`, under which every SQLCipher store of the site opens; it fences
-those stores' connections when the process exits (persistence spec §17.6, Connections at Process
+recipe lists only the option deltas and the external infrastructure. `host_site` opens the
+site's SQLCipher stores under a connection fence it constructs itself and fences them before it
+returns; an executable runs its `main` through `scp_sqlite_pools::run_executable`, which builds
+the runtime, shuts it down with a bounded wait, and fences before `main` returns, as
+`crates/scp-node/examples/website.rs` does (persistence spec §17.6, Connections at Process
 Exit).
 
 The three knobs that matter:
@@ -70,8 +72,7 @@ host_site(HostSiteConfig {
     storage_path: Some("./data".into()),
     dht: DhtMode::Production,    // publish address->DID so the site is DID-discoverable
     // tls defaults to TlsMode::SelfSigned — self-signed HTTPS (be your own CA)
-    // probe + open a router port via NAT-PMP/UPnP; the pool fences the site's SQLCipher stores at exit
-    ..HostSiteConfig::defaults(Reach::NatTraversal, ConnectionFence::new()?)
+    ..HostSiteConfig::defaults(Reach::NatTraversal)  // probe + open a router port via NAT-PMP/UPnP
 })
 ```
 
@@ -121,12 +122,9 @@ host_site(HostSiteConfig {
     storage_path: Some("./data".into()),
     // tls defaults to TlsMode::SelfSigned — self-signed HTTPS origin; tunnel connects noTLSVerify
     // dht defaults to DhtMode::Disabled — don't publish; the tunnel hostname is the address
-    ..HostSiteConfig::defaults(
-        Reach::Tunnel {
-            public_url: "https://example.com".into(),  // the tunnel provides reachability; no NAT probe
-        },
-        ConnectionFence::new()?,
-    )
+    ..HostSiteConfig::defaults(Reach::Tunnel {
+        public_url: "https://example.com".into(),  // the tunnel provides reachability; no NAT probe
+    })
 })
 ```
 
@@ -171,12 +169,9 @@ host_site(HostSiteConfig {
     storage_path: Some("./data".into()),
     tls: TlsMode::Plaintext,         // node serves plain HTTP on loopback; proxy adds TLS
     // dht defaults to DhtMode::Disabled
-    ..HostSiteConfig::defaults(
-        Reach::Tunnel {
-            public_url: "https://example.com".into(),  // the proxy faces the internet, not the node
-        },
-        ConnectionFence::new()?,
-    )
+    ..HostSiteConfig::defaults(Reach::Tunnel {
+        public_url: "https://example.com".into(),  // the proxy faces the internet, not the node
+    })
 })
 ```
 

@@ -2527,13 +2527,13 @@
         "The runtime is multi-threaded (default thread count) and stored in a `OnceCell<Runtime>`.",
         "All async bridge functions declared with `async fn` use PyO3's native async support, which automatically bridges between the tokio runtime and Python's asyncio event loop.",
         "Runtime isolation: The tokio runtime is NEVER accessed via `block_on` from within an async context. All sync->async bridging happens in the Python layer (via `run_coroutine_threadsafe` to a dedicated asyncio loop), which then calls the async bridge functions normally. The Rust side only ever sees async function calls driven by PyO3's native async machinery.",
-        "Runtime shutdown is handled on module finalization (Python interpreter exit). The `Runtime` is dropped, which waits for in-flight tasks to complete (with a 5-second timeout).",
+        "Runtime shutdown at Python interpreter exit: the `Runtime` lives in a `static`, which Rust never drops, so interpreter exit neither drops the runtime nor waits for its tasks (ADR-013, amended 2026-12-19). An instance that is not shut down keeps its store open through exit, and its `ConnectionFence` fences the store's SQLCipher connections before SQLCipher's teardown runs (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment 2026-12-19; §17.6 of the persistence and storage spec, Connections at Process Exit).",
         "`maturin develop` builds the extension in-place for development.",
         "`maturin build --release` produces optimized wheels.",
         "CI builds wheels for Linux (manylinux_2_28 x86_64 + aarch64), macOS (universal2), Windows (x86_64).",
         "`maturin publish` uploads built wheels to PyPI for `pip install scp-python` distribution.",
         "FFI safety: The tokio runtime MUST NEVER block on Python GIL acquisition. All GIL-requiring operations are dispatched via `Python::with_gil()` from non-async contexts or use PyO3's native async machinery which handles GIL release automatically.",
-        "Shutdown ordering: Python cleanup (GC, __del__, atexit handlers) completes BEFORE the Rust tokio runtime is dropped. Module finalization respects this ordering to prevent use-after-free of Rust objects from Python destructor callbacks."
+        "Shutdown ordering: Python cleanup (GC, __del__, atexit handlers) runs while the Rust tokio runtime is still alive, because the runtime is never dropped, so no Python destructor callback reaches a dropped runtime (ADR-013, amended 2026-12-19)."
       ],
       "actionItems": [
         "Create `scp-ffi/pyo3/lib.rs` with `#[pymodule]` entry point for `_scp_core`.",
@@ -4673,7 +4673,7 @@
         "Rust scaffolding connects UDL definitions to scp-core implementations",
         "All bridged functions pass conformance tests from scaffold/shared.md",
         "FFI safety: UniFFI callbacks execute on Rust threads, NOT the Swift/Kotlin main thread. All callback implementations must be thread-safe and must not assume main-thread execution. Swift callbacks must not touch UIKit/SwiftUI directly; Kotlin callbacks must not assume Looper context.",
-        "Shutdown ordering: Swift/Kotlin cleanup (ARC release, deinit, lifecycle callbacks) completes BEFORE the Rust tokio runtime is dropped. Implement a reference counter or shutdown hook that blocks runtime drop until all outstanding FFI handles are released (with a configurable timeout, default 5 seconds)."
+        "Shutdown ordering: Swift/Kotlin cleanup (ARC release, deinit, lifecycle callbacks) runs while the Rust tokio runtime is still alive, because the runtime lives in a `static` that Rust never drops; library unload neither drops it nor waits for its tasks, and no reference counter or shutdown hook exists (ADR-021, amended 2026-12-19). An instance's store is protected at exit by its `ConnectionFence` (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment 2026-12-19; §17.6 of the persistence and storage spec, Connections at Process Exit)."
       ],
       "actionItems": [
         "Create crates/scp-ffi/uniffi/src/bridge.rs with async bridging implementations",
@@ -4730,7 +4730,7 @@
         "Streaming via napi-rs callback patterns for message streams",
         "Native filesystem and threading available",
         "napi build produces valid npm native addon",
-        "Shutdown ordering: Node.js/Bun process exit handlers complete cleanup of JavaScript references before the Rust runtime is dropped. napi-rs registered cleanup hooks block runtime drop until all outstanding handles are released (with a configurable timeout, default 5 seconds)."
+        "Shutdown ordering: the Rust runtime is never dropped, and the napi-rs environment cleanup hook waits for no task (ADR-022 item 11, amended 2026-12-19). Every NAPI async export clones the instance and each handle it reads before it spawns its future, so a future still running when Node.js/Bun tears the environment down reads no freed object, and an instance's store is protected at exit by its `ConnectionFence` (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment 2026-12-19; §17.6 of the persistence and storage spec, Connections at Process Exit)."
       ],
       "actionItems": [
         "Create crates/scp-ffi-napi/Cargo.toml with napi, napi-derive dependencies",
