@@ -2,6 +2,8 @@
 
 **Status:** Accepted 2026-11-03. Alec approved the split and its enforcement-file changes on 2026-11-03: "Yes split it do it all in one go".
 
+**Amended 2026-12-19 by ADR-071:** the lifecycle domain's import method serves only a running context's `Import` mode (`05-contexts.md` §5.16.2, "Move"), which opens an HPKE Auth move export and runs the checks of §5.16.2 step 4. `validate_export_for_import`, which verified the withdrawn ADR-050 signature, has no caller left in the specs. The call invariant `snapshot-validation-on-import` in `.docs/standards/sdk-capability-matrix.json` and its entry in `call-invariants-baseline.json` stay until the code change that deletes `validate_export_for_import`; that change removes both and adds a call invariant requiring the checks of `05-contexts.md` §5.16.2 step 4 in `Import` mode. Lines 10, 81, 215, 288 and 323 keep their names until that code change lands.
+
 **Corrected 2026-11-03:** the execution plan (`~/.claude/plans/runtime-split-plan.md`, §0 "Inventory check against main") checked this record against `main` and found six corrections, which this record now carries:
 1. Five domain sites read `ActorDeps::owned_identity`, which a domain crate cannot reach. Core adds `ActorDeps::my_wrapping_key` (§How ADR-049 stays intact, Decision 5).
 2. `context/pseudonym_rotation_runtime_tests.rs` and three other context test files move to the messaging crate, not to core (§Decision item 5).

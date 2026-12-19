@@ -340,6 +340,8 @@ Allow-list (sites that actually carry a `tokio::sync::Mutex`). Every site below 
 
 - `Supervisor::write_lock: tokio::sync::Mutex<()>` — the ArcSwap+write_lock write-serialization guard. Cold write path, not a per-command read.
 - `Supervisor::bootstrap_spawn_lock: tokio::sync::Mutex<()>` — serializes the same-id bootstrap-spawn sequence (all three lifecycle bootstrap variants: `create_context`, `import_context`, standing-recreate). Cold bootstrap path, not a per-command read.
+
+  **Amended 2026-12-19 by ADR-071:** the lifecycle bootstrap variants are a running context's three start modes, `Found`, `Resume` and `Import` (`05-contexts.md` §5.16.2, "Start"), and standing-recreate; no member SDK imports a context.
 - `ProductionMlsBackend::join_gate: tokio::sync::Mutex<()>` — serializes the `join_from_welcome` consumed-init-key retrieve→join→store sequence (TOCTOU guard). Acquired only on a join, not on a per-command read path.
 - OpenMLS storage adapter internals (sync upstream trait).
 - FFI sync boundaries.

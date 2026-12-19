@@ -1862,47 +1862,9 @@ indexed signature (raw form, 64):  e06a292f1bb82840708833e72107fee5e97c7344feb53
 
 **Conformance procedure.** Rebuild the snapshot from the key-entry order §9.7.4.2's definitions state, read byte 43 of each key entry, and compare the nine values against the table above. An implementation that numbers `CustodyType` from `0x00`, or that orders the nine variants differently, produces a different snapshot, a different preimage, a different digest, and a different identifier.
 
-### Vector 52: the context-export signature preimage, with its length-prefixed JCS field
+### Vector 52: the context-export signature preimage — deleted 2026-12-19
 
-`23-sync-and-offline-strategy.md` §23.16.8 fixes the export preimage as the separator, the one-byte scope tag, the 32-byte `key_state_head` written raw, and `JCS(ContextSnapshot)`. **`JCS(ContextSnapshot)` is a variable-length field, so it carries §9.5.1's 4-byte big-endian length prefix.** Without that pinned, a producer reading the displayed formula literally writes the JCS bytes bare, the two digests differ, and every export one binding signs fails at the other with an import abort naming tampering rather than an encoding split.
-
-The snapshot below is a fixture, not a protocol object: it is the smallest ASCII JSON value that exercises RFC 8785 member ordering.
-
-```
-scope_tag:            0x00   (Full)
-key_state_head:       5d23919df0fa99fb5076951e9b98aba559d7fb0dcab48cb0bbc40fe5df4ff568
-JCS bytes:            244
-JCS length prefix:    000000f4
-preimage_len:         303
-```
-
-**JCS(ContextSnapshot):**
-
-```
-{"context_id":"b0e0d2ec6d9d4d2f9c4e7a1b3f5c8d90","created_at":1700000000,"creator_did":"<scp-identifier:creator>","event_log_merkle_root":"0000000000000000000000000000000000000000000000000000000000000000","key_boundaries":[],"schema_version":3}
-```
-
-**Preimage (303 bytes):**
-
-```
-  5343502d434f4e544558542d4558504f52542d56333a005d23919df0fa99fb50
-  76951e9b98aba559d7fb0dcab48cb0bbc40fe5df4ff568000000f47b22636f6e
-  746578745f6964223a2262306530643265633664396434643266396334653761
-  31623366356338643930222c22637265617465645f6174223a31373030303030
-  3030302c2263726561746f725f646964223a223c7363702d6964656e74696669
-  65723a63726561746f723e222c226576656e745f6c6f675f6d65726b6c655f72
-  6f6f74223a223030303030303030303030303030303030303030303030303030
-  3030303030303030303030303030303030303030303030303030303030303030
-  303030303030222c226b65795f626f756e646172696573223a5b5d2c22736368
-  656d615f76657273696f6e223a337d
-```
-
-```
-preimage_digest:      45db170bec7a4d4b78eee252e8ad5b482b6bb3fcde52da077644d614073a5530
-signature (64 raw):   084e4c3594673330da112f97e0ff168abe9d1919310f5930841dbaf47ec455077d866c731e1dbc83af51aa5067e857831754015769d9da4e400b144298c8e5f3
-```
-
-The signer is §25.2's secondary key, the `#active` key of Vector 41's identity.
+**This vector is gone and this heading records why.** A member's SDK exports and imports no context state (`05-contexts.md` §5.16.7, "What it keeps"; ADR-071, "What not to build"), so the `SCP-CONTEXT-EXPORT-V3:` preimage this vector pinned belongs to no construct. A running context moves by the move export of `05-contexts.md` §5.16.2, "Move". That export is an HPKE Auth seal with info `"SCP-CONTEXT-MOVE-V1:" ‖ genesis_hash ‖ new_host_key` and signs no preimage, so this vector cannot pin it. The number 52 is not reused.
 
 ## 25.27 Witness-Layer and Node Vectors (§9.6.3, §9.7.4.2 definitions, §9.7.4.3, §9.18.2)
 
