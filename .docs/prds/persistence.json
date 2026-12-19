@@ -706,6 +706,7 @@
         }
       ],
       "details": {
+        "superseded_by": ["RCTX-016"],
         "phase": 2,
         "crate": "scp-core"
       }
