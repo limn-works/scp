@@ -55,7 +55,7 @@ SCP has layers; a gap can live in any link between them. Build a matrix — requ
 | Layer | Location |
 |-------|----------|
 | Pure protocol types | `crates/scp-protocol/` |
-| Async orchestration (Supervisor, actor-per-context) | `crates/scp-runtime/` |
+| Async orchestration (Supervisor, actor-per-context) | `crates/scp-runtime-core/`; per-domain logic in `crates/scp-runtime-<domain>/` |
 | PyO3 bridge (reference, 100% target) | `crates/scp-ffi/src/` |
 | UniFFI bridge (Swift, Kotlin) | `crates/scp-ffi/uniffi/` |
 | NAPI bridge (Node/Bun → TS) | `crates/scp-ffi/napi/` |
