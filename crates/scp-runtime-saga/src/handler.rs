@@ -3651,7 +3651,6 @@ fn hex_output_hash(output_bytes: &[u8]) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::collections::HashSet;
     use std::sync::Arc;
 
     use scp_did::DID;
@@ -4254,18 +4253,19 @@ mod tests {
         // Grant the caller OutletInterface + OutletCallAll so both the outbound
         // capability gate and the ceiling (outlet_call:*) admit the proof.
         st.role_state.members.insert(member.to_owned());
-        let mut caps = HashSet::new();
-        caps.insert(Capability::OutletInterface);
-        caps.insert(Capability::OutletCallAll);
-        st.role_state
-            .member_capabilities
-            .insert(member.to_owned(), caps);
         st.role_state
             .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
                 Capability::OutletInterface,
                 Capability::OutletCallAll,
             ]))
             .expect("well-formed built-in ceiling");
+        st.role_state
+            .grant_signer_capabilities(
+                member,
+                &[Capability::OutletInterface, Capability::OutletCallAll],
+                &scp_clock::SystemClock,
+            )
+            .expect("both capabilities are in the ceiling");
         st.governance_mut()
             .registered_outlets
             .push(OutletRegistration {
@@ -4410,9 +4410,10 @@ mod tests {
         let mut st = target_state(0x11, OTHER, CALLER).await;
         st.role_state.creator_did = CALLER.to_owned();
         // Strip the OutletInterface capability.
-        st.role_state
-            .member_capabilities
-            .insert(CALLER.to_owned(), HashSet::new());
+        st.role_state.revoke_signer_capabilities(
+            CALLER,
+            &[Capability::OutletInterface, Capability::OutletCallAll],
+        );
         let deps = build_deps(
             CALLER.to_owned(),
             issuer.verifying_key(),

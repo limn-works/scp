@@ -1537,8 +1537,8 @@ async fn execute_remove_member_clears_suspension() {
         "execute_remove_member MUST clear the removed member's suspended_capabilities (spec §5.6.1)"
     );
     assert!(!rs.members.contains(bob().as_ref()));
-    assert!(!rs.assignments.contains_key(bob().as_ref()));
-    assert!(!rs.member_capabilities.contains_key(bob().as_ref()));
+    assert!(rs.assignment(bob().as_ref()).is_none());
+    assert!(rs.signer_grant(bob().as_ref()).is_none());
 }
 
 #[tokio::test]
@@ -1740,8 +1740,8 @@ async fn leave_context_clears_suspension() {
         "leave_context MUST clear the departing member's suspended_capabilities (spec §5.6.1)"
     );
     assert!(!rs.members.contains(bob().as_ref()));
-    assert!(!rs.assignments.contains_key(bob().as_ref()));
-    assert!(!rs.member_capabilities.contains_key(bob().as_ref()));
+    assert!(rs.assignment(bob().as_ref()).is_none());
+    assert!(rs.signer_grant(bob().as_ref()).is_none());
 }
 
 #[tokio::test]
@@ -1873,6 +1873,123 @@ async fn ac10_add_signer_action() {
         .await
         .unwrap();
     assert_eq!(status, ProposalStatus::Approved);
+
+    // ADR-031 §6: Dave was admitted as a plain member (no signer grant) and
+    // AddSigner gave him both signer capabilities, which the ceiling contains.
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    let vote = Capability::new("governance:vote").expect("known capability");
+    let propose = Capability::new("governance:propose").expect("known capability");
+    assert!(rs.member_has_capability(dave().as_ref(), &vote));
+    assert!(rs.member_has_capability(dave().as_ref(), &propose));
+    assert_eq!(
+        rs.signer_grant(dave().as_ref()),
+        Some(&std::collections::HashSet::from([vote, propose]))
+    );
+}
+
+/// ADR-031 §6: a genesis Threshold signer holds the signer grant from
+/// creation; a creator not named as a signer holds none.
+#[tokio::test]
+async fn threshold_creator_named_as_signer_holds_signer_grant_at_creation() {
+    let vote = Capability::new("governance:vote").expect("known capability");
+    for (ctx_id, signers, expect_grant) in [
+        ("ctx-creator-signer", vec![alice(), bob()], true),
+        ("ctx-creator-not-signer", vec![bob(), carol()], false),
+    ] {
+        let manager = new_manager();
+        let params = ContextParams {
+            ceiling: governance_ceiling(),
+            governance: GovernanceModel::Threshold {
+                threshold: 1,
+                signers,
+            },
+            ..ContextParams::default()
+        };
+        manager
+            .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+            .await
+            .unwrap();
+        let rs = manager.get_role_state(ctx_id).await.unwrap();
+        assert_eq!(
+            rs.signer_grant(alice().as_ref())
+                .is_some_and(|g| g.contains(&vote)),
+            expect_grant,
+            "{ctx_id}"
+        );
+    }
+}
+
+/// ADR-031 §6: a genesis Threshold signer who joins after creation through
+/// `AddMember` holds the signer grant from admission; a plain member does not.
+#[tokio::test]
+async fn threshold_signer_admitted_by_add_member_holds_signer_grant() {
+    let manager = new_manager();
+    let ctx_id = "ctx-admit-signer";
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        governance: GovernanceModel::Threshold {
+            threshold: 1,
+            signers: vec![alice(), bob()],
+        },
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+    let sk_alice = signing_key_for_did(&alice());
+    for did in [bob(), carol()] {
+        let (proposal, _, _) = manager
+            .propose_governance_action(
+                ctx_id,
+                &alice(),
+                GovernanceAction::AddMember {
+                    did,
+                    role: "observer".into(),
+                },
+                &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proposal.status, ProposalStatus::Approved);
+    }
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    let vote = Capability::new("governance:vote").expect("known capability");
+    assert!(
+        rs.member_has_capability(bob().as_ref(), &vote),
+        "the observer role gives no vote; bob's signer grant does"
+    );
+    assert!(!rs.member_has_capability(carol().as_ref(), &vote));
+    assert!(rs.signer_grant(carol().as_ref()).is_none());
+}
+
+/// Spec 05 §5.3.2 step 8: a Threshold model whose ceiling lacks
+/// `governance:vote` names signers that could never vote, so creation is
+/// refused with the signer-ceiling error.
+#[tokio::test]
+async fn threshold_creation_rejected_when_ceiling_lacks_governance_vote() {
+    let manager = new_manager();
+    let ceiling: Vec<Capability> = governance_ceiling()
+        .into_iter()
+        .filter(|c| *c != Capability::new("governance:vote").expect("known capability"))
+        .collect();
+    let params = ContextParams {
+        ceiling,
+        governance: GovernanceModel::Threshold {
+            threshold: 1,
+            signers: vec![alice()],
+        },
+        ..ContextParams::default()
+    };
+    let err = manager
+        .create_context("ctx-voteless".into(), params, alice(), None, Vec::new())
+        .await
+        .expect_err("a voteless Threshold context is refused");
+    assert!(
+        format!("{err:?}").contains("CeilingExcludesSignerCapability"),
+        "{err:?}"
+    );
+    assert!(manager.get_role_state("ctx-voteless").await.is_none());
 }
 
 #[tokio::test]
@@ -4519,5 +4636,52 @@ async fn a_migration_alongside_a_create_finishes_without_waiting_on_its_own_turn
         started.elapsed() < std::time::Duration::from_secs(10),
         "both finished in {:?}",
         started.elapsed()
+    );
+}
+
+/// Spec 07 §7.2.2: the test-only capability seam writes through the
+/// ceiling-checked writer, so it refuses a capability the ceiling in effect
+/// does not contain and a non-member, and grants an in-ceiling capability.
+#[cfg(feature = "outlet-capability-test-grant")]
+#[tokio::test]
+async fn test_grant_seam_refuses_capability_outside_ceiling() {
+    let manager = new_manager();
+    let ctx_id = "ctx-seam-ceiling";
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        governance: GovernanceModel::SingleAdmin,
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+
+    let outside = manager
+        .test_grant_member_capability(ctx_id, alice(), "outlet_call:*")
+        .await;
+    assert!(
+        matches!(outside, Err(ContextError::PermissionDenied(_))),
+        "{outside:?}"
+    );
+    let stranger = manager
+        .test_grant_member_capability(ctx_id, dave(), "messages:read")
+        .await;
+    assert!(
+        matches!(stranger, Err(ContextError::MemberNotFound(_))),
+        "{stranger:?}"
+    );
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    assert!(!rs.member_has_capability(alice().as_ref(), &Capability::OutletCallAll));
+    assert!(rs.signer_grant(alice().as_ref()).is_none());
+
+    manager
+        .test_grant_member_capability(ctx_id, alice(), "context:close")
+        .await
+        .expect("an in-ceiling capability is granted");
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    assert!(
+        rs.signer_grant(alice().as_ref())
+            .is_some_and(|g| g.contains(&Capability::ContextClose))
     );
 }

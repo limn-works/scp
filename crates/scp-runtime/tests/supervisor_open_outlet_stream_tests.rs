@@ -150,12 +150,13 @@ fn authorizing_role_state() -> ContextRoleState {
     )
     .expect("role state");
     role_state.members.insert(invoker().0);
-    let caps = role_state
-        .member_capabilities
-        .entry(invoker().0)
-        .or_default();
-    caps.insert(Capability::OutletCallAll);
-    caps.insert(Capability::OutletRegister);
+    role_state
+        .grant_signer_capabilities(
+            &invoker().0,
+            &[Capability::OutletCallAll, Capability::OutletRegister],
+            &scp_clock::TestClock::new(NOW),
+        )
+        .expect("both capabilities are in the default ceiling");
     role_state
 }
 

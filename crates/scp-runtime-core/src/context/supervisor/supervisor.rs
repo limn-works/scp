@@ -17791,17 +17791,37 @@ impl Supervisor {
         )
         .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
         role_state.members.insert(joiner_did.as_ref().to_owned());
-        let joiner_tokens = role_state
+        let mut joiner_tokens = role_state
             .system_assign_role(joiner_did.as_ref(), "member", &*deps.clock)
             .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
+        let mut creator_tokens = role_state
+            .assignment(creator_did.as_ref())
+            .map(|a| a.tokens.clone())
+            .unwrap_or_default();
+        // ADR-031 §6 amendment: each member that a `Threshold` model's genesis
+        // `signers` names holds its signer grant, so the joiner derives the same
+        // grants for the creator and itself as the creator recorded.
+        if let scp_protocol::context::params::GovernanceModel::Threshold { signers, .. } =
+            &params.governance
+        {
+            for (did, tokens) in [
+                (creator_did, &mut creator_tokens),
+                (joiner_did, &mut joiner_tokens),
+            ] {
+                if signers.contains(did) {
+                    tokens.extend(
+                        role_state
+                            .grant_signer(did.as_ref(), &*deps.clock)
+                            .map_err(
+                                scp_protocol::context::roles::RoleError::into_signer_grant_error,
+                            )?,
+                    );
+                }
+            }
+        }
 
         // Membership tracking: the admin (creator) and this member (joiner).
         let mut membership = scp_protocol::context::membership::MembershipState::new();
-        let creator_tokens = role_state
-            .assignments
-            .get(creator_did.as_ref())
-            .map(|a| a.tokens.clone())
-            .unwrap_or_default();
         membership.add_member(creator_did.clone(), "admin".into(), creator_tokens);
         membership.add_member(joiner_did.clone(), "member".into(), joiner_tokens);
 
@@ -18479,9 +18499,10 @@ impl Supervisor {
         })?
     }
 
-    /// Grants a §7.2.2 Tier-2 capability (e.g. `"outlet_call:*"`) directly into
-    /// a member's `role_state.member_capabilities` cache, bypassing the
-    /// governance role-assignment round-trip — test-only.
+    /// Grants a member a capability its context's ceiling contains (e.g.
+    /// `"outlet_call:*"`) through the ceiling-checked signer-grant writer,
+    /// bypassing the governance round-trip — test-only. A capability outside
+    /// the ceiling is refused.
     ///
     /// The runtime outlet-invocation gate requires the invoker to hold
     /// `OutletCall(outlet_id)` / `OutletCallAll` (or the Query stem) in role
@@ -18500,6 +18521,9 @@ impl Supervisor {
     ///
     /// - [`ContextError::MembershipFailed`] if the context is inactive or the
     ///   capability stem is unrecognized.
+    /// - [`ContextError::PermissionDenied`] if the ceiling in effect does not
+    ///   contain the capability.
+    /// - [`ContextError::MemberNotFound`] if `member_did` is not a member.
     /// - [`ContextError::TransportFailed`] if the actor reply channel closes.
     #[cfg(feature = "outlet-capability-test-grant")]
     pub async fn test_grant_member_capability(

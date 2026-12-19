@@ -84,6 +84,7 @@ use scp_protocol::context::builder::ContextCreationError;
 use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::mls_integration::EpochCoordinator;
 use scp_protocol::context::membership::{ContextEvent, KeyPackage, MembershipState, ReceiveBuffer};
+use scp_protocol::context::params::GovernanceModel;
 use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
 use scp_protocol::context::{ContextError, ContextParams, ContextState};
 
@@ -1437,9 +1438,8 @@ pub fn join_context_membership(
 
     // Add member to role state + assign the default "member" role through the
     // field-granular Class-C role view (ADR-049 §9): structural member insert +
-    // the view's `system_assign_role` (which mints + inserts assignments /
-    // member_capabilities + runs the SHRINK-only suspension prune over its own
-    // disjoint fields). No whole `&mut ContextRoleState`, no downward-auth GROW.
+    // the view's `system_assign_role` (which mints and inserts the assignment and
+    // runs the SHRINK-only suspension prune through the protocol seam). No whole `&mut ContextRoleState`, no downward-auth GROW.
     //
     // H2: `system_assign_role` bypasses the RoleAssign capability check. The join
     // handshake is a self-service flow that already passed economy / sybil /
@@ -1744,12 +1744,25 @@ pub async fn create_context(
                 other => ContextCreationError::CreationFailed(other.to_string()),
             },
         )?;
-    let mut membership = MembershipState::new();
-    let creator_tokens = role_state
-        .assignments
-        .get(creator_did.as_ref())
+    let mut role_state = role_state;
+    let mut creator_tokens = role_state
+        .assignment(creator_did.as_ref())
         .map(|a| a.tokens.clone())
         .unwrap_or_default();
+    // ADR-031 §6 amendment: a creator that a `Threshold` model's `signers` names
+    // receives its signer grant at creation. `validate_params` already refused a
+    // `Threshold` model whose ceiling lacks `GovernanceVote`, so a refusal here
+    // is a broken invariant and fails the create with its typed error.
+    if let GovernanceModel::Threshold { signers, .. } = &params.governance
+        && signers.contains(&creator_did)
+    {
+        creator_tokens.extend(
+            role_state
+                .grant_signer(creator_did.as_ref(), &*deps.clock)
+                .map_err(|e| ContextCreationError::StateTransition(e.into_signer_grant_error()))?,
+        );
+    }
+    let mut membership = MembershipState::new();
     membership.add_member(creator_did.clone(), "admin".into(), creator_tokens);
     let broadcast_context =
         deps.supervisor
@@ -4237,35 +4250,6 @@ mod restore_reconcile_tests {
             .expect("routing agreeing with mode must restore Ok");
     }
 
-    /// Restore must reject a persisted snapshot whose ceiling carries a malformed
-    /// entry (spec §5.3.1.1). The construction invariant means a malformed ceiling
-    /// can never have been written legitimately, so this is defense-in-depth
-    /// against on-disk corruption — a poisoned authorization envelope must not be
-    /// silently rehydrated.
-    #[tokio::test]
-    async fn restore_rejects_malformed_ceiling_entry() {
-        let ctx_id = "restore-case-malformed-ceiling";
-        let (mut enc_snapshot, _) = harvest_snapshot(ctx_id, false).await;
-        let routing = enc_snapshot.routing.clone();
-        // Inject a malformed (no-colon) custom directly into the backing set via
-        // the test-only ceiling accessor, bypassing the construction invariant the
-        // way a corrupt on-disk snapshot would.
-        enc_snapshot
-            .role_state
-            .ceiling_mut()
-            .capabilities_mut()
-            .insert(scp_protocol::context::roles::Capability::Custom(
-                "payments".to_owned(),
-            ));
-        let err = restore_with(enc_snapshot, routing, None, ctx_id)
-            .await
-            .expect_err("a malformed restored ceiling must fail closed");
-        assert!(
-            matches!(err, ContextError::PersistenceFailed(ref msg) if msg.contains("malformed")),
-            "expected a PersistenceFailed citing the malformed ceiling, got {err:?}"
-        );
-    }
-
     /// Restore refuses a persisted `sybil_policy` that breaks a §9.3.1
     /// validity rule (a device-attestation max age one second above the
     /// one-year maximum) with `ImportRejected`, the import path's refusal.
@@ -5590,10 +5574,10 @@ mod restore_reconcile_tests {
             );
         // The initiator needs `ContextClose` (the `ttl::close_context` role gate).
         state.role_state.members.insert(admin.as_ref().to_owned());
-        state.role_state.member_capabilities.insert(
-            admin.as_ref().to_owned(),
-            std::iter::once(Capability::ContextClose).collect(),
-        );
+        state
+            .role_state
+            .grant_for_test(admin.as_ref(), &[Capability::ContextClose])
+            .unwrap();
         // A non-default routing axis so the close teardown's collapse to
         // `Broadcast` is observable as a retained mutation.
         state

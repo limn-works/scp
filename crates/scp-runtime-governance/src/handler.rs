@@ -805,7 +805,7 @@ async fn handle_evaluate_periodic_consequences_actor(
     // borrows `ConsequenceStateSplit` needs (its `role_state` is the
     // consequence-only GROW view). The downward-auth outcomes it can produce — a
     // capability suspension (a `suspended_capabilities` GROW) or an `AssignRole`
-    // demotion (a `member_capabilities` replacement) — are OR-accumulated here and
+    // demotion (a role-assignment replacement) — are OR-accumulated here and
     // persisted fail-closed below (ADR-049 §9, RED-CS3): a coalesce-window crash
     // must not silently re-grant a member's removed authority.
     // ADR-049 §9 (RED-CS3): a fail-closed-persist obligation, owned HERE as a
@@ -1430,10 +1430,10 @@ mod consequence_fail_closed_tests {
             .membership
             .add_member(DID(SUBJECT.to_owned()), "member".to_owned(), Vec::new());
         state.role_state.members.insert(SUBJECT.to_owned());
-        state.role_state.member_capabilities.insert(
-            SUBJECT.to_owned(),
-            std::iter::once(Capability::MessagesWrite).collect(),
-        );
+        state
+            .role_state
+            .grant_for_test(SUBJECT, &[Capability::MessagesWrite])
+            .unwrap();
         // Buffer per-author MessageSent events so a MessageVelocity rule with
         // threshold 1 fires for SUBJECT on the next sweep.
         for seq in 0..5u64 {

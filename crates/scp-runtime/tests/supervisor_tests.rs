@@ -3488,10 +3488,8 @@ async fn stale_ttl_arm_does_not_fire_on_closed_or_tombstoned() {
     // SingleAdmin close gate: the initiator must hold ContextClose.
     state
         .role_state
-        .member_capabilities
-        .entry(admin.0.clone())
-        .or_default()
-        .insert(Capability::ContextClose);
+        .grant_for_test(&admin.0, &[Capability::ContextClose])
+        .expect("well-formed test capability");
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + STALE_TTL);
     state
         .handle
@@ -6175,31 +6173,50 @@ async fn import_after_shutdown_keeps_supervisor_shut_down() {
     );
 }
 
-/// A validly-signed export whose ceiling carries a MALFORMED entry (spec
-/// §5.3.1.1) must be rejected with `ImportRejected`. A valid signature
-/// authenticates the ORIGIN, not the WELL-FORMEDNESS of the payload — so a
-/// non-conformant peer's signed export (which could carry a malformed ceiling
-/// the local construction invariant would never produce) must not poison a
-/// conformant importer. The export is signed by the creator key and presented
-/// with the matching verifying key, so it passes signature verification;
-/// rejection comes from the ceiling-grammar check inside `import_context`.
+/// Spec 05 §5.3.2 step 8 on the import path: a validly-signed export whose
+/// role state assigns a role above its ceiling imports, and the importer
+/// denies every capability outside that ceiling. The snapshot is built the way
+/// a context whose ceiling was lowered after assignment looks on the wire.
 #[tokio::test]
-async fn import_rejects_malformed_ceiling_entry() {
+async fn imported_snapshot_with_out_of_ceiling_grant_is_denied() {
     use ed25519_dalek::{Signer, SigningKey};
+    use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 
-    let supervisor = supervisor_with_providers();
-    let creator = "did:key:malformed-ceiling-import-creator";
-    let context_id = "malformed-ceiling-import-ctx";
-    let mut snapshot = import_test_snapshot(context_id, creator);
-    // Inject a malformed (no-colon) custom directly into the ceiling's backing
-    // set via the test-only accessor, simulating a non-conformant peer's
-    // export — the construction invariant forbids producing this legitimately.
-    snapshot.role_state.ceiling_mut().capabilities_mut().insert(
-        scp_protocol::context::roles::Capability::Custom("payments".to_owned()),
+    let supervisor = supervisor_with_clock_persistence_and_merkle_log(
+        Arc::new(scp_clock::SystemClock),
+        Box::new(MapPersistence::default()),
     );
-    let event_log_data =
-        create_event_log_data(&[0x33u8; 32], &[scp_event_log::EventType::ContextCreated]).await;
-
+    let creator = "did:key:t3-out-of-ceiling-creator";
+    let member = "did:key:t3-out-of-ceiling-member";
+    let context_id = "t3-out-of-ceiling-ctx";
+    let mut snapshot = import_test_snapshot(context_id, creator);
+    snapshot.role_state.members.insert(member.to_owned());
+    snapshot
+        .role_state
+        .system_assign_role(member, "member", &scp_clock::SystemClock)
+        .expect("member role");
+    assert!(
+        snapshot
+            .role_state
+            .member_has_capability(member, &Capability::MessagesWrite)
+    );
+    let lowered = CapabilityCeiling::new(
+        snapshot
+            .role_state
+            .ceiling()
+            .iter()
+            .filter(|c| **c != Capability::MessagesWrite)
+            .cloned(),
+    );
+    snapshot
+        .role_state
+        .set_ceiling(lowered)
+        .expect("well-formed");
+    let event_log_data = create_event_log_data(
+        &scp_runtime_core::context::state::context_id_to_bytes(context_id),
+        &[scp_event_log::EventType::ContextCreated],
+    )
+    .await;
     let signing_key = SigningKey::from_bytes(&[9u8; 32]);
     let export = scp_runtime_core::context::export_import::create_export(
         snapshot,
@@ -6209,20 +6226,26 @@ async fn import_rejects_malformed_ceiling_entry() {
         &scp_clock::SystemClock,
         |hash: &[u8; 32]| Ok::<_, scp_crypto::CustodyFailure>(signing_key.sign(hash).to_bytes()),
     )
-    .expect("build a valid signed export with a malformed ceiling");
-    let verifying_key = signing_key.verifying_key();
+    .expect("build a valid signed export");
+    supervisor
+        .import_context(export, &signing_key.verifying_key(), None)
+        .await
+        .expect("the export imports");
 
-    let result = supervisor
-        .import_context(export, &verifying_key, Some([0x42u8; 32]))
-        .await;
+    let rs = supervisor
+        .get_role_state(context_id)
+        .await
+        .expect("imported role state");
     assert!(
-        matches!(
-            result,
-            Err(ContextError::ImportRejected { ref reason }) if reason.contains("malformed")
-        ),
-        "an export with a malformed ceiling entry must be rejected with \
-             ImportRejected; got {result:?}"
+        rs.role_definition("member")
+            .is_some_and(|r| r.capabilities.contains(&Capability::MessagesWrite)),
+        "the role definition is stored as exported"
     );
+    assert!(
+        !rs.member_has_capability(member, &Capability::MessagesWrite),
+        "the importer masks the role by the ceiling in effect"
+    );
+    assert!(rs.member_has_capability(member, &Capability::MessagesRead));
 }
 
 // -----------------------------------------------------------------
@@ -12999,12 +13022,13 @@ impl DeliverFixture {
             // The receive path delivers only a sender holding
             // `messages:write`, so each member gets it.
             bob_state.role_state.members.insert(did.to_owned());
-            bob_state.role_state.member_capabilities.insert(
-                did.to_owned(),
-                std::collections::HashSet::from([
-                    scp_protocol::context::roles::Capability::MessagesWrite,
-                ]),
-            );
+            bob_state
+                .role_state
+                .grant_for_test(
+                    did,
+                    &[scp_protocol::context::roles::Capability::MessagesWrite],
+                )
+                .expect("well-formed test capability");
         }
         let bob_access_key =
             scp_protocol::crypto::access_keys::generate_access_key(ctx_str, Self::BOB);
@@ -13463,10 +13487,10 @@ fn send_heartbeat_handler_reports_mutated() {
         .add_member(DID::from(ALICE), "member".to_owned(), Vec::new());
     alice_state.members.insert(DID::from(ALICE));
     alice_state.role_state.members.insert(ALICE.to_owned());
-    alice_state.role_state.member_capabilities.insert(
-        ALICE.to_owned(),
-        std::collections::HashSet::from([Capability::MessagesWrite]),
-    );
+    alice_state
+        .role_state
+        .grant_for_test(ALICE, &[Capability::MessagesWrite])
+        .expect("well-formed test capability");
     let mut cell = ClassSCell::new_for_test(alice_state);
 
     rt.block_on(async {
@@ -13561,10 +13585,10 @@ fn stalled_custody_fails_signing_handler_with_custody_timeout() {
         .add_member(DID::from(ALICE), "member".to_owned(), Vec::new());
     alice_state.members.insert(DID::from(ALICE));
     alice_state.role_state.members.insert(ALICE.to_owned());
-    alice_state.role_state.member_capabilities.insert(
-        ALICE.to_owned(),
-        std::collections::HashSet::from([Capability::MessagesWrite]),
-    );
+    alice_state
+        .role_state
+        .grant_for_test(ALICE, &[Capability::MessagesWrite])
+        .expect("well-formed test capability");
     let mut cell = ClassSCell::new_for_test(alice_state);
     let public_key = scp_runtime_core::crypto::mls::two_party_test_support::alice_signing_key()
         .verifying_key()
@@ -15306,10 +15330,11 @@ async fn capability_revocation_survives_crash_before_coalesce() {
         .expect("well-formed built-in ceiling");
     state
         .role_state
-        .member_capabilities
-        .entry(target.0.clone())
-        .or_default()
-        .extend([Capability::MessagesWrite, Capability::MessagesRead]);
+        .grant_for_test(
+            &target.0,
+            &[Capability::MessagesWrite, Capability::MessagesRead],
+        )
+        .expect("well-formed test capabilities");
     state
         .handle
         .transition_to(&scp_protocol::context::ContextState::Active)
@@ -16297,10 +16322,8 @@ fn ban_ready_broadcast_state(
         .expect("well-formed built-in ceiling");
     state
         .role_state
-        .member_capabilities
-        .entry(banned.0.clone())
-        .or_default()
-        .extend([Capability::MessagesRead]);
+        .grant_for_test(&banned.0, &[Capability::MessagesRead])
+        .expect("well-formed test capabilities");
     state
 }
 
@@ -16927,10 +16950,8 @@ async fn close_to_closing_is_sync_persisted_no_resurrection() {
     // The initiator must hold ContextClose for the close role gate.
     state
         .role_state
-        .member_capabilities
-        .entry(admin.0.clone())
-        .or_default()
-        .insert(Capability::ContextClose);
+        .grant_for_test(&admin.0, &[Capability::ContextClose])
+        .expect("well-formed test capability");
     state
         .handle
         .transition_to(&scp_protocol::context::ContextState::Active)
@@ -17013,10 +17034,11 @@ async fn suspend_all_survives_crash_before_coalesce() {
         .add_member(target.clone(), "member".to_owned(), Vec::new());
     state
         .role_state
-        .member_capabilities
-        .entry(target.0.clone())
-        .or_default()
-        .extend([Capability::MessagesWrite, Capability::MessagesRead]);
+        .grant_for_test(
+            &target.0,
+            &[Capability::MessagesWrite, Capability::MessagesRead],
+        )
+        .expect("well-formed test capabilities");
     state
         .handle
         .transition_to(&scp_protocol::context::ContextState::Active)
@@ -17454,18 +17476,18 @@ fn xctx_caller_state(caller_did: &str, creator_did: &str) -> PerContextState {
     st.membership
         .add_member(DID(caller_did.to_owned()), "member".to_owned(), Vec::new());
     st.role_state.members.insert(caller_did.to_owned());
-    let mut caps = std::collections::HashSet::new();
-    caps.insert(Capability::OutletInterface);
-    caps.insert(Capability::OutletCallAll);
-    st.role_state
-        .member_capabilities
-        .insert(caller_did.to_owned(), caps);
     st.role_state
         .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
             Capability::OutletInterface,
             Capability::OutletCallAll,
         ]))
         .expect("well-formed built-in ceiling");
+    st.role_state
+        .grant_for_test(
+            caller_did,
+            &[Capability::OutletInterface, Capability::OutletCallAll],
+        )
+        .expect("well-formed test capabilities");
     // Established (both-approved) outbound interface caller→target for
     // XCTX_OUTLET, so the target-axis authorize-before-reserve gate (gate 2)
     // passes. Source/target ids are the hex id-form §6.2.4 stores.
@@ -17504,18 +17526,18 @@ fn xctx_target_state(caller_did: &str, creator_did: &str) -> PerContextState {
     st.membership
         .add_member(DID(caller_did.to_owned()), "member".to_owned(), Vec::new());
     st.role_state.members.insert(caller_did.to_owned());
-    let mut caps = std::collections::HashSet::new();
-    caps.insert(Capability::OutletInterface);
-    caps.insert(Capability::OutletCallAll);
-    st.role_state
-        .member_capabilities
-        .insert(caller_did.to_owned(), caps);
     st.role_state
         .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
             Capability::OutletInterface,
             Capability::OutletCallAll,
         ]))
         .expect("well-formed built-in ceiling");
+    st.role_state
+        .grant_for_test(
+            caller_did,
+            &[Capability::OutletInterface, Capability::OutletCallAll],
+        )
+        .expect("well-formed test capabilities");
     st.governance_mut()
         .registered_outlets
         .push(OutletRegistration {

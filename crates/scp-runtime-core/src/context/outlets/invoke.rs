@@ -1988,8 +1988,7 @@ impl<'a> ReadOnlyInvocation<'a> {
     #[must_use]
     pub fn get_member_role(&self, member_did: &str) -> Option<&str> {
         self.role_state
-            .assignments
-            .get(member_did)
+            .assignment(member_did)
             .map(|a| a.role_name.as_str())
     }
 
@@ -6414,8 +6413,8 @@ mod tests {
                 .into_iter()
                 .collect();
         state
-            .member_capabilities
-            .insert(member_did.to_owned(), member_caps);
+            .grant_for_test(member_did, &member_caps.iter().cloned().collect::<Vec<_>>())
+            .unwrap();
         state
     }
 
@@ -6992,10 +6991,11 @@ mod tests {
             test_role_state_with_no_invoke_member("did:dht:z6MkCreator", "did:dht:z6MkMember");
         // Add specific OutletCall capability.
         role_state
-            .member_capabilities
-            .get_mut("did:dht:z6MkMember")
-            .unwrap()
-            .insert(Capability::OutletCall("calculator".to_owned()));
+            .grant_for_test(
+                "did:dht:z6MkMember",
+                &[Capability::OutletCall("calculator".to_owned())],
+            )
+            .unwrap();
 
         assert!(has_outlet_call_capability(
             &role_state,
@@ -7026,20 +7026,16 @@ mod tests {
         let mut role_state = test_role_state_with_no_invoke_member(creator, member);
         // Member holds ONLY the Action-class OutletCall grant.
         role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletCall("calculator".to_owned()));
+            .grant_for_test(member, &[Capability::OutletCall("calculator".to_owned())])
+            .unwrap();
         assert!(
             !has_outlet_invocation_capability(&role_state, member, "calculator", OutletKind::Query),
             "OutletCall must NOT authorize a Query-class invocation"
         );
         // Granting the Query-class capability authorizes it.
         role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletQuery("calculator".to_owned()));
+            .grant_for_test(member, &[Capability::OutletQuery("calculator".to_owned())])
+            .unwrap();
         assert!(
             has_outlet_invocation_capability(&role_state, member, "calculator", OutletKind::Query),
             "OutletQuery must authorize a Query-class invocation"
@@ -7055,10 +7051,8 @@ mod tests {
         let mut role_state = test_role_state_with_no_invoke_member(creator, member);
         // Member holds ONLY the Query-class OutletQuery grant.
         role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletQuery("calculator".to_owned()));
+            .grant_for_test(member, &[Capability::OutletQuery("calculator".to_owned())])
+            .unwrap();
         assert!(
             !has_outlet_invocation_capability(
                 &role_state,
@@ -7069,10 +7063,8 @@ mod tests {
             "OutletQuery must NOT authorize an Action-class invocation"
         );
         role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletCall("calculator".to_owned()));
+            .grant_for_test(member, &[Capability::OutletCall("calculator".to_owned())])
+            .unwrap();
         assert!(
             has_outlet_invocation_capability(&role_state, member, "calculator", OutletKind::Action),
             "OutletCall must authorize an Action-class invocation"
@@ -7088,10 +7080,8 @@ mod tests {
 
         let mut with_call_all = test_role_state_with_no_invoke_member(creator, member);
         with_call_all
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletCallAll);
+            .grant_for_test(member, &[Capability::OutletCallAll])
+            .unwrap();
         assert!(has_outlet_invocation_capability(
             &with_call_all,
             member,
@@ -7110,10 +7100,8 @@ mod tests {
 
         let mut with_query_all = test_role_state_with_no_invoke_member(creator, member);
         with_query_all
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletQueryAll);
+            .grant_for_test(member, &[Capability::OutletQueryAll])
+            .unwrap();
         assert!(has_outlet_invocation_capability(
             &with_query_all,
             member,
@@ -7181,10 +7169,9 @@ mod tests {
 
         // Member holds ONLY the Action-class OutletCall grant → DENIED, because
         // the outlet is registered as Query and the two stems are independent.
-        role_state.member_capabilities.insert(
-            member.to_owned(),
-            std::iter::once(Capability::OutletCall("calculator".to_owned())).collect(),
-        );
+        role_state
+            .grant_for_test(member, &[Capability::OutletCall("calculator".to_owned())])
+            .unwrap();
         let denied = invoke_outlet_aggregating(
             &context,
             &registry,
@@ -7208,10 +7195,8 @@ mod tests {
 
         // Grant the Query-class capability → ALLOWED.
         role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletQuery("calculator".to_owned()));
+            .grant_for_test(member, &[Capability::OutletQuery("calculator".to_owned())])
+            .unwrap();
         let allowed = invoke_outlet_aggregating(
             &context,
             &registry,
@@ -7244,10 +7229,9 @@ mod tests {
         let context = active_context();
 
         // Member holds ONLY the Query-class grant → DENIED for an Action outlet.
-        role_state.member_capabilities.insert(
-            member.to_owned(),
-            std::iter::once(Capability::OutletQuery("calculator".to_owned())).collect(),
-        );
+        role_state
+            .grant_for_test(member, &[Capability::OutletQuery("calculator".to_owned())])
+            .unwrap();
         let denied = invoke_outlet_aggregating(
             &context,
             &registry,
@@ -7271,10 +7255,8 @@ mod tests {
 
         // Grant the Action-class capability → ALLOWED.
         role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletCall("calculator".to_owned()));
+            .grant_for_test(member, &[Capability::OutletCall("calculator".to_owned())])
+            .unwrap();
         let allowed = invoke_outlet_aggregating(
             &context,
             &registry,

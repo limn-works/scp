@@ -138,13 +138,14 @@ async fn append_consequence_event(
 /// **Downward-authorization fail-closed contract (ADR-049 §9, RED-CS3):** the
 /// `obligation` sink is ARMED (populated with a [`ClassSCommitToken`]) iff at
 /// least one triggered consequence performed a **downward-authorization
-/// mutation** that reduced a member's effective authority (`member_has_capability`
-/// = `member_capabilities` − `suspended_capabilities`). There are TWO such
-/// mutations and the sink covers BOTH: (1) a `suspended_capabilities` GROW
-/// (`suspend_capabilities` / `suspend_all`, i.e. `SuspendCapability` /
-/// `SuspendAccess` / the H10 `SuspendAll` escalation), and (2) an `AssignRole`
-/// `member_capabilities` REPLACEMENT (`system_assign_role`) — a demotion shrinks
-/// the member's granted set. The arming is done BY the GROW methods themselves
+/// mutation** that reduced a member's effective authority (`member_has_capability`:
+/// role definition or signer grant, within the ceiling in effect, minus
+/// `suspended_capabilities`). There are TWO such mutations and the sink covers
+/// BOTH: (1) a `suspended_capabilities` GROW (`suspend_capabilities` /
+/// `suspend_all`, i.e. `SuspendCapability` / `SuspendAccess` / the H10
+/// `SuspendAll` escalation), and (2) an `AssignRole` role-assignment
+/// REPLACEMENT (`system_assign_role`) — a demotion shrinks the member's granted
+/// set. The arming is done BY the GROW methods themselves
 /// (each takes the same `&mut Option<ClassSCommitToken>` sink as a required
 /// parameter — GAP-A closed), so a downward-auth mutation cannot be applied
 /// WITHOUT arming the owed persist. EVALUATION itself (cooldowns, velocity ticks,
@@ -191,7 +192,7 @@ pub async fn enforce_triggered_consequences(
 /// Returns `true` iff THIS consequence performed a downward-authorization
 /// mutation owing a fail-closed persist (ADR-049 §9): a `suspended_capabilities`
 /// GROW (the success-path `SuspendCapability` / `SuspendAccess`, or the H10
-/// failure escalation to `SuspendAll`) OR an `AssignRole` `member_capabilities`
+/// failure escalation to `SuspendAll`) OR an `AssignRole` role-assignment
 /// replacement (a demotion shrinks the member's effective authority). The caller
 /// OR-accumulates this across the triggered set to decide whether a fail-closed
 /// persist of the already-mutated state is owed.
@@ -332,7 +333,7 @@ async fn process_one_triggered_consequence(
     // `true` iff this successful action reduced the member's effective authority
     // and therefore owes a fail-closed persist (ADR-049 §9): a
     // `suspended_capabilities` GROW (`SuspendCapability` / `SuspendAccess`) OR an
-    // `AssignRole` `member_capabilities` REPLACEMENT. `member_capabilities` is an
+    // `AssignRole` role-assignment REPLACEMENT. A role assignment is an
     // authorization input — an `AssignRole` demotion is a downward-auth change, NOT
     // a coalesce-safe "structural role state" mutation, which is exactly the
     // misconception that left an earlier demotion-rollback window open.
@@ -471,18 +472,18 @@ async fn emit_consequence_enforced_success(
 /// signal: `true` iff the action REDUCED the member's effective authority and
 /// therefore owes a fail-closed persist before the actor acks.
 ///
-/// "Effective authority" is `member_has_capability` =
-/// `member_capabilities` − `suspended_capabilities`. There are TWO ways an
+/// "Effective authority" is `member_has_capability`: role definition or signer
+/// grant, within the ceiling in effect, minus `suspended_capabilities`. There
+/// are TWO ways an
 /// enforcement action shrinks it, and `downward_auth` covers BOTH:
 ///
 /// 1. **`suspended_capabilities` GROW** — `suspend_capabilities` / `suspend_all`
 ///    add to the denied set. This is the capability-suspension direction
 ///    (`SuspendCapability` with a non-empty set, `SuspendAccess`, and the H10
 ///    `SuspendAll` escalation).
-/// 2. **`member_capabilities` REPLACEMENT** — `AssignRole` →
+/// 2. **Role-assignment REPLACEMENT** — `AssignRole` →
 ///    [`ConsequenceRoleStateMut::system_assign_role`](scp_runtime_core::context::actor::class_s::ConsequenceRoleStateMut::system_assign_role)
-///    REPLACES `member_capabilities[member]` with
-///    the new role's capability set. On a
+///    REPLACES the member's role assignment with the new role. On a
 ///    DEMOTION (e.g. admin→member) this is a downward-auth shrink: the member
 ///    loses capabilities they previously held.
 ///
@@ -503,7 +504,7 @@ struct EnforcementOutcome {
     /// Whether the action was enforced (vs. failed → H10 escalation).
     success: bool,
     /// Whether the action reduced the member's effective authority (a
-    /// `suspended_capabilities` GROW or a `member_capabilities` replacement),
+    /// `suspended_capabilities` GROW or a role-assignment replacement),
     /// and therefore owes a fail-closed persist (ADR-049 §9).
     downward_auth: bool,
 }
@@ -570,23 +571,23 @@ fn dispatch_enforcement_action(
             }
         }
         scp_protocol::trust::consequence::ConsequenceAction::AssignRole { to_role } => {
-            // AssignRole → `system_assign_role` REPLACES
-            // `member_capabilities[member]` with the new role's capability set
-            // (roles.rs `system_assign_role`). On a DEMOTION (e.g. admin→member)
-            // this is a downward-auth SHRINK of the member's effective authority
-            // (`member_has_capability` = `member_capabilities` −
-            // `suspended_capabilities`), so it MUST be persisted fail-closed: a
-            // coalesce-window crash would restore the pre-demotion (HIGHER)
-            // `member_capabilities` from the snapshot and silently re-grant the
+            // AssignRole → `system_assign_role` REPLACES the member's role
+            // assignment (roles.rs `system_assign_role`). On a DEMOTION (e.g.
+            // admin→member) this is a downward-auth SHRINK of the member's
+            // effective authority (`member_has_capability`: role or signer
+            // grant, within the ceiling, minus `suspended_capabilities`), so it
+            // MUST be persisted fail-closed: a coalesce-window crash would
+            // restore the pre-demotion (HIGHER) assignment from the snapshot and
+            // silently re-grant the
             // removed authority. `downward_auth: true` UNCONDITIONALLY is both
             // correct and the simplest correct option — over-persisting a
             // PROMOTION is harmless: a coalesce-loss of a promotion is upward
             // (the member temporarily lacks a capability they will regain, the
             // safe direction). We deliberately do NOT diff capability sets to
             // detect demotion-vs-promotion; unconditional `true` is sound and
-            // simpler. (The SHRINK-only `prune_suspensions_to_role_grants` that
+            // simpler. (The SHRINK-only suspension prune that
             // `system_assign_role` also runs is incidental — it rolls back in
-            // lockstep with the same-persist `member_capabilities` replacement.)
+            // lockstep with the same-persist assignment replacement.)
             EnforcementOutcome {
                 success: enforce_assign_role(
                     role_state, member_did, to_role, clock, obligation, context_id,

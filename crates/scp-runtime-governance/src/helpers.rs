@@ -1307,21 +1307,32 @@ pub async fn execute_add_member(
     let commit_for_broadcast = add_output.commit_bytes.clone();
 
     // The fallible role assignment + structural member insert run through the
-    // field-granular Class-C role view (ADR-049 §9): `system_assign_role` mints +
-    // inserts assignments / member_capabilities and runs the SHRINK-only suspension
-    // prune over the view's own disjoint fields — no whole `&mut ContextRoleState`,
-    // no downward-auth GROW. It runs in a NON-PERSISTING Class-C view borrow (the
+    // field-granular Class-C role view (ADR-049 §9): `system_assign_role` mints and
+    // inserts the assignment and runs the SHRINK-only suspension prune over the
+    // view's own disjoint fields — no whole `&mut ContextRoleState`, no
+    // downward-auth GROW. A member that `threshold_signers` names receives its
+    // signer grant at admission (ADR-031 §6 amendment), through the seam's
+    // ceiling-checked writer. It runs in a NON-PERSISTING Class-C view borrow (the
     // run-loop / the best-effort persist below covers it): this site is best-effort
     // BY DESIGN — member ADD is coalesce-window-rollback acceptable (ADR-049 §9), so
     // the suspension prune rides the SAME best-effort persist it always did. It is
     // NOT strengthened to fail-closed.
+    let is_signer = cell.governance().class_s.threshold_signers.contains(did);
     let tokens = {
         let mut view = cell.class_c_view();
         let mut role_state = view.role_state_class_c_mut();
         role_state.members_mut().insert(did.to_string());
-        role_state
+        let mut tokens = role_state
             .system_assign_role(did, role, &*deps.clock)
-            .map_err(|e| ContextError::MembershipFailed(e.to_string()))?
+            .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
+        if is_signer {
+            tokens.extend(
+                role_state
+                    .grant_signer(did.as_ref(), &*deps.clock)
+                    .map_err(roles::RoleError::into_signer_grant_error)?,
+            );
+        }
+        tokens
     };
     let creator_did = cell.role_state.creator_did.clone();
 
@@ -1668,12 +1679,13 @@ pub async fn execute_change_role(
         }
 
         let state = view.rest_mut();
+        let old_role_tokens = role_tokens(&state.role_state, did);
         let tokens = roles::system_assign_role(&mut state.role_state, did, new_role, &*deps.clock)
             .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
 
         if let Some(info) = state.membership.get_mut(did) {
             new_role.clone_into(&mut info.role_name);
-            info.tokens = tokens;
+            replace_role_tokens(&mut info.tokens, &old_role_tokens, tokens);
         }
         Ok(())
     })
@@ -2235,24 +2247,27 @@ pub async fn execute_transfer_admin(
 
         let current_admins: Vec<String> = state
             .role_state
-            .assignments
-            .iter()
-            .filter(|(_, a)| a.role_name == "admin")
-            .map(|(did, _)| did.clone())
+            .assignments()
+            .filter(|a| a.role_name == "admin")
+            .map(|a| a.member_did.clone())
             .collect();
         for admin_did in &current_admins {
-            roles::system_assign_role(&mut state.role_state, admin_did, "member", &*deps.clock)
-                .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
+            let old_role_tokens = role_tokens(&state.role_state, admin_did);
+            let tokens =
+                roles::system_assign_role(&mut state.role_state, admin_did, "member", &*deps.clock)
+                    .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
             if let Some(info) = state.membership.get_mut(admin_did) {
                 "member".clone_into(&mut info.role_name);
+                replace_role_tokens(&mut info.tokens, &old_role_tokens, tokens);
             }
         }
+        let old_role_tokens = role_tokens(&state.role_state, new_admin);
         let tokens =
             roles::system_assign_role(&mut state.role_state, new_admin, "admin", &*deps.clock)
                 .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
         if let Some(info) = state.membership.get_mut(new_admin) {
             "admin".clone_into(&mut info.role_name);
-            info.tokens = tokens;
+            replace_role_tokens(&mut info.tokens, &old_role_tokens, tokens);
         }
         Ok(())
     })
@@ -2394,6 +2409,53 @@ pub async fn execute_modify_pruning_policy(
 }
 
 // ---------------------------------------------------------------------------
+// Signer grants (ADR-031 §6 amendment)
+// ---------------------------------------------------------------------------
+
+/// Refuses a signer action outside a `Threshold` governance model, the only
+/// model that keeps a signer set (ADR-031 §6 amendment).
+const fn require_threshold_model(
+    handle: &scp_runtime_core::context::ContextHandle,
+) -> Result<(), ContextError> {
+    if matches!(
+        handle.params().governance,
+        scp_protocol::context::params::GovernanceModel::Threshold { .. }
+    ) {
+        Ok(())
+    } else {
+        Err(ContextError::SignerActionRequiresThreshold)
+    }
+}
+
+/// The tokens of `did`'s current role assignment, empty when it holds none.
+fn role_tokens(role_state: &roles::ContextRoleState, did: &str) -> Vec<roles::UcanToken> {
+    role_state
+        .assignment(did)
+        .map(|a| a.tokens.clone())
+        .unwrap_or_default()
+}
+
+/// Replaces a member's role tokens with `new` and keeps every other token, so a
+/// role change keeps the signer grant's tokens (ADR-031 §6 amendment).
+fn replace_role_tokens(
+    tokens: &mut Vec<roles::UcanToken>,
+    old: &[roles::UcanToken],
+    new: Vec<roles::UcanToken>,
+) {
+    tokens.retain(|t| !old.contains(t));
+    tokens.extend(new);
+}
+
+/// Whether `token` attests one of [`roles::SIGNER_CAPABILITIES`].
+fn is_signer_token(token: &roles::UcanToken) -> bool {
+    roles::SIGNER_CAPABILITIES.iter().any(|cap| {
+        let (resource, action) = cap.ucan_resource_action();
+        let suffix = format!("/{resource}:{action}");
+        token.att.iter().any(|a| a.with.ends_with(&suffix))
+    })
+}
+
+// ---------------------------------------------------------------------------
 // execute_add_signer (per-action leaf helper)
 // ---------------------------------------------------------------------------
 
@@ -2417,10 +2479,12 @@ pub async fn execute_add_signer(
     // the in-memory grant STAYS granted — a granted-and-kept signer is the
     // fail-closed-correct direction (un-granting an already-acknowledged signer
     // is the unsafe move). The Class-S `threshold_signers.push` and the Class-C
-    // capability/token grants ride the SAME fail-closed persist (both inside the
-    // closure); the reject-before-mutate guards return `Err` (no persist).
+    // signer grant ride the SAME fail-closed persist (both inside the closure);
+    // every reject-before-mutate guard, the ceiling check included, returns
+    // `Err` before either write (no persist).
     cell.commit_class_s_keep(deps, context_id, |mut view| {
         require_active(&view.handle)?;
+        require_threshold_model(&view.handle)?;
 
         if !view.membership.contains(did) {
             return Err(ContextError::MemberNotFound(did.to_string()));
@@ -2435,34 +2499,16 @@ pub async fn execute_add_signer(
                 "threshold signer limit of {MAX_THRESHOLD_SIGNERS} exceeded"
             )));
         }
+        let tokens = view
+            .rest_mut()
+            .role_state
+            .grant_signer(did.as_ref(), &*deps.clock)
+            .map_err(roles::RoleError::into_signer_grant_error)?;
         view.governance_class_s_mut()
             .threshold_signers
             .push(did.clone());
-
-        let state = view.rest_mut();
-        let creator_did = state.role_state.creator_did.clone();
-        let capabilities = [Capability::GovernancePropose, Capability::GovernanceVote];
-        for cap in &capabilities {
-            let att = roles::UcanAttestation {
-                with: format!("scp:ctx:{context_id}/{cap}"),
-                can: "invoke".to_owned(),
-            };
-            let nonce = scp_protocol::crypto::ucan::nonce::generate_nonce(&*deps.clock);
-            let token = roles::UcanToken {
-                iss: creator_did.clone(),
-                aud: did.to_string(),
-                att: vec![att],
-                nnc: nonce,
-            };
-            state
-                .role_state
-                .member_capabilities
-                .entry(did.to_string())
-                .or_default()
-                .insert(cap.clone());
-            if let Some(info) = state.membership.get_mut(did) {
-                info.tokens.push(token);
-            }
+        if let Some(info) = view.rest_mut().membership.get_mut(did) {
+            info.tokens.extend(tokens);
         }
         Ok(())
     })
@@ -2510,6 +2556,7 @@ pub async fn execute_remove_signer(
     // undoes its own `retain` before returning, exactly as before.
     cell.commit_class_s_keep(deps, context_id, |mut view| {
         require_active(&view.handle)?;
+        require_threshold_model(&view.handle)?;
 
         let before = view.governance().class_s.threshold_signers.len();
         view.governance_class_s_mut()
@@ -2532,21 +2579,17 @@ pub async fn execute_remove_signer(
             }
         }
 
+        // ADR-031 §6 amendment: `RemoveSigner` revokes only the signer grant. A
+        // governance capability the member's role gives stays held, and so do
+        // the role's tokens.
         let state = view.rest_mut();
-        if let Some(caps) = state.role_state.member_capabilities.get_mut(did.as_ref()) {
-            caps.retain(|c| {
-                !matches!(
-                    c,
-                    Capability::GovernancePropose | Capability::GovernanceVote
-                )
-            });
-        }
+        state
+            .role_state
+            .revoke_signer_capabilities(did.as_ref(), &roles::SIGNER_CAPABILITIES);
+        let kept_role_tokens = role_tokens(&state.role_state, did.as_ref());
         if let Some(info) = state.membership.get_mut(did) {
-            info.tokens.retain(|t| {
-                !t.att.iter().any(|a| {
-                    a.with.contains("governance:propose") || a.with.contains("governance:vote")
-                })
-            });
+            info.tokens
+                .retain(|t| kept_role_tokens.contains(t) || !is_signer_token(t));
         }
         Ok(())
     })
@@ -7733,6 +7776,349 @@ mod commit_broadcast_retry_tests {
     /// ADR-049 Decision 7a, governance handler sequence: the precheck runs
     /// before any signature, the sign is awaited once, and the signed vote is
     /// applied on the `gov_ctx` built before the sign.
+    /// ADR-031 §6 amendment: every signer rule, driven through the executors.
+    mod ceiling_signer_rules {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Mutex};
+
+        use scp_did::DID;
+        use scp_protocol::context::params::GovernanceModel;
+        use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
+        use scp_protocol::context::{ContextError, ContextParams, ContextState};
+
+        use super::{
+            ADMIN, CountingOkPersistence, RecordingTransport, TARGET, build_deps, ctx_hex,
+            fresh_state,
+        };
+        use scp_runtime_core::context::ContextHandle;
+        use scp_runtime_core::context::actor::class_s::ClassSCell;
+        use scp_runtime_core::context::actor::deps::ActorDeps;
+        use scp_runtime_core::context::shared::governance::CommitMeta;
+
+        fn full_ceiling() -> Vec<Capability> {
+            vec![
+                Capability::MessagesRead,
+                Capability::MessagesWrite,
+                Capability::RoleAssign,
+                Capability::GovernancePropose,
+                Capability::GovernanceVote,
+            ]
+        }
+
+        fn threshold() -> GovernanceModel {
+            GovernanceModel::Threshold {
+                threshold: 1,
+                signers: vec![DID(ADMIN.to_owned())],
+            }
+        }
+
+        fn meta() -> CommitMeta<'static> {
+            CommitMeta {
+                pid: [0x5a; 32],
+                actor_did: ADMIN,
+                timestamp_secs: 1_700_000_000,
+            }
+        }
+
+        async fn deps() -> ActorDeps {
+            build_deps(
+                Box::new(RecordingTransport {
+                    sends: Arc::new(AtomicUsize::new(0)),
+                    fail: false,
+                }),
+                Box::new(CountingOkPersistence {
+                    persists: Arc::new(AtomicUsize::new(0)),
+                    last_snapshot: Arc::new(Mutex::new(None)),
+                }),
+            )
+            .await
+        }
+
+        /// An active context governed by `governance` whose genesis ceiling is
+        /// `full_ceiling()` and whose ceiling in effect is `in_effect`; ADMIN is
+        /// the sole signer and admin, TARGET a member holding `target_role`.
+        fn cell(
+            governance: GovernanceModel,
+            in_effect: Vec<Capability>,
+            target_role: &str,
+        ) -> ClassSCell {
+            ClassSCell::new_for_test(state(governance, in_effect, target_role))
+        }
+
+        fn state(
+            governance: GovernanceModel,
+            in_effect: Vec<Capability>,
+            target_role: &str,
+        ) -> scp_runtime_core::context::actor::state::PerContextState {
+            let clock = scp_clock::SystemClock;
+            let mut state = fresh_state();
+            state.handle = ContextHandle::new(
+                ctx_hex(),
+                ContextParams {
+                    ceiling: full_ceiling(),
+                    governance: governance.clone(),
+                    ..ContextParams::default()
+                },
+            );
+            state
+                .handle
+                .transition_to(&ContextState::Active)
+                .expect("activate");
+            let mut role_state = ContextRoleState::new(
+                ctx_hex(),
+                ADMIN,
+                CapabilityCeiling::new(full_ceiling()),
+                Vec::new(),
+                &clock,
+            )
+            .expect("role state");
+            role_state.members.insert(TARGET.to_owned());
+            let tokens = role_state
+                .system_assign_role(TARGET, target_role, &clock)
+                .expect("target role");
+            role_state
+                .set_ceiling(CapabilityCeiling::new(in_effect))
+                .expect("well-formed ceiling");
+            state.role_state = role_state;
+            state
+                .membership
+                .add_member(DID(ADMIN.to_owned()), "admin".to_owned(), vec![]);
+            state
+                .membership
+                .add_member(DID(TARGET.to_owned()), target_role.to_owned(), tokens);
+            if let GovernanceModel::Threshold { threshold, signers } = governance {
+                state.governance_mut().class_s.threshold_signers = signers;
+                state.governance_mut().class_s.threshold_value = threshold;
+            }
+            state
+        }
+
+        fn target() -> DID {
+            DID(TARGET.to_owned())
+        }
+
+        fn target_tokens(cell: &ClassSCell) -> usize {
+            cell.membership.get(&target()).map_or(0, |m| m.tokens.len())
+        }
+
+        #[tokio::test]
+        async fn add_signer_rejected_when_ceiling_lacks_governance_vote() {
+            let deps = deps().await;
+            let lowered: Vec<Capability> = full_ceiling()
+                .into_iter()
+                .filter(|c| *c != Capability::GovernanceVote)
+                .collect();
+            let mut cell = cell(threshold(), lowered, "member");
+            let tokens_before = target_tokens(&cell);
+
+            let err =
+                super::super::execute_add_signer(&mut cell, &deps, &ctx_hex(), &target(), meta())
+                    .await
+                    .expect_err("a ceiling without governance:vote refuses AddSigner");
+            assert!(
+                matches!(err, ContextError::CeilingExcludesSignerCapability),
+                "{err:?}"
+            );
+            assert!(
+                !cell
+                    .governance()
+                    .class_s
+                    .threshold_signers
+                    .contains(&target())
+            );
+            assert!(cell.role_state.signer_grant(TARGET).is_none());
+            assert!(
+                !cell
+                    .role_state
+                    .member_has_capability(TARGET, &Capability::GovernancePropose)
+            );
+            assert_eq!(target_tokens(&cell), tokens_before);
+        }
+
+        #[tokio::test]
+        async fn add_signer_in_ceiling_grants_both() {
+            let deps = deps().await;
+            let mut cell = cell(threshold(), full_ceiling(), "member");
+            let tokens_before = target_tokens(&cell);
+            super::super::execute_add_signer(&mut cell, &deps, &ctx_hex(), &target(), meta())
+                .await
+                .expect("AddSigner");
+            assert!(
+                cell.governance()
+                    .class_s
+                    .threshold_signers
+                    .contains(&target())
+            );
+            assert!(
+                cell.role_state
+                    .member_has_capability(TARGET, &Capability::GovernanceVote)
+            );
+            assert!(
+                cell.role_state
+                    .member_has_capability(TARGET, &Capability::GovernancePropose)
+            );
+            assert_eq!(target_tokens(&cell), tokens_before + 2);
+        }
+
+        #[tokio::test]
+        async fn add_signer_grants_vote_only_when_ceiling_lacks_propose() {
+            let deps = deps().await;
+            let lowered: Vec<Capability> = full_ceiling()
+                .into_iter()
+                .filter(|c| *c != Capability::GovernancePropose)
+                .collect();
+            let mut cell = cell(threshold(), lowered, "member");
+            super::super::execute_add_signer(&mut cell, &deps, &ctx_hex(), &target(), meta())
+                .await
+                .expect("AddSigner");
+            assert_eq!(
+                cell.role_state.signer_grant(TARGET),
+                Some(&std::collections::HashSet::from([
+                    Capability::GovernanceVote
+                ]))
+            );
+        }
+
+        #[tokio::test]
+        async fn signer_actions_rejected_outside_threshold() {
+            let deps = deps().await;
+            let mut cell = cell(GovernanceModel::SingleAdmin, full_ceiling(), "member");
+            let add =
+                super::super::execute_add_signer(&mut cell, &deps, &ctx_hex(), &target(), meta())
+                    .await;
+            assert!(
+                matches!(add, Err(ContextError::SignerActionRequiresThreshold)),
+                "{add:?}"
+            );
+            let remove = super::super::execute_remove_signer(
+                &mut cell,
+                &deps,
+                &ctx_hex(),
+                &DID(ADMIN.to_owned()),
+                meta(),
+            )
+            .await;
+            assert!(
+                matches!(remove, Err(ContextError::SignerActionRequiresThreshold)),
+                "{remove:?}"
+            );
+            assert!(cell.governance().class_s.threshold_signers.is_empty());
+            assert!(cell.role_state.signer_grant(TARGET).is_none());
+        }
+
+        #[tokio::test]
+        async fn change_role_keeps_signer_governance_grant() {
+            let deps = deps().await;
+            let mut cell = cell(threshold(), full_ceiling(), "member");
+            super::super::execute_add_signer(&mut cell, &deps, &ctx_hex(), &target(), meta())
+                .await
+                .expect("AddSigner");
+            super::super::execute_change_role(
+                &mut cell,
+                &deps,
+                &ctx_hex(),
+                &target(),
+                "observer",
+                meta(),
+            )
+            .await
+            .expect("ChangeRole");
+            assert!(
+                cell.role_state
+                    .member_has_capability(TARGET, &Capability::GovernanceVote),
+                "a role change keeps the signer grant"
+            );
+            let tokens = &cell.membership.get(&target()).expect("member").tokens;
+            assert!(
+                tokens
+                    .iter()
+                    .any(|t| t.att.iter().any(|a| a.with.ends_with("governance:vote"))),
+                "the signer grant's token survives the role change"
+            );
+        }
+
+        /// Spec 05 §5.3.2 step 8: applying a pending `ModifyCeiling` that drops
+        /// `messages:write` denies it to a member whose role gives it, from that
+        /// moment, and a later raise restores it.
+        #[tokio::test]
+        async fn apply_pending_ceiling_modification_denies_out_of_ceiling_capability() {
+            let deps = deps().await;
+            let mut state = state(threshold(), full_ceiling(), "member");
+            assert!(
+                state
+                    .role_state
+                    .member_has_capability(TARGET, &Capability::MessagesWrite)
+            );
+            let lowered: Vec<Capability> = full_ceiling()
+                .into_iter()
+                .filter(|c| *c != Capability::MessagesWrite)
+                .collect();
+            state.governance_mut().pending_ceiling_modification = Some(
+                scp_runtime_core::context::state::PendingCeilingModification {
+                    new_capabilities: lowered,
+                    notified_at: 1_700_000_000,
+                    effective_at: 1_700_000_000,
+                    observed_at: 1_700_000_000,
+                    proposal_id: [0x5b; 32],
+                },
+            );
+            let mut cell = ClassSCell::new_for_test(state);
+            let applied = super::super::apply_pending_ceiling_modification(
+                &mut cell,
+                &deps,
+                &ctx_hex(),
+                1_700_000_000
+                    + scp_runtime_core::context::state::CEILING_CHANGE_NOTIFICATION_PERIOD_SECS,
+            )
+            .await
+            .expect("apply");
+            assert!(applied);
+            assert!(
+                !cell
+                    .role_state
+                    .member_has_capability(TARGET, &Capability::MessagesWrite),
+                "the member's role still lists messages:write, but the ceiling in effect masks it"
+            );
+            assert!(
+                cell.role_state
+                    .member_has_capability(TARGET, &Capability::MessagesRead)
+            );
+        }
+
+        #[tokio::test]
+        async fn remove_signer_keeps_role_governance_capabilities() {
+            let deps = deps().await;
+            let mut cell = cell(threshold(), full_ceiling(), "admin");
+            super::super::execute_add_signer(&mut cell, &deps, &ctx_hex(), &target(), meta())
+                .await
+                .expect("AddSigner");
+            let role_tokens = cell
+                .role_state
+                .assignment(TARGET)
+                .expect("admin")
+                .tokens
+                .clone();
+            super::super::execute_remove_signer(&mut cell, &deps, &ctx_hex(), &target(), meta())
+                .await
+                .expect("RemoveSigner");
+            assert!(cell.role_state.signer_grant(TARGET).is_none());
+            assert!(
+                cell.role_state
+                    .member_has_capability(TARGET, &Capability::GovernanceVote),
+                "the admin role still gives governance:vote"
+            );
+            assert!(
+                cell.role_state
+                    .member_has_capability(TARGET, &Capability::GovernancePropose)
+            );
+            let tokens = &cell.membership.get(&target()).expect("member").tokens;
+            assert!(
+                role_tokens.iter().all(|t| tokens.contains(t)),
+                "every role token survives RemoveSigner"
+            );
+        }
+    }
+
     mod signer_turn {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
