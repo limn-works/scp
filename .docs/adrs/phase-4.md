@@ -1397,6 +1397,7 @@ Rust errors from both bridge crates are mapped to these classes via the bridge l
     - If the package resolves and requiring it fails (a `dlopen` error, an ABI or architecture mismatch, a missing shared library), or the loaded addon lacks an export the SDK calls, the SDK throws `ValidationError` with code `SCP-VALID-7082`. A caller must not treat this code as absence. `.docs/standards/sdk-common.md` registers both codes with one meaning for every SDK that loads a native bridge.
     - Async bridge functions run on a multi-threaded tokio runtime. The runtime is created once at addon load time via `OnceLock<Runtime>` and shared across all calls.
     - The tokio runtime is shut down cleanly when the Node.js process exits (via napi-rs cleanup hook).
+    - **Amendment (2026-12-19, process exit without a completed shutdown).** The bullet above does not hold. The napi-rs 3.8.3 cleanup hook calls `shutdown_background()` on napi-rs's own runtime, which waits for no task, and the bridge registers no exit hook for its own `OnceLock<Runtime>`; Rust never drops a `static`, so the process exits with both runtimes' tasks still running. An SDK instance's store is therefore protected at exit by the instance's `ConnectionPool`, not by either runtime (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment 2026-12-19; §17.6 of the persistence and storage spec, Connections at Process Exit).
 
 12. **Streaming — `AsyncIterable<Message>`:**
     - `ctx.receive()` is a generator method returning `AsyncIterable<Message>`.
