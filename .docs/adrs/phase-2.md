@@ -172,9 +172,11 @@ Invalid transitions (must return error):
    - Assigns SCP sequence number (per-sender monotonic, spec section 9.8.5).
    - Encrypts with sender key (ADR-007), wraps in inner envelope (ADR-002), encrypts with MLS (ADR-001), wraps in outer envelope.
    - Sends via transport.
-   - Emits a `MessageSent` `ContextEvent`. Per-author application activity is a
-     local signal, not a canonical Merkle leaf, until ADR-051's causal-DAG
-     ordering — see the ADR-011 amendment, exclusion taxonomy §2.
+   - Emits a `MessageSent` `ContextEvent`. An application message is a local
+     signal, never a canonical Merkle leaf, and its order is its running
+     context's chain order (`09-security-model.md` §9.8.3; amended 2026-12-19
+     by ADR-071, replacing "until ADR-051's causal-DAG ordering") — see the
+     ADR-011 amendment, exclusion taxonomy §2.
 
 9. **`TTL timer management`**
    - On context creation with TTL: spawn a tokio timer task.
@@ -691,7 +693,7 @@ pub struct OutletSession {
 
 ## ADR-011: Verifiable Event Log (Merkle Tree)
 
-**Status:** Accepted. **Amended:** 2026-09-10 (the P-256 curve ruling).
+**Status:** Accepted. **Amended:** 2026-09-10 (the P-256 curve ruling); 2026-12-19 (ADR-071, a running context is its context's authority: the amendment's convergence requirement, exclusion taxonomy item 2, consequence emission, and `outlet_invocation_count`).
 
 **Amended 2026-09-10.** ADR-063, inception-derived self-certifying identity over a key-event log, left one operational role, and a verifier resolves an actor's key by replaying that actor's key-event log (`03-identity.md` §3.10.4, `09-security-model.md` §9.1 invariant 1).
 
@@ -806,10 +808,10 @@ pub enum EventType {
     MemberLeft,
     RoleAssigned,
     TokenRevoked,
-    MessageSent,                  // per-author application activity; convergent canonical leaf in the ADR-051 end state, local ContextEvent until then
+    MessageSent,                  // application activity; a local ContextEvent, never a log leaf (spec 09 §9.8.3; ADR-071)
     OutletRegistered,
     OutletUpdated,
-    OutletInvoked,                  // per-author application activity; see MessageSent (ADR-051 causal-DAG ordering)
+    OutletInvoked,                  // application activity; see MessageSent
     OutletVerified,
     OutletInterfaceEstablished,
     GovernanceAction,
@@ -957,10 +959,11 @@ pub enum EventType {
    > binding (§23.16.8) are the RFC 6962 `tree::root`, NOT the hash-chain head.
    >
    > **Convergence requirement (the §9.9.3 basis).** The canonical Merkle log is
-   > the substrate for relay-equivocation detection (§9.9.3): two honest members
-   > at the same log position MUST derive the same `tree::root` (equal event count
-   > for the totally-ordered commit prefix; equal causally-stable cut / frontier for
-   > DAG-ordered application leaves, per ADR-051 §5). The log therefore
+   > the substrate for the divergence resolution of §9.9.3: two honest members
+   > at one event count MUST derive the same `tree::root`. (Amended 2026-12-19 by
+   > ADR-071, replacing "relay-equivocation detection" and a second rule, an equal
+   > causally-stable cut for DAG-ordered application leaves per ADR-051 §5:
+   > ADR-071 superseded ADR-051, and no application event is a log leaf.) The log therefore
    > MUST contain **only convergent events** — those every honest member appends
    > identically and in the same order, i.e. the MLS-commit-ordered stream
    > (governance, membership, lifecycle, role, access, provenance,
@@ -990,19 +993,18 @@ pub enum EventType {
    >    reads them). The `scp-runtime` provider previously appended all three; the
    >    unification removes those append sites.
    >
-   > 2. **Per-author application activity (interim — canonical in the ADR-051 end
-   >    state).** `MessageSent`, `OutletInvoked`, and the payment receipts
+   > 2. **Per-author application activity (permanent; amended 2026-12-19 by
+   >    ADR-071).** `MessageSent`, `OutletInvoked`, and the payment receipts
    >    `PaymentReceived` / `PaymentCaptureFailed` (appended by the payee on
    >    `adapter.capture()`) are appended only by their author/payee, keyed by a
-   >    *per-author* sequence, with no global order: each member's log holds only
-   >    its own author's events, so honest members diverge at equal count. They are
-   >    therefore excluded from the canonical log now and surfaced as local
-   >    `ContextEvent`s. **ADR-051 (causal-DAG application-event ordering)** gives
-   >    them a convergent canonical order — each event references the
-   >    DAG heads its author had observed (validated: must-resolve + must-include-
-   >    frontier), and every member linearizes the same DAG identically — at which
-   >    point they re-enter the canonical log as convergent leaves. Until ADR-051
-   >    lands they are local. (The §25 KAT vectors already carry no `MessageSent` /
+   >    *per-author* sequence: each member's log would hold only its own author's
+   >    events, so honest members would diverge at equal count. They are excluded
+   >    from the canonical log and surfaced as local `ContextEvent`s, and their
+   >    order is their running context's chain order (`09-security-model.md`
+   >    §9.8.3, and §9.9.3 "Convergent-log requirement"). This item called the
+   >    exclusion interim and had ADR-051's causal DAG return these events to the
+   >    canonical log as convergent leaves; ADR-071 superseded ADR-051, and no
+   >    record returns them. (The §25 KAT vectors carry no `MessageSent` /
    >    `OutletInvoked` / `PaymentReceived` leaf, consistent with this.)
    >
    >    *Scope:* this covers the **intra-context, per-author** `OutletInvoked`
@@ -1021,11 +1023,10 @@ pub enum EventType {
    >    events — a receiver that processes the resulting commit holds no record of
    >    the sender's transport retries — so a committer appends them while
    >    receivers append nothing, and the two diverge at equal `event_count`: the
-   >    exact §9.9.3 false-positive equivocation this exclusion removes. Unlike the
-   >    category-2 per-author application activity, these have **no convergent order
-   >    even under ADR-051** (a transport-send outcome is not a causal-DAG
-   >    application event; it has no cross-member referent to linearize), so they
-   >    are excluded **permanently**, not interim. They remain in the closed
+   >    exact §9.9.3 false-positive equivocation this exclusion removes. A
+   >    transport-send outcome has no cross-member referent at all, so they are
+   >    excluded **permanently**. (Amended 2026-12-19 by ADR-071, replacing a
+   >    comparison with ADR-051's causal DAG.) They remain in the closed
    >    `EventType` set but are NEVER passed to
    >    `append_context_event`; the three retry-sweep lifecycle states
    >    (`CommitBroadcastSucceeded` / `CommitBroadcastPending` /
@@ -1034,32 +1035,33 @@ pub enum EventType {
    >    is not surfaced at all — a successful send is the unremarkable default). No
    >    durable consumer (checkpoint, export, or proof) reads them.
    >
-   > **Consequence emission (auto-derived, never consensus).** The `Consequence*`
-   > variants remain in the taxonomy, but a consequence leaf is emitted by
-   > **deterministic auto-derivation from the convergent log**: every honest
-   > member, processing the same convergent event, evaluates the same rules over
-   > the same convergent state and appends the identical consequence leaf at the
-   > identical position — no per-receiver evaluation, no local receive-buffer or
-   > estimated-timestamp input, no proposer or vote. This preserves §7.3.7's
-   > "automatic, not governance-discretion" property *and* §9.9.3 convergence. By
-   > the convergence rule above, convergent-triggered rules (governance
-   > warning-counts, role / lifecycle) are durable and convergent now;
-   > **velocity / rate-triggered rules are NOT convergent records.** A *rate*
-   > (count ÷ time) would need a convergent clock, which the protocol neither has
-   > (no operator / transport-independent / offline ⇒ no trustless wall clock) nor
-   > needs. Rate-limiting is **local flow control** — each member throttles its own
-   > intake on its own clock (the live spam defense, §23.16.8) — not a recorded
-   > consequence. A durable **suspension** is a **governance consequence** (ADR-031)
-   > whose commit *is* both its execution and its record: there is no split between
-   > executing a consequence and recording it (that split was a phantom — flow
-   > control isn't a record, and a suspension's execution and record are one commit).
-   > A member observing sustained local throttling auto-proposes the suspension; it
-   > commits per the context's *declared* governance model (mechanical, not an ad-hoc
-   > vote — §7.3.7's "automatic, not governance-discretion" preserved). See ADR-051 §6.
+   > **Consequence emission (amended 2026-12-19 by ADR-071).** The `Consequence*`
+   > variants remain in the taxonomy. A context's running context evaluates every
+   > consequence rule and every periodic consequence of its context
+   > (`05-contexts.md` §5.16.2 item 5; `07-trust-validation-and-capabilities.md`
+   > §7.3.7, "Where consequences run"). A consequence whose trigger reads only
+   > governance state executes as a Commit that its context leaf authors, which
+   > every member checks under `05-contexts.md` §5.16.7 check 5; no member
+   > derives, proposes or appends a consequence of its own. What `actor_did`,
+   > `signing_key_id` and signature the leaves of such a Commit carry is open
+   > (`00-open-questions.md`, "Leaves of a Commit that a context leaf authors"),
+   > and until it is settled no member accepts a Commit that a context leaf
+   > authors and that carries a leaf (`07-trust-validation-and-capabilities.md`
+   > §7.3.1.1 step 5). A rate trigger reads a measurement that no member holds:
+   > how a member verifies a rate-triggered consequence is open
+   > (`00-open-questions.md`, "Rate-triggered consequences"), and until it is
+   > settled no running context executes one and a declared rate rule has no
+   > effect. This paragraph had every honest member derive and append the
+   > identical consequence leaf, every member throttle its own intake as local
+   > flow control, and a member that observed sustained throttling propose the
+   > suspension (ADR-051 §6). ADR-071 withdrew all three; do not build them.
    >
-   > **Other derived per-author facts.** `outlet_invocation_count` (§7.3.2) is a
-   > convergent *count* over the causal DAG (ADR-051) — no clock; interim-local
-   > (`anchored=false`) until that DAG lands. Economic `SenderVelocity` /
+   > **Other derived per-author facts.** `outlet_invocation_count` (§7.3.2) is
+   > derived from local `ContextEvent`s, not the Merkle log, so
+   > `outlet_invocation_count_anchored` is `false`
+   > (`07-trust-validation-and-capabilities.md` §7.3.2; amended 2026-12-19 by
+   > ADR-071, replacing a count over ADR-051's causal DAG that was to become
+   > anchored). Economic `SenderVelocity` /
    > `ContextMessageRate` pricing (§19.7) is enforced at `authorize()` by the payer's
    > own SDK against a local spending ledger — local and self-metered, no convergent
    > clock. Neither needs (nor gets) a convergent velocity clock.
