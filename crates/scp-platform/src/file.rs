@@ -5454,16 +5454,29 @@ mod tests {
         );
     }
 
+    /// What [`KeyFileLockProbe`] saw when it was woken.
+    #[derive(Debug, Clone, Copy)]
+    struct ProbeReading {
+        /// Whether the key-file lock was free.
+        key_file_lock_free: bool,
+        /// Whether the wake ran while the test's release call was running.
+        inside_the_release: bool,
+    }
+
     /// A waker that, when the handle-map lock's release wakes it, records
     /// whether the key-file lock at `path` is free at that instant.
     ///
     /// tokio's mutex calls a waiter's waker inline, on the thread that drops
     /// the guard and inside that drop, so this probe runs between the
-    /// release of the handle-map lock and whatever drops after it.
+    /// release of the handle-map lock and whatever drops after it. The test
+    /// sets `releasing` around a synchronous release, and the probe records
+    /// it, so a wake that tokio defers past that release fails the test
+    /// instead of reading a key-file lock that every field has already
+    /// released.
     struct KeyFileLockProbe {
         path: PathBuf,
-        free_at_wake: StdMutex<Option<bool>>,
-        woken: tokio::sync::Notify,
+        releasing: std::sync::atomic::AtomicBool,
+        reading: StdMutex<Option<ProbeReading>>,
     }
 
     impl std::task::Wake for KeyFileLockProbe {
@@ -5472,27 +5485,39 @@ mod tests {
         }
 
         fn wake_by_ref(self: &Arc<Self>) {
-            let free =
-                lock_key_file_for_write_within(&self.path, std::time::Duration::ZERO).is_ok();
-            self.free_at_wake.lock().unwrap().get_or_insert(free);
-            self.woken.notify_one();
+            let reading = ProbeReading {
+                key_file_lock_free: lock_key_file_for_write_within(
+                    &self.path,
+                    std::time::Duration::ZERO,
+                )
+                .is_ok(),
+                inside_the_release: self.releasing.load(std::sync::atomic::Ordering::SeqCst),
+            };
+            self.reading.lock().unwrap().get_or_insert(reading);
         }
     }
 
     /// Queues a waiter on `custody`'s handle-map lock, which `undelivered`
-    /// holds, passes `undelivered` to `release`, and returns whether the
-    /// key-file lock at `path` was free when that lock's release woke the
-    /// waiter, with what `release` returned.
+    /// holds, passes `undelivered` to `release`, which must release that lock
+    /// on the calling thread before it returns, and returns whether the
+    /// key-file lock at `path` was free when that release woke the waiter,
+    /// with what `release` returned.
+    ///
+    /// # Panics
+    ///
+    /// When the wake did not run inside `release`.
     async fn key_file_lock_free_when_the_handle_map_is_released<T>(
         custody: &FileKeyCustody,
         path: &Path,
         undelivered: UndeliveredKey,
         release: impl FnOnce(UndeliveredKey) -> T,
     ) -> (bool, T) {
+        use std::sync::atomic::Ordering;
+
         let probe = Arc::new(KeyFileLockProbe {
             path: path.to_path_buf(),
-            free_at_wake: StdMutex::new(None),
-            woken: tokio::sync::Notify::new(),
+            releasing: std::sync::atomic::AtomicBool::new(false),
+            reading: StdMutex::new(None),
         });
         let waker = std::task::Waker::from(Arc::clone(&probe));
         let mut waiting = std::pin::pin!(Arc::clone(&custody.handle_map).lock_owned());
@@ -5503,20 +5528,28 @@ mod tests {
                 .is_pending(),
             "the undelivered key must hold the handle-map lock"
         );
+        probe.releasing.store(true, Ordering::SeqCst);
         let released = release(undelivered);
-        probe.woken.notified().await;
+        probe.releasing.store(false, Ordering::SeqCst);
         drop(waiting.await);
-        let free = *probe.free_at_wake.lock().unwrap();
-        (
-            free.expect("the release must have woken the probe"),
-            released,
-        )
+        let reading = *probe.reading.lock().unwrap();
+        let reading = reading.expect("the release must have woken the probe");
+        assert!(
+            reading.inside_the_release,
+            "the probe must run inside the handle-map lock's release; a later wake reads \
+             nothing about the order of the two releases"
+        );
+        (reading.key_file_lock_free, released)
     }
 
     /// The undo of a generated key whose removal failed releases the
     /// key-file lock before the handle-map lock, so the next operation on the
-    /// same object can take the key-file lock its retry does not wait for.
+    /// same object never finds that lock held by this object's own undo.
     ///
+    /// The release drops the undo on the test thread, so the probe's wake
+    /// runs inside it; the production drop, which hands the undo to the
+    /// blocking pool, is covered by
+    /// `a_failed_removal_of_an_undelivered_generated_key_is_retried`.
     /// Releasing the handle-map lock first, as a `PendingUndo` whose field
     /// drop order alone releases both does, finds the key-file lock held here
     /// on every run.
@@ -5538,10 +5571,12 @@ mod tests {
                 })
                 .await
                 .unwrap(),
-            |undelivered| {
+            |mut undelivered| {
                 let orphan = KeyHandle::new(undelivered.handle.id());
                 let aside = hide_key_file(&path);
+                let undo = undelivered.undo.take();
                 drop(undelivered);
+                drop(undo);
                 (orphan, aside)
             },
         )
