@@ -2333,20 +2333,20 @@ The security invariant governing which operations belong in the sync-persisted t
 
 ### 5.15.4 Cross-Context Operations Use Sagas
 
-Operations spanning **2+ distinct** contexts — currently just cross-context outlet invocation (§6.2.4) — execute as coordinated sagas driven by a supervisor that never allows contexts to await each other directly. (Standing-pair creation, §5.15.8, is **not** a saga: a standing pair is one context with two members and one running context, so it has no cross-context atomicity to coordinate.) Phase states and the predicates that select among their outgoing transitions:
+Operations spanning **2+ distinct** contexts — currently just cross-context outlet invocation (§6.2.4) — execute as sagas whose two sides run in their own contexts' running contexts. A's running context opens a peer link to B's running context, and the two exchange the saga's phase records in SagaPhase frames; each running context appends each phase record to its own chain before it sends it and journals each phase durably before it acts on the next (`06-cross-context-communication.md` §6.2.4, "Transport leg"). B takes `caller_context_id` from the operators whose record signatures authenticated that peer link, and `caller_did` from A's Prepare phase record (§6.2.4, "Caller authentication"). How a member learns a saga's terminal state is open (`00-open-questions.md`, "How a member learns a saga's terminal state"). (Standing-pair creation, §5.15.8, is **not** a saga: a standing pair is one context with two members and one running context, so it has no cross-context atomicity to coordinate.) Phase states and the predicates that select among their outgoing transitions:
 
 ```
-Initiated --[supervisor begins Prepare]--> PreparingA
+Initiated --[A begins Prepare]--> PreparingA
 PreparingA --[A returns Prepared]--> PreparingB
 PreparingA --[A returns Rejected | Prepare timeout]--> Aborting
 PreparingB --[B returns Prepared]--> Committing
 PreparingB --[B returns Rejected | Prepare timeout]--> Aborting
-Committing --[both actors return Committed]--> Committed (terminal)
+Committing --[B returns Committed]--> Committed (terminal)
 Committing --[retry budget exhausted]--> NeedsRepair (terminal)
 Aborting   --[all participants ack Abort]--> Aborted (terminal)
 ```
 
-Each phase transition is synchronously persisted to a durable journal (§17.16) before any outbound effect of that phase — including the phase message dispatched to the next participating actor — is visible. Journal durability is the gate; the subsequent phase message and any other observer channel (§5.15.3) follow after the journal's durable acknowledgment. On process restart the supervisor replays unresolved journal entries.
+Each phase transition is synchronously persisted to a durable journal (§17.16) before any outbound effect of that phase — including the phase record sent to the other side — is visible. Journal durability is the gate; the subsequent phase message and any other observer channel (§5.15.3) follow after the journal's durable acknowledgment. On restart each running context replays its own unresolved journal entries (§17.16).
 
 Concurrent sagas are serialized at the granularity of their **participant context set**, not supervisor-wide. A saga reserves the set of contexts it spans (one `saga_pending` slot per context-actor); a second saga whose participant set is disjoint proceeds concurrently, while a second saga whose participant set **overlaps** — shares **at least one** context with — an in-flight saga is rejected with a typed **saga-busy** error (the contended context's slot is already held; surfaced consistently across bindings). Overlap is non-empty participant-set intersection: sharing a single context is sufficient to conflict, so two sagas that share only one common context (e.g. two cross-context outlet invocations that share a common target context) serialize at that shared context and never run concurrently. A `NeedsRepair` outcome **releases** the concurrency reservation: an operator action still resolves the divergence, but a stuck saga MUST NOT wedge unrelated sagas. (`NeedsRepair` is **FSM-terminal** — the automatic retry machine stops there, per the FSM above — but is **not a *resolved* state**: §17.16.1's unresolved-saga scan still loads it for crash-recovery and it is cleared only by operator repair or on the next process start (§17.16). An outlet-invoke divergence (§6.2.4) can therefore stay unresolved until then — which is exactly why the concurrency reservation is released the moment the saga reaches `NeedsRepair`, rather than held until resolution.)
 
