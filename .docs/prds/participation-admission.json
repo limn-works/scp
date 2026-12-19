@@ -251,29 +251,30 @@
         "crates/scp-core/src/trust/mod.rs",
         "crates/scp-core/src/context/mod.rs"
       ],
-      "description": "Implement the protocol operation where a context produces and hosts a ParticipationProfile (full participation profile) for each opted-in member, per §7.3.2.1. Key properties: (1) Contexts produce statements — agents CANNOT write, modify, or delete them. (2) One statement per member per context, mutated in place (not appended). (3) Whenever underlying facts change (governance action, role transition, tool invocation milestone, etc.), the context re-computes all 7 fact values from the event log, updates updated_at, re-signs the statement, and replaces the prior version. (4) Statements are stored on the source context's relay — the context controls the storage. (5) Members must opt in before the context produces a statement for them. The context-specific signing key must be deterministically derived from the context's key material with domain separation ('scp-participation-statement-v1') so verifiers see a consistent signer for a given context but cannot correlate it to the context identity.",
+      "description": "Implement the protocol operation where a context produces and hosts a ParticipationProfile (full participation profile) for each opted-in member, per §7.3.2.1. Key properties: (1) Contexts produce statements — agents CANNOT write, modify, or delete them. (2) One statement per member per context, mutated in place (not appended). (3) Whenever underlying facts change (governance action, role transition, tool invocation milestone, etc.), the context re-computes all 7 fact values from the event log, updates updated_at, re-signs the statement, and replaces the prior version. (4) Statements are stored on the source context's relay — the context controls the storage. (5) Members must opt in before the context produces a statement for them. The signing key is derived from the context's `participation_signing_seed` under §7.3.2.1 \"Signer key derivation\" (HKDF with salt SHA-256(\"SCP-PARTICIPATION-SIGNER-V1\") and info \"scp-participation-signer:\" ‖ `context_id`, the entries `09-security-model.md` §9.18.3 lists), so verifiers see a consistent signer for a given context but cannot correlate it to the context identity. The seed is stored encrypted in the context's governance state, wrapped to the current admin's `scp_wrapping_key` (`0xFF01`) MLS leaf key with HPKE under info \"scp-participation-seed-wrap:\" ‖ `context_id` (§7.3.2.1 \"Seed custody and admin rotation\"), and every party that opens the wrap derives the public key from the opened seed and refuses the seed unless it equals the `signer_public_key` the context publishes, before it signs with the seed or re-wraps it.",
       "acceptanceCriteria": [
-        "produce_participation_profile(context_key_material, member_did, events, merkle_root) -> Result<ParticipationProfile, TrustError> is implemented",
+        "produce_participation_profile(participation_signing_seed, context_id, member_did, events, merkle_root) -> Result<ParticipationProfile, TrustError> is implemented, taking the seed opened from the governance-state wrap",
         "The function rejects requests for non-members with TrustError::NotAMember",
         "The returned statement contains all 7 fact values computed from the event log via compute_participation_record",
         "The returned statement's subject_did matches the requested member_did",
         "The returned statement's event_log_root matches the provided merkle_root",
         "The returned statement's updated_at is set to the current time at computation",
-        "The returned statement's signer_public_key is derived deterministically from context_key_material using domain separator 'scp-participation-statement-v1'",
+        "The returned statement's signer_public_key is derived from participation_signing_seed under `07-trust-validation-and-capabilities.md` §7.3.2.1 \"Signer key derivation\": salt SHA-256(\"SCP-PARTICIPATION-SIGNER-V1\"), info \"scp-participation-signer:\" ‖ context_id (`09-security-model.md` §9.18.3), okm = HKDF-Expand(prk, info, 48), d = (int(okm) mod (n − 1)) + 1",
         "The returned statement's signature is valid over signable_bytes under the derived key",
-        "Different context_key_material inputs produce different signer_public_key values (preventing cross-context correlation)",
+        "Different participation_signing_seed or context_id inputs produce different signer_public_key values (preventing cross-context correlation)",
         "The returned statement does NOT contain a context_id",
         "Calling produce_participation_profile again for the same member produces a new statement that replaces (not appends to) the prior one",
         "An opt-in check prevents production for members who have not opted in (returns TrustError::NotOptedIn)",
+        "The seed is stored only encrypted in the context's governance state, wrapped to the current admin's `scp_wrapping_key` (`0xFF01`) leaf key with HPKE under info \"scp-participation-seed-wrap:\" ‖ context_id and an empty AAD; a party that opens the wrap and derives a public key other than the published signer_public_key refuses the seed and signs nothing (§7.3.2.1 \"Seed custody and admin rotation\")",
         "Test: valid opted-in member produces a correctly signed full-profile statement",
         "Test: non-member request returns TrustError::NotAMember",
         "Test: non-opted-in member request returns TrustError::NotOptedIn",
         "Test: produced statement verifies under the embedded signer_public_key",
-        "Test: two different contexts produce statements with different signer_public_key values for the same member",
+        "Test: two different contexts produce statements with different signer_public_key values for the same member, and a seed sealed to the admin's key by another party is refused on the public-key comparison",
         "Test: re-producing a statement after a fact change yields updated values and a new signature"
       ],
       "actionItems": [
-        "Implement context-specific signing key derivation from context key material with domain separator 'scp-participation-statement-v1'",
+        "Implement signing key derivation from participation_signing_seed under §7.3.2.1 \"Signer key derivation\", and open the seed from its governance-state wrap with the public-key comparison",
         "Implement produce_participation_profile function in trust/participation.rs",
         "Verify member status and opt-in status before producing the statement",
         "Compute all 7 fact values from event log using existing compute_participation_record",
@@ -293,6 +294,10 @@
         {
           "file": ".docs/specs/07-trust-validation-and-capabilities.md",
           "section": "### 7.3.1 Verifiable Event Logs"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "#### 9.18.3 Key Derivation and HPKE Labels"
         }
       ],
       "details": {
