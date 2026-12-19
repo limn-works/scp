@@ -1,7 +1,7 @@
-//! On the `SQLite` this crate links, a page that a rollback drops is freed
-//! through `SQLite`'s allocator, the path `SQLCipher`'s memory security wipes,
-//! instead of staying on a bulk block's private free list (spec §17.6,
-//! `SQLCipher` configuration).
+//! On a connection from [`scp_sqlite_pools::open`], a page that a rollback
+//! drops is freed through `SQLite`'s allocator, the path `SQLCipher`'s memory
+//! security wipes, instead of staying on a bulk block's private free list
+//! (spec §17.6, `SQLCipher` configuration).
 //!
 //! The test installs the recording allocator of `support/freed_blocks.rs`
 //! under `SQLite` before it initializes, counting each freed block of at least
@@ -13,14 +13,14 @@
 //! cache's free list when dropped, and nothing holding the marker is freed
 //! before the connection closes; a page allocated on its own is freed at once.
 //!
-//! `.cargo/config.toml` compiles the bundled `SQLCipher` with
-//! `SQLITE_ENABLE_MEMORY_MANAGEMENT` through `LIBSQLITE3_FLAGS`. That option
-//! makes every cache share one page group and allocate no bulk block, and
-//! `scp_sqlite_pools::open` refuses a
-//! `SQLite` without that option. This test checks that property on its own:
-//! it opens with `rusqlite::Connection::open`, bypassing the crate's check, so
-//! a build without the option fails here at the assertion. A test that
-//! opened through the crate would stop at the crate's refusal instead.
+//! The crate's configuration call, `sqlite3_config(SQLITE_CONFIG_PAGECACHE,
+//! NULL, 0, 0)`, sets the bulk block's page count to 0. Without that call the
+//! count stays at its compiled default of twenty, the rolled-back pages stay
+//! on the bulk block's free list, and the assertion fails; with the call made
+//! after `SQLite` starts, the open refuses. The test first checks that the
+//! linked `SQLite` was compiled without `SQLITE_ENABLE_MEMORY_MANAGEMENT`,
+//! because that option alone also keeps every cache from allocating a bulk
+//! block, and a build with it would pass without the configuration call.
 //!
 //! The file holds one test and runs in a process of its own, because the
 //! allocator must be installed before anything initializes `SQLite`.
@@ -46,10 +46,18 @@ const ROW_BYTES: usize = 1600;
 #[test]
 fn rolled_back_pages_are_freed_through_sqlite_free() {
     freed_blocks::install(MARKER.to_vec(), PAGE_SIZE);
+    // SAFETY: `sqlite3_compileoption_used` takes one NUL-terminated C string
+    // and only reads it; the literal is static and NUL-terminated.
+    let memory_management =
+        unsafe { rusqlite::ffi::sqlite3_compileoption_used(c"ENABLE_MEMORY_MANAGEMENT".as_ptr()) };
+    assert_eq!(
+        memory_management, 0,
+        "SQLITE_ENABLE_MEMORY_MANAGEMENT alone keeps the bulk block off, so this test must run \
+         on a SQLite compiled without it to check the configuration call"
+    );
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
-    let conn =
-        rusqlite::Connection::open(dir.path().join("pools.db")).expect("open should succeed");
+    let conn = scp_sqlite_pools::open(&dir.path().join("pools.db")).expect("open should succeed");
     conn.execute_batch(
         "PRAGMA key = \"x'000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'\";\n\
          PRAGMA cipher_page_size = 4096;\n\

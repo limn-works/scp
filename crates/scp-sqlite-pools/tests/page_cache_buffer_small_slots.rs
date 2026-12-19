@@ -3,10 +3,10 @@
 //! §17.6, `SQLCipher` configuration). Such a buffer serves nothing to a
 //! connection at `SQLite`'s default 4096-byte page, yet serves a database whose
 //! page size is 512 bytes, so the probe must run at 512 bytes to draw a slot
-//! from it. The buffer is configured before `SQLite` starts, which happens once
-//! per process, so this file holds one test and runs in a process of its own;
-//! the open is the first thing that runs `SQLite`, so only its own probe can
-//! raise the high-water mark it refuses.
+//! from it. `install` configures the buffer after a first open and a shutdown,
+//! which happens once per process, so this file holds one test and runs in a
+//! process of its own; nothing reads a page between the shutdown and the open,
+//! so only the open's own probe can raise the high-water mark it refuses.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 

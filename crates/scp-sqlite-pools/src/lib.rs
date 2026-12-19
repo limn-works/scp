@@ -13,29 +13,36 @@
 //!   or cache shrink dropped (`pcache1InitBulk` and `pcache1FreePage` in
 //!   `sqlite3.c`).
 //!
-//! [`open`] and [`open_in_memory`] check both off before the connection's
+//! [`open`] and [`open_in_memory`] turn both off before the connection's
 //! first statement:
 //!
-//! - **Page-cache bulk block.** `SQLite` allocates a bulk block only when it was
-//!   compiled without `SQLITE_ENABLE_MEMORY_MANAGEMENT`. With that option
-//!   `pcache1Init` sets `separateCache = 0`, so `nInitPage` stays 0 and
-//!   `pcache1InitBulk` allocates nothing, whatever the run-time configuration.
-//!   Before opening, each call asks the linked `SQLite`
-//!   `sqlite3_compileoption_used("ENABLE_MEMORY_MANAGEMENT")` and refuses
-//!   with [`PoolsError::PageCacheBulkPossible`] unless it returns 1. The bundled
-//!   `SQLCipher` defines the option in every cargo build run inside this
-//!   repository: libsqlite3-sys 0.40.0 does not pass it, so
-//!   `.cargo/config.toml` sets `LIBSQLITE3_FLAGS` to
-//!   `-DSQLITE_ENABLE_MEMORY_MANAGEMENT`.
+//! - **Page-cache bulk block.** When `SQLite` starts, `pcache1Init` copies the
+//!   page count of its global page-cache configuration into `nInitPage`, and
+//!   each page cache created afterwards allocates a bulk block of that many
+//!   pages unless the count is 0. Before the first open in the process opens
+//!   any connection, the crate calls
+//!   `sqlite3_config(SQLITE_CONFIG_PAGECACHE, NULL, 0, 0)` once, which sets
+//!   the count to 0 and configures no page-cache buffer, and records the
+//!   result. `SQLite` accepts the call only before it starts and returns
+//!   `SQLITE_MISUSE` after, so `SQLITE_OK` shows that `SQLite` had not started
+//!   and will start with no bulk block, whatever options compiled it. Every
+//!   open reads the record first and refuses with
+//!   [`PoolsError::SqliteStartedFirst`] unless it is `SQLITE_OK`, so code that
+//!   starts the same copy of `SQLite` before the first open makes every open
+//!   in the process refuse. `SQLite` offers no way to read the count back
+//!   after it starts. [`configure_page_cache`] makes the same call for a host
+//!   that opens its own connections on the same copy of `SQLite`.
 //! - **Lookaside.** After opening, each call runs
 //!   `sqlite3_db_config(db, SQLITE_DBCONFIG_LOOKASIDE, NULL, 0, 0)`. `SQLite`
 //!   returns `SQLITE_BUSY` while any slot is in use, so `SQLITE_OK` shows the
 //!   pool is off for that connection.
 //!
-//! A third reuse path needs no compile option: a page-cache buffer handed to
-//! `SQLite` with `sqlite3_config(SQLITE_CONFIG_PAGECACHE, ...)` before it
-//! starts. `pcache1Free` returns a slot of that buffer to `SQLite`'s own free
-//! list without calling `sqlite3_free`.
+//! A third reuse path is a page-cache buffer handed to `SQLite` with
+//! `sqlite3_config(SQLITE_CONFIG_PAGECACHE, ...)` before it starts.
+//! `pcache1Free` returns a slot of that buffer to `SQLite`'s own free list
+//! without calling `sqlite3_free`. The configuration call above configures no
+//! buffer and so discards a buffer configured before it; a buffer reaches
+//! `SQLite` only through code that reconfigures it after that call.
 //!
 //! - **Page-cache buffer.** Before it opens the caller's connection, each call
 //!   opens a throwaway in-memory connection, sets its page size to 512 bytes,
@@ -62,16 +69,20 @@
 //! opens no database SCP stores data in and holds no data, so no block it
 //! frees and no slot it leaves holds a secret.
 //!
-//! The crate keeps no state: every open makes its checks itself.
+//! The crate keeps one record: the result of its configuration call (spec
+//! §17.6). Every other check reads `SQLite`'s own state on each open.
 //!
 //! These checks read `SQLite`'s state, and code in the same process can change
 //! that state. While no code in the process reconfigures `SQLite`, they show
 //! the three paths off. Code in the same process that reconfigures `SQLite`,
 //! by any call, is one limit of every check here and of the readback below.
-//! Its forms include installing a custom page cache with
-//! `SQLITE_CONFIG_PCACHE2` before `SQLite` starts, which `SQLite` offers no way
-//! to read back; replacing the allocator with `SQLITE_CONFIG_MALLOC` after
-//! `sqlite3_shutdown`, after which freed blocks go unwiped while the readback
+//! Its forms include configuring a page count other than 0 with
+//! `SQLITE_CONFIG_PAGECACHE` after the crate's configuration call, before
+//! `SQLite` starts or after `sqlite3_shutdown`, after which every page cache
+//! allocates a bulk block although the record is `SQLITE_OK`; installing a
+//! custom page cache with `SQLITE_CONFIG_PCACHE2` before `SQLite` starts,
+//! which `SQLite` offers no way to read back; replacing the allocator with
+//! `SQLITE_CONFIG_MALLOC` after `sqlite3_shutdown`, after which freed blocks go unwiped while the readback
 //! still returns `1`; resetting the `SQLITE_STATUS_PAGECACHE_USED` high-water
 //! mark, after which a buffer that has held pages reads 0; and installing a
 //! page-cache buffer or custom page cache after `sqlite3_shutdown`, between an
@@ -93,16 +104,22 @@ use std::ffi::{c_int, c_void};
 use std::fmt;
 use std::path::Path;
 use std::ptr;
+use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, ffi};
 
 /// Why a `SQLCipher` connection cannot be opened with every reuse path off.
 #[derive(Debug)]
 pub enum PoolsError {
-    /// The linked `SQLite` was compiled without
-    /// `SQLITE_ENABLE_MEMORY_MANAGEMENT`, so its page caches may allocate a
-    /// bulk block that the pragma never wipes.
-    PageCacheBulkPossible,
+    /// `sqlite3_config(SQLITE_CONFIG_PAGECACHE, NULL, 0, 0)` did not return
+    /// `SQLITE_OK`: code in this process started `SQLite` before the crate's
+    /// one configuration call (`SQLITE_MISUSE`, 21), so its page caches may
+    /// allocate a bulk block that the pragma never wipes. The record lasts
+    /// for the life of the process.
+    SqliteStartedFirst {
+        /// The `SQLite` result code the configuration call returned.
+        code: c_int,
+    },
     /// `SQLite` could not open the connection.
     Open(rusqlite::Error),
     /// `sqlite3_db_config(SQLITE_DBCONFIG_LOOKASIDE, NULL, 0, 0)` did not
@@ -141,12 +158,12 @@ pub enum PoolsError {
 impl fmt::Display for PoolsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PageCacheBulkPossible => f.write_str(
-                "SQLite's page-cache bulk block cannot be proven absent: the linked SQLite was \
-                 compiled without SQLITE_ENABLE_MEMORY_MANAGEMENT, so freed pages could keep \
-                 decrypted plaintext unwiped; rebuild with \
-                 LIBSQLITE3_FLAGS=\"-DSQLITE_ENABLE_MEMORY_MANAGEMENT\" in the cargo build \
-                 environment (libsqlite3-sys 0.40 and later no longer set the option)",
+            Self::SqliteStartedFirst { code } => write!(
+                f,
+                "SQLite started in this process before SCP configured its page cache: \
+                 sqlite3_config(SQLITE_CONFIG_PAGECACHE) returned code {code}, so page caches \
+                 could allocate a bulk block whose freed pages keep decrypted plaintext \
+                 unwiped; open an SCP store before any other code in this process uses SQLite"
             ),
             Self::Open(e) => write!(f, "failed to open database: {e}"),
             Self::LookasideOn { code } => write!(
@@ -183,7 +200,7 @@ impl std::error::Error for PoolsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Open(e) | Self::MemorySecurityUnreadable(e) | Self::Probe(e) => Some(e),
-            Self::PageCacheBulkPossible
+            Self::SqliteStartedFirst { .. }
             | Self::LookasideOn { .. }
             | Self::Status { .. }
             | Self::MemorySecurityOff { .. }
@@ -198,17 +215,16 @@ impl std::error::Error for PoolsError {
 ///
 /// # Errors
 ///
-/// [`PoolsError::PageCacheBulkPossible`] when the linked `SQLite` lacks
-/// `SQLITE_ENABLE_MEMORY_MANAGEMENT`, [`PoolsError::PageCacheBufferUsed`] when
+/// [`PoolsError::SqliteStartedFirst`] when the process's one
+/// `SQLITE_CONFIG_PAGECACHE` call did not return `SQLITE_OK`,
+/// [`PoolsError::PageCacheBufferUsed`] when
 /// a page-cache buffer has held a page, [`PoolsError::Probe`] when the probe
 /// connection fails, and [`PoolsError::Status`] when `sqlite3_status64` fails,
 /// none of them having opened the file; [`PoolsError::Open`] when `SQLite`
 /// cannot open the file, and [`PoolsError::LookasideOn`] when lookaside cannot
 /// be turned off.
 pub fn open(path: &Path) -> Result<Connection, PoolsError> {
-    open_checked(memory_management_compile_option(), || {
-        Connection::open(path)
-    })
+    open_checked(page_cache_configuration(), || Connection::open(path))
 }
 
 /// Opens an in-memory database with every reuse path checked off, as [`open`]
@@ -218,10 +234,65 @@ pub fn open(path: &Path) -> Result<Connection, PoolsError> {
 ///
 /// As [`open`].
 pub fn open_in_memory() -> Result<Connection, PoolsError> {
-    open_checked(
-        memory_management_compile_option(),
-        Connection::open_in_memory,
-    )
+    open_checked(page_cache_configuration(), Connection::open_in_memory)
+}
+
+/// Makes the process's one `sqlite3_config(SQLITE_CONFIG_PAGECACHE, NULL, 0,
+/// 0)` call if no open has made it yet, and reports its recorded result (spec
+/// §17.6).
+///
+/// A host that opens its own `SQLite` connections on the copy of `SQLite`
+/// this crate links calls this before its first open, so that its open does
+/// not start `SQLite` before the configuration call and make every
+/// [`open`] and [`open_in_memory`] in the process refuse.
+///
+/// # Errors
+///
+/// [`PoolsError::SqliteStartedFirst`] when the call did not return
+/// `SQLITE_OK`, because code in the process started `SQLite` first.
+pub fn configure_page_cache() -> Result<(), PoolsError> {
+    require_configured(page_cache_configuration())
+}
+
+/// The result code of the process's one
+/// `sqlite3_config(SQLITE_CONFIG_PAGECACHE, NULL, 0, 0)` call.
+///
+/// Process-global because `SQLite`'s configuration is process-global and
+/// `SQLite` accepts the call only before it starts: once the first open has
+/// started `SQLite`, every later call returns `SQLITE_MISUSE`, so each open
+/// reads the first call's result instead of making its own. `get_or_init`
+/// makes the call at most once and holds concurrent first opens until it
+/// returns.
+static PAGECACHE_CONFIG: OnceLock<c_int> = OnceLock::new();
+
+/// Returns the recorded configuration result, making the call first if no
+/// caller has made it.
+fn page_cache_configuration() -> c_int {
+    *PAGECACHE_CONFIG.get_or_init(configure_page_cache_count_zero)
+}
+
+/// Only `SQLITE_OK` shows that `SQLite` had not started when the call set
+/// the page count to 0.
+const fn require_configured(code: c_int) -> Result<(), PoolsError> {
+    if code == ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(PoolsError::SqliteStartedFirst { code })
+    }
+}
+
+#[allow(unsafe_code)]
+fn configure_page_cache_count_zero() -> c_int {
+    let no_buffer: *mut c_void = ptr::null_mut();
+    let zero: c_int = 0;
+    // SAFETY: `SQLITE_CONFIG_PAGECACHE` takes three variadic arguments, a
+    // `void*` buffer, an `int` slot size and an `int` slot count, and these
+    // are exactly those types; a null buffer with a zero size and count
+    // configures no buffer and sets the bulk-block page count to 0. SQLite
+    // stores the three values and touches no other state, or returns
+    // `SQLITE_MISUSE` without touching any when it has started. The call is
+    // made at most once per process, inside `PAGECACHE_CONFIG.get_or_init`.
+    unsafe { ffi::sqlite3_config(ffi::SQLITE_CONFIG_PAGECACHE, no_buffer, zero, zero) }
 }
 
 /// Reads `PRAGMA cipher_memory_security` back on `conn` and refuses unless it
@@ -310,39 +381,21 @@ pub fn lookaside_use(conn: &Connection) -> Result<LookasideUse, PoolsError> {
     })
 }
 
-/// Refuses before `connect` runs unless `memory_management` (the linked
-/// `SQLite`'s answer for `ENABLE_MEMORY_MANAGEMENT`) is 1 and no page-cache
-/// buffer has held a page, then turns lookaside off on the new connection.
-/// [`open`] and [`open_in_memory`] pass the real answer; only this crate's
-/// unit tests pass another.
+/// Refuses before `connect` runs unless `configured` (the recorded result of
+/// the page-cache configuration call) is `SQLITE_OK` and no page-cache buffer
+/// has held a page, then turns lookaside off on the new connection. The
+/// configuration check comes first, so a refusal opens no connection, the
+/// buffer probe's included. [`open`] and [`open_in_memory`] pass the real
+/// record; only this crate's unit tests pass another.
 fn open_checked(
-    memory_management: c_int,
+    configured: c_int,
     connect: impl FnOnce() -> rusqlite::Result<Connection>,
 ) -> Result<Connection, PoolsError> {
-    require_no_bulk_block(memory_management)?;
+    require_configured(configured)?;
     require_no_page_cache_buffer()?;
     let conn = connect().map_err(PoolsError::Open)?;
     turn_lookaside_off(&conn)?;
     Ok(conn)
-}
-
-/// `sqlite3_compileoption_used` returns 1 when the option was defined at
-/// compile time and 0 otherwise; only 1 shows the bulk block absent.
-const fn require_no_bulk_block(memory_management: c_int) -> Result<(), PoolsError> {
-    if memory_management == 1 {
-        Ok(())
-    } else {
-        Err(PoolsError::PageCacheBulkPossible)
-    }
-}
-
-#[allow(unsafe_code)]
-fn memory_management_compile_option() -> c_int {
-    // SAFETY: `sqlite3_compileoption_used` takes one NUL-terminated C string
-    // and only reads it; the literal is static and NUL-terminated. The
-    // function reads a constant table compiled into SQLite, needs no
-    // initialization and is thread-safe.
-    unsafe { ffi::sqlite3_compileoption_used(c"ENABLE_MEMORY_MANAGEMENT".as_ptr()) }
 }
 
 #[allow(unsafe_code)]
@@ -417,53 +470,59 @@ mod tests {
 
     use super::*;
 
-    /// The linked `SQLite` reports `ENABLE_MEMORY_MANAGEMENT`, so production
-    /// opens pass the bulk-block check on this build.
+    /// Every test in this binary opens through the crate, or configures the
+    /// page cache, before any raw open, so the one configuration call ran
+    /// before `SQLite` started and recorded `SQLITE_OK`.
     #[test]
-    fn linked_sqlite_is_compiled_with_memory_management() {
-        assert_eq!(memory_management_compile_option(), 1);
+    fn configuration_call_records_ok_in_this_binary() {
+        assert!(configure_page_cache().is_ok());
+        assert_eq!(page_cache_configuration(), ffi::SQLITE_OK);
     }
 
     #[test]
-    fn bulk_block_check_accepts_only_one() {
-        assert!(require_no_bulk_block(1).is_ok());
-        for answer in [0, -1, 2] {
+    fn configuration_check_accepts_only_sqlite_ok() {
+        assert!(require_configured(ffi::SQLITE_OK).is_ok());
+        for code in [ffi::SQLITE_MISUSE, ffi::SQLITE_ERROR, -1] {
             assert!(
                 matches!(
-                    require_no_bulk_block(answer),
-                    Err(PoolsError::PageCacheBulkPossible)
+                    require_configured(code),
+                    Err(PoolsError::SqliteStartedFirst { code: c }) if c == code
                 ),
-                "answer {answer} must be refused"
+                "code {code} must be refused"
             );
         }
     }
 
-    /// The refusal names the missing compile option and the build setting that
-    /// supplies it.
+    /// The refusal names the returned code and what the caller must change.
     #[test]
-    fn bulk_block_refusal_names_the_build_fix() {
-        let message = PoolsError::PageCacheBulkPossible.to_string();
+    fn started_first_refusal_names_the_code_and_the_remedy() {
+        let message = PoolsError::SqliteStartedFirst {
+            code: ffi::SQLITE_MISUSE,
+        }
+        .to_string();
+        assert!(message.contains("returned code 21"), "{message}");
         assert!(
-            message.contains("compiled without SQLITE_ENABLE_MEMORY_MANAGEMENT"),
-            "{message}"
-        );
-        assert!(
-            message.contains("LIBSQLITE3_FLAGS=\"-DSQLITE_ENABLE_MEMORY_MANAGEMENT\""),
+            message.contains("open an SCP store before any other code in this process uses SQLite"),
             "{message}"
         );
     }
 
-    /// A `SQLite` without the option is refused before any connection opens.
+    /// A failed configuration call is refused before the caller's connection
+    /// opens. `open_checked` checks the record before the buffer probe, so
+    /// the probe's connection does not open either.
     #[test]
-    fn open_refuses_without_memory_management_and_opens_nothing() {
+    fn open_refuses_when_configuration_failed_and_opens_nothing() {
         let connected = Cell::new(false);
-        let result = open_checked(0, || {
+        let result = open_checked(ffi::SQLITE_MISUSE, || {
             connected.set(true);
             Connection::open_in_memory()
         });
         assert!(
-            matches!(result, Err(PoolsError::PageCacheBulkPossible)),
-            "open must refuse a SQLite compiled without ENABLE_MEMORY_MANAGEMENT, got {result:?}"
+            matches!(
+                result,
+                Err(PoolsError::SqliteStartedFirst { code }) if code == ffi::SQLITE_MISUSE
+            ),
+            "open must refuse when the configuration call returned SQLITE_MISUSE, got {result:?}"
         );
         assert!(
             !connected.get(),
@@ -541,6 +600,9 @@ mod tests {
     /// statement is finalized the same call succeeds.
     #[test]
     fn lookaside_in_use_is_refused_with_busy() -> Result<(), Box<dyn std::error::Error>> {
+        // The raw open below would start `SQLite`; configuring first keeps
+        // every crate open in this binary from refusing.
+        configure_page_cache()?;
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("CREATE TABLE t (x)")?;
         let statement = conn.prepare("SELECT x FROM t WHERE x = ?1")?;
@@ -556,32 +618,6 @@ mod tests {
         drop(statement);
         conn.flush_prepared_statement_cache();
         turn_lookaside_off(&conn)?;
-        Ok(())
-    }
-
-    /// Runs only in the CI build that compiles `SQLite` with
-    /// `-USQLITE_ENABLE_MEMORY_MANAGEMENT`: there the real compile-option
-    /// check must refuse every open.
-    #[test]
-    #[ignore = "needs LIBSQLITE3_FLAGS=-USQLITE_ENABLE_MEMORY_MANAGEMENT"]
-    fn open_refuses_a_sqlite_built_without_memory_management() -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("pools.db");
-        let file = open(&path);
-        assert!(
-            matches!(file, Err(PoolsError::PageCacheBulkPossible)),
-            "open must refuse a SQLite compiled without ENABLE_MEMORY_MANAGEMENT, got {file:?}"
-        );
-        assert!(
-            !path.exists(),
-            "the refusal must come before the file opens"
-        );
-        let memory = open_in_memory();
-        assert!(
-            matches!(memory, Err(PoolsError::PageCacheBulkPossible)),
-            "open_in_memory must refuse a SQLite compiled without ENABLE_MEMORY_MANAGEMENT, \
-             got {memory:?}"
-        );
         Ok(())
     }
 }
