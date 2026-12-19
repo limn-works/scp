@@ -1052,6 +1052,10 @@ def p256_software_pseudonym_point(
     ikm: bytes | bytearray, context_id: bytes, epoch: int | None = None
 ) -> bytes: ...
 
+# -- SQLite page-cache configuration (§17.6) --
+
+def configure_sqlite_page_cache() -> None: ...
+
 # -- identity (pure helpers, ADR-048 §1) --
 
 def identity_verify_device_attestation(_did: str, token_base64: str) -> bool: ...

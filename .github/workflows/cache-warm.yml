@@ -326,37 +326,6 @@ jobs:
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           bash scripts/compile-examples.sh
 
-  transport-optional-sqlite-without-memory-management:
-    name: Warm transport-optional-sqlite-without-memory-management
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - uses: ./.github/actions/rust-toolchain
-      - id: cache
-        uses: ./.github/actions/rust-cache
-        with:
-          shared-key: transport-optional-sqlite-without-memory-management
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - if: steps.cache.outputs.cache-hit != 'true'
-        uses: ./.github/actions/cargo-fetch
-      - if: steps.cache.outputs.cache-hit != 'true'
-        uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-          fallback: none
-      # rust-test-optional-features's `sqlite-without-memory-management` leg, under the
-      # same LIBSQLITE3_FLAGS, which libsqlite3-sys's build script reads.
-      - name: Compile scp-sqlite-pools against a SQLite built without ENABLE_MEMORY_MANAGEMENT
-        if: steps.cache.outputs.cache-hit != 'true'
-        env:
-          LIBSQLITE3_FLAGS: -USQLITE_ENABLE_MEMORY_MANAGEMENT
-        run: cargo nextest run --no-run -p scp-sqlite-pools --lib
-
   python-wheel:
     name: Warm python-wheel
     runs-on: ubuntu-latest

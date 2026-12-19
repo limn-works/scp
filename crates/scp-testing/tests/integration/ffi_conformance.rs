@@ -65,6 +65,10 @@ const PYO3_OUTLET_STREAM: &str = include_str!("../../../../crates/scp-ffi/src/ou
 // bridge exports from its own `p256_host.rs`.
 const PYO3_P256_HOST: &str = include_str!("../../../../crates/scp-ffi/src/p256_host.rs");
 const PYO3_PUSH: &str = include_str!("../../../../crates/scp-ffi/src/push.rs");
+// SQLite page-cache configuration (§17.6): a module-level free function each
+// bridge exports from its own `sqlite_page_cache.rs`.
+const PYO3_SQLITE_PAGE_CACHE: &str =
+    include_str!("../../../../crates/scp-ffi/src/sqlite_page_cache.rs");
 
 // UniFFI bridge spans three files: the central `bridge.rs` (most ops),
 // `server.rs` (site-projection methods on the `Server` type), and `scp.rs`
@@ -84,6 +88,8 @@ const UNIFFI_OUTLET_STREAM: &str =
     include_str!("../../../../crates/scp-ffi/uniffi/src/outlet_stream.rs");
 const UNIFFI_P256_HOST: &str = include_str!("../../../../crates/scp-ffi/uniffi/src/p256_host.rs");
 const UNIFFI_PUSH: &str = include_str!("../../../../crates/scp-ffi/uniffi/src/push.rs");
+const UNIFFI_SQLITE_PAGE_CACHE: &str =
+    include_str!("../../../../crates/scp-ffi/uniffi/src/sqlite_page_cache.rs");
 
 // NAPI bridge sources
 const NAPI_IDENTITY: &str = include_str!("../../../../crates/scp-ffi/napi/src/identity.rs");
@@ -108,6 +114,8 @@ const NAPI_SCP: &str = include_str!("../../../../crates/scp-ffi/napi/src/scp.rs"
 const NAPI_SERVER: &str = include_str!("../../../../crates/scp-ffi/napi/src/server.rs");
 const NAPI_P256_HOST: &str = include_str!("../../../../crates/scp-ffi/napi/src/p256_host.rs");
 const NAPI_PUSH: &str = include_str!("../../../../crates/scp-ffi/napi/src/push.rs");
+const NAPI_SQLITE_PAGE_CACHE: &str =
+    include_str!("../../../../crates/scp-ffi/napi/src/sqlite_page_cache.rs");
 
 // ---------------------------------------------------------------------------
 // Shared alias table — compiled in at build time from scripts/bridge-aliases.json
@@ -661,6 +669,7 @@ fn uniffi_has_operation(canonical: &str) -> bool {
             || source_has_fn(UNIFFI_OUTLET_STREAM, name)
             || source_has_fn(UNIFFI_P256_HOST, name)
             || source_has_fn(UNIFFI_PUSH, name)
+            || source_has_fn(UNIFFI_SQLITE_PAGE_CACHE, name)
     })
 }
 
@@ -695,6 +704,7 @@ fn pyo3_sources() -> Vec<&'static str> {
         PYO3_OUTLET_STREAM,
         PYO3_P256_HOST,
         PYO3_PUSH,
+        PYO3_SQLITE_PAGE_CACHE,
     ]
 }
 
@@ -717,6 +727,7 @@ fn napi_sources() -> Vec<&'static str> {
         NAPI_SERVER,
         NAPI_P256_HOST,
         NAPI_PUSH,
+        NAPI_SQLITE_PAGE_CACHE,
     ]
 }
 
@@ -1618,10 +1629,11 @@ fn every_alias_resolves_to_a_real_fn_or_exemption() {
                     || source_has_fn(UNIFFI_OUTLET_STREAM, name)
                     || source_has_fn(UNIFFI_P256_HOST, name)
                     || source_has_fn(UNIFFI_PUSH, name)
+                    || source_has_fn(UNIFFI_SQLITE_PAGE_CACHE, name)
             });
             if !any_resolves {
                 phantom.push(format!(
-                    "uniffi:{} — none of the declared aliases {:?} resolve to `fn <name>(` in crates/scp-ffi/uniffi/src/{{bridge,server,scp,outlet_stream,p256_host,push}}.rs",
+                    "uniffi:{} — none of the declared aliases {:?} resolve to `fn <name>(` in crates/scp-ffi/uniffi/src/{{bridge,server,scp,outlet_stream,p256_host,push,sqlite_page_cache}}.rs",
                     op.canonical, op.uniffi
                 ));
             }

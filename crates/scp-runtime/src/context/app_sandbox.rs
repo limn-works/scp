@@ -1000,12 +1000,11 @@ pub fn declaration_content_hash(
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
     use scp_protocol::context::ContextParams;
 
     /// Creates a test signing key and its corresponding did:key DID.
     fn test_keypair() -> (SigningKey, DID) {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let verifying_key = signing_key.verifying_key();
         let pubkey_bytes = verifying_key.to_bytes();
 

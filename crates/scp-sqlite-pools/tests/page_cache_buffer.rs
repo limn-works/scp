@@ -1,9 +1,10 @@
 //! [`scp_sqlite_pools::open`] refuses, before it opens the file, a process
 //! whose `SQLite` serves pages from a `SQLITE_CONFIG_PAGECACHE` buffer (spec
-//! §17.6, `SQLCipher` configuration). The buffer is configured before `SQLite`
-//! starts, which happens once per process, so this file holds one test and
-//! runs in a process of its own; the open is the first thing that runs
-//! `SQLite`, so only its own probe can raise the high-water mark it refuses.
+//! §17.6, `SQLCipher` configuration). `install` configures the buffer after a
+//! first open and a shutdown, which happens once per process, so this file
+//! holds one test and runs in a process of its own; nothing reads a page
+//! between the shutdown and the open, so only the open's own probe can raise
+//! the high-water mark it refuses.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 

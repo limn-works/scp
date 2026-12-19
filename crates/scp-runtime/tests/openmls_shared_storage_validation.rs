@@ -117,7 +117,7 @@ async fn drive_actor(
         .expect("prepare_kp");
     // The attestation is signed by a local key; this test checks storage, not
     // the attestation's binding to a resolved identity.
-    let identity_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let identity_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
     let signature = ed25519_dalek::Signer::sign(&identity_key, &draft.signing_hash()).to_bytes();
     let kp = backend
         .finish_key_package(draft, signature, &identity_key.verifying_key())

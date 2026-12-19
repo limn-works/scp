@@ -191,6 +191,16 @@
             encryptionKey: Data,
             cipherVersion: (OpaquePointer) throws -> String = AppleStorage.sqlCipherVersion(db:)
         ) throws -> AppleStorage {
+            // `sqlite3_open` below starts the copy of SQLite this file shares with
+            // SCP's Rust stores, and every Rust store in the process refuses to open
+            // unless SCP's page-cache configuration call ran before SQLite started
+            // (spec §17.6), so the call comes first.
+            do {
+                try configureSqlitePageCache()
+            } catch {
+                throw StorageError.databaseError("SQLite page-cache configuration failed: \(error)")
+            }
+
             #if os(iOS)
                 // Set file protection before opening the database.
                 // NSFileProtectionCompleteUntilFirstUserAuthentication allows background
@@ -607,44 +617,6 @@
             String(cString: sqlite3_errmsg(db))
         }
 
-        /// Read `PRAGMA cipher_version` on `db` and return the SQLCipher
-        /// version it reports.
-        ///
-        /// Plain SQLite ignores an unknown pragma without an error, so a
-        /// process whose `sqlite3_` symbols resolved to the system library
-        /// accepts `PRAGMA key` and then writes every value in the clear.
-        /// SQLCipher answers `PRAGMA cipher_version` with one row, and plain
-        /// SQLite answers it with no row, so `open(at:encryptionKey:cipherVersion:)` calls
-        /// this method through its default `cipherVersion` argument and fails
-        /// closed on that answer.
-        ///
-        /// - Throws: `StorageError.databaseError` when the statement cannot be
-        ///   prepared or stepped, and when ``requireSQLCipherVersion(_:)``
-        ///   rejects the rows it returned.
-        static func sqlCipherVersion(db: OpaquePointer) throws -> String { // swiftlint:disable:this identifier_name
-            var stmt: OpaquePointer?
-            defer { sqlite3_finalize(stmt) }
-            guard sqlite3_prepare_v2(db, "PRAGMA cipher_version;", -1, &stmt, nil) == SQLITE_OK else {
-                throw StorageError.databaseError(String(cString: sqlite3_errmsg(db)))
-            }
-            return try requireSQLCipherVersion(readTextColumn(from: stmt, naming: "cipher_version"))
-        }
-
-        /// Return the one non-empty version `PRAGMA cipher_version` answered.
-        ///
-        /// - Throws: `StorageError.databaseError` when `rows` is not exactly
-        ///   one non-empty string, which means SQLCipher is not the SQLite
-        ///   library this process linked, so no value would be encrypted.
-        static func requireSQLCipherVersion(_ rows: [String]) throws -> String {
-            guard rows.count == 1, let version = rows.first, !version.isEmpty else {
-                throw StorageError.databaseError(
-                    "PRAGMA cipher_version returned \(rows.count) rows and no SQLCipher version, "
-                        + "so this process linked a SQLite library that does not encrypt"
-                )
-            }
-            return version
-        }
-
         /// Execute a batch SQL statement (no results expected).
         private static func execSQL(db: OpaquePointer, sql: String) throws { // swiftlint:disable:this identifier_name
             var errMsg: UnsafeMutablePointer<CChar>?
@@ -697,6 +669,44 @@
     // MARK: - Length conversion and key scanning
 
     extension AppleStorage {
+        /// Read `PRAGMA cipher_version` on `db` and return the SQLCipher
+        /// version it reports.
+        ///
+        /// Plain SQLite ignores an unknown pragma without an error, so a
+        /// process whose `sqlite3_` symbols resolved to the system library
+        /// accepts `PRAGMA key` and then writes every value in the clear.
+        /// SQLCipher answers `PRAGMA cipher_version` with one row, and plain
+        /// SQLite answers it with no row, so `open(at:encryptionKey:cipherVersion:)` calls
+        /// this method through its default `cipherVersion` argument and fails
+        /// closed on that answer.
+        ///
+        /// - Throws: `StorageError.databaseError` when the statement cannot be
+        ///   prepared or stepped, and when ``requireSQLCipherVersion(_:)``
+        ///   rejects the rows it returned.
+        static func sqlCipherVersion(db: OpaquePointer) throws -> String { // swiftlint:disable:this identifier_name
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, "PRAGMA cipher_version;", -1, &stmt, nil) == SQLITE_OK else {
+                throw StorageError.databaseError(String(cString: sqlite3_errmsg(db)))
+            }
+            return try requireSQLCipherVersion(readTextColumn(from: stmt, naming: "cipher_version"))
+        }
+
+        /// Return the one non-empty version `PRAGMA cipher_version` answered.
+        ///
+        /// - Throws: `StorageError.databaseError` when `rows` is not exactly
+        ///   one non-empty string, which means SQLCipher is not the SQLite
+        ///   library this process linked, so no value would be encrypted.
+        static func requireSQLCipherVersion(_ rows: [String]) throws -> String {
+            guard rows.count == 1, let version = rows.first, !version.isEmpty else {
+                throw StorageError.databaseError(
+                    "PRAGMA cipher_version returned \(rows.count) rows and no SQLCipher version, "
+                        + "so this process linked a SQLite library that does not encrypt"
+                )
+            }
+            return version
+        }
+
         /// Convert a bound value's byte count into the `Int32` length SQLite's
         /// bind functions take, and throw when no `Int32` holds that count.
         ///

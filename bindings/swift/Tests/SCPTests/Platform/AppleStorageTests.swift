@@ -101,6 +101,9 @@
     /// `AppleStorage.bindBlob(_:to:at:)` on a statement they prepared
     /// themselves.
     private func makeBareConnection() throws -> OpaquePointer {
+        // The raw open below starts SQLite; configuring first keeps the Rust
+        // stores other tests in this process open from refusing (spec §17.6).
+        try configureSqlitePageCache()
         var handle: OpaquePointer?
         guard sqlite3_open(":memory:", &handle) == SQLITE_OK, let connection = handle else {
             if let opened = handle {

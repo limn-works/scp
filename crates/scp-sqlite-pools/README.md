@@ -8,14 +8,24 @@ memory).
 `PRAGMA cipher_memory_security = ON` makes SQLCipher wipe each block its
 allocator frees. The lookaside pool and the page cache's bulk block reuse their
 slots without freeing them, so the pragma never wipes a key, statement text, a
-bound value, or a decrypted page they hold. Every open checks both off before
-the connection's first statement, and keeps no state between opens:
+bound value, or a decrypted page they hold. Every open turns both off before
+the connection's first statement:
 
-- SQLite allocates a bulk block only when compiled without
-  `SQLITE_ENABLE_MEMORY_MANAGEMENT`. Before opening, the crate calls
-  `sqlite3_compileoption_used("ENABLE_MEMORY_MANAGEMENT")` and fails with
-  `PoolsError::PageCacheBulkPossible` unless it returns 1. The bundled
-  SQLCipher that libsqlite3-sys 0.30.1 compiles defines the option.
+- When SQLite starts, it reads a page count from its global page-cache
+  configuration, and each page cache it creates afterwards allocates a bulk
+  block of that many pages unless the count is 0. Before the first open in
+  the process opens any connection, the crate calls
+  `sqlite3_config(SQLITE_CONFIG_PAGECACHE, NULL, 0, 0)` once, which sets the
+  count to 0 and configures no page-cache buffer, and records the result.
+  SQLite accepts the call only before it starts and returns `SQLITE_MISUSE`
+  after, so, while no code starts SQLite on another thread during the call,
+  `SQLITE_OK` shows that SQLite will start with no bulk block, whatever
+  options compiled it. Every open reads the record first and fails
+  with `PoolsError::SqliteStartedFirst` unless it is `SQLITE_OK`, so code
+  that starts the same copy of SQLite before the first open makes every open
+  in the process fail. `configure_page_cache()` makes the same call for a
+  host that opens its own connections on the same copy of SQLite. The crate
+  keeps one record: the result of that call (spec §17.6).
 - After opening, it calls
   `sqlite3_db_config(db, SQLITE_DBCONFIG_LOOKASIDE, NULL, 0, 0)` and fails
   unless that returns `SQLITE_OK`.
@@ -37,7 +47,9 @@ shows SQLCipher is the linked engine.
 
 A page-cache buffer that a process hands SQLite with
 `sqlite3_config(SQLITE_CONFIG_PAGECACHE, ...)` before it starts reuses its
-slots the same way. Before it opens the caller's connection, every open runs
+slots the same way. The configuration call above configures no buffer and so
+discards a buffer configured before it; a buffer reaches SQLite only through
+code that reconfigures SQLite after that call. Before it opens the caller's connection, every open runs
 one page-writing statement on a throwaway in-memory connection whose page
 size is 512 bytes, SQLite's smallest, closes it,
 reads the `SQLITE_STATUS_PAGECACHE_USED` high-water mark with
@@ -53,13 +65,26 @@ opens no database SCP stores data in and holds no data.
 
 These checks and the readback read SQLite's state, so they hold only while no
 code in the same process reconfigures SQLite, by any call. Its forms include
-installing a custom page cache with `SQLITE_CONFIG_PCACHE2` before SQLite
+configuring a page count other than 0 with `SQLITE_CONFIG_PAGECACHE` after
+the crate's configuration call, before SQLite starts or after
+`sqlite3_shutdown`, after which every page cache allocates a bulk block
+although the record is `SQLITE_OK`; installing a custom page cache with `SQLITE_CONFIG_PCACHE2` before SQLite
 starts, which cannot be read back; replacing the allocator with
 `SQLITE_CONFIG_MALLOC` after `sqlite3_shutdown`, after which freed blocks go
 unwiped while the readback still returns `1`; resetting the
 `SQLITE_STATUS_PAGECACHE_USED` high-water mark; and installing a page-cache
 buffer or custom page cache after `sqlite3_shutdown`, between an open's
 page-cache buffer check and its connection.
+
+A second limit, of the recorded configuration result alone, is code in the
+same process that starts SQLite on another thread while the configuration
+call runs. SQLite reads the page count during its startup and marks itself
+started only at the end of it, and `sqlite3_config` takes no lock, so a call
+that lands in between returns `SQLITE_OK` and every page cache still
+allocates a bulk block. Every open in this crate makes the call inside one
+`OnceLock` and waits for it, so only code that starts the same copy of SQLite
+without the call, such as a Swift host application's own SQLite calls, can be
+that other thread.
 
 `lookaside_use` reports a connection's
 lookaside use, which is zero for a connection this crate opened.

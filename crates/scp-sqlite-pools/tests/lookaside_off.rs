@@ -42,6 +42,10 @@ fn file_connection_serves_nothing_from_lookaside() {
 /// and the two tests above can fail.
 #[test]
 fn default_connection_serves_from_lookaside() {
+    // The raw open below starts `SQLite`. Configuring the page cache first
+    // keeps the crate's opens in the other tests of this binary, which may run
+    // later on another thread, from refusing (spec §17.6).
+    scp_sqlite_pools::configure_page_cache().expect("the page cache should configure");
     let conn = Connection::open_in_memory().expect("default connection should open");
     key_and_insert(&conn);
     let used = lookaside_use(&conn).expect("status should read");

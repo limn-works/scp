@@ -352,7 +352,6 @@ fn derive_public_key(crypto: &RustCrypto, ikm: &[u8; IKM_LEN]) -> Result<[u8; 65
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::{Signer as _, SigningKey};
-    use rand::rngs::OsRng;
     use scp_clock::SystemClock;
 
     use super::*;
@@ -371,7 +370,7 @@ mod tests {
     /// Signs `draft` with a fresh identity key and returns the signature and
     /// that key's verifying half.
     fn sign(draft: &KeyPackageDraft) -> ([u8; 64], ed25519_dalek::VerifyingKey) {
-        let identity = SigningKey::generate(&mut OsRng);
+        let identity = SigningKey::from_bytes(&rand::random());
         (
             identity.sign(&draft.signing_hash()).to_bytes(),
             identity.verifying_key(),
@@ -383,7 +382,7 @@ mod tests {
     /// rides in.
     #[test]
     fn attested_key_package_verifies_under_add_trigger() -> TestResult {
-        let identity = SigningKey::generate(&mut OsRng);
+        let identity = SigningKey::from_bytes(&rand::random());
         let draft = draft()?;
         let signature = identity.sign(&draft.signing_hash()).to_bytes();
         let (bundle, _signer, _provider) = draft.finish(signature, &identity.verifying_key())?;

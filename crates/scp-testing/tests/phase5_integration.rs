@@ -54,8 +54,7 @@ use scp_platform::traits::{DeviceAttestation, KeyCustody, KeyType, Push, Storage
 
 /// Creates an Ed25519 keypair and returns (`verifying_key`, `signing_key`).
 fn test_keypair() -> (ed25519_dalek::VerifyingKey, ed25519_dalek::SigningKey) {
-    let mut rng = rand::thread_rng();
-    let signing_key = ed25519_dalek::SigningKey::generate(&mut rng);
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
     let verifying_key = signing_key.verifying_key();
     (verifying_key, signing_key)
 }

@@ -2878,6 +2878,20 @@
       "napi": [
         "push_handle_wake"
       ]
+    },
+    {
+      "canonical": "configure_sqlite_page_cache",
+      "category": "bridge",
+      "pyo3": [
+        "py_configure_sqlite_page_cache",
+        "configure_sqlite_page_cache"
+      ],
+      "uniffi": [
+        "configure_sqlite_page_cache"
+      ],
+      "napi": [
+        "configure_sqlite_page_cache"
+      ]
     }
   ],
   "exemptions": {

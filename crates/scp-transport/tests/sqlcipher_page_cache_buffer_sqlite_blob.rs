@@ -5,11 +5,13 @@
 //! (spec §17.6, `SQLCipher` configuration, and §9.15 of the security-model
 //! spec, freed heap memory).
 //!
-//! The buffer of `scp-sqlite-pools/tests/support/page_cache_buffer.rs` is
-//! configured before `SQLite` starts, which happens once per process, so this
-//! file holds one test and runs in a process of its own. The constructor is
-//! the first thing that runs `SQLite`, so only its own probe can raise the
-//! high-water mark it refuses.
+//! `install` in `scp-sqlite-pools/tests/support/page_cache_buffer.rs` runs the
+//! page-cache configuration through one open, shuts `SQLite` down, and
+//! configures the buffer, which reaches `SQLite` only after such a shutdown
+//! (spec §17.6). That happens once per process, so this file holds one test
+//! and runs in a process of its own. Nothing reads a page between the
+//! shutdown and the constructor, so only the constructor's own probe can raise
+//! the high-water mark it refuses.
 
 #![cfg(feature = "sqlite-blob")]
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]

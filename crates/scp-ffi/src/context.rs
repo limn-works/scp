@@ -7260,6 +7260,8 @@ mod tests {
                     "the join agrees once, on the wrapping key, with the sealed enc"
                 );
             }
+            shut_down_and_drain(py, &alice);
+            shut_down_and_drain(py, &bob);
         });
     }
 
@@ -9630,6 +9632,31 @@ mod tests {
         });
     }
 
+    /// Shuts `scp` down with the GIL released and asserts that the shutdown
+    /// drained every context actor and closed the store before it returned.
+    ///
+    /// A test whose instance started context actors calls this before it
+    /// returns. Dropping the instance only signals cancellation: the actors
+    /// then run their final drains and close the `SQLCipher` connection on
+    /// runtime threads after the test has reported `ok`, racing process exit.
+    /// At exit `SQLCipher`'s own finalizer, `sqlcipher_extra_shutdown`, frees
+    /// its crypto provider and private heap (and on Linux libcrypto's
+    /// `OPENSSL_cleanup` frees libcrypto's state), so a connection still
+    /// closing on a runtime thread reads freed memory, and the test process
+    /// dies of SIGSEGV after the test passes.
+    #[cfg(feature = "testing")]
+    fn shut_down_and_drain(py: Python<'_>, scp: &crate::scp::PyScp) {
+        use scp_ffi_common::bridge_instance::{BridgeInstanceCore as _, ShutdownOutcome};
+        let rt = crate::runtime().expect("runtime");
+        let inner = Arc::clone(&scp.inner);
+        let outcome =
+            py.allow_threads(|| rt.block_on(inner.shutdown(std::time::Duration::from_secs(10))));
+        assert!(
+            matches!(outcome, Ok(ShutdownOutcome::GracefulWithin { .. })),
+            "the shutdown must drain every actor and close the store: {outcome:?}"
+        );
+    }
+
     #[cfg(feature = "testing")]
     const SLOW_AGREE_PY: &std::ffi::CStr = c"
 import threading
@@ -9844,6 +9871,17 @@ class SlowAgreeCustody(P256Custody):
         }
     }
 
+    /// Waits up to 60 s on the Python `threading.Event` `event` and returns
+    /// whether it was set.
+    #[cfg(feature = "testing")]
+    fn wait_for_event(py: Python<'_>, event: &Py<PyAny>) -> bool {
+        event
+            .bind(py)
+            .call_method1("wait", (60.0,))
+            .and_then(|set| set.extract::<bool>())
+            .expect("wait on a Python event")
+    }
+
     /// Spec 09 §9.16.1 with a host custody: Alice's wrapping key lives in a
     /// Python callback custody, so the actor turn that opens Bob's sender-key
     /// `KeyResponse` waits on the Python `dh_agree`. While that callback is
@@ -9902,11 +9940,7 @@ class SlowAgreeCustody(P256Custody):
         let b_agree_started = Python::with_gil(|py| agree_started.clone_ref(py));
         let thread_b = std::thread::spawn(move || {
             let count = Python::with_gil(|py| {
-                let started = b_agree_started
-                    .bind(py)
-                    .call_method1("wait", (60.0,))
-                    .and_then(|set| set.extract::<bool>())
-                    .expect("wait on agree_started");
+                let started = wait_for_event(py, &b_agree_started);
                 assert!(started, "alice's actor calls the Python dh_agree");
                 let is_set = |event: &Py<PyAny>| {
                     event
@@ -9931,13 +9965,7 @@ class SlowAgreeCustody(P256Custody):
         // own deliveries can sit in the mailbox. From then on the agree turn
         // runs and A queues nothing, so a waiting command is B's, and B waits
         // on the held turn.
-        let started = Python::with_gil(|py| {
-            agree_started
-                .bind(py)
-                .call_method1("wait", (60.0,))
-                .and_then(|set| set.extract::<bool>())
-                .expect("wait on agree_started")
-        });
+        let started = Python::with_gil(|py| wait_for_event(py, &agree_started));
         assert!(started, "alice's actor calls the Python dh_agree");
         let deadline =
             scp_ffi_common::deadline::deadline_after(std::time::Duration::from_secs(120))
@@ -9984,6 +10012,11 @@ class SlowAgreeCustody(P256Custody):
             }
             other => panic!("bob's message opens under his installed sender key: {other:?}"),
         }
+        drop(alice_sup);
+        Python::with_gil(|py| {
+            shut_down_and_drain(py, &alice.scp);
+            shut_down_and_drain(py, &bob);
+        });
     }
 
     /// `PyScp::suspend` writes every context's snapshot when the calling
@@ -10152,6 +10185,8 @@ class SlowAgreeCustody(P256Custody):
                 .restore_all_contexts(py)
                 .expect("restore_all_contexts after the identity is loaded");
             assert!(restored.contains(&ctx_id), "{restored}");
+            drop(sup);
+            shut_down_and_drain(py, &reopened);
         });
     }
 
@@ -11314,8 +11349,7 @@ class SignOnlyCustody:
     ) {
         use pyo3::types::PyModule;
 
-        let signer =
-            std::sync::Arc::new(ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng));
+        let signer = std::sync::Arc::new(ed25519_dalek::SigningKey::from_bytes(&rand::random()));
         let signer_pk = signer.verifying_key();
 
         let signer_for_sign = Arc::clone(&signer);

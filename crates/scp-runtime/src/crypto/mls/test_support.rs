@@ -43,7 +43,7 @@ impl<B: MlsBackend + ?Sized> MintAttestedForTest for B {
         credential: &ScpCredential,
         wrapping_pubkey: &[u8; 65],
     ) -> Result<GeneratedKeyPackage, MlsError> {
-        let identity_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let identity_key = SigningKey::from_bytes(&rand::random());
         self.mint_attested_with_key_for_test(credential, wrapping_pubkey, &identity_key)
             .await
     }

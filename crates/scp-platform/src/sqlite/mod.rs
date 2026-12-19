@@ -42,6 +42,24 @@ const DB_FILE_NAME: &str = "scp.db";
 /// would be a bootstrap deadlock (spec §17.6 "Salt Persistence").
 const SALT_FILE_NAME: &str = "scp.salt";
 
+/// Makes the process's one `sqlite3_config(SQLITE_CONFIG_PAGECACHE, NULL, 0,
+/// 0)` call if no store open has made it, and reports its recorded result
+/// (spec §17.6, `SQLCipher` configuration).
+///
+/// Every `SqliteStorage` open refuses unless that call returned `SQLITE_OK`,
+/// which it does only when it runs before `SQLite` starts. A host that links
+/// the same copy of `SQLite` and opens its own connections on it, as the Swift
+/// SDK's `AppleStorage` does, calls this before its first open.
+///
+/// # Errors
+///
+/// [`PlatformError::StorageError`] carrying the text of
+/// `PoolsError::SqliteStartedFirst` when code in the process started `SQLite`
+/// before the call.
+pub fn configure_sqlite_page_cache() -> Result<(), PlatformError> {
+    scp_sqlite_pools::configure_page_cache().map_err(|e| PlatformError::StorageError(e.to_string()))
+}
+
 /// `SQLite`-backed storage adapter with `SQLCipher` encryption.
 ///
 /// Uses a single `WITHOUT ROWID` table with a clustered index on the
@@ -714,6 +732,14 @@ impl<T> OptionalResult<T> for Result<T, rusqlite::Error> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Every test in this binary opens `SQLite` through `scp_sqlite_pools`,
+    /// so the configuration call ran before `SQLite` started and the wrapper
+    /// reports success (spec §17.6, `SQLCipher` configuration).
+    #[test]
+    fn configure_sqlite_page_cache_succeeds_when_scp_configures_first() {
+        assert!(configure_sqlite_page_cache().is_ok());
+    }
 
     /// The constructor's own connection serves nothing from `SQLite`'s
     /// lookaside pool after its key statement and an insert with bound values
