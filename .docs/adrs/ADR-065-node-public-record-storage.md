@@ -6,7 +6,7 @@
 
 ## Context
 
-A node serves two roles (`10-infrastructure-and-self-hosting.md` §10.4). As the node of a context it orders that context's submissions, which ADR-069, Node-Ordered Commits, decides. As a public-record store it stores and serves key-event logs, service records, witness cosignatures, conflict statements, node-list records, identity private state and KeyPackages. This record decides the second role: what a node admits, what it keeps, how it bounds what it keeps, and what it may charge for.
+A node serves two roles (`10-infrastructure-and-self-hosting.md` §10.4). As a host it runs running contexts, each of which orders its own context's submissions while its node holds no key of that context and signs nothing for it (`05-contexts.md` §5.16.1), which ADR-071, a running context is its context's authority, decides. Amended 2026-12-19: this sentence gave ordering to a node under ADR-069, Node-Ordered Commits, which ADR-071 supersedes. As a public-record store it stores and serves key-event logs, service records, witness cosignatures, conflict statements, node-list records, identity private state and KeyPackages. This record decides the second role: what a node admits, what it keeps, how it bounds what it keeps, and what it may charge for.
 
 A node authenticates no publisher (ADR-004, the SCP native relay protocol), so a node cannot tell an identity's controller from a third party that copied the controller's records. Every rule below therefore reads the record's own signatures, and no rule reads who sent it. The failure every rule guards against is a third party that freezes an identity or the node list, or locks its owner out, by writing records an honest node then prefers over the owner's.
 
@@ -129,4 +129,4 @@ Alec chose on 2026-09-21 not to defend relays against a party holding a threshol
 
 ## Relates to
 
-ADR-063, the inception-derived identity key-event log, is upstream: this record cites it for R6's rank, the R9 retention rules, the key-event record frame, the node list and the witness objects. ADR-004, the SCP native relay protocol, is the wire every rule here travels on, including the `retain` flag, the `write_key` guard and the `4041` and `4043` refusals. ADR-069, Node-Ordered Commits, decides the node's other role, ordering a context's submissions, and nothing in this record governs that role.
+ADR-063, the inception-derived identity key-event log, is upstream: this record cites it for R6's rank, the R9 retention rules, the key-event record frame, the node list and the witness objects. ADR-004, the SCP native relay protocol, is the wire every rule here travels on, including the `retain` flag, the `write_key` guard and the `4041` and `4043` refusals. ADR-071, a running context is its context's authority, decides the node's other role, hosting running contexts, and nothing in this record governs that role.
