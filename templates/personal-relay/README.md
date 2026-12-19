@@ -4,7 +4,8 @@ A self-hosted SCP relay node with automatic TLS and DID publishing.
 
 This template builds a single-binary relay that:
 
-- Creates a persistent identity (DID) on first run, reuses it on subsequent restarts
+- Reuses a persistent identity (DID) across restarts; no build of this template can create
+  an identity today (see below)
 - Provisions TLS certificates automatically via Let's Encrypt (ACME HTTP-01)
 - Publishes the relay's DID to the DHT so other SCP participants can discover it
 - Serves WebSocket connections at `/scp/v1` and discovery at `/.well-known/scp`
@@ -56,12 +57,12 @@ On first run, the relay:
 
 On subsequent runs with the same storage path, the same DID is reused.
 
-A build without the `testing` feature cannot run step 1 today. Pre-rotation needs a
-custody on a substrate independent of the operational keys (`09-security-model.md`
-§9.7.4.1 item 3a), this repository ships no such custody, and so `Node::start` refuses
-to create the identity: the relay logs `identity creation error: no substrate satisfies
-the independent-residence requirement` (`SCP-IDENT-1100`, `03-identity.md` §3.10.10)
-and exits 1 before it opens a listener.
+No build of this template can create an identity today, so step 1 fails. Pre-rotation
+needs a custody on a substrate independent of the operational keys
+(`09-security-model.md` §9.7.4.1 item 3a), this repository ships no such custody, and so
+`Node::start` refuses to create the identity: the relay logs `identity creation error: no
+substrate satisfies the independent-residence requirement` (`SCP-IDENT-1100`,
+`03-identity.md` §3.10.10) and exits 1 before it opens a listener.
 
 ## TLS options
 
@@ -116,6 +117,12 @@ therefore need `SCP_RELAY_DOMAIN`: set `SCP_RELAY_TLS_CERT`, `SCP_RELAY_TLS_KEY`
 `SCP_RELAY_TLS_SELF_SIGNED` without it, and the relay logs the variable it cannot honour
 and exits 1 before it opens storage, instead of serving plaintext while reporting TLS.
 
+The relay also exits 1 before it opens storage when `SCP_RELAY_TLS_CERT` or
+`SCP_RELAY_TLS_KEY` names a file that is missing, unreadable, or holds no certificate
+chain and private key a TLS 1.3 server accepts: `scp-node` falls back to plaintext on a
+certificate it cannot load, so the relay reads and parses the pair first. It exits 1 as
+well when `SCP_RELAY_ACME_EMAIL` is set and the relay provisions no ACME certificate.
+
 ## Discovery
 
 Once running, your relay is discoverable via its DID. The DID is published to the
@@ -134,7 +141,7 @@ The `/.well-known/scp` endpoint also serves relay metadata as JSON.
 | Variable | Default | Description |
 |---|---|---|
 | `SCP_RELAY_DOMAIN` | *(none)* | Domain name. Enables TLS and `wss://` relay URL. |
-| `SCP_RELAY_ACME_EMAIL` | *(none)* | Contact email for Let's Encrypt. |
+| `SCP_RELAY_ACME_EMAIL` | *(none)* | Contact email for Let's Encrypt. Requires `SCP_RELAY_DOMAIN`, and refused with a manual pair or the self-signed switch. |
 | `SCP_RELAY_BIND_ADDR` | `0.0.0.0:443` (domain) / `0.0.0.0:9000` (no domain) | HTTP/HTTPS bind address. |
 | `SCP_RELAY_TLS_SELF_SIGNED` | `false` | Set `1` for self-signed cert (dev only). Requires `SCP_RELAY_DOMAIN`. |
 | `SCP_RELAY_TLS_CERT` | *(none)* | Path to PEM certificate chain (manual TLS). Requires `SCP_RELAY_TLS_KEY` and `SCP_RELAY_DOMAIN`. |

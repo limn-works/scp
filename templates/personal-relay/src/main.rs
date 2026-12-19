@@ -1,11 +1,13 @@
 //! Personal SCP relay with automatic TLS and DID publishing.
 //!
 //! A self-hosted relay node that:
-//! - Creates or reloads a persistent relay identity (DID); README.md states why a
-//!   build without the `testing` feature cannot create one yet
+//! - Reloads a persistent relay identity (DID). No build of this template can create
+//!   an identity today; README.md states why, and a first start exits 1 with
+//!   SCP-IDENT-1100
 //! - Provisions TLS via Let's Encrypt (ACME), a self-signed certificate, or manual PEM
 //!   files, each of which needs `SCP_RELAY_DOMAIN`; without a domain the listener
-//!   serves plaintext and `plan_tls` refuses every TLS setting
+//!   serves plaintext, and `tls_mode` refuses every TLS setting the node would
+//!   discard or could not load before any storage opens
 //! - Starts an `ApplicationNode` through `Node::start(NodeConfig { .. })` with relay,
 //!   HTTP, and WebSocket endpoints
 //! - Publishes the relay's DID to the DHT for discovery
@@ -21,7 +23,6 @@ mod config;
 use scp_alloc as _;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -110,11 +111,12 @@ async fn open_sqlite_or_exit(dir: &std::path::Path, key: &Zeroizing<[u8; 32]>) -
 // Manual TLS provider
 // ---------------------------------------------------------------------------
 
-/// TLS provider that loads PEM files from disk (for operators who manage
-/// their own certificates via certbot, Caddy, etc.).
+/// TLS provider that presents a PEM certificate chain and private key the
+/// operator manages (certbot, Caddy, and the like). [`tls_mode`] reads and
+/// parses both files before any storage opens, and this provider hands the
+/// node that parsed pair, so the node never reads the files a second time.
 struct ManualTlsProvider {
-    cert_path: PathBuf,
-    key_path: PathBuf,
+    certificate: scp_node::tls::CertificateData,
 }
 
 impl TlsProvider for ManualTlsProvider {
@@ -128,26 +130,7 @@ impl TlsProvider for ManualTlsProvider {
                 + '_,
         >,
     > {
-        let cert_path = self.cert_path.clone();
-        let key_path = self.key_path.clone();
-        Box::pin(async move {
-            let cert_pem = tokio::fs::read_to_string(&cert_path).await.map_err(|e| {
-                scp_node::tls::TlsError::Certificate(format!(
-                    "failed to read cert file {}: {e}",
-                    cert_path.display()
-                ))
-            })?;
-            let key_pem = tokio::fs::read_to_string(&key_path).await.map_err(|e| {
-                scp_node::tls::TlsError::Certificate(format!(
-                    "failed to read key file {}: {e}",
-                    key_path.display()
-                ))
-            })?;
-            Ok(scp_node::tls::CertificateData {
-                certificate_chain_pem: cert_pem,
-                private_key_pem: Zeroizing::new(key_pem),
-            })
-        })
+        Box::pin(std::future::ready(Ok(self.certificate.clone())))
     }
 }
 
@@ -205,33 +188,8 @@ async fn health_probe(addr: SocketAddr) {
 }
 
 // ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // TLS selection
 // ---------------------------------------------------------------------------
-
-/// The TLS this relay serves, after [`plan_tls`] has checked the operator's
-/// settings against the reach the node runs. [`build_tls_mode`] turns it into
-/// the [`TlsMode`] `Node::start` takes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TlsPlan {
-    /// Terminate TLS with the PEM certificate chain and private key that
-    /// `SCP_RELAY_TLS_CERT` and `SCP_RELAY_TLS_KEY` name.
-    ManualPem {
-        cert_path: PathBuf,
-        key_path: PathBuf,
-    },
-    /// Terminate TLS with a certificate `scp-node` signs for the domain.
-    SelfSigned,
-    /// Terminate TLS with a Let's Encrypt certificate `scp-node` provisions for
-    /// the domain over ACME.
-    Acme,
-    /// Serve the HTTP and WebSocket listener without TLS. MLS still encrypts
-    /// every context payload the relay carries.
-    Plaintext,
-}
 
 /// A TLS setting the relay refuses to start with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +203,17 @@ enum TlsConfigError {
         /// The environment variables that asked for TLS.
         settings: &'static str,
     },
+    /// `SCP_RELAY_TLS_CERT` or `SCP_RELAY_TLS_KEY` names a file that is
+    /// missing, unreadable, or holds no certificate chain and private key a
+    /// TLS 1.3 server accepts.
+    ManualCertificateUnusable {
+        /// What reading or parsing the pair reported.
+        reason: String,
+    },
+    /// `SCP_RELAY_ACME_EMAIL` is set, and the relay provisions no ACME
+    /// certificate: a manual pair or the self-signed switch is set, or
+    /// `SCP_RELAY_DOMAIN` is unset.
+    AcmeEmailWithoutAcme,
 }
 
 impl std::fmt::Display for TlsConfigError {
@@ -267,90 +236,123 @@ impl std::fmt::Display for TlsConfigError {
                  serves its listener in plaintext, so it would discard the setting. Set \
                  SCP_RELAY_DOMAIN to the name the certificate covers, or unset {settings}."
             ),
+            Self::ManualCertificateUnusable { reason } => write!(
+                f,
+                "SCP_RELAY_TLS_CERT and SCP_RELAY_TLS_KEY name no usable certificate: {reason}. \
+                 The node would fall back to plaintext on a certificate it cannot load, so the \
+                 relay refuses to start. Point both at the PEM certificate chain and private key."
+            ),
+            Self::AcmeEmailWithoutAcme => f.write_str(
+                "SCP_RELAY_ACME_EMAIL is set, and this relay provisions no ACME certificate: ACME \
+                 runs only with SCP_RELAY_DOMAIN set and neither SCP_RELAY_TLS_CERT nor \
+                 SCP_RELAY_TLS_SELF_SIGNED set. Unset SCP_RELAY_ACME_EMAIL, or remove the setting \
+                 that replaces ACME.",
+            ),
         }
     }
 }
 
-/// Decides which TLS `reach` serves, and refuses a setting `reach` would
-/// discard.
+/// The relay's TLS settings, as `config.rs` reads them from the environment.
+struct TlsSettings<'a> {
+    cert_path: Option<&'a std::path::Path>,
+    key_path: Option<&'a std::path::Path>,
+    self_signed: bool,
+    acme_email: Option<&'a str>,
+}
+
+/// Decides the [`TlsMode`] `Node::start` takes for `reach`, and refuses every
+/// setting the node would discard or could not use.
 ///
-/// `scp-node` provisions TLS only on `Reach::Domain`; on every other reach its
-/// TLS override is `None` and the listener is plaintext whatever `TlsMode` it
-/// receives. Refusing here keeps the relay from reporting TLS while it serves
-/// plaintext on its public port. Manual PEM files outrank the self-signed
-/// switch, which outranks ACME.
+/// `scp-node` provisions TLS only on `Reach::Domain`; on every other reach the
+/// listener is plaintext whatever `TlsMode` it receives. On `Reach::Domain`, a
+/// certificate the node fails to load sends it to the NAT-traversed plaintext
+/// path. Both would leave the relay serving plaintext while its operator asked
+/// for TLS, so this reads and parses a manual pair here, before any storage
+/// opens. Manual PEM files outrank the self-signed switch, which outranks ACME.
 ///
 /// # Errors
 ///
 /// [`TlsConfigError::CertificateWithoutKey`] or
-/// [`TlsConfigError::KeyWithoutCertificate`] for half a PEM pair, and
+/// [`TlsConfigError::KeyWithoutCertificate`] for half a PEM pair;
 /// [`TlsConfigError::RequiresDomain`] for a PEM pair or the self-signed switch
-/// on a reach other than `Reach::Domain`.
-fn plan_tls(
-    tls_cert_path: Option<&std::path::Path>,
-    tls_key_path: Option<&std::path::Path>,
-    tls_self_signed: bool,
-    reach: &Reach,
-) -> Result<TlsPlan, TlsConfigError> {
+/// on a reach other than `Reach::Domain`;
+/// [`TlsConfigError::ManualCertificateUnusable`] for a pair that cannot be read
+/// or parsed; and [`TlsConfigError::AcmeEmailWithoutAcme`] for an ACME email on
+/// any mode other than ACME.
+async fn tls_mode(settings: &TlsSettings<'_>, reach: &Reach) -> Result<TlsMode, TlsConfigError> {
     let serves_tls = matches!(reach, Reach::Domain { .. });
-    match (tls_cert_path, tls_key_path) {
+    let acme = settings.cert_path.is_none()
+        && settings.key_path.is_none()
+        && !settings.self_signed
+        && serves_tls;
+    if settings.acme_email.is_some() && !acme {
+        return Err(TlsConfigError::AcmeEmailWithoutAcme);
+    }
+    match (settings.cert_path, settings.key_path) {
+        (Some(_), None) => Err(TlsConfigError::CertificateWithoutKey),
+        (None, Some(_)) => Err(TlsConfigError::KeyWithoutCertificate),
         (Some(_), Some(_)) if !serves_tls => Err(TlsConfigError::RequiresDomain {
             settings: "SCP_RELAY_TLS_CERT and SCP_RELAY_TLS_KEY",
         }),
-        (Some(cert_path), Some(key_path)) => Ok(TlsPlan::ManualPem {
-            cert_path: cert_path.to_path_buf(),
-            key_path: key_path.to_path_buf(),
-        }),
-        (Some(_), None) => Err(TlsConfigError::CertificateWithoutKey),
-        (None, Some(_)) => Err(TlsConfigError::KeyWithoutCertificate),
-        (None, None) if tls_self_signed && !serves_tls => Err(TlsConfigError::RequiresDomain {
-            settings: "SCP_RELAY_TLS_SELF_SIGNED",
-        }),
-        (None, None) if tls_self_signed => Ok(TlsPlan::SelfSigned),
-        (None, None) if serves_tls => Ok(TlsPlan::Acme),
-        (None, None) => Ok(TlsPlan::Plaintext),
-    }
-}
-
-/// Turns a [`TlsPlan`] into the [`TlsMode`] `Node::start` takes, and logs which
-/// certificate the relay presents.
-fn build_tls_mode(plan: TlsPlan, acme_email: Option<String>) -> TlsMode {
-    match plan {
-        TlsPlan::ManualPem {
-            cert_path,
-            key_path,
-        } => {
+        (Some(cert_path), Some(key_path)) => {
+            let certificate = load_manual_certificate(cert_path, key_path).await?;
             tracing::info!(
                 cert = %cert_path.display(),
                 key = %key_path.display(),
                 "using manual TLS certificates"
             );
-            TlsMode::Custom(Arc::new(ManualTlsProvider {
-                cert_path,
-                key_path,
-            }))
+            Ok(TlsMode::Custom(Arc::new(ManualTlsProvider { certificate })))
         }
-        TlsPlan::SelfSigned => {
+        (None, None) if settings.self_signed && !serves_tls => {
+            Err(TlsConfigError::RequiresDomain {
+                settings: "SCP_RELAY_TLS_SELF_SIGNED",
+            })
+        }
+        (None, None) if settings.self_signed => {
             tracing::warn!(
                 "using self-signed TLS certificate (development only, not trusted by browsers)"
             );
-            TlsMode::SelfSigned
+            Ok(TlsMode::SelfSigned)
         }
-        TlsPlan::Acme => {
-            if let Some(ref email) = acme_email {
-                tracing::info!(email = %email, "ACME email set for Let's Encrypt");
-            }
-            TlsMode::Acme { email: acme_email }
-        }
-        TlsPlan::Plaintext => {
+        (None, None) if serves_tls => Ok(TlsMode::Acme {
+            email: settings.acme_email.map(str::to_owned),
+        }),
+        (None, None) => {
             tracing::info!(
                 "no domain configured: serving the HTTP and WebSocket listener in plaintext; \
                  MLS encrypts every context payload"
             );
-            TlsMode::Plaintext
+            Ok(TlsMode::Plaintext)
         }
     }
 }
+
+/// Reads the PEM pair and builds the TLS 1.3 server configuration the node
+/// builds from it, so a pair that would fail there fails here.
+async fn load_manual_certificate(
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> Result<scp_node::tls::CertificateData, TlsConfigError> {
+    let unusable = |reason: String| TlsConfigError::ManualCertificateUnusable { reason };
+    let certificate_chain_pem = tokio::fs::read_to_string(cert_path)
+        .await
+        .map_err(|e| unusable(format!("cannot read {}: {e}", cert_path.display())))?;
+    let private_key_pem = Zeroizing::new(
+        tokio::fs::read_to_string(key_path)
+            .await
+            .map_err(|e| unusable(format!("cannot read {}: {e}", key_path.display())))?,
+    );
+    let certificate = scp_node::tls::CertificateData {
+        certificate_chain_pem,
+        private_key_pem,
+    };
+    scp_node::tls::build_tls_server_config(&certificate).map_err(|e| unusable(e.to_string()))?;
+    Ok(certificate)
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
 
 #[tokio::main]
 async fn main() {
@@ -371,13 +373,14 @@ async fn main() {
         Some(domain) => Reach::Domain { domain },
         None => Reach::NatTraversal,
     };
-    let plan = match plan_tls(
-        config.tls_cert_path.as_deref(),
-        config.tls_key_path.as_deref(),
-        config.tls_self_signed,
-        &reach,
-    ) {
-        Ok(plan) => plan,
+    let tls_settings = TlsSettings {
+        cert_path: config.tls_cert_path.as_deref(),
+        key_path: config.tls_key_path.as_deref(),
+        self_signed: config.tls_self_signed,
+        acme_email: config.acme_email.as_deref(),
+    };
+    let tls = match tls_mode(&tls_settings, &reach).await {
+        Ok(tls) => tls,
         Err(e) => {
             tracing::error!(error = %e, "invalid TLS configuration");
             std::process::exit(1);
@@ -447,7 +450,6 @@ async fn main() {
         storage = %config.storage_path.display(),
         "starting personal relay"
     );
-    let tls = build_tls_mode(plan, config.acme_email.clone());
 
     let node_config = NodeConfig {
         tls,
@@ -493,12 +495,11 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_tls_mode, plan_tls, TlsConfigError, TlsPlan};
+    use super::{tls_mode, TlsConfigError, TlsSettings};
     use scp_node::{Reach, TlsMode};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    const CERT: &str = "/etc/relay/fullchain.pem";
-    const KEY: &str = "/etc/relay/privkey.pem";
+    const EMAIL: &str = "ops@example.com";
 
     fn domain() -> Reach {
         Reach::Domain {
@@ -517,109 +518,221 @@ mod tests {
         ]
     }
 
-    fn manual_pem() -> TlsPlan {
-        TlsPlan::ManualPem {
-            cert_path: CERT.into(),
-            key_path: KEY.into(),
+    fn settings<'a>(
+        cert_path: Option<&'a Path>,
+        key_path: Option<&'a Path>,
+        self_signed: bool,
+        acme_email: Option<&'a str>,
+    ) -> TlsSettings<'a> {
+        TlsSettings {
+            cert_path,
+            key_path,
+            self_signed,
+            acme_email,
         }
     }
 
-    #[test]
-    fn manual_pem_pair_without_a_domain_is_refused() {
-        for reach in reaches_without_a_domain() {
-            assert_eq!(
-                plan_tls(Some(Path::new(CERT)), Some(Path::new(KEY)), false, &reach),
-                Err(TlsConfigError::RequiresDomain {
-                    settings: "SCP_RELAY_TLS_CERT and SCP_RELAY_TLS_KEY",
-                }),
-                "{reach:?}"
-            );
+    /// A directory holding `cert.pem` and `key.pem`, a self-signed pair for
+    /// the test domain that a TLS 1.3 server accepts.
+    fn valid_pair() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pair = scp_node::tls::generate_self_signed("relay.example.com").expect("self-signed");
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        std::fs::write(&cert, &pair.certificate_chain_pem).expect("write cert");
+        std::fs::write(&key, pair.private_key_pem.as_bytes()).expect("write key");
+        (dir, cert, key)
+    }
+
+    async fn refusal(settings: &TlsSettings<'_>, reach: &Reach) -> TlsConfigError {
+        match tls_mode(settings, reach).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected a refusal on {reach:?}"),
         }
     }
 
-    #[test]
-    fn self_signed_without_a_domain_is_refused() {
-        for reach in reaches_without_a_domain() {
-            assert_eq!(
-                plan_tls(None, None, true, &reach),
-                Err(TlsConfigError::RequiresDomain {
-                    settings: "SCP_RELAY_TLS_SELF_SIGNED",
-                }),
-                "{reach:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn certificate_without_key_is_refused() {
-        assert_eq!(
-            plan_tls(Some(Path::new(CERT)), None, false, &domain()),
-            Err(TlsConfigError::CertificateWithoutKey)
-        );
-    }
-
-    #[test]
-    fn key_without_certificate_is_refused() {
-        assert_eq!(
-            plan_tls(None, Some(Path::new(KEY)), false, &domain()),
-            Err(TlsConfigError::KeyWithoutCertificate)
-        );
-    }
-
-    #[test]
-    fn no_tls_setting_without_a_domain_plans_plaintext() {
-        for reach in reaches_without_a_domain() {
-            assert_eq!(
-                plan_tls(None, None, false, &reach),
-                Ok(TlsPlan::Plaintext),
-                "{reach:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn domain_plans_the_certificate_the_operator_chose() {
-        assert_eq!(
-            plan_tls(
-                Some(Path::new(CERT)),
-                Some(Path::new(KEY)),
-                false,
-                &domain()
+    fn assert_unusable(error: &TlsConfigError, names: &Path) {
+        match error {
+            TlsConfigError::ManualCertificateUnusable { reason } => assert!(
+                reason.contains(&names.display().to_string()),
+                "{reason} names {}",
+                names.display()
             ),
-            Ok(manual_pem())
-        );
-        assert_eq!(
-            plan_tls(None, None, true, &domain()),
-            Ok(TlsPlan::SelfSigned)
-        );
-        assert_eq!(plan_tls(None, None, false, &domain()), Ok(TlsPlan::Acme));
+            other => panic!("expected ManualCertificateUnusable, got {other:?}"),
+        }
     }
 
-    #[test]
-    fn manual_pem_outranks_the_self_signed_switch() {
+    #[tokio::test]
+    async fn manual_pem_pair_without_a_domain_is_refused() {
+        let (_dir, cert, key) = valid_pair();
+        for reach in reaches_without_a_domain() {
+            assert_eq!(
+                refusal(&settings(Some(&cert), Some(&key), false, None), &reach).await,
+                TlsConfigError::RequiresDomain {
+                    settings: "SCP_RELAY_TLS_CERT and SCP_RELAY_TLS_KEY",
+                },
+                "{reach:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn self_signed_without_a_domain_is_refused() {
+        for reach in reaches_without_a_domain() {
+            assert_eq!(
+                refusal(&settings(None, None, true, None), &reach).await,
+                TlsConfigError::RequiresDomain {
+                    settings: "SCP_RELAY_TLS_SELF_SIGNED",
+                },
+                "{reach:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn certificate_without_key_is_refused() {
+        let (_dir, cert, _key) = valid_pair();
         assert_eq!(
-            plan_tls(Some(Path::new(CERT)), Some(Path::new(KEY)), true, &domain()),
-            Ok(manual_pem())
+            refusal(&settings(Some(&cert), None, false, None), &domain()).await,
+            TlsConfigError::CertificateWithoutKey
         );
     }
 
-    #[test]
-    fn each_plan_builds_its_tls_mode() {
+    #[tokio::test]
+    async fn key_without_certificate_is_refused() {
+        let (_dir, _cert, key) = valid_pair();
+        assert_eq!(
+            refusal(&settings(None, Some(&key), false, None), &domain()).await,
+            TlsConfigError::KeyWithoutCertificate
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_certificate_or_key_file_is_refused() {
+        let (dir, cert, key) = valid_pair();
+        let missing = dir.path().join("missing.pem");
+        let error = refusal(
+            &settings(Some(&missing), Some(&key), false, None),
+            &domain(),
+        )
+        .await;
+        assert_unusable(&error, &missing);
+        let error = refusal(
+            &settings(Some(&cert), Some(&missing), false, None),
+            &domain(),
+        )
+        .await;
+        assert_unusable(&error, &missing);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_certificate_file_is_refused() {
+        // A directory exists and cannot be read as a file.
+        let (dir, _cert, key) = valid_pair();
+        let error = refusal(
+            &settings(Some(dir.path()), Some(&key), false, None),
+            &domain(),
+        )
+        .await;
+        assert_unusable(&error, dir.path());
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_certificate_or_key_is_refused() {
+        let (dir, cert, key) = valid_pair();
+        let garbage = dir.path().join("garbage.pem");
+        std::fs::write(&garbage, "not a PEM block").expect("write garbage");
+        for (c, k) in [(&garbage, &key), (&cert, &garbage)] {
+            assert!(
+                matches!(
+                    refusal(&settings(Some(c), Some(k), false, None), &domain()).await,
+                    TlsConfigError::ManualCertificateUnusable { .. }
+                ),
+                "cert {} key {}",
+                c.display(),
+                k.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_acme_email_on_every_mode_other_than_acme_is_refused() {
+        let (_dir, cert, key) = valid_pair();
+        let manual = settings(Some(&cert), Some(&key), false, Some(EMAIL));
+        let self_signed = settings(None, None, true, Some(EMAIL));
+        let no_tls = settings(None, None, false, Some(EMAIL));
+        assert_eq!(
+            refusal(&manual, &domain()).await,
+            TlsConfigError::AcmeEmailWithoutAcme
+        );
+        assert_eq!(
+            refusal(&self_signed, &domain()).await,
+            TlsConfigError::AcmeEmailWithoutAcme
+        );
+        for reach in reaches_without_a_domain() {
+            assert_eq!(
+                refusal(&no_tls, &reach).await,
+                TlsConfigError::AcmeEmailWithoutAcme,
+                "{reach:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_tls_setting_without_a_domain_serves_plaintext() {
+        for reach in reaches_without_a_domain() {
+            assert!(
+                matches!(
+                    tls_mode(&settings(None, None, false, None), &reach).await,
+                    Ok(TlsMode::Plaintext)
+                ),
+                "{reach:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_domain_serves_the_certificate_the_operator_chose() {
+        let (_dir, cert, key) = valid_pair();
         assert!(matches!(
-            build_tls_mode(manual_pem(), None),
-            TlsMode::Custom(_)
+            tls_mode(&settings(Some(&cert), Some(&key), false, None), &domain()).await,
+            Ok(TlsMode::Custom(_))
         ));
         assert!(matches!(
-            build_tls_mode(TlsPlan::SelfSigned, None),
-            TlsMode::SelfSigned
+            tls_mode(&settings(None, None, true, None), &domain()).await,
+            Ok(TlsMode::SelfSigned)
         ));
         assert!(matches!(
-            build_tls_mode(TlsPlan::Acme, Some("ops@example.com".to_owned())),
-            TlsMode::Acme { email: Some(ref e) } if e == "ops@example.com"
+            tls_mode(&settings(None, None, false, Some(EMAIL)), &domain()).await,
+            Ok(TlsMode::Acme { email: Some(ref e) }) if e == EMAIL
         ));
         assert!(matches!(
-            build_tls_mode(TlsPlan::Plaintext, None),
-            TlsMode::Plaintext
+            tls_mode(&settings(None, None, false, None), &domain()).await,
+            Ok(TlsMode::Acme { email: None })
         ));
+    }
+
+    #[tokio::test]
+    async fn manual_pem_outranks_the_self_signed_switch() {
+        let (_dir, cert, key) = valid_pair();
+        assert!(matches!(
+            tls_mode(&settings(Some(&cert), Some(&key), true, None), &domain()).await,
+            Ok(TlsMode::Custom(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_manual_provider_presents_the_pair_it_parsed() {
+        let (dir, cert, key) = valid_pair();
+        let expected = std::fs::read_to_string(&cert).expect("read cert");
+        let Ok(TlsMode::Custom(provider)) =
+            tls_mode(&settings(Some(&cert), Some(&key), false, None), &domain()).await
+        else {
+            panic!("expected TlsMode::Custom");
+        };
+        // The files are gone, so the provider can only present the pair it read.
+        drop(dir);
+        let presented = provider.provision().await.expect("provision");
+        assert_eq!(presented.certificate_chain_pem, expected);
     }
 }
