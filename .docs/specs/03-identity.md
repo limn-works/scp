@@ -341,7 +341,8 @@ Identity
 ├── Public State
 │   ├── Key-event log (`09-security-model.md` §9.7.4.2 definitions)
 │   │   ├── the root set — up to MAX_ROOT_SET_SIZE P-256 keys with a threshold
-│   │   ├── #active — the one operational role (P-256)
+│   │   ├── #active — the one role that signs content and attestations (P-256)
+│   │   ├── host keys — any number, each with its host wrapping key (P-256)
 │   │   └── the designation of the key that signs the service record
 │   ├── Service record (§3.10.13) — SCPNode entries, private-state nodes,
 │   │   broadcast advertisements, self-asserted capability URIs, pointers
@@ -358,7 +359,7 @@ Identity
     └── (extensible — any identity-level private data)
 ```
 
-**The human identity's key state names one operational role, `#active`** (`09-security-model.md` §9.7.4.2 definitions). An agent is a separate identity with its own key-event log, which the human's log anchors by cooperative delegation, so no key of an agent's appears in a human's identity. ADR-063, the inception-derived key-event-log identity substrate, supersedes ADR-039, the shared-DID human-agent identity model, and ADR-064, cooperative delegation, is the artifact that writes the replacing model. That model is unspecified as of 2026-09-10 (`00-open-questions.md`), and `09-security-model.md` §9.1 invariant 1 states it.
+**The human identity's key state names one operational role that signs content and attestations, `#active`, and any number of host keys in the `Host` role** (`09-security-model.md` §9.7.4.2 definitions). An agent is a separate identity with its own key-event log, which the human's log anchors by cooperative delegation, so no key of an agent's appears in a human's identity. ADR-063, the inception-derived key-event-log identity substrate, supersedes ADR-039, the shared-DID human-agent identity model, and ADR-064, cooperative delegation, is the artifact that writes the replacing model. That model is unspecified as of 2026-09-10 (`00-open-questions.md`), and `09-security-model.md` §9.1 invariant 1 states it.
 
 **Encryption model.** Private state is encrypted with a dedicated symmetric **Private State Key (PSK)** — an AES-256 key used exclusively for identity private state encryption. The PSK is not derived from any signing key. An SCP signing key is an ECDSA key (`09-security-model.md` §9.5) and signs only — it never encrypts. The PSK is generated independently and distributed to the identity owner's devices via HPKE (§3.7.2).
 
@@ -2126,7 +2127,7 @@ pub async fn scpid_sign(
     custody: &impl KeyCustody,
     signing_key: &KeyHandle,
     identifier: &Identifier,
-    signing_key_id: SigningKeyId,  // Active — the identity's one operational role
+    signing_key_id: SigningKeyId,  // Active — the identity's `#active` role
     challenge: &ScpIdChallenge,
 ) -> Result<ScpIdResponse, ScpIdError>;
 ```
