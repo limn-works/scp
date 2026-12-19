@@ -25,8 +25,8 @@ use scp_did::DID;
 use scp_protocol::context::broadcast::{BroadcastContextSnapshot, GovernanceBanResult};
 use scp_protocol::context::builder::ContextCreationError;
 use scp_protocol::context::governance::{
-    AccessScope, GovernanceEngine, GovernanceModelConfig, GovernanceProposal, KeyResolver,
-    ProposalId, ProposalStatus, PruningPolicy, SingleAdminEngine,
+    AccessScope, GovernanceEngine, GovernanceError, GovernanceModelConfig, GovernanceProposal,
+    KeyResolver, ProposalId, ProposalStatus, PruningPolicy, SingleAdminEngine,
     majority::MajorityVoteEngine,
     mls_integration::{CoordinationRecord, EpochCoordinator},
     multisig::ThresholdEngine,
@@ -38,7 +38,7 @@ use scp_protocol::context::membership::{
 use scp_protocol::context::outlets::interface::OutletInterface;
 use scp_protocol::context::params::GovernanceModel;
 use scp_protocol::context::params::OutletRegistration;
-use scp_protocol::context::roles::{Capability, ContextRoleState};
+use scp_protocol::context::roles::{Capability, ContextRoleState, RoleStateError};
 use scp_protocol::context::{ContextError, ContextParams, ContextState};
 use scp_protocol::economy::budget::MemberBudgetTracker;
 use scp_protocol::economy::types::EconomicPolicy;
@@ -55,8 +55,32 @@ pub const MAX_REGISTERED_OUTLETS: usize = 256;
 /// Maximum number of cross-context outlet interfaces per context.
 pub const MAX_OUTLET_INTERFACES: usize = 256;
 
-/// Maximum number of governance threshold signers per context.
-pub const MAX_THRESHOLD_SIGNERS: usize = 64;
+impl ContextSnapshot {
+    /// Rebuilds the role state this snapshot carries, for import and restore
+    /// alike.
+    ///
+    /// Role definitions are derived from the snapshot's genesis
+    /// `context_params`, and a record that names another context, or that
+    /// with the stored `threshold_value` breaks a rule of those params or
+    /// their governance model, is refused before any state is built from it
+    /// (`05-contexts.md` §5.3.2 step 8).
+    ///
+    /// # Errors
+    ///
+    /// [`ContextError::RoleStateRejected`] carrying the rule the snapshot
+    /// breaks.
+    pub fn rebuild_role_state(
+        &self,
+    ) -> Result<scp_protocol::context::roles::ContextRoleState, ContextError> {
+        scp_protocol::context::roles::ContextRoleState::from_record(
+            self.role_state.clone(),
+            &self.context_id,
+            self.threshold_value,
+            &self.context_params,
+        )
+        .map_err(ContextError::RoleStateRejected)
+    }
+}
 
 /// Default ceiling change notification period in seconds (M7, §5.3.2).
 ///
@@ -658,8 +682,12 @@ pub struct ContextSnapshot {
     pub context_params: ContextParams,
     /// The membership state (members, roles, sequence numbers).
     pub membership: MembershipState,
-    /// The role state (ceiling, definitions, assignments, capabilities).
-    pub role_state: ContextRoleState,
+    /// The stored role state: ceiling, assignments, members, signer set,
+    /// suspensions and blocks. Role definitions are not stored; import and
+    /// restore derive them from `context_params` through
+    /// [`ContextRoleState::from_record`], which refuses a record that breaks a
+    /// rule of the genesis params or the governance model.
+    pub role_state: scp_protocol::context::roles::RoleStateRecord,
     /// Merkle root of the exported event log, bound into the **signed**
     /// snapshot (§23.16.4, §23.16.8).
     ///
@@ -743,12 +771,9 @@ pub struct ContextSnapshot {
     /// Established cross-context outlet interfaces (§6.2).
     #[serde(default)]
     pub outlet_interfaces: Vec<OutletInterface>,
-    /// Governance threshold signers (for `ThresholdApproval` model). No
-    /// default: a snapshot without it fails to decode, so restore never
-    /// reads an absent signer set as an empty one.
-    pub threshold_signers: Vec<DID>,
-    /// Governance threshold value (quorum requirement). No default, for the
-    /// same reason.
+    /// Governance threshold value (quorum requirement). No default: a
+    /// snapshot without it fails to decode, so restore never reads an absent
+    /// threshold as zero. The signer set it counts is `role_state.signers`.
     pub threshold_value: u32,
     /// The live capability requirements (spec 07 §7.3.4.4), seeded from
     /// `context_params` by the creator, held as awaiting by a Welcome
@@ -1522,9 +1547,8 @@ pub struct GovernanceClassS {
     /// approved governance proposals (defense-in-depth). Entries older than
     /// [`EXECUTED_PROPOSALS_TTL_SECS`] are evicted on each insert.
     pub executed_proposals: HashMap<ProposalId, u64>,
-    /// Governance threshold signers (for `ThresholdApproval` model).
-    pub threshold_signers: Vec<DID>,
-    /// Governance threshold value (quorum requirement).
+    /// Governance threshold value (quorum requirement). The signer set it
+    /// counts is the role state's (ADR-031 §6), the one stored copy.
     pub threshold_value: u32,
     /// Per-context nonce tracker for spending UCAN replay prevention (ADR-016 §6).
     /// Validates that each spending UCAN nonce is used at most once, preventing
@@ -1555,8 +1579,6 @@ pub struct GovernanceClassS {
 pub(crate) struct GovernanceClassSSnapshot {
     /// Mirror of [`GovernanceClassS::executed_proposals`].
     pub(crate) executed_proposals: HashMap<ProposalId, u64>,
-    /// Mirror of [`GovernanceClassS::threshold_signers`].
-    pub(crate) threshold_signers: Vec<DID>,
     /// Mirror of [`GovernanceClassS::threshold_value`].
     pub(crate) threshold_value: u32,
     /// Context id of the `spending_nonce_tracker`, needed to rebuild it on
@@ -1580,7 +1602,6 @@ impl GovernanceClassS {
     pub(crate) fn snapshot(&self) -> GovernanceClassSSnapshot {
         GovernanceClassSSnapshot {
             executed_proposals: self.executed_proposals.clone(),
-            threshold_signers: self.threshold_signers.clone(),
             threshold_value: self.threshold_value,
             spending_nonce_tracker_context_id: self.spending_nonce_tracker.context_id().to_owned(),
             spending_nonce_tracker_entries: self.spending_nonce_tracker.snapshot_entries(),
@@ -1600,7 +1621,6 @@ impl GovernanceClassS {
         // `restore_context` struct-literal rehydration path already does.
         let GovernanceClassSSnapshot {
             executed_proposals,
-            threshold_signers,
             threshold_value,
             spending_nonce_tracker_context_id,
             spending_nonce_tracker_entries,
@@ -1608,7 +1628,6 @@ impl GovernanceClassS {
         } = snap;
         *self = Self {
             executed_proposals,
-            threshold_signers,
             threshold_value,
             spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
                 spending_nonce_tracker_context_id,
@@ -1748,7 +1767,8 @@ impl TtlState {
 
 impl GovernanceState {
     /// Construct a fresh, empty `GovernanceState` seeded with a
-    /// `SingleAdminEngine` for `admin_did`, a no-op key resolver, and the
+    /// `SingleAdminEngine` (which reads its admin from the role state), a
+    /// no-op key resolver, and the
     /// given clock. Intended exclusively as the default fixture for the
     /// actor's [`crate::context::actor::state::PerContextState`]
     /// default-for-test helper (ADR-049 §15). Production paths
@@ -1756,15 +1776,10 @@ impl GovernanceState {
     /// Compiled only under `testing`, like that fixture (ADR-070 §4).
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
-    pub(crate) fn new_fresh_for_actor(
-        context_id: &str,
-        admin_did: DID,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
+    pub(crate) fn new_fresh_for_actor(context_id: &str, clock: Arc<dyn Clock>) -> Self {
         let resolver: scp_protocol::context::governance::KeyResolver =
             Arc::new(|_did: &DID, _kid: scp_did::SigningKeyId| None);
-        let engine: Box<dyn GovernanceEngine> =
-            Box::new(SingleAdminEngine::new(admin_did, resolver));
+        let engine: Box<dyn GovernanceEngine> = Box::new(SingleAdminEngine::new(resolver));
         Self {
             engine,
             approved_proposals: HashMap::new(),
@@ -1792,7 +1807,6 @@ impl GovernanceState {
             proposal_timestamps: HashMap::new(),
             class_s: GovernanceClassS {
                 executed_proposals: HashMap::new(),
-                threshold_signers: Vec::new(),
                 threshold_value: 0,
                 spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
                     context_id.to_owned(),
@@ -1971,8 +1985,8 @@ pub fn strip_event_payload(event: &ContextEvent) -> ContextEvent {
     }
 }
 
-/// Creates a governance engine from a [`GovernanceModel`] selector and
-/// the context creator's DID.
+/// Creates a governance engine from a [`GovernanceModel`] selector. The
+/// engine stores no admin and no signer set; it reads both from the role state.
 ///
 /// This maps the creation-time `GovernanceModel` (which lives in
 /// `ContextParams`) to the runtime `GovernanceEngine` implementation.
@@ -1983,16 +1997,16 @@ pub fn strip_event_payload(event: &ContextEvent) -> ContextEvent {
 /// invalid (e.g., threshold > signers, empty voter sets).
 pub fn create_governance_engine(
     model: &GovernanceModel,
-    creator_did: &DID,
     key_resolver: KeyResolver,
 ) -> Result<Box<dyn GovernanceEngine>, ContextCreationError> {
     match model {
-        GovernanceModel::SingleAdmin => Ok(Box::new(SingleAdminEngine::new(
-            creator_did.clone(),
-            key_resolver,
-        ))),
-        GovernanceModel::Threshold { threshold, signers } => {
-            let engine = ThresholdEngine::new(signers.clone(), *threshold, 86_400, key_resolver)
+        // The admin lives in the role state, which every engine call reads
+        // (ADR-031 §6).
+        GovernanceModel::SingleAdmin => Ok(Box::new(SingleAdminEngine::new(key_resolver))),
+        // The signers and threshold live in the role state and the stored
+        // threshold, which every engine call reads (ADR-031 §6).
+        GovernanceModel::Threshold { .. } => {
+            let engine = ThresholdEngine::new(86_400, key_resolver)
                 .map_err(|e| ContextCreationError::CreationFailed(e.to_string()))?;
             Ok(Box::new(engine))
         }
@@ -2224,9 +2238,9 @@ pub(crate) fn validate_genesis_outlets(
 /// paths are deliberately NOT routed through this helper — they populate the
 /// bucket from a persisted snapshot, not from fresh defaults.
 ///
-/// The threshold signer set + quorum value are derived from
-/// `params.governance` here (empty / zero for non-`Threshold` models), matching
-/// what both call sites computed inline before.
+/// The quorum value is derived from `params.governance` here (zero for
+/// non-`Threshold` models); the signer set is the role state's, which
+/// [`ContextRoleState::from_genesis`] seeds.
 pub fn fresh_governance_state(
     engine: Box<dyn GovernanceEngine>,
     params: &ContextParams,
@@ -2235,9 +2249,9 @@ pub fn fresh_governance_state(
     clock: Arc<dyn Clock>,
     outlet_seed: OutletRegistrySeed,
 ) -> GovernanceState {
-    let (threshold_signers, threshold_value) = match &params.governance {
-        GovernanceModel::Threshold { threshold, signers } => (signers.clone(), *threshold),
-        _ => (Vec::new(), 0),
+    let threshold_value = match &params.governance {
+        GovernanceModel::Threshold { threshold, .. } => *threshold,
+        _ => 0,
     };
     GovernanceState {
         engine,
@@ -2275,7 +2289,6 @@ pub fn fresh_governance_state(
         proposal_timestamps: HashMap::new(),
         class_s: GovernanceClassS {
             executed_proposals: HashMap::new(),
-            threshold_signers,
             threshold_value,
             spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
                 context_id.to_owned(),
@@ -2365,94 +2378,111 @@ pub fn restore_grace_store_from_snapshot(
     (grace_store, needs_reconnect)
 }
 
-/// Reconstructs a governance engine from a persisted [`GovernanceModelConfig`]
-/// and the context's current member set.
+/// Reconstructs a governance engine from a snapshot, refusing a stored
+/// configuration that disagrees with the genesis params and the role state.
 ///
-/// For `SingleAdmin` and `Threshold`, the config is self-contained.
-/// For `Majority` and `Unanimity`, the eligible voter set comes from the
-/// `GovernanceModel` stored in `ContextParams` (part of the snapshot).
+/// The engine's model is always `context_params.governance`'s. A stored
+/// [`GovernanceModelConfig`] supplies only what the engine keeps (the voting
+/// window, the participation floor), and must agree with the params' model,
+/// the role-state record's admin and signer set, and the stored threshold.
+/// No engine keeps the admin, the signers or the threshold: each call reads
+/// them from the role state. An absent configuration is rebuilt from the
+/// params, as creation builds it. The caller rebuilds the role
+/// state first ([`ContextSnapshot::rebuild_role_state`]), so the record's
+/// signer set and threshold already meet the model's rules.
 ///
 /// # Errors
 ///
-/// Returns [`ContextError`] if the engine cannot be reconstructed.
+/// [`ContextError::RoleStateRejected`] carrying
+/// [`RoleStateError::GovernanceConfigDiffers`] for a stored configuration of
+/// another model, or whose admin, signers or threshold differ from the role
+/// state's;
+/// [`ContextError::CreationFailed`] when the engine cannot be built.
 pub fn restore_governance_engine_from_snapshot(
     snapshot: &ContextSnapshot,
     key_resolver: KeyResolver,
 ) -> Result<Box<dyn GovernanceEngine>, ContextError> {
-    // Determine the config to restore from. If the snapshot has an explicit
-    // config, use it. Otherwise, fall back to SingleAdmin with the first admin.
-    let config = snapshot.governance_model_config.clone().unwrap_or_else(|| {
-        // Legacy snapshot: no governance_model_config. Default to SingleAdmin
-        // with the first admin from the membership state.
-        let admin_did = snapshot
-            .membership
-            .members()
-            .find(|m| m.role_name == "admin")
-            .map_or_else(|| DID::from("did:dht:unknown"), |m| m.did.clone());
-        GovernanceModelConfig::SingleAdmin { admin_did }
-    });
-
-    match config {
-        GovernanceModelConfig::SingleAdmin { admin_did } => {
-            Ok(Box::new(SingleAdminEngine::new(admin_did, key_resolver)))
+    let differs =
+        |field| ContextError::RoleStateRejected(RoleStateError::GovernanceConfigDiffers { field });
+    let built = |e: GovernanceError| ContextError::CreationFailed(e.to_string());
+    let Some(config) = snapshot.governance_model_config.clone() else {
+        return create_governance_engine(&snapshot.context_params.governance, key_resolver)
+            .map_err(|e| ContextError::CreationFailed(e.to_string()));
+    };
+    match (&snapshot.context_params.governance, config) {
+        (GovernanceModel::SingleAdmin, GovernanceModelConfig::SingleAdmin { admin_did }) => {
+            if admin_did.as_ref() != snapshot.role_state.admin {
+                return Err(differs("admin"));
+            }
+            Ok(Box::new(SingleAdminEngine::new(key_resolver)))
         }
-        GovernanceModelConfig::Threshold {
-            signers,
-            threshold,
-            voting_window_secs,
-        } => {
-            let engine = ThresholdEngine::new(signers, threshold, voting_window_secs, key_resolver)
-                .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
-            Ok(Box::new(engine))
+        (
+            GovernanceModel::Threshold { .. },
+            GovernanceModelConfig::Threshold {
+                signers,
+                threshold,
+                voting_window_secs,
+            },
+        ) => {
+            let stored: std::collections::BTreeSet<&str> =
+                signers.iter().map(AsRef::as_ref).collect();
+            let held: std::collections::BTreeSet<&str> = snapshot
+                .role_state
+                .signers
+                .iter()
+                .map(String::as_str)
+                .collect();
+            if stored != held || stored.len() != signers.len() {
+                return Err(differs("signers"));
+            }
+            if threshold != snapshot.threshold_value {
+                return Err(differs("threshold"));
+            }
+            Ok(Box::new(
+                ThresholdEngine::new(voting_window_secs, key_resolver).map_err(built)?,
+            ))
         }
-        GovernanceModelConfig::Majority {
-            voting_window_secs,
-            min_participation_bps,
-        } => {
-            // Recover eligible_voters from ContextParams.governance.
-            let voters = match &snapshot.context_params.governance {
-                GovernanceModel::Majority { eligible_voters } => eligible_voters.clone(),
-                _ => {
-                    // Mismatch between config and params — should not happen.
-                    // Fall back to all members.
-                    snapshot
-                        .membership
-                        .members()
-                        .map(|m| m.did.clone())
-                        .collect()
-                }
-            };
-            let engine = MajorityVoteEngine::new(
-                voters,
+        (
+            GovernanceModel::Majority { eligible_voters },
+            GovernanceModelConfig::Majority {
+                voting_window_secs,
+                min_participation_bps,
+            },
+        ) => Ok(Box::new(
+            MajorityVoteEngine::new(
+                eligible_voters.clone(),
                 voting_window_secs,
                 min_participation_bps,
                 key_resolver,
             )
-            .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
-            Ok(Box::new(engine))
-        }
-        GovernanceModelConfig::Unanimity { voting_window_secs } => {
-            let voters = match &snapshot.context_params.governance {
-                GovernanceModel::Unanimity { eligible_voters } => eligible_voters.clone(),
-                _ => snapshot
-                    .membership
-                    .members()
-                    .map(|m| m.did.clone())
-                    .collect(),
-            };
-            let engine = UnanimityEngine::new(voters, voting_window_secs, key_resolver)
-                .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
-            Ok(Box::new(engine))
-        }
+            .map_err(built)?,
+        )),
+        (
+            GovernanceModel::Unanimity { eligible_voters },
+            GovernanceModelConfig::Unanimity { voting_window_secs },
+        ) => Ok(Box::new(
+            UnanimityEngine::new(eligible_voters.clone(), voting_window_secs, key_resolver)
+                .map_err(built)?,
+        )),
+        (
+            GovernanceModel::SingleAdmin
+            | GovernanceModel::Threshold { .. }
+            | GovernanceModel::Majority { .. }
+            | GovernanceModel::Unanimity { .. },
+            _,
+        ) => Err(differs("model")),
     }
 }
 
 /// Validates governance model parameters at context creation time.
 ///
-/// Rejects configurations that would make governance impossible:
-/// - `Threshold` with `threshold == 0` (trivial quorum).
-/// - `Threshold` with `threshold > signers.len()` (impossible quorum).
-/// - `Threshold` with empty signers.
+/// Rejects configurations that would make governance impossible or that a
+/// later restore would refuse:
+/// - `Threshold` signers and threshold that break
+///   [`ContextRoleState::check_genesis_signers`], the rule set import and
+///   restore apply: a repeated signer, no signer or more than
+///   [`MAX_SIGNERS`](scp_protocol::context::roles::MAX_SIGNERS), or a
+///   threshold outside `1..=` the signer count.
 /// - `Majority` with empty `eligible_voters`.
 /// - `Unanimity` with empty `eligible_voters`.
 ///
@@ -2464,28 +2494,8 @@ pub(crate) fn validate_governance_model(
 ) -> Result<(), ContextCreationError> {
     match model {
         GovernanceModel::SingleAdmin => Ok(()),
-        GovernanceModel::Threshold { threshold, signers } => {
-            if signers.is_empty() {
-                return Err(ContextCreationError::CreationFailed(
-                    "Threshold governance requires non-empty signers".into(),
-                ));
-            }
-            if *threshold == 0 {
-                return Err(ContextCreationError::CreationFailed(
-                    "Threshold governance requires threshold >= 1".into(),
-                ));
-            }
-            // signers.len() is bounded by realistic member counts (<< u32::MAX).
-            #[allow(clippy::cast_possible_truncation)]
-            if *threshold > signers.len() as u32 {
-                return Err(ContextCreationError::CreationFailed(format!(
-                    "Threshold {} exceeds number of signers {}",
-                    threshold,
-                    signers.len()
-                )));
-            }
-            Ok(())
-        }
+        GovernanceModel::Threshold { .. } => ContextRoleState::check_genesis_signers(model)
+            .map_err(|e| ContextCreationError::CreationFailed(e.to_string())),
         GovernanceModel::Majority { eligible_voters } => {
             if eligible_voters.is_empty() {
                 return Err(ContextCreationError::CreationFailed(

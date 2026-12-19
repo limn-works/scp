@@ -1950,7 +1950,7 @@ mod tests {
     use super::*;
     use crate::context::MemoryScope;
     use crate::context::outlets::registry::{OutletRegistry, OutletSchema, register_outlet};
-    use crate::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
+    use crate::context::roles::{Capability, CapabilityCeiling, ContextRoleState, RoleDefinition};
     use crate::provenance::attach::SourceContextInfo;
     use crate::provenance::evaluate::{SourceContextState, evaluate_quality};
     use crate::provenance::{CounterpartyPolicy, DiscoveryMethod, SourceType};
@@ -2002,8 +2002,14 @@ mod tests {
                 .into_iter()
                 .collect();
         state
-            .member_capabilities
-            .insert(member_did.to_owned(), member_caps);
+            .define_role_for_test(RoleDefinition {
+                name: "limited".to_owned(),
+                capabilities: member_caps,
+            })
+            .unwrap();
+        state
+            .system_assign_role(member_did, "limited", &scp_clock::SystemClock)
+            .unwrap();
         state
     }
 

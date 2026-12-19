@@ -1328,7 +1328,8 @@ mod tests {
             vec![],
             &scp_clock::SystemClock,
         )
-        .unwrap();
+        .unwrap()
+        .to_record();
 
         crate::context::state::ContextSnapshot {
             context_id: "ctx-snap-1".to_owned(),
@@ -1343,7 +1344,6 @@ mod tests {
             registered_outlets: Vec::new(),
             read_exclusion_list: std::collections::HashSet::new(),
             outlet_interfaces: Vec::new(),
-            threshold_signers: Vec::new(),
             threshold_value: 0,
             capability_requirements: crate::context::state::Replicated::Live(
                 scp_protocol::trust::CapabilityRequirements::default(),
@@ -1421,8 +1421,9 @@ mod tests {
     }
 
     /// T22. A stored snapshot missing `capability_requirements`,
-    /// `threshold_signers` or `threshold_value` fails to load, so restore
-    /// fails closed instead of reading an empty list, no signers or quorum 0.
+    /// `threshold_value` or the role state's `signers` fails to load, so
+    /// restore fails closed instead of reading an empty list, quorum 0 or no
+    /// signers.
     #[tokio::test]
     async fn full_snapshot_missing_a_governance_field_fails_to_load() {
         let store = make_store();
@@ -1441,16 +1442,14 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        for field in [
-            "capability_requirements",
-            "threshold_signers",
-            "threshold_value",
-        ] {
+        for field in ["capability_requirements", "threshold_value", "signers"] {
             let mut partial = full.clone();
-            assert!(
-                partial.as_object_mut().unwrap().remove(field).is_some(),
-                "{field} is a snapshot field"
-            );
+            let object = if field == "signers" {
+                partial["role_state"].as_object_mut().unwrap()
+            } else {
+                partial.as_object_mut().unwrap()
+            };
+            assert!(object.remove(field).is_some(), "{field} is a stored field");
             let bytes = scp_platform::store_value::to_stored_value_bytes(&partial).unwrap();
             let key = format!("context/ctx-{field}/full_snapshot");
             store.storage.store(&key, &bytes).await.unwrap();

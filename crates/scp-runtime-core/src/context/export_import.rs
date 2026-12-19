@@ -318,8 +318,8 @@ impl ContextExport {
     /// serialized in a deterministic, content-sorted order at the source: the
     /// `ContextSnapshot` fields `executed_proposals`, `read_exclusion_list`,
     /// and `approved_proposals` (hex-keyed so its `[u8; 32]` keys are valid
-    /// JSON object keys), plus the `ContextRoleState` fields `members`,
-    /// `member_capabilities`, and `suspended_capabilities`, plus
+    /// JSON object keys), plus the `RoleStateRecord` fields `members`,
+    /// `suspended_capabilities` and `blocked` (`signers` is a `BTreeSet`), plus
     /// `CapabilityCeiling::capabilities` and `RoleDefinition::capabilities`
     /// (reached via `role_state` and `context_params.roles`). See
     /// [`scp_protocol::serde_util`].
@@ -691,10 +691,13 @@ pub fn ensure_importer_is_member(
 /// membership, `role_state`, and governance fields.
 fn strip_snapshot_for_public(snapshot: &ContextSnapshot) -> Result<ContextSnapshot, ContextError> {
     use scp_protocol::context::membership::MembershipState;
-    use scp_protocol::context::roles::{ContextRoleState, default_ceiling};
+    use scp_protocol::context::roles::ContextRoleState;
     use std::collections::{HashMap, HashSet};
 
-    // Build a minimal role state with only the default ceiling.
+    // Build the genesis role state of the context's own params: the public
+    // snapshot carries `context_params` whole, so the genesis ceiling, custom
+    // roles and signer set leak nothing, and the importer's
+    // `ContextRoleState::from_record` accepts the record against those params.
     //
     // The real `creator_did` is RETAINED (not blanked): it is public
     // information — the root UCAN issuer, visible in the context's DID
@@ -703,18 +706,17 @@ fn strip_snapshot_for_public(snapshot: &ContextSnapshot) -> Result<ContextSnapsh
     // `exporter_did == creator_did`). Blanking it would break that binding for
     // public-scope exports and prevent the verifier from resolving the
     // signing key.
-    let ceiling = default_ceiling();
     // Fail closed: if a minimal public role state cannot be constructed, return
-    // the error rather than cloning the FULL role state (member_capabilities,
-    // suspended, assignments) into a "public" export and leaking sensitive
+    // the error rather than cloning the FULL role state (assignments,
+    // suspensions, blocks) into a "public" export and leaking sensitive
     // membership/governance data to pre-join observers.
-    let role_state = ContextRoleState::new(
+    let role_state = ContextRoleState::from_genesis(
         &snapshot.context_id,
         snapshot.role_state.creator_did.as_str(),
-        ceiling,
-        Vec::new(),
+        &snapshot.context_params,
         &scp_clock::SystemClock,
     )
+    .map(|state| state.to_record())
     .map_err(|e| {
         ContextError::MembershipFailed(format!(
             "failed to build minimal public role state for export: {e}"
@@ -738,7 +740,6 @@ fn strip_snapshot_for_public(snapshot: &ContextSnapshot) -> Result<ContextSnapsh
         registered_outlets: Vec::new(),
         read_exclusion_list: HashSet::new(),
         outlet_interfaces: Vec::new(),
-        threshold_signers: Vec::new(),
         threshold_value: 0,
         // Admission requirements are public context parameters (legibility
         // before opt-in), so the public scope carries the live list.
@@ -986,7 +987,7 @@ mod tests {
     use scp_protocol::context::ContextState;
     use scp_protocol::context::membership::MembershipState;
     use scp_protocol::context::params::ContextParams;
-    use scp_protocol::context::roles::{ContextRoleState, default_ceiling};
+    use scp_protocol::context::roles::ContextRoleState;
     use std::collections::{HashMap, HashSet};
 
     /// Deterministic test signing key (seed of all 7s).
@@ -1078,15 +1079,14 @@ mod tests {
 
     /// Helper to build a test snapshot.
     fn test_snapshot(context_id: &str) -> ContextSnapshot {
-        let ceiling = default_ceiling();
-        let role_state = ContextRoleState::new(
+        let role_state = ContextRoleState::from_genesis(
             context_id,
             TEST_CREATOR_DID,
-            ceiling,
-            vec![],
+            &ContextParams::default(),
             &scp_clock::SystemClock,
         )
-        .unwrap();
+        .unwrap()
+        .to_record();
 
         ContextSnapshot {
             context_id: context_id.to_owned(),
@@ -1100,7 +1100,6 @@ mod tests {
             ttl_deadline_secs: None,
             registered_outlets: Vec::new(),
             outlet_interfaces: Vec::new(),
-            threshold_signers: Vec::new(),
             threshold_value: 0,
             capability_requirements: crate::context::state::Replicated::Live(
                 scp_protocol::trust::CapabilityRequirements::default(),
@@ -1334,6 +1333,70 @@ mod tests {
                 "key-not-found must keep its kind, got {failure:?}"
             ),
             other => panic!("expected ContextError::Custody, got {other:?}"),
+        }
+    }
+
+    /// Spec 05 §5.3.2 step 8: role definitions are derived from the genesis
+    /// params, never carried. The encoded role state has no
+    /// `role_definitions` field, and an export whose role state carries one,
+    /// or any other field the record does not define, fails to decode with a
+    /// typed error; the unedited export, re-encoded through the same path,
+    /// decodes.
+    #[test]
+    fn deserialize_export_refuses_role_definitions_and_unknown_fields() {
+        fn role_state(root: &mut rmpv::Value) -> &mut Vec<(rmpv::Value, rmpv::Value)> {
+            let mut at = root;
+            for key in ["data", "snapshot", "role_state"] {
+                let rmpv::Value::Map(entries) = at else {
+                    panic!("expected a map at {key}");
+                };
+                at = &mut entries
+                    .iter_mut()
+                    .find(|(k, _)| k.as_str() == Some(key))
+                    .unwrap_or_else(|| panic!("missing field {key}"))
+                    .1;
+            }
+            let rmpv::Value::Map(entries) = at else {
+                panic!("expected the role state map");
+            };
+            entries
+        }
+        fn reencode(root: &rmpv::Value) -> Vec<u8> {
+            let mut out = Vec::new();
+            rmpv::encode::write_value(&mut out, root).unwrap();
+            out
+        }
+
+        let export = create_export(
+            test_snapshot("ctx-role-state-refusal"),
+            Vec::new(),
+            DID::from(TEST_CREATOR_DID),
+            ExportScope::Full,
+            &scp_clock::SystemClock,
+            sign_with_test_key,
+        )
+        .unwrap();
+        let bytes = serialize_export(&export).unwrap();
+        let mut root: rmpv::Value = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+        assert!(
+            role_state(&mut root)
+                .iter()
+                .all(|(k, _)| k.as_str() != Some("role_definitions")),
+            "the encoded role state carries no role definitions"
+        );
+        assert!(
+            deserialize_export(&reencode(&root)).is_ok(),
+            "control decodes"
+        );
+
+        for field in ["role_definitions", "capability_grants"] {
+            let mut edited = root.clone();
+            role_state(&mut edited).push((rmpv::Value::from(field), rmpv::Value::Map(Vec::new())));
+            let err = deserialize_export(&reencode(&edited)).expect_err(field);
+            assert!(
+                matches!(err, ContextError::EventLogFailed(ref m) if m.contains("deserialization")),
+                "{field}: {err:?}"
+            );
         }
     }
 
@@ -2567,16 +2630,20 @@ mod tests {
             !export
                 .snapshot
                 .role_state
-                .ceiling()
+                .ceiling
                 .contains(&Capability::MediaVoice),
             "precondition: MediaVoice must not already be in the default ceiling"
         );
-        export
-            .snapshot
-            .role_state
-            .ceiling_mut()
-            .capabilities_mut()
-            .insert(Capability::MediaVoice);
+        let raised = scp_protocol::context::roles::CapabilityCeiling::new(
+            export
+                .snapshot
+                .role_state
+                .ceiling
+                .iter()
+                .cloned()
+                .chain([Capability::MediaVoice]),
+        );
+        export.snapshot.role_state.ceiling = raised;
 
         let err = validate_export_for_import(&export, &test_verifying_key())
             .expect_err("tampered role ceiling must be rejected");
@@ -2627,14 +2694,14 @@ mod tests {
         }
         // MediaVoice / MediaVideo are NOT in default_ceiling, so these are
         // genuine additions exercising the ceiling set serializer.
-        base.role_state
-            .ceiling_mut()
-            .capabilities_mut()
-            .insert(Capability::MediaVoice);
-        base.role_state
-            .ceiling_mut()
-            .capabilities_mut()
-            .insert(Capability::MediaVideo);
+        let widened = scp_protocol::context::roles::CapabilityCeiling::new(
+            base.role_state
+                .ceiling
+                .iter()
+                .cloned()
+                .chain([Capability::MediaVoice, Capability::MediaVideo]),
+        );
+        base.role_state.ceiling = widened;
         base.role_state.members.insert("did:key:m-a".to_owned());
         base.role_state.members.insert("did:key:m-b".to_owned());
 
@@ -2643,7 +2710,11 @@ mod tests {
         let mut shuffled = base.clone();
         reinsert_reversed(&mut shuffled.read_exclusion_list);
         reinsert_reversed(&mut shuffled.executed_proposals);
-        reinsert_reversed(shuffled.role_state.ceiling_mut().capabilities_mut());
+        let mut ceiling_items: Vec<Capability> =
+            shuffled.role_state.ceiling.iter().cloned().collect();
+        ceiling_items.reverse();
+        shuffled.role_state.ceiling =
+            scp_protocol::context::roles::CapabilityCeiling::new(ceiling_items);
         reinsert_reversed(&mut shuffled.role_state.members);
 
         let sign = sign_with_test_key;
@@ -2808,11 +2879,15 @@ mod tests {
             .insert(DID::from("did:key:rx-2"));
         snapshot.executed_proposals.insert([7u8; 32]);
         snapshot.executed_proposals.insert([8u8; 32]);
-        snapshot
-            .role_state
-            .ceiling_mut()
-            .capabilities_mut()
-            .insert(Capability::MemberInvite);
+        let widened = scp_protocol::context::roles::CapabilityCeiling::new(
+            snapshot
+                .role_state
+                .ceiling
+                .iter()
+                .cloned()
+                .chain([Capability::MemberInvite]),
+        );
+        snapshot.role_state.ceiling = widened;
         snapshot.role_state.members.insert("did:key:m1".to_owned());
         snapshot.role_state.members.insert("did:key:m2".to_owned());
         // Cross-context anti-replay nonce-dedup cache (Class-S, FIX 4): an
@@ -2845,7 +2920,7 @@ mod tests {
         assert!(
             decoded
                 .role_state
-                .ceiling()
+                .ceiling
                 .contains(&Capability::MemberInvite)
         );
         // The nonce-dedup cache survives the persistence round-trip value-stable.

@@ -549,9 +549,13 @@ async fn consequence_suspension_persists_fail_closed_and_keeps_suspension() {
     use scp_runtime_core::context::shared::governance::EnforceConsequencesCtx;
 
     let deps = build_deps(Box::new(FailPersistence)).await;
-    let mut cell = ClassSCell::new_for_test(fresh_state(0x71));
-    let ctx = ctx_hex(0x71);
     let subject = DID("did:example:suspend-subject".to_owned());
+    // The role state holds the subject as a member, as an admitted member is:
+    // it refuses to suspend a DID it does not hold.
+    let mut state = fresh_state(0x71);
+    state.role_state.insert_member_for_test(subject.as_ref());
+    let mut cell = ClassSCell::new_for_test(state);
+    let ctx = ctx_hex(0x71);
 
     // The subject must be a member for enforcement to apply a suspension.
     {
@@ -720,7 +724,11 @@ async fn paid_send_with_suspension_owes_single_fail_closed_persist() {
     // FailPersistence ⇒ the single nonce-token commit must surface the §9
     // durability error (not a silent coalesced ack).
     let deps = build_deps_with_event_log(Box::new(FailPersistence), Box::new(event_log)).await;
-    let mut cell = ClassSCell::new_for_test(fresh_state(ctx_byte));
+    // The role state holds the sender as a member, as an admitted member is:
+    // it refuses to suspend a DID it does not hold.
+    let mut state = fresh_state(ctx_byte);
+    state.role_state.insert_member_for_test(sender.as_ref());
+    let mut cell = ClassSCell::new_for_test(state);
 
     // The send path requires an ACTIVE context (else `finalize_send` takes the
     // TTL-inactive early return and never runs consequence enforcement).
@@ -796,11 +804,11 @@ async fn paid_send_with_suspension_owes_single_fail_closed_persist() {
 
 /// ADR-049 §9 (RED-CS3) — a consequence-engine `AssignRole` DEMOTION is
 /// persisted FAIL-CLOSED, exactly like a capability suspension. An
-/// `AssignRole` consequence → `system_assign_role` REPLACES the member's
-/// `member_capabilities` with the new role's set; on a demotion (admin→member
-/// here) that is a downward-auth SHRINK of effective authority
-/// (`member_capabilities` − `suspended_capabilities`). A coalesce-window crash
-/// would restore the pre-demotion (HIGHER) `member_capabilities` from the
+/// `AssignRole` consequence → `system_assign_role` REPLACES the member's role
+/// assignment; on a demotion (high→low here) that is a downward-auth SHRINK of
+/// effective authority (role or signer grant, within the ceiling, minus
+/// `suspended_capabilities`). A coalesce-window crash would restore the
+/// pre-demotion (HIGHER) assignment from the
 /// snapshot, silently re-granting the demoted member's removed authority — the
 /// §9 invariant violation this test guards.
 ///
@@ -810,7 +818,7 @@ async fn paid_send_with_suspension_owes_single_fail_closed_persist() {
 /// routes the persist fail-closed, not best-effort coalesced), (b) under a
 /// FAILING persistence backend the handler's fail-closed persist surfaces the
 /// §9 durability error (`PersistenceFailed`), and (c) the demotion is RETAINED
-/// in memory (keep-direction) — the member's `member_capabilities` reflect the
+/// in memory (keep-direction) — the member's effective capabilities reflect the
 /// LOWER role even when the persist failed.
 // `.await` continuation lines from the ADR-049 Decision 7 async-event-log
 // conversion pushed this test one line over the heuristic; the body is a
@@ -827,9 +835,27 @@ async fn consequence_assign_role_demotion_owes_fail_closed_persist() {
     let deps = build_deps(Box::new(FailPersistence)).await;
     // Ceiling holds the HIGH/LOW role caps: mint-time enforcement (§7.2.1 step 8).
     let caps = [Capability::MessagesRead, Capability::MessagesWrite];
-    let mut cell = ClassSCell::new_for_test(fresh_state_with_ceiling(0x72, caps));
-    let ctx = ctx_hex(0x72);
+    let mut state = fresh_state_with_ceiling(0x72, caps);
+    for (name, role_caps) in [
+        (
+            "high",
+            HashSet::from([Capability::MessagesRead, Capability::MessagesWrite]),
+        ),
+        ("low", HashSet::from([Capability::MessagesRead])),
+    ] {
+        state
+            .role_state
+            .define_role_for_test(RoleDefinition {
+                name: name.to_owned(),
+                capabilities: role_caps,
+            })
+            .expect("the role's capabilities are in the ceiling");
+    }
     let subject = DID("did:example:demote-subject".to_owned());
+    // No Class-C view inserts a role-state member, so the fixture seeds it.
+    state.role_state.insert_member_for_test(subject.as_ref());
+    let mut cell = ClassSCell::new_for_test(state);
+    let ctx = ctx_hex(0x72);
 
     // Seed: a HIGH role ({MessagesRead, MessagesWrite}) and a LOW role
     // ({MessagesRead}); the subject starts holding the HIGH role's
@@ -841,33 +867,17 @@ async fn consequence_assign_role_demotion_owes_fail_closed_persist() {
         view.membership_class_c_mut()
             .add_member(subject.clone(), "high".to_owned(), Vec::new());
         let mut role_state = view.role_state_class_c_mut();
-        role_state.role_definitions_mut_for_test().insert(
-            "high".to_owned(),
-            RoleDefinition {
-                name: "high".to_owned(),
-                capabilities: HashSet::from([Capability::MessagesRead, Capability::MessagesWrite]),
-            },
-        );
-        role_state.role_definitions_mut_for_test().insert(
-            "low".to_owned(),
-            RoleDefinition {
-                name: "low".to_owned(),
-                capabilities: HashSet::from([Capability::MessagesRead]),
-            },
-        );
-        role_state.members_mut().insert(subject.as_ref().to_owned());
         // Seed the subject's HIGH-role granted capabilities ({MessagesRead,
         // MessagesWrite}) through the sanctioned `system_assign_role` REPLACEMENT
-        // (the F2 whole-`&mut` `member_capabilities_mut()` shrink accessor is
-        // deleted from this best-effort view).
+        // (no raw role or grant map is reachable from this best-effort view).
         role_state
             .system_assign_role(subject.as_ref(), "high", deps.clock.as_ref())
             .expect("seed HIGH role assignment");
     }
 
-    // An `AssignRole { to_role: "low" }` consequence demotes the subject,
-    // replacing `member_capabilities[subject]` with the LOWER set — a
-    // downward-auth mutation that MUST signal the fail-closed flag.
+    // An `AssignRole { to_role: "low" }` consequence demotes the subject to the
+    // LOWER role — a downward-auth mutation that MUST signal the fail-closed
+    // flag.
     let rules = vec![ConsequenceRule {
         trigger: scp_protocol::trust::consequence::ConsequenceTrigger::WarningCount,
         action: ConsequenceAction::AssignRole {
@@ -909,15 +919,15 @@ async fn consequence_assign_role_demotion_owes_fail_closed_persist() {
     };
     assert!(
         downward_auth_applied,
-        "an AssignRole demotion shrinks `member_capabilities` and must signal \
+        "an AssignRole demotion shrinks the held capabilities and must signal \
              the downward-auth fail-closed flag (RED-CS3)"
     );
     let token = obligation
         .take()
         .expect("the AssignRole demotion GROW arms the fail-closed obligation sink");
     assert_eq!(
-        cell.role_state.member_capabilities.get(subject.as_ref()),
-        Some(&HashSet::from([Capability::MessagesRead])),
+        cell.role_state.effective_capabilities(subject.as_ref()),
+        HashSet::from([Capability::MessagesRead]),
         "the demotion is applied in memory before the persist: the member now \
              holds only the LOWER role's capabilities (MessagesWrite removed)"
     );
@@ -936,8 +946,8 @@ async fn consequence_assign_role_demotion_owes_fail_closed_persist() {
     // persist — it is not silently lost on a coalesce-window crash, so the
     // demoted member's removed authority is not silently re-granted.
     assert_eq!(
-        cell.role_state.member_capabilities.get(subject.as_ref()),
-        Some(&HashSet::from([Capability::MessagesRead])),
+        cell.role_state.effective_capabilities(subject.as_ref()),
+        HashSet::from([Capability::MessagesRead]),
         "keep-direction: the demotion stays in memory through a persist failure, \
              so the demoted member does not regain the higher role's authority (RED-CS3)"
     );
@@ -1901,30 +1911,6 @@ async fn best_effort_receive_buffer_mut_pushes_through_view() {
     );
 }
 
-/// `ClassCMut::role_state_class_c_mut` hands out a `RoleStateClassCMut` (no
-/// whole `&mut`, no GROW); a member inserted into its `members` set via
-/// `members_mut()` is observable on the underlying `cell.role_state`.
-#[tokio::test]
-async fn best_effort_role_state_class_c_mut_mutates_members_through_view() {
-    let deps = build_deps(Box::new(OkPersistence)).await;
-    let mut cell = ClassSCell::new_for_test(fresh_state(0x58));
-    let ctx = ctx_hex(0x58);
-    let member_did = "did:example:role-member".to_owned();
-    let member_for_assert = member_did.clone();
-
-    cell.commit_class_c_best_effort(&deps, &ctx, move |mut view| {
-        view.role_state_class_c_mut()
-            .members_mut()
-            .insert(member_did);
-    })
-    .await;
-
-    assert!(
-        cell.role_state.members.contains(&member_for_assert),
-        "member inserted through role_state_class_c_mut().members_mut()"
-    );
-}
-
 // ------------------------------------------------------------------
 // class_c_view (Add #1 — non-persisting Class-C view)
 // ------------------------------------------------------------------
@@ -1965,40 +1951,54 @@ async fn class_c_view_mutates_without_persisting() {
 // role_state_class_c_mut (Add #2 — restricted ContextRoleState view)
 // ------------------------------------------------------------------
 
-/// `RoleStateClassCMut` exposes `&mut` for the STRUCTURAL fields (members,
-/// assignments, role definitions) and READS the granted/derived capabilities
-/// (`member_capabilities`, read-only — the F2 whole-`&mut` shrink accessor is
-/// deleted) and the downward-auth fields (`ceiling`, `suspended_capabilities`)
-/// — observed via `commit_class_c_best_effort`.
+/// `RoleStateClassCMut` exposes `&mut` for the member set, writes roles only
+/// through the protocol seam's checked `system_assign_role`, and READS the
+/// masked capability answer and the downward-auth fields (`ceiling`,
+/// `suspended_capabilities`) — observed via `commit_class_c_best_effort`.
 #[tokio::test]
 async fn role_state_class_c_mut_mutates_structural_and_reads_downward_auth() {
     let deps = build_deps(Box::new(OkPersistence)).await;
-    let mut cell = ClassSCell::new_for_test(fresh_state(0x72));
-    let ctx = ctx_hex(0x72);
+    let mut state = fresh_state(0x72);
     let member = "did:example:rs-classc-member".to_owned();
+    // The view inserts no member (only the fail-closed admission does), so
+    // the fixture seeds one for the view's role assignment.
+    state.role_state.insert_member_for_test(member.as_str());
+    state
+        .role_state
+        .define_role_for_test(scp_protocol::context::roles::RoleDefinition {
+            name: "member".to_owned(),
+            capabilities: [scp_protocol::context::roles::Capability::MessagesRead].into(),
+        })
+        .expect("the role's capability is in the ceiling");
+    let mut cell = ClassSCell::new_for_test(state);
+    let ctx = ctx_hex(0x72);
     let member_for_f = member.clone();
+    let clock = Arc::clone(&deps.clock);
 
     cell.commit_class_c_best_effort(&deps, &ctx, move |mut view| {
         let mut rs = view.role_state_class_c_mut();
-        // Structural &mut: add a member to the role-state member set.
-        rs.members_mut().insert(member_for_f);
+        // Structural &mut: assign a role through the checked seam.
+        rs.system_assign_role(&member_for_f, "member", &*clock)
+            .expect("a member takes a defined role");
         // Read-only downward-auth accessors are reachable and return refs.
         let _ceiling: &CapabilityCeiling = rs.ceiling_for_test();
         let _suspended = rs.suspended_capabilities();
         let _ = rs.context_id_for_test();
         let _ = rs.creator_did();
-        // Other structural &mut accessors compile/reach their fields.
-        let _ = rs.role_definitions_mut_for_test().len();
-        let _ = rs.assignments_mut_for_test().len();
-        // `member_capabilities` is READ-ONLY on this best-effort view (the F2
-        // whole-`&mut` shrink accessor is deleted).
-        let _ = rs.member_capabilities_for_test().len();
+        // The capability read goes through the protocol seam.
+        let _ = rs.member_has_capability(
+            "did:example:nobody",
+            &scp_protocol::context::roles::Capability::MessagesRead,
+        );
     })
     .await;
 
-    assert!(
-        cell.role_state.members.contains(&member),
-        "structural member add landed through role_state_class_c_mut"
+    assert_eq!(
+        cell.role_state
+            .assignment(&member)
+            .map(|a| a.role_name.as_str()),
+        Some("member"),
+        "structural role assignment landed through role_state_class_c_mut"
     );
 }
 

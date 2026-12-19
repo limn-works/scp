@@ -438,6 +438,19 @@ mod tests {
     }
 
     /// Creates a `ContextRoleState` with a creator that has admin capabilities.
+    /// Widens the ceiling in effect to contain `caps` through the checked
+    /// `set_ceiling`, then gives them to `member` through the checked fixture
+    /// writer: the fixture states a context whose ceiling allows the grant.
+    fn widen_and_grant(state: &mut ContextRoleState, member: &str, caps: &[Capability]) {
+        let widened = scp_protocol::context::roles::CapabilityCeiling::new(
+            state.ceiling().iter().cloned().chain(caps.iter().cloned()),
+        );
+        state.set_ceiling(widened).expect("well-formed ceiling");
+        state
+            .assign_fixture_capabilities(member, caps, &scp_clock::SystemClock)
+            .expect("in-ceiling fixture grant");
+    }
+
     fn test_role_state(creator_did: &str) -> ContextRoleState {
         ContextRoleState::new(
             "ctx-test",
@@ -456,14 +469,16 @@ mod tests {
         member_did: &str,
     ) -> ContextRoleState {
         let mut state = test_role_state(creator_did);
-        state.members.insert(member_did.to_owned());
+        state.insert_member_for_test(member_did);
         let member_caps: HashSet<Capability> =
             [Capability::MessagesRead, Capability::MessagesWrite]
                 .into_iter()
                 .collect();
-        state
-            .member_capabilities
-            .insert(member_did.to_owned(), member_caps);
+        widen_and_grant(
+            &mut state,
+            member_did,
+            &member_caps.iter().cloned().collect::<Vec<_>>(),
+        );
         state
     }
 
@@ -1196,7 +1211,7 @@ mod tests {
 
         // Creator (admin) registers a QUERY-kind outlet.
         let mut role_state = test_role_state(creator);
-        role_state.members.insert(member.to_owned());
+        role_state.insert_member_for_test(member.to_owned());
         let registry = setup_registry_with_kind(&role_state, creator, OutletKind::Query);
         let context = active_context();
         let mut store = SessionStore::new();
@@ -1215,9 +1230,10 @@ mod tests {
 
         // Member holds ONLY the Action-class OutletCall grant → DENIED, because
         // the outlet is registered as Query and the two stems are independent.
-        role_state.member_capabilities.insert(
-            member.to_owned(),
-            std::iter::once(Capability::OutletCall("calculator".to_owned())).collect(),
+        widen_and_grant(
+            &mut role_state,
+            member,
+            &[Capability::OutletCall("calculator".to_owned())],
         );
         let denied = invoke_session(
             &mut store,
@@ -1240,11 +1256,11 @@ mod tests {
         );
 
         // Grant the Query-class capability → ALLOWED.
-        role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletQuery("calculator".to_owned()));
+        widen_and_grant(
+            &mut role_state,
+            member,
+            &[Capability::OutletQuery("calculator".to_owned())],
+        );
         let allowed = invoke_session(
             &mut store,
             &registry,

@@ -254,11 +254,21 @@ const fn membership_policy() -> PseudonymRotationPolicy {
     }
 }
 
-/// Makes `state` active under the membership-only policy, with `members` as
-/// members holding `messages:write`.
+/// Makes `state` active under the membership-only policy, with a genesis
+/// ceiling holding `messages:read` and `messages:write`, and `members` as
+/// members whose `member` role gives `messages:write`.
 fn activate(state: &mut PerContextState, members: &[&str]) {
     let mut params = state.handle.params().clone();
     params.pseudonym_rotation = Some(membership_policy());
+    params.ceiling = vec![Capability::MessagesRead, Capability::MessagesWrite];
+    // The fixture's admin creates the context, so genesis names an admin.
+    state.role_state = scp_protocol::context::roles::ContextRoleState::from_genesis(
+        state.handle.context_id(),
+        state.role_state.admin().to_owned(),
+        &params,
+        &scp_clock::SystemClock,
+    )
+    .expect("genesis role state");
     state.handle = ContextHandle::new(state.handle.context_id().to_owned(), params);
     state
         .handle
@@ -274,11 +284,11 @@ fn seed_member(state: &mut PerContextState, did: &str) {
         .membership
         .add_member(DID::from(did), "member".to_owned(), Vec::new());
     state.members.insert(DID::from(did));
-    state.role_state.members.insert((*did).to_owned());
-    state.role_state.member_capabilities.insert(
-        (*did).to_owned(),
-        std::collections::HashSet::from([Capability::MessagesWrite]),
-    );
+    state.role_state.insert_member_for_test((*did).to_owned());
+    state
+        .role_state
+        .system_assign_role(did, "member", &scp_clock::SystemClock)
+        .unwrap();
 }
 
 /// A fresh TLS-serialized `KeyPackage` for `did`.
@@ -451,14 +461,18 @@ async fn seed_bob_for_carol(bob: &mut Member, ctx: &str, sender_key_ctx: &str) {
     bob.cell
         .commit_class_s_keep(&bob.deps, ctx, |mut v| {
             let s = v.rest_mut();
-            s.role_state.assignments.insert(
-                CAROL.to_owned(),
-                scp_protocol::context::roles::RoleAssignment {
-                    member_did: CAROL.to_owned(),
-                    role_name: "member".to_owned(),
-                    tokens: Vec::new(),
-                },
-            );
+            s.role_state.insert_member_for_test(CAROL.to_owned());
+            if s.role_state.role_definition("member").is_none() {
+                s.role_state
+                    .define_role_for_test(scp_protocol::context::roles::RoleDefinition {
+                        name: "member".to_owned(),
+                        capabilities: std::collections::HashSet::new(),
+                    })
+                    .expect("an empty role fits any ceiling");
+            }
+            s.role_state
+                .system_assign_role(CAROL, "member", &scp_clock::SystemClock)
+                .expect("the member role is defined");
             s.access_mut()
                 .access_key_store
                 .set(ctx, CAROL, carol_key.clone());
@@ -551,19 +565,16 @@ async fn a_received_remove_commit_changes_only_the_trigger_and_the_registry_reco
     );
     assert!(after.membership.contains(CAROL), "membership kept");
     assert!(after.role_state.members.contains(CAROL), "role member kept");
+    let after_roles = after
+        .rebuild_role_state()
+        .expect("the persisted role state restores");
     assert_eq!(
-        after
-            .role_state
-            .assignments
-            .get(CAROL)
-            .map(|a| a.role_name.as_str()),
+        after_roles.assignment(CAROL).map(|a| a.role_name.as_str()),
         Some("member"),
         "role assignment kept"
     );
     assert!(
-        after
-            .role_state
-            .member_has_capability(CAROL, &Capability::MessagesWrite),
+        after_roles.member_has_capability(CAROL, &Capability::MessagesWrite),
         "capability kept"
     );
     assert!(

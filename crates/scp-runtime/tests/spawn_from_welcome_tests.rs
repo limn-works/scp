@@ -1267,6 +1267,22 @@ async fn welcome_rejects_an_unavailable_pricing_metric_before_the_kp_consume() {
     .await;
 }
 
+/// Precheck C refuses inviter params whose custom role grants a capability
+/// outside the ceiling before the consume: the joiner runs the genesis role
+/// check creation runs, so the KeyPackage stays unconsumed and the retry with
+/// valid params succeeds on the same reservation.
+#[tokio::test]
+async fn welcome_rejects_a_custom_role_outside_the_ceiling_before_the_kp_consume() {
+    assert_welcome_refuses_before_the_kp_consume(
+        0x35,
+        scp_runtime_core::context::params_validation::failing::role_outside_ceiling(
+            joiner_params(),
+        ),
+        "roles invalid",
+    )
+    .await;
+}
+
 /// Precheck C refuses inviter params for a Broadcast context without `Full`
 /// memory before the consume.
 #[tokio::test]

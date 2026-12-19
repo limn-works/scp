@@ -8589,7 +8589,7 @@ mod tests {
             assert!(
                 !crate::runtime::live_role_state(py, &bi, &ctx_id)
                     .unwrap()
-                    .members
+                    .members()
                     .contains(victim),
                 "victim must not be a member before the forged execute"
             );
@@ -8605,7 +8605,7 @@ mod tests {
             assert!(
                 !crate::runtime::live_role_state(py, &bi, &ctx_id)
                     .unwrap()
-                    .members
+                    .members()
                     .contains(victim),
                 "rejected forgery must not have added the victim as a member"
             );

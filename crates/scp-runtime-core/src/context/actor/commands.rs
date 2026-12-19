@@ -464,9 +464,9 @@ pub enum MessagingCommand {
         reply: oneshot::Sender<Result<(), ContextError>>,
     },
 
-    /// Grant a §7.2.2 Tier-2 capability directly into a member's
-    /// `role_state.member_capabilities` cache, bypassing the governance
-    /// role-assignment round-trip — test-only.
+    /// Grant a member a capability its context's ceiling contains, through the
+    /// ceiling-checked signer-grant writer, bypassing the governance
+    /// round-trip — test-only.
     ///
     /// The runtime's outlet-invocation gate
     /// ([`has_outlet_invocation_capability`](crate::context::outlets::invoke::has_outlet_invocation_capability))

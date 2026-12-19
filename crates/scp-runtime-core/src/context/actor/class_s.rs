@@ -188,7 +188,7 @@
 //!
 //! - **Behavioral (RED-CS3):** when consequence enforcement applies a downward-auth
 //!   mutation (a `suspended_capabilities` GROW or an `AssignRole`
-//!   `member_capabilities` demotion),
+//!   role-assignment demotion),
 //!   `scp_runtime_governance::logic::enforce_triggered_consequences` returns a
 //!   downward-auth flag and the cell-holding caller persists the already-applied
 //!   mutation **fail-closed** (keep-direction) before acking, in every production
@@ -200,9 +200,8 @@
 //!   accessor is **DELETED**. The best-effort surface now hands out only the
 //!   field-granular [`RoleStateClassCMut`] (via [`ClassCMut::role_state_class_c_mut`]
 //!   and [`ClassCSplit::role_state`]), which exposes `ceiling` READ-ONLY, the
-//!   suspension map through a SHARED read + the SHRINK-only
-//!   `prune_suspensions_to_role_grants`, structural `&mut`, and a
-//!   `system_assign_role` that mints over its own fields — **NO** downward-auth
+//!   suspension map through a SHARED read, the member set `&mut`, and the
+//!   protocol seam's checked `system_assign_role` — **NO** downward-auth
 //!   GROW accessor (`suspend_capabilities` / `suspend_all`). So a caller holding a
 //!   `RoleStateClassCMut` (or a [`ClassCSplit`]) cannot perform a downward-auth
 //!   GROW — the GROW method does not exist on THAT type. The load-bearing barrier
@@ -245,10 +244,16 @@
 //! combinator (the single ceiling-modification site routes through
 //! `commit_class_s_keep`).
 //!
-//! REMAINING structural-field surface (consciously deferred, NOT claimed closed):
-//! `ContextRoleState.assignments` / `members` / `member_capabilities` /
-//! `role_definitions` stay `pub` (Class-C structural, not the downward-auth
-//! residual); privatizing them too is a larger follow-up.
+//! The structural-field surface is closed too (ADR-049 §9 amendment of
+//! 2026-12-19): `ContextRoleState.role_definitions`, `assignments`, `members`
+//! and `signers` are private to `scp-protocol`'s `roles` module, and every
+//! capability answer is derived from them and masked by the ceiling in effect
+//! (`07-trust-validation-and-capabilities.md` §7.2.2). A member the signer set
+//! names holds the signer capabilities, so a member insert can grant:
+//! `ContextRoleClassCParts` lends `members` shared, no Class-C view writes it,
+//! and the only insert is `ContextRoleState::admit`, behind a whole
+//! `&mut ContextRoleState` inside the fail-closed combinator that runs the MLS
+//! add.
 //!
 //! # Final enforcement model
 //!
@@ -315,8 +320,7 @@ use scp_protocol::context::membership::{MemberInfo, MembershipState, ReceiveBuff
 use scp_protocol::context::outlets::interface::OutletInterface;
 use scp_protocol::context::params::OutletRegistration;
 use scp_protocol::context::roles::{
-    Capability, CapabilityCeiling, ContextRoleClassCParts, ContextRoleState, RoleAssignment,
-    RoleDefinition, RoleError, UcanToken,
+    Capability, ContextRoleClassCParts, ContextRoleState, RoleError, UcanToken,
 };
 use scp_protocol::crypto::ucan::validate::InMemoryProofResolver;
 use scp_protocol::economy::antispam::{
@@ -374,7 +378,7 @@ impl<'a> ClassSMut<'a> {
     }
 
     /// `&mut` access to the governance Class-S sub-struct ([`GovernanceClassS`]):
-    /// `executed_proposals`, `threshold_signers`, `threshold_value`, and the
+    /// `executed_proposals`, `threshold_value`, and the
     /// `spending_nonce_tracker` (ADR-049 §9). Reached through the `governance`
     /// field; the owning combinator persists fail-closed.
     pub const fn governance_class_s_mut(&mut self) -> &mut GovernanceClassS {
@@ -1268,158 +1272,61 @@ impl<'a> GovernanceClassCMut<'a> {
     }
 }
 
-/// RESTRICTED mutable view over the Class-C / structural fields of a
-/// [`ContextRoleState`]. It holds those fields as SEPARATE field-granular
-/// references — it does **not** hold a whole `&mut ContextRoleState`, so there
-/// is no whole-bucket `&mut` for any accessor to return and no `&mut` path to
-/// the **downward-authorization** fields (`ceiling`, `suspended_capabilities`).
+/// RESTRICTED mutable view over a [`ContextRoleState`] for the best-effort
+/// Class-C paths (ADR-049 §9). It wraps the protocol seam
+/// [`ContextRoleClassCParts`]; it holds no whole `&mut ContextRoleState`, so no
+/// accessor can return one.
 ///
 /// # Why `ContextRoleState` is dual-use, and what this view closes
 ///
 /// [`ContextRoleState`] is DUAL-USE (ADR-049 §9): it carries Class-C structural
-/// state (role definitions, assignments, the member set, derived capabilities)
-/// AND Class-S downward-authorization state that MUST be mutated only through a
-/// fail-closed-persisting combinator:
+/// state (the member set, role assignments) AND Class-S downward-authorization
+/// state that MUST be mutated only through a fail-closed-persisting combinator:
 ///
-/// - `ceiling` — the immutable capability ceiling. A ceiling MODIFICATION is a
+/// - `ceiling` — the capability ceiling in effect. A ceiling MODIFICATION is a
 ///   downward-authorization governance leaf (`PendingCeilingModification`,
 ///   §5.3.2) that must be fail-closed: a coalesce-window rollback of a ceiling
 ///   tightening would silently re-widen the authorization envelope a caller
-///   already observed as narrowed. Exposed READ-ONLY here.
-/// - `suspended_capabilities` — the per-member capability suspension / blocklist
-///   set. A suspension is a downward-authorization leaf (the application-level
-///   block enforced by `member_has_capability`): rolling a suspension back
-///   re-grants a capability the caller observed as denied. Exposed READ-ONLY
-///   here.
+///   already observed as narrowed. Read-only through the seam.
+/// - `suspended_capabilities` — the per-member capability suspension set. A
+///   suspension is a downward-authorization leaf: rolling a suspension back
+///   re-grants a capability the caller observed as denied. This view exposes a
+///   shared read only.
 ///
-/// A whole `&mut ContextRoleState` would let the best-effort / compensation path
-/// mutate `ceiling` / `suspended_capabilities` with NO fail-closed persist — a §9
-/// bypass. This view is the replacement (there is no longer any whole-`&mut`
-/// accessor): it closes that the same way [`GovernanceClassCMut`] closes the
-/// `governance.class_s` bypass — it holds no whole `&mut ContextRoleState`, only a
-/// `&mut` per Class-C field plus a shared
-/// `&` to the two downward-auth fields.
+/// # What the type system enforces
 ///
-/// # Airtight BY CONSTRUCTION — no whole `&mut` to return
+/// The seam keeps role definitions and the signer set behind a shared `&` and
+/// assignments private to `scp-protocol`'s `roles` module, so this view writes
+/// a right only through [`Self::system_assign_role`], and every capability
+/// answer is masked by the ceiling in effect
+/// (`07-trust-validation-and-capabilities.md` §7.2.2). The view exposes no
+/// GROW of the suspension or block maps (`suspend_capabilities` /
+/// `suspend_all` do not exist on it).
 ///
-/// On construction it destructures (via [`ContextRoleState::class_c_parts`]) into
-/// disjoint references — a `&mut` to each writable Class-C field, a shared `&` to
-/// `ceiling`, a `&mut` to `suspended_capabilities` exposed ONLY through the
-/// SHRINK-only prune + a shared read, and (stable structural identity) shared `&`
-/// reads of `context_id` / `creator_did`. There is therefore NO whole
-/// `&mut ContextRoleState`, so a future "convenience" accessor returning one
-/// CANNOT be written, and there is no downward-auth GROW path. Reads go through
-/// the `&`-returning read accessors; reads cannot violate the invariant.
-///
-/// # Downward-auth confinement (structural, BLACK-CS-03)
-///
-/// `ceiling` is bound a SHARED `&` (read-only — there is no `ceiling_mut`).
-/// `suspended_capabilities` is held `&mut` BUT exposed ONLY through the
-/// SHRINK-only `Self::prune_suspensions_to_role_grants` + a shared READ
-/// ([`Self::suspended_capabilities`]) — there is deliberately NO GROW ACCESSOR
-/// (`suspend_capabilities` / `suspend_all`) on this view. So a caller holding THIS
-/// view (a `RoleStateClassCMut`) cannot perform a downward-auth GROW — the GROW
-/// method does not exist on this type.
-///
-/// The LOAD-BEARING structural guarantee is the PRIVATE Class-S fields
-/// (`suspended_capabilities` / `member_capabilities`, private to their defining
-/// modules) plus `ClassSCell: !DerefMut` / `SharedClassS: !DerefMut` (asserted in
-/// the test submodule): no code OUTSIDE this crate's view layer can reach a `&mut`
-/// to the downward-auth maps. This is NOT enforced by a coupled compile-witness
-/// over method resolution — the two such witnesses that used to live here were
-/// shape-fragile (they missed the realistic `&mut self` inherent GROW) and were
-/// deleted; see the honest §9 structural account in the test submodule. Per
-/// `.docs/lessons/ast-gate-checks-definition-not-name-resolution.md`.
-///
-/// SCOPE: this is NOT a claim that a GROW lives nowhere else. The consequence-only
-/// [`ConsequenceRoleStateMut`] exposes the GROW (reachable from a best-effort
-/// `ClassCMut` via [`ClassCMut::consequence_split`]) — §9-safe because those GROW
-/// methods STRUCTURALLY REQUIRE an obligation sink and the consequence caller
-/// persists fail-closed (RED-CS3) — and the inherent `pub`
-/// `ContextRoleState::suspend_*` is reachable through any whole
-/// `&mut ContextRoleState` (e.g. [`ClassSMut::rest_mut`]) — §9-safe because that
-/// `&mut` is handed out only inside a fail-closed-persisting combinator. The
-/// RESIDUAL the type system does NOT prevent — a maintainer editing THIS impl
-/// in-file to add a new `&mut self` GROW over its private maps — is an
-/// in-file-insider action, a code-review responsibility (the deleted witnesses did
-/// not defend it either).
+/// SCOPE: a GROW exists elsewhere. The consequence-only
+/// [`ConsequenceRoleStateMut`] exposes it (reachable from a best-effort
+/// `ClassCMut` via [`ClassCMut::consequence_split`]), §9-safe because each GROW
+/// method requires an obligation sink and the consequence caller persists
+/// fail-closed (RED-CS3); and the inherent `pub` `ContextRoleState::suspend_*`
+/// is reachable through any whole `&mut ContextRoleState` (e.g.
+/// [`ClassSMut::rest_mut`]), §9-safe because that `&mut` is handed out only
+/// inside a fail-closed-persisting combinator. The residual the type system
+/// does not prevent — a maintainer editing THIS impl to add a `&mut self`
+/// method that writes the seam's `pub` `suspended_capabilities` — is an
+/// in-file-insider action, a code-review responsibility.
 pub struct RoleStateClassCMut<'a> {
-    /// Shared `&` to the context's identifier (structural identity, stable).
-    context_id: &'a str,
-    /// Shared `&` to the creator DID (structural identity, stable).
-    creator_did: &'a str,
-    /// Shared `&` to the immutable capability ceiling — DOWNWARD-AUTH Class-S,
-    /// read-only here (modifications are fail-closed governance, §5.3.2).
-    ceiling: &'a CapabilityCeiling,
-    /// `&mut` to all role definitions (Class-C / structural governance config).
-    role_definitions: &'a mut HashMap<String, RoleDefinition>,
-    /// `&mut` to the current role assignments (Class-C / structural).
-    assignments: &'a mut HashMap<String, RoleAssignment>,
-    /// `&mut` to the member DID set (Class-C / structural).
-    members: &'a mut HashSet<String>,
-    /// `&mut` to the per-member GRANTED capability sets. These ARE an
-    /// authorization input — [`Self::member_has_capability`] reads them directly
-    /// (`member_has_capability` = `member_capabilities` − `suspended_capabilities`),
-    /// so a non-persisted downward SHRINK of this map is a §9 downward-auth hazard
-    /// in its own right. The `&mut` is held ONLY so this view's
-    /// [`Self::system_assign_role`] can REPLACE a member's set on a structural
-    /// member ADD / JOIN (best-effort by design — a coalesce-window rollback of a
-    /// JOIN re-derives from the durable membership flow; the consequence-engine
-    /// DEMOTION path uses the consequence-only [`ConsequenceRoleStateMut`], whose
-    /// caller persists fail-closed). There is deliberately NO standalone
-    /// whole-`&mut` `member_capabilities_mut()` accessor on this best-effort view
-    /// (it was the F2 shrink hole — a future `member_capabilities` mutation must
-    /// route through a fail-closed combinator, the consequence view, or
-    /// `system_assign_role`); reads go through [`Self::member_capabilities`].
-    member_capabilities: &'a mut HashMap<String, HashSet<Capability>>,
-    /// `&mut` to the per-member capability SUSPENSION set — DOWNWARD-AUTH
-    /// Class-S. The `&mut` is held ONLY so this view can run the SHRINK-only
-    /// [`Self::prune_suspensions_to_role_grants`] (a coalesce-window rollback of a
-    /// prune can only RE-SUSPEND — re-narrow authority — never re-grant). There is
-    /// deliberately NO GROW accessor on THIS view (`suspend_capabilities` /
-    /// `suspend_all` are NOT exposed here — they live on the consequence-only
-    /// [`ConsequenceRoleStateMut`] and as the inherent `pub`
-    /// `ContextRoleState::suspend_*`, each persisted fail-closed by its
-    /// combinator/caller; see the type doc SCOPE note), and the READ accessor
-    /// [`Self::suspended_capabilities`] hands out a shared `&` reborrow.
-    suspended_capabilities: &'a mut HashMap<String, HashSet<Capability>>,
+    /// The protocol seam's disjoint references. Role definitions and the
+    /// signer set arrive shared, and assignments arrive behind the seam's
+    /// checked writer, so this view cannot write a right past the ceiling.
+    parts: ContextRoleClassCParts<'a>,
 }
 
-#[allow(
-    dead_code,
-    reason = "ADR-049 §9: the field-granular Class-C role-state accessors (`context_id`, `creator_did`, `ceiling`, `role_definitions_mut`, `assignments_mut`, `members_mut`, `member_capabilities` (read-only — the F2 whole-`&mut` shrink accessor is deleted), `suspended_capabilities`, `prune_suspensions_to_role_grants`, `system_assign_role`, `reborrow`) are partially exercised by this module's unit tests; the remainder gain production callers across the structural / membership role-state mutation sites."
-)]
 impl<'a> RoleStateClassCMut<'a> {
     /// Build from the cross-crate [`ContextRoleClassCParts`] destructure of a
     /// `&mut ContextRoleState` (ADR-049 §9). Crate-internal: constructed only by
     /// [`ClassCMut::role_state_class_c_mut`] and the split paths.
-    ///
-    /// The downward-auth `ceiling` arrives a SHARED `&` from `class_c_parts`
-    /// (read-only here, no `&mut`); `suspended_capabilities` arrives `&mut` but is
-    /// exposed ONLY through the SHRINK-only prune + a shared read; the structural
-    /// fields are `&mut`. No whole `&mut ContextRoleState` is held, so no accessor
-    /// can return one, and there is no GROW path to `suspended_capabilities`.
     const fn from_parts(parts: ContextRoleClassCParts<'a>) -> Self {
-        let ContextRoleClassCParts {
-            context_id,
-            creator_did,
-            ceiling,
-            role_definitions,
-            assignments,
-            members,
-            member_capabilities,
-            suspended_capabilities,
-        } = parts;
-        Self {
-            context_id,
-            creator_did,
-            ceiling,
-            role_definitions,
-            assignments,
-            members,
-            member_capabilities,
-            suspended_capabilities,
-        }
+        Self { parts }
     }
 
     /// Build directly from a `&mut ContextRoleState` by routing through
@@ -1428,167 +1335,43 @@ impl<'a> RoleStateClassCMut<'a> {
         Self::from_parts(role_state.class_c_parts())
     }
 
-    /// Reborrow this view into a shorter-lived [`RoleStateClassCMut`] over the
-    /// same fields (mirrors [`GovernanceClassCMut::reborrow`]). Used by the split
-    /// paths to hand an OWNED sub-view into a [`ClassCSplit`] without giving up
-    /// the parent borrow. Each held `&mut` is reborrowed; the shared `&` is copied.
-    const fn reborrow(&mut self) -> RoleStateClassCMut<'_> {
-        RoleStateClassCMut {
-            context_id: self.context_id,
-            creator_did: self.creator_did,
-            ceiling: self.ceiling,
-            role_definitions: &mut *self.role_definitions,
-            assignments: &mut *self.assignments,
-            members: &mut *self.members,
-            member_capabilities: &mut *self.member_capabilities,
-            suspended_capabilities: &mut *self.suspended_capabilities,
-        }
-    }
-
-    /// Test-only reach into [`Self::context_id`] for tests outside this crate.
-    /// Compiled only under `testing`, so no production or bridge build
-    /// reaches it (ADR-070 §4).
+    /// Test-only reach into the context identifier for tests outside this
+    /// crate. Compiled only under `testing` (ADR-070 §4).
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub const fn context_id_for_test(&self) -> &str {
-        Self::context_id(self)
-    }
-
-    /// Read the context identifier (structural identity).
-    #[must_use]
-    pub(crate) const fn context_id(&self) -> &str {
-        self.context_id
+        self.parts.context_id
     }
 
     /// Read the creator DID (structural identity).
     #[must_use]
     pub const fn creator_did(&self) -> &str {
-        self.creator_did
+        self.parts.creator_did
     }
 
-    /// Test-only reach into [`Self::ceiling`] for tests outside this crate.
-    /// Compiled only under `testing`, so no production or bridge build
-    /// reaches it (ADR-070 §4).
+    /// Test-only read of the ceiling in effect for tests outside this crate.
+    /// Compiled only under `testing` (ADR-070 §4).
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
-    pub const fn ceiling_for_test(&self) -> &CapabilityCeiling {
-        Self::ceiling(self)
+    pub const fn ceiling_for_test(&self) -> &scp_protocol::context::roles::CapabilityCeiling {
+        self.parts.ceiling
     }
 
-    /// READ-ONLY access to the immutable capability ceiling. DOWNWARD-AUTH
-    /// Class-S: ceiling modifications are fail-closed governance (§5.3.2), so
-    /// there is deliberately no `&mut` counterpart on this view.
-    #[must_use]
-    pub(crate) const fn ceiling(&self) -> &CapabilityCeiling {
-        self.ceiling
-    }
-
-    /// Test-only reach into [`Self::role_definitions_mut`] for tests outside this crate.
-    /// Compiled only under `testing`, so no production or bridge build
-    /// reaches it (ADR-070 §4).
-    #[cfg(any(test, feature = "testing"))]
-    pub const fn role_definitions_mut_for_test(&mut self) -> &mut HashMap<String, RoleDefinition> {
-        Self::role_definitions_mut(self)
-    }
-
-    /// `&mut` access to the role definitions map (Class-C / structural
-    /// governance configuration).
-    pub(crate) const fn role_definitions_mut(&mut self) -> &mut HashMap<String, RoleDefinition> {
-        self.role_definitions
-    }
-
-    /// Test-only reach into [`Self::assignments_mut`] for tests outside this crate.
-    /// Compiled only under `testing`, so no production or bridge build
-    /// reaches it (ADR-070 §4).
-    #[cfg(any(test, feature = "testing"))]
-    pub const fn assignments_mut_for_test(&mut self) -> &mut HashMap<String, RoleAssignment> {
-        Self::assignments_mut(self)
-    }
-
-    /// `&mut` access to the current role assignments (Class-C / structural).
-    pub(crate) const fn assignments_mut(&mut self) -> &mut HashMap<String, RoleAssignment> {
-        self.assignments
-    }
-
-    /// `&mut` access to the member DID set (Class-C / structural). NOT a
-    /// downward-auth witness: a coalesce-window rollback of a structural member
-    /// add re-derives from the durable membership flow.
-    pub const fn members_mut(&mut self) -> &mut HashSet<String> {
-        self.members
-    }
-
-    /// Test-only reach into [`Self::member_capabilities`] for tests outside this crate.
-    /// Compiled only under `testing`, so no production or bridge build
-    /// reaches it (ADR-070 §4).
-    #[cfg(any(test, feature = "testing"))]
-    #[must_use]
-    pub const fn member_capabilities_for_test(&self) -> &HashMap<String, HashSet<Capability>> {
-        Self::member_capabilities(self)
-    }
-
-    /// READ-ONLY access to the per-member GRANTED capability sets (ADR-049 §9 /
-    /// F2). These are an authorization input — [`Self::member_has_capability`]
-    /// reads them — so a non-persisted downward SHRINK is a §9 hazard. This
-    /// best-effort view therefore exposes NO standalone whole-`&mut`
-    /// `member_capabilities_mut()` (the former F2 shrink hole is DELETED): the only
-    /// `member_capabilities` write this view permits is the
-    /// [`Self::system_assign_role`] REPLACEMENT on a structural member ADD / JOIN
-    /// (best-effort by design). A `member_capabilities` DEMOTION must route through
-    /// the consequence-only [`ConsequenceRoleStateMut`] (whose caller persists
-    /// fail-closed) or another fail-closed combinator.
-    #[must_use]
-    pub(crate) const fn member_capabilities(&self) -> &HashMap<String, HashSet<Capability>> {
-        self.member_capabilities
-    }
-
-    /// READ-ONLY access to the per-member capability suspension / blocklist set.
-    /// DOWNWARD-AUTH Class-S: there is NO GROW accessor (`suspend_capabilities` /
-    /// `suspend_all`) on THIS field-granular view — it exposes only this read and
-    /// the SHRINK-only prune. The GROW direction is reachable elsewhere (the
-    /// consequence-only [`ConsequenceRoleStateMut`], and the inherent `pub`
-    /// `ContextRoleState::suspend_*` behind a whole `&mut`), each persisted
-    /// fail-closed by its combinator/caller — see the type doc's SCOPE note.
+    /// READ-ONLY access to the per-member capability suspension set.
+    /// DOWNWARD-AUTH Class-S: this view exposes no GROW (`suspend_capabilities`
+    /// / `suspend_all`); the GROW lives on the consequence-only
+    /// [`ConsequenceRoleStateMut`] and behind a whole `&mut ContextRoleState`
+    /// inside a fail-closed combinator.
     #[must_use]
     pub const fn suspended_capabilities(&self) -> &HashMap<String, HashSet<Capability>> {
-        self.suspended_capabilities
+        self.parts.suspended_capabilities()
     }
 
-    /// SHRINK-only prune of a member's suspensions to the capabilities the
-    /// `new_role_capabilities` set still grants (ADR-049 §9). The ONLY mutation of
-    /// `suspended_capabilities` this general-purpose view exposes: it can only
-    /// REMOVE entries, never GROW the denied set. A best-effort prune is §9-safe in
-    /// the directional sense that matters — a coalesce-window rollback can only
-    /// RE-SUSPEND a dropped entry (re-narrow authority), never re-grant a removed
-    /// capability — and it rolls back in lockstep with the same-persist
-    /// `member_capabilities` replacement.
-    pub(crate) fn prune_suspensions_to_role_grants(
-        &mut self,
-        member_did: &str,
-        new_role_capabilities: &HashSet<Capability>,
-    ) {
-        if let Some(suspended) = self.suspended_capabilities.get_mut(member_did) {
-            suspended.retain(|cap| new_role_capabilities.contains(cap));
-            if suspended.is_empty() {
-                self.suspended_capabilities.remove(member_did);
-            }
-        }
-    }
-
-    /// Mint + structurally apply a system-level role assignment over THIS view's
-    /// disjoint fields (ADR-049 §9). Inserts/replaces `assignments` /
-    /// `member_capabilities` and runs the SHRINK-only suspension prune, all over
-    /// the view's own `&mut` fields — reading `context_id` / `creator_did` /
-    /// `role_definitions` shared, writing the structural fields. No whole
-    /// `&mut ContextRoleState` is needed, so the structural / membership callers no
-    /// longer reach for the deleted whole-`&mut` accessor.
-    ///
-    /// Mirrors [`ContextRoleState::system_assign_role`] field-for-field (it cannot
-    /// delegate to it without a whole `&mut`, which the view deliberately does not
-    /// hold). The `member_capabilities` REPLACEMENT is a downward-auth shrink on a
-    /// demotion; at the structural / membership call sites it is best-effort by
-    /// design (member ADD / JOIN is coalesce-window-rollback acceptable, ADR-049
-    /// §9), and the consequence-engine demotion path uses the consequence-only
-    /// view, whose caller persists fail-closed.
+    /// Mint and apply a system-level role assignment through the protocol seam
+    /// (ADR-049 §9): see
+    /// [`ContextRoleClassCParts::system_assign_role`]. It assigns a role to a
+    /// DID that is already a member and cannot admit one: admission is
+    /// `ContextRoleState::admit`, inside a fail-closed combinator.
     ///
     /// # Errors
     ///
@@ -1600,40 +1383,14 @@ impl<'a> RoleStateClassCMut<'a> {
         role_name: &str,
         clock: &dyn scp_clock::Clock,
     ) -> Result<Vec<UcanToken>, RoleError> {
-        // Build a transient `ContextRoleClassCParts` from REBORROWS of this view's
-        // own disjoint fields and delegate to the protocol seam (which owns the
-        // private `mint_role_tokens`). `ceiling` is reborrowed shared `&` (unused
-        // by the mint, read-only regardless).
-        let mut parts = ContextRoleClassCParts {
-            context_id: self.context_id,
-            creator_did: self.creator_did,
-            ceiling: self.ceiling,
-            role_definitions: &mut *self.role_definitions,
-            assignments: &mut *self.assignments,
-            members: &mut *self.members,
-            member_capabilities: &mut *self.member_capabilities,
-            suspended_capabilities: &mut *self.suspended_capabilities,
-        };
-        parts.system_assign_role(member_did, role_name, clock)
+        self.parts.system_assign_role(member_did, role_name, clock)
     }
 
-    /// Whether `member_did` currently holds `capability` (read). Mirrors
-    /// [`ContextRoleState::member_has_capability`] over the two fields this view
-    /// already holds: a suspension (DOWNWARD-AUTH Class-S, read here) masks an
-    /// otherwise-granted derived capability (Class-C). Pure read — no mutation,
-    /// so it neither reaches a Class-S `&mut` nor needs a fail-closed persist.
+    /// Whether `member_did` holds `capability`; see
+    /// [`ContextRoleState::member_has_capability`].
     #[must_use]
     pub fn member_has_capability(&self, member_did: &str, capability: &Capability) -> bool {
-        if self
-            .suspended_capabilities
-            .get(member_did)
-            .is_some_and(|suspended| suspended.contains(capability))
-        {
-            return false;
-        }
-        self.member_capabilities
-            .get(member_did)
-            .is_some_and(|caps| caps.contains(capability))
+        self.parts.member_has_capability(member_did, capability)
     }
 }
 
@@ -1646,193 +1403,87 @@ impl<'a> RoleStateClassCMut<'a> {
 /// ([`Self::system_assign_role`]). It is carried ONLY by [`ConsequenceStateSplit`],
 /// whose cell-holding caller persists the applied downward-auth mutation
 /// FAIL-CLOSED (keep-direction) before acking. The general-purpose
-/// [`RoleStateClassCMut`] (carried by [`ClassCSplit`] and handed to best-effort /
-/// structural callers) deliberately exposes NO GROW ACCESSOR: a caller holding a
-/// `RoleStateClassCMut` (or a [`ClassCSplit`]) CANNOT call
-/// `suspend_capabilities` / `suspend_all` because the method does not exist on
-/// THAT type. That is the structural confinement that CLOSES BLACK-CS-03 (a future
-/// best-effort GROW-suspend through the FIELD-GRANULAR view would be a coalesce-loss
-/// §9 violation) rather than relocating it.
+/// [`RoleStateClassCMut`] deliberately exposes NO GROW ACCESSOR.
 ///
 /// SCOPE (not a global "GROW exists nowhere else"): the GROW direction ALSO exists
 /// as the INHERENT `pub` [`scp_protocol::context::roles::ContextRoleState::suspend_capabilities`]
 /// / [`suspend_all`](scp_protocol::context::roles::ContextRoleState::suspend_all),
-/// reachable through ANY whole `&mut ContextRoleState` (e.g. [`ClassSMut::rest_mut`],
-/// used by the governance helpers). That path is §9-safe because the combinator
-/// handing out the whole `&mut` persists fail-closed — by OBLIGATION, not because a
-/// GROW is impossible there. What is structurally enforced is narrower-and-exact:
-/// the FIELD-GRANULAR best-effort role view exposes no GROW accessor.
+/// reachable through ANY whole `&mut ContextRoleState` (e.g. [`ClassSMut::rest_mut`]).
+/// That path is §9-safe because the combinator handing out the whole `&mut`
+/// persists fail-closed.
 ///
-/// # Airtight BY CONSTRUCTION — no whole `&mut`, no `ceiling` write
-///
-/// Built from the cross-crate [`ContextRoleClassCParts`] destructure, it holds a
-/// `&mut` per writable field plus a shared `&` to `ceiling` (a ceiling
-/// modification is its OWN fail-closed governance leaf, §5.3.2, never written on
-/// the consequence path). It holds NO whole `&mut ContextRoleState`, so no
-/// accessor can return one, and `ceiling` is unreachable for mutation.
-#[allow(
-    dead_code,
-    reason = "ADR-049 §9 / RED-CS3: the consequence-only GROW role view. `member_capabilities`/`role_definitions`/`assignments`/`members` mut accessors back the consequence-test setup + future structural needs; the GROW + demotion methods are the live consequence-engine path."
-)]
+/// Built from the cross-crate [`ContextRoleClassCParts`] destructure, it holds no
+/// whole `&mut ContextRoleState` and no `&mut` to the ceiling.
 pub struct ConsequenceRoleStateMut<'a> {
-    /// Shared `&` to the context identifier (structural identity, stable).
-    context_id: &'a str,
-    /// Shared `&` to the creator DID (structural identity, stable).
-    creator_did: &'a str,
-    /// Shared `&` to the immutable capability ceiling — DOWNWARD-AUTH Class-S,
-    /// read-only even on the consequence path (ceiling changes are their own
-    /// fail-closed governance leaf, §5.3.2).
-    ceiling: &'a CapabilityCeiling,
-    /// `&mut` to all role definitions (Class-C / structural).
-    role_definitions: &'a mut HashMap<String, RoleDefinition>,
-    /// `&mut` to the current role assignments (Class-C / structural).
-    assignments: &'a mut HashMap<String, RoleAssignment>,
-    /// `&mut` to the member DID set (Class-C / structural).
-    members: &'a mut HashSet<String>,
-    /// `&mut` to the per-member derived capability sets (Class-C / structural —
-    /// REPLACED by a demotion, a downward-auth shrink the caller persists
-    /// fail-closed).
-    member_capabilities: &'a mut HashMap<String, HashSet<Capability>>,
-    /// `&mut` to the per-member capability SUSPENSION set — DOWNWARD-AUTH Class-S.
-    /// The GROW direction (`suspend_capabilities` / `suspend_all`) is exposed HERE
-    /// and ONLY here; the caller persists the GROW fail-closed.
-    suspended_capabilities: &'a mut HashMap<String, HashSet<Capability>>,
+    /// The protocol seam's disjoint references.
+    parts: ContextRoleClassCParts<'a>,
 }
 
-#[allow(
-    dead_code,
-    reason = "ADR-049 §9 / RED-CS3: consequence-only GROW role-view accessors; the GROW + demotion methods are the live consequence path, the structural mut accessors + reads back the consequence tests."
-)]
 impl<'a> ConsequenceRoleStateMut<'a> {
     /// Build from the cross-crate [`ContextRoleClassCParts`] destructure.
     const fn from_parts(parts: ContextRoleClassCParts<'a>) -> Self {
-        let ContextRoleClassCParts {
-            context_id,
-            creator_did,
-            ceiling,
-            role_definitions,
-            assignments,
-            members,
-            member_capabilities,
-            suspended_capabilities,
-        } = parts;
-        Self {
-            context_id,
-            creator_did,
-            ceiling,
-            role_definitions,
-            assignments,
-            members,
-            member_capabilities,
-            suspended_capabilities,
-        }
-    }
-
-    /// Reborrow into a shorter-lived consequence view over the same fields (used
-    /// by the split paths to hand an OWNED sub-view into a [`ConsequenceStateSplit`]
-    /// without giving up the parent borrow).
-    const fn reborrow(&mut self) -> ConsequenceRoleStateMut<'_> {
-        ConsequenceRoleStateMut {
-            context_id: self.context_id,
-            creator_did: self.creator_did,
-            ceiling: self.ceiling,
-            role_definitions: &mut *self.role_definitions,
-            assignments: &mut *self.assignments,
-            members: &mut *self.members,
-            member_capabilities: &mut *self.member_capabilities,
-            suspended_capabilities: &mut *self.suspended_capabilities,
-        }
-    }
-
-    /// READ-ONLY access to the immutable capability ceiling.
-    pub(crate) const fn ceiling(&self) -> &CapabilityCeiling {
-        self.ceiling
-    }
-
-    /// Whether `member_did` is currently a member (read).
-    pub(crate) fn contains_member(&self, member_did: &str) -> bool {
-        self.members.contains(member_did)
+        Self { parts }
     }
 
     /// DOWNWARD-AUTH GROW: suspend specific capabilities for a member (ADR-049 §9).
     ///
-    /// The `obligation` sink is a REQUIRED parameter, not a courtesy: arming the
-    /// fail-closed-persist obligation is part of the GROW's signature so it is
-    /// IMPOSSIBLE to apply this GROW without arming the owed persist. Whenever the
-    /// GROW actually mutates `suspended_capabilities` (a non-empty `capabilities`),
-    /// the sink is armed with a [`ClassSCommitToken`] via
-    /// [`ClassSCommitToken::note_downward_auth`] (idempotent — one owed persist per
-    /// cascade); an empty iterator is a no-op that leaves the sink untouched (the
-    /// hot path stays coalesced). The cell-holding caller discharges the populated
-    /// sink fail-closed after the view drops. There is NO separate hand-written
-    /// arming call to forget (GAP-A closed): the mutation and its obligation are one
-    /// operation.
+    /// The `obligation` sink is a REQUIRED parameter, so the GROW cannot be applied
+    /// without arming the owed fail-closed persist. The sink is armed with a
+    /// [`ClassSCommitToken`] via [`ClassSCommitToken::note_downward_auth`] whenever
+    /// a capability is actually added; an empty or fully redundant suspend leaves
+    /// it untouched. The cell-holding caller discharges the populated sink
+    /// fail-closed after the view drops.
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::MemberNotInContext`] when `member_did` is not a member of
+    /// the role state, so no restore refuses the stored suspension; nothing is
+    /// written and the sink stays untouched.
     pub fn suspend_capabilities(
         &mut self,
         member_did: &str,
         capabilities: impl IntoIterator<Item = Capability>,
         obligation: &mut Option<ClassSCommitToken>,
         context_id: &str,
-    ) {
-        let entry = self
-            .suspended_capabilities
-            .entry(member_did.to_owned())
-            .or_default();
-        let before = entry.len();
-        entry.extend(capabilities);
-        // Arm the fail-closed obligation IFF a capability was actually added — an
-        // empty / fully-redundant suspend is not a downward-auth transition and
-        // owes no fail-closed persist (the coalesced persist suffices). The token
-        // is minted against the AUTHORITATIVE `context_id` the cell-holding caller
-        // will commit against (the dispatch ctx), NOT the role state's own
-        // `context_id` (which may be unset on a test/seed state).
-        let did_grow = entry.len() != before;
+    ) -> Result<(), RoleError> {
+        let did_grow = self.parts.suspend(member_did, capabilities)?;
+        // The token is minted against the AUTHORITATIVE dispatch `context_id`,
+        // not the role state's own (possibly unset) one.
         ClassSCommitToken::note_downward_auth(obligation, did_grow, context_id);
+        Ok(())
     }
 
-    /// DOWNWARD-AUTH GROW: suspend ALL of a member's current capabilities (the H10
-    /// `SuspendAll` escalation / `SuspendAccess`).
+    /// DOWNWARD-AUTH GROW: block the member (the H10 `SuspendAll` escalation /
+    /// `SuspendAccess`), a deny-all marker the capability answer checks first,
+    /// so no later role change, signer-set change or ceiling raise lifts it
+    /// (`07-trust-validation-and-capabilities.md` §7.2.2).
     ///
-    /// As with [`Self::suspend_capabilities`], the `obligation` sink is a REQUIRED
-    /// parameter so arming the fail-closed-persist obligation cannot be forgotten
-    /// (GAP-A): the sink is armed via [`ClassSCommitToken::note_downward_auth`]
-    /// whenever the GROW actually inserts a suspension. The cell-holding caller
-    /// discharges the populated sink fail-closed after the view drops.
+    /// Always arms the fail-closed obligation, matching the dispatch's
+    /// `downward_auth: true` contract for `SuspendAccess` (over-persisting is the
+    /// safe direction).
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::MemberNotInContext`] when `member_did` is not a member of
+    /// the role state; nothing is written and the sink stays untouched.
     pub fn suspend_all(
         &mut self,
         member_did: &str,
         obligation: &mut Option<ClassSCommitToken>,
         context_id: &str,
-    ) {
-        if let Some(caps) = self.member_capabilities.get(member_did) {
-            let all_caps: HashSet<Capability> = caps.clone();
-            self.suspended_capabilities
-                .insert(member_did.to_owned(), all_caps);
-        }
-        // `suspend_all` is an explicit downward-auth SUSPEND-ACCESS / H10-escalation
-        // command, so it ALWAYS arms the fail-closed obligation — unconditionally,
-        // matching the dispatch's `downward_auth: true` contract for SuspendAccess.
-        // (Over-persisting when the member currently holds no capabilities is the
-        // safe direction; under-arming would be the §9 violation.) Minted against
-        // the authoritative dispatch `context_id` (see `suspend_capabilities`), not
-        // the role state's own (possibly unset) one.
+    ) -> Result<(), RoleError> {
+        self.parts.block(member_did)?;
         ClassSCommitToken::note_downward_auth(obligation, true, context_id);
+        Ok(())
     }
 
-    /// Demotion / system-level role assignment (a `member_capabilities`
-    /// REPLACEMENT — downward-auth on a demotion). Delegates to the protocol seam
-    /// over reborrows of this view's disjoint fields.
+    /// Demotion / system-level role assignment (downward-auth on a demotion),
+    /// through the protocol seam.
     ///
-    /// The `obligation` sink is a REQUIRED parameter (GAP-A): a consequence-path
-    /// `system_assign_role` is a demotion — a `member_capabilities` REPLACEMENT that
-    /// shrinks the member's effective authority — so it owes a fail-closed persist,
-    /// and arming that obligation is part of the signature so it cannot be
-    /// forgotten. On a successful assignment the sink is armed via
-    /// [`ClassSCommitToken::note_downward_auth`] (idempotent); a failed assignment
-    /// (member/role not found) mutates nothing and leaves the sink untouched. We do
-    /// NOT diff capability sets to distinguish demotion from promotion: arming
-    /// unconditionally on success is sound and simpler — over-persisting a promotion
-    /// is harmless (a coalesce-loss of a promotion is the safe upward direction).
+    /// The `obligation` sink is a REQUIRED parameter (GAP-A): on a successful
+    /// assignment it is armed via [`ClassSCommitToken::note_downward_auth`]; a
+    /// failed assignment mutates nothing and leaves the sink untouched. Arming on
+    /// every success, promotion included, over-persists harmlessly.
     ///
     /// # Errors
     ///
@@ -1845,46 +1496,10 @@ impl<'a> ConsequenceRoleStateMut<'a> {
         obligation: &mut Option<ClassSCommitToken>,
         context_id: &str,
     ) -> Result<Vec<UcanToken>, RoleError> {
-        let mut parts = ContextRoleClassCParts {
-            context_id: self.context_id,
-            creator_did: self.creator_did,
-            ceiling: self.ceiling,
-            role_definitions: &mut *self.role_definitions,
-            assignments: &mut *self.assignments,
-            members: &mut *self.members,
-            member_capabilities: &mut *self.member_capabilities,
-            suspended_capabilities: &mut *self.suspended_capabilities,
-        };
-        let result = parts.system_assign_role(member_did, role_name, clock);
-        // Arm the fail-closed obligation IFF the replacement actually landed,
-        // against the authoritative dispatch `context_id` (the cell-holding caller
-        // commits against it), not the role state's own (possibly unset) one.
+        let result = self.parts.system_assign_role(member_did, role_name, clock);
         ClassSCommitToken::note_downward_auth(obligation, result.is_ok(), context_id);
         result
     }
-
-    /// `&mut` to the role definitions map (Class-C / structural) — backs the
-    /// consequence-test role-table setup.
-    pub(crate) const fn role_definitions_mut(&mut self) -> &mut HashMap<String, RoleDefinition> {
-        self.role_definitions
-    }
-
-    /// `&mut` to the current role assignments (Class-C / structural).
-    pub(crate) const fn assignments_mut(&mut self) -> &mut HashMap<String, RoleAssignment> {
-        self.assignments
-    }
-
-    /// `&mut` to the member DID set (Class-C / structural).
-    pub(crate) const fn members_mut(&mut self) -> &mut HashSet<String> {
-        self.members
-    }
-
-    // NO raw `member_capabilities_mut()` accessor (ADR-049 §9, BLACK-1c): handing
-    // out a whole `&mut HashMap` to the per-member derived capability sets would let
-    // a caller SHRINK a member's `member_capabilities` (a downward-auth demotion)
-    // with no obligation sink, re-opening GAP-A on the consequence view. The only
-    // sanctioned `member_capabilities` REPLACEMENT is the obligation-coupled
-    // `system_assign_role` above (which arms the fail-closed persist on success).
 }
 
 /// RESTRICTED mutable view over the Class-C / structural mutation surface of a
@@ -3073,6 +2688,10 @@ impl ClassSCell {
     ) -> Result<T, ContextError> {
         let class_s_snap = self.state.class_s.snapshot();
         let gov_snap = self.state.governance.class_s.snapshot();
+        // The signer set lives in the role state (ADR-031 §6), so the
+        // threshold actions this combinator serves restore it with the
+        // governance sub-struct.
+        let signers_snap = self.state.role_state.snapshot_signers();
         let value = f(ClassSMut::new(&mut self.state))?;
         match persist_state_fail_closed(&self.state, deps, context_id).await {
             Ok(()) => {
@@ -3083,6 +2702,7 @@ impl ClassSCell {
             }
             Err(persist_err) => {
                 self.restore_class_s(class_s_snap, gov_snap, deps);
+                self.state.role_state.restore_signers(signers_snap);
                 Err(persist_err)
             }
         }
@@ -3686,7 +3306,7 @@ impl ClassSCommitToken {
     /// *sink* (owned at the cell boundary) rather than the bare `bool` they used
     /// to: when `scp_runtime_governance::logic::enforce_triggered_consequences`
     /// applies a downward-auth GROW (a `suspended_capabilities` suspension or an
-    /// `AssignRole` `member_capabilities` demotion), the site populates the sink
+    /// `AssignRole` role-assignment demotion), the site populates the sink
     /// with a token via this constructor (idempotently — multiple GROWs in one
     /// cascade reuse the single owed persist), and the cell-holding caller
     /// [`commit`](Self::commit)s it AFTER the borrowing view drops. The
@@ -4142,9 +3762,9 @@ mod tests {
     // guarantees, still witnessed by the `!DerefMut` assertions above):
     //
     //   (i)  NO external `&mut` to the downward-auth maps. `ClassSCell` has no
-    //        `DerefMut` (asserted above) and the Class-S fields
-    //        (`suspended_capabilities`, `member_capabilities`) are PRIVATE to their
-    //        defining modules. No code outside this crate's view layer can name or
+    //        `DerefMut` (asserted above) and the Class-S field
+    //        `suspended_capabilities` is PRIVATE to its defining module, as are
+    //        the role and signer-grant maps. No code outside this crate's view layer can name or
     //        reach a `&mut` to them. `SharedClassS` (the best-effort view's Class-S
     //        reach) is `!DerefMut` (asserted above) and holds only a `&` — no `&mut`
     //        path exists through the best-effort view at all.
@@ -4168,8 +3788,8 @@ mod tests {
     //
     //   (iv) The RESIDUAL the type system does NOT prevent: a maintainer EDITING the
     //        best-effort `RoleStateClassCMut` impl in THIS file to add a new
-    //        `&mut self` method that inserts into its private `suspended_capabilities`
-    //        / `member_capabilities` `&mut`. That is an in-file-insider action in the
+    //        `&mut self` method that inserts into the seam's
+    //        `suspended_capabilities` `&mut`. That is an in-file-insider action in the
     //        SAME threat class as editing any enforcement file (the private field is
     //        the real barrier — only in-module code can name it), and is NOT defended
     //        by a compile-witness (the deleted witnesses did not defend it either —

@@ -55,9 +55,12 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::ContextError;
 use super::outlets::OutletId;
 use super::outlets::interface::OutletInterface;
-use super::params::{Capability, ContextParams, OutletRegistration, PseudonymRotationPolicy};
+use super::params::{
+    Capability, ContextParams, GovernanceModel, OutletRegistration, PseudonymRotationPolicy,
+};
 use crate::economy::antispam::HardRateLimitConfig;
 use crate::economy::types::{Amount, EconomicPolicy};
 use scp_did::{DID, SigningKeyId};
@@ -937,6 +940,89 @@ pub enum GovernanceAction {
 }
 
 impl GovernanceAction {
+    /// The model table (ADR-031 §6 amendment): refuses this action when the
+    /// context's governance `model` is not one the action is valid under.
+    /// `AddSigner`, `RemoveSigner`, `ModifyThreshold` and
+    /// `ReconfigureGovernance` change the signer set or the threshold, which
+    /// only a `Threshold` model keeps; every other action is valid under every
+    /// model. The `match` has no wildcard arm, so a new variant does not
+    /// compile until it is given a row.
+    ///
+    /// Under `Threshold` a `ModifyCeiling` must keep `governance:vote` in the
+    /// ceiling, as context creation requires: a signer votes only while it
+    /// holds `GovernanceVote`, so a ceiling without it leaves no signer able
+    /// to vote and the context could never govern again (ADR-031 §6).
+    ///
+    /// # Errors
+    ///
+    /// [`ContextError::GovernanceModelForbidsAction`] naming the action and
+    /// the model, or [`ContextError::CeilingExcludesSignerCapability`] for a
+    /// `Threshold` `ModifyCeiling` whose ceiling lacks `governance:vote`.
+    pub fn check_model(&self, model: &GovernanceModel) -> Result<(), ContextError> {
+        let threshold_only = match self {
+            Self::AddSigner { .. }
+            | Self::RemoveSigner { .. }
+            | Self::ModifyThreshold { .. }
+            | Self::ReconfigureGovernance { .. } => true,
+            Self::AddMember { .. }
+            | Self::RemoveMember { .. }
+            | Self::ChangeRole { .. }
+            | Self::RegisterOutlet { .. }
+            | Self::RemoveOutlet { .. }
+            | Self::ModifyCeiling { .. }
+            | Self::CloseContext { .. }
+            | Self::ExtendTtl { .. }
+            | Self::TransferAdmin { .. }
+            | Self::CreateChildContext { .. }
+            | Self::SuspendCapability { .. }
+            | Self::SuspendAccess { .. }
+            | Self::RevokeAccess { .. }
+            | Self::RestoreAccess { .. }
+            | Self::ModifyPruningPolicy { .. }
+            | Self::EstablishOutletInterface { .. }
+            | Self::ResetMember { .. }
+            | Self::ResolveConflict { .. }
+            | Self::PromoteContext
+            | Self::RotateContentKeys { .. }
+            | Self::SetEconomicPolicy { .. }
+            | Self::ApproveSpend { .. }
+            | Self::LockEconomicPolicy
+            | Self::ProposeContextMigration { .. }
+            | Self::CancelContextMigration
+            | Self::ModifyHardRateLimit { .. }
+            | Self::ModifyCapabilityRequirements { .. }
+            | Self::ModifyPseudonymRotationPolicy { .. } => false,
+        };
+        let model_name = match model {
+            GovernanceModel::Threshold { .. } => {
+                // A Threshold context always holds signers, so the ceiling
+                // it would move to must meet the signer-ceiling rule.
+                return match self {
+                    Self::ModifyCeiling { new_ceiling } => {
+                        crate::context::roles::ContextRoleState::check_signer_ceiling(
+                            true,
+                            &crate::context::roles::CapabilityCeiling::new(
+                                new_ceiling.iter().cloned(),
+                            ),
+                        )
+                    }
+                    _ => Ok(()),
+                };
+            }
+            GovernanceModel::SingleAdmin => "SingleAdmin",
+            GovernanceModel::Majority { .. } => "Majority",
+            GovernanceModel::Unanimity { .. } => "Unanimity",
+        };
+        if threshold_only {
+            Err(ContextError::GovernanceModelForbidsAction {
+                action: self.variant_name(),
+                model: model_name,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
     /// Returns the variant name as a static string for logging and event summaries.
     #[must_use]
     pub const fn variant_name(&self) -> &'static str {
@@ -1446,11 +1532,11 @@ pub fn executed_payload_fixture(
         (did.as_ref() == EXECUTED_PAYLOAD_FIXTURE_ADMIN && kid == SigningKeyId::Active)
             .then_some(verifying_key)
     });
-    let mut engine = SingleAdminEngine::new(admin.clone(), resolver);
+    let mut engine = SingleAdminEngine::new(resolver);
     let context = GovernanceContext {
         context_id: "ctx-executed-payload-fixture".to_owned(),
+        quorum: GovernanceRoster::single_admin(admin.clone()),
         members: vec![(admin.clone(), "admin".to_owned())],
-        admin_dids: vec![admin.clone()],
         current_epoch: Some(0),
         now: 1_700_000_000,
     };
@@ -1521,14 +1607,104 @@ pub enum GovernanceModelConfig {
 pub struct GovernanceContext {
     /// The context identifier.
     pub context_id: ContextId,
+    /// The admin a `SingleAdmin` engine decides with, and the signer set and
+    /// threshold a `Threshold` engine decides with, built from the role state
+    /// on every call.
+    pub quorum: GovernanceRoster,
     /// Current members and their role names.
     pub members: Vec<(DID, String)>,
-    /// DIDs currently holding admin authority.
-    pub admin_dids: Vec<DID>,
     /// Current MLS epoch, if applicable.
     pub current_epoch: Option<u64>,
     /// Current unix timestamp (seconds).
     pub now: u64,
+}
+
+// ---------------------------------------------------------------------------
+// GovernanceRoster
+// ---------------------------------------------------------------------------
+
+/// The admin of a `SingleAdmin` model and the signer set and threshold of a
+/// `Threshold` model, as a governance engine reads them (ADR-031 §2, §4b, §6).
+///
+/// The context's role state holds the one stored admin and signer set, and
+/// the runtime stores the one threshold; `ContextRoleState::governance_roster`
+/// builds this value from them for each call, so no engine keeps a copy that a
+/// `TransferAdmin`, a signer change or a threshold change could leave stale.
+/// Under every model but `Threshold` both signer lists are empty and the
+/// threshold is zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GovernanceRoster {
+    /// The context's admin, member or not: the `admin_did` of a `SingleAdmin`
+    /// governance policy. `None` only in a test roster that names none.
+    pub admin: Option<DID>,
+    /// Whether the admin is a member. A `SingleAdmin` admin proposes and acts
+    /// only while it is one.
+    pub admin_is_member: bool,
+    /// Every DID in the signer set, member or not, in sorted order. A departed
+    /// member stays in the signer set (spec 05 §5.13.3, "Governance policy").
+    pub signers: Vec<DID>,
+    /// The signers that hold `GovernanceVote` (a member whose vote no
+    /// suspension, block or ceiling denies), in sorted order: the only DIDs
+    /// whose proposal, vote, withdrawal or checkpoint cosignature counts
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1).
+    pub voting: Vec<DID>,
+    /// Approvals required. A zero threshold approves nothing.
+    pub threshold: u32,
+}
+
+impl GovernanceRoster {
+    /// Whether `did` is a signer whose vote counts.
+    #[must_use]
+    pub fn can_sign(&self, did: &DID) -> bool {
+        self.voting.contains(did)
+    }
+
+    /// Whether `did` is the admin and a member, the only identity a
+    /// `SingleAdmin` engine lets act.
+    #[must_use]
+    pub fn admin_acts(&self, did: &DID) -> bool {
+        self.admin_is_member && self.admin.as_ref() == Some(did)
+    }
+
+    /// A quorum whose every signer votes, for a test fixture. Compiled only
+    /// under `test` or the `testing` feature; production builds the roster
+    /// from the role state (`ContextRoleState::governance_roster`).
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn all_members(signers: &[DID], threshold: u32) -> Self {
+        let mut signers = signers.to_vec();
+        signers.sort();
+        signers.dedup();
+        Self {
+            voting: signers.clone(),
+            signers,
+            threshold,
+            ..Self::default()
+        }
+    }
+
+    /// A roster naming `admin`, a member, for a `SingleAdmin` test fixture.
+    /// Compiled only under `test` or the `testing` feature.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn single_admin(admin: DID) -> Self {
+        Self {
+            admin: Some(admin),
+            admin_is_member: true,
+            ..Self::default()
+        }
+    }
+}
+
+impl GovernanceContext {
+    /// This context with `quorum`, for a test fixture. Compiled only under
+    /// `test` or the `testing` feature.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn with_quorum(mut self, quorum: GovernanceRoster) -> Self {
+        self.quorum = quorum;
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1818,7 +1994,11 @@ pub trait GovernanceEngine: Send + Sync {
     ///
     /// Returns the error `precheck_propose` would return for this proposer:
     /// `NotAdmin` in single-admin mode, `NotEligible` in the voting modes.
-    fn check_proposer(&self, proposer: &DID) -> Result<(), GovernanceError>;
+    fn check_proposer(
+        &self,
+        proposer: &DID,
+        context: &GovernanceContext,
+    ) -> Result<(), GovernanceError>;
 
     /// Run the vote guards for `voter`'s `vote`, and say what the voter signs.
     ///
@@ -1939,8 +2119,12 @@ pub trait GovernanceEngine: Send + Sync {
     /// first record (ADR-049 Decision 9).
     fn boxed_clone(&self) -> Box<dyn GovernanceEngine>;
 
-    /// Return the governance model configuration for metadata publication.
-    fn model_config(&self) -> GovernanceModelConfig;
+    /// Return the governance model configuration for metadata publication
+    /// and the snapshot. A `SingleAdmin` engine takes its admin, and a
+    /// `Threshold` engine its signers and threshold, from `quorum`, which
+    /// neither stores; `None` only when `quorum` names no admin under
+    /// `SingleAdmin`, which a roster built from role state never does.
+    fn model_config(&self, quorum: &GovernanceRoster) -> Option<GovernanceModelConfig>;
 
     /// Return the set of DIDs eligible to vote on proposals in this model.
     fn eligible_voters(&self, context: &GovernanceContext) -> Vec<DID>;
@@ -2000,6 +2184,17 @@ pub trait GovernanceEngine: Send + Sync {
         reason: String,
     ) -> Result<Vec<GovernanceEvent>, GovernanceError>;
 
+    /// Drop every vote `voter` cast on a pending proposal, without resolving
+    /// any (`RemoveSigner`, `RemoveInactiveSigner`). The next vote, withdrawal
+    /// or timeout tick resolves against the quorum in effect.
+    ///
+    /// # Default implementation
+    ///
+    /// Does nothing, for an engine with no signer set to remove from.
+    fn discard_votes_of(&mut self, voter: &DID) {
+        let _ = voter;
+    }
+
     /// Get checkpoint cosignature requirements for this governance model (ADR-031 §9).
     ///
     /// Returns the set of DIDs that must cosign checkpoints and the minimum
@@ -2012,10 +2207,10 @@ pub trait GovernanceEngine: Send + Sync {
     /// - `minimum_count`: Minimum cosignatures needed for `FullyAttested` status
     ///
     /// For `SingleAdmin`: returns `(vec![], 0)` (no cosignatures required)
-    /// For Threshold: returns `(signers, threshold)`
+    /// For Threshold: returns `quorum`'s `(voting, threshold)`
     /// For Majority: returns `(eligible_voters, ceil(voters * 0.5) + 1)`
     /// For Unanimity: returns `(eligible_voters, eligible_voters.len())`
-    fn checkpoint_cosignature_requirements(&self) -> (Vec<DID>, usize);
+    fn checkpoint_cosignature_requirements(&self, quorum: &GovernanceRoster) -> (Vec<DID>, usize);
 
     /// Validate a checkpoint cosignature collection (ADR-031 §9).
     ///
@@ -2024,6 +2219,7 @@ pub trait GovernanceEngine: Send + Sync {
     ///
     /// # Parameters
     ///
+    /// - `quorum`: The signer set and threshold in effect (`Threshold` only)
     /// - `cosignatures`: Collected cosignatures for the checkpoint
     /// - `checkpoint_hash`: The checkpoint hash that was signed
     ///
@@ -2038,6 +2234,7 @@ pub trait GovernanceEngine: Send + Sync {
     /// Returns `GovernanceError` if signature verification fails or invalid signers.
     fn validate_checkpoint_cosignatures(
         &self,
+        quorum: &GovernanceRoster,
         cosignatures: &[CosignedCheckpoint],
         checkpoint_hash: &[u8; 32],
     ) -> Result<CheckpointAttestationStatus, GovernanceError>;
@@ -2145,8 +2342,6 @@ impl<E: GovernanceEngine + ?Sized> GovernanceEngineRawKey for E {}
 /// governance is immediate and serialized through one DID.
 #[derive(Clone)]
 pub struct SingleAdminEngine {
-    /// The admin DID.
-    admin_did: DID,
     /// Active and resolved proposals, keyed by proposal ID.
     proposals: HashMap<ProposalId, GovernanceProposal>,
     /// Resolves voter DIDs to their Ed25519 verifying keys for signature
@@ -2157,30 +2352,17 @@ pub struct SingleAdminEngine {
 impl SingleAdminEngine {
     /// Creates a new single-admin governance engine.
     ///
-    /// The provided DID is the sole governance authority. The `key_resolver`
-    /// maps DIDs to Ed25519 verifying keys for vote signature verification.
+    /// The engine stores no admin: every call reads it from the
+    /// [`GovernanceRoster`] in its [`GovernanceContext`], which the runtime
+    /// builds from the role state (ADR-031 §6), so a `TransferAdmin` takes
+    /// effect at the next call. The `key_resolver` maps DIDs to Ed25519
+    /// verifying keys for vote signature verification.
     #[must_use]
-    pub fn new(admin_did: DID, key_resolver: KeyResolver) -> Self {
+    pub fn new(key_resolver: KeyResolver) -> Self {
         Self {
-            admin_did,
             proposals: HashMap::new(),
             key_resolver,
         }
-    }
-
-    /// Returns a reference to the admin DID.
-    #[must_use]
-    pub const fn admin_did(&self) -> &DID {
-        &self.admin_did
-    }
-
-    /// Transfer admin authority to a new DID.
-    ///
-    /// This is called by the `ContextManager` after a `TransferAdmin` proposal
-    /// is approved. It does not go through the proposal lifecycle -- the
-    /// transfer IS the result of an approved proposal.
-    pub fn transfer_admin(&mut self, new_admin: DID) {
-        self.admin_did = new_admin;
     }
 
     /// The vote guards: the proposal exists (`ProposalNotFound`), then only
@@ -2189,6 +2371,7 @@ impl SingleAdminEngine {
         &self,
         proposal_id: &ProposalId,
         voter: &DID,
+        context: &GovernanceContext,
     ) -> Result<ProposalStatus, GovernanceError> {
         let proposal =
             self.proposals
@@ -2196,7 +2379,7 @@ impl SingleAdminEngine {
                 .ok_or_else(|| GovernanceError::ProposalNotFound {
                     id: hex::encode(proposal_id),
                 })?;
-        if *voter != self.admin_did {
+        if !context.quorum.admin_acts(voter) {
             return Err(GovernanceError::NotEligible(
                 "only the admin can act in single-admin governance".to_owned(),
             ));
@@ -2211,8 +2394,9 @@ impl SingleAdminEngine {
         &self,
         proposal_id: &ProposalId,
         voter: &DID,
+        context: &GovernanceContext,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
-        self.guard_vote(proposal_id, voter)?;
+        self.guard_vote(proposal_id, voter, context)?;
         Err(GovernanceError::OperationNotSupported(
             "single-admin governance records no signed votes; proposing resolved the proposal"
                 .to_owned(),
@@ -2227,7 +2411,7 @@ impl GovernanceEngine for SingleAdminEngine {
         action: &GovernanceAction,
         context: &GovernanceContext,
     ) -> Result<ProposeIntent, GovernanceError> {
-        self.check_proposer(proposer)?;
+        self.check_proposer(proposer, context)?;
         let proposal_id = proposal_id_for(proposer, action, context)?;
         if self.proposals.contains_key(&proposal_id) {
             return Err(GovernanceError::DuplicateProposal(hex::encode(proposal_id)));
@@ -2308,9 +2492,13 @@ impl GovernanceEngine for SingleAdminEngine {
         Ok((proposal, events))
     }
 
-    fn check_proposer(&self, proposer: &DID) -> Result<(), GovernanceError> {
-        // Only the admin can propose in single-admin mode.
-        if *proposer == self.admin_did {
+    fn check_proposer(
+        &self,
+        proposer: &DID,
+        context: &GovernanceContext,
+    ) -> Result<(), GovernanceError> {
+        // Only the admin, while a member, can propose in single-admin mode.
+        if context.quorum.admin_acts(proposer) {
             Ok(())
         } else {
             Err(GovernanceError::NotAdmin)
@@ -2322,44 +2510,55 @@ impl GovernanceEngine for SingleAdminEngine {
         proposal_id: &ProposalId,
         voter: &DID,
         _vote: &VoteType,
-        _context: &GovernanceContext,
+        context: &GovernanceContext,
     ) -> Result<VoteIntent, GovernanceError> {
         // Proposing already resolved the proposal; a vote changes nothing and
         // signs nothing.
-        Ok(VoteIntent::NoOp(self.guard_vote(proposal_id, voter)?))
+        Ok(VoteIntent::NoOp(self.guard_vote(
+            proposal_id,
+            voter,
+            context,
+        )?))
     }
 
     fn approve_signed(
         &mut self,
         proposal_id: &ProposalId,
         voter: &DID,
-        _context: &GovernanceContext,
+        context: &GovernanceContext,
         _vote: SignedVote,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
-        self.refuse_signed_vote(proposal_id, voter)
+        self.refuse_signed_vote(proposal_id, voter, context)
     }
 
     fn reject_signed(
         &mut self,
         proposal_id: &ProposalId,
         voter: &DID,
-        _context: &GovernanceContext,
+        context: &GovernanceContext,
         _vote: SignedVote,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
-        self.refuse_signed_vote(proposal_id, voter)
+        self.refuse_signed_vote(proposal_id, voter, context)
     }
     fn boxed_clone(&self) -> Box<dyn GovernanceEngine> {
         Box::new(self.clone())
     }
 
-    fn model_config(&self) -> GovernanceModelConfig {
-        GovernanceModelConfig::SingleAdmin {
-            admin_did: self.admin_did.clone(),
-        }
+    fn model_config(&self, quorum: &GovernanceRoster) -> Option<GovernanceModelConfig> {
+        quorum
+            .admin
+            .clone()
+            .map(|admin_did| GovernanceModelConfig::SingleAdmin { admin_did })
     }
 
-    fn eligible_voters(&self, _context: &GovernanceContext) -> Vec<DID> {
-        vec![self.admin_did.clone()]
+    fn eligible_voters(&self, context: &GovernanceContext) -> Vec<DID> {
+        context
+            .quorum
+            .admin
+            .iter()
+            .filter(|admin| context.quorum.admin_acts(admin))
+            .cloned()
+            .collect()
     }
 
     fn get_proposal(&self, proposal_id: &ProposalId) -> Option<&GovernanceProposal> {
@@ -2402,13 +2601,14 @@ impl GovernanceEngine for SingleAdminEngine {
         }])
     }
 
-    fn checkpoint_cosignature_requirements(&self) -> (Vec<DID>, usize) {
+    fn checkpoint_cosignature_requirements(&self, _quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
         // SingleAdmin: admin signature only, no cosignatures required (ADR-031 §9)
         (Vec::new(), 0)
     }
 
     fn validate_checkpoint_cosignatures(
         &self,
+        _quorum: &GovernanceRoster,
         cosignatures: &[CosignedCheckpoint],
         _checkpoint_hash: &[u8; 32],
     ) -> Result<CheckpointAttestationStatus, GovernanceError> {
@@ -2632,13 +2832,13 @@ mod tests {
 
     fn test_context(admin: &DID) -> GovernanceContext {
         GovernanceContext {
+            quorum: crate::context::governance::GovernanceRoster::single_admin(admin.clone()),
             context_id: "ctx-test-001".to_owned(),
             members: vec![
                 (admin.clone(), "admin".to_owned()),
                 (bob(), "member".to_owned()),
                 (carol(), "member".to_owned()),
             ],
-            admin_dids: vec![admin.clone()],
             current_epoch: Some(1),
             now: 1_700_000_000,
         }
@@ -3011,7 +3211,7 @@ mod tests {
     #[test]
     fn single_admin_propose_auto_approves() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::AddMember {
@@ -3056,7 +3256,7 @@ mod tests {
     #[test]
     fn single_admin_non_admin_cannot_propose() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::AddMember {
@@ -3076,7 +3276,7 @@ mod tests {
     #[test]
     fn single_admin_approve_is_noop_for_admin() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
@@ -3099,7 +3299,7 @@ mod tests {
     #[test]
     fn single_admin_reject_is_noop_for_admin() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
@@ -3121,7 +3321,7 @@ mod tests {
     #[test]
     fn single_admin_non_admin_cannot_approve() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
@@ -3144,7 +3344,7 @@ mod tests {
     #[test]
     fn single_admin_non_admin_cannot_reject() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
@@ -3167,7 +3367,7 @@ mod tests {
     #[test]
     fn single_admin_approve_unknown_proposal() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
         let fake_id = [0u8; 32];
 
@@ -3182,7 +3382,7 @@ mod tests {
     #[test]
     fn single_admin_reject_unknown_proposal() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
         let fake_id = [0u8; 32];
 
@@ -3201,13 +3401,14 @@ mod tests {
     #[test]
     fn single_admin_model_config() {
         let admin = alice();
-        let engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let engine = SingleAdminEngine::new(mock_resolver());
 
-        let config = engine.model_config();
+        let config = engine.model_config(&GovernanceRoster::single_admin(admin.clone()));
         assert_eq!(
             config,
-            GovernanceModelConfig::SingleAdmin { admin_did: admin }
+            Some(GovernanceModelConfig::SingleAdmin { admin_did: admin })
         );
+        assert_eq!(engine.model_config(&GovernanceRoster::default()), None);
     }
 
     // -----------------------------------------------------------------------
@@ -3217,7 +3418,7 @@ mod tests {
     #[test]
     fn single_admin_eligible_voters() {
         let admin = alice();
-        let engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let voters = engine.eligible_voters(&ctx);
@@ -3231,7 +3432,7 @@ mod tests {
     #[test]
     fn single_admin_get_proposal() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::AddMember {
@@ -3249,8 +3450,7 @@ mod tests {
 
     #[test]
     fn single_admin_get_proposal_not_found() {
-        let admin = alice();
-        let engine = SingleAdminEngine::new(admin, mock_resolver());
+        let engine = SingleAdminEngine::new(mock_resolver());
         let fake_id = [0u8; 32];
         assert!(engine.get_proposal(&fake_id).is_none());
     }
@@ -3259,38 +3459,46 @@ mod tests {
     // SingleAdminEngine: admin transfer
     // -----------------------------------------------------------------------
 
+    /// The engine stores no admin: it acts on the admin the roster names, so
+    /// a `TransferAdmin` applied to the role state moves the authority at the
+    /// next call, and an admin that is no longer a member cannot act.
     #[test]
-    fn single_admin_transfer_admin() {
+    fn single_admin_reads_the_admin_from_the_roster() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
-        // Propose transfer.
         let action = GovernanceAction::TransferAdmin { new_admin: bob() };
         let (proposal, _) = engine
             .propose(&admin, action, &ctx, &test_signing_key())
             .expect("propose");
         assert_eq!(proposal.status, ProposalStatus::Approved);
 
-        // Execute the transfer.
-        engine.transfer_admin(bob());
-
-        // New admin should be Bob.
-        assert_eq!(engine.admin_did(), &bob());
+        // The role state now names Bob.
+        let after = test_context(&admin).with_quorum(GovernanceRoster::single_admin(bob()));
         assert_eq!(
-            engine.model_config(),
-            GovernanceModelConfig::SingleAdmin { admin_did: bob() }
+            engine.model_config(&after.quorum),
+            Some(GovernanceModelConfig::SingleAdmin { admin_did: bob() })
+        );
+        let action = GovernanceAction::CloseContext { reason: None };
+        let result = engine.propose(&admin, action, &after, &test_signing_key());
+        assert!(matches!(result.unwrap_err(), GovernanceError::NotAdmin));
+        let action = GovernanceAction::CloseContext { reason: None };
+        assert!(
+            engine
+                .propose(&bob(), action, &after, &test_signing_key_2())
+                .is_ok()
         );
 
-        // Alice can no longer propose.
-        let action = GovernanceAction::CloseContext { reason: None };
-        let result = engine.propose(&admin, action, &ctx, &test_signing_key());
+        // An admin that is not a member neither proposes nor votes.
+        let departed = test_context(&admin).with_quorum(GovernanceRoster {
+            admin_is_member: false,
+            ..GovernanceRoster::single_admin(admin.clone())
+        });
+        let action = GovernanceAction::RotateContentKeys { reason: None };
+        let result = engine.propose(&admin, action, &departed, &test_signing_key());
         assert!(matches!(result.unwrap_err(), GovernanceError::NotAdmin));
-
-        // Bob can propose.
-        let action = GovernanceAction::CloseContext { reason: None };
-        let result = engine.propose(&bob(), action, &ctx, &test_signing_key_2());
-        assert!(result.is_ok());
+        assert!(engine.eligible_voters(&departed).is_empty());
     }
 
     // -----------------------------------------------------------------------
@@ -3300,20 +3508,20 @@ mod tests {
     #[test]
     fn single_admin_distinct_proposal_ids() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
 
         let ctx1 = GovernanceContext {
+            quorum: crate::context::governance::GovernanceRoster::single_admin(admin.clone()),
             context_id: "ctx-1".to_owned(),
             members: vec![(admin.clone(), "admin".to_owned())],
-            admin_dids: vec![admin.clone()],
             current_epoch: Some(1),
             now: 1_000,
         };
 
         let ctx2 = GovernanceContext {
+            quorum: crate::context::governance::GovernanceRoster::single_admin(admin.clone()),
             context_id: "ctx-1".to_owned(),
             members: vec![(admin.clone(), "admin".to_owned())],
-            admin_dids: vec![admin.clone()],
             current_epoch: Some(1),
             now: 1_001, // Different timestamp.
         };
@@ -3339,7 +3547,7 @@ mod tests {
     #[test]
     fn single_admin_propose_all_action_variants() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let actions: Vec<GovernanceAction> = vec![
@@ -3437,8 +3645,7 @@ mod tests {
     #[test]
     fn governance_engine_is_object_safe() {
         fn assert_object_safe(_: &dyn GovernanceEngine) {}
-        let admin = alice();
-        let engine = SingleAdminEngine::new(admin, mock_resolver());
+        let engine = SingleAdminEngine::new(mock_resolver());
         assert_object_safe(&engine);
     }
 
@@ -3459,7 +3666,7 @@ mod tests {
     #[test]
     fn proposal_lifecycle_state_machine_single_admin() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         // 1. Propose -> immediately Approved (state: Pending -> Approved).
@@ -3594,7 +3801,7 @@ mod tests {
     #[test]
     fn governance_events_are_serializable_for_merkle_log() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::ChangeRole {
@@ -3624,7 +3831,7 @@ mod tests {
     #[test]
     fn governance_proposal_serialization_roundtrip() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::AddMember {
@@ -3856,7 +4063,7 @@ mod tests {
         let sk = test_signing_key();
         let vk = sk.verifying_key();
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
@@ -3879,7 +4086,7 @@ mod tests {
         let sk = test_signing_key();
         let vk = sk.verifying_key();
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
@@ -3894,7 +4101,7 @@ mod tests {
     fn verify_proposal_votes_rejects_tampered_signature() {
         let sk = test_signing_key();
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
@@ -3918,7 +4125,7 @@ mod tests {
     fn verify_proposal_votes_rejects_unknown_voter_key() {
         let sk = test_signing_key();
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
@@ -3939,7 +4146,7 @@ mod tests {
         let sk = test_signing_key();
         let wrong_vk = test_signing_key_2().verifying_key();
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
@@ -3960,7 +4167,7 @@ mod tests {
         let sk = test_signing_key();
         let vk = sk.verifying_key();
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
@@ -4013,7 +4220,7 @@ mod tests {
     #[test]
     fn single_admin_set_economic_policy() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
         let sk = test_signing_key();
 
@@ -4029,7 +4236,7 @@ mod tests {
     #[test]
     fn single_admin_approve_spend() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
         let sk = test_signing_key();
 
@@ -4047,7 +4254,7 @@ mod tests {
     #[test]
     fn single_admin_lock_economic_policy() {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
         let sk = test_signing_key();
 
@@ -4060,32 +4267,34 @@ mod tests {
 
     #[test]
     fn single_admin_checkpoint_cosignature_requirements() {
-        let admin = alice();
-        let engine = SingleAdminEngine::new(admin, mock_resolver());
+        let engine = SingleAdminEngine::new(mock_resolver());
 
-        let (required_signers, minimum_count) = engine.checkpoint_cosignature_requirements();
+        let (required_signers, minimum_count) =
+            engine.checkpoint_cosignature_requirements(&GovernanceRoster::default());
         assert_eq!(required_signers.len(), 0);
         assert_eq!(minimum_count, 0);
     }
 
     #[test]
     fn single_admin_checkpoint_empty_cosignatures() {
-        let admin = alice();
-        let engine = SingleAdminEngine::new(admin, mock_resolver());
+        let engine = SingleAdminEngine::new(mock_resolver());
 
         let checkpoint_hash = [0u8; 32];
         let cosignatures = vec![];
 
         let status = engine
-            .validate_checkpoint_cosignatures(&cosignatures, &checkpoint_hash)
+            .validate_checkpoint_cosignatures(
+                &GovernanceRoster::default(),
+                &cosignatures,
+                &checkpoint_hash,
+            )
             .unwrap();
         assert_eq!(status, CheckpointAttestationStatus::FullyAttested);
     }
 
     #[test]
     fn single_admin_checkpoint_rejects_cosignatures() {
-        let admin = alice();
-        let engine = SingleAdminEngine::new(admin, mock_resolver());
+        let engine = SingleAdminEngine::new(mock_resolver());
 
         let checkpoint_hash = [0u8; 32];
         let cosignatures = vec![CosignedCheckpoint {
@@ -4093,7 +4302,11 @@ mod tests {
             signature: vec![0u8; 64],
         }];
 
-        let result = engine.validate_checkpoint_cosignatures(&cosignatures, &checkpoint_hash);
+        let result = engine.validate_checkpoint_cosignatures(
+            &GovernanceRoster::default(),
+            &cosignatures,
+            &checkpoint_hash,
+        );
         assert!(result.is_err());
         match result.unwrap_err() {
             GovernanceError::NotEligible(msg) => {
@@ -4107,10 +4320,11 @@ mod tests {
     fn threshold_checkpoint_cosignature_requirements() {
         let signers = vec![alice(), bob(), charlie()];
         let threshold = 2;
-        let engine =
-            ThresholdEngine::new(signers.clone(), threshold, 86_400, mock_resolver()).unwrap();
+        let engine = ThresholdEngine::new(86_400, mock_resolver()).unwrap();
 
-        let (required_signers, minimum_count) = engine.checkpoint_cosignature_requirements();
+        let (required_signers, minimum_count) = engine.checkpoint_cosignature_requirements(
+            &GovernanceRoster::all_members(&signers, threshold),
+        );
         assert_eq!(required_signers, signers);
         assert_eq!(minimum_count, 2);
     }
@@ -4119,7 +4333,7 @@ mod tests {
     fn threshold_checkpoint_fully_attested() {
         let signers = vec![alice(), bob(), charlie()];
         let threshold = 2;
-        let engine = ThresholdEngine::new(signers, threshold, 86_400, mock_resolver()).unwrap();
+        let engine = ThresholdEngine::new(86_400, mock_resolver()).unwrap();
 
         let checkpoint_hash = [1u8; 32];
         let cosignatures = vec![
@@ -4134,7 +4348,11 @@ mod tests {
         ];
 
         let status = engine
-            .validate_checkpoint_cosignatures(&cosignatures, &checkpoint_hash)
+            .validate_checkpoint_cosignatures(
+                &GovernanceRoster::all_members(&signers, threshold),
+                &cosignatures,
+                &checkpoint_hash,
+            )
             .unwrap();
         assert_eq!(status, CheckpointAttestationStatus::FullyAttested);
     }
@@ -4143,7 +4361,7 @@ mod tests {
     fn threshold_checkpoint_partially_attested() {
         let signers = vec![alice(), bob(), charlie()];
         let threshold = 2;
-        let engine = ThresholdEngine::new(signers, threshold, 86_400, mock_resolver()).unwrap();
+        let engine = ThresholdEngine::new(86_400, mock_resolver()).unwrap();
 
         let checkpoint_hash = [1u8; 32];
         let cosignatures = vec![CosignedCheckpoint {
@@ -4152,7 +4370,11 @@ mod tests {
         }];
 
         let status = engine
-            .validate_checkpoint_cosignatures(&cosignatures, &checkpoint_hash)
+            .validate_checkpoint_cosignatures(
+                &GovernanceRoster::all_members(&signers, threshold),
+                &cosignatures,
+                &checkpoint_hash,
+            )
             .unwrap();
         assert_eq!(status, CheckpointAttestationStatus::PartiallyAttested);
     }
@@ -4163,7 +4385,8 @@ mod tests {
         let engine =
             MajorityVoteEngine::new(voters.clone(), 86_400, 5000, mock_resolver()).unwrap();
 
-        let (required_signers, minimum_count) = engine.checkpoint_cosignature_requirements();
+        let (required_signers, minimum_count) =
+            engine.checkpoint_cosignature_requirements(&GovernanceRoster::default());
         assert_eq!(required_signers, voters);
         assert_eq!(minimum_count, 3); // (5 / 2) + 1 = 3
     }
@@ -4190,7 +4413,11 @@ mod tests {
         ];
 
         let status = engine
-            .validate_checkpoint_cosignatures(&cosignatures, &checkpoint_hash)
+            .validate_checkpoint_cosignatures(
+                &GovernanceRoster::default(),
+                &cosignatures,
+                &checkpoint_hash,
+            )
             .unwrap();
         assert_eq!(status, CheckpointAttestationStatus::FullyAttested);
     }
@@ -4213,7 +4440,11 @@ mod tests {
         ];
 
         let status = engine
-            .validate_checkpoint_cosignatures(&cosignatures, &checkpoint_hash)
+            .validate_checkpoint_cosignatures(
+                &GovernanceRoster::default(),
+                &cosignatures,
+                &checkpoint_hash,
+            )
             .unwrap();
         assert_eq!(status, CheckpointAttestationStatus::PartiallyAttested);
     }
@@ -4223,7 +4454,8 @@ mod tests {
         let voters = vec![alice(), bob(), charlie()];
         let engine = UnanimityEngine::new(voters.clone(), 172_800, mock_resolver()).unwrap();
 
-        let (required_signers, minimum_count) = engine.checkpoint_cosignature_requirements();
+        let (required_signers, minimum_count) =
+            engine.checkpoint_cosignature_requirements(&GovernanceRoster::default());
         assert_eq!(required_signers, voters);
         assert_eq!(minimum_count, 3); // All voters
     }
@@ -4250,7 +4482,11 @@ mod tests {
         ];
 
         let status = engine
-            .validate_checkpoint_cosignatures(&cosignatures, &checkpoint_hash)
+            .validate_checkpoint_cosignatures(
+                &GovernanceRoster::default(),
+                &cosignatures,
+                &checkpoint_hash,
+            )
             .unwrap();
         assert_eq!(status, CheckpointAttestationStatus::FullyAttested);
     }
@@ -4274,7 +4510,11 @@ mod tests {
         ];
 
         let status = engine
-            .validate_checkpoint_cosignatures(&cosignatures, &checkpoint_hash)
+            .validate_checkpoint_cosignatures(
+                &GovernanceRoster::default(),
+                &cosignatures,
+                &checkpoint_hash,
+            )
             .unwrap();
         assert_eq!(status, CheckpointAttestationStatus::PartiallyAttested);
     }
@@ -4373,13 +4613,20 @@ mod tests {
         }
 
         fn ctx(now: u64) -> GovernanceContext {
+            // The Threshold signer set is voters 1-5 with threshold 3, and
+            // voter 1 is the SingleAdmin admin; the other models read no
+            // roster.
             GovernanceContext {
+                quorum: GovernanceRoster {
+                    admin: Some(did(1)),
+                    admin_is_member: true,
+                    ..GovernanceRoster::all_members(&voters(), 3)
+                },
                 context_id: "ctx-signature-in".to_owned(),
                 members: voters()
                     .into_iter()
                     .map(|d| (d, "member".to_owned()))
                     .collect(),
-                admin_dids: vec![did(1)],
                 current_epoch: Some(1),
                 now,
             }
@@ -4390,10 +4637,8 @@ mod tests {
         /// proposal pending in every voting model.
         fn engine(model: Model) -> Box<dyn GovernanceEngine> {
             match model {
-                Model::SingleAdmin => Box::new(SingleAdminEngine::new(did(1), resolver())),
-                Model::Threshold => {
-                    Box::new(ThresholdEngine::new(voters(), 3, WINDOW, resolver()).unwrap())
-                }
+                Model::SingleAdmin => Box::new(SingleAdminEngine::new(resolver())),
+                Model::Threshold => Box::new(ThresholdEngine::new(WINDOW, resolver()).unwrap()),
                 Model::Majority => {
                     Box::new(MajorityVoteEngine::new(voters(), WINDOW, 5000, resolver()).unwrap())
                 }
@@ -4838,7 +5083,7 @@ mod tests {
 
     fn proposed(action: GovernanceAction) -> GovernanceProposal {
         let admin = alice();
-        let mut engine = SingleAdminEngine::new(admin.clone(), mock_resolver());
+        let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
         engine
             .propose(&admin, action, &ctx, &test_signing_key())

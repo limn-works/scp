@@ -138,13 +138,14 @@ async fn append_consequence_event(
 /// **Downward-authorization fail-closed contract (ADR-049 §9, RED-CS3):** the
 /// `obligation` sink is ARMED (populated with a [`ClassSCommitToken`]) iff at
 /// least one triggered consequence performed a **downward-authorization
-/// mutation** that reduced a member's effective authority (`member_has_capability`
-/// = `member_capabilities` − `suspended_capabilities`). There are TWO such
-/// mutations and the sink covers BOTH: (1) a `suspended_capabilities` GROW
-/// (`suspend_capabilities` / `suspend_all`, i.e. `SuspendCapability` /
-/// `SuspendAccess` / the H10 `SuspendAll` escalation), and (2) an `AssignRole`
-/// `member_capabilities` REPLACEMENT (`system_assign_role`) — a demotion shrinks
-/// the member's granted set. The arming is done BY the GROW methods themselves
+/// mutation** that reduced a member's effective authority (`member_has_capability`:
+/// role definition or signer grant, within the ceiling in effect, minus
+/// `suspended_capabilities`). There are TWO such mutations and the sink covers
+/// BOTH: (1) a `suspended_capabilities` GROW (`suspend_capabilities` /
+/// `suspend_all`, i.e. `SuspendCapability` / `SuspendAccess` / the H10
+/// `SuspendAll` escalation), and (2) an `AssignRole` role-assignment
+/// REPLACEMENT (`system_assign_role`) — a demotion shrinks the member's granted
+/// set. The arming is done BY the GROW methods themselves
 /// (each takes the same `&mut Option<ClassSCommitToken>` sink as a required
 /// parameter — GAP-A closed), so a downward-auth mutation cannot be applied
 /// WITHOUT arming the owed persist. EVALUATION itself (cooldowns, velocity ticks,
@@ -191,7 +192,7 @@ pub async fn enforce_triggered_consequences(
 /// Returns `true` iff THIS consequence performed a downward-authorization
 /// mutation owing a fail-closed persist (ADR-049 §9): a `suspended_capabilities`
 /// GROW (the success-path `SuspendCapability` / `SuspendAccess`, or the H10
-/// failure escalation to `SuspendAll`) OR an `AssignRole` `member_capabilities`
+/// failure escalation to `SuspendAll`) OR an `AssignRole` role-assignment
 /// replacement (a demotion shrinks the member's effective authority). The caller
 /// OR-accumulates this across the triggered set to decide whether a fail-closed
 /// persist of the already-mutated state is owed.
@@ -291,7 +292,12 @@ async fn process_one_triggered_consequence(
     );
 
     if !enforcement.success {
-        emit_failure_escalation(
+        // The H10 escalation applies `suspend_all` (a Class-S block) to a
+        // role-state member, which owes a fail-closed persist whichever action
+        // failed; the role state refuses it for a DID it does not hold, and
+        // then nothing was written and nothing is owed. The cooldown is not
+        // recorded: a failed action does not count.
+        return emit_failure_escalation(
             state,
             args,
             consequence,
@@ -301,10 +307,6 @@ async fn process_one_triggered_consequence(
             obligation,
         )
         .await;
-        // The H10 escalation unconditionally applies `suspend_all` (a Class-S
-        // `suspended_capabilities` mutation), so this path always owes a
-        // fail-closed persist regardless of which action originally failed.
-        return true; // skip cooldown recording — failed action doesn't count
     }
 
     // Record cooldown: prevent re-firing within the rule's window. Written
@@ -332,7 +334,7 @@ async fn process_one_triggered_consequence(
     // `true` iff this successful action reduced the member's effective authority
     // and therefore owes a fail-closed persist (ADR-049 §9): a
     // `suspended_capabilities` GROW (`SuspendCapability` / `SuspendAccess`) OR an
-    // `AssignRole` `member_capabilities` REPLACEMENT. `member_capabilities` is an
+    // `AssignRole` role-assignment REPLACEMENT. A role assignment is an
     // authorization input — an `AssignRole` demotion is a downward-auth change, NOT
     // a coalesce-safe "structural role state" mutation, which is exactly the
     // misconception that left an earlier demotion-rollback window open.
@@ -471,18 +473,18 @@ async fn emit_consequence_enforced_success(
 /// signal: `true` iff the action REDUCED the member's effective authority and
 /// therefore owes a fail-closed persist before the actor acks.
 ///
-/// "Effective authority" is `member_has_capability` =
-/// `member_capabilities` − `suspended_capabilities`. There are TWO ways an
+/// "Effective authority" is `member_has_capability`: role definition or signer
+/// grant, within the ceiling in effect, minus `suspended_capabilities`. There
+/// are TWO ways an
 /// enforcement action shrinks it, and `downward_auth` covers BOTH:
 ///
 /// 1. **`suspended_capabilities` GROW** — `suspend_capabilities` / `suspend_all`
 ///    add to the denied set. This is the capability-suspension direction
 ///    (`SuspendCapability` with a non-empty set, `SuspendAccess`, and the H10
 ///    `SuspendAll` escalation).
-/// 2. **`member_capabilities` REPLACEMENT** — `AssignRole` →
+/// 2. **Role-assignment REPLACEMENT** — `AssignRole` →
 ///    [`ConsequenceRoleStateMut::system_assign_role`](scp_runtime_core::context::actor::class_s::ConsequenceRoleStateMut::system_assign_role)
-///    REPLACES `member_capabilities[member]` with
-///    the new role's capability set. On a
+///    REPLACES the member's role assignment with the new role. On a
 ///    DEMOTION (e.g. admin→member) this is a downward-auth shrink: the member
 ///    loses capabilities they previously held.
 ///
@@ -503,7 +505,7 @@ struct EnforcementOutcome {
     /// Whether the action was enforced (vs. failed → H10 escalation).
     success: bool,
     /// Whether the action reduced the member's effective authority (a
-    /// `suspended_capabilities` GROW or a `member_capabilities` replacement),
+    /// `suspended_capabilities` GROW or a role-assignment replacement),
     /// and therefore owes a fail-closed persist (ADR-049 §9).
     downward_auth: bool,
 }
@@ -540,13 +542,16 @@ fn dispatch_enforcement_action(
                     }
                 }
                 EnforcementSeverity::SuspendAccess => {
-                    // SuspendAccess: suspend all capabilities via role_state — a
-                    // `suspended_capabilities` GROW, so it is downward-auth. The
-                    // GROW method arms `obligation` when it inserts a suspension.
-                    role_state.suspend_all(member_did.as_ref(), obligation, context_id);
+                    // SuspendAccess: block the member via role_state — a GROW, so
+                    // it is downward-auth. The GROW method arms `obligation` when
+                    // it writes the block, and refuses a DID the role state does
+                    // not hold as a member (nothing written, nothing owed).
+                    let blocked = role_state
+                        .suspend_all(member_did.as_ref(), obligation, context_id)
+                        .is_ok();
                     EnforcementOutcome {
-                        success: true,
-                        downward_auth: true,
+                        success: blocked,
+                        downward_auth: blocked,
                     }
                 }
                 EnforcementSeverity::RevokeAccess { .. }
@@ -570,23 +575,23 @@ fn dispatch_enforcement_action(
             }
         }
         scp_protocol::trust::consequence::ConsequenceAction::AssignRole { to_role } => {
-            // AssignRole → `system_assign_role` REPLACES
-            // `member_capabilities[member]` with the new role's capability set
-            // (roles.rs `system_assign_role`). On a DEMOTION (e.g. admin→member)
-            // this is a downward-auth SHRINK of the member's effective authority
-            // (`member_has_capability` = `member_capabilities` −
-            // `suspended_capabilities`), so it MUST be persisted fail-closed: a
-            // coalesce-window crash would restore the pre-demotion (HIGHER)
-            // `member_capabilities` from the snapshot and silently re-grant the
+            // AssignRole → `system_assign_role` REPLACES the member's role
+            // assignment (roles.rs `system_assign_role`). On a DEMOTION (e.g.
+            // admin→member) this is a downward-auth SHRINK of the member's
+            // effective authority (`member_has_capability`: role or signer
+            // grant, within the ceiling, minus `suspended_capabilities`), so it
+            // MUST be persisted fail-closed: a coalesce-window crash would
+            // restore the pre-demotion (HIGHER) assignment from the snapshot and
+            // silently re-grant the
             // removed authority. `downward_auth: true` UNCONDITIONALLY is both
             // correct and the simplest correct option — over-persisting a
             // PROMOTION is harmless: a coalesce-loss of a promotion is upward
             // (the member temporarily lacks a capability they will regain, the
             // safe direction). We deliberately do NOT diff capability sets to
             // detect demotion-vs-promotion; unconditional `true` is sound and
-            // simpler. (The SHRINK-only `prune_suspensions_to_role_grants` that
+            // simpler. (The SHRINK-only suspension prune that
             // `system_assign_role` also runs is incidental — it rolls back in
-            // lockstep with the same-persist `member_capabilities` replacement.)
+            // lockstep with the same-persist assignment replacement.)
             EnforcementOutcome {
                 success: enforce_assign_role(
                     role_state, member_did, to_role, clock, obligation, context_id,
@@ -622,13 +627,16 @@ fn enforce_suspend(
     if caps.is_empty() {
         return false;
     }
-    role_state.suspend_capabilities(
-        member_did.as_ref(),
-        caps.iter().cloned(),
-        obligation,
-        context_id,
-    );
-    true
+    // A DID the role state does not hold as a member is refused, so no
+    // consequence stores a suspension that a restore refuses.
+    role_state
+        .suspend_capabilities(
+            member_did.as_ref(),
+            caps.iter().cloned(),
+            obligation,
+            context_id,
+        )
+        .is_ok()
 }
 
 /// Enforces an `AssignRole` consequence action on a member.
@@ -656,7 +664,9 @@ fn enforce_assign_role(
 /// H10 + H4: when enforcement fails, escalate to `SuspendAll` AND emit two
 /// durable event log entries (`ConsequenceEnforcementFailed` then
 /// `ConsequenceEscalatedToSuspendAll`) so an audit can reconstruct
-/// (a) which action failed and (b) that escalation was applied.
+/// (a) which action failed and (b) that escalation was applied. Returns
+/// whether the escalation blocked the member; the escalation record is
+/// written only then.
 async fn emit_failure_escalation(
     state: &mut ConsequenceStateSplit<'_>,
     args: &EnforceConsequencesCtx<'_>,
@@ -665,7 +675,7 @@ async fn emit_failure_escalation(
     action_type: &str,
     durable: bool,
     obligation: &mut Option<ClassSCommitToken>,
-) {
+) -> bool {
     let context_id = args.context_id;
     let member_did = args.member_did;
     // Recomputed from `args.context_id` (a pure SHA-256) on this RARE
@@ -682,10 +692,20 @@ async fn emit_failure_escalation(
     // H10: escalate to SuspendAll when enforcement fails. The local enforcement
     // (and its cooldown skip so the escalation fires immediately) is unconditional
     // — independent of whether the trigger is convergent. The GROW method arms
-    // `obligation` so the escalation's suspension is persisted fail-closed.
-    state
+    // `obligation` so the escalation's suspension is persisted fail-closed. It
+    // refuses a DID the role state does not hold as a member (no block is
+    // stored that a restore refuses), and then no escalation is recorded.
+    let escalated = state
         .role_state
-        .suspend_all(member_did.as_ref(), obligation, context_id);
+        .suspend_all(member_did.as_ref(), obligation, context_id)
+        .is_ok();
+    if !escalated {
+        tracing::warn!(
+            context_id,
+            member = %member_did,
+            "SuspendAll escalation not applied: the DID is not a role-state member"
+        );
+    }
 
     // The two audit records (failure then escalation) are durable Merkle leaves
     // only for convergent triggers (ADR-051 §6); for a velocity/rate trigger
@@ -710,6 +730,8 @@ async fn emit_failure_escalation(
         )
         .await;
         *state.checkpoint_events_since += 1;
+    }
+    if durable && escalated {
         let escalation_payload = consequence_event_payload(
             member_did.as_ref(),
             consequence.rule_index,
@@ -732,9 +754,10 @@ async fn emit_failure_escalation(
         context_id: context_id.to_owned(),
         member_did: member_did.clone(),
         action_type: "SuspendAll(escalated)".to_owned(),
-        success: true,
+        success: escalated,
     };
     state.emit_event(event, context_id, args.event_tx);
+    escalated
 }
 
 /// Collects event history for consequence evaluation and participation
@@ -930,10 +953,13 @@ mod convergence_tests {
             DID(ADMIN.to_owned()),
         );
         // The subject must be a member for enforcement to run; a non-member
-        // would only emit `ConsequenceTriggered` and bail.
+        // would only emit `ConsequenceTriggered` and bail. It is a member of
+        // both the membership and the role state, as an admitted member is:
+        // the role state refuses to block a DID it does not hold.
         state
             .membership
             .add_member(DID(SUBJECT.to_owned()), "member".to_owned(), Vec::new());
+        state.role_state.insert_member_for_test(SUBJECT);
 
         // ADR-056: the enforcement chain keys event-log storage by the
         // canonical digest of the context-id STRING — for a real 64-hex id
@@ -1008,6 +1034,69 @@ mod convergence_tests {
         }
 
         (root_before != root_after, saw_triggered)
+    }
+
+    /// A consequence against a DID in the membership but not in the role
+    /// state writes no block: the role state refuses it, so no record a
+    /// restore refuses is stored, no fail-closed obligation is armed, and the
+    /// enforcement reports failure.
+    #[tokio::test]
+    async fn consequence_against_a_membership_only_did_blocks_nothing() {
+        let mut state = PerContextState::new_for_test_encrypted(
+            CTX_BYTES,
+            1_700_000_000,
+            DID(ADMIN.to_owned()),
+        );
+        state
+            .membership
+            .add_member(DID(SUBJECT.to_owned()), "member".to_owned(), Vec::new());
+        let context_id_str = hex::encode(CTX_BYTES);
+        let storage_key = scp_runtime_core::context::state::context_id_to_bytes(&context_id_str);
+        let event_log = MerkleEventLogProvider::new();
+        event_log
+            .init_event_log(&storage_key)
+            .await
+            .expect("init log");
+        let (tx, mut rx) = broadcast::channel(16);
+        let rules = vec![rule(ConsequenceTrigger::WarningCount)];
+        let triggered = vec![TriggeredConsequence {
+            rule_index: 0,
+            action: rules[0].action.clone(),
+            evidence: Vec::new(),
+        }];
+        let mut obligation = None;
+        let suspended = {
+            let mut split = ConsequenceStateSplit::from_state(&mut state);
+            enforce_triggered_consequences(
+                &mut split,
+                &EnforceConsequencesCtx {
+                    context_id: &context_id_str,
+                    member_did: &DID(SUBJECT.to_owned()),
+                    now: 1_700_000_100,
+                    triggered: &triggered,
+                    rules: &rules,
+                    clock: &SystemClock,
+                    event_log: &event_log,
+                    event_tx: Some(&tx),
+                },
+                &mut obligation,
+            )
+            .await
+        };
+        assert!(!suspended, "nothing was suspended");
+        assert!(
+            obligation.is_none(),
+            "no write, so no fail-closed persist is owed"
+        );
+        assert!(state.role_state.suspended_for(SUBJECT).is_none());
+        assert!(!state.role_state.is_blocked(SUBJECT));
+        let mut successes = 0;
+        while let Ok((_ctx, event)) = rx.try_recv() {
+            if let ContextEvent::ConsequenceEnforced { success: true, .. } = event {
+                successes += 1;
+            }
+        }
+        assert_eq!(successes, 0, "no enforcement reports success");
     }
 
     #[tokio::test]

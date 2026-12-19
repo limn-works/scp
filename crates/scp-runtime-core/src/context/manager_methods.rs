@@ -249,7 +249,7 @@ pub fn snapshot_context(ctx: &PerContextState) -> ContextSnapshot {
         state,
         context_params: ctx.handle.params().clone(),
         membership: ctx.membership.clone(),
-        role_state: ctx.role_state.clone(),
+        role_state: ctx.role_state.to_record(),
         event_log_merkle_root: [0u8; 32],
         executed_proposals: ctx
             .governance
@@ -262,11 +262,10 @@ pub fn snapshot_context(ctx: &PerContextState) -> ContextSnapshot {
         registered_outlets: ctx.governance.registered_outlets.clone(),
         read_exclusion_list: ctx.access.read_exclusion_list.clone(),
         outlet_interfaces: ctx.governance.outlet_interfaces.clone(),
-        threshold_signers: ctx.governance.class_s.threshold_signers.clone(),
         threshold_value: ctx.governance.class_s.threshold_value,
         capability_requirements: ctx.governance.class_s.capability_requirements.clone(),
         pruning_policy: ctx.governance.pruning_policy.clone(),
-        governance_model_config: Some(ctx.governance.engine.model_config()),
+        governance_model_config: ctx.governance_model_config(),
         economic_policy: ctx.governance.economic_policy.clone(),
         budget_tracker: ctx.governance.budget_tracker.clone(),
         approved_proposals: ctx.governance.approved_proposals.clone(),

@@ -2437,7 +2437,7 @@ pub fn member_context_role_states(
             sup.get_role_state_checked(&ctx).await
         })?
         .map_err(ScpPyError::from)?;
-        if let Some(role_state) = answer.filter(|rs| rs.members.contains(member_did)) {
+        if let Some(role_state) = answer.filter(|rs| rs.members().contains(member_did)) {
             matched.push((id, role_state));
         }
     }
@@ -5137,7 +5137,7 @@ mod tests {
                 "a member the supervisor recorded must be reported, with no bridge-side write",
             );
             assert!(
-                role_state.members.contains(member) && role_state.creator_did == creator,
+                role_state.members().contains(member) && role_state.creator_did == creator,
                 "the returned role state must be the supervisor's, which lists the member"
             );
             remove_context(&bi, &ctx_id);

@@ -8686,7 +8686,7 @@ mod tests {
             !crate::runtime::live_role_state(&bi, &ctx_id)
                 .await
                 .expect("live role state")
-                .members
+                .members()
                 .contains(victim)
         );
 
@@ -8698,7 +8698,7 @@ mod tests {
             !crate::runtime::live_role_state(&bi, &ctx_id)
                 .await
                 .expect("live role state")
-                .members
+                .members()
                 .contains(victim),
             "rejected forgery must not have added the victim as a member"
         );

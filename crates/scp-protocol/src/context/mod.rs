@@ -512,6 +512,32 @@ pub enum ContextError {
         recomputed: String,
     },
 
+    /// A signer was refused because the context's ceiling in effect does not
+    /// contain `GovernanceVote`: an `AddSigner` under such a ceiling, or a
+    /// `Threshold` context created with one (ADR-031 §6 amendment). Without
+    /// `GovernanceVote` a signer could never vote.
+    #[error("the context's ceiling does not contain governance:vote, so no member can be a signer")]
+    CeilingExcludesSignerCapability,
+
+    /// A governance action was refused because the context's governance model
+    /// is not one the action's row of the model table permits (ADR-031 §6
+    /// amendment): `AddSigner`, `RemoveSigner`, `ModifyThreshold` and
+    /// `ReconfigureGovernance` need a `Threshold` model.
+    #[error("governance action {action} is not valid under the {model} governance model")]
+    GovernanceModelForbidsAction {
+        /// The refused action's name.
+        action: &'static str,
+        /// The context's governance model's name.
+        model: &'static str,
+    },
+
+    /// A snapshot's role state breaks a rule its genesis params and its
+    /// governance model set, so import or restore refused it before any
+    /// state was built from it (`05-contexts.md` §5.3.2 step 8,
+    /// `07-trust-validation-and-capabilities.md` §7.2.2).
+    #[error("role state rejected: {0}")]
+    RoleStateRejected(crate::context::roles::RoleStateError),
+
     /// Context creation failed due to invalid parameters or internal error.
     #[error("creation failed: {0}")]
     CreationFailed(String),

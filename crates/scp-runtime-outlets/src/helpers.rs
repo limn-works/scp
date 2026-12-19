@@ -1907,7 +1907,7 @@ pub async fn reverse_stream_escrow(
 /// `&mut Option<ClassSCommitToken>` that this function POPULATES with a
 /// fail-closed-persist obligation if consequence enforcement performed a
 /// downward-authorization mutation (a `suspended_capabilities` GROW or an
-/// `AssignRole` `member_capabilities` replacement). The token is a caller-owned
+/// `AssignRole` role-assignment replacement). The token is a caller-owned
 /// sink rather than part of the return value SO IT SURVIVES THE PAYMENT-CAPTURE
 /// ERROR PATH: the mutation is applied in memory BEFORE the fallible payment
 /// capture, and on capture failure this function returns `Err` early — a
@@ -1974,7 +1974,7 @@ pub async fn settle_outlet_economy_capture(
     // downward-auth GROW + demotion) — from the field-granular cell view, with NO
     // whole `&mut PerContextState` and NO `&mut` reach into any PRIVATIZED Class-S
     // sub-struct. (`ceiling` is read-only even here; the GROW
-    // `suspended_capabilities` / the `member_capabilities` demotion are applied
+    // `suspended_capabilities` / the role-assignment demotion are applied
     // through methods.) Consequence EVALUATION stays best-effort (the run loop
     // coalesce-persists); only a downward-auth OUTCOME owes a fail-closed persist,
     // which the cell-holding caller performs when `downward_auth_applied` is set.
@@ -2605,11 +2605,26 @@ mod tests {
             state
                 .membership
                 .add_member(DID(INVOKER.to_owned()), "member".to_owned(), Vec::new());
-            state.role_state.members.insert(INVOKER.to_owned());
-            state.role_state.member_capabilities.insert(
-                INVOKER.to_owned(),
-                std::iter::once(Capability::MessagesWrite).collect(),
-            );
+            state.role_state.insert_member_for_test(INVOKER.to_owned());
+            state
+                .role_state
+                .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(
+                    state
+                        .role_state
+                        .ceiling()
+                        .iter()
+                        .cloned()
+                        .chain([Capability::MessagesWrite]),
+                ))
+                .expect("well-formed ceiling");
+            state
+                .role_state
+                .assign_fixture_capabilities(
+                    INVOKER,
+                    &[Capability::MessagesWrite],
+                    &scp_clock::SystemClock,
+                )
+                .unwrap();
             // Buffer per-author MessageSent events so a MessageVelocity rule with
             // threshold 1 fires for INVOKER when the settle runs its consequence
             // evaluation (the trigger type is immaterial to the persist path under
@@ -2670,12 +2685,8 @@ mod tests {
                  still persist the suspension fail-closed; a failing persist surfaces \
                  PersistenceFailed; got {result:?}"
             );
-            let suspended = cell
-                .role_state
-                .suspended_for(INVOKER)
-                .expect("INVOKER must have been suspended by the outlet-rate consequence");
             assert!(
-                suspended.contains(&Capability::MessagesWrite),
+                cell.role_state.denies(INVOKER, &Capability::MessagesWrite),
                 "the suspended capability is retained in memory (keep-direction) even \
                  though the payment capture failed"
             );

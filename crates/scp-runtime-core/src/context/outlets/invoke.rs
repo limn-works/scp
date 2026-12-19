@@ -1981,15 +1981,18 @@ impl<'a> ReadOnlyInvocation<'a> {
     /// Lists all member DIDs currently in the context (PRD AC2).
     #[must_use]
     pub fn list_members(&self) -> Vec<&str> {
-        self.role_state.members.iter().map(String::as_str).collect()
+        self.role_state
+            .members()
+            .iter()
+            .map(String::as_str)
+            .collect()
     }
 
     /// Returns the role assigned to `member_did`, if any (PRD AC2).
     #[must_use]
     pub fn get_member_role(&self, member_did: &str) -> Option<&str> {
         self.role_state
-            .assignments
-            .get(member_did)
+            .assignment(member_did)
             .map(|a| a.role_name.as_str())
     }
 
@@ -6389,6 +6392,19 @@ mod tests {
     }
 
     /// Creates a `ContextRoleState` with a creator that has admin (all) capabilities.
+    /// Widens the ceiling in effect to contain `caps` through the checked
+    /// `set_ceiling`, then gives them to `member` through the checked fixture
+    /// writer: the fixture states a context whose ceiling allows the grant.
+    fn widen_and_grant(state: &mut ContextRoleState, member: &str, caps: &[Capability]) {
+        let widened = scp_protocol::context::roles::CapabilityCeiling::new(
+            state.ceiling().iter().cloned().chain(caps.iter().cloned()),
+        );
+        state.set_ceiling(widened).expect("well-formed ceiling");
+        state
+            .assign_fixture_capabilities(member, caps, &scp_clock::SystemClock)
+            .expect("in-ceiling fixture grant");
+    }
+
     fn test_role_state(creator_did: &str) -> ContextRoleState {
         ContextRoleState::new(
             "ctx-test",
@@ -6407,15 +6423,17 @@ mod tests {
         member_did: &str,
     ) -> ContextRoleState {
         let mut state = test_role_state(creator_did);
-        state.members.insert(member_did.to_owned());
+        state.insert_member_for_test(member_did);
         // Assign only MessagesRead/Write, no outlet invoke.
         let member_caps: HashSet<Capability> =
             [Capability::MessagesRead, Capability::MessagesWrite]
                 .into_iter()
                 .collect();
-        state
-            .member_capabilities
-            .insert(member_did.to_owned(), member_caps);
+        widen_and_grant(
+            &mut state,
+            member_did,
+            &member_caps.iter().cloned().collect::<Vec<_>>(),
+        );
         state
     }
 
@@ -6991,11 +7009,11 @@ mod tests {
         let mut role_state =
             test_role_state_with_no_invoke_member("did:dht:z6MkCreator", "did:dht:z6MkMember");
         // Add specific OutletCall capability.
-        role_state
-            .member_capabilities
-            .get_mut("did:dht:z6MkMember")
-            .unwrap()
-            .insert(Capability::OutletCall("calculator".to_owned()));
+        widen_and_grant(
+            &mut role_state,
+            "did:dht:z6MkMember",
+            &[Capability::OutletCall("calculator".to_owned())],
+        );
 
         assert!(has_outlet_call_capability(
             &role_state,
@@ -7025,21 +7043,21 @@ mod tests {
         let member = "did:dht:z6MkMember";
         let mut role_state = test_role_state_with_no_invoke_member(creator, member);
         // Member holds ONLY the Action-class OutletCall grant.
-        role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletCall("calculator".to_owned()));
+        widen_and_grant(
+            &mut role_state,
+            member,
+            &[Capability::OutletCall("calculator".to_owned())],
+        );
         assert!(
             !has_outlet_invocation_capability(&role_state, member, "calculator", OutletKind::Query),
             "OutletCall must NOT authorize a Query-class invocation"
         );
         // Granting the Query-class capability authorizes it.
-        role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletQuery("calculator".to_owned()));
+        widen_and_grant(
+            &mut role_state,
+            member,
+            &[Capability::OutletQuery("calculator".to_owned())],
+        );
         assert!(
             has_outlet_invocation_capability(&role_state, member, "calculator", OutletKind::Query),
             "OutletQuery must authorize a Query-class invocation"
@@ -7054,11 +7072,11 @@ mod tests {
         let member = "did:dht:z6MkMember";
         let mut role_state = test_role_state_with_no_invoke_member(creator, member);
         // Member holds ONLY the Query-class OutletQuery grant.
-        role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletQuery("calculator".to_owned()));
+        widen_and_grant(
+            &mut role_state,
+            member,
+            &[Capability::OutletQuery("calculator".to_owned())],
+        );
         assert!(
             !has_outlet_invocation_capability(
                 &role_state,
@@ -7068,11 +7086,11 @@ mod tests {
             ),
             "OutletQuery must NOT authorize an Action-class invocation"
         );
-        role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletCall("calculator".to_owned()));
+        widen_and_grant(
+            &mut role_state,
+            member,
+            &[Capability::OutletCall("calculator".to_owned())],
+        );
         assert!(
             has_outlet_invocation_capability(&role_state, member, "calculator", OutletKind::Action),
             "OutletCall must authorize an Action-class invocation"
@@ -7087,11 +7105,7 @@ mod tests {
         let member = "did:dht:z6MkMember";
 
         let mut with_call_all = test_role_state_with_no_invoke_member(creator, member);
-        with_call_all
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletCallAll);
+        widen_and_grant(&mut with_call_all, member, &[Capability::OutletCallAll]);
         assert!(has_outlet_invocation_capability(
             &with_call_all,
             member,
@@ -7109,11 +7123,7 @@ mod tests {
         );
 
         let mut with_query_all = test_role_state_with_no_invoke_member(creator, member);
-        with_query_all
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletQueryAll);
+        widen_and_grant(&mut with_query_all, member, &[Capability::OutletQueryAll]);
         assert!(has_outlet_invocation_capability(
             &with_query_all,
             member,
@@ -7175,15 +7185,16 @@ mod tests {
 
         // Creator (admin) registers a QUERY-kind outlet; kind round-trips.
         let mut role_state = test_role_state(creator);
-        role_state.members.insert(member.to_owned());
+        role_state.insert_member_for_test(member.to_owned());
         let registry = setup_registry_with_kind(&role_state, creator, OutletKind::Query);
         let context = active_context();
 
         // Member holds ONLY the Action-class OutletCall grant → DENIED, because
         // the outlet is registered as Query and the two stems are independent.
-        role_state.member_capabilities.insert(
-            member.to_owned(),
-            std::iter::once(Capability::OutletCall("calculator".to_owned())).collect(),
+        widen_and_grant(
+            &mut role_state,
+            member,
+            &[Capability::OutletCall("calculator".to_owned())],
         );
         let denied = invoke_outlet_aggregating(
             &context,
@@ -7207,11 +7218,11 @@ mod tests {
         );
 
         // Grant the Query-class capability → ALLOWED.
-        role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletQuery("calculator".to_owned()));
+        widen_and_grant(
+            &mut role_state,
+            member,
+            &[Capability::OutletQuery("calculator".to_owned())],
+        );
         let allowed = invoke_outlet_aggregating(
             &context,
             &registry,
@@ -7238,15 +7249,16 @@ mod tests {
         let member = "did:dht:z6MkMember";
 
         let mut role_state = test_role_state(creator);
-        role_state.members.insert(member.to_owned());
+        role_state.insert_member_for_test(member.to_owned());
         // ACTION-kind outlet.
         let registry = setup_registry_with_kind(&role_state, creator, OutletKind::Action);
         let context = active_context();
 
         // Member holds ONLY the Query-class grant → DENIED for an Action outlet.
-        role_state.member_capabilities.insert(
-            member.to_owned(),
-            std::iter::once(Capability::OutletQuery("calculator".to_owned())).collect(),
+        widen_and_grant(
+            &mut role_state,
+            member,
+            &[Capability::OutletQuery("calculator".to_owned())],
         );
         let denied = invoke_outlet_aggregating(
             &context,
@@ -7270,11 +7282,11 @@ mod tests {
         );
 
         // Grant the Action-class capability → ALLOWED.
-        role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletCall("calculator".to_owned()));
+        widen_and_grant(
+            &mut role_state,
+            member,
+            &[Capability::OutletCall("calculator".to_owned())],
+        );
         let allowed = invoke_outlet_aggregating(
             &context,
             &registry,

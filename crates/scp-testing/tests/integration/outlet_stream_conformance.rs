@@ -86,13 +86,14 @@ fn authorizing_role_state() -> ContextRoleState {
         &scp_clock::TestClock::new(1_700_000_000),
     )
     .expect("role state");
-    role_state.members.insert(invoker_did().0);
-    let caps = role_state
-        .member_capabilities
-        .entry(invoker_did().0)
-        .or_default();
-    caps.insert(Capability::OutletCallAll);
-    caps.insert(Capability::OutletRegister);
+    role_state.insert_member_for_test(invoker_did().0);
+    role_state
+        .assign_fixture_capabilities(
+            &invoker_did().0,
+            &[Capability::OutletCallAll, Capability::OutletRegister],
+            &scp_clock::TestClock::new(1_700_000_000),
+        )
+        .expect("both capabilities are in the ceiling");
     role_state
 }
 

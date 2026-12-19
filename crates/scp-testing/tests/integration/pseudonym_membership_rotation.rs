@@ -216,8 +216,9 @@ async fn a_non_committer_rotates_once_per_membership_commit_and_deletes_the_remo
         !snapshot.role_state.assignments.contains_key(CAROL),
         "Bob's persisted role state assigns Carol no role"
     );
+    let roles = snapshot.rebuild_role_state()?;
     assert!(
-        !snapshot.role_state.member_capabilities.contains_key(CAROL),
+        roles.effective_capabilities(CAROL).is_empty(),
         "Bob's persisted role state grants Carol no capability"
     );
     rotate(&bob, &ctx, 1, [0xB1; 32]).await?;

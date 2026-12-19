@@ -17750,7 +17750,7 @@ impl Supervisor {
         local_pseudonym: [u8; 32],
         joined_epoch: u64,
     ) -> Result<crate::context::actor::state::PerContextState, ContextError> {
-        use scp_protocol::context::roles::{CapabilityCeiling, ContextRoleState};
+        use scp_protocol::context::roles::ContextRoleState;
         use std::collections::{HashMap, HashSet, VecDeque};
 
         let WelcomeBundleFacts {
@@ -17773,35 +17773,27 @@ impl Supervisor {
 
         let governance_engine = crate::context::state::create_governance_engine(
             &params.governance,
-            creator_did,
             Arc::clone(&deps.key_resolver),
         )
         .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
 
-        // Role state: creator is the admin/creator; the joiner is added as a
-        // "member". `system_assign_role` requires the member to be present in
-        // the role state's member set first.
-        let ceiling = CapabilityCeiling::new(params.ceiling.iter().cloned());
-        let mut role_state = ContextRoleState::new(
-            context_id,
-            creator_did.as_ref(),
-            ceiling,
-            vec![],
-            &*deps.clock,
-        )
-        .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
-        role_state.members.insert(joiner_did.as_ref().to_owned());
-        let joiner_tokens = role_state
-            .system_assign_role(joiner_did.as_ref(), "member", &*deps.clock)
+        // Role state: the genesis role state of `params` (its ceiling, custom
+        // roles and `Threshold` signer set, ADR-031 §6), the creator as admin
+        // and the joiner admitted as "member".
+        let mut role_state =
+            ContextRoleState::from_genesis(context_id, creator_did.as_ref(), params, &*deps.clock)
+                .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
+        let admission = role_state
+            .check_admission(joiner_did.as_ref(), "member")
             .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
+        let joiner_tokens = role_state.admit(admission, &*deps.clock);
+        let creator_tokens = role_state
+            .assignment(creator_did.as_ref())
+            .map(|a| a.tokens.clone())
+            .unwrap_or_default();
 
         // Membership tracking: the admin (creator) and this member (joiner).
         let mut membership = scp_protocol::context::membership::MembershipState::new();
-        let creator_tokens = role_state
-            .assignments
-            .get(creator_did.as_ref())
-            .map(|a| a.tokens.clone())
-            .unwrap_or_default();
         membership.add_member(creator_did.clone(), "admin".into(), creator_tokens);
         membership.add_member(joiner_did.clone(), "member".into(), joiner_tokens);
 
@@ -18479,9 +18471,10 @@ impl Supervisor {
         })?
     }
 
-    /// Grants a §7.2.2 Tier-2 capability (e.g. `"outlet_call:*"`) directly into
-    /// a member's `role_state.member_capabilities` cache, bypassing the
-    /// governance role-assignment round-trip — test-only.
+    /// Grants a member a capability its context's ceiling contains (e.g.
+    /// `"outlet_call:*"`) through the ceiling-checked signer-grant writer,
+    /// bypassing the governance round-trip — test-only. A capability outside
+    /// the ceiling is refused.
     ///
     /// The runtime outlet-invocation gate requires the invoker to hold
     /// `OutletCall(outlet_id)` / `OutletCallAll` (or the Query stem) in role
@@ -18500,6 +18493,9 @@ impl Supervisor {
     ///
     /// - [`ContextError::MembershipFailed`] if the context is inactive or the
     ///   capability stem is unrecognized.
+    /// - [`ContextError::PermissionDenied`] if the ceiling in effect does not
+    ///   contain the capability.
+    /// - [`ContextError::MemberNotFound`] if `member_did` is not a member.
     /// - [`ContextError::TransportFailed`] if the actor reply channel closes.
     #[cfg(feature = "outlet-capability-test-grant")]
     pub async fn test_grant_member_capability(

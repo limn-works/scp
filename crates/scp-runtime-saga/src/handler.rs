@@ -3651,7 +3651,6 @@ fn hex_output_hash(output_bytes: &[u8]) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::collections::HashSet;
     use std::sync::Arc;
 
     use scp_did::DID;
@@ -4253,19 +4252,20 @@ mod tests {
         st.role_state.creator_did = creator.to_owned();
         // Grant the caller OutletInterface + OutletCallAll so both the outbound
         // capability gate and the ceiling (outlet_call:*) admit the proof.
-        st.role_state.members.insert(member.to_owned());
-        let mut caps = HashSet::new();
-        caps.insert(Capability::OutletInterface);
-        caps.insert(Capability::OutletCallAll);
-        st.role_state
-            .member_capabilities
-            .insert(member.to_owned(), caps);
+        st.role_state.insert_member_for_test(member.to_owned());
         st.role_state
             .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
                 Capability::OutletInterface,
                 Capability::OutletCallAll,
             ]))
             .expect("well-formed built-in ceiling");
+        st.role_state
+            .assign_fixture_capabilities(
+                member,
+                &[Capability::OutletInterface, Capability::OutletCallAll],
+                &scp_clock::SystemClock,
+            )
+            .expect("both capabilities are in the ceiling");
         st.governance_mut()
             .registered_outlets
             .push(OutletRegistration {
@@ -4409,10 +4409,14 @@ mod tests {
         let issuer = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         let mut st = target_state(0x11, OTHER, CALLER).await;
         st.role_state.creator_did = CALLER.to_owned();
-        // Strip the OutletInterface capability.
-        st.role_state
-            .member_capabilities
-            .insert(CALLER.to_owned(), HashSet::new());
+        // Strip the OutletInterface capability: the caller leaves and is
+        // re-admitted with no role assignment, so no role gives it anything.
+        st.role_state.remove_member(CALLER);
+        st.role_state.insert_member_for_test(CALLER.to_owned());
+        assert!(
+            !st.role_state
+                .member_has_capability(CALLER, &Capability::OutletInterface)
+        );
         let deps = build_deps(
             CALLER.to_owned(),
             issuer.verifying_key(),

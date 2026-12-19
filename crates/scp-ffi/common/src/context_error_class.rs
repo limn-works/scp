@@ -84,6 +84,9 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         ContextError::SenderKeyDistributionPending { .. } => K::Context(codes::CTX_2140),
         ContextError::SenderKeyRotationPending { .. } => K::Context(codes::CTX_2141),
         ContextError::ProposalIdMismatch { .. } => K::Context(codes::CTX_2142),
+        ContextError::CeilingExcludesSignerCapability => K::Context(codes::CTX_2143),
+        ContextError::GovernanceModelForbidsAction { .. } => K::Context(codes::CTX_2144),
+        ContextError::RoleStateRejected(_) => K::Context(codes::CTX_2145),
         ContextError::PermissionDenied(msg) => K::PermissionDenied(msg),
         ContextError::Outlet(surface) => K::Outlet(&surface.code),
         // The reserve-gate carrier renders no lifecycle state (it runs before
@@ -216,6 +219,38 @@ mod tests {
             ContextErrorClass::Context(code) if code == codes::CTX_2142
         ));
         assert!(has_dedicated_code(&refused));
+    }
+
+    /// Each refusal of the ADR-031 §6 amendment, and a rejected role state,
+    /// carries its own code.
+    #[test]
+    fn signer_model_and_role_state_refusals_carry_their_codes() {
+        let ceiling = ContextError::CeilingExcludesSignerCapability;
+        assert!(matches!(
+            classify_context_error(&ceiling),
+            ContextErrorClass::Context(code) if code == codes::CTX_2143
+        ));
+        assert!(has_dedicated_code(&ceiling));
+        let model = ContextError::GovernanceModelForbidsAction {
+            action: "ModifyThreshold",
+            model: "Majority",
+        };
+        assert!(matches!(
+            classify_context_error(&model),
+            ContextErrorClass::Context(code) if code == codes::CTX_2144
+        ));
+        assert!(has_dedicated_code(&model));
+        let role_state = ContextError::RoleStateRejected(
+            scp_protocol::context::roles::RoleStateError::AssignmentRoleUndefined {
+                member_did: "did:dht:alice".to_owned(),
+                role_name: "ghost".to_owned(),
+            },
+        );
+        assert!(matches!(
+            classify_context_error(&role_state),
+            ContextErrorClass::Context(code) if code == codes::CTX_2145
+        ));
+        assert!(has_dedicated_code(&role_state));
     }
 
     /// A create refused with a coded `ContextError` (a custody failure, a

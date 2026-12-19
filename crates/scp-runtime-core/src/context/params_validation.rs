@@ -15,7 +15,9 @@
 //! at import.
 
 use scp_protocol::context::builder::ContextCreationError;
-use scp_protocol::context::roles::{CapabilityCeiling, CeilingEntryError};
+use scp_protocol::context::roles::{
+    CapabilityCeiling, CeilingEntryError, ContextRoleState, RoleError,
+};
 use scp_protocol::context::templates::{
     TemplateError, validate_against_template, validate_context_params,
 };
@@ -52,12 +54,22 @@ pub enum ParamsRejection {
     /// A `ceiling` entry breaks the §5.3.1.1 ceiling-entry grammar.
     #[error("ceiling entry invalid: {0}")]
     CeilingEntry(#[source] CeilingEntryError),
+    /// A genesis `roles` entry breaks the rules context creation applies to
+    /// it (§5.3.1.1): a capability outside the ceiling, or a reserved or
+    /// malformed name. The check is [`ContextRoleState::check_genesis_roles`],
+    /// the one creation runs.
+    #[error("roles invalid: {0}")]
+    GenesisRoles(#[source] RoleError),
     /// The running SDK does not satisfy `min_protocol_version`.
     #[error("min_protocol_version unsatisfied: {0}")]
     Version(#[source] ContextError),
     /// `governance` describes a model no quorum can satisfy.
     #[error("governance invalid: {0}")]
     GovernanceModel(String),
+    /// `governance` is `Threshold` but `ceiling` lacks `governance:vote`, so no
+    /// signer could vote (ADR-031 §6 amendment).
+    #[error("governance invalid: a Threshold model needs governance:vote in the ceiling")]
+    SignerCeiling,
     /// A `consequence_rules` entry fails its shape check or the
     /// `consequence_config` eligibility gate.
     #[error("consequence_rules[{index}] invalid: {source}")]
@@ -104,14 +116,21 @@ pub fn validate_params(
     if params.ceiling.is_empty() {
         return Err(ParamsRejection::CeilingEmpty);
     }
-    CapabilityCeiling::new(params.ceiling.iter().cloned())
+    let ceiling = CapabilityCeiling::new(params.ceiling.iter().cloned());
+    ceiling
         .validate_entries()
         .map_err(ParamsRejection::CeilingEntry)?;
+    ContextRoleState::check_genesis_roles(params).map_err(ParamsRejection::GenesisRoles)?;
     params
         .check_version_compatibility(scp_protocol::envelope::SCP_PROTOCOL_VERSION)
         .map_err(ParamsRejection::Version)?;
     crate::context::state::validate_governance_model(&params.governance)
         .map_err(|e| ParamsRejection::GovernanceModel(creation_reason(e)))?;
+    ContextRoleState::check_signer_ceiling(
+        ContextRoleState::model_names_signers(&params.governance),
+        &ceiling,
+    )
+    .map_err(|_| ParamsRejection::SignerCeiling)?;
     for (index, rule) in params.consequence_rules.iter().enumerate() {
         rule.validate_against_config(&params.consequence_config)
             .map_err(|source| ParamsRejection::ConsequenceRule { index, source })?;
@@ -159,6 +178,7 @@ impl ParamsRejection {
         match self {
             Self::CeilingEmpty => ContextError::CeilingRequired(CeilingDeclaration::Empty),
             Self::Version(e) | Self::MemoryScope(e) => e,
+            Self::SignerCeiling => ContextError::CeilingExcludesSignerCapability,
             Self::Params(e) | Self::Template(e) => ContextError::TemplateMismatch(e),
             other => ContextError::CreationFailed(other.to_string()),
         }
@@ -172,7 +192,14 @@ impl From<ParamsRejection> for ContextCreationError {
                 Self::StateTransition(ContextError::CeilingRequired(CeilingDeclaration::Empty))
             }
             ParamsRejection::CeilingEntry(e) => Self::InvalidCeilingCategory(e),
+            ParamsRejection::GenesisRoles(RoleError::InvalidCeilingCategory(e)) => {
+                Self::InvalidCeilingCategory(e)
+            }
+            ParamsRejection::GenesisRoles(e) => Self::CreationFailed(e.to_string()),
             ParamsRejection::Version(e) => Self::StateTransition(e),
+            ParamsRejection::SignerCeiling => {
+                Self::StateTransition(ContextError::CeilingExcludesSignerCapability)
+            }
             ParamsRejection::PseudonymRotation(e) => Self::InvalidPseudonymRotationPolicy(e),
             ParamsRejection::Params(TemplateError::InvalidSybilPolicy(e)) => {
                 Self::InvalidSybilPolicy(e)
@@ -202,7 +229,7 @@ pub mod failing {
     use scp_did::DID;
     use scp_protocol::context::outlets::{OutletKind, OutletRegistration, OutletSchema};
     use scp_protocol::context::params::TemplateId;
-    use scp_protocol::context::roles::Capability;
+    use scp_protocol::context::roles::{Capability, RoleDefinition};
     use scp_protocol::context::{
         ContextMode, ContextParams, GovernanceModel, MemoryScope, PseudonymRotationPolicy,
     };
@@ -241,6 +268,22 @@ pub mod failing {
     }
 
     scp_runtime_types::pub_under_testing! {
+        /// Fails `GenesisRoles`: a custom role granting `outlet:register`,
+        /// which the base ceiling does not contain.
+        ///
+        /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
+        #[must_use]
+        pub(crate) fn role_outside_ceiling(base: ContextParams) -> ContextParams {
+            let mut roles = base.roles.clone();
+            roles.push(RoleDefinition {
+                name: "steward".to_owned(),
+                capabilities: std::iter::once(Capability::OutletRegister).collect(),
+            });
+            ContextParams { roles, ..base }
+        }
+    }
+
+    scp_runtime_types::pub_under_testing! {
         /// Fails `Version`: a protocol major this SDK does not speak.
         ///
         /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
@@ -262,6 +305,23 @@ pub mod failing {
             ContextParams {
                 governance: GovernanceModel::Majority {
                     eligible_voters: Vec::new(),
+                },
+                ..base
+            }
+        }
+    }
+
+    scp_runtime_types::pub_under_testing! {
+        /// Fails `SignerCeiling`: a `Threshold` model whose ceiling lacks
+        /// `governance:vote`.
+        ///
+        /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
+        #[must_use]
+        pub(crate) fn voteless_threshold(base: ContextParams) -> ContextParams {
+            ContextParams {
+                governance: GovernanceModel::Threshold {
+                    threshold: 1,
+                    signers: vec![DID::from("did:dht:signer")],
                 },
                 ..base
             }
@@ -405,8 +465,9 @@ pub mod failing {
 mod tests {
     use super::failing;
     use super::{ParamsOrigin, ParamsRejection, validate_params};
-    use scp_protocol::context::ContextParams;
-    use scp_protocol::context::roles::Capability;
+    use scp_protocol::context::builder::ContextCreationError;
+    use scp_protocol::context::roles::{Capability, RoleError};
+    use scp_protocol::context::{ContextError, ContextParams};
 
     type Fixture = fn(ContextParams) -> ContextParams;
     type Expect = fn(&ParamsRejection) -> bool;
@@ -423,18 +484,27 @@ mod tests {
     /// passes at both.
     #[test]
     fn each_fixture_fails_its_check_alone() {
-        let cases: [(&str, Fixture, Expect); 9] = [
+        let cases: [(&str, Fixture, Expect); 11] = [
             ("empty ceiling", failing::empty_ceiling, |r| {
                 matches!(r, ParamsRejection::CeilingEmpty)
             }),
             ("ceiling entry", failing::malformed_ceiling_entry, |r| {
                 matches!(r, ParamsRejection::CeilingEntry(_))
             }),
+            ("genesis roles", failing::role_outside_ceiling, |r| {
+                matches!(
+                    r,
+                    ParamsRejection::GenesisRoles(RoleError::CapabilityOutsideCeiling { .. })
+                )
+            }),
             ("version", failing::unsupported_version, |r| {
                 matches!(r, ParamsRejection::Version(_))
             }),
             ("governance", failing::voterless_governance, |r| {
                 matches!(r, ParamsRejection::GovernanceModel(_))
+            }),
+            ("signer ceiling", failing::voteless_threshold, |r| {
+                matches!(r, ParamsRejection::SignerCeiling)
             }),
             ("consequence rule", failing::empty_suspension_rule, |r| {
                 matches!(r, ParamsRejection::ConsequenceRule { index: 0, .. })
@@ -467,6 +537,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A `Threshold` model whose ceiling lacks `governance:vote` is refused
+    /// with `CeilingExcludesSignerCapability` on every path, and passes once
+    /// the ceiling contains it.
+    #[test]
+    fn voteless_threshold_maps_to_ceiling_excludes_signer_capability() {
+        let refused =
+            || validate_params(&failing::voteless_threshold(base()), ParamsOrigin::Creation);
+        assert!(matches!(
+            refused().map_err(ParamsRejection::into_proposal_error),
+            Err(ContextError::CeilingExcludesSignerCapability)
+        ));
+        assert!(matches!(
+            refused().map_err(ContextCreationError::from),
+            Err(ContextCreationError::StateTransition(
+                ContextError::CeilingExcludesSignerCapability
+            ))
+        ));
+        let mut with_vote = failing::voteless_threshold(base());
+        with_vote.ceiling.push(Capability::GovernanceVote);
+        assert!(validate_params(&with_vote, ParamsOrigin::Creation).is_ok());
     }
 
     /// The template check runs for params about to be created and not for

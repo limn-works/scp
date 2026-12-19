@@ -190,7 +190,7 @@ pub async fn dispatch(
             member_did,
             role,
             reply,
-        } => handle_test_insert_member(cell, deps, &member_did, &role, reply),
+        } => handle_test_insert_member(cell, deps, &member_did, &role, reply).await,
         #[cfg(feature = "outlet-capability-test-grant")]
         MessagingCommand::TestGrantMemberCapability {
             context_id,
@@ -593,51 +593,41 @@ fn handle_seed_peer_pseudonym(
 /// multi-member context (e.g. exporter selection over a 2+ member membership
 /// map). Rejects an inactive context so a mis-targeted test fails loudly.
 #[cfg(feature = "testing")]
-fn handle_test_insert_member(
+async fn handle_test_insert_member(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     member_did: &scp_did::DID,
     role: &str,
     reply: oneshot::Sender<Result<(), ContextError>>,
 ) -> Outcome<()> {
-    // Coalesced Class-C structural mutation (the run loop persists on `mutated`):
-    // the member roster insert, the system role assignment, and the membership
-    // add all route through the non-persisting `class_c_view`. A member ADD is a
-    // coalesce-window-rollback-acceptable structural change (ADR-049 §9), not a
-    // downward-auth GROW, so it needs no fail-closed Class-S persist.
-    // Pre-mutation gate: an inactive context rejects BEFORE any `class_c_view`
-    // write, so nothing was mutated (`err`, mutated:false). Split OUT of the
-    // closure below so this clean reject is distinguishable from a post-mutation
-    // failure.
+    // Pre-mutation gate: an inactive context rejects BEFORE any write, so
+    // nothing was mutated (`err`, mutated:false).
     if let Err(e) = scp_runtime_core::context::state::require_active(&cell.handle) {
         let sketch = outcome_error_sketch(&e);
         let _ = reply.send(Err(e));
         return Outcome::err(sketch);
     }
-    let result = (|| {
-        let tokens = {
-            let mut view = cell.class_c_view();
-            let mut role_state = view.role_state_class_c_mut();
-            role_state.members_mut().insert(member_did.to_string());
-            role_state
-                .system_assign_role(member_did.as_ref(), role, &*deps.clock)
-                .map_err(|e| ContextError::MembershipFailed(e.to_string()))?
-        };
-        cell.class_c_view().membership_class_c_mut().add_member(
-            member_did.clone(),
-            role.to_owned(),
-            tokens,
-        );
-        Ok(())
-    })();
-    // ADR-049 §Decision 9 / finding N1: the roster insert, role assignment, and
-    // membership add are coalesced Class-C mutations with NO co-located persist —
-    // durability rides on this handler's `mutated` flag. A `mutated:false` here
-    // silently lost the inserted member on a ≤50 ms crash. The `members_mut()`
-    // insert lands BEFORE the only fallible step (`system_assign_role`), so ANY
-    // error out of the closure is a PARTIAL mutation → `err_mutated` (persist the
-    // partial state so the coalesced flush keeps the snapshot in sync); success →
-    // `ok_mutated` so the member + role survive respawn.
+    // The role-state admission goes through the one admission path,
+    // `check_admission` then `admit`, and the membership add rides the same
+    // fail-closed persist: a member the signer set names holds the signer
+    // capabilities from admission (ADR-031 §6), so the insert can grant. An
+    // undefined role refuses before any write.
+    let context_id = cell.handle.context_id().to_owned();
+    let clock = std::sync::Arc::clone(&deps.clock);
+    let result = cell
+        .commit_class_s_keep(deps, &context_id, |mut view| {
+            let state = view.rest_mut();
+            let admission = state
+                .role_state
+                .check_admission(member_did.as_ref(), role)
+                .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
+            let tokens = state.role_state.admit(admission, &*clock);
+            state
+                .membership
+                .add_member(member_did.clone(), role.to_owned(), tokens);
+            Ok(())
+        })
+        .await;
     let outcome = match &result {
         Ok(()) => Outcome::ok_mutated(()),
         Err(e) => Outcome::err_mutated(outcome_error_sketch(e)),
@@ -649,19 +639,19 @@ fn handle_test_insert_member(
 /// Handle [`MessagingCommand::TestGrantMemberCapability`] (actor-shape,
 /// test-only).
 ///
-/// Inserts `capability` into the member's §7.2.2 Tier-2
-/// `role_state.member_capabilities` cache — exactly as the runtime fixture
-/// `authorizing_role_state` grants `Capability::OutletCallAll`, and as the
-/// governance role-execution path does at `governance.rs` — but without the
-/// round-trip. The insert is a Class-S authority GROW that DELIBERATELY
-/// bypasses the capability ceiling (matching the fixture): the ceiling is
-/// downward-auth Class-S with no structural-view `&mut`, so this seam reaches
-/// `role_state.member_capabilities` through the whole-state
+/// Gives the member `capability` on top of its role through
+/// [`ContextRoleState::assign_fixture_capabilities`](scp_protocol::context::roles::ContextRoleState::assign_fixture_capabilities),
+/// the ceiling-checked fixture writer, so the seam cannot grant a capability
+/// the context's ceiling in effect does not contain (spec 07 §7.2.2). The
+/// writer assigns a role that is not a genesis role, so a context the seam
+/// touched does not restore (`ContextError::RoleStateRejected`). The grant
+/// rides the whole-state
 /// [`commit_class_s_keep`](scp_runtime_core::context::actor::class_s::ClassSCell::commit_class_s_keep)
 /// combinator (fail-closed persist; the grant is KEPT in memory even if the
 /// durable write fails, and the run loop retries it). Rejects an inactive
-/// context (pre-mutation gate → clean `err`, `mutated:false`) and an
-/// unrecognized capability stem.
+/// context and an unrecognized capability stem before any mutation, and a
+/// capability outside the ceiling or a non-member with no write
+/// (`ContextError::PermissionDenied` and `ContextError::MemberNotFound`).
 #[cfg(feature = "outlet-capability-test-grant")]
 async fn handle_test_grant_member_capability(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
@@ -688,14 +678,18 @@ async fn handle_test_grant_member_capability(
         return Outcome::err(sketch);
     };
     let member = member_did.to_string();
+    let clock = std::sync::Arc::clone(&deps.clock);
     let commit = cell.commit_class_s_keep(deps, context_id, move |mut view| {
         view.rest_mut()
             .role_state
-            .member_capabilities
-            .entry(member)
-            .or_default()
-            .insert(cap);
-        Ok(())
+            .assign_fixture_capabilities(&member, std::slice::from_ref(&cap), &*clock)
+            .map(|_| ())
+            .map_err(|e| match e {
+                scp_protocol::context::roles::RoleError::MemberNotInContext(m) => {
+                    ContextError::MemberNotFound(m)
+                }
+                other => ContextError::PermissionDenied(other.to_string()),
+            })
     });
     let (outcome, reply_result) = match tokio::time::timeout(HANDLER_TIMEOUT, commit).await {
         Ok(Ok(())) => (Outcome::ok_mutated(()), Ok(())),
@@ -879,7 +873,7 @@ async fn handle_deliver_incoming(
 ) -> Outcome<()> {
     // ADR-049 §9 (RED-CS3): a fail-closed-persist obligation populated when the
     // receive cascade performs a downward-auth mutation (a `suspended_capabilities`
-    // GROW or an `AssignRole` `member_capabilities` replacement). Owned HERE as a
+    // GROW or an `AssignRole` role-assignment replacement). Owned HERE as a
     // `&mut Option<ClassSCommitToken>` sink, at the cell boundary, so the obligation
     // is `commit`ted (a fail-closed, keep-direction persist) once the borrowing
     // `class_c_view` drops — it must not ride only the coalesced persist (a ≤50ms

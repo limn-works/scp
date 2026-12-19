@@ -683,6 +683,32 @@ pub const CTX_2141: &str = "SCP-CTX-2141";
 ///
 /// Maps from `ContextError::ProposalIdMismatch`.
 pub const CTX_2142: &str = "SCP-CTX-2142";
+/// Signer refused by the ceiling.
+///
+/// An `AddSigner`, or the creation of a `Threshold` context, was refused
+/// because the context's ceiling in effect does not contain
+/// `governance:vote` (ADR-031 §6 amendment).
+///
+/// Maps from `ContextError::CeilingExcludesSignerCapability`.
+pub const CTX_2143: &str = "SCP-CTX-2143";
+/// Governance action outside its permitted models.
+///
+/// A governance action was refused because the context's governance model is
+/// not one the action's row of the model table permits; `AddSigner`,
+/// `RemoveSigner`, `ModifyThreshold` and `ReconfigureGovernance` need
+/// `Threshold` (ADR-031 §6 amendment).
+///
+/// Maps from `ContextError::GovernanceModelForbidsAction`.
+pub const CTX_2144: &str = "SCP-CTX-2144";
+/// Role state rejected at import or restore.
+///
+/// A snapshot's role state breaks a rule its genesis params or governance
+/// model set: an assignment, suspension or block of a non-member, an
+/// assignment of a non-genesis role, a signer set its model does not allow,
+/// or a ceiling that differs from an immutable genesis ceiling.
+///
+/// Maps from `ContextError::RoleStateRejected`.
+pub const CTX_2145: &str = "SCP-CTX-2145";
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.

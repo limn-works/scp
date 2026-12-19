@@ -1111,22 +1111,23 @@ async fn application_layer_demo() {
         &scp_clock::TestClock::new(1_700_000_000),
     )
     .unwrap();
-    role_state.members.insert(ALICE_DID.to_owned());
-    {
-        let caps = role_state
-            .member_capabilities
-            .entry(ALICE_DID.to_owned())
-            .or_default();
-        caps.insert(Capability::OutletRegister);
-        caps.insert(Capability::OutletCallAll);
-    }
+    role_state.insert_member_for_test(ALICE_DID.to_owned());
+    role_state
+        .assign_fixture_capabilities(
+            ALICE_DID,
+            &[Capability::OutletRegister, Capability::OutletCallAll],
+            &scp_clock::TestClock::new(1_700_000_000),
+        )
+        .expect("both capabilities are in the ceiling");
     for invoker in [BOB_DID, CHARLIE_DID] {
-        role_state.members.insert(invoker.to_owned());
+        role_state.insert_member_for_test(invoker.to_owned());
         role_state
-            .member_capabilities
-            .entry(invoker.to_owned())
-            .or_default()
-            .insert(Capability::OutletCallAll);
+            .assign_fixture_capabilities(
+                invoker,
+                &[Capability::OutletCallAll],
+                &scp_clock::TestClock::new(1_700_000_000),
+            )
+            .expect("the capability is in the ceiling");
     }
 
     let mut registry = OutletRegistry::new();

@@ -226,40 +226,37 @@ pub fn detect_deadlock(
     context: &GovernanceContext,
     detection_state: &DeadlockDetectionState,
 ) -> Vec<DeadlockCondition> {
-    let config = engine.model_config();
+    let config = engine.model_config(&context.quorum);
     let mut conditions = Vec::new();
 
     match config {
-        GovernanceModelConfig::SingleAdmin { .. } => {
+        // A roster naming no admin under `SingleAdmin` decides nothing.
+        None | Some(GovernanceModelConfig::SingleAdmin { .. }) => {
             // SingleAdmin cannot deadlock (single authority).
         }
-        GovernanceModelConfig::Threshold {
-            signers, threshold, ..
-        } => {
-            // Deadlock: fewer than threshold signers are active members.
-            let active_members: Vec<&DID> = context.members.iter().map(|(did, _)| did).collect();
-            let active_signers: Vec<&DID> = signers
-                .iter()
-                .filter(|s| active_members.contains(s))
-                .collect();
-            #[allow(clippy::cast_possible_truncation)]
-            if (active_signers.len() as u32) < threshold {
-                let unavailable: Vec<DID> = signers
+        Some(GovernanceModelConfig::Threshold { threshold, .. }) => {
+            // Deadlock: fewer than threshold signers are members. The quorum
+            // is the role state's signer set (ADR-031 §6), which keeps a
+            // departed member.
+            let quorum = &context.quorum;
+            if usize::try_from(threshold).is_ok_and(|t| quorum.voting.len() < t) {
+                let unavailable: Vec<DID> = quorum
+                    .signers
                     .iter()
-                    .filter(|s| !active_members.contains(s))
+                    .filter(|s| !quorum.can_sign(s))
                     .cloned()
                     .collect();
                 conditions.push(DeadlockCondition::ThresholdInsufficient {
                     threshold,
-                    active_signers: active_signers.len(),
+                    active_signers: quorum.voting.len(),
                     unavailable,
                 });
             }
         }
-        GovernanceModelConfig::Majority {
+        Some(GovernanceModelConfig::Majority {
             min_participation_bps,
             ..
-        } => {
+        }) => {
             // Deadlock: fewer than ceil(eligible * min_participation_bps / 10000) responsive
             // over 3 consecutive windows.
             let eligible = engine.eligible_voters(context);
@@ -292,7 +289,7 @@ pub fn detect_deadlock(
                 });
             }
         }
-        GovernanceModelConfig::Unanimity { .. } => {
+        Some(GovernanceModelConfig::Unanimity { .. }) => {
             // Deadlock: any eligible voter offline beyond 7 days.
             let eligible = engine.eligible_voters(context);
             for did in &eligible {
@@ -447,7 +444,8 @@ mod tests {
     use scp_protocol::context::governance::multisig::ThresholdEngine;
     use scp_protocol::context::governance::unanimity::UnanimityEngine;
     use scp_protocol::context::governance::{
-        GovernanceAction, GovernanceEngine, KeyResolver, ProposalStatus, SingleAdminEngine,
+        GovernanceAction, GovernanceEngine, GovernanceRoster, KeyResolver, ProposalStatus,
+        SingleAdminEngine,
     };
 
     fn alice() -> DID {
@@ -496,14 +494,15 @@ mod tests {
     }
 
     fn threshold_context(now: u64) -> GovernanceContext {
+        // Alice, Bob and Carol are the signers, all members, threshold 2.
         GovernanceContext {
+            quorum: GovernanceRoster::all_members(&[alice(), bob(), carol()], 2),
             context_id: "ctx-timeout-test".to_owned(),
             members: vec![
                 (alice(), "admin".to_owned()),
                 (bob(), "admin".to_owned()),
                 (carol(), "admin".to_owned()),
             ],
-            admin_dids: vec![alice(), bob(), carol()],
             current_epoch: Some(1),
             now,
         }
@@ -511,6 +510,7 @@ mod tests {
 
     fn majority_context(now: u64) -> GovernanceContext {
         GovernanceContext {
+            quorum: GovernanceRoster::single_admin(alice()),
             context_id: "ctx-majority-test".to_owned(),
             members: vec![
                 (alice(), "member".to_owned()),
@@ -518,7 +518,6 @@ mod tests {
                 (carol(), "member".to_owned()),
                 (dave(), "member".to_owned()),
             ],
-            admin_dids: vec![alice()],
             current_epoch: Some(1),
             now,
         }
@@ -526,13 +525,13 @@ mod tests {
 
     fn unanimity_context(now: u64) -> GovernanceContext {
         GovernanceContext {
+            quorum: GovernanceRoster::single_admin(alice()),
             context_id: "ctx-unanimity-test".to_owned(),
             members: vec![
                 (alice(), "member".to_owned()),
                 (bob(), "member".to_owned()),
                 (carol(), "member".to_owned()),
             ],
-            admin_dids: vec![alice()],
             current_epoch: Some(1),
             now,
         }
@@ -545,8 +544,7 @@ mod tests {
 
     #[test]
     fn threshold_proposal_expires_after_deadline() {
-        let mut engine =
-            ThresholdEngine::new(vec![alice(), bob(), carol()], 2, 300, mock_resolver()).unwrap();
+        let mut engine = ThresholdEngine::new(300, mock_resolver()).unwrap();
 
         let now = 1_000_000;
         let ctx = threshold_context(now);
@@ -662,8 +660,7 @@ mod tests {
 
     #[test]
     fn proposer_departure_invalidates_pending_proposal() {
-        let mut engine =
-            ThresholdEngine::new(vec![alice(), bob(), carol()], 2, 300, mock_resolver()).unwrap();
+        let mut engine = ThresholdEngine::new(300, mock_resolver()).unwrap();
 
         let now = 1_000_000;
         let ctx = threshold_context(now);
@@ -698,8 +695,7 @@ mod tests {
 
     #[test]
     fn voter_departure_recalculates_quorum_threshold() {
-        let mut engine =
-            ThresholdEngine::new(vec![alice(), bob(), carol()], 2, 300, mock_resolver()).unwrap();
+        let mut engine = ThresholdEngine::new(300, mock_resolver()).unwrap();
 
         let now = 1_000_000;
         let ctx = threshold_context(now);
@@ -766,15 +762,19 @@ mod tests {
 
     #[test]
     fn threshold_deadlock_detected_when_too_few_active_signers() {
-        let engine =
-            ThresholdEngine::new(vec![alice(), bob(), carol()], 2, 300, mock_resolver()).unwrap();
+        let engine = ThresholdEngine::new(300, mock_resolver()).unwrap();
 
         let now = 1_000_000;
         // Only Alice is an active member (bob and carol departed).
         let ctx = GovernanceContext {
+            quorum: GovernanceRoster {
+                signers: vec![alice(), bob(), carol()],
+                voting: vec![alice()],
+                threshold: 2,
+                ..GovernanceRoster::default()
+            },
             context_id: "ctx-deadlock-test".to_owned(),
             members: vec![(alice(), "admin".to_owned())],
-            admin_dids: vec![alice()],
             current_epoch: Some(1),
             now,
         };
@@ -924,8 +924,7 @@ mod tests {
 
     #[test]
     fn collect_active_voters_returns_voters_from_pending_proposals() {
-        let mut engine =
-            ThresholdEngine::new(vec![alice(), bob(), carol()], 2, 300, mock_resolver()).unwrap();
+        let mut engine = ThresholdEngine::new(300, mock_resolver()).unwrap();
 
         let now = 1_000_000;
         let ctx = threshold_context(now);
@@ -974,8 +973,7 @@ mod tests {
 
     #[test]
     fn collect_active_voters_includes_rejections() {
-        let mut engine =
-            ThresholdEngine::new(vec![alice(), bob(), carol()], 2, 300, mock_resolver()).unwrap();
+        let mut engine = ThresholdEngine::new(300, mock_resolver()).unwrap();
 
         let now = 1_000_000;
         let ctx = threshold_context(now);
@@ -1006,11 +1004,11 @@ mod tests {
 
     #[test]
     fn single_admin_never_deadlocks() {
-        let engine = SingleAdminEngine::new(alice(), mock_resolver());
+        let engine = SingleAdminEngine::new(mock_resolver());
         let ctx = GovernanceContext {
+            quorum: GovernanceRoster::single_admin(alice()),
             context_id: "ctx-single-admin".to_owned(),
             members: vec![(alice(), "admin".to_owned())],
-            admin_dids: vec![alice()],
             current_epoch: Some(1),
             now: 1_000_000,
         };
@@ -1021,8 +1019,7 @@ mod tests {
 
     #[test]
     fn no_deadlock_when_sufficient_signers_active() {
-        let engine =
-            ThresholdEngine::new(vec![alice(), bob(), carol()], 2, 300, mock_resolver()).unwrap();
+        let engine = ThresholdEngine::new(300, mock_resolver()).unwrap();
 
         let ctx = threshold_context(1_000_000);
         let state = DeadlockDetectionState::default();

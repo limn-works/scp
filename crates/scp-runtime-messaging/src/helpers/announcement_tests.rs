@@ -214,12 +214,25 @@ fn writable_encrypted_state(ctx_byte: u8, member: &str) -> state::PerContextStat
         Vec::new(),
     );
     st.members.insert(scp_did::DID(member.to_owned()));
-    st.role_state.members.insert(member.to_owned());
+    st.role_state.insert_member_for_test(member.to_owned());
     let mut caps = HashSet::new();
     caps.insert(Capability::MessagesWrite);
     st.role_state
-        .member_capabilities
-        .insert(member.to_owned(), caps);
+        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(
+            st.role_state
+                .ceiling()
+                .iter()
+                .cloned()
+                .chain(caps.iter().cloned()),
+        ))
+        .expect("well-formed ceiling");
+    st.role_state
+        .assign_fixture_capabilities(
+            member,
+            &caps.iter().cloned().collect::<Vec<_>>(),
+            &scp_clock::SystemClock,
+        )
+        .unwrap();
     st
 }
 
@@ -490,11 +503,22 @@ async fn a_processed_removal_admits_the_rejoiners_lower_epoch_announcement() {
         Vec::new(),
     );
     state.members.insert(scp_did::DID(LOCAL.to_owned()));
-    state.role_state.members.insert(LOCAL.to_owned());
-    state.role_state.member_capabilities.insert(
-        LOCAL.to_owned(),
-        std::iter::once(Capability::MessagesWrite).collect(),
-    );
+    state.role_state.insert_member_for_test(LOCAL.to_owned());
+    state
+        .role_state
+        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(
+            state
+                .role_state
+                .ceiling()
+                .iter()
+                .cloned()
+                .chain([Capability::MessagesWrite]),
+        ))
+        .expect("well-formed ceiling");
+    state
+        .role_state
+        .assign_fixture_capabilities(LOCAL, &[Capability::MessagesWrite], &scp_clock::SystemClock)
+        .unwrap();
 
     assert!(
         ingest_v2_announcement(&mut state, &deps, 0x35, DIRECT_BOB, 1, 1, [0x51; 32])
@@ -545,4 +569,70 @@ async fn a_processed_removal_admits_the_rejoiners_lower_epoch_announcement() {
         .copied()
         .map(|r| (r.routing_id, r.epoch));
     assert_eq!(record, Some(([0x52; 32], Some(0))));
+}
+
+/// Spec 05 §5.3.2 step 8 on the receive path: once the ceiling in effect drops
+/// `messages:write`, the receiver refuses a content message from a member
+/// whose role still lists it. The same message delivers before the lowering.
+#[tokio::test]
+async fn receiver_rejects_message_write_after_ceiling_lowered() {
+    use scp_protocol::context::roles::{Capability, CapabilityCeiling};
+
+    let deps = new_test_deps().await;
+    let mut state = writable_encrypted_state(0x3c, DIRECT_ALICE);
+    let ctx = ctx_hex(0x3c);
+    let ctx_bytes = [0x3cu8; 32];
+    let mut sink: Option<scp_runtime_core::context::actor::class_s::ClassSCommitToken> = None;
+
+    let delivered = crate::helpers::deliver_message_and_drain_buffered(
+        &mut scp_runtime_core::context::actor::class_s::ClassCMut::from_state_for_test(&mut state),
+        &deps,
+        &ctx,
+        &ctx_bytes,
+        DIRECT_ALICE,
+        &minimal_inner(&ctx, DIRECT_ALICE, 1),
+        b"hello",
+        true,
+        &mut sink,
+    )
+    .await;
+    assert!(
+        matches!(delivered, Ok(false)),
+        "control: delivered before the lowering; got {delivered:?}"
+    );
+
+    let lowered = CapabilityCeiling::new(
+        state
+            .role_state
+            .ceiling()
+            .iter()
+            .filter(|c| **c != Capability::MessagesWrite)
+            .cloned(),
+    );
+    state.role_state.set_ceiling(lowered).expect("well-formed");
+    assert!(
+        state
+            .role_state
+            .assignment(DIRECT_ALICE)
+            .and_then(|a| state.role_state.role_definition(&a.role_name))
+            .is_some_and(|role| role.capabilities.contains(&Capability::MessagesWrite)),
+        "the member's role still lists messages:write"
+    );
+
+    let refused = crate::helpers::deliver_message_and_drain_buffered(
+        &mut scp_runtime_core::context::actor::class_s::ClassCMut::from_state_for_test(&mut state),
+        &deps,
+        &ctx,
+        &ctx_bytes,
+        DIRECT_ALICE,
+        &minimal_inner(&ctx, DIRECT_ALICE, 2),
+        b"hello again",
+        true,
+        &mut sink,
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("messages:write")),
+        "the receiver masks the grant by the ceiling in effect; got {refused:?}"
+    );
 }

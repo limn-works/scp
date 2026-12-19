@@ -659,7 +659,7 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
+    use crate::context::roles::{Capability, CapabilityCeiling, ContextRoleState, RoleDefinition};
 
     /// Creates a test capability ceiling with outlet-related capabilities.
     fn test_ceiling() -> CapabilityCeiling {
@@ -703,8 +703,14 @@ mod tests {
         .into_iter()
         .collect();
         state
-            .member_capabilities
-            .insert(member_did.to_owned(), member_caps);
+            .define_role_for_test(RoleDefinition {
+                name: "limited".to_owned(),
+                capabilities: member_caps,
+            })
+            .unwrap();
+        state
+            .system_assign_role(member_did, "limited", &scp_clock::SystemClock)
+            .unwrap();
         state
     }
 

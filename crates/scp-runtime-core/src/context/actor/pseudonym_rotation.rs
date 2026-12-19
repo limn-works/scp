@@ -1016,9 +1016,9 @@ mod tests {
         assert!(state.class_s.pseudonym_rotation.membership_change_pending);
         assert!(!state.membership.contains(PEER));
         assert!(!state.members.contains(&scp_did::DID::from(PEER)));
-        assert!(!state.role_state.members.contains(PEER));
-        assert!(!state.role_state.assignments.contains_key(PEER));
-        assert!(!state.role_state.member_capabilities.contains_key(PEER));
+        assert!(!state.role_state.members().contains(PEER));
+        assert!(state.role_state.assignment(PEER).is_none());
+        assert!(state.role_state.effective_capabilities(PEER).is_empty());
         assert!(state.access.access_key_store.get(CTX, PEER).is_none());
     }
 
@@ -1070,11 +1070,21 @@ mod tests {
             .membership
             .add_member(scp_did::DID::from(did), "member".to_owned(), Vec::new());
         state.members.insert(scp_did::DID::from(did));
-        state.role_state.members.insert(did.to_owned());
-        state.role_state.member_capabilities.insert(
-            did.to_owned(),
-            std::iter::once(scp_protocol::context::roles::Capability::MessagesWrite).collect(),
+        state.role_state.insert_member_for_test(did.to_owned());
+        let write = [scp_protocol::context::roles::Capability::MessagesWrite];
+        let widened = scp_protocol::context::roles::CapabilityCeiling::new(
+            state
+                .role_state
+                .ceiling()
+                .iter()
+                .cloned()
+                .chain(write.clone()),
         );
+        state.role_state.set_ceiling(widened).unwrap();
+        state
+            .role_state
+            .assign_fixture_capabilities(did, &write, &scp_clock::SystemClock)
+            .unwrap();
         let key = scp_protocol::crypto::access_keys::generate_access_key(CTX, did);
         state.access.access_key_store.set(CTX, did, key);
         state

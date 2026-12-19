@@ -522,13 +522,13 @@ mod tests {
     /// Create a test governance context with standard members.
     fn test_governance_context() -> GovernanceContext {
         GovernanceContext {
+            quorum: crate::context::governance::GovernanceRoster::single_admin(alice()),
             context_id: "ctx-mls-test".to_owned(),
             members: vec![
                 (alice(), "admin".to_owned()),
                 (bob(), "member".to_owned()),
                 (carol(), "member".to_owned()),
             ],
-            admin_dids: vec![alice()],
             current_epoch: Some(5),
             now: 1_700_000_000,
         }

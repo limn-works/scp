@@ -342,11 +342,22 @@ fn activate(state: &mut PerContextState) {
             .membership
             .add_member(DID::from(did), "member".to_owned(), Vec::new());
         state.members.insert(DID::from(did));
-        state.role_state.members.insert(did.to_owned());
-        state.role_state.member_capabilities.insert(
-            did.to_owned(),
-            std::collections::HashSet::from([Capability::MessagesWrite]),
-        );
+        state.role_state.insert_member_for_test(did.to_owned());
+        state
+            .role_state
+            .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(
+                state
+                    .role_state
+                    .ceiling()
+                    .iter()
+                    .cloned()
+                    .chain([Capability::MessagesWrite]),
+            ))
+            .expect("well-formed ceiling");
+        state
+            .role_state
+            .assign_fixture_capabilities(did, &[Capability::MessagesWrite], &scp_clock::SystemClock)
+            .unwrap();
     }
 }
 
@@ -1403,7 +1414,8 @@ mod operations {
         assert!(
             snapshot
                 .role_state
-                .suspended_for(BOB)
+                .suspended_capabilities
+                .get(BOB)
                 .is_some_and(|s| s.contains(&Capability::MessagesWrite)),
             "Bob's write is suspended durably"
         );

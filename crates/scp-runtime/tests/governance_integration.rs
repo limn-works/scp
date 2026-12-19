@@ -397,6 +397,13 @@ async fn ac3_threshold_propose_approve_execute() {
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    // The genesis signers are members, so each can vote (ADR-031 §6).
+    for signer in [bob(), carol()] {
+        manager
+            .test_insert_member(ctx_id, signer, "member")
+            .await
+            .unwrap();
+    }
 
     let action = GovernanceAction::ChangeRole {
         did: alice(),
@@ -1094,6 +1101,13 @@ async fn ac6_rejected_threshold_proposal() {
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    // The genesis signers are members, so each can vote (ADR-031 §6).
+    for signer in [bob(), carol()] {
+        manager
+            .test_insert_member(ctx_id, signer, "member")
+            .await
+            .unwrap();
+    }
 
     let action = GovernanceAction::ChangeRole {
         did: alice(),
@@ -1157,17 +1171,17 @@ async fn ac7_expired_proposal_does_not_execute() {
     // Test expiry by directly using the engine with a GovernanceContext whose
     // `now` is past the voting deadline.
     let signers = vec![alice(), bob(), carol()];
-    let mut engine = ThresholdEngine::new(signers, 2, 300, mock_key_resolver()).unwrap();
+    let mut engine = ThresholdEngine::new(300, mock_key_resolver()).unwrap();
 
     let now = 1_000_000;
     let ctx = GovernanceContext {
+        quorum: scp_protocol::context::governance::GovernanceRoster::all_members(&signers, 2),
         context_id: "ctx-expire-test".into(),
         members: vec![
             (alice(), "admin".into()),
             (bob(), "admin".into()),
             (carol(), "admin".into()),
         ],
-        admin_dids: vec![alice(), bob(), carol()],
         current_epoch: Some(1),
         now,
     };
@@ -1536,9 +1550,9 @@ async fn execute_remove_member_clears_suspension() {
         rs.suspended_for(bob().as_ref()).is_none(),
         "execute_remove_member MUST clear the removed member's suspended_capabilities (spec §5.6.1)"
     );
-    assert!(!rs.members.contains(bob().as_ref()));
-    assert!(!rs.assignments.contains_key(bob().as_ref()));
-    assert!(!rs.member_capabilities.contains_key(bob().as_ref()));
+    assert!(!rs.members().contains(bob().as_ref()));
+    assert!(rs.assignment(bob().as_ref()).is_none());
+    assert!(rs.effective_capabilities(bob().as_ref()).is_empty());
 }
 
 #[tokio::test]
@@ -1739,9 +1753,9 @@ async fn leave_context_clears_suspension() {
         rs.suspended_for(bob().as_ref()).is_none(),
         "leave_context MUST clear the departing member's suspended_capabilities (spec §5.6.1)"
     );
-    assert!(!rs.members.contains(bob().as_ref()));
-    assert!(!rs.assignments.contains_key(bob().as_ref()));
-    assert!(!rs.member_capabilities.contains_key(bob().as_ref()));
+    assert!(!rs.members().contains(bob().as_ref()));
+    assert!(rs.assignment(bob().as_ref()).is_none());
+    assert!(rs.effective_capabilities(bob().as_ref()).is_empty());
 }
 
 #[tokio::test]
@@ -1819,6 +1833,13 @@ async fn ac10_add_signer_action() {
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    // The genesis signers are members, so each can vote (ADR-031 §6).
+    for signer in [bob(), carol()] {
+        manager
+            .test_insert_member(ctx_id, signer, "member")
+            .await
+            .unwrap();
+    }
 
     let sk_alice = signing_key_for_did(&alice());
 
@@ -1873,6 +1894,167 @@ async fn ac10_add_signer_action() {
         .await
         .unwrap();
     assert_eq!(status, ProposalStatus::Approved);
+
+    // ADR-031 §6: Dave was admitted as a plain member and AddSigner put him
+    // in the signer set, so he holds both signer capabilities, which the
+    // ceiling contains.
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    let vote = Capability::new("governance:vote").expect("known capability");
+    let propose = Capability::new("governance:propose").expect("known capability");
+    assert!(rs.is_signer(dave().as_ref()));
+    assert!(rs.member_has_capability(dave().as_ref(), &vote));
+    assert!(rs.member_has_capability(dave().as_ref(), &propose));
+}
+
+/// ADR-031 §6: creation seeds the signer set from the genesis Threshold
+/// model, so a creator it names is a signer from creation and a creator it
+/// does not name is not.
+#[tokio::test]
+async fn threshold_creator_named_as_signer_is_in_signer_set_at_creation() {
+    for (ctx_id, signers, expect_signer) in [
+        ("ctx-creator-signer", vec![alice(), bob()], true),
+        ("ctx-creator-not-signer", vec![bob(), carol()], false),
+    ] {
+        let manager = new_manager();
+        let params = ContextParams {
+            ceiling: governance_ceiling(),
+            governance: GovernanceModel::Threshold {
+                threshold: 1,
+                signers,
+            },
+            ..ContextParams::default()
+        };
+        manager
+            .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+            .await
+            .unwrap();
+        let rs = manager.get_role_state(ctx_id).await.unwrap();
+        assert_eq!(rs.is_signer(alice().as_ref()), expect_signer, "{ctx_id}");
+        assert!(
+            rs.is_signer(bob().as_ref()),
+            "{ctx_id}: bob is a genesis signer"
+        );
+    }
+}
+
+/// Spec 05 §5.3.2 step 8: creation builds the role state from the genesis
+/// params, so a custom role the params define is defined in the created
+/// context with exactly its capabilities, the signer set is the genesis
+/// signer list, and the persisted record restores against the same params.
+#[tokio::test]
+async fn created_context_holds_genesis_custom_roles() {
+    use scp_protocol::context::roles::{CapabilityCeiling, ContextRoleState, RoleDefinition};
+
+    let manager = new_manager();
+    let ctx_id = "ctx-genesis-custom-roles";
+    let ceiling = governance_ceiling();
+    let reviewer = RoleDefinition::new(
+        "reviewer",
+        [Capability::MessagesRead].into(),
+        &CapabilityCeiling::new(ceiling.iter().cloned()),
+    )
+    .expect("the reviewer role is inside the ceiling");
+    let params = ContextParams {
+        ceiling,
+        roles: vec![reviewer],
+        governance: GovernanceModel::Threshold {
+            threshold: 1,
+            signers: vec![alice(), bob()],
+        },
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params.clone(), alice(), None, Vec::new())
+        .await
+        .unwrap();
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    assert_eq!(
+        rs.role_definition("reviewer").map(|r| &r.capabilities),
+        Some(&[Capability::MessagesRead].into()),
+        "the genesis custom role is defined with exactly its capabilities"
+    );
+    assert_eq!(
+        rs.signers().cloned().collect::<Vec<_>>(),
+        vec![alice().0, bob().0],
+        "the signer set is the genesis signer list"
+    );
+    let restored = ContextRoleState::from_record(rs.to_record(), ctx_id, 1, &params)
+        .expect("the created role state restores against its genesis params");
+    assert!(restored.role_definition("reviewer").is_some());
+}
+
+/// ADR-031 §6: a genesis Threshold signer who joins after creation through
+/// `AddMember` holds the signer capabilities from admission; a plain member
+/// does not.
+#[tokio::test]
+async fn threshold_signer_admitted_by_add_member_holds_signer_capabilities() {
+    let manager = new_manager();
+    let ctx_id = "ctx-admit-signer";
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        governance: GovernanceModel::Threshold {
+            threshold: 1,
+            signers: vec![alice(), bob()],
+        },
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+    let sk_alice = signing_key_for_did(&alice());
+    for did in [bob(), carol()] {
+        let (proposal, _, _) = manager
+            .propose_governance_action(
+                ctx_id,
+                &alice(),
+                GovernanceAction::AddMember {
+                    did,
+                    role: "observer".into(),
+                },
+                &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proposal.status, ProposalStatus::Approved);
+    }
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    let vote = Capability::new("governance:vote").expect("known capability");
+    assert!(
+        rs.member_has_capability(bob().as_ref(), &vote),
+        "the observer role gives no vote; bob's place in the signer set does"
+    );
+    assert!(!rs.member_has_capability(carol().as_ref(), &vote));
+    assert!(!rs.is_signer(carol().as_ref()));
+}
+
+/// Spec 05 §5.3.2 step 8: a Threshold model whose ceiling lacks
+/// `governance:vote` names signers that could never vote, so creation is
+/// refused with the signer-ceiling error.
+#[tokio::test]
+async fn threshold_creation_rejected_when_ceiling_lacks_governance_vote() {
+    let manager = new_manager();
+    let ceiling: Vec<Capability> = governance_ceiling()
+        .into_iter()
+        .filter(|c| *c != Capability::new("governance:vote").expect("known capability"))
+        .collect();
+    let params = ContextParams {
+        ceiling,
+        governance: GovernanceModel::Threshold {
+            threshold: 1,
+            signers: vec![alice()],
+        },
+        ..ContextParams::default()
+    };
+    let err = manager
+        .create_context("ctx-voteless".into(), params, alice(), None, Vec::new())
+        .await
+        .expect_err("a voteless Threshold context is refused");
+    assert!(
+        format!("{err:?}").contains("CeilingExcludesSignerCapability"),
+        "{err:?}"
+    );
+    assert!(manager.get_role_state("ctx-voteless").await.is_none());
 }
 
 #[tokio::test]
@@ -2029,6 +2211,13 @@ async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    // The genesis signers are members, so each can vote (ADR-031 §6).
+    for signer in [bob(), carol()] {
+        manager
+            .test_insert_member(ctx_id, signer, "member")
+            .await
+            .unwrap();
+    }
 
     let sk_alice = signing_key_for_did(&alice());
     let (proposal, _, _) = manager
@@ -2045,9 +2234,11 @@ async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
     // Still pending — unanimity override means all 3 signers needed, not just 2.
     assert_eq!(proposal.status, ProposalStatus::Pending);
 
-    // Bob approves (2/3).
+    // Bob's approval reaches the threshold of 2, and the execution refuses
+    // the extension: ExtendTtl needs every member's approval, and Carol, a
+    // member, has not given hers.
     let sk_bob = signing_key_for_did(&bob());
-    let (status, _) = manager
+    let refused = manager
         .vote_on_proposal(
             ctx_id,
             &proposal.proposal_id,
@@ -2055,33 +2246,11 @@ async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
             true,
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_bob.clone()),
         )
-        .await
-        .unwrap();
-    // With unanimity override, 2/3 is not enough.
-    // Note: if the engine treats ExtendTtl as normal threshold, this would be Approved.
-    // The test documents the expected behavior per spec.
-    // If the engine does NOT enforce unanimity override at the engine level (relying
-    // on ContextManager to enforce it), 2/3 would approve. Both are valid patterns;
-    // we test the actual behavior.
-    if status == ProposalStatus::Pending {
-        // Unanimity override enforced: need Carol too.
-        let sk_carol = signing_key_for_did(&carol());
-        let (final_status, _) = manager
-            .vote_on_proposal(
-                ctx_id,
-                &proposal.proposal_id,
-                &carol(),
-                true,
-                &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_carol.clone()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(final_status, ProposalStatus::Approved);
-    } else {
-        // Engine approved at threshold level; ContextManager enforces unanimity
-        // for ExtendTtl separately. The proposal approval is still correct.
-        assert_eq!(status, ProposalStatus::Approved);
-    }
+        .await;
+    assert!(
+        matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("unanimous")),
+        "{refused:?}"
+    );
 }
 
 // =========================================================================
@@ -2349,14 +2518,20 @@ fn ac14_threshold_deadlock_insufficient_active_signers() {
     use scp_runtime_types::context::governance::timeout::detect_deadlock;
 
     let signers = vec![alice(), bob(), carol()];
-    let engine = ThresholdEngine::new(signers, 2, 300, mock_key_resolver()).unwrap();
+    let engine = ThresholdEngine::new(300, mock_key_resolver()).unwrap();
 
     let now = 1_000_000;
     // Only Alice is an active member (bob and carol departed).
     let ctx = GovernanceContext {
+        // Bob and Carol stay in the signer set but are no longer members.
+        quorum: scp_protocol::context::governance::GovernanceRoster {
+            signers,
+            voting: vec![alice()],
+            threshold: 2,
+            ..scp_protocol::context::governance::GovernanceRoster::default()
+        },
         context_id: "ctx-deadlock".into(),
         members: vec![(alice(), "admin".into())],
-        admin_dids: vec![alice()],
         current_epoch: Some(1),
         now,
     };
@@ -2386,16 +2561,16 @@ fn ac14_no_deadlock_when_sufficient_signers() {
     use scp_runtime_types::context::governance::timeout::detect_deadlock;
 
     let signers = vec![alice(), bob(), carol()];
-    let engine = ThresholdEngine::new(signers, 2, 300, mock_key_resolver()).unwrap();
+    let engine = ThresholdEngine::new(300, mock_key_resolver()).unwrap();
 
     let ctx = GovernanceContext {
+        quorum: scp_protocol::context::governance::GovernanceRoster::all_members(&signers, 2),
         context_id: "ctx-no-deadlock".into(),
         members: vec![
             (alice(), "admin".into()),
             (bob(), "admin".into()),
             (carol(), "admin".into()),
         ],
-        admin_dids: vec![alice(), bob(), carol()],
         current_epoch: Some(1),
         now: 1_000_000,
     };
@@ -2414,6 +2589,7 @@ fn ac14_majority_deadlock_unresponsive_voters() {
 
     let now = 1_000_000;
     let ctx = GovernanceContext {
+        quorum: scp_protocol::context::governance::GovernanceRoster::single_admin(alice()),
         context_id: "ctx-majority-deadlock".into(),
         members: vec![
             (alice(), "member".into()),
@@ -2421,7 +2597,6 @@ fn ac14_majority_deadlock_unresponsive_voters() {
             (carol(), "member".into()),
             (dave(), "member".into()),
         ],
-        admin_dids: vec![alice()],
         current_epoch: Some(1),
         now,
     };
@@ -2451,13 +2626,13 @@ fn ac14_unanimity_deadlock_voter_offline_7_days() {
 
     let now = 1_000_000;
     let ctx = GovernanceContext {
+        quorum: scp_protocol::context::governance::GovernanceRoster::single_admin(alice()),
         context_id: "ctx-unanimity-deadlock".into(),
         members: vec![
             (alice(), "member".into()),
             (bob(), "member".into()),
             (carol(), "member".into()),
         ],
-        admin_dids: vec![alice()],
         current_epoch: Some(1),
         now,
     };
@@ -2488,11 +2663,11 @@ fn ac14_unanimity_deadlock_voter_offline_7_days() {
 fn ac14_single_admin_never_deadlocks() {
     use scp_runtime_types::context::governance::timeout::detect_deadlock;
 
-    let engine = SingleAdminEngine::new(alice(), mock_key_resolver());
+    let engine = SingleAdminEngine::new(mock_key_resolver());
     let ctx = GovernanceContext {
+        quorum: scp_protocol::context::governance::GovernanceRoster::single_admin(alice()),
         context_id: "ctx-sa-deadlock".into(),
         members: vec![(alice(), "admin".into())],
-        admin_dids: vec![alice()],
         current_epoch: Some(1),
         now: 1_000_000,
     };
@@ -2514,9 +2689,11 @@ fn sign_checkpoint(did: &DID, data: &[u8]) -> Vec<u8> {
 #[test]
 fn ac15_threshold_checkpoint_requirements() {
     let signers = vec![alice(), bob(), carol()];
-    let engine = ThresholdEngine::new(signers.clone(), 2, 86_400, mock_key_resolver()).unwrap();
+    let engine = ThresholdEngine::new(86_400, mock_key_resolver()).unwrap();
 
-    let (required, minimum) = engine.checkpoint_cosignature_requirements();
+    let (required, minimum) = engine.checkpoint_cosignature_requirements(
+        &scp_protocol::context::governance::GovernanceRoster::all_members(&signers, 2),
+    );
     assert_eq!(required, signers);
     assert_eq!(minimum, 2);
 }
@@ -2524,7 +2701,7 @@ fn ac15_threshold_checkpoint_requirements() {
 #[test]
 fn ac15_threshold_checkpoint_fully_attested() {
     let signers = vec![alice(), bob(), carol()];
-    let engine = ThresholdEngine::new(signers, 2, 86_400, mock_key_resolver()).unwrap();
+    let engine = ThresholdEngine::new(86_400, mock_key_resolver()).unwrap();
 
     let checkpoint_hash = [42u8; 32];
     let cosignatures = vec![
@@ -2539,7 +2716,11 @@ fn ac15_threshold_checkpoint_fully_attested() {
     ];
 
     let status = engine
-        .validate_checkpoint_cosignatures(&cosignatures, &checkpoint_hash)
+        .validate_checkpoint_cosignatures(
+            &scp_protocol::context::governance::GovernanceRoster::all_members(&signers, 2),
+            &cosignatures,
+            &checkpoint_hash,
+        )
         .unwrap();
     assert_eq!(status, CheckpointAttestationStatus::FullyAttested);
 }
@@ -2547,7 +2728,7 @@ fn ac15_threshold_checkpoint_fully_attested() {
 #[test]
 fn ac15_threshold_checkpoint_partially_attested() {
     let signers = vec![alice(), bob(), carol()];
-    let engine = ThresholdEngine::new(signers, 2, 86_400, mock_key_resolver()).unwrap();
+    let engine = ThresholdEngine::new(86_400, mock_key_resolver()).unwrap();
 
     let checkpoint_hash = [42u8; 32];
     // Only one cosignature when threshold is 2.
@@ -2557,7 +2738,11 @@ fn ac15_threshold_checkpoint_partially_attested() {
     }];
 
     let status = engine
-        .validate_checkpoint_cosignatures(&cosignatures, &checkpoint_hash)
+        .validate_checkpoint_cosignatures(
+            &scp_protocol::context::governance::GovernanceRoster::all_members(&signers, 2),
+            &cosignatures,
+            &checkpoint_hash,
+        )
         .unwrap();
     assert_eq!(status, CheckpointAttestationStatus::PartiallyAttested);
 }
@@ -2565,7 +2750,7 @@ fn ac15_threshold_checkpoint_partially_attested() {
 #[test]
 fn ac15_threshold_checkpoint_invalid_signer_rejected() {
     let signers = vec![alice(), bob(), carol()];
-    let engine = ThresholdEngine::new(signers, 2, 86_400, mock_key_resolver()).unwrap();
+    let engine = ThresholdEngine::new(86_400, mock_key_resolver()).unwrap();
 
     let checkpoint_hash = [42u8; 32];
     // Dave is not a signer.
@@ -2580,22 +2765,32 @@ fn ac15_threshold_checkpoint_invalid_signer_rejected() {
         },
     ];
 
-    let result = engine.validate_checkpoint_cosignatures(&cosignatures, &checkpoint_hash);
+    let result = engine.validate_checkpoint_cosignatures(
+        &scp_protocol::context::governance::GovernanceRoster::all_members(&signers, 2),
+        &cosignatures,
+        &checkpoint_hash,
+    );
     assert!(result.is_err());
 }
 
 #[test]
 fn ac15_single_admin_no_cosignatures_needed() {
-    let engine = SingleAdminEngine::new(alice(), mock_key_resolver());
+    let engine = SingleAdminEngine::new(mock_key_resolver());
 
-    let (required, minimum) = engine.checkpoint_cosignature_requirements();
+    let (required, minimum) = engine.checkpoint_cosignature_requirements(
+        &scp_protocol::context::governance::GovernanceRoster::default(),
+    );
     assert!(required.is_empty());
     assert_eq!(minimum, 0);
 
     // Empty cosignatures should be FullyAttested.
     let checkpoint_hash = [42u8; 32];
     let status = engine
-        .validate_checkpoint_cosignatures(&[], &checkpoint_hash)
+        .validate_checkpoint_cosignatures(
+            &scp_protocol::context::governance::GovernanceRoster::default(),
+            &[],
+            &checkpoint_hash,
+        )
         .unwrap();
     assert_eq!(status, CheckpointAttestationStatus::FullyAttested);
 }
@@ -2606,7 +2801,9 @@ fn ac15_majority_checkpoint_requirements() {
     let engine =
         MajorityVoteEngine::new(voters.clone(), 86_400, 5000, mock_key_resolver()).unwrap();
 
-    let (required, minimum) = engine.checkpoint_cosignature_requirements();
+    let (required, minimum) = engine.checkpoint_cosignature_requirements(
+        &scp_protocol::context::governance::GovernanceRoster::default(),
+    );
     assert_eq!(required, voters);
     // ceil(5/2) + 1 = 3 + 1 = 4? Let's verify: (5/2)+1 = 3
     // The existing unit tests say minimum_count == 3 for 5 voters.
@@ -2618,7 +2815,9 @@ fn ac15_unanimity_checkpoint_requirements() {
     let voters = vec![alice(), bob(), carol()];
     let engine = UnanimityEngine::new(voters.clone(), 86_400, mock_key_resolver()).unwrap();
 
-    let (required, minimum) = engine.checkpoint_cosignature_requirements();
+    let (required, minimum) = engine.checkpoint_cosignature_requirements(
+        &scp_protocol::context::governance::GovernanceRoster::default(),
+    );
     assert_eq!(required, voters);
     assert_eq!(minimum, 3); // All voters required.
 }
@@ -2699,6 +2898,13 @@ async fn full_threshold_lifecycle_add_signer_then_change_role() {
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    // The genesis signers are members, so each can vote (ADR-031 §6).
+    for signer in [bob(), carol()] {
+        manager
+            .test_insert_member(ctx_id, signer, "member")
+            .await
+            .unwrap();
+    }
 
     let sk_alice = signing_key_for_did(&alice());
     let sk_bob = signing_key_for_did(&bob());
@@ -2863,12 +3069,18 @@ fn ac14_deadlock_justification_from_conditions() {
     use scp_runtime_types::context::governance::timeout::detect_deadlock;
 
     let signers = vec![alice(), bob(), carol()];
-    let engine = ThresholdEngine::new(signers, 2, 300, mock_key_resolver()).unwrap();
+    let engine = ThresholdEngine::new(300, mock_key_resolver()).unwrap();
 
     let ctx = GovernanceContext {
+        // Bob and Carol stay in the signer set but are no longer members.
+        quorum: scp_protocol::context::governance::GovernanceRoster {
+            signers,
+            voting: vec![alice()],
+            threshold: 2,
+            ..scp_protocol::context::governance::GovernanceRoster::default()
+        },
         context_id: "ctx-justify".into(),
         members: vec![(alice(), "admin".into())],
-        admin_dids: vec![alice()],
         current_epoch: Some(1),
         now: 1_000_000,
     };
@@ -2918,6 +3130,13 @@ async fn multi_party_threshold_propose_approve_verify() {
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    // The genesis signers are members, so each can vote (ADR-031 §6).
+    for signer in [bob(), carol()] {
+        manager
+            .test_insert_member(ctx_id, signer, "member")
+            .await
+            .unwrap();
+    }
 
     let sk_alice = signing_key_for_did(&alice());
     let sk_bob = signing_key_for_did(&bob());
@@ -4520,4 +4739,1021 @@ async fn a_migration_alongside_a_create_finishes_without_waiting_on_its_own_turn
         "both finished in {:?}",
         started.elapsed()
     );
+}
+
+/// Spec 07 §7.2.2: the test-only capability seam writes through the
+/// ceiling-checked fixture writer, so it refuses a capability the ceiling in
+/// effect does not contain and a non-member, and grants an in-ceiling
+/// capability.
+#[cfg(feature = "outlet-capability-test-grant")]
+#[tokio::test]
+async fn test_grant_seam_refuses_capability_outside_ceiling() {
+    let ctx_id = "ctx-seam-ceiling";
+    let manager = ctx_with_alice_admin_bob_member_on(new_manager(), ctx_id).await;
+
+    let outside = manager
+        .test_grant_member_capability(ctx_id, bob(), "outlet_call:*")
+        .await;
+    assert!(
+        matches!(outside, Err(ContextError::PermissionDenied(_))),
+        "{outside:?}"
+    );
+    let stranger = manager
+        .test_grant_member_capability(ctx_id, dave(), "messages:read")
+        .await;
+    assert!(
+        matches!(stranger, Err(ContextError::MemberNotFound(_))),
+        "{stranger:?}"
+    );
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    assert!(!rs.member_has_capability(bob().as_ref(), &Capability::OutletCallAll));
+    assert!(!rs.member_has_capability(bob().as_ref(), &Capability::ContextClose));
+    assert!(!rs.members().contains(dave().as_ref()));
+
+    manager
+        .test_grant_member_capability(ctx_id, bob(), "context:close")
+        .await
+        .expect("an in-ceiling capability is granted");
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    assert!(rs.member_has_capability(bob().as_ref(), &Capability::ContextClose));
+    assert!(
+        rs.member_has_capability(bob().as_ref(), &Capability::MessagesWrite),
+        "bob keeps what his role gave"
+    );
+}
+
+/// ADR-031 §6: one table names the models each governance action is valid
+/// under, checked before the action runs. Under `SingleAdmin`, the four
+/// signer-set and threshold actions are refused with the typed model error and
+/// change no state.
+#[tokio::test]
+async fn model_table_refuses_threshold_actions_outside_threshold() {
+    use scp_protocol::context::governance::{DeadlockJustification, GovernanceReconfigAction};
+
+    let ctx_id = "ctx-model-table";
+    let manager = ctx_with_alice_admin_bob_member_on(new_manager(), ctx_id).await;
+    let sk_alice = signing_key_for_did(&alice());
+    let vote = Capability::new("governance:vote").expect("known capability");
+    for action in [
+        GovernanceAction::ModifyThreshold { new_threshold: 1 },
+        GovernanceAction::AddSigner { did: bob() },
+        GovernanceAction::RemoveSigner { did: alice() },
+        GovernanceAction::ReconfigureGovernance {
+            changes: vec![GovernanceReconfigAction::ReduceThreshold { new_threshold: 1 }],
+            justification: DeadlockJustification {
+                unavailable_dids: vec![bob()],
+                missed_windows: vec![(bob(), 3)],
+                detected_at: 1_700_000_000,
+            },
+        },
+    ] {
+        let name = action.variant_name();
+        let result = manager
+            .propose_governance_action(
+                ctx_id,
+                &alice(),
+                action,
+                &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(ContextError::GovernanceModelForbidsAction {
+                    action,
+                    model: "SingleAdmin",
+                }) if action == name
+            ),
+            "{name}: {result:?}"
+        );
+        let rs = manager.get_role_state(ctx_id).await.unwrap();
+        assert_eq!(rs.signers().len(), 0, "{name} wrote no signer");
+        assert!(!rs.member_has_capability(bob().as_ref(), &vote), "{name}");
+    }
+}
+
+/// Spec 07 §7.2.2: `SuspendAccess` blocks the member, and the block is checked
+/// first, so a later `AddSigner` and a promotion to `admin` give it nothing;
+/// a `RestoreAccess` lifts the block for exactly the capabilities it names.
+#[tokio::test]
+async fn suspend_access_then_add_signer_and_promotion_stay_denied() {
+    let manager = new_manager();
+    let ctx_id = "ctx-block-later-rights";
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        governance: GovernanceModel::Threshold {
+            threshold: 1,
+            signers: vec![alice()],
+        },
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+    let sk_alice = signing_key_for_did(&alice());
+    for action in [
+        GovernanceAction::AddMember {
+            did: bob(),
+            role: "member".into(),
+        },
+        GovernanceAction::SuspendAccess { did: bob() },
+        GovernanceAction::AddSigner { did: bob() },
+        GovernanceAction::ChangeRole {
+            did: bob(),
+            new_role: "admin".into(),
+        },
+    ] {
+        let name = action.variant_name();
+        let (proposal, _, _) = manager
+            .propose_governance_action(
+                ctx_id,
+                &alice(),
+                action,
+                &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(proposal.status, ProposalStatus::Approved, "{name}");
+    }
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    assert!(rs.is_signer(bob().as_ref()));
+    assert_eq!(
+        rs.assignment(bob().as_ref()).map(|a| a.role_name.as_str()),
+        Some("admin")
+    );
+    assert!(
+        rs.effective_capabilities(bob().as_ref()).is_empty(),
+        "neither the signer set nor the admin role escapes the block"
+    );
+
+    let read = Capability::new("messages:read").expect("known capability");
+    let (proposal, _, _) = manager
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            GovernanceAction::RestoreAccess {
+                did: bob(),
+                capabilities: vec![read.clone()],
+            },
+            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proposal.status, ProposalStatus::Approved);
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    assert_eq!(
+        rs.effective_capabilities(bob().as_ref()),
+        std::collections::HashSet::from([read])
+    );
+}
+
+// =========================================================================
+// One stored signer set and one stored threshold (ADR-031 §6)
+//
+// The Threshold engine reads the signer set and the threshold from the role
+// state and the stored threshold on every decision, so a governance change
+// to either takes effect on the next vote, and still does after an
+// export→import and after a restore.
+// =========================================================================
+
+/// Persistence backed by a map, so a respawn reads the snapshot the actor
+/// last persisted.
+#[derive(Clone, Default)]
+struct MapPersistence {
+    contexts: Arc<dashmap::DashMap<String, scp_runtime_core::context::state::ContextSnapshot>>,
+}
+
+#[async_trait::async_trait]
+impl scp_runtime_core::context::persistence::ContextPersistence for MapPersistence {
+    async fn persist_context(
+        &self,
+        id: &str,
+        snap: &scp_runtime_core::context::state::ContextSnapshot,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.contexts.insert(id.to_owned(), snap.clone());
+        Ok(())
+    }
+    async fn load_context(
+        &self,
+        id: &str,
+    ) -> Result<
+        Option<scp_runtime_core::context::state::ContextSnapshot>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        Ok(self.contexts.get(id).map(|entry| entry.value().clone()))
+    }
+    async fn delete_context(
+        &self,
+        id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.contexts.remove(id);
+        Ok(())
+    }
+    async fn list_persisted_contexts(
+        &self,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self
+            .contexts
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect())
+    }
+}
+
+/// A supervisor whose snapshots a respawn can read back.
+fn new_manager_with_persistence() -> Arc<Supervisor> {
+    new_manager_with(Box::new(MapPersistence::default()))
+}
+
+/// A supervisor over `persistence`, with a real Merkle event log.
+fn new_manager_with(
+    persistence: Box<dyn scp_runtime_core::context::persistence::ContextPersistence>,
+) -> Arc<Supervisor> {
+    let mls_storage: Arc<
+        dyn scp_runtime_types::crypto::mls::storage_adapter::OpenMlsStorageAdapter,
+    > = Arc::new(
+        scp_runtime_types::crypto::mls::storage_adapter::SpawnBlockingStorageAdapter::new(
+            Arc::new(scp_platform::in_memory::InMemoryStorage::new()),
+        ),
+    );
+    Supervisor::with_providers(
+        Arc::new(NodeMlsFactory::new(
+            "did:dht:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_owned(),
+            Arc::new(scp_clock::SystemClock),
+        )),
+        Box::new(MockTransport::connected()),
+        // A real Merkle log: export signs the log's root.
+        Box::new(scp_runtime_core::context::providers::MerkleEventLogProvider::new()),
+        mock_key_resolver(),
+        Some(persistence),
+        None,
+        None,
+        Some(Arc::new(scp_clock::SystemClock)),
+        mls_storage,
+        scp_runtime::domain_handlers(),
+    )
+}
+
+/// [`MapPersistence`] whose writes fail while `failing` is set.
+#[derive(Clone, Default)]
+struct SwitchedPersistence {
+    inner: MapPersistence,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl scp_runtime_core::context::persistence::ContextPersistence for SwitchedPersistence {
+    async fn persist_context(
+        &self,
+        id: &str,
+        snap: &scp_runtime_core::context::state::ContextSnapshot,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("persistence switched off".into());
+        }
+        self.inner.persist_context(id, snap).await
+    }
+    async fn load_context(
+        &self,
+        id: &str,
+    ) -> Result<
+        Option<scp_runtime_core::context::state::ContextSnapshot>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        self.inner.load_context(id).await
+    }
+    async fn delete_context(
+        &self,
+        id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.inner.delete_context(id).await
+    }
+    async fn list_persisted_contexts(
+        &self,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        self.inner.list_persisted_contexts().await
+    }
+}
+
+/// An `AddMember` whose fail-closed persist fails leaves the role state and
+/// the membership list agreeing on the invitee: the role-state admission and
+/// the membership-list add run in one Class-S step (ADR-031 §6), so a
+/// failed persist cannot leave the role state holding a member the
+/// membership list lacks.
+#[tokio::test]
+async fn add_member_persist_failure_keeps_role_state_and_membership_together() {
+    let ctx_id = "ctx-add-member-persist-failure";
+    let persistence = SwitchedPersistence::default();
+    let manager = new_manager_with(Box::new(persistence.clone()));
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+
+    persistence
+        .failing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = manager
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            GovernanceAction::AddMember {
+                did: dave(),
+                role: "member".into(),
+            },
+            &local_signer(&alice()),
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "a failed fail-closed persist surfaces as an error, got {refused:?}"
+    );
+    persistence
+        .failing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let in_role_state = manager
+        .get_role_state(ctx_id)
+        .await
+        .unwrap()
+        .is_member(dave().as_ref());
+    let in_membership = manager.is_member(ctx_id, dave().as_ref()).await;
+    assert_eq!(
+        in_role_state, in_membership,
+        "the role state and the membership list agree on Dave after the failed persist \
+         (role state: {in_role_state}, membership: {in_membership})"
+    );
+}
+
+/// A self-service join whose fail-closed persist fails leaves the role state
+/// and the membership list agreeing on the joiner: the join's role-state
+/// admission and membership-list add run in the Class-S step that carries the
+/// MLS add (ADR-031 §6), as `AddMember`'s do.
+#[tokio::test]
+async fn join_persist_failure_keeps_role_state_and_membership_together() {
+    let ctx_id = "ctx-join-persist-failure";
+    let persistence = SwitchedPersistence::default();
+    let manager = new_manager_with(Box::new(persistence.clone()));
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        ..ContextParams::default()
+    };
+    let handle = manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+
+    persistence
+        .failing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = manager
+        .join_context(
+            &handle,
+            scp_protocol::context::membership::KeyPackage::mock(dave()),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "a failed fail-closed persist surfaces as an error, got {refused:?}"
+    );
+    persistence
+        .failing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let in_role_state = manager
+        .get_role_state(ctx_id)
+        .await
+        .unwrap()
+        .is_member(dave().as_ref());
+    let in_membership = manager.is_member(ctx_id, dave().as_ref()).await;
+    assert_eq!(
+        in_role_state, in_membership,
+        "the role state and the membership list agree on Dave after the failed join persist \
+         (role state: {in_role_state}, membership: {in_membership})"
+    );
+}
+
+/// Under `SingleAdmin` the admin is the role state's admin, which
+/// `TransferAdmin` rewrites (ADR-031 §6): after Alice transfers the admin to
+/// Bob, Bob proposes and his proposal executes, Alice's proposal is refused,
+/// and both stay true after the context restores from its persisted snapshot.
+#[tokio::test]
+async fn transfer_admin_moves_single_admin_authority_live_and_after_restore() {
+    let ctx_id = "ctx-transfer-admin-authority";
+    let manager = new_manager_with_persistence();
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+    manager
+        .test_insert_member(ctx_id, bob(), "member")
+        .await
+        .unwrap();
+    let (transfer, _, _) = manager
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            GovernanceAction::TransferAdmin { new_admin: bob() },
+            &local_signer(&alice()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(transfer.status, ProposalStatus::Approved);
+    assert_eq!(
+        manager.get_role_state(ctx_id).await.unwrap().admin(),
+        bob().as_ref(),
+        "the role state names Bob as admin"
+    );
+
+    for (round, newcomer) in [(0, carol()), (1, dave())] {
+        if round == 1 {
+            manager
+                .respawn_from_snapshot_for_test(ctx_id, &alice())
+                .await
+                .expect("the context restores from its persisted snapshot");
+        }
+        let refused = manager
+            .propose_governance_action(
+                ctx_id,
+                &alice(),
+                GovernanceAction::AddMember {
+                    did: newcomer.clone(),
+                    role: "member".into(),
+                },
+                &local_signer(&alice()),
+            )
+            .await;
+        assert!(
+            refused.is_err(),
+            "round {round}: the former admin cannot propose, got {refused:?}"
+        );
+        let (added, _, _) = manager
+            .propose_governance_action(
+                ctx_id,
+                &bob(),
+                GovernanceAction::AddMember {
+                    did: newcomer.clone(),
+                    role: "member".into(),
+                },
+                &local_signer(&bob()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: the new admin proposes: {e:?}"));
+        assert_eq!(
+            added.status,
+            ProposalStatus::Approved,
+            "round {round}: the new admin's proposal executes"
+        );
+        assert!(
+            manager.is_member(ctx_id, newcomer.as_ref()).await,
+            "round {round}: the new admin's AddMember took effect"
+        );
+    }
+}
+
+/// A Threshold 2-of-{Alice, Bob, Carol} context under a governed ceiling,
+/// with Bob, Carol and Dave admitted.
+async fn threshold_abc(ctx_id: &str) -> Arc<Supervisor> {
+    let manager = new_manager_with_persistence();
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        ceiling_policy: scp_protocol::context::params::CeilingPolicy::Governed,
+        governance: GovernanceModel::Threshold {
+            threshold: 2,
+            signers: vec![alice(), bob(), carol()],
+        },
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+    for member in [bob(), carol(), dave()] {
+        manager
+            .test_insert_member(ctx_id, member, "member")
+            .await
+            .unwrap();
+    }
+    manager
+}
+
+/// Alice proposes `action` and `approver` approves it; the action executes.
+async fn execute_with(
+    manager: &Arc<Supervisor>,
+    ctx_id: &str,
+    action: GovernanceAction,
+    approver: &DID,
+) {
+    let name = action.variant_name();
+    let (proposal, _, _) = manager
+        .propose_governance_action(ctx_id, &alice(), action, &local_signer(&alice()))
+        .await
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    let (status, _) = manager
+        .vote_on_proposal(
+            ctx_id,
+            &proposal.proposal_id,
+            approver,
+            true,
+            &local_signer(approver),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    assert_eq!(status, ProposalStatus::Approved, "{name} executes");
+}
+
+/// Spec 07 §7.3.1.1: under `Threshold` an approval counts only from a signer
+/// holding `GovernanceVote`. Alice approves a proposal by proposing it, then a
+/// `SuspendCapability` takes her `GovernanceVote`: her earlier approval no
+/// longer counts, so Bob's approval leaves the proposal pending and Carol's
+/// approves it.
+#[tokio::test]
+async fn threshold_suspended_signer_approval_does_not_count() {
+    let ctx_id = "ctx-suspended-signer-vote";
+    let manager = threshold_abc(ctx_id).await;
+    let proposal_id = alice_proposes(&manager, ctx_id).await;
+
+    let (suspension, _, _) = manager
+        .propose_governance_action(
+            ctx_id,
+            &bob(),
+            GovernanceAction::SuspendCapability {
+                did: alice(),
+                capabilities: vec![Capability::GovernanceVote],
+            },
+            &local_signer(&bob()),
+        )
+        .await
+        .unwrap();
+    let (status, _) = manager
+        .vote_on_proposal(
+            ctx_id,
+            &suspension.proposal_id,
+            &carol(),
+            true,
+            &local_signer(&carol()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, ProposalStatus::Approved, "the suspension executes");
+
+    let (status, _) = manager
+        .vote_on_proposal(ctx_id, &proposal_id, &bob(), true, &local_signer(&bob()))
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        ProposalStatus::Pending,
+        "the suspended signer's earlier approval does not count beside Bob's"
+    );
+    let (status, _) = manager
+        .vote_on_proposal(
+            ctx_id,
+            &proposal_id,
+            &carol(),
+            true,
+            &local_signer(&carol()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        ProposalStatus::Approved,
+        "Carol's approval is the second that counts"
+    );
+}
+
+/// Spec 07 §7.3.1.1: a blocked signer holds no `GovernanceVote`, so its
+/// checkpoint cosignature is refused: Alice's and Carol's cosignatures do not
+/// attest a checkpoint once Carol is blocked, and Alice's and Bob's do.
+#[tokio::test]
+async fn threshold_blocked_signer_cosignature_refused() {
+    let ctx_id = "ctx-blocked-signer-cosign";
+    let manager = threshold_abc(ctx_id).await;
+    execute_with(
+        &manager,
+        ctx_id,
+        GovernanceAction::SuspendAccess { did: carol() },
+        &bob(),
+    )
+    .await;
+
+    let roster = manager
+        .get_role_state(ctx_id)
+        .await
+        .unwrap()
+        .governance_roster(2);
+    let engine = ThresholdEngine::new(86_400, mock_key_resolver()).unwrap();
+    let checkpoint_hash = [7u8; 32];
+    let cosign = |did: &DID| CosignedCheckpoint {
+        signer_did: did.clone(),
+        signature: sign_checkpoint(did, &checkpoint_hash),
+    };
+    let with_carol = engine.validate_checkpoint_cosignatures(
+        &roster,
+        &[cosign(&alice()), cosign(&carol())],
+        &checkpoint_hash,
+    );
+    assert!(
+        !matches!(with_carol, Ok(CheckpointAttestationStatus::FullyAttested)),
+        "a blocked signer's cosignature must not attest, got {with_carol:?}"
+    );
+    assert_eq!(
+        engine
+            .validate_checkpoint_cosignatures(
+                &roster,
+                &[cosign(&alice()), cosign(&bob())],
+                &checkpoint_hash
+            )
+            .unwrap(),
+        CheckpointAttestationStatus::FullyAttested
+    );
+}
+
+/// ADR-031 §6: under `Threshold` a `ModifyCeiling` that drops
+/// `governance:vote` is refused when proposed, with the error creation
+/// returns, because no signer could vote again; one that keeps it is
+/// accepted.
+#[tokio::test]
+async fn threshold_modify_ceiling_without_governance_vote_refused() {
+    let ctx_id = "ctx-threshold-voteless-ceiling";
+    let manager = threshold_abc(ctx_id).await;
+    let lowered: Vec<Capability> = governance_ceiling()
+        .into_iter()
+        .filter(|c| *c != Capability::GovernanceVote)
+        .collect();
+    let refused = manager
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            GovernanceAction::ModifyCeiling {
+                new_ceiling: lowered,
+            },
+            &local_signer(&alice()),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(ContextError::CeilingExcludesSignerCapability)),
+        "got {refused:?}"
+    );
+    assert!(
+        manager.list_proposals(ctx_id).await.unwrap().is_empty(),
+        "the refused proposal is not recorded"
+    );
+
+    let kept: Vec<Capability> = governance_ceiling()
+        .into_iter()
+        .filter(|c| *c != Capability::MemberBan)
+        .collect();
+    let (proposal, _, _) = manager
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            GovernanceAction::ModifyCeiling { new_ceiling: kept },
+            &local_signer(&alice()),
+        )
+        .await
+        .expect("a ceiling that keeps governance:vote is proposed");
+    assert_eq!(proposal.status, ProposalStatus::Pending);
+}
+
+fn local_signer(did: &DID) -> scp_runtime_core::context::actor::CommandSigner {
+    scp_runtime_core::context::actor::CommandSigner::local_ed25519(signing_key_for_did(did))
+}
+
+/// Where the context runs when its signer set or threshold is checked: the
+/// actor that executed the change, the same context after a respawn from its
+/// persisted snapshot, or a second node that imported its export.
+#[derive(Clone, Copy, Debug)]
+enum SignerCheckSite {
+    Live,
+    Restored,
+    Imported,
+}
+
+const SIGNER_CHECK_SITES: [SignerCheckSite; 3] = [
+    SignerCheckSite::Live,
+    SignerCheckSite::Restored,
+    SignerCheckSite::Imported,
+];
+
+/// Creates a Threshold 2-of-{Alice, Bob, Carol} context whose members are
+/// Alice, Bob, Carol and Dave, executes `change` (Alice proposes, Bob
+/// approves), and returns the supervisor that runs the context at `site`.
+async fn threshold_context_after(
+    ctx_id: &str,
+    change: GovernanceAction,
+    site: SignerCheckSite,
+) -> Arc<Supervisor> {
+    let manager = new_manager_with_persistence();
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        governance: GovernanceModel::Threshold {
+            threshold: 2,
+            signers: vec![alice(), bob(), carol()],
+        },
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+    for member in [bob(), carol(), dave()] {
+        manager
+            .test_insert_member(ctx_id, member, "member")
+            .await
+            .unwrap();
+    }
+    let (proposal, _, _) = manager
+        .propose_governance_action(ctx_id, &alice(), change, &local_signer(&alice()))
+        .await
+        .unwrap();
+    let (status, _) = manager
+        .vote_on_proposal(
+            ctx_id,
+            &proposal.proposal_id,
+            &bob(),
+            true,
+            &local_signer(&bob()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, ProposalStatus::Approved, "the change executes");
+    match site {
+        SignerCheckSite::Live => manager,
+        SignerCheckSite::Restored => {
+            manager
+                .respawn_from_snapshot_for_test(ctx_id, &alice())
+                .await
+                .expect("the context restores from its persisted snapshot");
+            manager
+        }
+        SignerCheckSite::Imported => {
+            let export = manager
+                .export_context(ctx_id, alice(), &local_signer(&alice()))
+                .await
+                .unwrap();
+            let importer = new_manager_with_real_event_log();
+            importer
+                .import_context(export, &signing_key_for_did(&alice()).verifying_key(), None)
+                .await
+                .expect("the export imports");
+            importer
+        }
+    }
+}
+
+/// A fresh pending proposal by Alice, who counts as its first approval.
+async fn alice_proposes(manager: &Arc<Supervisor>, ctx_id: &str) -> [u8; 32] {
+    let (proposal, _, _) = manager
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            GovernanceAction::ChangeRole {
+                did: dave(),
+                new_role: "observer".into(),
+            },
+            &local_signer(&alice()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proposal.status, ProposalStatus::Pending);
+    proposal.proposal_id
+}
+
+/// After `RemoveSigner` Carol, Carol's vote on the actor path does not count:
+/// it is refused and the proposal stays pending; Bob's then approves it.
+#[tokio::test]
+async fn removed_signer_vote_does_not_count() {
+    for site in SIGNER_CHECK_SITES {
+        let ctx_id = format!("ctx-removed-signer-{site:?}");
+        let manager = threshold_context_after(
+            &ctx_id,
+            GovernanceAction::RemoveSigner { did: carol() },
+            site,
+        )
+        .await;
+        let pid = alice_proposes(&manager, &ctx_id).await;
+        let carol_vote = manager
+            .vote_on_proposal(&ctx_id, &pid, &carol(), true, &local_signer(&carol()))
+            .await;
+        assert!(
+            !matches!(carol_vote, Ok((ProposalStatus::Approved, _))),
+            "{site:?}: a removed signer's vote approved: {carol_vote:?}"
+        );
+        assert_eq!(
+            manager.get_proposal(&ctx_id, &pid).await.unwrap().status,
+            ProposalStatus::Pending,
+            "{site:?}"
+        );
+        let (status, _) = manager
+            .vote_on_proposal(&ctx_id, &pid, &bob(), true, &local_signer(&bob()))
+            .await
+            .unwrap();
+        assert_eq!(status, ProposalStatus::Approved, "{site:?}");
+    }
+}
+
+/// After `AddSigner` Dave, Dave's vote counts: with Alice's it approves.
+#[tokio::test]
+async fn added_signer_vote_counts() {
+    for site in SIGNER_CHECK_SITES {
+        let ctx_id = format!("ctx-added-signer-{site:?}");
+        let manager =
+            threshold_context_after(&ctx_id, GovernanceAction::AddSigner { did: dave() }, site)
+                .await;
+        let pid = alice_proposes(&manager, &ctx_id).await;
+        let (status, _) = manager
+            .vote_on_proposal(&ctx_id, &pid, &dave(), true, &local_signer(&dave()))
+            .await
+            .unwrap_or_else(|e| panic!("{site:?}: the added signer's vote is refused: {e:?}"));
+        assert_eq!(status, ProposalStatus::Approved, "{site:?}");
+    }
+}
+
+/// After `ModifyThreshold` 2→3, two approvals leave a proposal pending and a
+/// third approves it.
+#[tokio::test]
+async fn raised_threshold_needs_three_approvals() {
+    for site in SIGNER_CHECK_SITES {
+        let ctx_id = format!("ctx-raised-threshold-{site:?}");
+        let manager = threshold_context_after(
+            &ctx_id,
+            GovernanceAction::ModifyThreshold { new_threshold: 3 },
+            site,
+        )
+        .await;
+        let pid = alice_proposes(&manager, &ctx_id).await;
+        let (status, _) = manager
+            .vote_on_proposal(&ctx_id, &pid, &bob(), true, &local_signer(&bob()))
+            .await
+            .unwrap();
+        assert_eq!(status, ProposalStatus::Pending, "{site:?}: 2 of 3 approved");
+        let (status, _) = manager
+            .vote_on_proposal(&ctx_id, &pid, &carol(), true, &local_signer(&carol()))
+            .await
+            .unwrap();
+        assert_eq!(status, ProposalStatus::Approved, "{site:?}");
+    }
+}
+
+/// `RemoveSigner` drops the removed signer's votes from pending proposals: a
+/// rejection Carol cast before her removal is gone from the proposal after it.
+#[tokio::test]
+async fn remove_signer_drops_the_removed_signers_pending_votes() {
+    let ctx_id = "ctx-remove-signer-drops-votes";
+    let manager = new_manager_with_persistence();
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        governance: GovernanceModel::Threshold {
+            threshold: 2,
+            signers: vec![alice(), bob(), carol()],
+        },
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+    for member in [bob(), carol(), dave()] {
+        manager
+            .test_insert_member(ctx_id, member, "member")
+            .await
+            .unwrap();
+    }
+    let pending = alice_proposes(&manager, ctx_id).await;
+    let (status, _) = manager
+        .vote_on_proposal(ctx_id, &pending, &carol(), false, &local_signer(&carol()))
+        .await
+        .unwrap();
+    assert_eq!(status, ProposalStatus::Pending);
+    assert!(
+        manager
+            .get_proposal(ctx_id, &pending)
+            .await
+            .unwrap()
+            .rejections
+            .iter()
+            .any(|v| v.voter_did == carol()),
+        "Carol's rejection is recorded while she is a signer"
+    );
+
+    let (removal, _, _) = manager
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            GovernanceAction::RemoveSigner { did: carol() },
+            &local_signer(&alice()),
+        )
+        .await
+        .unwrap();
+    let (status, _) = manager
+        .vote_on_proposal(
+            ctx_id,
+            &removal.proposal_id,
+            &bob(),
+            true,
+            &local_signer(&bob()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, ProposalStatus::Approved);
+
+    let after = manager.get_proposal(ctx_id, &pending).await.unwrap();
+    assert_eq!(after.status, ProposalStatus::Pending);
+    assert!(
+        after
+            .rejections
+            .iter()
+            .chain(&after.approvals)
+            .all(|v| v.voter_did != carol()),
+        "the removed signer's vote is dropped from the pending proposal"
+    );
+}
+
+/// The model table runs when a proposal is created: under Majority, which
+/// keeps no signer set, an `AddSigner` proposal is refused at creation, before
+/// any vote, and no proposal is stored.
+#[tokio::test]
+async fn threshold_only_action_refused_at_proposal_under_majority() {
+    let manager = new_manager();
+    let ctx_id = "ctx-model-table-at-proposal";
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        governance: GovernanceModel::Majority {
+            eligible_voters: vec![alice(), bob(), carol()],
+        },
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+    let refused = manager
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            GovernanceAction::AddSigner { did: bob() },
+            &local_signer(&alice()),
+        )
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(ContextError::GovernanceModelForbidsAction { .. })
+        ),
+        "{refused:?}"
+    );
+    assert!(manager.list_proposals(ctx_id).await.unwrap().is_empty());
+}
+
+/// Creation refuses the signer sets a restore refuses: a repeated signer,
+/// even under a threshold the distinct signers meet, with an error naming the
+/// repeated signer, and 65 signers (ADR-031 §6).
+#[tokio::test]
+async fn threshold_creation_refuses_a_repeated_signer_and_65_signers() {
+    let manager = new_manager();
+    let many: Vec<DID> = (0..=64)
+        .map(|i| DID::from(format!("did:dht:z6MkSigner{i}")))
+        .collect();
+    for (ctx_id, threshold, signers, named) in [
+        (
+            "ctx-repeated-signer",
+            1,
+            vec![alice(), alice(), bob()],
+            Some(alice()),
+        ),
+        ("ctx-65-signers", 1, many, None),
+    ] {
+        let params = ContextParams {
+            ceiling: governance_ceiling(),
+            governance: GovernanceModel::Threshold { threshold, signers },
+            ..ContextParams::default()
+        };
+        let refused = manager
+            .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+            .await
+            .expect_err(ctx_id);
+        if let Some(repeated) = named {
+            assert!(
+                refused.to_string().contains(repeated.as_ref()),
+                "{ctx_id}: the error names the repeated signer, got {refused}"
+            );
+        }
+        assert!(
+            !manager.is_member(ctx_id, alice().as_ref()).await,
+            "{ctx_id}"
+        );
+    }
 }

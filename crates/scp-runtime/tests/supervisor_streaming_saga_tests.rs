@@ -309,19 +309,20 @@ fn ss_push_interface(st: &mut PerContextState, source: [u8; 32], target: [u8; 32
 fn ss_grant_outlet_caps(st: &mut PerContextState) {
     st.membership
         .add_member(ss_invoker(), "member".to_owned(), Vec::new());
-    st.role_state.members.insert(ss_invoker().0);
-    let mut caps = std::collections::HashSet::new();
-    caps.insert(Capability::OutletInterface);
-    caps.insert(Capability::OutletCallAll);
-    st.role_state
-        .member_capabilities
-        .insert(ss_invoker().0, caps);
+    st.role_state.insert_member_for_test(ss_invoker().0);
     st.role_state
         .set_ceiling(CapabilityCeiling::new([
             Capability::OutletInterface,
             Capability::OutletCallAll,
         ]))
         .expect("well-formed built-in ceiling");
+    st.role_state
+        .assign_fixture_capabilities(
+            &ss_invoker().0,
+            &[Capability::OutletInterface, Capability::OutletCallAll],
+            &scp_clock::TestClock::new(SS_NOW),
+        )
+        .expect("both capabilities are in the ceiling");
 }
 
 /// Caller (A) state: `ss_invoker` is a member holding `OutletInterface` +
@@ -400,13 +401,14 @@ fn ss_registry() -> OutletRegistry {
         &scp_clock::TestClock::new(SS_NOW),
     )
     .expect("role state");
-    role_state.members.insert(ss_invoker().0);
-    let caps = role_state
-        .member_capabilities
-        .entry(ss_invoker().0)
-        .or_default();
-    caps.insert(Capability::OutletCallAll);
-    caps.insert(Capability::OutletRegister);
+    role_state.insert_member_for_test(ss_invoker().0);
+    role_state
+        .assign_fixture_capabilities(
+            &ss_invoker().0,
+            &[Capability::OutletCallAll, Capability::OutletRegister],
+            &scp_clock::TestClock::new(SS_NOW),
+        )
+        .expect("both capabilities are in the default ceiling");
     let mut registry = OutletRegistry::new();
     register_outlet(
         &mut registry,

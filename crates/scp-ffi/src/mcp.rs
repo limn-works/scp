@@ -728,7 +728,7 @@ impl ContextProvider for FfiBridgeProvider {
         let mut served = Vec::new();
         for id in &self.context_ids {
             if Self::supervised_role_state(&bi, id)?
-                .is_some_and(|role_state| role_state.members.contains(&self.agent_did))
+                .is_some_and(|role_state| role_state.members().contains(&self.agent_did))
             {
                 served.push(id.clone());
             }
@@ -744,8 +744,7 @@ impl ContextProvider for FfiBridgeProvider {
         Ok(
             Self::supervised_role_state(&bi, context_id)?.and_then(|role_state| {
                 role_state
-                    .assignments
-                    .get(&self.agent_did)
+                    .assignment(&self.agent_did)
                     .map(|assignment| assignment.role_name.clone())
             }),
         )
@@ -844,13 +843,12 @@ impl ContextProvider for FfiBridgeProvider {
         let bi = self.upgrade_bi()?;
         let role_state = Self::live_role_state(&bi, context_id)?;
         Ok(role_state
-            .members
+            .members()
             .iter()
             .map(|did| MemberInfo {
                 did: did.clone(),
                 role: role_state
-                    .assignments
-                    .get(did)
+                    .assignment(did)
                     .map_or_else(|| "member".to_owned(), |a| a.role_name.clone()),
             })
             .collect())
@@ -2294,8 +2292,8 @@ impl crate::scp::PyScp {
             if let Ok(outlet_count) =
                 crate::runtime::with_context(bi, &ctx_id, |rt| Ok(rt.outlet_registry.len()))
             {
+                dict.set_item("member_count", role_state.members().len())?;
                 dict.set_item("creator_did", role_state.creator_did)?;
-                dict.set_item("member_count", role_state.members.len())?;
                 dict.set_item("outlet_count", outlet_count)?;
             }
 

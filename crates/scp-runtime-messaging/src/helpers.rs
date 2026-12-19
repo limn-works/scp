@@ -577,7 +577,7 @@ fn ingest_pseudonym_announcement(
 ///
 /// Arms `obligation` (the caller's `&mut Option<ClassSCommitToken>` sink) iff
 /// consequence enforcement performed a downward-authorization mutation (a
-/// `suspended_capabilities` GROW or an `AssignRole` `member_capabilities`
+/// `suspended_capabilities` GROW or an `AssignRole` role-assignment
 /// replacement) — the GROW methods do the arming, so it cannot be forgotten
 /// (ADR-049 §9, RED-CS3, GAP-A). The cell holder discharges the populated sink
 /// fail-closed after the borrowing view drops; evaluation otherwise stays
@@ -2167,7 +2167,7 @@ pub async fn finalize_send(
         {
             let mut split = view.consequence_split();
             // ADR-049 §9 (RED-CS3): a downward-auth mutation (a
-            // `suspended_capabilities` GROW or an `AssignRole` `member_capabilities`
+            // `suspended_capabilities` GROW or an `AssignRole` role-assignment
             // replacement) ARMS `downward_auth_sink` via the GROW method itself.
             // When armed, the final persist below is upgraded to fail-closed so the
             // mutation is durable before this send acks.
@@ -2330,7 +2330,7 @@ async fn create_and_broadcast_checkpoint_if_due(
 /// `downward_auth_obligation` (ADR-049 §9, RED-CS3): a fail-closed-persist token
 /// minted ONLY on the FREE-send branch when this send's consequence enforcement
 /// performed a downward-authorization mutation (a `suspended_capabilities` GROW or
-/// an `AssignRole` `member_capabilities` replacement). On the PAID branch the
+/// an `AssignRole` role-assignment replacement). On the PAID branch the
 /// downward-auth mutation rides the nonce `token`'s own fail-closed `commit` (one
 /// persist covers all in-memory state), so `finalize_send` mints no separate
 /// obligation there and this is `None`. The free path commits this token to upgrade
@@ -4394,10 +4394,37 @@ mod pseudonym_routing_tests {
             .expect("build_actor_deps")
     }
 
+    /// Admits `did` as a member whose fixture grant holds `messages:write`,
+    /// widening the ceiling in effect to contain it: the drain loop re-checks
+    /// membership and `MessagesWrite` before delivering a buffered message.
+    fn admit_writer(state: &mut PerContextState, did: &str) {
+        use scp_protocol::context::roles::{Capability, CapabilityCeiling};
+        state
+            .membership
+            .add_member(DID(did.to_owned()), "member".to_owned(), Vec::new());
+        state.members.insert(DID(did.to_owned()));
+        state.role_state.insert_member_for_test(did.to_owned());
+        let widened = CapabilityCeiling::new(
+            state
+                .role_state
+                .ceiling()
+                .iter()
+                .cloned()
+                .chain([Capability::MessagesWrite]),
+        );
+        state
+            .role_state
+            .set_ceiling(widened)
+            .expect("well-formed ceiling");
+        state
+            .role_state
+            .assign_fixture_capabilities(did, &[Capability::MessagesWrite], &scp_clock::SystemClock)
+            .expect("an in-ceiling fixture grant to a member");
+    }
+
     #[tokio::test]
     async fn buffered_drain_call_site_runs_governance_for_application_message() {
         use crate::helpers::validate_and_drain_timeouts;
-        use scp_protocol::context::roles::Capability;
         use scp_protocol::envelope::validation::{BufferedMessage, DEFAULT_GAP_TIMEOUT_MS};
         use scp_protocol::trust::consequence::{
             ConsequenceAction, ConsequenceRule, ConsequenceTrigger, EnforcementSeverity,
@@ -4410,17 +4437,7 @@ mod pseudonym_routing_tests {
 
         // ALICE must be a writable member: the drain loop re-checks membership +
         // `MessagesWrite` before delivering each buffered message.
-        state
-            .membership
-            .add_member(DID(ALICE.to_owned()), "member".to_owned(), Vec::new());
-        state.members.insert(DID(ALICE.to_owned()));
-        state.role_state.members.insert(ALICE.to_owned());
-        let mut caps = std::collections::HashSet::new();
-        caps.insert(Capability::MessagesWrite);
-        state
-            .role_state
-            .member_capabilities
-            .insert(ALICE.to_owned(), caps);
+        admit_writer(&mut state, ALICE);
 
         // A MessageVelocity rule that trips on the first message. Received
         // application messages project to `EventType::MessageSent` for
@@ -4565,7 +4582,6 @@ mod pseudonym_routing_tests {
     #[tokio::test]
     async fn received_announcement_updates_registry_without_durable_append() {
         use crate::helpers::deliver_message_and_drain_buffered;
-        use scp_protocol::context::roles::Capability;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
@@ -4583,17 +4599,7 @@ mod pseudonym_routing_tests {
 
         // ALICE must be a writable member: the direct path checks membership +
         // `MessagesWrite` before delivering.
-        state
-            .membership
-            .add_member(DID(ALICE.to_owned()), "member".to_owned(), Vec::new());
-        state.members.insert(DID(ALICE.to_owned()));
-        state.role_state.members.insert(ALICE.to_owned());
-        let mut caps = std::collections::HashSet::new();
-        caps.insert(Capability::MessagesWrite);
-        state
-            .role_state
-            .member_capabilities
-            .insert(ALICE.to_owned(), caps);
+        admit_writer(&mut state, ALICE);
 
         let saw_any_append = Arc::new(AtomicBool::new(false));
         let event_log: Box<dyn scp_runtime_core::context::builder::ContextEventLogProvider> =
