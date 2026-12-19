@@ -27,6 +27,15 @@ The package names in that list are indicators of today's lockfile, not the
 criterion. Every set above is computed from the two lockfiles; the script names
 only `cc` and `cmake`. An absent or unparsable file exits 2: the job then fails
 instead of skipping the native builds on a pull request that may need them.
+
+Limit: a package that ships C and reaches `cc` or `cmake` only through a helper
+package, depending on the helper and not on `cc` or `cmake` itself, is not
+selected, and neither is a `-src` bundle reached only through such a package.
+Today every package in this repository's Cargo.lock that compiles C lists `cc`
+or `cmake` among its own dependencies. A lockfile cannot check that statement:
+it records neither which packages ship C nor which dependencies are build
+dependencies, so a helper-built C package and a Rust package that wraps a `-sys`
+crate (`rusqlite` over `libsqlite3-sys`) read the same there.
 """
 
 from __future__ import annotations
