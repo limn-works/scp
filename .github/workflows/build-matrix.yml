@@ -644,9 +644,11 @@ jobs:
           path: bindings/swift/ScpFFI.xcframework/
           retention-days: 7
 
+      # SwiftPM runs the DocC plugin in a sandbox that may write only under `.build`
+      # unless the command grants it another directory, so `docs` is granted by name.
       - name: Generate Swift DocC
         working-directory: bindings/swift
-        run: swift package generate-documentation --target SCP --output-path docs
+        run: swift package --allow-writing-to-directory docs generate-documentation --target SCP --output-path docs
 
       - name: Upload Swift docs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
