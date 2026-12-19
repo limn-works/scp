@@ -2478,42 +2478,75 @@ Cross-refs: §5.12.6 (standing contexts / contact graph; private local bookkeepi
 
 This section defines a running context, a context's operators and operator set, a context's genesis record, and a member client. Where another passage of this spec gives a member's SDK its own copy of a context's state, has a node order or sign a context's records, or lets a member finalize a Commit, this section governs.
 
+Every hash in this section is SHA-256 and every integer is big-endian. `BE32(len(x)) ‖ x` encodes each variable-length field. An identifier field holds an identity's 32-byte identifier. A host key field holds a 33-byte compressed P-256 point. Every signature is a 64-byte raw `r ‖ s` P-256 signature over a digest as a prehash, and a verifier rejects a signature with high `s`. Every HPKE use decompresses a compressed key and rejects a point not on its curve.
+
 ### 5.16.1 Where a Context Runs
 
 - A context runs in a node, and a node runs on a computer. A context never runs on a phone.
 - Each context has exactly one running instance, its running context. A node hosts any number of running contexts, and a node need not host any.
 - When a computer is off, every context it hosts is unreachable.
 - A node gives each running context it hosts storage, a network route, and its host computer's key custody. A node holds no key of a context and signs nothing for a context. A node orders, admits, refuses, reads, and verifies none of a context's traffic or data.
-- A node routes each inbound connection to a running context by a route identifier that a context's genesis hash (§5.16.6) determines. A node carries each such connection as ciphertext it cannot open.
+- A node routes each inbound connection to a running context by `route_id = SHA-256("SCP-CONTEXT-ROUTE-V1:" ‖ genesis_hash)`, which a connection's first bytes, `"SCP-ROUTE-V1" ‖ route_id`, carry in clear. A node carries each such connection as ciphertext it cannot open.
 - This protocol does not identify who owns a host computer. Moving a running context to another computer is not a governance action.
 - An SDK on a computer MAY start a node that hosts contexts. That SDK's member side reaches each hosted context over a context link (§5.16.7), as a remote member does, and reads no hosted context's state directly.
-- A broadcast context (§5.14) runs as a running context under its operators, as an encrypted context does.
+- A broadcast context (§5.14) runs as a running context under its operators, as an encrypted context does. A broadcast subscriber holds no MLS leaf. It proves a context link with a signature by its `#active` key over its link's handshake transcript, verified under attestation class (`09-security-model.md` §9.7.1). Each of its submissions carries its binding fields (§5.16.5, "Submission") in an envelope that its `#active` key signs, in place of MLS authenticated data.
 
 ### 5.16.2 Running Context
 
 A running context is its context's one authority. It holds its context's state, its MLS group secrets included, and it acts under its operators (§5.16.4). A running context does each of these:
 
-1. **Orders Commits.** It totally orders submitted Commits, and it appends exactly one Commit per MLS epoch. It picks that Commit by class first, a Remove before a re-join and a re-join before an arrival, and by arrival order within a class. It refuses every other Commit submitted for that epoch. A Commit's proposals decide its class:
+1. **Orders Commits.** It totally orders submitted Commits, and it appends exactly one Commit per MLS epoch. It picks that Commit by class first, a Remove before a re-join and a re-join before an arrival, and by arrival order within a class. It refuses every other Commit submitted for that epoch. A Commit's proposals decide its class (§5.16.5, "Submission"):
    - a Commit that carries a Remove proposal is a Remove, unless that proposal removes a lost leaf in a re-seat (§5.16.7);
    - a re-seat, or an Add that re-admits a member of a re-founded predecessor context into its successor, is a re-join;
    - every other Commit is an arrival.
 
    Commits that a context leaf authors (§5.16.3) and Commits that members submit share one per-epoch order.
 2. **Orders application messages.** It appends application messages in arrival order. A member derives no message order of its own.
-3. **Admits members.** It admits a joiner by finalizing an Add that a member submits. It finalizes an Add only when governance and admission policy admit that joiner (`07-trust-validation-and-capabilities.md` §7.3.2.1), when that joiner's KeyPackage passes `09-security-model.md` §9.7.1 checks and carries no consumed reference, and when that joiner holds at most `MAX_LEAVES_PER_IDENTITY` leaves after that Add. It delivers a Welcome to a joiner after it finalizes that joiner's Add. It refuses every submission from a sender it has not admitted.
+3. **Admits members.** It admits a joiner by finalizing an Add that a member submits, or that its context leaf authors (§5.16.3). It finalizes an Add only when governance and admission policy admit that joiner (`07-trust-validation-and-capabilities.md` §7.3.2.1), when that joiner's KeyPackage passes `09-security-model.md` §9.7.1 checks and carries no consumed reference, and when that joiner holds at most `MAX_LEAVES_PER_IDENTITY` leaves after that Add. After it finalizes an Add, it delivers a join bundle to that joiner (§5.16.6). It refuses every submission from a sender it has not admitted.
 4. **Drops a removed member's role capabilities.** When it executes a Remove, it drops a removed member's role capabilities in that same step, together with every other per-identity role field §5.6.1 names. A Remove needs no accompanying revocation.
 5. **Executes governance.** It evaluates each governance proposal and vote that members submit, under its context's governance model (§5.9), and it executes each approved action. An executed action that changes MLS state becomes a Commit that its context leaf authors. Consequence rules and periodic consequences (`07-trust-validation-and-capabilities.md` §7.3.7) run in a running context.
 6. **Enforces its capability ceiling.** It checks every submission against its context's capability ceiling (§5.3).
-7. **Processes its context's private data.** It decrypts each application message's MLS layer. Each member's client pushes its sender keys to its context's leaf as it pushes them to every member (`09-security-model.md` §9.16.9), so a running context also opens each message's sender-key layer. A context leaf is no identity a member can block. A running context answers no sender-key request.
-8. **Stores its context's content encrypted at rest.** It seals every object it stores under keys derived from a random storage key. It stores that storage key only wrapped to its leaf operator's current host wrapping key (§5.16.5). A node's storage therefore holds only ciphertext of a running context's state.
-9. **Replaces its storage key.** It draws a new storage key, re-seals every stored object under it, and destroys its old storage key on each of these events: an operator change; a rotation, retirement, or compromise mark of a host key that any operator's current host assignment for its context names; and a move.
-10. **Signs each position once.** It writes each chain entry to durable storage before it signs that entry. It never signs a position at or below any position it has durably written or has seen in any member's published head (§5.16.7). After it restores its state from a backup, it rebuilds its chain from members' verified chain copies before it signs anything.
+7. **Processes its context's private data.** It decrypts each application message's MLS layer. It opens each message's sender-key layer with sender keys that members seal to its context leaf (§5.16.7, "Sender keys"). A context leaf is no identity a member can block. A running context answers no sender-key request.
+8. **Stores its context's content encrypted at rest.** It draws a random 32-byte storage key and seals every object it stores under a key derived from it:
 
-**Restart and move.** A restart resumes a running context on its host computer under its host keys. A move proceeds in four steps:
+   ```text
+   storage_key_wrap = HPKE Base(pk = leaf operator's current host_wrap_key,
+                                info = "SCP-CONTEXT-STATE-WRAP-V1:" ‖ genesis_hash ‖ BE64(state_key_seq),
+                                aad = "", pt = storage_key)
+   object_key       = HKDF-Expand(storage_key, "SCP-CONTEXT-STORE-V1:" ‖ BE8(object_kind) ‖ object_id (32), 32)
+   ```
+
+   It stores its storage key only as `storage_key_wrap`, and it opens that wrap through its host custody's DH operation. `state_key_seq` counts storage keys from 0. `object_kind` is one byte naming an object's kind, and `object_id` is SHA-256 of an object's name. Each write seals an object with AES-256-GCM under its `object_key` with a fresh random 96-bit nonce stored beside its ciphertext, and fewer than 2^32 writes go to one `object_key`. A node's storage therefore holds only ciphertext of a running context's state.
+9. **Replaces its storage key.** On each of these events it draws a new storage key, increments `state_key_seq`, re-seals every stored object under keys derived from that new key, wraps that new key only to its current leaf operator's current host wrapping key, and then deletes every old wrap and old ciphertext and zeroizes its old storage key:
+   - an operator change;
+   - a rotation, retirement, or compromise mark of a host key that any operator's current host assignment for its context names;
+   - a move.
+
+   On a crash between re-sealing and deleting, a Resume opens its highest `state_key_seq`. When an event also requires a new context leaf (§5.16.3), it replaces its storage key first and its context leaf second, in one step, so it never writes a new leaf's private keys under an old storage key.
+10. **Signs each position once.** At position p it signs only an entry it durably wrote at p, and it signs no second entry at p. It signs at no position at or below a highest position named in any member head it has read (§5.16.7), unless it holds that head's entry and both entry digests match. On every Resume and every Import, it reads members' published heads and rebuilds its chain from members' verified chain copies up to their highest head before it signs anything.
+11. **Keeps current segment's epochs.** A segment is a run of chain positions that starts at position 0 or at a Commit carrying a Remove proposal. A running context and every member keep each epoch secret of a current segment, up to a bound its context's retention policy sets, and delete them at its next Remove. A running context accepts an application message, or a resubmitted message, encrypted under any retained epoch of its current segment, and refuses one from an earlier segment with reason 1. A context leaf's own Updates start no segment, so they void no pending resubmission.
+12. **Keeps block lists sealed.** A member's client sends its block list to its running context sealed with HPKE to its leaf operator's current host wrapping key, never as a chain item, and resends it on every change. No member and no joiner reads another member's block list. A running context keeps every block interval each member's lists record. A block list record is `SHA-256("SCP-CONTEXT-BLOCK-LIST-V1:" ‖ genesis_hash ‖ member (32) ‖ BE64(seq) ‖ BE32(b) ‖ b × blocked (32))` over its blocked identifiers in ascending byte order, signed by that member's `#active` key.
+
+**Start.** A running context starts in one of three modes: `Found` for a context with no state, `Resume` for a restart on its host computer, and `Import` for a move. Before it starts in any mode, it checks that:
+1. every genesis signature verifies (§5.16.6);
+2. its leaf operator's key-event log, as it resolves it from at least three nodes, lists its leaf host key `Current` in a host role;
+3. each operator's host assignment verifies and names a host key that its host custody holds.
+
+On any failure it refuses to start, with a typed error. In `Found` mode it founds its MLS group with its context leaf (§5.16.3), draws its join-time key (§5.16.7), appends its genesis record at position 0, appends a start record carrying every operator's first host assignment at position 1, and appends its operator Adds at position 2 (§5.16.3). In `Resume` mode it opens its storage key and loads its state. In every mode it then publishes an address record (§5.16.5) and accepts connections. A running context whose host key stops being `Current` in a host role, or stops being named by its operator's current host assignment, stops accepting submissions and reports a typed error to its host.
+
+**Move.** A move proceeds in four steps:
 1. Each operator signs a new host assignment (§5.16.5) that names a host key and a host wrapping key on a new computer.
-2. On its old computer, a running context stops accepting submissions and appends a move record that lists every operator's new host assignment. It refuses every later submission.
-3. It seals its state to its new leaf operator's new host wrapping key.
-4. On a new computer, a running context opens that sealed state, checks that a sender's wrapping key belongs to its old leaf operator, verifies its imported chain from its genesis record, checks that its last chain entry is that move record, draws a new storage key, and replaces its context leaf (§5.16.3) before it accepts any submission.
+2. On its old computer, a running context stops accepting submissions, appends a move record that lists every operator's new host assignment, and refuses every later submission with reason 9.
+3. It seals its full state as a move export:
+
+   ```text
+   move_export = HPKE Auth(pk_r = new leaf operator's new host_wrap_key,
+                           sk_s = old leaf operator's current host_wrap_key,
+                           info = "SCP-CONTEXT-MOVE-V1:" ‖ genesis_hash ‖ new_host_key (33),
+                           aad  = BE64(move_position) ‖ move_entry_digest (32),
+                           pt   = full state)
+   ```
+4. On a new computer, a running context starts in `Import` mode. It opens that export and checks that its sender key is a host wrapping key that its old leaf operator's assignment in force before that move record named. It checks every imported record signature under attribution (§5.16.5) and its genesis signatures as log-anchored evidence. It checks that its last chain entry is that move record, that its move record's assignments name host keys its host custody holds, and that each of those assignments is its operator's current assignment at its latest adopted state. It treats that import as a restore under item 10, draws a new storage key, and replaces its context leaf (§5.16.3) before it accepts any submission.
 
 A move record's digest is:
 
@@ -2522,32 +2555,53 @@ move_record_digest = SHA-256("SCP-CONTEXT-MOVE-RECORD-V1:" ‖ genesis_hash (32)
                              ‖ BE32(m) ‖ m × assignment_digest (32))
 ```
 
-`position` is a move record's chain position. `m` counts operators, and `assignment_digest` (§5.16.5) appears once per operator, in ascending byte order of operator identifiers. Host keys that previous host assignments named sign a move record (§5.16.5). An old host stops serving and deletes its state when it is shown a chain entry that a new host signed past that move record.
+`position` is a move record's chain position. `m` counts operators, and `assignment_digest` (§5.16.5) appears once per operator, in ascending byte order of operator identifiers. An old host stops serving and deletes its state when it is shown a chain entry that a new host signed past that move record.
 
 ### 5.16.3 Context Leaf
 
-A running context founds its context's MLS group with a leaf of its own, its context leaf, and never joins that group. Members join afterwards.
+A running context founds its context's MLS group with a leaf of its own, its context leaf, and never joins that group.
 
 - **Keys.** A running context generates a context leaf's keys: a fresh P-256 MLS signature key, distinct HPKE encryption and init keys, and a `0xFF01` wrapping key. A `0xFF03` attestation binds those four keys to its leaf operator's identifier, and its leaf operator's host key signs that attestation (§5.16.5). A host key never signs MLS content.
-- **Identification.** A context's group context commits its genesis hash, its context leaf's index, and its context leaf's attesting host key. A member identifies a context leaf by that index and that key together, never by a credential alone.
-- **Reserved fields.** Only a Commit that a context leaf authors changes a context leaf's index, its attesting host key, a join-time key's hash (§5.16.7), or an operator set's hash. A running context refuses a member Commit that changes any of them, and every member rejects one.
+- **Group context fields.** A context's `0xFF02` extension (§5.13.3) carries five members for its running context, each a byte string written in its RFC 8785 form as §5.13.3 writes its 32-byte hashes: `genesis_hash` (32 bytes, §5.16.6); `context_leaf_index`, a number; `context_leaf_key` (33 bytes), its context leaf's attesting host key in compressed form; `join_key_hash` (32 bytes, §5.16.7); and `operator_set_hash` (32 bytes), equal to `set_digest` (§5.16.4) of its operator set in force. A member identifies a context leaf by `context_leaf_index` and `context_leaf_key` together, never by a credential alone. A group context keeps `genesis_hash` unchanged for that group's whole life.
+- **Reserved fields.** Only a Commit that a context leaf authors changes `context_leaf_index`, `context_leaf_key`, `join_key_hash`, or `operator_set_hash`. A running context refuses a member Commit that changes any of them with reason 6, and every member rejects one.
 - **No member's act.** A signature under a context leaf counts as no member's act: no vote, no proposal, no application message attributed to an identity, and no own-device Commit.
-- **What it authors.** A context leaf authors only Commits that its running context executes: executed governance actions, TTL close (§5.10), operator changes (§5.16.4), its own Updates, its replacement after a move, and re-seats on a recovered identity's signed request (§5.16.7). It also authors context records, such as a move record, that its running context appends to its chain.
-- **Members cannot remove it.** A running context refuses a member Commit that Removes or Updates a context leaf, and every member rejects one. A context leaf leaves its group only when its context closes or is re-founded.
-- **Placement.** Every member rejects a leaf that a host-role key attests at any index other than its group's context-leaf index.
+- **What it authors.** A context leaf authors only these Commits, each of which its running context executes:
+  - executed governance actions;
+  - TTL close (§5.10);
+  - operator changes (§5.16.4);
+  - its own Updates, and its replacement after a move;
+  - re-seats on a recovered identity's signed request (§5.16.7);
+  - a Commit that admits operators: at founding, one Commit at position 2 that Adds one leaf for each genesis operator, from a KeyPackage that operator signs and delivers with its first host assignment, each passing `09-security-model.md` §9.7.1 checks; and, in an operator change's executing Commit, an Add for each added operator that holds no leaf, from a KeyPackage that change carries. A running context delivers each Welcome as an invitation (§5.12.3.3).
+
+  It also authors context records that its running context appends to its chain: start, host-change, move, and baseline records.
+- **Members cannot remove it.** A running context refuses a member Commit that Removes or Updates a context leaf with reason 6, and every member rejects one. A context leaf leaves its group only when its context closes or is re-founded.
+- **Placement.** Every member rejects a leaf that a host-role key attests at any index other than its group's `context_leaf_index`.
 - **Not a device.** A context leaf is no device of its leaf operator. It does not count toward `MAX_LEAVES_PER_IDENTITY` (`10-infrastructure-and-self-hosting.md` §10.8.1 item 7), and no rule of `09-security-model.md` §9.7.1 counts it as one of its leaf operator's leaves.
-- **Replacement.** A running context replaces its context leaf, by an Update path that gives a new leaf fresh keys, on each of these events: before a leaf's attestation expires; in an operator change's executing Commit; after a rotation or compromise mark of its leaf operator's attesting host key; and after a move. A host key that is `Current` in its leaf operator's host role attests each new leaf.
+- **Replacement.** A running context replaces its context leaf, by an Update path that gives a new leaf fresh keys, on each of these events: before a leaf's attestation expires; in an operator change's executing Commit; after a rotation or compromise mark of its leaf operator's attesting host key; and after a move. Each time, it first replaces its storage key (§5.16.2 item 9). A host key that is `Current` in its leaf operator's host role and named by that operator's current host assignment attests each new leaf.
 
 ### 5.16.4 Operators and Operator Set
 
 - **Operator.** An operator is an identity that claims an operator role for a context by giving its identifier when that context is instantiated and by signing that context's genesis record (§5.16.6).
-- **Operator set.** A context's operator set is a list of operators and a signature threshold `operator_threshold`, from 1 to that list's length. A genesis record names a context's first operator set. One operator in a set is its leaf operator, whose host key attests a context leaf (§5.16.3).
-- **Operators are members.** Every operator is a member of its context. A running context refuses a Remove of an identity that is still an operator. An operator change that drops that identity finalizes first, and one governance action may carry both, with its operator change applied first within one Commit.
-- **Operator change.** An operator change is a governance action (§5.9) that a running context verifies before it executes it. An operator change names a new operator list, a threshold, and a leaf operator. For each added operator it carries an operator claim and a host assignment (§5.16.5). An operator claim binds a genesis hash, a governance Commit's chain position, an operator's identifier, and that operator's key-state head, and its operator's `#active` key signs it. An operator change's executing Commit replaces a context leaf (§5.16.3), and its running context replaces its storage key (§5.16.2). Members apply a new operator set from a chain position after that Commit.
-- **Refusals.** A running context refuses an operator change that would leave fewer operators than its threshold, that would remove its leaf operator without naming a new one, or that names an operator with no host key `Current` in a host role and no signed host assignment.
+- **Operator set.** A context's operator set is a list of operators, a signature threshold `operator_threshold` from 1 to that list's length, and a leaf operator from that list, whose host key attests a context leaf (§5.16.3). A genesis record names a context's first operator set. An operator set's digest is:
+
+  ```text
+  set_digest = SHA-256("SCP-CONTEXT-OPERATOR-SET-V1:" ‖ BE32(operator_threshold) ‖ BE32(n) ‖ n × operator (32) ‖ leaf_operator (32))
+  ```
+
+  with its `n` operators in ascending byte order.
+- **Operators are members.** Every operator is a member of its context from position 2 onward. A running context refuses a Remove of an identity that is still an operator. An operator change that drops that identity finalizes first, and one governance action may carry both, with its operator change applied first within one Commit.
+- **Operator change.** An operator change is a governance action (§5.9) that a running context verifies before it executes it. An operator change names a new operator set. For each added operator it carries an operator claim and a host assignment (§5.16.5), and, for an added operator that holds no leaf, a KeyPackage. An added operator's `#active` key signs its claim, and a verifier checks that claim as log-anchored evidence (`09-security-model.md` §9.7.1):
+
+  ```text
+  claim_digest = SHA-256("SCP-CONTEXT-OPERATOR-CLAIM-V1:" ‖ genesis_hash ‖ operator (32) ‖ key_state_head (32)
+                         ‖ BE64(head_position) ‖ head_entry_digest (32) ‖ set_digest (32))
+  ```
+
+  `head_position` and `head_entry_digest` name a last chain entry its claimant verified, and `set_digest` names a new operator set. An operator change's executing Commit replaces a context leaf (§5.16.3), and its running context replaces its storage key first (§5.16.2 item 9). Members apply a new operator set from position p + 1, where p is that executing Commit's position.
+- **Refusals.** A running context refuses an operator change with reason 13 when it would leave fewer operators than its threshold, would remove its leaf operator without naming a new one, names an operator with no host key `Current` in a host role and no signed host assignment, carries a claim naming a different `set_digest`, or names an identity holding no leaf without carrying that identity's KeyPackage.
 - **Root recovery.** After an operator recovers its root key, it signs a new operator claim for its existing role at a current chain position, and members then verify that operator's genesis role through that claim.
 
-### 5.16.5 Host Keys, Host Assignments, and Record Signatures
+### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures
 
 **Host key.** A host key is a P-256 signing key held in a host computer's key custody and listed in its operator's key-event log in a host role, with a device key's lifecycle. Each host-role entry also lists a host wrapping key, a DHKEM(P-256) key in that same custody.
 - A host key carries no per-context scope. One host key serves every context that its operator assigns to its host computer.
@@ -2562,25 +2616,102 @@ assignment_digest = SHA-256("SCP-CONTEXT-HOST-ASSIGN-V1:" ‖ genesis_hash (32) 
 assignment        = operator ‖ BE64(assign_seq) ‖ host_key ‖ host_wrap_key ‖ key_state_head ‖ signature (64)
 ```
 
-- An operator's `#active` key signs `assignment_digest`. `host_key` and `host_wrap_key` are compressed P-256 points and one host-role entry of that operator's key state at `key_state_head`.
+- An operator's `#active` key signs `assignment_digest`. `host_key` and `host_wrap_key` are one host-role entry of that operator's key state at `key_state_head`.
 - A reader accepts an assignment only when its signing `#active` key is `Current` in that operator's key-event log when that reader accepts it.
 - A reader orders an operator's valid assignments by its key-event log's position of each assignment's signing key state first, and by `assign_seq` second. An assignment whose signing key state a later rotation or recovery superseded is void. An operator's current host assignment for a context is its highest-ordered valid assignment among every assignment a reader holds for that operator. A host key that a current assignment names counts only while it stays `Current` in its operator's host role.
 - A running context's chain carries each operator's first assignment in a start record at position 1, and each later assignment in a host-change record or a move record.
 
-**Record signatures.** A running context signs each record it finalizes with host keys of its operators, each named in that operator's current host assignment. A record signature names an operator, a host key, and a key-state head, and its host key signs a digest that binds a record's digest to those three values. A running context signs these records:
-- a chain entry, which binds a genesis hash, a chain position, an item hash, and a previous entry's digest, where an entry's digest excludes its signatures;
-- a receipt, which binds a genesis hash, a chain position, and an accepted submission's hash;
-- a refusal, which binds a genesis hash, a refused submission's hash, a chain head at refusal, and a reason;
-- each context record, such as a start, host-change, or move record.
+**Submission.** A member client sends each submission in this form:
+
+```text
+ad              = "SCP-SUBMIT-AD-V1:" ‖ BE8(kind) ‖ BE8(class) ‖ BE64(head_position) ‖ head_entry_digest (32)
+                  ‖ BE64(sender_seq) ‖ side_hash (32)
+submission      = BE8(1) ‖ BE8(kind) ‖ BE8(class) ‖ genesis_hash (32) ‖ sender (32) ‖ BE32(leaf_index)
+                  ‖ BE64(sender_seq) ‖ BE32(len(side)) ‖ side ‖ BE32(len(mls)) ‖ mls
+submission_hash = SHA-256(submission)
+```
+
+- `mls` is an RFC 9420 MLSMessage whose `authenticated_data` is `ad`, so a running context reads `kind` and `class` before it decrypts, and no one can alter them.
+- `kind` is one of: 0x01 Commit; 0x02 application message; 0x03 governance proposal or vote; 0x04 re-seat request (§5.16.7); 0x05 resubmission (§5.16.7). A context leaf's items use kind 0x10 for a context Commit and 0x11 for a context record.
+- `class` is 1 for a Remove, 2 for a re-join, and 3 for an arrival (§5.16.2 item 1) on a Commit of kind 0x01 or 0x10, and 0 on every other item.
+- `sender` and `leaf_index` name a submitting leaf by its identity's identifier and its leaf index. A running context and every member reject a member item whose `sender` and `leaf_index` differ from its MLS sender leaf's identity and index.
+- `sender_seq` is a submitting leaf's next sequence number. Each leaf keeps its own sequence from 0, a leaf that replaces another starts a new sequence, and every submission consumes one number, so a dropped Commit leaves a gap as a dropped message does.
+- `head_position` and `head_entry_digest` name a last chain entry its sender verified.
+- `side` carries kind-specific fields outside MLS, and `side_hash = SHA-256(side)`.
+- A recovered device's re-seat request (kind 0x04) carries an empty `mls`, zero head fields, and a zero `sender_seq`, and its re-seat request in `side` carries its binding (§5.16.7).
+- A running context refuses with reason 11 a submission whose `kind`, `class`, or `sender_seq` differs from its `ad`, or whose `class` differs from its proposals' class. Every member rejects a chain item with either fault.
+
+**Chain entry.**
+
+```text
+item_hash     = SHA-256(submission)                                  for a member item
+              = SHA-256("SCP-CONTEXT-ITEM-V1:" ‖ BE8(kind) ‖ item)   for a context leaf's item
+              = genesis_hash                                         at position 0
+entry_digest  = SHA-256("SCP-CONTEXT-CHAIN-V2:" ‖ genesis_hash ‖ BE64(position) ‖ item_hash ‖ previous_hash)
+chain_entry   = genesis_hash ‖ BE64(position) ‖ item_hash ‖ previous_hash ‖ BE32(k) ‖ k × record_sig
+```
+
+Position 0 carries a genesis record, and its `previous_hash` is `SHA-256(0x00)`. Each later entry's `previous_hash` is its predecessor's `entry_digest`, which excludes signatures, so adding a signature changes no chain. A resubmission's item is its inner submission, so its `item_hash` is that inner `submission_hash`.
+
+**Record signature.**
+
+```text
+signer_digest = SHA-256("SCP-CONTEXT-RECORD-SIG-V1:" ‖ record_digest ‖ operator (32) ‖ host_key (33) ‖ key_state_head (32))
+record_sig    = operator ‖ host_key ‖ key_state_head ‖ Sign(host_key, signer_digest)        // 161 bytes
+```
+
+`record_digest` is an `entry_digest`, `receipt_digest`, `refusal_digest`, `address_digest`, `baseline_digest`, `move_record_digest`, or a head re-attestation digest. A running context signs each record it finalizes with host keys of its operators, each named in that operator's current host assignment. A record signature verifies as log-anchored evidence for attribution and under acceptance (below) for a live record.
+
+**Receipt and refusal.**
+
+```text
+receipt_digest = SHA-256("SCP-CONTEXT-RECEIPT-V2:" ‖ genesis_hash ‖ BE64(position) ‖ submission_hash)
+refusal_digest = SHA-256("SCP-CONTEXT-REFUSAL-V2:" ‖ genesis_hash ‖ submission_hash
+                         ‖ BE64(head_position) ‖ head_entry_digest ‖ BE16(reason))
+```
+
+A running context answers each submission it appends with a receipt and each submission it refuses with a refusal, each carrying `record_sig` blocks. A refusal binds its chain head at refusal. Reason codes:
+
+| Code | Reason |
+|---|---|
+| 1 | Before segment: an application message or resubmitted message from an epoch before its current segment (§5.16.2 item 11), or a Commit for an epoch that already has its Commit |
+| 2 | Governance check failed |
+| 4 | Unadmitted sender |
+| 5 | Ceiling violation |
+| 6 | Context leaf (§5.16.3) |
+| 7 | KeyPackage consumed |
+| 8 | Re-seat rule (§5.16.7) |
+| 9 | Moved (§5.16.2) |
+| 10 | Sequence gap |
+| 11 | Malformed, including a header that differs from its `ad` or a class that differs from its proposals' class |
+| 12 | Payment refused |
+| 13 | Operator rule (§5.16.4) |
+
+**Address record.** A running context publishes, to nodes as a public record, where members reach it:
+
+```text
+address_digest = SHA-256("SCP-CONTEXT-ADDRESS-V3:" ‖ genesis_hash ‖ BE64(sequence)
+                         ‖ BE32(m) ‖ m × assignment_digest ‖ BE32(len(route_field)) ‖ route_field)
+address_record = genesis_hash ‖ BE64(sequence) ‖ BE32(m) ‖ m × assignment ‖ BE32(len(route_field)) ‖ route_field ‖ record_sigs
+```
+
+- `route_field` is a `NodeAddress` in its `09-security-model.md` §9.5.2 encoding. Each host key that its `m` assignments name signs with `record_sig`.
+- A reader accepts an address record when every assignment verifies and is its operator's current assignment, every listed host key is `Current` in a host role at that reader's latest adopted state for its operator, its `record_sig` set passes acceptance, and its sequence exceeds that of a last address record that reader accepted with those same assignments.
+- Among accepted records, a reader takes one whose assignments are current, and among those its highest sequence. A record that a former host key signs carries a superseded assignment and fails, whatever its sequence.
+- A node keeps one branch per `(genesis_hash, host_key)`: a highest-sequence record whose own `record_sig` verifies under its carried host key and whose carried assignments' signatures verify. That check of a record's own signatures is for availability only. No key's records evict another key's records. A reader queries several nodes and resolves every branch it collects as above.
 
 **Acceptance.** A member accepts a record only when at least `operator_threshold` distinct operators of an operator set in force at its position sign it, and when each counted signature meets three conditions:
 1. it verifies under its named host key;
 2. that host key is a key that its operator's current host assignment for that context names, and it is `Current` in a host role in its operator's key state at a latest state that member has adopted for that operator;
 3. its key-state head lies on its operator's validated key-event log at or after a key-state head of a last record that member accepted from that operator.
 
+Records at positions 0 and 1 and records that carry assignments follow these rules. A chain entry at position 0 carries a genesis record, its item hash is `genesis_hash`, and its previous-entry digest is `SHA-256(0x00)`. A member checks entries at positions 0 and 1 against assignments that a start record at position 1 carries: each assignment must verify under its operator's `#active` (above), and a start record must carry exactly one assignment per genesis operator. A host-change record is checked against an assignment it carries. A move record is checked against assignments in force before it, and every later record is checked against assignments that move record carries.
+
 A member verifies a genesis record, every operator change, and every record signer against each operator's key-event log.
 
-**Attribution.** A record attributes an act to an operator when that operator's record signature verifies under a host key that its key-event log installed in a host role at or before its named key-state head. A later rotation, retirement, or compromise mark of that key leaves that attribution in place. Two record signatures by one operator over different entry digests at one position prove that operator's equivocation. A receipt naming position p and submission hash h, together with a chain entry at p whose item hash differs from h, both signed by one operator, prove that operator dropped a submission. A verifier checks either proof from its bytes and its operator's key-event log alone.
+**Head re-attestation.** After an operator marks a host key compromised, it signs a new host assignment with its `#active` key, and a new host key signs `SHA-256("SCP-CONTEXT-HEAD-REATTEST-V1:" ‖ genesis_hash ‖ BE64(position) ‖ entry_digest)` for its context's current head. A member keeps entries it accepted before that mark. A joiner accepts a chain prefix through a baseline (§5.16.6) that a new key signs, and never re-checks old entries' signatures against a key's current status.
+
+**Attribution.** A record attributes an act to an operator when that operator's record signature verifies under a host key that its key-event log installed in a host role at or before its named key-state head. A later rotation, retirement, or compromise mark of that key leaves that attribution in place. Two record signatures by one operator over different entry digests at one position prove that operator's equivocation. A receipt naming position p and submission hash h, together with a chain entry at p whose item hash differs from h, both signed by one operator, prove that operator dropped a submission. A verifier checks either proof from its bytes and its operator's key-event log alone. A threshold over host keys held on one computer proves that each signing operator enrolled a host key there; it does not prove that several parties agreed to each record.
 
 ### 5.16.6 Genesis Record
 
@@ -2598,33 +2729,46 @@ genesis_body =
   ‖ BE64(created_at_secs)
   ‖ nonce (32)
 genesis_hash   = SHA-256(genesis_body)
-context_id     = "ctx-" ‖ hex(SHA-256("SCP-CONTEXT-ID-V1:" ‖ genesis_hash))
-genesis_record = genesis_body ‖ n × signature (64)
+context_id     = "ctx-" ‖ lowercase_hex(SHA-256("SCP-CONTEXT-ID-V1:" ‖ genesis_hash))
+genesis_record = genesis_body ‖ n × signature (64) ‖ [key_state_head (32) ‖ consent (64)]
 ```
 
 | Field | Content |
 |---|---|
-| `params_hash` | `SHA-256(canonical_json_jcs(context_params))` over a context's legible genesis `ContextParams`, as `genesis_params_hash` in §5.12.3.1 computes it. |
+| `params_hash` | `SHA-256(canonical_json_jcs(context_params))` over a context's legible genesis `ContextParams`, as `genesis_params_hash` in §5.12.3.1 computes it. Genesis `ContextParams` carry no `binding_hash`, `genesis_hash`, or `context_id`. |
 | `operator_threshold` | Record signatures a record needs (§5.16.5), from 1 to `n`. |
-| `n`, `operator`, `key_state_head` | Each operator's 32-byte identifier and that operator's key-state head at signing, in ascending byte order of identifiers, with no identifier repeated. |
+| `n`, `operator`, `key_state_head` | Each operator's identifier and that operator's key-state head at signing, in ascending byte order of identifiers, with no identifier repeated. |
 | `leaf_operator` | One of `n` operators, whose host key attests a context leaf (§5.16.3). |
-| `pair_digest` | For a standing pair (§5.12.6), `SHA-256("SCP-STANDING-PAIR-V1:" ‖ id_lo ‖ id_hi)` over both members' 32-byte identifiers in ascending byte order; otherwise 32 zero bytes. |
-| `has_predecessor`, `predecessor` | `has_predecessor` is 1 when a genesis record re-founds an older context, and `predecessor` follows it; otherwise `has_predecessor` is 0 and `predecessor` is absent. `predecessor` is `old_genesis_hash (32) ‖ BE64(last_position) ‖ last_entry_digest (32) ‖ evidence_hash (32) ‖ carried_root (32)`: an old context's genesis hash, a last position and entry digest that a re-founder verified, a hash of evidence (§5.16.5, "Attribution") that justifies re-founding, and an RFC 6962 root over that old chain's item hashes from position 0 to `last_position`. |
+| `pair_digest` | For a standing pair (§5.12.6), `SHA-256("SCP-STANDING-PAIR-V1:" ‖ id_lo ‖ id_hi)` over both members' identifiers in ascending byte order; otherwise 32 zero bytes. |
+| `has_predecessor`, `predecessor` | `has_predecessor` is 1 when a genesis record re-founds an older context, and `predecessor` follows it; `has_predecessor` is 0 otherwise, and `predecessor` is absent. `predecessor` is `old_genesis_hash (32) ‖ BE64(last_position) ‖ last_entry_digest (32) ‖ evidence_hash (32) ‖ carried_root (32)`: an old context's genesis hash, a last position and entry digest that a re-founder verified, a hash of evidence (§5.16.5, "Attribution") that justifies re-founding, and an RFC 6962 root over that old chain's item hashes from position 0 to `last_position`. |
 | `created_at_secs` | Unix seconds at which operators built a genesis record. |
 | `nonce` | 32 random bytes. |
-| `signature` | One per operator, in operator order: a 64-byte raw `r ‖ s` P-256 signature over `genesis_hash` as a prehash, by that operator's `#active` key at its `key_state_head`. |
+| `signature` | One per operator, in operator order: a signature over `genesis_hash` by that operator's `#active` key at its `key_state_head`. |
+| `key_state_head`, `consent` | Present only for a standing pair whose operators do not include `id_lo` (below). |
 
-- **Who signs.** Every operator a genesis record lists signs it, because naming an identity as an operator needs that identity's act. A verifier checks each signature as log-anchored evidence (`09-security-model.md` §9.7.1): under a key that operator's key-event log lists `Current` in an `#active` role at a position its `key_state_head` names, with low `s` required.
+- **Who signs.** Every operator a genesis record lists signs it, because naming an identity as an operator needs that identity's act. A verifier checks each signature as log-anchored evidence (`09-security-model.md` §9.7.1): under a key that operator's key-event log lists `Current` in an `#active` role at a position its `key_state_head` names.
+- **Strict parsing.** A reader rejects a `has_predecessor` other than 0 or 1, and rejects bytes after a genesis record's last signature or, when present, its consent.
 - **No host key.** A genesis record names no host key, because a host key carries no per-context scope (§5.16.5).
 - **Context identifier.** A genesis hash determines a context's identifier, so two genesis records never share an identifier.
-- **Group context.** A context's MLS group context commits `genesis_hash` for that group's whole life.
+- **Standing pair.** When `pair_digest` is not zero, a genesis record is valid for its pair only when `id_lo` is one of its operators, or when `genesis_record` ends with `key_state_head (32) ‖ consent (64)`. Here `consent` is `id_lo`'s `#active` signature over `SHA-256("SCP-STANDING-CONSENT-V1:" ‖ genesis_hash ‖ id_lo (32) ‖ key_state_head (32))`, verified as log-anchored evidence. Every operator of a pair's genesis is `id_lo` or `id_hi`. Each party accepts a first valid genesis for its pair that it joins.
+
+**Join bundle.** After it finalizes a joiner's Add at position `p_add`, a running context delivers to that joiner a Welcome, its genesis record, its latest address record with its assignments, that Add's chain entry, a baseline record, and its join-time key sealed to that joiner (§5.16.7, "Join-time key"). A baseline record carries a context's state in force at `p_add` as twelve fields, in this order: `genesis_record`, `governance_state`, `governance_policy`, `capability_ceiling`, `economic_policy`, `ttl_state`, `key_positions`, `open_proposals`, `ucan_revocations`, `segment_starts`, `host_assignments`, and `operator_set`. `genesis_record` is its raw bytes, `host_assignments` is `BE32(m) ‖ m × assignment` in ascending byte order of operators, `operator_set` is `BE32(operator_threshold) ‖ BE32(n) ‖ n × operator ‖ leaf_operator`, and every other field is its RFC 8785 form, which §5.13.3 hashes for each field that `0xFF02` commits. Its operators sign it as a record:
+
+```text
+baseline_body   = BE64(p_add) ‖ entry_digest(p_add) ‖ BE32(12) ‖ 12 × (BE32(len(f)) ‖ f)
+baseline_digest = SHA-256("SCP-CONTEXT-BASELINE-V2:" ‖ genesis_hash ‖ BE64(p_add) ‖ entry_digest(p_add)
+                          ‖ BE32(12) ‖ 12 × SHA-256(f))
+```
 
 **Checks before joining.** A prospective member reads a context's genesis `ContextParams` and operator set before it joins. Before it installs anything from a Welcome, a joiner checks that:
 1. `SHA-256(canonical_json_jcs(context_params))` over those `ContextParams` equals `params_hash`;
 2. `SHA-256(genesis_body)` equals a `genesis_hash` that its Welcome's group context commits;
 3. operators appear in ascending order with no repeat, `operator_threshold` lies between 1 and `n`, and `leaf_operator` is one of them;
-4. every operator's signature verifies as log-anchored evidence;
-5. its Welcome's group identifier and epoch match its Add's Commit, and that Add's chain entry passes acceptance (§5.16.5).
+4. every operator's signature verifies as log-anchored evidence, and a standing pair's genesis meets its validity rule (above);
+5. its Welcome's group identifier and epoch match its Add's Commit, and that Add's chain entry passes acceptance (§5.16.5) under its baseline's operator set and host assignments;
+6. its baseline's `record_sig` set passes acceptance, it verifies every baseline host assignment's `#active` signature itself, and each baseline field that its Welcome's group context hashes matches that hash, `operator_set` against `operator_set_hash` included;
+7. a leaf at its group's `context_leaf_index` carries a `0xFF03` attestation by a host key that its group context names as `context_leaf_key`, which is `Current` in its leaf operator's host role and named by that leaf operator's current host assignment;
+8. SHA-256 of its join-time key, prefixed as §5.16.7 defines, equals `join_key_hash`.
 
 A joiner that fails any check installs nothing.
 
@@ -2634,29 +2778,30 @@ A member client is a member's SDK side of a context. A member client is a client
 
 **What it keeps.** A member client keeps:
 - its own leaf's MLS group state;
-- a verified copy of its context's chain from its join onward, with that context's genesis record;
-- its context's operator set and host assignments, as its verified chain carries them;
+- a verified copy of its context's chain from its join onward, with that context's genesis record and its join baseline (§5.16.6);
+- its context's operator set and host assignments, as its baseline and its verified chain carry them;
 - its sender keys and other members' sender keys (`09-security-model.md` §9.16);
 - its context's join-time key (below);
 - submissions it has not yet seen finalized.
 
-**Context link.** A member client submits to its running context directly over a context link: an encrypted connection that runs end to end between that member client and its running context.
-- A running context authenticates itself on a context link with record signatures by its operators' assigned host keys (§5.16.5), which a member checks under acceptance.
-- A member client authenticates itself with a signature under its own leaf's MLS signature key. A running context accepts that leaf only when it is in its current tree and is not its context leaf.
-- Both ends derive link keys from ephemeral key agreement, so a later key compromise opens no earlier link traffic.
-- A node carries only ciphertext of a context link. No DNS name and no CA certificate authenticates either end.
+**Context link.** A member client submits to its running context directly over a context link: an encrypted connection that runs end to end between that member client and its running context. A node carries only ciphertext of a context link, and no DNS name and no CA certificate authenticates either end. A link runs a three-message handshake:
+1. A member sends `Hello = BE8(version) ‖ genesis_hash ‖ eph_m (65) ‖ nonce_m (32) ‖ BE8(mode)`, where `version` is 1, `eph_m` is an uncompressed ephemeral P-256 point, and `mode` is 0x01 for a member, 0x02 for re-seat, and 0x03 for a broadcast subscriber.
+2. A running context sends `Accept = eph_c (65) ‖ nonce_c (32) ‖ record_sigs` over `SHA-256("SCP-CONTEXT-CONN-V1:" ‖ genesis_hash ‖ SHA-256(Hello ‖ eph_c ‖ nonce_c))`, and a member checks them under acceptance (§5.16.5) against its operators' current host assignments.
+3. In member mode, a member sends `Prove = BE32(leaf_index) ‖ SignWithLabel(leaf signature key, "SCP context link", SHA-256(Hello ‖ Accept ‖ BE32(leaf_index)))`. That labelled signing function is RFC 9420 §5.1.2's, so its signature never parses as MLS content. A running context accepts that leaf only when it is in its current tree and is not its context leaf. In re-seat mode, a device sends `Sign(#active, SHA-256("SCP-CONTEXT-CONN-RESEAT-V1:" ‖ genesis_hash ‖ SHA-256(Hello ‖ Accept)))` by a key installed at or above its latest `RootRecovery`, and on that link a running context accepts only one re-seat request. In subscriber mode, a subscriber proves its link as §5.16.1 states.
+4. Both ends derive `k_mc ‖ k_cm = HKDF(salt = SHA-256(Hello ‖ Accept ‖ Prove), ikm = ECDH(eph_m, eph_c), info = "SCP-CONTEXT-LINK-V1", 64)`.
+5. Each frame is AES-256-GCM under its direction's key with a 96-bit per-direction counter as its nonce. A link closes before either counter wraps, and both ends delete their ephemeral keys after step 4.
 
-**What it submits.** A member client submits Commits, application messages, governance proposals and votes, and re-seat requests.
-- Each submission carries, outside its MLS message, a kind, a priority class, a sender, and a per-sender sequence. A Commit's priority class follows its proposals (§5.16.2).
-- Each submission's MLS authenticated data repeats that kind, class, and sequence, and names a sender's head: a chain position and that position's entry digest, which a sender verified last.
-- A running context refuses a submission whose outside fields differ from its authenticated data, or whose class differs from its proposals' class. Every member rejects a chain item with either fault.
-- Every submission consumes one per-sender sequence number, so a dropped Commit leaves a gap in a sender's sequence as a dropped message does.
+A link survives neither a host-key rotation nor a move: a member reconnects and runs its handshake again against a new address record.
+
+**What it submits.** A member client submits Commits, application messages, governance proposals and votes, re-seat requests, and resubmissions, each in its submission form (§5.16.5, "Submission").
+
+**Sender keys.** A member's client seals each sender key it generates, unasked, to its context leaf: `HPKE Base(pk = context leaf's 0xFF01 key, info = "SCP-CONTEXT-SENDER-KEY-V1:" ‖ genesis_hash ‖ sender ‖ BE64(sender_key_epoch) ‖ BE32(context_leaf_index))`, sent as an MLS application message addressed to its context leaf. It applies no block-list check to that message. A client reseals after every context-leaf replacement.
 
 **What it verifies.** For each chain entry at position p, a member client checks:
 1. its previous-entry digest equals its own verified entry digest at p − 1, and its genesis hash matches;
 2. its record signatures pass acceptance (§5.16.5);
 3. its item hash matches an item it received;
-4. its item is valid at p: a member item's authenticated data names a head at or below p − 1 on its chain; its sender is admitted and its sequence is that sender's next; its outside fields equal its authenticated data; a Commit's class equals its proposals' class; a Commit meets per-epoch and class rules and `09-security-model.md` §9.7.1; only a context leaf's Commit changes a reserved field (§5.16.3);
+4. its item is valid at p: a member item's `ad` names a head at or below p − 1 on its chain; its `sender` and `leaf_index` match its MLS sender leaf; its sender is admitted and its `sender_seq` is that leaf's next; its outside fields equal its `ad`; a Commit's class equals its proposals' class; a Commit meets per-epoch and class rules and `09-security-model.md` §9.7.1; only a context leaf's Commit changes a reserved field (§5.16.3); an application message's epoch lies in a segment current at p (§5.16.2 item 11);
 5. every state change its item makes follows from governance state at p − 1 (§5.9), and each Commit that a context leaf authors corresponds to an action executed at p − 1 or earlier.
 
 On a failure of check 1, 2, or 3, a member client requests that entry again. A failure of check 4 or 5 on an entry that passed check 2 is its own observation of an invalid item.
@@ -2665,17 +2810,41 @@ On a failure of check 1, 2, or 3, a member client requests that entry again. A f
 
 **Offline.** A member client that cannot reach its running context queues its submissions. On reconnecting it catches up on its chain first, re-encrypts each queued application message at its current epoch with a fresh head, and rebuilds each queued Commit from its intent after re-checking governance at its new head.
 
-**Re-seat.** A member whose device lost its state is re-seated in one of two ways: another member submits a re-seat Commit carrying a signed re-seat request, or a recovered device submits that request under its still-admitted identifier and its running context authors a re-seat Commit. A re-seat request is signed by a key installed at or above its identity's latest `RootRecovery`, and names a new KeyPackage and a lost leaf. A re-seat Commit removes that lost leaf and adds a leaf for that new KeyPackage. A running context executes a re-seat only when, under that identity's key-event log:
+**Re-seat.** A member whose device lost its state is re-seated in one of two ways: another member submits a re-seat Commit carrying a signed re-seat request, or a recovered device opens a re-seat link, submits that request as kind 0x04, and its running context authors a re-seat Commit and delivers a Welcome over that link. A re-seat request binds its context, a lost leaf, its identity's latest `RootRecovery`, and a new KeyPackage:
+
+```text
+reseat_digest = SHA-256("SCP-CONTEXT-RESEAT-V1:" ‖ genesis_hash ‖ identifier (32) ‖ BE32(lost_leaf_index)
+                        ‖ BE64(anchor_seq) ‖ anchor_digest (32) ‖ key_package_hash (32))
+```
+
+`anchor_seq` and `anchor_digest` name that identity's latest `RootRecovery`, and `key_package_hash` is SHA-256 of its new KeyPackage's bytes. A key installed at or above that `RootRecovery` signs `reseat_digest`. A re-seat Commit removes that lost leaf and adds a leaf for that new KeyPackage, with class 2. A running context executes a re-seat only when, under that identity's key-event log:
 1. `09-security-model.md` §9.7.1's re-seat trigger holds;
 2. its chain holds no earlier re-seat for that `RootRecovery`;
 3. a new leaf passes `09-security-model.md` §9.7.1 checks and its `0xFF03` attestation binds that identity under a `Current` key;
 4. that lost leaf belongs to that identity, so that identity holds at most `MAX_LEAVES_PER_IDENTITY` leaves after that Commit;
 5. that KeyPackage reference is unconsumed.
 
-No re-seat bound rests on member counts or governance powers.
+It refuses any other re-seat with reason 8. No re-seat bound rests on member counts or governance powers.
 
-**Exposure.** A member client binds its head and per-sender sequence into every submission (above).
-- **Join-time key.** A running context draws a random join-time key at founding and gives it to each joiner. No Commit rotates it.
-- **Heads.** A member client periodically publishes a head record that its member's `#active` key signs. A head record names a chain position, that position's entry digest, and its member's last-sent sequence. A member client posts each head record, sealed under its join-time key, on nodes other than its running context's host node. A reader uses a head record only when its signer was a member at its named position.
-- **Resubmission.** A submitter whose submission a running context refuses or never answers posts that submission, sealed under its join-time key. Any member that reads it and finds it absent from its chain resubmits it unchanged, and a running context treats that resubmission as its original sender's submission.
-- **Re-founding.** A member client starts re-founding only on a proof (§5.16.5, "Attribution") or on its own observation of an invalid item. A proof counts only when one of its two entries lies on that member's own verified chain and its other entry's signatures passed acceptance when that member received it, or reached that member before it adopted a `Compromised` or `Retired` state for that entry's host key. Unreachability starts no re-founding.
+**Join-time key.** A running context draws a random 32-byte `join_key` at founding, and no Commit rotates it. Its group context commits `join_key_hash = SHA-256("SCP-CONTEXT-JOIN-KEY-V1:" ‖ join_key)`, and a joiner rejects a join-time key whose hash differs from it. A running context seals `join_key` to each joiner with `HPKE Base(pk = joiner's 0xFF01 key, info = "SCP-CONTEXT-JOIN-KEY-GRANT-V1:" ‖ genesis_hash ‖ BE64(p_add) ‖ joiner)`. Every seal under a join-time key draws its own 32-byte random salt:
+
+```text
+k      = HKDF(salt = salt, ikm = join_key, info = label, 32)
+sealed = salt ‖ AES-256-GCM(k, nonce = 0^96, aad = genesis_hash, plaintext)
+```
+
+`label` is `SCP-CONTEXT-HEAD-SEAL-V1` for a head record and `SCP-CONTEXT-RESUBMIT-SEAL-V1` for a resubmission. Members post sealed records at `head_route = SHA-256("SCP-CONTEXT-HEADS-V1:" ‖ join_key ‖ genesis_hash)` on nodes other than their running context's host node.
+
+**Heads.** A member client binds its head and sequence into every submission (§5.16.5). It also publishes a head record after every reconnect and periodically, as its context's sync policy sets:
+
+```text
+head_digest = SHA-256("SCP-CONTEXT-HEAD-V1:" ‖ genesis_hash ‖ BE64(position) ‖ entry_digest
+                      ‖ BE64(last_sent_sequence) ‖ member (32) ‖ BE32(leaf_index) ‖ key_state_head (32))
+head_record = BE64(position) ‖ entry_digest ‖ BE64(last_sent_sequence) ‖ member ‖ BE32(leaf_index) ‖ key_state_head ‖ signature (64)
+```
+
+Its member's `#active` key signs `head_digest`, and a reader verifies it as log-anchored evidence. A reader uses a head record only when its signer was a member at its named position.
+
+**Resubmission.** A submitter whose submission a running context refuses or never answers posts `BE8(0x05) ‖ BE32(len(refusal)) ‖ refusal ‖ BE32(len(submission)) ‖ submission`, sealed under its join-time key. Any member that reads it and finds that submission absent from its chain resubmits it unchanged as kind 0x05, and a running context treats that resubmission as its original sender's submission, checking its inner `ad` and `sender_seq`.
+
+**Re-founding.** A member client starts re-founding only on a proof (§5.16.5, "Attribution") or on its own observation of an invalid item. A proof counts only when one of its two entries lies on that member's own verified chain and its other entry's signatures passed acceptance when that member received it, or reached that member before it adopted any state that lists that entry's host key as other than `Current`. Unreachability starts no re-founding.
