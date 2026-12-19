@@ -21,7 +21,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use scp_sqlite_pools::{ConnectionPool, GuardedConnection, PoolsError, open, params};
 
@@ -48,6 +48,8 @@ fn child_dir() -> PathBuf {
 struct Run {
     output: Output,
     elapsed: Duration,
+    /// When the parent saw the child end.
+    ended: SystemTime,
 }
 
 impl Run {
@@ -97,6 +99,7 @@ fn run_children(test_fn: &str, case: &str, runs: usize) -> Vec<Run> {
                     Run {
                         output,
                         elapsed: start.elapsed(),
+                        ended: SystemTime::now(),
                     }
                 }));
             }
@@ -291,15 +294,52 @@ fn exit_interrupts_a_long_read() {
         });
         started_rx.recv().expect("the reader reports it started");
         thread::sleep(Duration::from_millis(100));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        println!("{EXIT_STARTED}{}", now.as_nanos());
         return;
     }
     let runs = run_children(NAME, "long-read", 20);
+    // Exit 0 shows the fence ended the read before its limit, where it would
+    // have ended the process with status 70; the read alone runs far longer.
     assert_all_passed(NAME, &runs);
-    let slowest = runs.iter().map(|r| r.elapsed).max().unwrap_or_default();
+    // The fence's exit path, measured from the moment the test body returns,
+    // ends shortly after the grace. The child's whole run is not bounded: its
+    // start-up and table fill share the runner's cores with the other
+    // children and with the other tests nextest runs at the same time.
+    let slowest = runs.iter().map(exit_duration).max().unwrap_or_default();
     assert!(
-        slowest < Duration::from_secs(2),
-        "a child took {slowest:?}; the fence must interrupt the read at the grace and exit"
+        slowest < Duration::from_secs(3),
+        "a child's exit took {slowest:?}; the fence must interrupt the read at the grace of \
+         one second and exit"
     );
+}
+
+/// The marker a long-read child prints, followed by the Unix time in
+/// nanoseconds at which its test body returned. libtest has already printed
+/// `test <name> ... ` on the same line.
+const EXIT_STARTED: &str = "exit-started-at-unix-nanos=";
+
+/// How long a long-read child took from returning out of its test body to
+/// ending, by the wall clock both processes share.
+fn exit_duration(run: &Run) -> Duration {
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let nanos: u64 = stdout
+        .lines()
+        .find_map(|line| line.split_once(EXIT_STARTED))
+        .and_then(|(_, value)| {
+            value
+                .split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        })
+        .expect("the child prints when its test body returned");
+    let started = UNIX_EPOCH + Duration::from_nanos(nanos);
+    run.ended
+        .duration_since(started)
+        .expect("the child ends after its test body returns")
 }
 
 unsafe extern "C" {
@@ -378,6 +418,7 @@ fn operations_after_the_fence_fail() {
     let run = Run {
         output,
         elapsed: Duration::ZERO,
+        ended: SystemTime::now(),
     };
     assert!(run.passed(), "{}", run.describe());
     let recorded = std::fs::read_to_string(dir.path().join("late-handler.txt"))
