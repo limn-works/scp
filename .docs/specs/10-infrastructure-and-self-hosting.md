@@ -8,7 +8,7 @@ What the protocol guarantees: **no infrastructure operator owns your identity, y
 
 What the protocol provides but doesn't trivialize: **node and storage infrastructure.** Running your own node is simpler than running a Matrix homeserver, but it's still a server. Managed infrastructure exists for this layer — not as a lock-in mechanism, but because reliable message delivery and media hosting have real operational costs. The protocol ensures that managed infrastructure is substitutable, not that it's unnecessary.
 
-## 10.2 Device-as-Node
+## 10.2 Devices and Self-Hosted Nodes
 
 A user's device runs a member client for each context it joins (`05-contexts.md` §5.16.7): it keeps its own MLS membership and a verified copy of each context's chain, performs cryptographic operations, and verifies every record it receives. A computer the user owns can also run a node that hosts contexts (`05-contexts.md` §5.16.1).
 
