@@ -29,8 +29,9 @@ checksum value changed (fails as a checksum mismatch), one exported item's guard
 removed (fails as an item the committed copy lacks), and one non-guard line changed
 (fails as text drift).
 
-To fix a failure, regenerate and commit the file; never edit it by hand:
-    bindings/swift/build-xcframework.sh
+To fix a failure, regenerate and commit the file; never edit it by hand, and never
+commit the copy `build-xcframework.sh --dev` writes, which carries the `testing` surface:
+REGENERATE below holds the commands.
 """
 
 from __future__ import annotations
@@ -54,6 +55,16 @@ GUARD = re.compile(
 )
 
 DIFF_PREVIEW_LINES = 40
+
+REGENERATE = f"""
+Regenerate the file from the bridge built with its default features (on Linux the
+library is libscp_ffi_uniffi.so; under CARGO_TARGET_DIR read both paths there):
+    cargo build -p scp-ffi-uniffi
+    target/debug/uniffi-bindgen generate --library target/debug/libscp_ffi_uniffi.dylib \\
+        --language swift --out-dir <dir>
+    cp <dir>/scp.swift {COMMITTED}
+Commit the result. `build-xcframework.sh --dev` builds the `testing` feature, so the
+copy it writes is not the shipped surface and fails this check."""
 
 
 @dataclass
@@ -150,11 +161,7 @@ def report(verdict: Verdict, committed_path: Path) -> None:
         )
         for line in shown:
             print(f"  {line}", file=out)
-    print(
-        "\nRegenerate the file with bindings/swift/build-xcframework.sh and commit it; "
-        "never edit it by hand.",
-        file=out,
-    )
+    print(REGENERATE, file=out)
 
 
 def check(committed_path: Path, generated_path: Path) -> int:
