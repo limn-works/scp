@@ -553,10 +553,12 @@ MATURIN_PROJECT_FILES=(
 # each break was, because that joined line is what the assertion reads.
 #
 # assert_shipping_invocations_are_gated compares the shipping files against this
-# list and FAILS on any difference, in either direction. The two `cargo test`
-# lines below compile no shipped artifact, so neither one changes what ARTIFACTS
-# must gate. Both are test runs, and every feature they select is a test feature;
-# both name the feature list of ci.yml's workspace clippy leg. The three PowerShell lines below carry no cargo flag at all: a
+# list and FAILS on any difference, in either direction. The four `cargo test`
+# lines below compile no shipped artifact, so none of them changes what ARTIFACTS
+# must gate. All are test runs, and every feature they select is a test feature;
+# each names the feature list of ci.yml's workspace clippy leg. Three of them are
+# build-matrix.yml's per-target tests, split by target kind across jobs rust and
+# rust-integration. The three PowerShell lines below carry no cargo flag at all: a
 # PowerShell parameter is one dash plus a name (`-FilePath`, `-Force`), which is
 # the same token as cargo's `-F` with an attached value, and the reader cannot
 # tell a PowerShell command from a cargo command without a denylist of command
@@ -571,7 +573,9 @@ MATURIN_PROJECT_FILES=(
 # honours the quoted heredoc, so that spelling failed to parse. `read -d ''`
 # returns 1 at end of input, hence `|| true` under `set -e`.
 IFS= read -r -d '' DECLARED_SHIPPING_FEATURE_FLAG_LINES <<'EOF' || true
-run: cargo test --workspace --release --target ${{ matrix.target }} --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
+cargo test --workspace --release --target ${{ matrix.target }} --lib --bins --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
+cargo test --workspace --release --target ${{ matrix.target }} --doc --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
+run: cargo test --workspace --release --target ${{ matrix.target }} --test '*' --examples --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
 run: cargo test --workspace --release --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
 $cert = Import-PfxCertificate -FilePath $certPath `
 -Password (ConvertTo-SecureString -String $env:WINDOWS_SIGN_PWD -AsPlainText -Force)

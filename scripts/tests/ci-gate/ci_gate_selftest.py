@@ -531,7 +531,6 @@ VALUE_FLAGS = {
     "--features",
     "--test",
     "--bin",
-    "--bins",
     "--example",
     "--manifest-path",
     "--target",
@@ -15981,6 +15980,19 @@ def run_zero_test(inputs: Inputs) -> None:
     documents = inputs.documents
     print(
         "zero-test — a filtered test selection that matches nothing must exit non-zero"
+    )
+    # `--bins` is a boolean in cargo, unlike `--bin NAME`. Read as taking a value,
+    # it hid the filter after it, and it read build-matrix.yml's
+    # `--lib --bins --features ...` as a filter on the feature list.
+    check(
+        "a filter after the boolean --bins is reported",
+        positional_filters("cargo test --workspace --bins conformance") == ["conformance"],
+        f"{positional_filters('cargo test --workspace --bins conformance')}",
+    )
+    check(
+        "--bins followed by --features reads no filter",
+        positional_filters("cargo test --workspace --lib --bins --features scp-core/testing") == [],
+        f"{positional_filters('cargo test --workspace --lib --bins --features scp-core/testing')}",
     )
     # Every workflow, not ci.yml alone: release.yml ran
     # `cargo test --release -p scp-testing -- conformance`, whose harness filter

@@ -35,10 +35,11 @@ jobs:
   # Rust crates — build and test on all platforms
   # ---------------------------------------------------------------------------
   # Compile coverage and the Windows DLLs release.yml signs, one job per target.
-  # Job rust below runs the tests for the same targets in its own job: on a 3-vCPU
-  # macOS runner the release-profile test compile alone takes 50-55 minutes and the
-  # build of `default-members` another 18, so the two in one job came within minutes
-  # of its 90-minute limit, and with the bridge build on top they exceeded it.
+  # Jobs rust and rust-integration below run the tests for the same targets in jobs
+  # of their own: on a 3-vCPU macOS runner the release-profile test compile alone
+  # takes 50-56 minutes and the build of `default-members` another 18, so the two in
+  # one job came within minutes of its 90-minute limit, and with the bridge build on
+  # top they exceeded it.
   rust-build:
     name: Rust build (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
@@ -149,8 +150,17 @@ jobs:
         shell: bash
         run: cargo build --release --target ${{ matrix.target }}
 
+  # One `cargo test --workspace` per target, split by target kind across two jobs:
+  # job rust compiles and runs every library and binary unit-test harness and then
+  # the doctests, and job rust-integration compiles and runs every integration test
+  # and builds the examples. One job could not hold them on Windows: on a 4-vCPU
+  # windows-latest runner the cold release-profile compile of every test target had
+  # not finished after 83 minutes, and the job hit its 90-minute limit. Each command
+  # names the whole workspace and the full feature list, because cargo refuses a
+  # `pkg/feature` whose package the command does not select, so the jobs split by
+  # target kind, not by package.
   rust:
-    name: Rust (${{ matrix.target }})
+    name: Rust unit tests (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -206,9 +216,68 @@ jobs:
       # pull request and then fail `dead_code` here, at tag time. Check
       # `release-test-features` in scripts/tests/ci-gate/ci_gate_selftest.py fails
       # when the two lists differ.
-      - name: Run tests
+      - name: Run unit tests and doctests
         shell: bash
-        run: cargo test --workspace --release --target ${{ matrix.target }} --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
+        run: |
+          cargo test --workspace --release --target ${{ matrix.target }} --lib --bins --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
+          cargo test --workspace --release --target ${{ matrix.target }} --doc --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
+
+  rust-integration:
+    name: Rust integration tests (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          # A native arm64 runner: job rust states why.
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # Every crate Cargo.lock names, downloaded once with retries; every later cargo
+      # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
+      - name: Fetch crates, then take cargo offline
+        uses: ./.github/actions/cargo-fetch
+
+      # Every cargo step below compiles scp-ffi, whose pyo3-ffi build script reads the
+      # interpreter PYO3_PYTHON names and fails when its version is newer than the
+      # newest one pyo3 supports. Without the pin it reads the runner image's default
+      # Python, which moves with the image.
+      - name: Setup Python 3.12
+        id: python
+        uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+
+      - name: Point PyO3 at Python 3.12
+        shell: bash
+        run: echo "PYO3_PYTHON=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
+
+      - name: Provide the host OpenSSL the server crates link
+        uses: ./.github/actions/server-openssl
+
+      # The feature list is the one job rust-clippy's `workspace` leg in ci.yml lints
+      # every pull request with, under `-- -D warnings`. With the same list, a
+      # `#[cfg(feature = ...)]` test or helper is live here exactly when it is live
+      # there, so a helper whose only callers are feature-gated cannot pass every
+      # pull request and then fail `dead_code` here, at tag time. Check
+      # `release-test-features` in scripts/tests/ci-gate/ci_gate_selftest.py fails
+      # when the two lists differ.
+      - name: Run integration tests and build the examples
+        shell: bash
+        run: cargo test --workspace --release --target ${{ matrix.target }} --test '*' --examples --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
 
   # ---------------------------------------------------------------------------
   # Python wheels — maturin-built manylinux_2_28 / macOS / Windows wheels
@@ -915,6 +984,7 @@ jobs:
     needs:
       - rust-build
       - rust
+      - rust-integration
       - python-wheels
       - python-wheels-linux
       - python-sdist
