@@ -1044,8 +1044,8 @@ If misbehavior has automatic, protocol-enforced consequences, trust in an indivi
 
 Contexts can define **automated consequence rules** as part of their governance model:
 
-- Message velocity exceeds threshold → capability suspension for defined period (a running context measures a sender's rate and executes the suspension; "Where consequences run" below)
-- Outlet invocation rate exceeds threshold → outlet access revoked pending governance review (a per-sender rate, like message velocity; "Where consequences run" below)
+- Message velocity exceeds threshold → capability suspension for defined period (rate trigger: open, see "Where consequences run" below)
+- Outlet invocation rate exceeds threshold → outlet access revoked pending governance review (rate trigger: open, see "Where consequences run" below)
 - Multiple governance warnings → automatic role demotion
 - Capability ceiling violation attempt → action rejected and logged
 
@@ -1058,7 +1058,7 @@ These rules are:
 
 Consequence mechanisms transform "do I trust this agent to behave?" into "are the consequences of misbehaving sufficient to make it irrational?" The latter is a validation question, not a trust question.
 
-**Where consequences run.** A running context evaluates every consequence rule and every periodic consequence of its context (`05-contexts.md` §5.16.2 item 5). It measures each sender's message rate and outlet-invocation rate that a rate trigger reads. Each consequence it executes that changes MLS state becomes a Commit that its context leaf authors (`05-contexts.md` §5.16.2 item 5, §5.16.3), and every member verifies that Commit as it verifies every chain entry (`05-contexts.md` §5.16.7, "What it verifies").
+**Where consequences run.** A running context evaluates every consequence rule and every periodic consequence of its context (`05-contexts.md` §5.16.2 item 5). A consequence whose trigger reads only governance state executes as a Commit that its context leaf authors, which every member checks under `05-contexts.md` §5.16.7 check 5. A rate trigger reads a measurement that no member holds, so how a member verifies a rate-triggered consequence is open (`00-open-questions.md`, "Rate-triggered consequences"), and no running context executes one until that question is settled.
 
 **Economic consequences** compose with participation consequences. Contexts with economic policy (§19.3) add a cost tier: escalating pricing via `SenderVelocity` (§19.7) makes high-velocity behavior increasingly expensive before participation consequences trigger. Economic and participation tiers operate independently — an agent might exhaust its spending UCAN before participation suspension, or vice versa.
 
