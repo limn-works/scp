@@ -986,7 +986,7 @@ A transport profile bundles connection strategy, cover traffic tier (§9.10.6), 
 | `mobile` | Active contexts only; push bridge (§10.7) for inactive | `reduced` (§9.10.6) | 2 | Conservative (5–60s exponential backoff) | 10 |
 | `constrained` | On-demand only; poll via QUERY | `off` (§9.10.6) | 1 | None (poll-based) | 2 |
 
-A context's traffic travels over one context link to its running context (`05-contexts.md` §5.16.7), so the Connections and Min nodes columns do not apply to it (§10.13.3 item 2). The `mobile` row's push bridge for inactive contexts waits on (`00-open-questions.md`, "Push-wake over context links").
+A context's traffic travels over one context link to its running context (`05-contexts.md` §5.16.7), so the Connections and Min nodes columns do not apply to it (§10.13.3 item 2). The `mobile` row's push bridge for inactive contexts waits on `00-open-questions.md` "Push-wake over context links".
 
 **Platform inference.** The SDK selects a default profile using a two-stage strategy: compile-time target narrows the candidate set, then optional runtime heuristics refine within that set.
 
