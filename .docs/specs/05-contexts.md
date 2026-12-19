@@ -2516,7 +2516,7 @@ A running context founds its context's MLS group with a leaf of its own, its con
   - operator changes (§5.16.4);
   - its own Updates, and its replacement after a move;
   - re-seats on a recovered identity's signed request (§5.16.7);
-  - a Commit that admits operators: at founding, one Commit at position 2 that Adds one leaf for each genesis operator, from a KeyPackage that operator signs and delivers with its first host assignment, each passing `09-security-model.md` §9.7.1 checks; and, in an operator change's executing Commit, an Add for each added operator that holds no leaf, from a KeyPackage that change carries. A running context delivers each Welcome as an invitation (§5.12.3.3).
+  - a Commit that admits operators: at founding, one Commit at position 2 that Adds one leaf for each genesis operator, from a KeyPackage that operator signs and delivers with its first host assignment, each passing `09-security-model.md` §9.7.1 checks (Until `00-open-questions.md` "Leaves of a Commit that a context leaf authors" is settled, no member accepts a founding Commit, so no context admits its operators.); and, in an operator change's executing Commit, an Add for each added operator that holds no leaf, from a KeyPackage that change carries. A running context delivers each Welcome as an invitation (§5.12.3.3).
 
   It also authors context records that its running context appends to its chain, a saga's phase records among them. A context record (kind 0x11) is `BE8(record_type) ‖ body`:
   - 0x01 start: `BE32(m) ‖ m × assignment`, one assignment per operator, ascending by operator;
