@@ -7,6 +7,8 @@ metadata:
 
 Measured 2026-11-02, Rust 1.98.0, Apple ld-prime. Full write-up and raw rows: `~/.claude/plans/local-speed-2026-11.md` §Reconciled numbers.
 
+Every scp-runtime figure below predates the runtime split that finished merging on 2026-12-19. The split moved the code these figures measured out of `scp-runtime` into `scp-runtime-core` (5.5 MB of source after the split) and the other `scp-runtime-*` crates, and `scp-runtime` now holds 3.6 KB of source. The figures still show which costs dominate a rebuild and which levers cannot pay. Re-measure by crate before you quote a rebuild time for a crate as it stands after the split.
+
 - The first-day figures (65.7 s per one-line edit, 461 s cold, hook 199-307 s) were wrong. They were taken at load 21-54, and partly as the first build after a state switch. Steady state at load 4-9: a literal edit rebuilds the scp-runtime lib test in 5.5 s (rustc 5.2 s: expand 1.1, codegen 1.0, dep-graph and cache 1.4, link 0.3). An added await point in a hot async fn takes 11.3 s. A new field on a widely used struct (`ContextHandle`) takes 16.2 s, of which codegen and LLVM are 9.5 s. A cold unit takes 35.7 s.
 - What inflates a measurement: changing `RUSTC_BOOTSTRAP` (or any env that a build script tracks) between runs in one target dir recompiles every dependency, 60 s and 228 s CPU, and makes scp-runtime's next build near-cold (rustc 31 s). Switching `cargo rustc` and `cargo test` costs a one-off 16 s. Load stretches wall time 2.5-3x but CPU only 1.1-1.3x, so CPU time separates extra work from load. Run every `-Ztime-passes` probe in its own cloned target, and report CPU beside wall.
 - The linker is 0.3 s of a 5.2 s rebuild, so a faster linker saves at most that.
