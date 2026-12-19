@@ -328,8 +328,28 @@ jobs:
       # with `working-directory: fuzz`, where rustup resolves `fuzz/rust-toolchain.toml`
       # instead, and the `fuzz` filter's `fuzz/**` entry already covers that file.
       fuzz: ${{ steps.filter.outputs.fuzz }}
+      # True when a pull request changes a Cargo.lock entry that compiles C or supplies
+      # the C sources another entry compiles; scripts/native-c-lock-change.py states the
+      # criterion. It guards the three native-c-* jobs, which compile those sources for
+      # the targets no other job of this workflow compiles them for.
+      native-c: ${{ steps.native-c.outputs.changed == 'true' || steps.filter.outputs.toolchain == 'true' }}
     steps:
+      # Depth 2: a pull_request run checks out the merge commit, whose first parent is
+      # the base branch's head, and step native-c reads the base's Cargo.lock from it.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+      # `shell: bash` runs the script under `-o pipefail`, so a lockfile the script
+      # cannot read (exit 2) fails this job instead of reading as `changed=false`.
+      - name: Detect a change to a package that compiles C
+        id: native-c
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          git show HEAD^1:Cargo.lock > "$RUNNER_TEMP/base.lock"
+          python3 scripts/native-c-lock-change.py "$RUNNER_TEMP/base.lock" Cargo.lock \
+            | tee "$RUNNER_TEMP/native-c.out"
+          tail -n 1 "$RUNNER_TEMP/native-c.out" >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
         with:
@@ -5212,6 +5232,131 @@ jobs:
         working-directory: bindings/swift
         run: swift test
 
+  # ── Native C sources on release targets ────────────────────────────
+  # The bundled SQLCipher and OpenSSL C sources compile on every target a pull
+  # request's other jobs build, but three release targets compile them in
+  # build-matrix.yml alone, which runs on a tag push or from release.yml: the Windows
+  # MSVC wheel, the x86_64 half of the macOS universal2 wheel, and the manylinux
+  # aarch64 wheel. These three jobs build those wheels the way build-matrix.yml's
+  # python-wheels and python-wheels-linux jobs do, for one interpreter, so a pull
+  # request that changes a C-compiling package finds a compile failure before a tag
+  # does. They run on a pull_request event only and only when output native-c is
+  # true; a skipped job passes the `ci` aggregate, which evaluates this `if:`. They
+  # read no secret and upload nothing, and no signing or publishing job needs them.
+  native-c-windows:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
+    name: Native C / Python wheel (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      # NASM keeps the vendored OpenSSL's assembly routines, as in build-matrix.yml.
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: nasm
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: maturin
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/cargo-fetch
+      # pwsh for the reason build-matrix.yml's Build wheel step states: under Git
+      # Bash, MSYS perl comes first on PATH and openssl-src's Configure exits 2.
+      - name: Build wheel
+        working-directory: bindings/python
+        shell: pwsh
+        run: maturin build --release --out dist --target x86_64-pc-windows-msvc -i python3.12
+
+  native-c-universal2:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
+    name: Native C / Python wheel (universal2-apple-darwin)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: maturin
+      # maturin compiles both halves of the universal2 binary and joins them.
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: ./.github/actions/cargo-fetch
+      - name: Build wheel
+        working-directory: bindings/python
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: maturin build --release --out dist --target universal2-apple-darwin -i python3.12
+
+  # Builds in the pypa manylinux_2_28 aarch64 image build-matrix.yml's
+  # python-wheels-linux job names, with the same mounts; that job's comment states
+  # what each input is and why the mounts are read-only.
+  native-c-manylinux-aarch64:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
+    name: Native C / Python wheel (manylinux_2_28 aarch64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: maturin
+      - uses: ./.github/actions/rust-toolchain
+      - name: Fetch crates, then take cargo offline
+        id: cargo-fetch
+        uses: ./.github/actions/cargo-fetch
+      - name: Pull the manylinux image
+        env:
+          IMAGE: quay.io/pypa/manylinux_2_28_aarch64:2026.10.31-1@sha256:724b504247662e1cf122590957c857211ec2d16b113ec134f92c570a2d01250f
+        run: |
+          for attempt in 1 2 3 4; do
+            if docker pull "$IMAGE"; then exit 0; fi
+            echo "pulling $IMAGE failed (attempt $attempt of 4)"
+            [ "$attempt" = 4 ] || sleep $((attempt * 10))
+          done
+          echo "::error::$IMAGE: every pull attempt failed"
+          exit 1
+      - name: Build wheel
+        env:
+          IMAGE: quay.io/pypa/manylinux_2_28_aarch64:2026.10.31-1@sha256:724b504247662e1cf122590957c857211ec2d16b113ec134f92c570a2d01250f
+          CARGO_HOME_ON_RUNNER: ${{ steps.cargo-fetch.outputs.cargo-home }}
+          IN_CONTAINER: |
+            dnf install -y --setopt=gpgcheck=1 perl
+            export PATH="/opt/rust/bin:/opt/python/cp312-cp312/bin:$PATH"
+            maturin build --release --out dist --compatibility manylinux_2_28 -i python3.12
+        run: |
+          sysroot="$(rustc --print sysroot)"
+          maturin="$(command -v maturin)"
+          env | command grep -E '^(CARGO_|RUSTFLAGS=)' | command grep -v '^CARGO_HOME=' \
+            > "$RUNNER_TEMP/cargo.env"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/io" \
+            -w /io/bindings/python \
+            -v "$sysroot:/opt/rust:ro" \
+            -v "$maturin:/usr/local/bin/maturin:ro" \
+            -v "$CARGO_HOME_ON_RUNNER/registry:/root/.cargo/registry:ro" \
+            -v "$CARGO_HOME_ON_RUNNER/git:/root/.cargo/git:ro" \
+            --env-file "$RUNNER_TEMP/cargo.env" \
+            -e IN_CONTAINER \
+            "$IMAGE" \
+            bash -euo pipefail -c "$IN_CONTAINER"
+
   # ── Fuzz build check ─────────────────────────────────────────────────
   # Fast compilation check for the fuzz crate on every PR. Does not run
   # the fuzzer. Catches breakage when production APIs change and fuzz
@@ -5712,6 +5857,8 @@ jobs:
       # Whether that script rejects an empty set is a separate question, which
       # these fixtures answer by running it against real directories.
       - run: bash scripts/tests/signing-guard/run-tests.sh
+      # The criterion that decides whether the native-c-* jobs run.
+      - run: bash scripts/tests/native-c-lock-change/run-tests.sh
       # Two fuzz.yml jobs size `timeout-minutes` by selecting a whole-minute
       # budget per `fuzz_time` option, because GitHub expressions carry no
       # arithmetic. scripts/tests/ci-gate reads those chains and assumes an
@@ -5815,6 +5962,9 @@ jobs:
       - kotlin-android-instrumented
       - swift-lint
       - swift-build-test
+      - native-c-windows
+      - native-c-universal2
+      - native-c-manylinux-aarch64
       - fuzz-build
       - bridge-parity
       - bridge-parity-kotlin
