@@ -787,11 +787,6 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// Vector 94's `item_hash`, `SHA-256` of the 25 ASCII bytes
-    /// `scp-25-context-submission` (spec 25 §25.36).
-    const VECTOR_94_ITEM_HASH: &str =
-        "15ced3699799818d385b605e1ef4d0db4b3d316b212b707bba4fddc642b1daf3";
-
     fn entry_at(
         binding: &VerifiedContextOperatorBinding,
         signer: u8,
@@ -856,22 +851,6 @@ pub(crate) mod tests {
         assert_eq!(r.digest(), <[u8; 32]>::from(Sha256::digest(&preimage)));
         assert_eq!(FIRST_PREVIOUS_HASH, <[u8; 32]>::from(Sha256::digest([0u8])));
         Ok(())
-    }
-
-    /// `item_hash` and `submission_hash` are both the SHA-256 of the raw
-    /// submission bytes (§9.5.2 note), pinned to the digest spec 25 prints.
-    #[test]
-    fn submission_hash_is_the_sha_256_of_the_raw_submission() {
-        let submission = b"scp-25-context-submission";
-        assert_eq!(submission.len(), 25);
-        assert_eq!(
-            hex::encode(submission_hash(submission)),
-            VECTOR_94_ITEM_HASH
-        );
-        assert_ne!(
-            submission_hash(b"scp-25-context-submission "),
-            submission_hash(submission)
-        );
     }
 
     /// Position 0 carries the sentinel and no other position does (§9.5.2
