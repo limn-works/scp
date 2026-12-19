@@ -256,7 +256,7 @@ Domain: `"SCP-RESET-REQUEST-V1:"`
 
 ### Vector 8: Reset Request
 
-**V1 vector.** This vector shows the `"SCP-RESET-REQUEST-V1:"` preimage that the code still implements. `09-security-model.md` §9.5.2 retires that form for `"SCP-RESET-REQUEST-V2:"`, which adds `reset_counter` and `member_since`, and SCP-331 replaces this vector with the V2 form when it changes the code.
+**V1 vector.** This vector shows the `"SCP-RESET-REQUEST-V1:"` preimage that the code still implements. `09-security-model.md` §9.5.2 retires that form for `"SCP-RESET-REQUEST-V2:"`, which adds `reset_counter`, `member_since`, `key_package_hash` and `replaced_leaf_key_hash`, and SCP-331 replaces this vector with the V2 form when it changes the code. The V2 form takes `reset_counter` 3, `member_since` 7, then `key_package_hash` the fixture SHA-256(`SCP test vector reset key package`), 0x9359dcb9b37147e0c119e478f4d8b8c475c4fa31243e94027ca1077b1e71e8cb, and `replaced_leaf_key_hash` the fixture SHA-256(`SCP test vector reset replaced leaf key`), 0xfb1e9bac7f42f1a3fe85d081ae5c5f32f1fc95ca63cb90b64fb2c5dd10c4748c, after `member_since`, with the inputs above; its preimage is 243 bytes, its hash 0x297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e, and its RFC 6979 signature under the reference key above, as 64-byte raw `r ‖ s`, is 0x03864b3a13df44faf45bdc8d9a62b8cf0e93a4be819819809af5b5b121dad2782e7279246680d0a71411d0fa2c60563557d5e5c11747f67961456b79ccd81310.
 
 ```
 Input:

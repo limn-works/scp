@@ -242,7 +242,7 @@ Each test specifies:
 | **Steps** | 1. Member reconnects. 2. Publishes a head record and reads its context's head records. 3. Identifies missing epochs. 4. Replays commits sequentially. 5. Checks its log against its group context's committed `log_head_hash`. |
 | **Expected Outcome** | Member's MLS epoch matches current epoch. All missed messages are recoverable. No state divergence. |
 
-### CONF-020: Days Offline — Snapshot + Delta
+### CONF-020: Days Offline — Catch-Up and Fast-Forward
 
 | Field | Value |
 |-------|-------|
@@ -250,8 +250,8 @@ Each test specifies:
 | **Tier** | Core |
 | **Spec Sections** | §23 |
 | **Preconditions** | Member was offline for 4h–7d. > 100 epochs have passed. |
-| **Steps** | 1. Member reconnects. 2. Requests snapshot from peers. 3. Applies snapshot. 4. Applies delta (commits since snapshot). 5. Verifies MLS state converges. |
-| **Expected Outcome** | Member syncs to current epoch. Snapshot application is correct. Delta replay brings member to current state. |
+| **Steps** | 1. Member reconnects. 2. Sends CatchUp frames from the position after its last verified chain entry. 3. Processes Commits in chain order up to `MAX_SEQUENTIAL_COMMITS`. 4. Past that limit, signs a `ResetRequest` with reason `CatchUpFailed` (§23.4.1 source 3). 5. Checks its log against its group context's committed `log_head_hash`. |
+| **Expected Outcome** | Member reaches the current epoch by sequential processing, or by the Welcome of its reset, whose join bundle carries the latest checkpoint snapshot. No member serves it a snapshot. |
 
 ### CONF-021: Weeks Offline — Full Reset
 
