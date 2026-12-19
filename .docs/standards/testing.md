@@ -1,6 +1,6 @@
 # Testing
 
-The root `AGENTS.md` change protocol requires a test for every change and an update to every test the change breaks. This standard decides which behavior that test covers and what makes the test useful. Each language standard in `.docs/standards/` (`rust.md`, `python.md`, `typescript.md`, `kotlin.md`, `swift.md`, and the others named `<language>.md`) says how to write and run a test in its language. The test-quality reviewer (`.claude/agents/test-quality-reviewer.md`) reviews tests against this standard.
+The root `AGENTS.md` change protocol requires a test for every behavior this standard says gets a test, and an update to every test a change breaks. This standard decides which behavior gets a test and what makes a test useful. Each language standard in `.docs/standards/` (`rust.md`, `python.md`, `typescript.md`, `kotlin.md`, `swift.md`, and the others named `<language>.md`) says how to write and run a test in its language. The test-quality reviewer (`.claude/agents/test-quality-reviewer.md`) reviews tests against this standard.
 
 ## A useful test
 
