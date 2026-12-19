@@ -170,7 +170,7 @@ Concurrent offline operations create conflicts when two or more members make inc
 
 **Deadlock detection.** Detected when the governance model requires votes from permanently unavailable DIDs. An admin with sufficient capability must resolve the deadlock by removing the unavailable member or modifying the governance configuration.
 
-**Concurrent messages (no conflict).** Messages from different senders in the same epoch are ordered by `(epoch, sender_generation_number, timestamp)` per section 9.8.3. Messages queued while offline receive fresh sequence numbers at drain time.
+**Concurrent messages (no conflict).** Messages are ordered by their running context's chain position (`09-security-model.md` §9.8.3). Messages queued while offline receive fresh sequence numbers at drain time.
 
 **Concurrent sender key rotations.** If a sender rotates their key while a peer is offline, the peer requests the new key on reconnection (Phase 4 of the reconnection protocol). Only the current key is needed -- intermediate keys are irrelevant.
 
@@ -247,11 +247,7 @@ Consistency checkpoints (ADR-011, section 23.7) are exchanged between members du
 
 2. If signature verification fails, the checkpoint MUST be rejected entirely. The client MUST NOT use the checkpoint's Merkle root or event count for any comparison or reconciliation decision. A failed verification SHOULD be reported as a `CheckpointSignatureFailure` event to the application layer, indicating a potential relay compromise or peer impersonation.
 
-3. For relay-generated checkpoints (checkpoints that relays produce as part of their store-and-forward operations), the signing key is the relay's known public key, established during relay registration (section 18.3). The client MUST have obtained and cached the relay's public key during initial relay connection. Relay checkpoints signed with an unknown key MUST be rejected.
-
-4. For multi-relay contexts (contexts with multiple relay endpoints), each relay signs its own checkpoints independently. Clients MUST verify each checkpoint against the respective relay's key. Cross-relay checkpoint comparison (section 9.9.3) MUST only use checkpoints that have passed signature verification.
-
-5. A checkpoint with a valid signature from a known key but containing a Merkle root that diverges from the local log at the same event count is NOT a verification failure -- it is a legitimate equivocation detection signal. Signature verification confirms authenticity; divergence detection confirms consistency. These are separate concerns.
+3. A checkpoint with a valid signature from a known key but containing a Merkle root that diverges from the local log at the same event count is NOT a verification failure -- it is a legitimate equivocation detection signal. Signature verification confirms authenticity; divergence detection confirms consistency. These are separate concerns.
 
 ## 23.13 Event Verification During Reconciliation
 
@@ -330,7 +326,7 @@ Per-context sync outcomes are reported to the application layer:
 
 ## 23.16 Sync Protocol Wire Formats
 
-Every sync protocol message serializes as MessagePack with named fields (`rmp-serde` in its `named` configuration). Two implementations exchanging these types as MLS application messages, or through a relay, use the exact field names and types below. Every signature is a 64-byte raw P-256 signature over a canonical hash the `09-security-model.md` §9.5.1 construction builds.
+Every sync protocol message serializes as MessagePack with named fields (`rmp-serde` in its `named` configuration). Two implementations exchanging these types as MLS application messages, or as a plaintext `ResetRequest` (§23.5.2), use the exact field names and types below. Every signature is a 64-byte raw P-256 signature over a canonical hash the `09-security-model.md` §9.5.1 construction builds.
 
 ### 23.16.1 ConsistencyCheckpoint
 

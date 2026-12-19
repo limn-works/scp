@@ -1021,10 +1021,10 @@ A single adapter connection to a node is shared by all contexts assigned to that
 Each profile defines a maximum total connection count across all adapters. When the budget is reached:
 
 1. **LRU eviction.** The least-recently-used connection (by last message send or receive timestamp) is closed.
-2. **Subscription migration.** Subscriptions on the evicted connection are migrated to a surviving connection to the same node (if one exists) or to a different node in the context's node set (via node reassignment).
+2. **Subscription migration.** Subscriptions on the evicted connection are migrated to a surviving connection to the same node, if one exists. A context has one running context on one host node, so it has no node set to reassign to (`05-contexts.md` §5.16.1).
 3. **Mobile shedding.** The `mobile` profile proactively sheds connections for inactive contexts (no sends or receives in the last 5 minutes) and relies on the push notification bridge (§10.7) to wake the connection on new messages.
 
-Connection budgets are soft limits. The SDK MAY temporarily exceed the budget during node set reassignment or context join operations, then converge back within the budget within 30 seconds.
+Connection budgets are soft limits. The SDK MAY temporarily exceed the budget during context join operations, then converge back within the budget within 30 seconds.
 
 ## 10.14 QUIC Transport Binding
 
