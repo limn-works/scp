@@ -1449,6 +1449,7 @@ Invitation bundles are delivered through nodes (§10.4, §10.5) in an `OuterEnve
 1. **Invitation delivery.** After it finalizes a joiner's Add, a running context publishes that joiner's `InvitationBundle` to the joiner's invitations routing ID (§5.12.3.3) (`SHA-256(len(invitee_did) || invitee_did || "scp-invitations")`, where `len()` is a 4-byte big-endian unsigned integer). The length prefix prevents boundary-shift attacks where an identifier's suffix could be confused with the domain separator. This is a reserved routing ID that every SCP identity subscribes to for receiving invitations.
 2. **TTL.** Invitation bundles carry a blob TTL of 7 days (default). After expiry, a running context sends the invitation again.
 3. **Deduplication.** The `context_id`, the joiner's identifier, and the Add's position `p_add` identify one invitation. Duplicate bundles (retransmissions) are idempotent — processing the same MLS Welcome twice produces the same group state.
+4. **The address names the identity.** The invitations routing ID is computable from the identifier alone, so every node that carries the Welcome and any party that knows the identifier see that some context delivered a Welcome to that identity, and when. A node that carries only the Welcome sees neither the context nor any content. §5.15.8 "Wire-observable solicitation" states the same disclosure for a standing pair.
 
 #### 5.12.3.4 Re-seat request
 
