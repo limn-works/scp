@@ -123,11 +123,19 @@
 //! the pool tracks; [`ConnectionPool::new`] is the only way to obtain a pool,
 //! and the pool keeps its state in the object, never in process-global state
 //! (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment
-//! 2026-12-19). On Unix, `new` opens `SQLite`'s probe connection first, which
-//! makes `SQLCipher` and libcrypto register their exit handlers, and then
-//! registers the pool's own handler with `__cxa_atexit`. C runs exit handlers
-//! newest first, so the pool's handler runs before theirs and before the
-//! static finalizers.
+//! 2026-12-19).
+//!
+//! libcrypto's exit handler frees the state of every thread that used
+//! libcrypto without taking a lock, so a thread that ends while it runs, such
+//! as a writer the fence refused, frees the same memory a second time. On
+//! every target other than Apple, `new` therefore first initializes libcrypto
+//! with `OPENSSL_INIT_NO_ATEXIT`, which registers no exit handler when it is
+//! the process's first libcrypto initialization.
+//!
+//! On Unix, `new` then opens `SQLite`'s probe connection, which makes
+//! `SQLCipher` register its exit handler, and registers the pool's own handler
+//! with `__cxa_atexit`. C runs exit handlers newest first, so the pool's
+//! handler runs before `SQLCipher`'s and before the static finalizers.
 //!
 //! The handler and [`ConnectionPool::fence`] run one routine. It sets the
 //! pool's `exiting` flag, after which every open through the pool and every
@@ -141,7 +149,9 @@
 //! closes after the flag is set leaks its connection instead of closing it.
 //!
 //! The crate's limits at exit are those §17.6 states: a pool constructed after
-//! `SQLCipher`'s teardown began opens its probe unfenced; on Apple platforms a
+//! `SQLCipher`'s teardown began opens its probe unfenced; libcrypto keeps its
+//! exit handler when other code initialized the same libcrypto copy first, or
+//! when a build links libcrypto for an Apple target; on Apple platforms a
 //! second concurrent `exit` takes no lock; connections the host application or
 //! the Swift SDK's `AppleStorage` open on the same `SQLCipher` copy are outside
 //! every pool; and on Windows, where exit registration takes no argument, an
@@ -262,6 +272,9 @@ pub enum PoolsError {
         /// The value `__cxa_atexit` returned.
         code: c_int,
     },
+    /// `OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT)` returned 0: libcrypto
+    /// failed to initialize, or its exit teardown already ran.
+    CryptoInit,
 }
 
 impl fmt::Display for PoolsError {
@@ -325,6 +338,10 @@ impl fmt::Display for PoolsError {
                 "__cxa_atexit refused to register the connection pool's exit handler (returned \
                  {code})"
             ),
+            Self::CryptoInit => f.write_str(
+                "libcrypto failed to initialize without its exit handler \
+                 (OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT) returned 0)",
+            ),
         }
     }
 }
@@ -343,7 +360,8 @@ impl std::error::Error for PoolsError {
             | Self::Poisoned
             | Self::ConnectionsStillHeld { .. }
             | Self::PinFailed { .. }
-            | Self::ExitRegistration { .. } => None,
+            | Self::ExitRegistration { .. }
+            | Self::CryptoInit => None,
         }
     }
 }
@@ -431,22 +449,27 @@ impl ThreadToken {
 impl ConnectionPool {
     /// Constructs a pool and, on Unix, registers its exit handler.
     ///
-    /// The constructor makes the process's page-cache configuration call if
-    /// no open has made it, then opens and closes one probe connection
-    /// through the same checks as [`open_in_memory`]. That open starts
-    /// `SQLite`, which makes `SQLCipher` register its exit handler and, on the
-    /// `OpenSSL` provider, libcrypto register its own. On Unix the constructor
-    /// then keeps the library image that holds the pool's handler loaded until
-    /// exit (unless the image is the main executable) and registers the
-    /// handler with `__cxa_atexit`, so the handler runs before both teardown
-    /// handlers. On other targets it registers nothing.
+    /// On every target other than Apple the constructor first initializes
+    /// libcrypto with `OPENSSL_INIT_NO_ATEXIT`, so libcrypto registers no exit
+    /// handler that could free a thread's state while the thread ends. It then
+    /// makes the process's page-cache configuration call if no open has made
+    /// it, and opens and closes one probe connection through the same checks
+    /// as [`open_in_memory`]. That open starts `SQLite`, which makes
+    /// `SQLCipher` register its exit handler. On Unix the constructor then
+    /// keeps the library image that holds the pool's handler loaded until exit
+    /// (unless the image is the main executable) and registers the handler
+    /// with `__cxa_atexit`, so the handler runs before `SQLCipher`'s. On other
+    /// targets it registers nothing.
     ///
     /// # Errors
     ///
-    /// Every error [`open_in_memory`] returns before it connects, and
+    /// [`PoolsError::CryptoInit`] on a target other than Apple; every error
+    /// [`open_in_memory`] returns before it connects, and
     /// [`PoolsError::Probe`] when the probe connection fails;
     /// [`PoolsError::PinFailed`] and [`PoolsError::ExitRegistration`] on Unix.
     pub fn new() -> Result<Self, PoolsError> {
+        #[cfg(not(target_vendor = "apple"))]
+        libcrypto::init_without_exit_handler()?;
         let configured = page_cache_configuration();
         let probe = checked_connection(configured, Connection::open_in_memory)?;
         probe.close().map_err(|(_, e)| PoolsError::Probe(e))?;
@@ -972,6 +995,44 @@ fn terminate_still_held() -> ! {
     {
         let _ = LINE;
         std::process::abort()
+    }
+}
+
+/// libcrypto's initialization, on the targets whose `SQLCipher` links
+/// libcrypto: libsqlite3-sys links `CommonCrypto` only when both the build
+/// host and the target are Apple, and libcrypto everywhere else.
+#[cfg(not(target_vendor = "apple"))]
+mod libcrypto {
+    use std::ffi::{c_int, c_void};
+
+    use super::PoolsError;
+
+    /// `OPENSSL_INIT_NO_ATEXIT` from `openssl/crypto.h`, `OpenSSL` 1.1.1b and
+    /// later: the initialization registers no `OPENSSL_cleanup` exit handler.
+    const OPENSSL_INIT_NO_ATEXIT: u64 = 0x0008_0000;
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        /// libcrypto's initialization, from the libcrypto libsqlite3-sys
+        /// links. Returns 1 on success and 0 on failure, including after
+        /// `OPENSSL_cleanup` ran.
+        fn OPENSSL_init_crypto(opts: u64, settings: *const c_void) -> c_int;
+    }
+
+    /// Initializes libcrypto so that it registers no exit handler. libcrypto
+    /// honors the option on its first initialization only; a later call
+    /// returns 1 and changes nothing (spec §17.6 states that limit).
+    #[allow(unsafe_code)]
+    pub fn init_without_exit_handler() -> Result<(), PoolsError> {
+        // SAFETY: `OPENSSL_init_crypto` takes an option bit set and an
+        // optional settings pointer, which may be null; it is thread-safe and
+        // may be called any number of times.
+        let ok = unsafe { OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, std::ptr::null()) };
+        if ok == 1 {
+            Ok(())
+        } else {
+            Err(PoolsError::CryptoInit)
+        }
     }
 }
 

@@ -535,3 +535,68 @@ fn a_dropped_pool_leaves_a_handler_that_finds_nothing() {
     }
     assert_all_passed(NAME, &run_children(NAME, "dropped-pool", 50));
 }
+
+#[cfg(not(target_vendor = "apple"))]
+unsafe extern "C" {
+    /// libcrypto's initialization; returns 0 once `OPENSSL_cleanup` has run.
+    fn OPENSSL_init_crypto(opts: u64, settings: *const c_void) -> c_int;
+}
+
+/// Registered before the pool, so it runs after every exit handler the pool's
+/// construction registered, libcrypto's included had it registered one.
+/// Writes whether libcrypto is still initialized then.
+#[cfg(not(target_vendor = "apple"))]
+unsafe extern "C" fn libcrypto_probe_handler(arg: *mut c_void) {
+    // SAFETY: `arg` is the `Box::into_raw` pointer the child leaked for this
+    // handler, which nothing else reclaims.
+    let out = unsafe { &*arg.cast::<PathBuf>().cast_const() };
+    // SAFETY: option bits 0 request no initialization step; a null settings
+    // pointer is allowed.
+    let alive = unsafe { OPENSSL_init_crypto(0, std::ptr::null()) };
+    let _ = std::fs::write(out, format!("libcrypto alive: {alive}\n"));
+}
+
+/// libcrypto runs no exit teardown in a process whose first pool initialized
+/// it, so a thread that ends during exit cannot free libcrypto's thread state
+/// twice (spec §17.6, Connections at Process Exit). The child runs keyed
+/// writers, which make libcrypto keep per-thread state, and returns.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn libcrypto_runs_no_exit_teardown() {
+    const NAME: &str = "libcrypto_runs_no_exit_teardown";
+    if child_case().is_some() {
+        let out: &'static PathBuf = Box::leak(Box::new(child_dir().join("libcrypto.txt")));
+        // SAFETY: `libcrypto_probe_handler` matches the signature, and `out`
+        // is leaked, so it lives until the handler runs at exit.
+        let code = unsafe {
+            __cxa_atexit(
+                libcrypto_probe_handler,
+                std::ptr::from_ref(out).cast_mut().cast(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(code, 0, "the probe handler should register");
+        let pool = ConnectionPool::new().expect("the pool should construct");
+        start_writers(&pool, &child_dir().join("scp.db"), 2);
+        thread::sleep(Duration::from_millis(20));
+        return;
+    }
+    for _ in 0..10 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = Command::new(std::env::current_exe().expect("current_exe"))
+            .args([NAME, "--exact", "--test-threads=1"])
+            .env(CASE_VAR, "libcrypto")
+            .env(DIR_VAR, dir.path())
+            .output()
+            .expect("spawn the test binary");
+        let run = Run {
+            output,
+            elapsed: Duration::ZERO,
+            ended: SystemTime::now(),
+        };
+        assert!(run.passed(), "{}", run.describe());
+        let recorded = std::fs::read_to_string(dir.path().join("libcrypto.txt"))
+            .expect("the probe handler writes its file");
+        assert_eq!(recorded, "libcrypto alive: 1\n", "{}", run.describe());
+    }
+}
