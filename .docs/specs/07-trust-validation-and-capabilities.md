@@ -532,7 +532,7 @@ All checks are mechanical — no judgment, no discretion, no governance vote. Th
 
 - Statements do NOT include `context_id` — the admitting context sees signed claims from distinct signers but **cannot identify which contexts** they correspond to. Context-specific signing keys derived with domain separation prevent correlation across contexts.
 - The agent opts into which contexts publish statements — this is the privacy control. An agent can have statements from some contexts published while keeping other memberships private.
-- The admitting context fetches from the agent's service endpoint, not from individual context relays. Traffic analysis at the relay level is not a meaningful risk at scale — popular relays serve thousands of contexts, and knowing a relay connection does not reveal specific context membership.
+- The admitting context fetches from the agent's service endpoint, not from the source contexts' nodes, so the fetch names no source context to them. A member's own connections do name the context each reaches: each carries its context's `route_id` in clear (`05-contexts.md` §5.16.1).
 - The agent always has the option to not join if the requirements are unacceptable.
 
 **Tamper resistance:**
