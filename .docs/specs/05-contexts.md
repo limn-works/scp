@@ -29,7 +29,7 @@ Context creation is a multi-step operation that can fail at any point. The proto
 | Step | Operation | Failure rollback |
 |------|-----------|-----------------|
 | 1 | Governance validation (ceiling policy, roles, template conformance) | No state created. Return an error to the creating operator. |
-| 2 | Genesis record: every operator signs it, and `context_id` derives from its `genesis_hash` (§5.16.6) | Discard the genesis body and every signature collected for it. Return an error. |
+| 2 | Genesis record: every operator signs it, and `context_id` derives from its `genesis_hash` (§5.16.6). Until `00-open-questions.md` "Creation API for a multi-operator genesis" is settled, no `create_context` call founds a context whose genesis record names more than one operator, because the exchange that gathers their signatures is undefined. | Discard the genesis body and every signature collected for it. Return an error. |
 | 3 | Start checks, then the MLS group founded with the context leaf, the join-time key, and the storage key (§5.16.2, "Start") | Destroy the MLS group state, the context leaf's keys, the join-time key, and the storage key. Return an error. |
 | 4 | Chain positions 0 to 2 (genesis record, start record, operator Adds), the `ContextCreated` event-log leaf, and the operators' role capabilities | Destroy the chain, the event log, the role capabilities, and everything step 3 created. Return an error. |
 | 5 | Address record publication (§5.16.5), after which the running context accepts connections and delivers each operator's Welcome | Destroy all running-context state. Return an error. |
@@ -2720,7 +2720,7 @@ genesis_record = genesis_body ‖ n × signature (64) ‖ [key_state_head (32) �
 | `signature` | One per operator, in operator order: a signature over `genesis_hash` by that operator's `#active` key at its `key_state_head`. |
 | `key_state_head`, `consent` | Present only for a standing pair whose operators do not include `id_lo` (below). |
 
-- **Who signs.** Every operator a genesis record lists signs it, because naming an identity as an operator needs that identity's act. A verifier checks each signature as log-anchored evidence (`09-security-model.md` §9.7.1): under a key that operator's key-event log lists `Current` in an `#active` role at a position its `key_state_head` names.
+- **Who signs.** Every operator a genesis record lists signs it, because naming an identity as an operator needs that identity's act. Until `00-open-questions.md` "Creation API for a multi-operator genesis" is settled, no `create_context` call founds a context whose genesis record names more than one operator, because the exchange that gathers their signatures is undefined. A verifier checks each signature as log-anchored evidence (`09-security-model.md` §9.7.1): under a key that operator's key-event log lists `Current` in an `#active` role at a position its `key_state_head` names.
 - **Strict parsing.** A reader rejects a `has_predecessor` other than 0 or 1, and rejects bytes after a genesis record's last signature or, when present, its consent.
 - **No host key.** A genesis record names no host key, because a host key carries no per-context scope (§5.16.5).
 - **Context identifier.** A genesis hash determines a context's identifier, so two genesis records never share an identifier.
