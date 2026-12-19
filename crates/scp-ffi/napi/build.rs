@@ -4,8 +4,8 @@
 // build.rs for the full stub set and rationale.
 //
 // The script also refuses an async export (persistence spec §17.6,
-// Connections at Process Exit; `.docs/standards/typescript.md` §Async exports
-// own their state). napi-rs compiles `#[napi] async fn` into a future that
+// Connections at Process Exit; `.docs/standards/sdk-common.md` §FFI Async
+// Bridging Risks, rule 5). napi-rs compiles `#[napi] async fn` into a future that
 // reads the receiver and every borrowed class argument through a pointer
 // whose lifetime the macro widens to `'static`. The host frees those objects
 // when its environment tears down at process exit, whether or not a call is
@@ -53,14 +53,12 @@ impl fmt::Debug for Refusals {
 fn main() -> Result<(), Refusals> {
     napi_build::setup();
     println!("cargo:rerun-if-changed=src");
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| Refusals(vec!["CARGO_MANIFEST_DIR is not set".to_owned()]))?;
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     let mut refusals = Vec::new();
-    collect_rust_files(&manifest_dir.join("src"), &mut files, &mut refusals);
+    collect_rust_files(&src, &mut files, &mut refusals);
     for file in &files {
-        scan_file(&manifest_dir, file, &mut refusals);
+        scan_file(&src, file, &mut refusals);
     }
     if refusals.is_empty() {
         Ok(())
@@ -94,12 +92,8 @@ fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>, refusals: &mut Vec<S
     }
 }
 
-fn scan_file(manifest_dir: &Path, file: &Path, refusals: &mut Vec<String>) {
-    let shown = file
-        .strip_prefix(manifest_dir)
-        .unwrap_or(file)
-        .display()
-        .to_string();
+fn scan_file(src: &Path, file: &Path, refusals: &mut Vec<String>) {
+    let shown = format!("src/{}", file.strip_prefix(src).unwrap_or(file).display());
     let source = match std::fs::read_to_string(file) {
         Ok(source) => source,
         Err(e) => {
