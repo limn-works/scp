@@ -18,7 +18,7 @@ fn make_sqlite_storage() -> SqliteStorage {
     // for test directories; the OS reclaims on process exit.
     let _ = Box::leak(Box::new(dir));
     SqliteStorage::new(
-        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
         &dir_path,
         &key,
     )

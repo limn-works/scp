@@ -110,7 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })),
         // The pool every SQLCipher store of the site opens under; it fences
         // their connections when the process exits (spec §17.6).
-        ..HostSiteConfig::defaults(Reach::Local, scp_sqlite_pools::ConnectionPool::new()?)
+        ..HostSiteConfig::defaults(Reach::Local, scp_sqlite_pools::ConnectionFence::new()?)
     })
     .await?;
     Ok(())

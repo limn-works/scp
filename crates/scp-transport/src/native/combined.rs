@@ -11,7 +11,7 @@ use scp_clock::Clock;
 use std::path::Path;
 use std::sync::Arc;
 
-use scp_sqlite_pools::{ConnectionGuard, ConnectionPool, GuardedConnection, OptionalExtension};
+use scp_sqlite_pools::{ConnectionFence, ConnectionGuard, GuardedConnection, OptionalExtension};
 
 use scp_platform::{PlatformError, Storage};
 use zeroize::Zeroize;
@@ -117,7 +117,7 @@ impl CombinedNodeStorage {
     ///
     /// Returns [`StorageError::Internal`] if the database cannot be opened or
     /// the schema cannot be initialized.
-    pub fn open(pool: &ConnectionPool, dir: &Path, key: &[u8]) -> Result<Self, StorageError> {
+    pub fn open(pool: &ConnectionFence, dir: &Path, key: &[u8]) -> Result<Self, StorageError> {
         Self::open_impl(pool, dir, key, system_clock())
     }
 
@@ -130,7 +130,7 @@ impl CombinedNodeStorage {
     /// Returns [`StorageError::Internal`] if the database cannot be opened or
     /// the schema cannot be initialized.
     pub fn open_with_clock(
-        pool: &ConnectionPool,
+        pool: &ConnectionFence,
         dir: &Path,
         key: &[u8],
         clock: ClockFn,
@@ -139,7 +139,7 @@ impl CombinedNodeStorage {
     }
 
     fn open_impl(
-        pool: &ConnectionPool,
+        pool: &ConnectionFence,
         dir: &Path,
         key: &[u8],
         clock: ClockFn,
@@ -485,8 +485,8 @@ mod tests {
     use super::*;
 
     /// A pool for one store; each registers its own exit handler.
-    fn test_pool() -> ConnectionPool {
-        ConnectionPool::new().expect("the connection pool should construct")
+    fn test_pool() -> ConnectionFence {
+        ConnectionFence::new().expect("the connection pool should construct")
     }
 
     use std::sync::Arc;

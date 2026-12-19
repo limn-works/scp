@@ -55,7 +55,7 @@ use scp_alloc as _;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
-use scp_sqlite_pools::ConnectionPool;
+use scp_sqlite_pools::ConnectionFence;
 use scp_transport::{shutdown, startup};
 
 /// Exit status after the run panicked, matching the status Rust's runtime
@@ -85,7 +85,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let pool = match ConnectionPool::new() {
+    let pool = match ConnectionFence::new() {
         Ok(pool) => pool,
         Err(e) => {
             eprintln!("error: failed to construct the SQLCipher connection pool: {e}");
@@ -108,7 +108,7 @@ fn main() -> ExitCode {
 
 /// Runs the relay until SIGINT or SIGTERM, opening every `SQLCipher` store
 /// under `pool`.
-async fn run(pool: &ConnectionPool) -> Result<(), Failed> {
+async fn run(pool: &ConnectionFence) -> Result<(), Failed> {
     // Check for --health before initializing tracing (keep probe quiet).
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--health") {

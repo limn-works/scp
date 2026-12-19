@@ -132,7 +132,7 @@ async fn sqlite_storage_creates_database_file() {
     );
 
     let storage = SqliteStorage::new(
-        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
         tmpdir.path(),
         &SQLITE_KEY,
     )
@@ -148,7 +148,7 @@ async fn sqlite_storage_creates_database_file() {
     // idempotent — `CREATE TABLE IF NOT EXISTS`).
     drop(storage);
     let _reopened = SqliteStorage::new(
-        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
         tmpdir.path(),
         &SQLITE_KEY,
     )
@@ -166,7 +166,7 @@ async fn sqlite_storage_creates_database_file() {
 async fn sqlite_storage_rejects_mismatched_key() {
     let tmpdir = tempfile::tempdir().unwrap();
     let storage = SqliteStorage::new(
-        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
         tmpdir.path(),
         &SQLITE_KEY,
     )
@@ -175,7 +175,7 @@ async fn sqlite_storage_rejects_mismatched_key() {
 
     let wrong_key = [0x11; 32];
     let result = SqliteStorage::new(
-        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
         tmpdir.path(),
         &wrong_key,
     );
@@ -216,7 +216,8 @@ async fn context_create_persists_membership_to_sqlite() {
     // Phase 1: create + flush.
     {
         let storage = SqliteStorage::new(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             tmpdir.path(),
             &SQLITE_KEY,
         )
@@ -277,7 +278,8 @@ async fn context_create_persists_membership_to_sqlite() {
     // the snapshot.
     {
         let storage = SqliteStorage::new(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             tmpdir.path(),
             &SQLITE_KEY,
         )
@@ -337,7 +339,8 @@ async fn full_lifecycle_suspend_restore_roundtrip() {
     // ---- Phase 1: First "process" creates state and flushes. ----
     {
         let storage = SqliteStorage::new(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             tmpdir.path(),
             &SQLITE_KEY,
         )
@@ -397,7 +400,7 @@ async fn full_lifecycle_suspend_restore_roundtrip() {
 
     // ---- Phase 2: Reopen the same database in a second "process". ----
     let storage = SqliteStorage::new(
-        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
         tmpdir.path(),
         &SQLITE_KEY,
     )
@@ -425,7 +428,7 @@ async fn full_lifecycle_suspend_restore_roundtrip() {
 
     // ---- Phase 3: Build a fresh supervisor + persistence + call restore. ----
     let storage2 = SqliteStorage::new(
-        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
         tmpdir.path(),
         &SQLITE_KEY,
     )
@@ -539,7 +542,8 @@ async fn close_then_reopen_same_path_is_deterministic() {
     // ---- Process 1: the owner's drop releases the store. ----
     let storage = Arc::new(
         SqliteStorage::new(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             tmpdir.path(),
             &SQLITE_KEY,
         )
@@ -571,7 +575,8 @@ async fn close_then_reopen_same_path_is_deterministic() {
     // ---- Process 2: first-try reopen, then explicit close. ----
     let storage = Arc::new(
         SqliteStorage::new(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             tmpdir.path(),
             &SQLITE_KEY,
         )
@@ -597,7 +602,7 @@ async fn close_then_reopen_same_path_is_deterministic() {
 
     // ---- Process 3: first-try reopen while the old handles still exist. ----
     let reopened = SqliteStorage::new(
-        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
         tmpdir.path(),
         &SQLITE_KEY,
     )

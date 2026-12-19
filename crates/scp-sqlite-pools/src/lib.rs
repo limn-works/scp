@@ -118,9 +118,9 @@
 //! own. A thread that runs `SQLCipher` code after that teardown begins reads
 //! freed memory (spec §17.6, Connections at Process Exit).
 //!
-//! Every connection therefore belongs to a [`ConnectionPool`]. [`open`] and
+//! Every connection therefore belongs to a [`ConnectionFence`]. [`open`] and
 //! [`open_in_memory`] take the pool and return a [`GuardedConnection`] that
-//! the pool tracks; [`ConnectionPool::new`] is the only way to obtain a pool,
+//! the pool tracks; [`ConnectionFence::new`] is the only way to obtain a pool,
 //! and the pool keeps its state in the object, never in process-global state
 //! (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment
 //! 2026-12-19).
@@ -137,7 +137,7 @@
 //! with `__cxa_atexit`. C runs exit handlers newest first, so the pool's
 //! handler runs before `SQLCipher`'s and before the static finalizers.
 //!
-//! The handler and [`ConnectionPool::fence`] run one routine. It sets the
+//! The handler and [`ConnectionFence::fence`] run one routine. It sets the
 //! pool's `exiting` flag, after which every open through the pool and every
 //! [`GuardedConnection::lock`] fails with [`PoolsError::ProcessExiting`]
 //! without running `SQLCipher` code. It waits [`EXIT_GRACE`] for opens in
@@ -155,7 +155,7 @@
 //! second concurrent `exit` takes no lock; connections the host application or
 //! the Swift SDK's `AppleStorage` open on the same `SQLCipher` copy are outside
 //! every pool; and on Windows, where exit registration takes no argument, an
-//! executable calls [`ConnectionPool::fence_or_terminate`] before it returns
+//! executable calls [`ConnectionFence::fence_or_terminate`] before it returns
 //! from `main`, and a DLL host relies on process exit terminating every other
 //! thread before `SQLCipher`'s `DllMain` runs.
 
@@ -192,7 +192,7 @@ pub const EXIT_GRACE: Duration = Duration::from_secs(1);
 /// (spec §17.6, Connections at Process Exit).
 pub const EXIT_LIMIT: Duration = Duration::from_secs(10);
 
-/// The status [`ConnectionPool::fence_or_terminate`] and the exit handler end
+/// The status [`ConnectionFence::fence_or_terminate`] and the exit handler end
 /// the process with when a connection lock is still held at [`EXIT_LIMIT`]
 /// (`EX_SOFTWARE` in `sysexits.h`).
 pub const EXIT_STATUS_STILL_HELD: c_int = 70;
@@ -373,13 +373,13 @@ impl std::error::Error for PoolsError {
 /// Clones share one pool. The owner constructs one pool and passes it, or a
 /// clone, to every store it opens; [`open`] and [`open_in_memory`] require it.
 #[derive(Clone)]
-pub struct ConnectionPool {
+pub struct ConnectionFence {
     shared: Arc<PoolShared>,
 }
 
-impl fmt::Debug for ConnectionPool {
+impl fmt::Debug for ConnectionFence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ConnectionPool")
+        f.debug_struct("ConnectionFence")
             .field("exiting", &self.shared.exiting.load(Ordering::SeqCst))
             .finish_non_exhaustive()
     }
@@ -446,7 +446,7 @@ impl ThreadToken {
     }
 }
 
-impl ConnectionPool {
+impl ConnectionFence {
     /// Constructs a pool and, on Unix, registers its exit handler.
     ///
     /// On every target other than Apple the constructor first initializes
@@ -531,7 +531,7 @@ impl ConnectionPool {
 /// none of them having opened the file; [`PoolsError::Open`] when `SQLite`
 /// cannot open the file, and [`PoolsError::LookasideOn`] when lookaside cannot
 /// be turned off.
-pub fn open(pool: &ConnectionPool, path: &Path) -> Result<GuardedConnection, PoolsError> {
+pub fn open(pool: &ConnectionFence, path: &Path) -> Result<GuardedConnection, PoolsError> {
     open_checked(pool, page_cache_configuration(), || Connection::open(path))
 }
 
@@ -541,11 +541,11 @@ pub fn open(pool: &ConnectionPool, path: &Path) -> Result<GuardedConnection, Poo
 /// # Errors
 ///
 /// As [`open`].
-pub fn open_in_memory(pool: &ConnectionPool) -> Result<GuardedConnection, PoolsError> {
+pub fn open_in_memory(pool: &ConnectionFence) -> Result<GuardedConnection, PoolsError> {
     open_checked(pool, page_cache_configuration(), Connection::open_in_memory)
 }
 
-/// A `SQLCipher` connection that a [`ConnectionPool`] tracks.
+/// A `SQLCipher` connection that a [`ConnectionFence`] tracks.
 ///
 /// Every statement runs through a [`ConnectionGuard`] from
 /// [`lock`](Self::lock). Closing and dropping close the connection only while
@@ -565,8 +565,8 @@ impl GuardedConnection {
     /// The pool that tracks this connection, for an owner that opens a
     /// further store under the same pool.
     #[must_use]
-    pub fn pool(&self) -> ConnectionPool {
-        ConnectionPool {
+    pub fn pool(&self) -> ConnectionFence {
+        ConnectionFence {
             shared: Arc::clone(&self.pool),
         }
     }
@@ -871,7 +871,7 @@ impl Drop for OpenInFlight<'_> {
 /// [`open_in_memory`] pass the real configuration record; only this crate's
 /// unit tests pass another.
 fn open_checked(
-    pool: &ConnectionPool,
+    pool: &ConnectionFence,
     configured: c_int,
     connect: impl FnOnce() -> rusqlite::Result<Connection>,
 ) -> Result<GuardedConnection, PoolsError> {
@@ -1311,8 +1311,8 @@ mod tests {
 
     use super::*;
 
-    fn pool() -> Result<ConnectionPool, PoolsError> {
-        ConnectionPool::new()
+    fn pool() -> Result<ConnectionFence, PoolsError> {
+        ConnectionFence::new()
     }
 
     /// Every test in this binary opens through the crate, or configures the

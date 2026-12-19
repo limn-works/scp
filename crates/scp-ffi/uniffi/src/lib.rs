@@ -61,7 +61,7 @@
 //! process exits. Dropping an instance cancels its tasks without waiting for
 //! them. An instance shut down with `shutdown(timeoutMillis)` has drained its
 //! contexts first; an instance that is not keeps its stores open through
-//! exit, and its `ConnectionPool`'s exit handler fences their `SQLCipher`
+//! exit, and its `ConnectionFence`'s exit handler fences their `SQLCipher`
 //! connections before `SQLCipher`'s teardown runs (spec 17 §17.6, Connections
 //! at Process Exit; sdk-common.md §FFI Async Bridging Risks rule 4).
 

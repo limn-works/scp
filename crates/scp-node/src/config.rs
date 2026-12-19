@@ -2057,7 +2057,8 @@ mod tests {
         apns: Option<scp_transport::relay::push::ApnsSender>,
     ) -> PushSlot {
         let store = scp_transport::relay::push_store::PushRegistrationStore::open_sqlite(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             &dir.join("push.sqlite"),
             scp_transport::relay::push_store::PushStoreAtRest::Unkeyed,
         )
@@ -2558,7 +2559,7 @@ mod tests {
         let key = [7u8; 32];
         let storage = Arc::new(
             SqliteStorage::new(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 dir.path(),
                 &key,

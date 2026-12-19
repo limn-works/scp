@@ -3949,7 +3949,7 @@ mod tests {
         ) -> (SocketAddr, PushRegistrationStore, tempfile::TempDir) {
             let dir = tempfile::tempdir().unwrap();
             let store = PushRegistrationStore::open_sqlite(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 &dir.path().join("push.db"),
                 crate::relay::push_store::PushStoreAtRest::Unkeyed,
@@ -3974,7 +3974,7 @@ mod tests {
         async fn relay_shutdown_stops_the_push_tasks() {
             let dir = tempfile::tempdir().unwrap();
             let store = PushRegistrationStore::open_sqlite(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 &dir.path().join("push.db"),
                 crate::relay::push_store::PushStoreAtRest::Unkeyed,
@@ -4034,7 +4034,7 @@ mod tests {
             let fixture = crate::relay::push_gate::tier3_fixture().unwrap();
             let dir = tempfile::tempdir().unwrap();
             let store = PushRegistrationStore::open_sqlite(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 &dir.path().join("push.db"),
                 crate::relay::push_store::PushStoreAtRest::Unkeyed,
@@ -4326,7 +4326,7 @@ mod tests {
         async fn start_waking(senders: Vec<PushSender>) -> (SocketAddr, tempfile::TempDir) {
             let dir = tempfile::tempdir().unwrap();
             let store = PushRegistrationStore::open_sqlite(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 &dir.path().join("push.db"),
                 crate::relay::push_store::PushStoreAtRest::Unkeyed,

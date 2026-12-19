@@ -731,7 +731,8 @@ persistence_tests!(sqlite, {
     let _ = Box::leak(Box::new(dir));
     ProtocolRepository::new(
         SqliteStorage::new(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             &dir_path,
             &key,
         )

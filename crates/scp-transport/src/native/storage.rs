@@ -763,7 +763,7 @@ impl BlobStorageBackend {
     /// Returns [`StorageError`] if the database cannot be opened.
     #[cfg(feature = "sqlite-blob")]
     pub async fn sqlite(
-        pool: &scp_sqlite_pools::ConnectionPool,
+        pool: &scp_sqlite_pools::ConnectionFence,
         path: &std::path::Path,
     ) -> Result<Self, StorageError> {
         let path = path.to_path_buf();
@@ -803,7 +803,7 @@ impl BlobStorageBackend {
     /// Returns [`StorageError`] if the database cannot be opened.
     #[cfg(feature = "combined")]
     pub async fn combined(
-        pool: &scp_sqlite_pools::ConnectionPool,
+        pool: &scp_sqlite_pools::ConnectionFence,
         dir: &std::path::Path,
         key: &[u8],
     ) -> Result<Self, StorageError> {
@@ -1499,7 +1499,7 @@ mod tests {
         assert_opens_on_the_blocking_pool(
             "sqlite",
             BlobStorageBackend::sqlite(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 &path,
             ),
@@ -1526,7 +1526,7 @@ mod tests {
         assert_opens_on_the_blocking_pool(
             "combined",
             BlobStorageBackend::combined(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 &node_dir,
                 &[0x5A; 32],

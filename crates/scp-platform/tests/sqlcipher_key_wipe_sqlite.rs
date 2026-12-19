@@ -48,7 +48,7 @@ fn sqlite_storage_frees_no_block_holding_the_key() {
     // statement holding the hex text frees blocks that still hold it, so the
     // recorder can see the key when a wipe is missing.
     let pool =
-        scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct");
+        scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct");
     let control = scp_sqlite_pools::open_in_memory(&pool).expect("control connection should open");
     control
         .lock()

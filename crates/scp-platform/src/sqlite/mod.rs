@@ -24,7 +24,7 @@ use std::sync::Mutex;
 
 use rand::RngCore;
 use scp_sqlite_pools::{
-    ConnectionGuard, ConnectionPool, GuardedConnection, OptionalExtension, ToSql,
+    ConnectionFence, ConnectionGuard, GuardedConnection, OptionalExtension, ToSql,
 };
 
 use zeroize::Zeroize;
@@ -146,7 +146,7 @@ impl SqliteStorage {
     /// be opened, the encryption key is rejected, or the schema cannot be
     /// created, and [`PlatformError::StorageClosed`] once `pool`'s exit fence
     /// has begun.
-    pub fn new(pool: &ConnectionPool, dir: &Path, key: &[u8]) -> Result<Self, PlatformError> {
+    pub fn new(pool: &ConnectionFence, dir: &Path, key: &[u8]) -> Result<Self, PlatformError> {
         std::fs::create_dir_all(dir)
             .map_err(|e| PlatformError::StorageError(format!("failed to create directory: {e}")))?;
 
@@ -280,7 +280,7 @@ impl SqliteStorage {
     /// passphrase). Returns [`PlatformError::CustodyError`] if Argon2id
     /// derivation itself fails.
     pub fn with_passphrase(
-        pool: &ConnectionPool,
+        pool: &ConnectionFence,
         dir: &Path,
         passphrase: &[u8],
     ) -> Result<Self, PlatformError> {
@@ -315,7 +315,7 @@ impl SqliteStorage {
     /// Connections at Process Exit). A bridge instance opens its SQLite blob
     /// backend under it, so the instance's connections share one fence.
     #[must_use]
-    pub fn pool(&self) -> scp_sqlite_pools::ConnectionPool {
+    pub fn pool(&self) -> scp_sqlite_pools::ConnectionFence {
         self.conn.pool()
     }
 
@@ -718,8 +718,8 @@ mod tests {
     use tempfile::TempDir;
 
     /// A pool for one store; each registers its own exit handler.
-    fn test_pool() -> ConnectionPool {
-        ConnectionPool::new().expect("the connection pool should construct")
+    fn test_pool() -> ConnectionFence {
+        ConnectionFence::new().expect("the connection pool should construct")
     }
 
     /// Every test in this binary opens `SQLite` through `scp_sqlite_pools`,

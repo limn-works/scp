@@ -21,7 +21,7 @@ fn make_combined_storage() -> CombinedNodeStorage {
     // on disk while the SQLite connection is open.
     let _ = Box::leak(Box::new(dir));
     CombinedNodeStorage::open(
-        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
         &dir_path,
         &key,
     )
@@ -40,7 +40,7 @@ fn make_combined_blob_store() -> (CombinedNodeStorage, Arc<AtomicU64>) {
         Arc::new(move || c.load(Ordering::Relaxed))
     };
     let store = CombinedNodeStorage::open_with_clock(
-        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
         &dir_path,
         &key,
         clock_fn,

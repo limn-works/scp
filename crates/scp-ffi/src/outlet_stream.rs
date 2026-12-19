@@ -2177,7 +2177,7 @@ mod monotonic_seq_crash_safety_tests {
         let mut in_flight = Vec::new();
         {
             let storage = SqliteStorage::new(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 dir.path(),
                 &key,
@@ -2201,7 +2201,8 @@ mod monotonic_seq_crash_safety_tests {
         //     on-disk database. No in-memory seq survives the drop; the cursor
         //     is reloaded purely from durable storage. ---
         let storage2 = SqliteStorage::new(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             dir.path(),
             &key,
         )

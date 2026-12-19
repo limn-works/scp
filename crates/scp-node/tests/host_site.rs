@@ -29,8 +29,8 @@ use scp_node::{HostSiteConfig, HostSiteReady, Reach, TlsMode, host_site_until};
 
 /// A fresh connection pool for one store (spec §17.6, Connections at Process
 /// Exit).
-fn pool() -> scp_sqlite_pools::ConnectionPool {
-    scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct")
+fn pool() -> scp_sqlite_pools::ConnectionFence {
+    scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct")
 }
 
 /// Writes a minimal valid site (`index.html` + `style.css`) into `dir`.

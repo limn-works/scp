@@ -1543,7 +1543,7 @@ mod enabled {
         ) -> Result<(PushServiceConfig, TempDir), Box<dyn std::error::Error>> {
             let dir = tempfile::tempdir()?;
             let store = PushRegistrationStore::open_sqlite(
-                &scp_sqlite_pools::ConnectionPool::new()?,
+                &scp_sqlite_pools::ConnectionFence::new()?,
                 &dir.path().join("push.db"),
                 crate::relay::push_store::PushStoreAtRest::Unkeyed,
             )
@@ -1766,7 +1766,7 @@ mod enabled {
             register(&push, REGISTRANT_A, PushPlatform::Apns, b"t1", &[RID]).await?;
             // Drop the routing index from beside the store: its next lookup
             // fails.
-            let pool = scp_sqlite_pools::ConnectionPool::new()?;
+            let pool = scp_sqlite_pools::ConnectionFence::new()?;
             scp_sqlite_pools::open(&pool, &dir.path().join("push.db"))?
                 .lock()?
                 .execute_batch("DROP TABLE push_routing_index;")?;
@@ -2725,7 +2725,7 @@ mod enabled {
                     senders: Arc::from(vec![recording(&sender)]),
                     index: 0,
                     store: PushRegistrationStore::open_sqlite(
-                        &scp_sqlite_pools::ConnectionPool::new()?,
+                        &scp_sqlite_pools::ConnectionFence::new()?,
                         &dir.path().join("push.db"),
                         crate::relay::push_store::PushStoreAtRest::Unkeyed,
                     )
@@ -2785,7 +2785,7 @@ mod enabled {
                     senders: Arc::from(vec![recording(&sender)]),
                     index: 0,
                     store: PushRegistrationStore::open_sqlite(
-                        &scp_sqlite_pools::ConnectionPool::new()?,
+                        &scp_sqlite_pools::ConnectionFence::new()?,
                         &dir.path().join("push.db"),
                         crate::relay::push_store::PushStoreAtRest::Unkeyed,
                     )
@@ -2962,7 +2962,7 @@ mod enabled {
 
                 // Move the count table aside: the reset after the delivery
                 // fails.
-                let pool = scp_sqlite_pools::ConnectionPool::new()?;
+                let pool = scp_sqlite_pools::ConnectionFence::new()?;
                 let beside = scp_sqlite_pools::open(&pool, &dir.path().join("push.db"))?;
                 beside
                     .lock()?
@@ -3013,7 +3013,7 @@ mod enabled {
 
                 // Move the count table aside: the reset after the delivery
                 // fails, and the drain carries it in memory.
-                let pool = scp_sqlite_pools::ConnectionPool::new()?;
+                let pool = scp_sqlite_pools::ConnectionFence::new()?;
                 let beside = scp_sqlite_pools::open(&pool, &dir.path().join("push.db"))?;
                 beside
                     .lock()?
@@ -3066,7 +3066,7 @@ mod enabled {
                 .await?;
                 drop(registering);
 
-                let pool = scp_sqlite_pools::ConnectionPool::new()?;
+                let pool = scp_sqlite_pools::ConnectionFence::new()?;
                 let beside = scp_sqlite_pools::open(&pool, &dir.path().join("push.db"))?;
                 beside
                     .lock()?
@@ -3413,7 +3413,7 @@ pub(crate) mod wake_harness {
         let signer = P256SecretKey::from_scalar_bytes(&[0x5A; 32])?;
         let service = PushService::start(PushServiceConfig {
             store: PushRegistrationStore::open_sqlite(
-                &scp_sqlite_pools::ConnectionPool::new()?,
+                &scp_sqlite_pools::ConnectionFence::new()?,
                 &dir.path().join("push.db"),
                 crate::relay::push_store::PushStoreAtRest::Unkeyed,
             )

@@ -137,7 +137,8 @@ async fn enabled_push(dir: &std::path::Path) -> scp_node::PushSlot {
     .unwrap();
     scp_node::PushSlot::Enabled(Box::new(scp_node::NodePushProviders {
         store: PushRegistrationStore::open_sqlite(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             &dir.join("push.sqlite"),
             PushStoreAtRest::Unkeyed,
         )

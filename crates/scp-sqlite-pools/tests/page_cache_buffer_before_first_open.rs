@@ -40,7 +40,7 @@ fn buffer_configured_before_the_first_open_is_discarded() {
     page_cache_buffer::configure_buffer(LARGEST_PAGE);
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
-    let first_pool = scp_sqlite_pools::ConnectionPool::new()
+    let first_pool = scp_sqlite_pools::ConnectionFence::new()
         .expect("the pool's probe must discard a buffer configured before it");
     let conn = scp_sqlite_pools::open(&first_pool, &dir.path().join("first.db"))
         .expect("the first open must discard a buffer configured before it and open");

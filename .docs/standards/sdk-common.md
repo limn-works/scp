@@ -866,7 +866,7 @@ The shared tokio `Runtime` created at FFI initialization (`scp_init()`) must be 
 
 ### 4. Shutdown ordering: language cleanup before Rust runtime drop
 
-If the Rust tokio runtime is dropped while language-side objects still hold FFI handles, those objects will attempt to call into a dead runtime. **Rule:** SDKs must ensure all SCP objects are disposed/closed before the FFI runtime is shut down. Implement a shutdown hook or reference counter that blocks runtime drop until all outstanding handles are released (with a configurable timeout, default 5 seconds). No bridge registers an exit hook for SQLCipher, because the instance's `ConnectionPool` fences its connections at process exit (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment 2026-12-19).
+If the Rust tokio runtime is dropped while language-side objects still hold FFI handles, those objects will attempt to call into a dead runtime. **Rule:** SDKs must ensure all SCP objects are disposed/closed before the FFI runtime is shut down. Implement a shutdown hook or reference counter that blocks runtime drop until all outstanding handles are released (with a configurable timeout, default 5 seconds). No bridge registers an exit hook for SQLCipher, because the instance's `ConnectionFence` fences its connections at process exit (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment 2026-12-19).
 
 ### 5. An async NAPI export owns what its future reads
 

@@ -32,7 +32,7 @@
 
 use std::path::Path;
 
-use scp_sqlite_pools::{ConnectionGuard, ConnectionPool, GuardedConnection, OptionalExtension};
+use scp_sqlite_pools::{ConnectionFence, ConnectionGuard, GuardedConnection, OptionalExtension};
 
 use zeroize::Zeroize;
 
@@ -85,7 +85,7 @@ impl AppleStorage {
     /// Returns [`PlatformError::StorageClosed`] once `pool`'s exit fence has
     /// begun.
     pub fn open(
-        pool: &ConnectionPool,
+        pool: &ConnectionFence,
         dir: &Path,
         encryption_key: &[u8],
     ) -> Result<Self, PlatformError> {
@@ -378,8 +378,8 @@ mod tests {
     use std::path::PathBuf;
 
     /// A pool for one store; each registers its own exit handler.
-    fn test_pool() -> ConnectionPool {
-        ConnectionPool::new().expect("the connection pool should construct")
+    fn test_pool() -> ConnectionFence {
+        ConnectionFence::new().expect("the connection pool should construct")
     }
 
     /// Create a temporary directory and a deterministic 32-byte key for testing.

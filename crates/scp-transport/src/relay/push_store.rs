@@ -61,7 +61,7 @@ use std::sync::Arc;
 
 use scp_protocol::discovery::push::PushPlatform;
 use scp_sqlite_pools::{
-    ConnectionPool, GuardedConnection, OptionalExtension, TransactionBehavior, params,
+    ConnectionFence, GuardedConnection, OptionalExtension, TransactionBehavior, params,
 };
 use zeroize::Zeroizing;
 
@@ -375,7 +375,7 @@ impl PushRegistrationStore {
     /// task scheduled on it. A blocking-pool task that panics, or a runtime
     /// that shuts down under it, is [`PushStoreError::Storage`].
     pub async fn open_sqlite(
-        pool: &ConnectionPool,
+        pool: &ConnectionFence,
         path: &Path,
         at_rest: PushStoreAtRest<'_>,
     ) -> Result<Self, PushStoreError> {
@@ -1044,7 +1044,7 @@ impl SqlitePushStore {
     ///   memory security cannot be confirmed, the key does not open it, or
     ///   the schema cannot be applied.
     pub fn open(
-        pool: &ConnectionPool,
+        pool: &ConnectionFence,
         path: &Path,
         at_rest: PushStoreAtRest<'_>,
     ) -> Result<Self, PushStoreError> {
@@ -1804,7 +1804,7 @@ mod tests {
         }
         let dir = tempfile::tempdir()?;
         let store = PushRegistrationStore::open_sqlite(
-            &scp_sqlite_pools::ConnectionPool::new()?,
+            &scp_sqlite_pools::ConnectionFence::new()?,
             &dir.path().join("push.db"),
             PushStoreAtRest::Unkeyed,
         )
@@ -1868,7 +1868,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("push.db");
         let store = PushRegistrationStore::open_sqlite(
-            &scp_sqlite_pools::ConnectionPool::new()?,
+            &scp_sqlite_pools::ConnectionFence::new()?,
             &path,
             PushStoreAtRest::Unkeyed,
         )
@@ -1898,7 +1898,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
         assert_eq!(
             PushRegistrationStore::open_sqlite(
-                &scp_sqlite_pools::ConnectionPool::new()?,
+                &scp_sqlite_pools::ConnectionFence::new()?,
                 &path,
                 PushStoreAtRest::Unkeyed
             )
@@ -1916,7 +1916,7 @@ mod tests {
         std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o640))?;
         assert_eq!(
             PushRegistrationStore::open_sqlite(
-                &scp_sqlite_pools::ConnectionPool::new()?,
+                &scp_sqlite_pools::ConnectionFence::new()?,
                 &path,
                 PushStoreAtRest::Unkeyed
             )
@@ -1932,7 +1932,7 @@ mod tests {
         std::os::unix::fs::symlink(&path, &link)?;
         assert_eq!(
             PushRegistrationStore::open_sqlite(
-                &scp_sqlite_pools::ConnectionPool::new()?,
+                &scp_sqlite_pools::ConnectionFence::new()?,
                 &link,
                 PushStoreAtRest::Unkeyed
             )
@@ -1954,7 +1954,7 @@ mod tests {
 
         let keyed = dir.path().join("keyed.db");
         let store = PushRegistrationStore::open_sqlite(
-            &scp_sqlite_pools::ConnectionPool::new()?,
+            &scp_sqlite_pools::ConnectionFence::new()?,
             &keyed,
             PushStoreAtRest::Keyed(&key),
         )
@@ -1962,7 +1962,7 @@ mod tests {
         store.upsert(record_with(TOKEN)).await?;
         drop(store);
         let reopened = PushRegistrationStore::open_sqlite(
-            &scp_sqlite_pools::ConnectionPool::new()?,
+            &scp_sqlite_pools::ConnectionFence::new()?,
             &keyed,
             PushStoreAtRest::Keyed(&key),
         )
@@ -1979,7 +1979,7 @@ mod tests {
             assert!(
                 matches!(
                     PushRegistrationStore::open_sqlite(
-                        &scp_sqlite_pools::ConnectionPool::new()?,
+                        &scp_sqlite_pools::ConnectionFence::new()?,
                         &keyed,
                         other
                     )
@@ -2002,7 +2002,7 @@ mod tests {
         // readable in its files, so the search above can find it.
         let plain = dir.path().join("plain.db");
         let store = PushRegistrationStore::open_sqlite(
-            &scp_sqlite_pools::ConnectionPool::new()?,
+            &scp_sqlite_pools::ConnectionFence::new()?,
             &plain,
             PushStoreAtRest::Unkeyed,
         )
@@ -2052,7 +2052,7 @@ mod tests {
         let runtime = blocking_pool_of_one()?;
         let outcome = runtime.block_on(drive_while_the_blocking_pool_is_held(
             PushRegistrationStore::open_sqlite(
-                &scp_sqlite_pools::ConnectionPool::new()?,
+                &scp_sqlite_pools::ConnectionFence::new()?,
                 &path,
                 PushStoreAtRest::Keyed(&key),
             ),

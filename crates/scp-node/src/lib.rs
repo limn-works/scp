@@ -4208,7 +4208,7 @@ mod tests {
         .unwrap();
         crate::config::PushSlot::Enabled(Box::new(crate::NodePushProviders {
             store: PushRegistrationStore::open_sqlite(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 &dir.join("push.sqlite"),
                 PushStoreAtRest::Unkeyed,

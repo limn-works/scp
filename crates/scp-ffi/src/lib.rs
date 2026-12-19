@@ -44,7 +44,7 @@
 //!
 //! An instance shut down with `SCP.shutdown(timeout_millis)` has drained its
 //! contexts first. An instance that is not shut down keeps its stores open
-//! through exit, and its `ConnectionPool`'s exit handler fences their
+//! through exit, and its `ConnectionFence`'s exit handler fences their
 //! `SQLCipher` connections before `SQLCipher`'s teardown runs (spec 17 §17.6,
 //! Connections at Process Exit; ADR-013 in `.docs/adrs/phase-3.md`, amended
 //! 2026-12-19).

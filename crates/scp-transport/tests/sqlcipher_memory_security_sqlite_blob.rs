@@ -20,7 +20,7 @@ use scp_transport::native::sqlite_blob::SqliteBlobStore;
 /// `SQLCipher`'s process-wide memory-security setting as `PRAGMA
 /// cipher_memory_security` reports it on a fresh probe connection: `"1"` once
 /// a connection has turned it on and `SQLCipher`'s allocator has run.
-fn memory_security(pool: &scp_sqlite_pools::ConnectionPool) -> String {
+fn memory_security(pool: &scp_sqlite_pools::ConnectionFence) -> String {
     let probe = scp_sqlite_pools::open_in_memory(pool).expect("probe connection should open");
     probe
         .lock()
@@ -32,7 +32,7 @@ fn memory_security(pool: &scp_sqlite_pools::ConnectionPool) -> String {
 #[test]
 fn sqlite_blob_store_turns_on_sqlcipher_memory_security() {
     let pool =
-        scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct");
+        scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct");
     assert_eq!(
         memory_security(&pool),
         "0",

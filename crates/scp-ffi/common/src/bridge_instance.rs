@@ -7533,7 +7533,7 @@ pub(crate) mod tests {
         }
         let storage = Arc::new(
             scp_platform::sqlite::SqliteStorage::new(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 dir,
                 &SQLITE_TEST_KEY,
@@ -7588,7 +7588,7 @@ pub(crate) mod tests {
         assert!(sdk_shutdown_result(Ok(outcome)).is_ok());
         drop(
             scp_platform::sqlite::SqliteStorage::new(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 &dir,
                 &SQLITE_TEST_KEY,
@@ -7631,7 +7631,8 @@ pub(crate) mod tests {
         );
 
         let reopen = scp_platform::sqlite::SqliteStorage::new(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             &dir,
             &SQLITE_TEST_KEY,
         );
@@ -7649,7 +7650,7 @@ pub(crate) mod tests {
         let deadline = crate::deadline::deadline_after(Duration::from_secs(10));
         let reopen = loop {
             match scp_platform::sqlite::SqliteStorage::new(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 &dir,
                 &SQLITE_TEST_KEY,
@@ -7687,7 +7688,8 @@ pub(crate) mod tests {
             "an unwedged drain must finish in time, got {outcome:?}"
         );
         let reopened = scp_platform::sqlite::SqliteStorage::new(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             &dir,
             &SQLITE_TEST_KEY,
         )

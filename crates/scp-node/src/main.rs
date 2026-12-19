@@ -41,7 +41,7 @@ use scp_identity::dht::SequenceStore;
 use scp_node::{DhtMode, IdentitySource, Node, NodeConfig, PushSlot, Reach, TlsMode};
 use scp_platform::EncryptedStorage;
 use scp_platform::sqlite::{SqliteKeyCustody, SqliteStorage};
-use scp_sqlite_pools::ConnectionPool;
+use scp_sqlite_pools::ConnectionFence;
 use scp_transport::native::server::RelayServer;
 use scp_transport::native::storage::BlobStorageBackend;
 use scp_transport::relay::push_store::{PushRegistrationStore, PushStoreAtRest};
@@ -392,7 +392,7 @@ const CLOUD_BLOBS_FEATURE: &str = "cloud-blobs";
 // ---------------------------------------------------------------------------
 
 /// Runs a bare relay server (same as `scp-relay` binary).
-async fn run_relay_only(pool: &ConnectionPool) -> Run {
+async fn run_relay_only(pool: &ConnectionFence) -> Run {
     let backend = logged(startup::backend_choice_from_env(CLOUD_BLOBS_FEATURE))?;
     let mut config = logged(startup::relay_config_from_env())?;
     tracing::info!(
@@ -546,7 +546,7 @@ async fn run_full_node_ephemeral() -> Run {
 /// Opens an encrypted `SQLite` database under `pool` via
 /// [`scp_node::self_host::open_sqlite`], logging a failure.
 async fn open_sqlite(
-    pool: &ConnectionPool,
+    pool: &ConnectionFence,
     dir: &std::path::Path,
     key: &Zeroizing<[u8; 32]>,
 ) -> Run<SqliteStorage> {
@@ -571,7 +571,7 @@ async fn open_sqlite(
 /// one handle via `Arc::clone` (which implements [`Storage`]/[`EncryptedStorage`]
 /// through the blanket `Arc<T>` impls) keeps exactly one lock holder.
 async fn init_persistent_storage(
-    pool: &ConnectionPool,
+    pool: &ConnectionFence,
     storage_path: Option<&PathBuf>,
 ) -> Run<(
     PathBuf,
@@ -616,7 +616,7 @@ async fn validate_storage_path(dir: &std::path::Path) -> Run {
 /// requirement` (`IdentityError::NoIndependentSubstrate`, `SCP-IDENT-1100`) and
 /// exits 1, because the node asks for
 /// a newly generated identity on every run.
-async fn run_full_node_persistent(pool: &ConnectionPool, storage_path: Option<&PathBuf>) -> Run {
+async fn run_full_node_persistent(pool: &ConnectionFence, storage_path: Option<&PathBuf>) -> Run {
     // Parse the blob backend before anything below creates the storage
     // directory, the storage key, or a store, so a backend this build cannot
     // serve exits with nothing left on disk.
@@ -753,7 +753,7 @@ const PUSH_STORE_FILE: &str = "push.sqlite";
 /// [`startup::PushStartupError::NodeStoreOpen`] when the store cannot be
 /// opened. Nothing falls back to another store (SCP-CAPSEL-8001).
 async fn push_slot_from(
-    pool: &ConnectionPool,
+    pool: &ConnectionFence,
     senders: startup::PushSenderSelection,
     storage_dir: &std::path::Path,
     storage_key: &[u8; 32],
@@ -996,7 +996,7 @@ const EPHEMERAL_STORE: &str = "in memory";
 /// (share it out-of-band). `disabled` is valid with NAT probing on or off. See the
 /// startup banner.
 async fn run_self_host(
-    pool: &ConnectionPool,
+    pool: &ConnectionFence,
     storage_path: Option<&PathBuf>,
     site_dir: Option<&PathBuf>,
 ) -> Run {
@@ -1406,7 +1406,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let pool = match ConnectionPool::new() {
+    let pool = match ConnectionFence::new() {
         Ok(pool) => pool,
         Err(e) => {
             eprintln!("error: failed to construct the SQLCipher connection pool: {e}");
@@ -1428,7 +1428,7 @@ fn main() -> ExitCode {
 }
 
 /// Runs the mode `config` selects, opening every `SQLCipher` store under `pool`.
-async fn run(config: &CliConfig, pool: &ConnectionPool) -> Run {
+async fn run(config: &CliConfig, pool: &ConnectionFence) -> Run {
     // --health: probe the appropriate bind address and exit.
     if config.health {
         let addr: SocketAddr = if config.relay_only {
@@ -1576,7 +1576,7 @@ mod tests {
         };
         let dir = tempfile::tempdir()?;
         let key = [0x5a; 32];
-        let pool = scp_sqlite_pools::ConnectionPool::new()?;
+        let pool = scp_sqlite_pools::ConnectionFence::new()?;
 
         let disabled = push_slot_from(
             &pool,

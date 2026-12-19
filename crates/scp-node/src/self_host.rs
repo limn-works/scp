@@ -45,7 +45,7 @@ use scp_identity::{DidCache, DidDht, DidMethod as _, dht::IdentityError};
 use scp_platform::sqlite::{SqliteKeyCustody, SqliteStorage};
 use scp_platform::traits::Storage;
 use scp_platform::{KeyCustody, PlatformError};
-use scp_sqlite_pools::ConnectionPool;
+use scp_sqlite_pools::ConnectionFence;
 
 use crate::config::{DhtMode, IdentitySource, NatSlot, Node, NodeConfig, Reach, TlsMode};
 use crate::{ApplicationNode, NodeError, PublicSurface, projection};
@@ -1151,7 +1151,7 @@ pub struct HostSiteConfig {
     /// The pool every `SQLCipher` store of the hosted site opens under: the
     /// node, custody, and MLS stores and the blob database. It fences their
     /// connections at process exit (spec §17.6, Connections at Process Exit).
-    pub pool: ConnectionPool,
+    pub pool: ConnectionFence,
 
     // --- Enums (M1) ---
     /// How TLS is provisioned for the public listener — the SAME enum as
@@ -1235,11 +1235,11 @@ impl HostSiteConfig {
     /// ```ignore
     /// HostSiteConfig {
     ///     tls: TlsMode::Plaintext,
-    ///     ..HostSiteConfig::defaults(Reach::Local, ConnectionPool::new()?)
+    ///     ..HostSiteConfig::defaults(Reach::Local, ConnectionFence::new()?)
     /// }
     /// ```
     #[must_use]
-    pub fn defaults(reach: Reach, pool: ConnectionPool) -> Self {
+    pub fn defaults(reach: Reach, pool: ConnectionFence) -> Self {
         Self {
             reach,
             pool,
@@ -1778,7 +1778,7 @@ struct ServeHostedSite {
     storage_dir: PathBuf,
     storage_key: Zeroizing<[u8; 32]>,
     /// The pool the blob and MLS stores open under ([`HostSiteConfig::pool`]).
-    pool: ConnectionPool,
+    pool: ConnectionFence,
     node_storage: Arc<SqliteStorage>,
     custody: Arc<SqliteKeyCustody>,
     site_dir: Option<PathBuf>,
@@ -2451,7 +2451,7 @@ fn read_storage_key_file(key_file: &Path) -> Result<Zeroizing<[u8; 32]>, HostSit
 ///
 /// Returns [`HostSiteError::StorageOpen`] if the database cannot be opened.
 pub async fn open_sqlite(
-    pool: &ConnectionPool,
+    pool: &ConnectionFence,
     dir: &Path,
     key: &Zeroizing<[u8; 32]>,
 ) -> Result<SqliteStorage, HostSiteError> {
@@ -2810,7 +2810,7 @@ fn derive_host_site_nat_slot(
 #[allow(clippy::too_many_arguments)]
 async fn build_host_site_node<D: scp_identity::DidMethod + 'static>(
     http_addr: SocketAddr,
-    pool: &ConnectionPool,
+    pool: &ConnectionFence,
     storage_dir: &Path,
     node_storage: Arc<SqliteStorage>,
     custody: Arc<SqliteKeyCustody>,
@@ -3353,7 +3353,8 @@ mod tests {
         assert!(!early, "resolve_storage_key ran on the runtime thread");
 
         let (early, store) = finishes_while_the_blocking_pool_is_held(open_sqlite(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             &storage.join("mls"),
             &key,
         ));
@@ -3444,7 +3445,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("mls");
         let store = SqliteStorage::new(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             &dir,
             &key,
         )
@@ -3463,7 +3465,8 @@ mod tests {
             "a setup drain timeout must be HostSiteError::Drain, got {err:?}"
         );
         let held = open_sqlite(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             &dir,
             &Zeroizing::new(key),
         )
@@ -3491,7 +3494,8 @@ mod tests {
             "a failed setup drain must be HostSiteError::Drain, got {err:?}"
         );
         let held = open_sqlite(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             &dir,
             &Zeroizing::new(key),
         )
@@ -3515,7 +3519,8 @@ mod tests {
             "a drained setup failure must be DeployerSetup, got {err:?}"
         );
         let reopened = open_sqlite(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             &dir,
             &Zeroizing::new(key),
         )
@@ -3608,7 +3613,7 @@ mod tests {
             storage_path: Some(storage_dir),
             ..HostSiteConfig::defaults(
                 Reach::Local,
-                scp_sqlite_pools::ConnectionPool::new()
+                scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
             )
         };
@@ -3648,7 +3653,7 @@ mod tests {
     fn defaults_are_fail_safe() {
         let config = HostSiteConfig::defaults(
             Reach::Local,
-            scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
         );
         assert!(
             matches!(config.tls, TlsMode::SelfSigned),

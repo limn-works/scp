@@ -672,7 +672,7 @@ impl PyBridgeInstance {
                 // The instance's pool tracks every SQLCipher connection the
                 // instance opens and fences them at process exit (spec §17.6,
                 // Connections at Process Exit); the store keeps it.
-                let open_result = scp_sqlite_pools::ConnectionPool::new()
+                let open_result = scp_sqlite_pools::ConnectionFence::new()
                     .map_err(|e| scp_platform::PlatformError::StorageError(e.to_string()))
                     .and_then(|pool| match &key {
                         SqliteKeyMaterial::Raw(bytes) => SqliteStorage::new(&pool, &path, bytes),

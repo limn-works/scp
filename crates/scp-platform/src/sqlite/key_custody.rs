@@ -603,8 +603,8 @@ mod tests {
     use std::path::Path;
 
     /// A pool for one store; each registers its own exit handler.
-    fn test_pool() -> scp_sqlite_pools::ConnectionPool {
-        scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct")
+    fn test_pool() -> scp_sqlite_pools::ConnectionFence {
+        scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct")
     }
 
     const KEY_TYPE_ED25519: u8 = KeyType::Ed25519.storage_code();

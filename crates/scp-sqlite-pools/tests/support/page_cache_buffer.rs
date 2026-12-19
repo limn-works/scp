@@ -8,7 +8,7 @@
 //! security never wipes it. The first `scp_sqlite_pools` open configures no
 //! buffer and so discards one configured before it, so a buffer reaches
 //! `SQLite` only through code that reconfigures `SQLite` after that open:
-//! [`install`] constructs a `ConnectionPool`, whose probe connection runs the
+//! [`install`] constructs a `ConnectionFence`, whose probe connection runs the
 //! crate's configuration call and closes, shuts `SQLite` down, configures the
 //! buffer, and returns the pool. Each including test binary installs the
 //! buffer once, calls the constructor under test next with that pool, and runs
@@ -20,7 +20,7 @@
 use std::ffi::{c_int, c_void};
 use std::path::Path;
 
-use scp_sqlite_pools::{ConnectionPool, ffi};
+use scp_sqlite_pools::{ConnectionFence, ffi};
 
 /// Slots in the buffer: enough for the first statements of a constructor.
 const SLOTS: c_int = 16;
@@ -32,8 +32,8 @@ const REFUSAL: &str = "SQLITE_CONFIG_PAGECACHE buffer has held pages in this pro
 /// and closes its connection, shuts `SQLite` down, installs a buffer as
 /// [`configure_buffer`] does, and returns the pool for the constructor under
 /// test. Must run before anything else in the process uses `SQLite`.
-pub fn install(page: c_int) -> ConnectionPool {
-    let pool = ConnectionPool::new().expect("the pool's probe configures the page cache");
+pub fn install(page: c_int) -> ConnectionFence {
+    let pool = ConnectionFence::new().expect("the pool's probe configures the page cache");
     // SAFETY: `sqlite3_shutdown` takes no arguments; the pool's probe
     // connection is closed, no other connection is open, and no other thread
     // uses `SQLite`.
@@ -82,7 +82,7 @@ pub fn refused_high_water(message: &str) -> Option<i64> {
 /// as a control after the refusal, asserts that `scp_sqlite_pools` itself
 /// refuses an in-memory open through `pool` with the same structured error.
 pub fn assert_refused_before_open(
-    pool: &ConnectionPool,
+    pool: &ConnectionFence,
     constructor: &str,
     message: &str,
     database: &Path,

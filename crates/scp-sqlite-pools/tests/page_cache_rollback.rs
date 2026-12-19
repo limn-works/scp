@@ -57,7 +57,7 @@ fn rolled_back_pages_are_freed_through_sqlite_free() {
     );
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
-    let pool = scp_sqlite_pools::ConnectionPool::new().expect("the pool should construct");
+    let pool = scp_sqlite_pools::ConnectionFence::new().expect("the pool should construct");
     let guarded =
         scp_sqlite_pools::open(&pool, &dir.path().join("pools.db")).expect("open should succeed");
     let conn = guarded.lock().expect("the connection should lock");

@@ -17,7 +17,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
-use scp_sqlite_pools::{ConnectionGuard, ConnectionPool, GuardedConnection, open, params};
+use scp_sqlite_pools::{ConnectionFence, ConnectionGuard, GuardedConnection, open, params};
 
 const NAME: &str = "exit_on_a_main_thread_holding_a_guard";
 /// The variable that carries the child's scratch directory; its presence
@@ -96,7 +96,7 @@ fn parent() -> ExitCode {
 /// On the main thread: opens a keyed store, enters a runtime, takes a guard,
 /// writes, and calls `exit(0)` while holding it.
 fn child(dir: &Path) -> ! {
-    let pool = ConnectionPool::new().expect("the pool should construct");
+    let pool = ConnectionFence::new().expect("the pool should construct");
     let conn = open_keyed(&pool, &dir.join("scp.db"));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -104,7 +104,7 @@ fn child(dir: &Path) -> ! {
     runtime.block_on(async { write_then_exit_holding(&conn.lock().expect("the guard")) })
 }
 
-fn open_keyed(pool: &ConnectionPool, path: &Path) -> GuardedConnection {
+fn open_keyed(pool: &ConnectionFence, path: &Path) -> GuardedConnection {
     let conn = open(pool, path).expect("open should succeed");
     {
         let guard = conn.lock().expect("the new connection should lock");

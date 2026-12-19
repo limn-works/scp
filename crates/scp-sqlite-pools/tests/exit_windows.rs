@@ -17,7 +17,7 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::Duration;
 
-use scp_sqlite_pools::{ConnectionPool, GuardedConnection, open, params};
+use scp_sqlite_pools::{ConnectionFence, GuardedConnection, open, params};
 
 /// The variable that carries the case into the child process.
 const CASE_VAR: &str = "SCP_EXIT_WINDOWS_CASE";
@@ -35,7 +35,7 @@ const KEY: &str =
 
 /// Opens `path` through `pool` with memory security on, the key applied, and
 /// a short busy timeout, as a store's constructor does.
-fn open_writer(pool: &ConnectionPool, path: &Path) -> GuardedConnection {
+fn open_writer(pool: &ConnectionFence, path: &Path) -> GuardedConnection {
     let conn = open(pool, path).expect("open should succeed");
     {
         let guard = conn.lock().expect("the new connection should lock");
@@ -54,7 +54,7 @@ fn open_writer(pool: &ConnectionPool, path: &Path) -> GuardedConnection {
 /// The child: writers insert until the fence refuses them, then the pool is
 /// fenced and the test returns.
 fn child(dir: &Path) {
-    let pool = ConnectionPool::new().expect("the pool should construct");
+    let pool = ConnectionFence::new().expect("the pool should construct");
     let path = dir.join("scp.db");
     open_writer(&pool, &path)
         .lock()

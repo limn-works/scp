@@ -594,7 +594,7 @@ fn s3_prefix(raw: Option<OsString>) -> Result<String, StartupError> {
     )
 )]
 pub async fn storage_from_env(
-    pool: &scp_sqlite_pools::ConnectionPool,
+    pool: &scp_sqlite_pools::ConnectionFence,
     choice: BackendChoice,
 ) -> Result<BlobStorageBackend, StartupError> {
     match choice {
@@ -1837,7 +1837,7 @@ fn check_owner_only(
 ///   caller's runtime, so an enabled selection polled outside one is refused
 ///   with [`PushRoleError::NoRuntime`] before the store opens.
 pub async fn push_role_from(
-    pool: &scp_sqlite_pools::ConnectionPool,
+    pool: &scp_sqlite_pools::ConnectionFence,
     selection: PushSelection,
 ) -> Result<PushRole, StartupError> {
     let PushBackends { store, senders } = match selection {
@@ -1899,7 +1899,7 @@ pub fn log_push_role(role: &PushRole) {
 /// selection is read before any store opens, so a push configuration refusal
 /// leaves no store behind; the push store opens before the blob store.
 pub async fn start_relay_from_env(
-    pool: &scp_sqlite_pools::ConnectionPool,
+    pool: &scp_sqlite_pools::ConnectionFence,
     backend: BackendChoice,
 ) -> Result<
     (
@@ -2611,7 +2611,7 @@ mod push_tests {
             assert_eq!(*read.borrow(), vec![PUSH_PLATFORMS_VAR]);
             assert!(matches!(
                 push_role_from(
-                    &scp_sqlite_pools::ConnectionPool::new()
+                    &scp_sqlite_pools::ConnectionFence::new()
                         .expect("the connection pool should construct"),
                     selection
                 )
@@ -3099,7 +3099,7 @@ mod push_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("push.sqlite");
         let env = Env::full(dir.path());
-        let pool = scp_sqlite_pools::ConnectionPool::new().unwrap();
+        let pool = scp_sqlite_pools::ConnectionFence::new().unwrap();
         let role = push_role_from(&pool, env.parse().unwrap()).await.unwrap();
         assert!(
             path.exists(),
@@ -3199,7 +3199,8 @@ mod push_tests {
         let mut env = Env::full(dir.path());
         env.set(PUSH_STORE_PATH_VAR, &path);
         let result = push_role_from(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             env.parse().unwrap(),
         )
         .await;
@@ -3626,7 +3627,8 @@ mod push_tests {
         let dir = tempfile::tempdir().unwrap();
         let env = Env::full(dir.path());
         let error = futures::executor::block_on(push_role_from(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             env.parse().unwrap(),
         ))
         .unwrap_err();
@@ -3751,7 +3753,8 @@ mod push_tests {
         env.set(FCM_SERVICE_ACCOUNT_PATH_VAR, p8_as_sa);
         refusals.push(env.parse().unwrap_err());
         let role = push_role_from(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             selection,
         )
         .await

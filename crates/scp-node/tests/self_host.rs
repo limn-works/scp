@@ -51,8 +51,8 @@ use scp_platform::sqlite::{SqliteKeyCustody, SqliteStorage};
 
 /// A fresh connection pool for one store (spec §17.6, Connections at Process
 /// Exit).
-fn pool() -> scp_sqlite_pools::ConnectionPool {
-    scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct")
+fn pool() -> scp_sqlite_pools::ConnectionFence {
+    scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct")
 }
 
 /// Concrete `DidDht` type used in this test (in-memory DHT, system clock).

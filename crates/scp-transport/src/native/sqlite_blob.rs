@@ -12,7 +12,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use scp_sqlite_pools::{ConnectionGuard, ConnectionPool, GuardedConnection};
+use scp_sqlite_pools::{ConnectionFence, ConnectionGuard, GuardedConnection};
 
 use super::sql_blob;
 use super::storage::{
@@ -72,7 +72,7 @@ impl SqliteBlobStore {
     ///
     /// Returns [`StorageError::Internal`] if the database cannot be opened or
     /// the schema cannot be applied, or once `pool`'s exit fence has begun.
-    pub fn open(pool: &ConnectionPool, path: &Path) -> Result<Self, StorageError> {
+    pub fn open(pool: &ConnectionFence, path: &Path) -> Result<Self, StorageError> {
         Self::open_with_clock(pool, path, system_clock())
     }
 
@@ -84,7 +84,7 @@ impl SqliteBlobStore {
     ///
     /// Returns [`StorageError::Internal`] if the database cannot be opened.
     pub fn open_with_clock(
-        pool: &ConnectionPool,
+        pool: &ConnectionFence,
         path: &Path,
         clock: ClockFn,
     ) -> Result<Self, StorageError> {
@@ -98,7 +98,7 @@ impl SqliteBlobStore {
     /// # Errors
     ///
     /// Returns [`StorageError::Internal`] if the database cannot be opened.
-    pub fn in_memory(pool: &ConnectionPool) -> Result<Self, StorageError> {
+    pub fn in_memory(pool: &ConnectionFence) -> Result<Self, StorageError> {
         Self::in_memory_with_clock(pool, system_clock())
     }
 
@@ -108,7 +108,7 @@ impl SqliteBlobStore {
     ///
     /// Returns [`StorageError::Internal`] if the database cannot be opened.
     pub fn in_memory_with_clock(
-        pool: &ConnectionPool,
+        pool: &ConnectionFence,
         clock: ClockFn,
     ) -> Result<Self, StorageError> {
         let conn = scp_sqlite_pools::open_in_memory(pool).map_err(|e| pools_error(&e))?;
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn file_connection_serves_nothing_from_lookaside() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let pool = ConnectionPool::new()?;
+        let pool = ConnectionFence::new()?;
         let store = SqliteBlobStore::open(&pool, &dir.path().join("blobs.db"))?;
         assert_serves_nothing_from_lookaside(&store)
     }
@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn in_memory_connection_serves_nothing_from_lookaside() -> Result<(), Box<dyn std::error::Error>>
     {
-        let pool = ConnectionPool::new()?;
+        let pool = ConnectionFence::new()?;
         let store = SqliteBlobStore::in_memory(&pool)?;
         assert_serves_nothing_from_lookaside(&store)
     }

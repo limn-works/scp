@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use scp_sqlite_pools::{ConnectionPool, GuardedConnection, PoolsError, open, params};
+use scp_sqlite_pools::{ConnectionFence, GuardedConnection, PoolsError, open, params};
 
 /// The variable that carries the case into the child process.
 const CASE_VAR: &str = "SCP_EXIT_FENCE_CASE";
@@ -127,7 +127,7 @@ fn assert_all_passed(test_fn: &str, runs: &[Run]) {
 
 /// Opens `path` through `pool` with memory security on, the key applied, and
 /// a busy timeout, as a store's constructor does.
-fn open_writer(pool: &ConnectionPool, path: &Path) -> GuardedConnection {
+fn open_writer(pool: &ConnectionFence, path: &Path) -> GuardedConnection {
     let conn = open(pool, path).expect("open should succeed");
     {
         let guard = conn.lock().expect("the new connection should lock");
@@ -148,7 +148,7 @@ fn open_writer(pool: &ConnectionPool, path: &Path) -> GuardedConnection {
 /// Opens a keyed file database through `pool` and, alone on the file, puts
 /// it in WAL mode and creates the table the writers use. Changing the
 /// journal mode needs the file to itself, so this runs before any writer.
-fn open_keyed(pool: &ConnectionPool, path: &Path) -> GuardedConnection {
+fn open_keyed(pool: &ConnectionFence, path: &Path) -> GuardedConnection {
     let conn = open_writer(pool, path);
     conn.lock()
         .expect("the new connection should lock")
@@ -176,7 +176,7 @@ fn write_until_refused(conn: &GuardedConnection) {
 /// refuses them. Returns once every thread has opened its connection and is
 /// about to write, so the exit lands mid-workload; a thread that fails before
 /// that fails the child.
-fn start_writers(pool: &ConnectionPool, path: &Path, count: usize) {
+fn start_writers(pool: &ConnectionFence, path: &Path, count: usize) {
     drop(open_keyed(pool, path));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     for _ in 0..count {
@@ -202,7 +202,7 @@ fn start_writers(pool: &ConnectionPool, path: &Path, count: usize) {
 fn exit_while_writers_run_exits_cleanly() {
     const NAME: &str = "exit_while_writers_run_exits_cleanly";
     if child_case().is_some() {
-        let pool = ConnectionPool::new().expect("the pool should construct");
+        let pool = ConnectionFence::new().expect("the pool should construct");
         start_writers(&pool, &child_dir().join("scp.db"), 4);
         thread::sleep(Duration::from_millis(20));
         return;
@@ -214,7 +214,7 @@ fn exit_while_writers_run_exits_cleanly() {
 fn exit_while_connections_drop_exits_cleanly() {
     const NAME: &str = "exit_while_connections_drop_exits_cleanly";
     if child_case().is_some() {
-        let pool = ConnectionPool::new().expect("the pool should construct");
+        let pool = ConnectionFence::new().expect("the pool should construct");
         let path = child_dir().join("scp.db");
         drop(open_keyed(&pool, &path));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -257,8 +257,8 @@ fn exit_while_connections_drop_exits_cleanly() {
 fn exit_with_two_pools_exits_cleanly() {
     const NAME: &str = "exit_with_two_pools_exits_cleanly";
     if child_case().is_some() {
-        let first = ConnectionPool::new().expect("the first pool should construct");
-        let second = ConnectionPool::new().expect("the second pool should construct");
+        let first = ConnectionFence::new().expect("the first pool should construct");
+        let second = ConnectionFence::new().expect("the second pool should construct");
         start_writers(&first, &child_dir().join("first.db"), 2);
         start_writers(&second, &child_dir().join("second.db"), 2);
         thread::sleep(Duration::from_millis(20));
@@ -271,7 +271,7 @@ fn exit_with_two_pools_exits_cleanly() {
 fn exit_interrupts_a_long_read() {
     const NAME: &str = "exit_interrupts_a_long_read";
     if child_case().is_some() {
-        let pool = ConnectionPool::new().expect("the pool should construct");
+        let pool = ConnectionFence::new().expect("the pool should construct");
         let path = child_dir().join("scp.db");
         let conn = open_keyed(&pool, &path);
         conn.lock()
@@ -352,7 +352,7 @@ unsafe extern "C" {
 
 /// What the late exit handler of `operations_after_the_fence_fail` reads.
 struct LateHandlerState {
-    pool_and_conn: Mutex<Option<(ConnectionPool, GuardedConnection)>>,
+    pool_and_conn: Mutex<Option<(ConnectionFence, GuardedConnection)>>,
     out: PathBuf,
 }
 
@@ -402,7 +402,7 @@ fn operations_after_the_fence_fail() {
             )
         };
         assert_eq!(code, 0, "the late handler should register");
-        let pool = ConnectionPool::new().expect("the pool should construct");
+        let pool = ConnectionFence::new().expect("the pool should construct");
         let conn = open_keyed(&pool, &child_dir().join("scp.db"));
         *state.pool_and_conn.lock().expect("the state lock") = Some((pool, conn));
         return;
@@ -430,7 +430,7 @@ fn operations_after_the_fence_fail() {
 fn exit_with_a_guard_held_past_the_limit_ends_with_70() {
     const NAME: &str = "exit_with_a_guard_held_past_the_limit_ends_with_70";
     if child_case().is_some() {
-        let pool = ConnectionPool::new().expect("the pool should construct");
+        let pool = ConnectionFence::new().expect("the pool should construct");
         let conn = open_keyed(&pool, &child_dir().join("scp.db"));
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -468,7 +468,7 @@ fn exit_with_a_guard_held_past_the_limit_ends_with_70() {
 fn a_fork_child_handler_does_nothing() {
     const NAME: &str = "a_fork_child_handler_does_nothing";
     if child_case().is_some() {
-        let pool = ConnectionPool::new().expect("the pool should construct");
+        let pool = ConnectionFence::new().expect("the pool should construct");
         let conn = Arc::new(open_keyed(&pool, &child_dir().join("scp.db")));
         let release = Arc::new(AtomicBool::new(false));
         let (held_tx, held_rx) = std::sync::mpsc::channel();
@@ -524,11 +524,11 @@ fn a_fork_child_handler_does_nothing() {
 fn a_dropped_pool_leaves_a_handler_that_finds_nothing() {
     const NAME: &str = "a_dropped_pool_leaves_a_handler_that_finds_nothing";
     if child_case().is_some() {
-        let dropped = ConnectionPool::new().expect("the first pool should construct");
+        let dropped = ConnectionFence::new().expect("the first pool should construct");
         let store = open_keyed(&dropped, &child_dir().join("dropped.db"));
         drop(store);
         drop(dropped);
-        let live = ConnectionPool::new().expect("the second pool should construct");
+        let live = ConnectionFence::new().expect("the second pool should construct");
         start_writers(&live, &child_dir().join("live.db"), 2);
         thread::sleep(Duration::from_millis(20));
         return;
@@ -576,7 +576,7 @@ fn libcrypto_runs_no_exit_teardown() {
             )
         };
         assert_eq!(code, 0, "the probe handler should register");
-        let pool = ConnectionPool::new().expect("the pool should construct");
+        let pool = ConnectionFence::new().expect("the pool should construct");
         start_writers(&pool, &child_dir().join("scp.db"), 2);
         thread::sleep(Duration::from_millis(20));
         return;

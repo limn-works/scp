@@ -1674,7 +1674,7 @@ mod tests {
         let role = PushRole::start_with_webpush(
             PushProviders {
                 store: PushRegistrationStore::open_sqlite(
-                    &scp_sqlite_pools::ConnectionPool::new()
+                    &scp_sqlite_pools::ConnectionFence::new()
                         .expect("the connection pool should construct"),
                     &dir.join("push.sqlite"),
                     PushStoreAtRest::Unkeyed,

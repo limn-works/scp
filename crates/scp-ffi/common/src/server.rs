@@ -1062,7 +1062,7 @@ async fn create_blob_parent(path: &Path) -> Result<(), ServerError> {
 /// node constructs its own.
 async fn open_blob_backend(
     backend: &FfiBlobBackend,
-    pool: Option<scp_sqlite_pools::ConnectionPool>,
+    pool: Option<scp_sqlite_pools::ConnectionFence>,
 ) -> Result<BlobStorageBackend, ServerError> {
     Ok(match backend {
         FfiBlobBackend::InMemory {} => BlobStorageBackend::in_memory(),
@@ -1073,7 +1073,7 @@ async fn open_blob_backend(
         FfiBlobBackend::Sqlite { path } => {
             let pool = match pool {
                 Some(pool) => pool,
-                None => scp_sqlite_pools::ConnectionPool::new()
+                None => scp_sqlite_pools::ConnectionFence::new()
                     .map_err(|e| ServerError::Storage(StorageError::Internal(e.to_string())))?,
             };
             create_blob_parent(path).await?;
@@ -1750,7 +1750,7 @@ mod tests {
     fn instance_sqlite_storage(dir: &Path) -> Arc<SqliteStorage> {
         Arc::new(
             SqliteStorage::new(
-                &scp_sqlite_pools::ConnectionPool::new()
+                &scp_sqlite_pools::ConnectionFence::new()
                     .expect("the connection pool should construct"),
                 dir,
                 &[0x11u8; 32],
@@ -2227,7 +2227,8 @@ mod tests {
         // `instance` and `storage` stay alive on purpose: `SqliteStorage::close`
         // exists so a reopen succeeds while a caller still holds its handle.
         let reopened = SqliteStorage::new(
-            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection pool should construct"),
             &db_dir,
             &[0x11u8; 32],
         )
