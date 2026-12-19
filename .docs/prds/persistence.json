@@ -51,7 +51,8 @@
       "stories": [
         "SCP-PERSIST-030",
         "SCP-PERSIST-031",
-        "SCP-PERSIST-032"
+        "SCP-PERSIST-032",
+        "SCP-PERSIST-073"
       ]
     },
     {
@@ -1678,6 +1679,70 @@
       "details": {
         "phase": 2,
         "crate": "scp-testing"
+      }
+    },
+    {
+      "id": "SCP-PERSIST-073",
+      "title": "Fence every SQLCipher connection an instance, node, or relay opens at process exit",
+      "gate": "gate-persist-3",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "in-progress",
+      "files": [
+        "crates/scp-sqlite-pools/src/lib.rs",
+        "crates/scp-sqlite-pools/clippy.toml",
+        "crates/scp-sqlite-pools/tests/exit_fence.rs",
+        "crates/scp-platform/src/sqlite/mod.rs",
+        "crates/scp-platform/src/apple/storage.rs",
+        "crates/scp-transport/src/native/combined.rs",
+        "crates/scp-transport/src/native/sqlite_blob.rs",
+        "crates/scp-transport/src/native/storage.rs",
+        "crates/scp-transport/src/relay/push_store.rs",
+        "crates/scp-transport/src/startup.rs",
+        "crates/scp-ffi/src/runtime.rs",
+        "crates/scp-ffi/napi/src/runtime.rs",
+        "crates/scp-ffi/uniffi/src/runtime.rs",
+        "crates/scp-ffi/common/src/server.rs",
+        "crates/scp-node/src/main.rs",
+        "crates/scp-node/src/self_host.rs",
+        "crates/scp-relay/src/main.rs",
+        ".clippy.toml",
+        "deny.toml"
+      ],
+      "description": "SQLCipher frees its crypto provider, private heap, and mutexes in an exit handler it registers when SQLite starts and in a static finalizer, and on the OpenSSL provider libcrypto frees its state in an exit handler it registers on first use. A host that exits without a completed shutdown (ADR-048 section 5), or after a timed-out one, leaves tokio tasks that still run SQLCipher code while that teardown frees its memory, and the process crashes reading freed memory. Per section 17.6 Connections at Process Exit, once that teardown begins no thread runs SQLCipher code on a connection an SDK instance, a node, or a relay opened. The ADR-048 section 5 amendment of 2026-12-19 decides the mechanism: scp-sqlite-pools defines ConnectionPool, every bridge instance and both binaries construct one and pass it to every store owner, open and open_in_memory require it and return a GuardedConnection the pool tracks, and on Unix each pool registers one __cxa_atexit handler that fences its connections, waits one second, interrupts, waits until ten seconds in total, and ends the process with _exit(70) when a connection lock is still held. No process-global state holds the pool. The Swift SDK's AppleStorage, the host application's own connections, Kotlin Android's separate SQLCipher copy, Windows DLL hosts, and a pool constructed after teardown began are limits section 17.6 and the ADR state.",
+      "acceptanceCriteria": [
+        "scp_sqlite_pools::open and open_in_memory take &ConnectionPool and return GuardedConnection; no public item names a raw rusqlite::Connection except as ConnectionGuard's Deref target",
+        "ConnectionPool::new is the pool's only constructor, ConnectionPool has private fields and no Default, and on Unix new registers the pool's exit handler before it returns",
+        "The fence closes no connection; GuardedConnection close and Drop close only while holding the slot mutex, and leak the connection with mem::forget once exiting is set or when the close in Drop is refused",
+        "After the fence, open through the pool and lock on its connections return PoolsError::ProcessExiting (test operations_after_the_fence_fail)",
+        "A child process with 4 writer threads on one pool returns from main and exits 0 with no signal in 200 of 200 runs (test exit_while_writers_run_exits_cleanly)",
+        "A guard held past the bound ends the process with status 70 between 10 s and 15 s after exit begins (test exit_with_a_guard_held_past_the_limit_ends_with_70)",
+        "A fork child's handler returns at once, and a handler on a main thread whose thread-locals were destroyed exits 0 (tests a_fork_child_handler_does_nothing, exit_on_a_main_thread_holding_a_guard)",
+        "Every construction site of SqliteStorage, Rust AppleStorage, CombinedNodeStorage, SqliteBlobStore, BlobStorageBackend::sqlite, and PushRegistrationStore passes a pool, each bridge instance keeps one pool, and no static was added (scripts/check-no-mutable-globals.sh and scripts/check-no-bridge-globals.sh pass unchanged)",
+        "cargo deny check bans rejects a rusqlite dependency in any crate except scp-sqlite-pools, and clippy disallowed-methods rejects the eight rusqlite::Connection constructors, libsqlite3_sys::sqlite3_open and sqlite3_open_v2, and std::process::exit in every crate except where its own clippy.toml exempts it",
+        "scp-node and scp-relay contain no std::process::exit, and each fences its pool before it returns from main",
+        "Each bridge's child-process test drops an instance with written contexts without shutdown, and with a 1 ms shutdown, and exits 0 with no signal"
+      ],
+      "actionItems": [
+        "Add ConnectionPool, GuardedConnection, ConnectionGuard, the fence, and the exit handler to scp-sqlite-pools",
+        "Thread the pool through the five store owners, the three bridges, FfiBlobBackend::Sqlite, startup, self_host, and both binaries",
+        "Restructure scp-node and scp-relay main to return ExitCode after shutdown_timeout and fence",
+        "Add the deny.toml bans and the clippy disallowed-methods entries to .clippy.toml, the 16 runtime clippy.toml files, and a new scp-sqlite-pools clippy.toml",
+        "Write the exit_fence.rs child-process tests and one child-process test per bridge"
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/17-persistence-and-storage.md",
+          "section": "### Connections at Process Exit"
+        },
+        {
+          "file": ".docs/adrs/ADR-048-scp-multi-instance.md",
+          "section": "### 5. `shutdown(timeout: Duration)` replaces terminal infallible shutdown"
+        }
+      ],
+      "details": {
+        "crate": "scp-sqlite-pools"
       }
     }
   ]
