@@ -27,7 +27,7 @@ Build order: ADR-008 + ADR-011 (parallel, both depend on Phase 1) --> ADR-009 --
 
 ## ADR-008: Context Lifecycle State Machine
 
-**Status:** Accepted. **Amended 2026-12-19 by ADR-071, a running context is its context's authority:** the lifecycle state machine and the coordinator this record calls the Context Manager (since ADR-049, a context's actor and its Supervisor) run in a context's running context in a node's context host, never in a member's SDK, which runs a member client (`05-contexts.md` §5.16.1, §5.16.2, §5.16.7). Item 7's TTL expiry closes a context by a TTL-close Commit that its context leaf authors, which carries one `ContextExpired` leaf. **Amendment (2026-12-19):** items 7 and 9 run in a running context. Once its own clock reads `ttl_deadline`, it appends that Commit, after the Replacement `05-contexts.md` §5.16.3 requires first when a host-change or move record lies after its last Commit; every member accepts the Commit at its chain position and reads no clock for that verdict, and each member client applies its memory scope as §5.10 "Past the deadline" and "After a closing Commit" state (`05-contexts.md` §5.10, "When TTL expires"). Item 7's "Sends expiry notification" is that Commit, and each member destroys its own keys.
+**Status:** Accepted. **Amended 2026-12-19 by ADR-071, a running context is its context's authority:** the lifecycle state machine and the coordinator this record calls the Context Manager (since ADR-049, a context's actor and its Supervisor) run in a context's running context in a node's context host, never in a member's SDK, which runs a member client (`05-contexts.md` §5.16.1, §5.16.2, §5.16.7). Item 7's TTL expiry closes a context by a TTL-close Commit that its context leaf authors, which carries one `ContextExpired` leaf. **Amendment (2026-12-19):** items 7 and 9 run in a running context. Once its own clock reads `ttl_deadline`, it appends that Commit, after the Replacement `05-contexts.md` §5.16.3 requires first when a host-change or move record lies after its last Commit; every member accepts the Commit at its chain position and reads no clock for that verdict, and each member client applies its memory scope as §5.10 "Past the deadline" and "After a closing Commit" state (`05-contexts.md` §5.10, "When TTL expires"). Item 7's "Sends expiry notification" is that Commit. Its "Destroys MLS group state and sender keys per memory scope" is each member client's own act under `05-contexts.md` §5.10 "After a closing Commit", and a Summary-scope member keeps its keys after a close while `00-open-questions.md` "Governed changes that take effect when a clock period ends" is open.
 
 ### Context
 
@@ -202,7 +202,7 @@ pub struct ContextParams {
 }
 ```
 
-**Amendment (2026-12-19 — the closed field set of `ContextParams`).** `05-contexts.md` §5.12.3.5 gives `ContextParams` exactly 38 fields, as one RFC 8785 object `c` that a member keeps as received and whose SHA-256 is the genesis record's `params_hash`; a reader rejects a `c` that lacks a field of its protocol version or names a field it does not know. The struct above lists the fields this ADR started with, and §5.12.3.5 is the field set. Three of its fields take the forms §5.12.3.5 gives: `outlets` is each genesis outlet's `OutletRegistrationHeader` bytes (§5.4.1), `roles` lists the creator's custom roles only, never a §5.5.1 built-in role, and `ttl` is whole seconds.
+**Amendment (2026-12-19 — the closed field set of `ContextParams`).** `05-contexts.md` §5.12.3.5 gives `ContextParams` exactly 38 fields, as one RFC 8785 object `c` that a member keeps as received and whose SHA-256 is the genesis record's `params_hash`; a reader rejects a `c` that lacks a field of protocol version 1.0 or names a field that the §5.12.3.5 table does not list for a protocol version the reader implements, and it uses the value a later version's row states when `c` omits that row's field. The struct above lists the fields this ADR started with, and §5.12.3.5 is the field set. Three of its fields take the forms §5.12.3.5 gives: `outlets` is an array of the lowercase hexadecimal of each genesis outlet's `OutletRegistrationHeader` bytes (§5.4.1), in ascending `outlet_id` order, `roles` lists the creator's custom roles only, never a §5.5.1 built-in role, and `ttl` is whole seconds.
 
 ```rust
 
@@ -802,6 +802,8 @@ pub struct Event {
    authoritative over log *order* (§9.8.3): the Merkle order is the orderer; the
    timestamp is a convergent, bounded annotation carried on that order.
 
+   **Amendment (2026-12-19).** A TTL close is a Commit its context leaf authors, so TTL expiry/close is not a timer event without a commit envelope: its `ContextExpired` leaf's `timestamp` is `ttl_deadline`, which every receiver derives (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6, "With a TTL close"), and each founding-region leaf's `timestamp` is the genesis record's `created_at_secs` (`05-contexts.md` §5.16.6, "Founding region"; `09-security-model.md` §9.9.3, "Convergent-log requirement"). Every leaf of a Commit whose committer is a context leaf, and every founding-region leaf, names `signing_key_id` `"#ctx"`, carries 32 zero bytes as `key_state_head` and 64 zero bytes as `signature`, and is not log-anchored evidence (`09-security-model.md` §9.5.2, the `Event` preimage note).
+
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EventType {
@@ -1050,8 +1052,9 @@ pub enum EventType {
    > derives, proposes or appends a consequence of its own. Every leaf of such a
    > Commit names `signing_key_id` `"#ctx"` and carries no signature
    > (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6). A rate
-   > trigger reads a measurement that no member holds, and no trigger on main
-   > has both a governance-state condition and a state change that ends it, so
+   > trigger reads a measurement that no member holds, and no trigger that
+   > `07-trust-validation-and-capabilities.md` §7.3.7 defines has both a
+   > governance-state condition and a state change that ends it, so
    > `00-open-questions.md` "Rate-triggered consequences" and "Consequence
    > triggers over governance state" hold every trigger: no running context
    > executes a consequence, and context creation rejects every consequence rule
