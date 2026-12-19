@@ -84,7 +84,7 @@ Tried in order:
 1. The committer builds the Commit on its state at epoch e, keeps it staged and unmerged, and persists the staged Commit encrypted before it submits it.
 2. It submits the Commit to its running context with the Commit's class, Remove, re-join or arrival (`05-contexts.md` §5.16.5, "Submission"), and receives its running context's signed receipt, which names the Commit's chain position, or a signed refusal.
 3. It merges the staged Commit when, processing the chain in order, it reaches the position its receipt names.
-4. When its running context refuses the Commit, it discards the staged Commit and rebuilds it from its intent at its new head, as it rebuilds a queued Commit (`05-contexts.md` §5.16.7, "Offline"; `07-trust-validation-and-capabilities.md` §7.3.1.1 "Commit order").
+4. When its running context refuses the Commit, it discards the staged Commit and rebuilds it from its intent after re-checking governance at its new head, as it rebuilds a queued Commit (`05-contexts.md` §5.16.7, "Offline"; `07-trust-validation-and-capabilities.md` §7.3.1.1 "Commit order").
 5. It never merges a Commit the chain does not hold. A committer that holds neither a receipt nor a refusal has merged nothing and submits the Commit again (`05-contexts.md` §5.16.7, "Offline").
 
 A running context, not the committer, delivers the join bundle of an Add after it finalizes that Add (`05-contexts.md` §5.16.2 item 3).
