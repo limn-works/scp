@@ -3115,7 +3115,9 @@
           "section": "### 3a. FFI Saga Surface"
         }
       ],
-      "details": {}
+      "details": {
+        "superseded_by": ["RCTX-029"]
+      }
     },
     {
       "id": "SCP-OUT-047",
@@ -3185,7 +3187,9 @@
           "section": "## Streaming-saga mechanism (the seal phase)"
         }
       ],
-      "details": {}
+      "details": {
+        "superseded_by": ["RCTX-029"]
+      }
     },
     {
       "id": "SCP-OUT-048",
@@ -3233,7 +3237,9 @@
           "section": "### 5.4.5 Progressive Output (Streaming)"
         }
       ],
-      "details": {}
+      "details": {
+        "superseded_by": ["RCTX-029"]
+      }
     },
     {
       "id": "SCP-OUT-049",
