@@ -2423,7 +2423,10 @@ const fn require_threshold_model(
     ) {
         Ok(())
     } else {
-        Err(ContextError::SignerActionRequiresThreshold)
+        Err(ContextError::GovernanceModelForbidsAction {
+            action: "AddSigner or RemoveSigner",
+            model: "non-Threshold",
+        })
     }
 }
 
@@ -7987,7 +7990,7 @@ mod commit_broadcast_retry_tests {
                 super::super::execute_add_signer(&mut cell, &deps, &ctx_hex(), &target(), meta())
                     .await;
             assert!(
-                matches!(add, Err(ContextError::SignerActionRequiresThreshold)),
+                matches!(add, Err(ContextError::GovernanceModelForbidsAction { .. })),
                 "{add:?}"
             );
             let remove = super::super::execute_remove_signer(
@@ -7999,7 +8002,10 @@ mod commit_broadcast_retry_tests {
             )
             .await;
             assert!(
-                matches!(remove, Err(ContextError::SignerActionRequiresThreshold)),
+                matches!(
+                    remove,
+                    Err(ContextError::GovernanceModelForbidsAction { .. })
+                ),
                 "{remove:?}"
             );
             assert!(cell.governance().class_s.threshold_signers.is_empty());
