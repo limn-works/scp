@@ -6,9 +6,10 @@
 //! WebSocket relay that accepts PUBLISH, SUBSCRIBE, QUERY, and DELETE
 //! operations from any SCP client.
 //!
-//! For a full application node (relay + identity + HTTP), use
-//! `scp_node::ApplicationNodeBuilder` instead. See `scp-node/src/main.rs`
-//! for that pattern.
+//! For a full application node (relay + identity + HTTP), call
+//! `scp_node::Node::start(NodeConfig { .. })` instead, the flat config the
+//! construction standard names (ADR-052). `templates/personal-relay` and
+//! `crates/scp-node/src/main.rs` follow that pattern.
 
 // Links the one `#[global_allocator]`, which wipes every heap block before
 // freeing it (09-security-model.md §9.15, freed heap memory).
@@ -29,11 +30,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //
     // Reads RUST_LOG for filter level (e.g., RUST_LOG=debug).
     // Defaults to "info" if unset.
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .init();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
     // ── 2. Configure the relay ───────────────────────────────────
     //
@@ -109,8 +107,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //
 // The bare `RelayServer` does not handle TLS itself. For production
 // deployments, terminate TLS at a reverse proxy (nginx, Caddy, etc.)
-// or use `scp_node::ApplicationNodeBuilder` which provisions TLS
-// certificates automatically via ACME (Let's Encrypt).
+// or run a full node through `scp_node::Node::start` with
+// `TlsMode::Acme`, which provisions certificates via ACME (Let's Encrypt).
 //
 // Example nginx config:
 //
@@ -149,12 +147,11 @@ async fn shutdown_signal() {
 
     #[cfg(unix)]
     {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .unwrap_or_else(|_| {
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                        .unwrap_or_else(|_| std::process::exit(1))
-                });
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .unwrap_or_else(|_| {
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                    .unwrap_or_else(|_| std::process::exit(1))
+            });
         tokio::select! {
             _ = ctrl_c => {}
             _ = sigterm.recv() => {}

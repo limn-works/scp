@@ -31,8 +31,8 @@ RUST_LOG=debug SCP_RELAY_URL=ws://127.0.0.1:9000/scp/v1 cargo run
 
 ## Next Steps
 
-- **TLS termination**: Put the relay behind a reverse proxy (nginx, Caddy) with TLS certificates, or use `scp_node::ApplicationNodeBuilder` which handles ACME provisioning automatically
+- **TLS termination**: Put the relay behind a reverse proxy (nginx, Caddy) with TLS certificates, or run a full node through `scp_node::Node::start(NodeConfig { .. })` with `TlsMode::Acme`, which handles ACME provisioning automatically
 - **Monitoring**: Add a health check endpoint by probing the bind address with TCP connect
 - **Blob backend**: Switch from SQLite to PostgreSQL (`postgres-blob` feature) or S3 (`s3-blob` feature) for distributed deployments
 - **systemd**: Deploy as a systemd service with `Type=notify` and `ExecStop=/bin/kill -SIGTERM $MAINPID`
-- **Full node**: For relay + DID identity + HTTP endpoints (`.well-known/scp`, broadcast projection), use `scp_node::ApplicationNodeBuilder` -- see `crates/scp-node/src/main.rs` for the full pattern
+- **Full node**: For relay + DID identity + HTTP endpoints (`.well-known/scp`, broadcast projection), call `scp_node::Node::start(NodeConfig { .. })` -- see `templates/personal-relay` and `crates/scp-node/src/main.rs` for the full pattern

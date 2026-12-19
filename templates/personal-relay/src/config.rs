@@ -29,6 +29,10 @@ pub struct Config {
     /// Use a self-signed TLS certificate instead of ACME (development only).
     /// Default: `false`.
     ///
+    /// Requires [`domain`](Self::domain): `scp-node` provisions a certificate
+    /// only for a domain reach, so `plan_tls` in `main.rs` refuses this setting
+    /// when `domain` is `None`.
+    ///
     /// Env: `SCP_RELAY_TLS_SELF_SIGNED` (set to `1` or `true`)
     pub tls_self_signed: bool,
 
@@ -36,10 +40,17 @@ pub struct Config {
     /// When both `tls_cert_path` and `tls_key_path` are set, ACME is skipped
     /// and these files are loaded directly.
     ///
+    /// Requires [`tls_key_path`](Self::tls_key_path) and
+    /// [`domain`](Self::domain): `plan_tls` in `main.rs` refuses a lone
+    /// certificate, and refuses the pair when `domain` is `None`.
+    ///
     /// Env: `SCP_RELAY_TLS_CERT`
     pub tls_cert_path: Option<PathBuf>,
 
     /// Path to PEM-encoded TLS private key (manual TLS mode).
+    ///
+    /// Requires [`tls_cert_path`](Self::tls_cert_path) and
+    /// [`domain`](Self::domain), on the same terms.
     ///
     /// Env: `SCP_RELAY_TLS_KEY`
     pub tls_key_path: Option<PathBuf>,

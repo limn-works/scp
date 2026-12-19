@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-scp-core = { path = "../../crates/scp-core", features = ["testing"] }
+scp-core = { path = "../../crates/scp-core" }
 scp-did = { path = "../../crates/scp-did" }
 scp-clock = { path = "../../crates/scp-clock" }
 tokio = { version = "1", features = ["full"] }
