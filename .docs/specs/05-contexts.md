@@ -1034,7 +1034,7 @@ Contexts gain an optional time-to-live — a declared lifespan after which the c
 
 When TTL expires:
 
-- Context is closed. No new actions are accepted.
+- Context is closed. No new actions are accepted. Whether a TTL-close Commit carries a leaf, and what lets a member accept one, is open (`00-open-questions.md`, "Leaves of a Commit that a context leaf authors"). Until this is settled, no running context authors a TTL-close Commit.
 - Encryption keys can be destroyed per the context's memory scope (§5.11), making content physically unreadable.
 - **Durable data persists.** The context's existence, its metadata, its participants, and participation record contributions survive. Context is durable data — the interaction inside may be ephemeral, but the fact of the interaction is permanent.
 
@@ -2512,7 +2512,7 @@ A running context founds its context's MLS group with a leaf of its own, its con
 - **No member's act.** A signature under a context leaf counts as no member's act: no vote, no proposal, no application message attributed to an identity, and no own-device Commit.
 - **What it authors.** A context leaf authors only these Commits, each of which its running context executes:
   - executed governance actions;
-  - TTL close (§5.10);
+  - TTL close (§5.10). Whether a TTL-close Commit carries a leaf, and what lets a member accept one, is open (`00-open-questions.md`, "Leaves of a Commit that a context leaf authors"). Until this is settled, no running context authors a TTL-close Commit.
   - operator changes (§5.16.4);
   - its own Updates, and its replacement after a move;
   - re-seats on a recovered identity's signed request (§5.16.7);
@@ -2806,7 +2806,7 @@ A link survives neither a host-key rotation nor a move: a member reconnects and 
 2. its record signatures pass acceptance (§5.16.5);
 3. its item hash matches an item it received;
 4. its item is valid at p: a member item's `ad` names a head at or below p − 1 on its chain; its `sender` and `leaf_index` match its MLS sender leaf; its sender is admitted and its `sender_seq` is that leaf's next; its outside fields equal its `ad`; a Commit's class equals its proposals' class; a Commit meets per-epoch and class rules and `09-security-model.md` §9.7.1; only a context leaf's Commit changes a reserved field (§5.16.3); an application message's epoch lies in a segment current at p (§5.16.2 item 11);
-5. every state change its item makes follows from governance state at p − 1 (§5.9), and each Commit that a context leaf authors corresponds to an action executed at p − 1 or earlier, carries in its `side` a re-seat request that "Re-seat" admits, or is an Update of its own leaf alone (§5.16.3, "Replacement").
+5. every state change its item makes follows from governance state at p − 1 (§5.9), and each Commit that a context leaf authors corresponds to an action executed at p − 1 or earlier, carries in its `side` a re-seat request that "Re-seat" admits, is an Update of its own leaf alone (§5.16.3, "Replacement"), or is the Commit at position 2 that Adds one leaf for each genesis operator from a KeyPackage that operator signed (§5.16.3, "What it authors").
 
 On a failure of check 1, 2, or 3, a member client requests that entry again. A failure of check 4 or 5 on an entry that passed check 2 is its own observation of an invalid item.
 
