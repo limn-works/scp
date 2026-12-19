@@ -5461,6 +5461,8 @@ mod tests {
         key_file_lock_free: bool,
         /// Whether the wake ran while the test's release call was running.
         inside_the_release: bool,
+        /// The thread the wake ran on.
+        thread: std::thread::ThreadId,
     }
 
     /// A waker that, when the handle-map lock's release wakes it, records
@@ -5470,9 +5472,9 @@ mod tests {
     /// the guard and inside that drop, so this probe runs between the
     /// release of the handle-map lock and whatever drops after it. The test
     /// sets `releasing` around a synchronous release, and the probe records
-    /// it, so a wake that tokio defers past that release fails the test
-    /// instead of reading a key-file lock that every field has already
-    /// released.
+    /// it with the thread it ran on, so a wake that tokio defers past that
+    /// release, or hands to another thread, fails the test instead of reading
+    /// a key-file lock that every field has already released.
     struct KeyFileLockProbe {
         path: PathBuf,
         releasing: std::sync::atomic::AtomicBool,
@@ -5492,6 +5494,7 @@ mod tests {
                 )
                 .is_ok(),
                 inside_the_release: self.releasing.load(std::sync::atomic::Ordering::SeqCst),
+                thread: std::thread::current().id(),
             };
             self.reading.lock().unwrap().get_or_insert(reading);
         }
@@ -5505,7 +5508,7 @@ mod tests {
     ///
     /// # Panics
     ///
-    /// When the wake did not run inside `release`.
+    /// When the wake did not run inside `release` on the calling thread.
     async fn key_file_lock_free_when_the_handle_map_is_released<T>(
         custody: &FileKeyCustody,
         path: &Path,
@@ -5528,6 +5531,7 @@ mod tests {
                 .is_pending(),
             "the undelivered key must hold the handle-map lock"
         );
+        let releasing_thread = std::thread::current().id();
         probe.releasing.store(true, Ordering::SeqCst);
         let released = release(undelivered);
         probe.releasing.store(false, Ordering::SeqCst);
@@ -5538,6 +5542,12 @@ mod tests {
             reading.inside_the_release,
             "the probe must run inside the handle-map lock's release; a later wake reads \
              nothing about the order of the two releases"
+        );
+        assert_eq!(
+            reading.thread, releasing_thread,
+            "the probe must run on the releasing thread, where it can only run inside the \
+             guard drop that wakes it; a wake handed to another thread can read the key-file \
+             lock after that drop has finished"
         );
         (reading.key_file_lock_free, released)
     }
