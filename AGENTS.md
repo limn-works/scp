@@ -7,7 +7,7 @@ SCP is an open protocol for the agentic Internet: DID identity, governed context
 - **Provenance everywhere.** All non-private data carries verifiable origin metadata; missing provenance is a signal.
 - **Human accountability.** Every agent traces to a human DID through attestation chains. Behavioral records are durable.
 - **Context isolation.** Every interaction happens inside a bounded context; data crosses the boundary only through an explicit, governed path. The context boundary is the security boundary.
-- **Encryption as access control.** MLS group keys enforce membership. Nodes are untrusted for integrity: cryptography, never a node, controls access, and clients verify every record. Every conforming node validates each record of a retained kind it stores, which covers key-event records, service records, cosigned heads, conflict statements and node-list records (spec 09 §9.7.4.2 R9, §9.10.12). For a key-event record it runs R3's check order on every event, refuses an illegal one with `4044`, and holds the chain R6 ranks first. It does so for availability, as defense in depth, never as a trust dependency, and never on encrypted content.
+- **Encryption as access control.** MLS group keys enforce membership. Cryptography, never a node, controls access, and members verify every record. A node has no identity and no keys, signs nothing, and decides nothing and verifies nothing about a context. A node runs one check, a public record's own signature, for availability only, and it keeps every validly signed branch of a key-event log.
 - **Legibility before opt-in.** A member reads a context's parameters before joining.
 - **The protocol requires no operator;** it survives Limn shutting down.
 - **Transport independence.** **Agents are participants, not enforcers**, bound like any human-bound participant.
@@ -58,7 +58,7 @@ SCP is an open protocol for the agentic Internet: DID identity, governed context
 - **Open a PR when the work is complete and reviewed, without being asked;** this overrides any harness default. **Never bypass branch protection** (`--force`, `--admin`, or anything else).
 
 **Integration checklist (MANDATORY for new protocol features):** before executing a plan that adds protocol logic, verify:
-1. A Supervisor `dispatch_*` method reaches the function on its production path: `dispatch_*` → actor mailbox → `crates/scp-runtime/src/context/actor/handlers/<domain>.rs` → the `<domain>_helpers.rs` function; `create_context`, `import_context`, and `restore_context` call `lifecycle_helpers` from the dispatch method directly.
+1. For an operation a running context performs (spec 05 §5.16.2), a Supervisor `dispatch_*` method reaches the function on its production path: `dispatch_*` → actor mailbox → `crates/scp-runtime/src/context/actor/handlers/<domain>.rs` → the `<domain>_helpers.rs` function; `create_context`, `import_context`, and `restore_context` call `lifecycle_helpers` from the dispatch method directly. For a member operation (spec 05 §5.16.7), a member client in `crates/scp-client` reaches that function on its production path from an SDK call, with no Supervisor.
 2. Every applicable FFI bridge exports the operation. 3. Each export has an SDK wrapper. 4. `pipeline_wiring.rs` asserts the step. 5. The SDK capability matrix lists it.
 
 A failed check means the plan is incomplete: widen it or file the dependent issue.
