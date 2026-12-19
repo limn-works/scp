@@ -431,7 +431,10 @@ fn full_node_refuses_a_push_store_variable() {
 /// valid APNs credentials keeps its push registration store at `push.sqlite`
 /// in its storage directory, with mode 0600 and keyed with the instance's
 /// storage key, so the file does not start with the plaintext `SQLite`
-/// header.
+/// header. Unix only: mode 0600 is a Unix permission, and on a platform without
+/// Unix permission bits the relay refuses every push credential file, so the
+/// node never opens the push store there.
+#[cfg(unix)]
 #[test]
 fn full_node_keeps_its_push_store_in_its_storage_directory() {
     use std::os::unix::fs::PermissionsExt as _;
