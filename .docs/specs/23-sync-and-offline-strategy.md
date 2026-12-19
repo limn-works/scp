@@ -232,7 +232,7 @@ If the transaction fails, neither the MLS group state nor the grace window entri
 
 1. Discard all grace window entries.
 2. Destroy any old epoch key material and every retained epoch's leaf map.
-3. Mark the context as requiring reconnection (`needs_reconnect = true`). The reconnection protocol (section 23.3) requires network I/O that is not available during context restore at startup. When message processing begins for the affected context (i.e., at least one relay WebSocket connection is re-established), the SDK MUST detect the `needs_reconnect` flag and initiate the reconnection protocol before processing any new messages. The flag is cleared once the reconnection protocol completes successfully.
+3. Mark the context as requiring reconnection (`needs_reconnect = true`). The reconnection protocol (section 23.3) requires network I/O that is not available during context restore at startup. When message processing begins for the affected context (i.e., its member client reaches its running context again (§23.3)), the SDK MUST detect the `needs_reconnect` flag and initiate the reconnection protocol before processing any new messages. The flag is cleared once the reconnection protocol completes successfully.
 4. Log an `EpochGraceStoreInconsistency` warning to the application layer.
 
 This fallback is conservative -- it prioritizes forward secrecy (destroy keys) over message recovery (retain keys). Messages encrypted under the lost epoch keys are unrecoverable, which is the same outcome as a grace window expiring normally.
@@ -297,7 +297,7 @@ During event log reconciliation (section 23.7, Phase 3 of the reconnection proto
 
 Sync errors are categorized by the reconnection phase in which they occur:
 
-- **RelayCatchUpFailed** -- Phase 1 relay catch-up failed.
+- **RelayCatchUpFailed** -- Phase 1 running-context catch-up failed.
 - **EpochCatchUpFailed** -- Phase 2 MLS epoch catch-up failed.
 - **EventLogSyncFailed** -- Phase 3 event log sync failed.
 - **SenderKeyTimeout** -- Phase 4 sender key re-acquisition timed out.
@@ -440,7 +440,7 @@ The computed difference between two `ContextSnapshot` values, for the efficient 
 
 ### 23.16.6 EquivocationAlert
 
-Raised when a member detects relay equivocation (§9.9.3, §23.7), and recordable in the event log.
+Raised when a member verifies a proof of an operator's equivocation (§9.9.3, §23.7 step 4), and recordable in the event log.
 
 | Field | Type | Description |
 |-------|------|-------------|
