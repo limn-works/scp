@@ -2753,6 +2753,9 @@ pub const fn register_mcp(_m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    // Every test that writes to a socket is `#[cfg(unix)]`; on Windows the import
+    // would be unused and fail `-D warnings`.
+    #[cfg(unix)]
     use std::io::Write as _;
 
     use super::*;
