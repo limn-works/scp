@@ -995,11 +995,16 @@ impl GovernanceAction {
         };
         let model_name = match model {
             GovernanceModel::Threshold { .. } => {
+                // A Threshold context always holds signers, so the ceiling
+                // it would move to must meet the signer-ceiling rule.
                 return match self {
-                    Self::ModifyCeiling { new_ceiling }
-                        if !new_ceiling.contains(&Capability::GovernanceVote) =>
-                    {
-                        Err(ContextError::CeilingExcludesSignerCapability)
+                    Self::ModifyCeiling { new_ceiling } => {
+                        crate::context::roles::ContextRoleState::check_signer_ceiling(
+                            true,
+                            &crate::context::roles::CapabilityCeiling::new(
+                                new_ceiling.iter().cloned(),
+                            ),
+                        )
                     }
                     _ => Ok(()),
                 };

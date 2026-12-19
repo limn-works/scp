@@ -1162,13 +1162,16 @@ pub async fn join_context(
     // member; the rollbacks below restore `rotation_before_add` with the MLS
     // removal, so an add that does not commit triggers no rotation.
     //
-    // The role-state admission runs in the same fail-closed step: its check
-    // runs before the add and the admission after it cannot fail, so no
-    // fallible call follows the irreversible add. A member the signer set
-    // names holds the signer capabilities from admission (ADR-031 §6), so the
-    // insert is persisted fail-closed with the add.
+    // The role-state admission and the membership-list add run in the same
+    // fail-closed step: the admission check runs before the add, and neither
+    // the admission nor the list add after it can fail, so no fallible call
+    // follows the irreversible add. A member the signer set names holds the
+    // signer capabilities from admission (ADR-031 §6), so the insert is
+    // persisted fail-closed with the add, and a failed persist keeps the
+    // role state and the membership list agreeing on the joiner (ADR-031
+    // §6).
     let rotation_before_add = cell.class_s().pseudonym_rotation.clone();
-    let (add_output, tokens) = match cell
+    let add_output = match cell
         .commit_class_s_keep(deps, &context_id, |mut v| {
             let state = v.rest_mut();
             let admission = state
@@ -1177,7 +1180,10 @@ pub async fn join_context(
                 .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
             let add_output = add_member_and_queue_distribution(state, deps, &member_did, kp_bytes)?;
             let tokens = state.role_state.admit(admission, &*deps.clock);
-            Ok((add_output, tokens))
+            state
+                .membership
+                .add_member(member_did.clone(), "member".into(), tokens);
+            Ok(add_output)
         })
         .await
     {
@@ -1229,7 +1235,6 @@ pub async fn join_context(
         deps,
         &context_id,
         &member_did,
-        tokens,
         add_output,
     ) {
         // Roll back the MLS add on the actor's owned crypto (§9 Class-S).
@@ -1237,8 +1242,10 @@ pub async fn join_context(
             .commit_class_s_keep(deps, &context_id, |mut v| {
                 let s = v.rest_mut();
                 let _ = s.remove_member(&local_did, &member_did, deps.clock.as_ref());
-                // The role-state admission rode the add, so it goes with it.
+                // The role-state admission and the membership-list add rode
+                // the add, so they go with it.
                 s.role_state.remove_member(member_did.as_ref());
+                s.membership.remove_member(member_did.as_ref());
                 // §9.10.4.1: the add did not commit, so neither does its
                 // membership trigger.
                 s.class_s_mut().pseudonym_rotation = rotation_before_add;
@@ -1429,7 +1436,6 @@ pub fn join_context_membership(
     deps: &ActorDeps,
     context_id: &str,
     member_did: &DID,
-    tokens: Vec<scp_protocol::context::roles::UcanToken>,
     add_output: scp_protocol::context::builder::AddMemberOutput,
 ) -> Result<(), ContextError> {
     state::require_active(view.handle_mut())?;
@@ -1449,19 +1455,15 @@ pub fn join_context_membership(
         );
     }
 
-    // The role-state admission (member insert + the default "member" role,
-    // whose `tokens` arrive here) ran with the MLS add, fail-closed, in
-    // `join_context`. H2: it bypasses the RoleAssign capability check. The join
+    // The role-state admission (member insert + the default "member" role)
+    // and the membership-list add ran with the MLS add, fail-closed, in
+    // `join_context`. H2: the admission bypasses the RoleAssign capability check. The join
     // handshake is a self-service flow that already passed economy / sybil /
     // capacity / version gates above — re-checking `RoleAssign` against the creator
     // would silently fail every join after the creator has been demoted out of an
     // admin role. The default "member" role assignment carries no ambient authority
     // (it's the protocol-defined floor), so there is nothing to authorize again.
     let creator_did = view.role_state_class_c_mut().creator_did().to_owned();
-
-    // Add to membership tracking.
-    view.membership_class_c_mut()
-        .add_member(member_did.clone(), "member".into(), tokens);
 
     // Generate access key for the new member (§9.17.2 step 2).
     // The inviter stores the key so `send_message` can wrap content
@@ -3902,23 +3904,25 @@ mod restore_reconcile_tests {
             .expect("well-formed ceiling");
         let mut cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(state);
 
-        let tokens = cell
-            .commit_class_s_keep(&deps, &ctx_id, |mut view| {
-                let state = view.rest_mut();
-                let admission = state
-                    .role_state
-                    .check_admission(joiner.as_ref(), "member")
-                    .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
-                Ok(state.role_state.admit(admission, &scp_clock::SystemClock))
-            })
-            .await
-            .expect("a named signer is admitted under a proposeless ceiling");
+        cell.commit_class_s_keep(&deps, &ctx_id, |mut view| {
+            let state = view.rest_mut();
+            let admission = state
+                .role_state
+                .check_admission(joiner.as_ref(), "member")
+                .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
+            let tokens = state.role_state.admit(admission, &scp_clock::SystemClock);
+            state
+                .membership
+                .add_member(joiner.clone(), "member".into(), tokens);
+            Ok(())
+        })
+        .await
+        .expect("a named signer is admitted under a proposeless ceiling");
         helpers::join_context_membership(
             &mut cell.class_c_view(),
             &deps,
             &ctx_id,
             &joiner,
-            tokens,
             scp_protocol::context::builder::AddMemberOutput::default(),
         )
         .expect("a named signer joins under a proposeless ceiling");

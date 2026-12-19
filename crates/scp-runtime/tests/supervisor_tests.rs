@@ -6516,6 +6516,21 @@ fn config_refusals() -> Vec<RoleStateRefusal> {
             want: RoleStateError::AdminMissing,
         },
         RoleStateRefusal {
+            name: "signers under a ceiling without governance:vote",
+            threshold: true,
+            // A governed ceiling, so no immutable-ceiling check refuses the
+            // record first.
+            edit: Box::new(|s| {
+                s.context_params.ceiling_policy =
+                    scp_protocol::context::params::CeilingPolicy::Governed;
+                s.role_state.ceiling = scp_protocol::context::roles::CapabilityCeiling::new([
+                    scp_protocol::context::roles::Capability::MessagesRead,
+                    scp_protocol::context::roles::Capability::MessagesWrite,
+                ]);
+            }),
+            want: RoleStateError::SignerCeilingLacksVote,
+        },
+        RoleStateRefusal {
             name: "stored engine configuration names another model",
             threshold: true,
             edit: Box::new(|s| {

@@ -440,10 +440,13 @@ pub async fn apply_pending_ceiling_modification(
             .set_ceiling(CapabilityCeiling::new(
                 pending.new_capabilities.iter().cloned(),
             ))
-            .map_err(|e| {
-                ContextError::InvalidState(format!(
-                    "pending ceiling modification has a malformed entry: {e}"
-                ))
+            .map_err(|e| match e {
+                // A ceiling the signer-ceiling rule refuses keeps its typed
+                // error (ADR-031 §6).
+                scp_protocol::context::roles::RoleError::Context(err) => err,
+                other => ContextError::InvalidState(format!(
+                    "pending ceiling modification has a malformed entry: {other}"
+                )),
             })?;
         state.governance_mut().pending_ceiling_modification = None;
         Ok(())
@@ -7980,31 +7983,40 @@ mod commit_broadcast_retry_tests {
                 .unwrap_or_default()
         }
 
+        /// A `Threshold` context holds signers, so its ceiling cannot lose
+        /// `governance:vote` (ADR-031 §6): the write is refused and nothing
+        /// changes, and `AddSigner` then grants as it does under the full
+        /// ceiling. The `AddSigner` refusal of a voteless ceiling is
+        /// `add_signer_refuses_before_any_write` in `scp-protocol`, on a state
+        /// with no signer, the only state that can hold such a ceiling.
         #[tokio::test]
-        async fn add_signer_rejected_when_ceiling_lacks_governance_vote() {
+        async fn threshold_ceiling_keeps_governance_vote_for_add_signer() {
             let deps = deps().await;
             let lowered: Vec<Capability> = full_ceiling()
                 .into_iter()
                 .filter(|c| *c != Capability::GovernanceVote)
                 .collect();
-            let mut cell = cell(threshold(), lowered, "member");
-            let tokens_before = target_tokens(&cell);
-
-            let err =
-                super::super::execute_add_signer(&mut cell, &deps, &ctx_hex(), &target(), meta())
-                    .await
-                    .expect_err("a ceiling without governance:vote refuses AddSigner");
+            let mut cell = cell(threshold(), full_ceiling(), "member");
+            let role_state_before = cell.role_state.clone();
+            let err = cell
+                .commit_class_s_keep(&deps, &ctx_hex(), |mut view| {
+                    view.rest_mut()
+                        .role_state
+                        .set_ceiling(CapabilityCeiling::new(lowered))
+                        .map_err(scp_protocol::context::roles::RoleError::into_signer_error)
+                })
+                .await
+                .expect_err("a Threshold ceiling keeps governance:vote");
             assert!(
                 matches!(err, ContextError::CeilingExcludesSignerCapability),
                 "{err:?}"
             );
-            assert!(!cell.role_state.is_signer(TARGET), "nothing was written");
-            assert!(
-                !cell
-                    .role_state
-                    .member_has_capability(TARGET, &Capability::GovernancePropose)
-            );
-            assert_eq!(target_tokens(&cell), tokens_before);
+            assert_eq!(cell.role_state, role_state_before, "nothing was written");
+
+            super::super::execute_add_signer(&mut cell, &deps, &ctx_hex(), &target(), meta())
+                .await
+                .expect("AddSigner under the ceiling that kept governance:vote");
+            assert!(cell.role_state.is_signer(TARGET));
         }
 
         #[tokio::test]

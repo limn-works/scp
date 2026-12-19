@@ -5038,8 +5038,8 @@ impl scp_runtime_core::context::persistence::ContextPersistence for SwitchedPers
 
 /// An `AddMember` whose fail-closed persist fails leaves the role state and
 /// the membership list agreeing on the invitee: the role-state admission and
-/// the membership-list add run in one Class-S step (spec 05 §5.3.2 step 8),
-/// so a failed persist cannot leave the role state holding a member the
+/// the membership-list add run in one Class-S step (ADR-031 §6), so a
+/// failed persist cannot leave the role state holding a member the
 /// membership list lacks.
 #[tokio::test]
 async fn add_member_persist_failure_keeps_role_state_and_membership_together() {
@@ -5086,6 +5086,56 @@ async fn add_member_persist_failure_keeps_role_state_and_membership_together() {
     assert_eq!(
         in_role_state, in_membership,
         "the role state and the membership list agree on Dave after the failed persist \
+         (role state: {in_role_state}, membership: {in_membership})"
+    );
+}
+
+/// A self-service join whose fail-closed persist fails leaves the role state
+/// and the membership list agreeing on the joiner: the join's role-state
+/// admission and membership-list add run in the Class-S step that carries the
+/// MLS add (ADR-031 §6), as `AddMember`'s do.
+#[tokio::test]
+async fn join_persist_failure_keeps_role_state_and_membership_together() {
+    let ctx_id = "ctx-join-persist-failure";
+    let persistence = SwitchedPersistence::default();
+    let manager = new_manager_with(Box::new(persistence.clone()));
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        ..ContextParams::default()
+    };
+    let handle = manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+
+    persistence
+        .failing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = manager
+        .join_context(
+            &handle,
+            scp_protocol::context::membership::KeyPackage::mock(dave()),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "a failed fail-closed persist surfaces as an error, got {refused:?}"
+    );
+    persistence
+        .failing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let in_role_state = manager
+        .get_role_state(ctx_id)
+        .await
+        .unwrap()
+        .is_member(dave().as_ref());
+    let in_membership = manager.is_member(ctx_id, dave().as_ref()).await;
+    assert_eq!(
+        in_role_state, in_membership,
+        "the role state and the membership list agree on Dave after the failed join persist \
          (role state: {in_role_state}, membership: {in_membership})"
     );
 }

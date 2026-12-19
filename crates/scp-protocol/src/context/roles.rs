@@ -1712,6 +1712,10 @@ pub enum RoleStateError {
     /// The record names no admin.
     #[error("the role-state record names no admin")]
     AdminMissing,
+    /// The record holds signers under a ceiling without `GovernanceVote`,
+    /// which [`ContextRoleState::check_signer_ceiling`] refuses.
+    #[error("the role-state record holds signers under a ceiling without governance:vote")]
+    SignerCeilingLacksVote,
 }
 
 /// The stored form of a [`ContextRoleState`], the one a `ContextSnapshot`
@@ -1752,11 +1756,17 @@ pub struct RoleStateRecord {
     pub blocked: HashMap<String, HashSet<Capability>>,
 }
 
-/// The signer set as it stood when [`ContextRoleState::snapshot_signers`] read
-/// it. Opaque, so [`ContextRoleState::restore_signers`] can only put back a set
-/// the state itself held.
+/// The signer set and the ceiling that [`ContextRoleState::snapshot_signers`]
+/// read.
+///
+/// Opaque, so [`ContextRoleState::restore_signers`] can only put back a pair
+/// the state itself held, which [`ContextRoleState::check_signer_ceiling`]
+/// accepted.
 #[derive(Debug, Clone)]
-pub struct SignerSetSnapshot(BTreeSet<String>);
+pub struct SignerSetSnapshot {
+    signers: BTreeSet<String>,
+    ceiling: CapabilityCeiling,
+}
 
 /// Encapsulates the role-related state for a context.
 ///
@@ -2034,7 +2044,9 @@ impl ContextRoleState {
     ///
     /// As [`Self::new`], and [`RoleError::Context`] carrying
     /// [`ContextError::RoleStateRejected`] when the governance model breaks
-    /// [`Self::check_genesis_signers`].
+    /// [`Self::check_genesis_signers`], or
+    /// [`ContextError::CeilingExcludesSignerCapability`] when it names signers
+    /// and the genesis ceiling breaks [`Self::check_signer_ceiling`].
     pub fn from_genesis(
         context_id: impl Into<String>,
         creator_did: impl Into<String>,
@@ -2043,10 +2055,12 @@ impl ContextRoleState {
     ) -> Result<Self, RoleError> {
         Self::check_genesis_signers(&params.governance)
             .map_err(|e| RoleError::Context(ContextError::RoleStateRejected(e)))?;
+        let ceiling = CapabilityCeiling::new(params.ceiling.iter().cloned());
+        Self::check_signer_ceiling(Self::model_names_signers(&params.governance), &ceiling)?;
         let mut state = Self::new(
             context_id,
             creator_did,
-            CapabilityCeiling::new(params.ceiling.iter().cloned()),
+            ceiling,
             params.roles.clone(),
             clock,
         )?;
@@ -2094,6 +2108,8 @@ impl ContextRoleState {
     ///   block of a non-member.
     /// - Every error of [`Self::check_signer_rules`] for the signer set and
     ///   `threshold`.
+    /// - [`RoleStateError::SignerCeilingLacksVote`] for signers under a
+    ///   ceiling that [`Self::check_signer_ceiling`] refuses.
     /// - [`RoleStateError::AdminMissing`] for a record that names no admin.
     /// - [`RoleStateError::CeilingDiffersFromGenesis`] for a stored ceiling
     ///   that differs from an immutable genesis ceiling.
@@ -2143,6 +2159,8 @@ impl ContextRoleState {
             }
         }
         Self::check_signer_rules(&params.governance, record.signers.len(), threshold)?;
+        Self::check_signer_ceiling(!record.signers.is_empty(), &record.ceiling)
+            .map_err(|_| RoleStateError::SignerCeilingLacksVote)?;
         if record.admin.is_empty() {
             return Err(RoleStateError::AdminMissing);
         }
@@ -2219,6 +2237,36 @@ impl ContextRoleState {
             }
         }
         Ok(())
+    }
+
+    /// The Threshold ceiling rule (ADR-031 §6, `07-trust-validation-and-capabilities.md`
+    /// §7.2.2): a role state whose signer set is non-empty holds a ceiling
+    /// that contains `GovernanceVote`, so its signers can always vote and the
+    /// context can always govern. Every writer of the ceiling or the signer
+    /// set applies it ([`Self::from_genesis`], [`Self::from_record`],
+    /// [`Self::set_ceiling`], [`Self::add_signer`],
+    /// [`Self::restore_signers`]), and so do creation's params validation and
+    /// the `ModifyCeiling` model check, so no other site states the rule.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextError::CeilingExcludesSignerCapability`] when `has_signers`
+    /// and `ceiling` lacks `GovernanceVote`.
+    pub fn check_signer_ceiling(
+        has_signers: bool,
+        ceiling: &CapabilityCeiling,
+    ) -> Result<(), ContextError> {
+        if has_signers && !ceiling.contains(&Capability::GovernanceVote) {
+            return Err(ContextError::CeilingExcludesSignerCapability);
+        }
+        Ok(())
+    }
+
+    /// Whether `model` names a signer, the `has_signers` that
+    /// [`Self::check_signer_ceiling`] reads for a genesis declaration.
+    #[must_use]
+    pub const fn model_names_signers(model: &GovernanceModel) -> bool {
+        matches!(model, GovernanceModel::Threshold { signers, .. } if !signers.is_empty())
     }
 
     /// [`Self::check_signer_rules`] over the signer list and threshold a
@@ -2494,9 +2542,7 @@ impl ContextRoleState {
             ))
             .into());
         }
-        if !self.ceiling.contains(&Capability::GovernanceVote) {
-            return Err(ContextError::CeilingExcludesSignerCapability.into());
-        }
+        Self::check_signer_ceiling(true, &self.ceiling)?;
         self.signers.insert(member_did.to_owned());
         Ok(())
     }
@@ -2508,16 +2554,24 @@ impl ContextRoleState {
         self.signers.remove(did)
     }
 
-    /// Reads the signer set for a later [`Self::restore_signers`].
+    /// Reads the signer set and the ceiling for a later
+    /// [`Self::restore_signers`].
     #[must_use]
     pub fn snapshot_signers(&self) -> SignerSetSnapshot {
-        SignerSetSnapshot(self.signers.clone())
+        SignerSetSnapshot {
+            signers: self.signers.clone(),
+            ceiling: self.ceiling.clone(),
+        }
     }
 
-    /// Puts back the signer set `snapshot` read, for a fail-closed combinator
-    /// that restores its Class-S state when its persist fails.
+    /// Puts back the signer set and the ceiling `snapshot` read, for a
+    /// fail-closed combinator that restores its Class-S state when its
+    /// persist fails. The pair is one this state held, so it meets
+    /// [`Self::check_signer_ceiling`]; restoring the signer set alone could
+    /// pair it with a ceiling lowered after the snapshot.
     pub fn restore_signers(&mut self, snapshot: SignerSetSnapshot) {
-        self.signers = snapshot.0;
+        self.signers = snapshot.signers;
+        self.ceiling = snapshot.ceiling;
     }
 
     /// Adds `role` to the role definitions of a test fixture.
@@ -2699,11 +2753,15 @@ impl ContextRoleState {
     ///
     /// # Errors
     ///
-    /// Returns [`CeilingEntryError::InvalidCeilingCategory`] if any entry of
+    /// Returns [`RoleError::InvalidCeilingCategory`] if any entry of
     /// `ceiling` is not a recognized built-in category nor a well-formed custom
-    /// capability. The receiver is not mutated on error.
-    pub fn set_ceiling(&mut self, ceiling: CapabilityCeiling) -> Result<(), CeilingEntryError> {
+    /// capability, and [`RoleError::Context`] carrying
+    /// [`ContextError::CeilingExcludesSignerCapability`] when the signer set
+    /// is non-empty and `ceiling` breaks [`Self::check_signer_ceiling`]. The
+    /// receiver is not mutated on error.
+    pub fn set_ceiling(&mut self, ceiling: CapabilityCeiling) -> Result<(), RoleError> {
         ceiling.validate_entries()?;
+        Self::check_signer_ceiling(!self.signers.is_empty(), &ceiling)?;
         self.ceiling = ceiling;
         Ok(())
     }
@@ -5585,7 +5643,9 @@ mod tests {
             let bad = CapabilityCeiling::new([Capability::MessagesRead, malformed]);
             assert!(matches!(
                 state.set_ceiling(bad),
-                Err(CeilingEntryError::InvalidCeilingCategory { .. })
+                Err(RoleError::InvalidCeilingCategory(
+                    CeilingEntryError::InvalidCeilingCategory { .. }
+                ))
             ));
             // Fail-closed: the prior ceiling is left UNCHANGED on a rejected write.
             assert_eq!(state.ceiling(), &initial);
@@ -6952,6 +7012,44 @@ mod tests {
     }
 
     #[test]
+    fn set_ceiling_without_governance_vote_refused_while_signers_exist() {
+        let mut state = state_with_member();
+        state.add_signer("did:dht:alice").unwrap();
+        let before = state.clone();
+        let refused = state
+            .set_ceiling(ceiling_without(&state, &[Capability::GovernanceVote]))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                RoleError::Context(ContextError::CeilingExcludesSignerCapability)
+            ),
+            "got {refused:?}"
+        );
+        assert_eq!(state, before, "no write on refusal");
+
+        assert!(state.remove_signer("did:dht:alice"));
+        state
+            .set_ceiling(ceiling_without(&state, &[Capability::GovernanceVote]))
+            .expect("with no signer, a ceiling without governance:vote is accepted");
+    }
+
+    #[test]
+    fn restore_signers_puts_back_the_ceiling_with_the_set() {
+        let mut state = state_with_member();
+        state.add_signer("did:dht:alice").unwrap();
+        let before = state.clone();
+        let snapshot = state.snapshot_signers();
+        assert!(state.remove_signer("did:dht:alice"));
+        state
+            .set_ceiling(ceiling_without(&state, &[Capability::GovernanceVote]))
+            .unwrap();
+        state.restore_signers(snapshot);
+        assert_eq!(state, before);
+        assert!(state.ceiling().contains(&Capability::GovernanceVote));
+    }
+
+    #[test]
     fn add_signer_refuses_before_any_write() {
         let mut state = state_with_member();
         let before = state.clone();
@@ -7635,10 +7733,17 @@ mod tests {
             }
             Op::SetCeiling(caps) => {
                 let caps = pick(caps);
-                state
+                let before = state.clone();
+                let ok = state
                     .set_ceiling(CapabilityCeiling::new(caps.iter().cloned()))
-                    .unwrap();
-                model.ceiling = caps.into_iter().collect();
+                    .is_ok();
+                let expected =
+                    model.signers.is_empty() || caps.contains(&Capability::GovernanceVote);
+                assert_eq!(ok, expected, "{op:?}");
+                assert!(ok || *state == before, "a refused ceiling writes nothing");
+                if ok {
+                    model.ceiling = caps.into_iter().collect();
+                }
             }
             Op::Suspend(m, caps) => {
                 let caps = pick(caps);
@@ -7776,7 +7881,9 @@ mod tests {
                 &scp_clock::SystemClock,
             )
             .unwrap();
-            let start = pick(&start);
+            // The genesis signer needs a ceiling with `GovernanceVote`.
+            let mut start = pick(&start);
+            start.push(Capability::GovernanceVote);
             state
                 .set_ceiling(CapabilityCeiling::new(start.iter().cloned()))
                 .unwrap();

@@ -15,9 +15,8 @@
 //! at import.
 
 use scp_protocol::context::builder::ContextCreationError;
-use scp_protocol::context::params::GovernanceModel;
 use scp_protocol::context::roles::{
-    Capability, CapabilityCeiling, CeilingEntryError, ContextRoleState, RoleError,
+    CapabilityCeiling, CeilingEntryError, ContextRoleState, RoleError,
 };
 use scp_protocol::context::templates::{
     TemplateError, validate_against_template, validate_context_params,
@@ -127,11 +126,11 @@ pub fn validate_params(
         .map_err(ParamsRejection::Version)?;
     crate::context::state::validate_governance_model(&params.governance)
         .map_err(|e| ParamsRejection::GovernanceModel(creation_reason(e)))?;
-    if matches!(params.governance, GovernanceModel::Threshold { .. })
-        && !ceiling.contains(&Capability::GovernanceVote)
-    {
-        return Err(ParamsRejection::SignerCeiling);
-    }
+    ContextRoleState::check_signer_ceiling(
+        ContextRoleState::model_names_signers(&params.governance),
+        &ceiling,
+    )
+    .map_err(|_| ParamsRejection::SignerCeiling)?;
     for (index, rule) in params.consequence_rules.iter().enumerate() {
         rule.validate_against_config(&params.consequence_config)
             .map_err(|source| ParamsRejection::ConsequenceRule { index, source })?;
