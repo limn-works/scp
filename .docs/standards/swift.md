@@ -161,14 +161,4 @@ swiftformat --lint Sources/ Tests/
 
 ### CI Matrix
 
-| Job | Runs on | Xcode | Trigger |
-|-----|---------|-------|---------|
-| swiftlint | macos-latest | latest | Every PR |
-| swiftformat | macos-latest | latest | Every PR |
-| dependency-audit | macos-latest | latest | Every PR |
-| build (iOS) | macos-latest | latest | Every PR |
-| build (macOS) | macos-latest | latest | Every PR |
-| test (iOS Simulator) | macos-latest | latest | Every PR |
-| test (macOS) | macos-latest | latest | Every PR |
-| conformance | macos-latest | latest | Every PR |
-| build-xcframework | macos-latest | latest | Tagged release |
+`.github/workflows/ci.yml` and `.github/workflows/build-matrix.yml` are the record of which jobs run for this SDK, on which runners, and on which trigger. Read the workflow before you state that a check exists: this file lists no jobs, so that no table here can name a job the workflows do not contain.

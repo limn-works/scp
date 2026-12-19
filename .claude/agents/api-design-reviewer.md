@@ -3,6 +3,7 @@ name: api-design-reviewer
 description: "Use this agent to review public APIs, protocols, and FFI and SDK interfaces for discoverability, misuse resistance, cross-binding consistency, and first-pass authorability by an LLM. Invoke it when a change defines a protocol or changes a public interface."
 color: green
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

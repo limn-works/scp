@@ -480,7 +480,7 @@ Code that does not fully implement its documented contract (acceptance criterion
 
 1. **Every stub must reference a PRD story ID** in its doc comment or inline comment. The story must have acceptance criteria that, when met, will remove the stub. Example: `// Stub — see SCP-217 for storage wiring`.
 2. **No silent stubs.** A function that returns a placeholder value (e.g., hardcoded default, empty result, reconstructed-from-args) without documenting the gap is a bug, not a stub.
-3. **Stories marked "done" must have zero stubs** against their acceptance criteria. If a criterion is unmet, the story status must be `in_progress` or `pending` with a `blockedBy` reference.
+3. **Stories marked "done" must have zero stubs** against their acceptance criteria. If a criterion is unmet, the story status must be `in-progress` or `pending` (the spellings `.docs/standards/prd.md` §Required Fields defines) with a `blockedBy` reference.
 
 ### Enforcement
 
@@ -490,7 +490,7 @@ Code that does not fully implement its documented contract (acceptance criterion
 | Kotlin | detekt `ForbiddenComment` rule with `TODO`, `FIXME`, `HACK` values (CI). |
 | Python | ruff `FIX` rules (`FIX001` through `FIX004`) for `TODO`, `FIXME`, `HACK`, `XXX` (CI). |
 | Swift | SwiftLint `todo` rule (CI). |
-| TypeScript | ESLint `no-warning-comments` rule (CI). |
+| TypeScript | None. `bindings/typescript/biome.json` configures no rule on `TODO`, `FIXME`, or `HACK` comments, and the SDK does not use ESLint, so a TypeScript stub is caught at review time only. |
 
 All languages: PR review must verify that any function described as a stub in code comments has a corresponding PRD story with `status != "done"`.
 

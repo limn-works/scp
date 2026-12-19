@@ -113,12 +113,4 @@ style:
 
 ## CI Matrix
 
-| Job | Runs on | JDK | Trigger |
-|-----|---------|-----|---------|
-| ktlint | ubuntu-latest | 17 | Every PR |
-| detekt | ubuntu-latest | 17 | Every PR |
-| dependency-check | ubuntu-latest | 17 | Every PR |
-| test | ubuntu-latest, macos-latest | 11, 17, 21 | Every PR |
-| build | ubuntu-latest | 17 | Every PR |
-| conformance | ubuntu-latest | 17 | Every PR |
-| publish (Maven Central) | ubuntu-latest | 17 | Tagged release |
+`.github/workflows/ci.yml` and `.github/workflows/build-matrix.yml` are the record of which jobs run for this SDK, on which runners, and on which trigger. Read the workflow before you state that a check exists: this file lists no jobs, so that no table here can name a job the workflows do not contain.

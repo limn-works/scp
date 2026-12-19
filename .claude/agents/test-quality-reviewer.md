@@ -3,6 +3,7 @@ name: test-quality-reviewer
 description: "Use this agent to judge whether the tests a change adds or modifies can fail for the right reason, covering behavior-versus-implementation coupling, flakiness risk, and coverage gaps. Invoke it when a change adds or modifies test files, or when a test is flaky."
 color: yellow
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

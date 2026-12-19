@@ -3,6 +3,7 @@ name: performance-optimizer
 description: "Use this agent to find and fix performance problems: blocking work on async paths, lock contention, memory leaks, unbounded growth, and expensive hot paths. Invoke it when a change adds work to a hot path, loops over network or storage calls, or holds a lock across async code, or when someone suspects a slowdown."
 color: orange
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

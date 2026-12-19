@@ -2,6 +2,7 @@
 name: sdk-coverage-verifier
 description: "Use this agent to verify that each SDK capability-matrix entry marked true names a public, callable SDK symbol that delegates to the bridge function the entry claims. Invoke it when a change edits `bindings/` or `.docs/standards/sdk-capability-matrix.json`, and not for other changes."
 tools: [Read, Grep, Glob]
+model: opus
 ---
 
 ## Verdict criterion

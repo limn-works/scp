@@ -3,6 +3,7 @@ name: dependency-safety-reviewer
 description: "Use this agent to review dependency additions and version changes, changes to public signatures and the in-tree consumers they leave stale, and observability gaps. Invoke it when a change edits `Cargo.toml`, `Cargo.lock`, or a binding's package manifest, or changes a public signature."
 color: red
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

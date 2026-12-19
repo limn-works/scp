@@ -13,7 +13,7 @@ crates/
   scp-platform/       # Platform adapters (key custody, attestation, push, storage)
   scp-mcp/            # MCP adapter (JSON-RPC server/client)
   scp-ffi/
-    pyo3/             # Python FFI bridge (PyO3 + maturin)
+    src/              # Python FFI bridge (PyO3 + maturin); the `scp-ffi` crate root
     uniffi/           # Swift + Kotlin FFI bridge (UniFFI UDL)
     napi/             # Node/Bun TypeScript FFI (napi-rs)
 bindings/
@@ -39,7 +39,7 @@ Three bridges serve four languages:
 
 | Bridge | Crate | Target languages | Mechanism |
 |--------|-------|------------------|-----------|
-| **PyO3** | `crates/scp-ffi/pyo3` | Python | Direct Rust-Python interop via `#[pyfunction]`/`#[pyclass]` |
+| **PyO3** | `crates/scp-ffi` (sources in `crates/scp-ffi/src`) | Python | Direct Rust-Python interop via `#[pyfunction]`/`#[pyclass]` |
 | **UniFFI** | `crates/scp-ffi/uniffi` | Swift, Kotlin | Single UDL definition generates Swift + Kotlin bindings |
 | **napi-rs** | `crates/scp-ffi/napi` | TypeScript (Bun/Node) | Native addon for server-side JS runtimes |
 

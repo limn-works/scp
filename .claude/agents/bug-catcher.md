@@ -3,6 +3,7 @@ name: bug-catcher
 description: "Use this agent to hunt real defects in a change: concurrency bugs, crashes, compilation errors, logic errors, and incorrect assumptions, not style. Invoke it when a change touches concurrency, persistence, or error paths, after a merge-conflict resolution, or when debugging a crash."
 color: green
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

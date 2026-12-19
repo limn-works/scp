@@ -3,6 +3,7 @@ name: tester
 description: "Use this agent to run the relevant test suites and report exact pass and fail counts with each failure's assertion text. Invoke it for long or multi-language suite runs whose output would crowd the requesting agent's context."
 color: orange
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

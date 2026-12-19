@@ -3,6 +3,7 @@ name: black-hat
 description: "Use this agent to model sophisticated attackers, including malicious insiders, compromised relays, and supply-chain adversaries, and to find how they would abuse legitimate protocol features and trust assumptions. Invoke it when a change alters protocol behavior or a trust assumption."
 color: magenta
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

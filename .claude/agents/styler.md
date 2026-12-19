@@ -3,6 +3,7 @@ name: styler
 description: "Use this agent to check code against the conventions in `AGENTS.md` and `.docs/standards/`, and to evaluate proposed convention changes. Invoke it when a change introduces a naming or structural pattern, or proposes a convention change."
 color: green
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

@@ -4,7 +4,7 @@
 
 A finding that contradicts a rule the spec states is checked against the Accepted upstream ADR **before anyone rules on it**. The reviewer who wrote the finding, and whoever decides whether to accept it, each open the ADR the spec cites and read the clause the finding disputes. A written reason for refusing the finding is not a substitute for that read: the reason is an argument about the spec, and the ADR is the artifact that governs the spec.
 
-This is the artifact-flow invariant in `CLAUDE.md` applied to review triage. The flow runs plans → specs → ADRs → stories → source code, and upstream governs downstream. A finding says the downstream artifact is wrong; the upstream artifact is where the answer already lives.
+This is the artifact-flow invariant in the root `AGENTS.md` applied to review triage. The flow runs plans → specs → ADRs → stories → source code, and upstream governs downstream. A finding says the downstream artifact is wrong; the upstream artifact is where the answer already lives.
 
 ## The instance
 

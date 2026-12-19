@@ -233,13 +233,13 @@ pytest bindings/python/tests/ -v --asyncio-mode=auto
 |-----|---------|-----------------|---------|
 | ruff (lint+format) | ubuntu-latest | 3.12 | Every PR |
 | pyi-generated (`.pyi` ↔ PyO3 signature parity) | ubuntu-latest | 3.12 | Every PR |
-| pip-audit | ubuntu-latest | 3.12 | Every PR |
 | test | ubuntu-latest, macos-latest | 3.12, 3.13 | Every PR |
 | rust-build-pyo3-production (`scp-ffi` library with the wheel's `[tool.maturin] features`, vendored OpenSSL) | ubuntu-latest | 3.12 | Every PR that changes Rust or `bindings/python/` |
 | python-wheel-build (`ci.yml`: a debug wheel with the wheel's `[tool.maturin] features`, installed; every `scp_sdk` module imported; readelf shows no dynamic libcrypto or libssl) | ubuntu-latest | 3.10, 3.12 | Every PR that changes Rust or `bindings/python/` |
 | python-wheels (`build-matrix.yml`) | ubuntu-latest (x86_64, aarch64), macos-latest (universal2), windows-latest | 3.10, 3.11, 3.12, 3.13 | Tagged release |
-| conformance | ubuntu-latest | 3.12 | Every PR |
 | publish (PyPI) | ubuntu-latest | 3.12 | Tagged release |
+
+`.github/workflows/ci.yml` and `.github/workflows/build-matrix.yml` are the record of which jobs run. Read the workflow before you state that a check exists, and delete a row here in the change that removes its job. No workflow runs `pip-audit` or a job named `conformance`; `bridge-parity` in `ci.yml` is the cross-SDK comparison.
 
 ## Platform Wheels
 

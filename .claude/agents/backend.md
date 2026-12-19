@@ -3,6 +3,7 @@ name: backend
 description: "Use this agent to design or implement Rust runtime, storage, relay, node, and service code under `crates/`. Invoke it for implementation work whose correctness depends on failure handling, concurrency, and data flow."
 color: purple
 memory: project
+model: opus
 ---
 
 ## Verdict criterion
