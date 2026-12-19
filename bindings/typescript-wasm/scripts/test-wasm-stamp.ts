@@ -19,7 +19,9 @@
  *     directory did not enable;
  *   - the root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and
  *     `.cargo/config.toml`;
- *   - the wasm-pack argv `buildArgs` returns for the test build.
+ *   - the wasm-pack argv `buildArgs` returns for the test build;
+ *   - the values of RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS and RUSTUP_TOOLCHAIN, which
+ *     change the code rustc emits or the rustc that emits it.
  * The crate directories are a wider set than the files rustc reads: an edit to a crate's
  * own `tests/` or README changes the digest and asks for a rebuild that produces the
  * same wasm. That costs one rebuild and never accepts a stale wasm.
@@ -46,16 +48,33 @@ export const FIXED_INPUTS: readonly string[] = [
   ".cargo/config.toml",
 ];
 
-const STAMP_SCHEMA = 1;
+export const STAMP_SCHEMA = 2;
+
+/** Environment variables that change the wasm cargo builds from unchanged sources. */
+export const HASHED_ENV: readonly string[] = [
+  "RUSTFLAGS",
+  "CARGO_ENCODED_RUSTFLAGS",
+  "RUSTUP_TOOLCHAIN",
+];
+
+/** Each {@link HASHED_ENV} variable's value, or null when it is unset. */
+export type BuildEnv = Readonly<Record<string, string | null>>;
+
+/** The {@link HASHED_ENV} values in `env`, by default this process's environment. */
+export function buildEnv(env: NodeJS.ProcessEnv = process.env): BuildEnv {
+  return Object.fromEntries(HASHED_ENV.map((name) => [name, env[name] ?? null]));
+}
 
 /** The stamp's JSON content. */
 export interface TestWasmStamp {
   readonly schema: number;
   /** The wasm-pack argv of the build. */
   readonly args: readonly string[];
+  /** The {@link HASHED_ENV} values the build ran under. */
+  readonly env: BuildEnv;
   /** Repository-relative input files, sorted. */
   readonly files: readonly string[];
-  /** {@link digestInputs} over `files` and `args`. */
+  /** {@link digestInputs} over `files`, `args` and `env`. */
   readonly inputs: string;
   /** SHA-256 of the built `scp_client_wasm_bg.wasm`. */
   readonly wasm: string;
@@ -66,16 +85,18 @@ function sha256(data: string | Uint8Array): string {
 }
 
 /**
- * The digest of the input files and the build argv. A file that does not exist hashes
- * as a marker distinct from every content hash, so deleting a listed file changes it.
+ * The digest of the input files, the build argv and the {@link HASHED_ENV} values. A
+ * file that does not exist hashes as a marker distinct from every content hash, so
+ * deleting a listed file changes it.
  */
 export function digestInputs(
   repoRoot: string,
   files: readonly string[],
   args: readonly string[],
+  env: BuildEnv = buildEnv(),
 ): string {
   const hash = createHash("sha256");
-  hash.update(`args\0${JSON.stringify(args)}\n`);
+  hash.update(`args\0${JSON.stringify({ args, env: HASHED_ENV.map((n) => env[n] ?? null) })}\n`);
   for (const file of [...files].sort()) {
     const path = join(repoRoot, file);
     const content = existsSync(path) ? sha256(readFileSync(path)) : "missing";
@@ -186,8 +207,8 @@ function depInfoFiles(repoRoot: string): string[] {
   return files;
 }
 
-/** Every input file of the test build, repository-relative and sorted. */
-export function collectInputFiles(repoRoot: string): string[] {
+/** Repository-relative crate-directory files and fixed inputs, readable before cargo runs. */
+export function collectSourceFiles(repoRoot: string): string[] {
   const dirs = crateDirs(repoRoot);
   const listed = run(
     "git",
@@ -196,17 +217,50 @@ export function collectInputFiles(repoRoot: string): string[] {
   )
     .split("\0")
     .filter((file) => file !== "");
-  return [...new Set([...FIXED_INPUTS, ...listed, ...depInfoFiles(repoRoot)])].sort();
+  return [...new Set([...FIXED_INPUTS, ...listed])].sort();
 }
 
-/** Writes the stamp for a test build that has fully succeeded. */
-export function writeStamp(outDir: string, repoRoot: string, args: readonly string[]): void {
-  const files = collectInputFiles(repoRoot);
+/**
+ * Every input file of the test build, repository-relative and sorted. `readDepInfo`
+ * reads cargo's dep-info by default; a test passes a reader that needs no build.
+ */
+export function collectInputFiles(
+  repoRoot: string,
+  readDepInfo: (repoRoot: string) => string[] = depInfoFiles,
+): string[] {
+  return [...new Set([...collectSourceFiles(repoRoot), ...readDepInfo(repoRoot)])].sort();
+}
+
+/** The source digest taken before wasm-pack starts. */
+export interface PreBuildInputs {
+  readonly files: readonly string[];
+  readonly digest: string;
+}
+
+/**
+ * Writes the stamp for a test build that has fully succeeded and whose sources did not
+ * change during it. `readDepInfo` as in {@link collectInputFiles}.
+ */
+export function writeStamp(
+  outDir: string,
+  repoRoot: string,
+  args: readonly string[],
+  before: PreBuildInputs,
+  readDepInfo: (repoRoot: string) => string[] = depInfoFiles,
+): void {
+  const env = buildEnv();
+  if (digestInputs(repoRoot, before.files, args, env) !== before.digest) {
+    throw new Error(
+      "a source file changed while the test wasm was building — run `bun run build:wasm:test` again",
+    );
+  }
+  const files = collectInputFiles(repoRoot, readDepInfo);
   const stamp: TestWasmStamp = {
     schema: STAMP_SCHEMA,
     args,
+    env,
     files,
-    inputs: digestInputs(repoRoot, files, args),
+    inputs: digestInputs(repoRoot, files, args, env),
     wasm: sha256(readFileSync(testWasmPath(outDir))),
   };
   writeFileSync(join(outDir, STAMP_NAME), `${JSON.stringify(stamp, null, 2)}\n`);
@@ -214,12 +268,14 @@ export function writeStamp(outDir: string, repoRoot: string, args: readonly stri
 
 /**
  * Why the test wasm in `outDir` does not match the current inputs, or undefined when it
- * does. `args` is the argv the test build would run now.
+ * does. `args` is the argv the test build would run now, and `env` the {@link HASHED_ENV}
+ * values it would run under.
  */
 export function staleReason(
   outDir: string,
   repoRoot: string,
   args: readonly string[],
+  env: BuildEnv = buildEnv(),
 ): string | undefined {
   const wasmPath = testWasmPath(outDir);
   if (!existsSync(wasmPath)) {
@@ -239,6 +295,8 @@ export function staleReason(
     stamp.schema !== STAMP_SCHEMA ||
     !Array.isArray(stamp.files) ||
     !Array.isArray(stamp.args) ||
+    typeof stamp.env !== "object" ||
+    stamp.env === null ||
     typeof stamp.inputs !== "string" ||
     typeof stamp.wasm !== "string"
   ) {
@@ -247,7 +305,10 @@ export function staleReason(
   if (JSON.stringify(stamp.args) !== JSON.stringify(args)) {
     return "the test wasm was built with other wasm-pack arguments";
   }
-  if (digestInputs(repoRoot, stamp.files, args) !== stamp.inputs) {
+  if (HASHED_ENV.some((name) => (stamp.env?.[name] ?? null) !== (env[name] ?? null))) {
+    return `the test wasm was built under other values of ${HASHED_ENV.join(", ")}`;
+  }
+  if (digestInputs(repoRoot, stamp.files, args, env) !== stamp.inputs) {
     return "a source file, manifest, lockfile or toolchain file changed after the test wasm was built";
   }
   if (sha256(readFileSync(wasmPath)) !== stamp.wasm) {

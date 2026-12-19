@@ -17,7 +17,14 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { removeStamp, STAMP_NAME, writeStamp } from "./test-wasm-stamp";
+import {
+  collectSourceFiles,
+  digestInputs,
+  type PreBuildInputs,
+  removeStamp,
+  STAMP_NAME,
+  writeStamp,
+} from "./test-wasm-stamp";
 import {
   assertReleaseOnly,
   buildArgs,
@@ -46,10 +53,15 @@ try {
 }
 
 const outDir = join(packageRoot, test ? TEST_OUT_DIR : PROD_OUT_DIR);
+let before: PreBuildInputs | undefined;
 if (test) {
   // A build that fails or is killed from here on leaves no stamp, so the suite's loader
-  // refuses whatever wasm the build left in the directory.
+  // refuses whatever wasm the build left in the directory. The source digest taken here
+  // is compared again before the stamp is written, so an edit saved while cargo or
+  // wasm-opt runs ends the build with no stamp.
   removeStamp(outDir);
+  const files = collectSourceFiles(repoRoot);
+  before = { files, digest: digestInputs(repoRoot, files, args) };
 }
 
 console.log(`wasm-pack ${args.join(" ")}`);
@@ -82,8 +94,8 @@ if (glue.includes(bareRef)) {
   );
   process.exit(1);
 }
-if (test) {
-  writeStamp(outDir, repoRoot, args);
+if (before !== undefined) {
+  writeStamp(outDir, repoRoot, args, before);
   console.log(`wrote ${join(outDir, STAMP_NAME)}: the inputs this test wasm was built from`);
 }
 process.exit(0);
