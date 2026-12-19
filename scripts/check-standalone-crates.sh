@@ -88,7 +88,7 @@ for manifest in ${roots[@]+"${roots[@]}"}; do
   rel="${manifest#"$TREE"/}"
   echo "── $rel"
 
-  if [[ -f $TREE/Cargo.lock ]] && ! git -C "$TREE" ls-files --error-unmatch "${dir#"$TREE"/}/Cargo.lock" >/dev/null 2>&1; then
+  if [[ -f $TREE/Cargo.lock ]] && ! git -C "$TREE" ls-files --error-unmatch -- "${dir#"$TREE"/}/Cargo.lock" >/dev/null 2>&1; then
     cp "$TREE/Cargo.lock" "$dir/Cargo.lock"
   fi
 
