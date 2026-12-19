@@ -986,6 +986,8 @@ A transport profile bundles connection strategy, cover traffic tier (§9.10.6), 
 | `mobile` | Active contexts only; push bridge (§10.7) for inactive | `reduced` (§9.10.6) | 2 | Conservative (5–60s exponential backoff) | 10 |
 | `constrained` | On-demand only; poll via QUERY | `off` (§9.10.6) | 1 | None (poll-based) | 2 |
 
+A context's traffic travels over one context link to its running context (`05-contexts.md` §5.16.7), so the Connections and Min nodes columns do not apply to it (§10.13.3 item 2). The `mobile` row's push bridge for inactive contexts waits on (`00-open-questions.md`, "Push-wake over context links").
+
 **Platform inference.** The SDK selects a default profile using a two-stage strategy: compile-time target narrows the candidate set, then optional runtime heuristics refine within that set.
 
 *Compile-time defaults:*
@@ -1005,6 +1007,8 @@ A transport profile bundles connection strategy, cover traffic tier (§9.10.6), 
 
 ### 10.13.2 Connection Pooling
 
+A context's traffic travels over one context link to its running context (`05-contexts.md` §5.16.7), so the per-context node subscriptions below do not apply to it (§10.13.3 item 2).
+
 A single adapter connection to a node is shared by all contexts assigned to that node. Subscriptions for different contexts multiplex over the same connection (up to `max_subscriptions_per_connection`, default 100 per ADR-004).
 
 1. **Per-node deduplication.** `TransportManager` maintains at most one connection per node URL, regardless of how many contexts use that node.
@@ -1022,7 +1026,7 @@ Each profile defines a maximum total connection count across all adapters. When 
 
 1. **LRU eviction.** The least-recently-used connection (by last message send or receive timestamp) is closed.
 2. **Subscription migration.** Subscriptions on the evicted connection are migrated to a surviving connection to the same node, if one exists. A context has one running context on one host node, so it has no node set to reassign to (`05-contexts.md` §5.16.1).
-3. **Mobile shedding.** The `mobile` profile proactively sheds connections for inactive contexts (no sends or receives in the last 5 minutes) and relies on the push notification bridge (§10.7) to wake the connection on new messages.
+3. **Mobile shedding.** The `mobile` profile proactively sheds connections for inactive contexts (no sends or receives in the last 5 minutes) and relies on the push notification bridge (§10.7) to wake the connection on new messages, whose wake is open (`00-open-questions.md`, "Push-wake over context links").
 
 Connection budgets are soft limits. The SDK MAY temporarily exceed the budget during context join operations, then converge back within the budget within 30 seconds.
 

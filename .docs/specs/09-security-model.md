@@ -2765,7 +2765,7 @@ where `epoch_BE` is a 64-bit big-endian pseudonym rotation epoch (distinct from 
 ### 9.10.5 Connection Privacy
 
 1. **Persistent connections mandatory on desktop/workstation/server.** Constant connection to each node the device uses, regardless of activity. Prevents connection-timing correlation.
-2. **Mobile: push-wake + burst.** Opaque push wakes device, SDK connects to its nodes, exchanges messages, disconnects.
+2. **Mobile: push-wake + burst.** Opaque push wakes the device; what it runs is open (`00-open-questions.md`, "Push-wake over context links").
 3. **TLS 1.3 required for all node connections** (§9.13). Node operators see the client's IP address — the same information any web server sees. **The context's node sees each member's IP address and the timing of each submission and read**, because every member submits to it directly (§9.9.1). Per-context pseudonyms (§9.10.4) keep a node from linking two contexts' routing IDs, and they do not keep a node that runs both contexts from linking them by address and timing.
 4. **No custom mix network, no custom proxy protocol.** The protocol does not mandate IP-layer anonymization. The privacy posture already exceeds any conventional app: nodes see only pseudonyms, bucketed blob sizes, and TTLs. Clients concerned about IP-level privacy can route through a VPN or Tor at the transport layer — this is a client configuration choice, not a protocol requirement.
 
@@ -3962,7 +3962,7 @@ Both seeds go through the `"SCP-PSEUDONYM-P256-V1"` seed-to-scalar step above. T
 | Push timestamp skew window | 300s | A node rejects a push registration or deregistration whose `timestamp` differs from the node's clock by more than this many seconds, in either direction | §10.7.1 |
 | Push registrations per identity identifier per node | 16 | A node rejects a registration under a new registration key once the identity identifier already holds this many registrations on that node | §10.7.1 |
 | WebPush endpoint max length | 2,048 bytes | The longest endpoint a WebPush token carries. A node rejects a WebPush registration whose endpoint is longer with `4060`, so a WebPush token is at most 4 + 2,048 + 65 + 16 = 2,133 bytes | §22.11.4, §10.7.1 |
-| WebPush wake TTL | 3,600s (1h) | The `TTL` header value of every WebPush wake. A wake carries no message: it only prompts the device to fetch from its nodes, which keep each message for that message's own TTL. A wake that arrives after an hour would prompt the same fetch that the device's next wake or reconnect makes, so a push service may drop it and the device loses nothing | §10.7.1 |
+| WebPush wake TTL | 3,600s (1h) | The `TTL` header value of every WebPush wake. A wake carries no message, so a push service may drop it and the device loses nothing (§10.7.1). | §10.7.1 |
 | WebPush record size | 4,096 | The `rs` value in the header of every WebPush wake body (RFC 8188 §2) | §10.7.1 |
 
 #### 9.18.14 Version Constants
