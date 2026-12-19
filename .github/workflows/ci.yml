@@ -2913,9 +2913,17 @@ jobs:
   # Gating those tests on `testing` moves no assertion out of a lane: job
   # rust-test enables `scp-ffi-uniffi/testing` and runs each of them there,
   # exactly as it did before.
+  # Also the lane that holds the committed Swift bindings to the shipped bridge (step
+  # "Committed Swift bindings match uniffi-bindgen's output" below), so it ORs on
+  # `swift`, whose filter lists bindings/swift/** and every crate that declares a
+  # UniFFI type: a pull request that edits ScpBindings.swift alone changes no `rust`
+  # path and must still run that step.
   rust-build-uniffi-production:
     needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
+    if: >-
+      github.event_name != 'push' &&
+      (needs.changes.outputs.rust == 'true' ||
+      needs.changes.outputs.swift == 'true')
     name: Rust / build + fail-closed test (uniffi production config)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -2951,6 +2959,27 @@ jobs:
         run: |
           # Default features = production: `server` on, no `testing`.
           cargo build -p scp-ffi-uniffi --features server
+      # bindings/swift/Sources/SCP/Internal/ScpBindings.swift is the one UniFFI output
+      # the repository tracks, and every Swift job regenerates it with
+      # `build-xcframework.sh --dev` before compiling, so no other job reads the
+      # committed copy. A copy that lags the bridge makes the Swift SDK fatalError at
+      # first use on a checksum mismatch. The build above is the shipped configuration
+      # (`server` is the crate's one default feature, the set build-xcframework.sh
+      # builds without `--dev`), and `cargo build -p` builds the package's
+      # `uniffi-bindgen` binary beside its library, so this step compiles nothing.
+      # The self-test runs the comparison on a stale checksum, an absent exported
+      # item, a changed declaration and the current file, and fails unless each
+      # verdict is the expected one.
+      - name: Committed Swift bindings match uniffi-bindgen's output
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/uniffi-swift"
+          target/debug/uniffi-bindgen generate \
+            --library target/debug/libscp_ffi_uniffi.so \
+            --language swift \
+            --out-dir "$out"
+          python3 scripts/check-swift-bindings-fresh.py --self-test --generated "$out/scp.swift"
+          python3 scripts/check-swift-bindings-fresh.py --generated "$out/scp.swift"
       - name: No build script reruns when an unrelated file of its package changes
         run: python3 scripts/check-build-script-rerun.py build -p scp-ffi-uniffi --features server
       - name: Lint and test every uniffi target in production config

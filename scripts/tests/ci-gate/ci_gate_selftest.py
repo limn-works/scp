@@ -1076,6 +1076,9 @@ SWIFT_TYPESCRIPT_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.f
         "pyo3-module",
         "pyo3-module-macos",
         "python-test",
+        # Its `swift` clause runs the check that the committed ScpBindings.swift
+        # matches what uniffi-bindgen generates from the shipped bridge.
+        "rust-build-uniffi-production",
         "scaffold-typescript-web-check",
         "swift-build-test",
         "swift-lint",

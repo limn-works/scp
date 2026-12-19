@@ -197,6 +197,12 @@
 #      again, failing when the second build recompiles a workspace unit. Both builds are
 #      item 1's `cargo build`, so no run starts it, and a branch that edits it gets the
 #      line item 8 describes for an edited GATES_NOT_RUN entry.
+#  10. `scripts/check-swift-bindings-fresh.py`, which GATES_NOT_RUN below lists and which
+#      the `rust-build-uniffi-production` job runs. It compares the committed
+#      ScpBindings.swift with the Swift file `uniffi-bindgen` generates from a
+#      `scp-ffi-uniffi` library built in its shipped configuration, and this run builds
+#      no such library, so no run starts it, and a branch that edits it gets the line
+#      item 8 describes for an edited GATES_NOT_RUN entry.
 #
 # USAGE
 #   bash scripts/fix-round-check.sh [crate ...]
@@ -1017,6 +1023,11 @@ GATES_NOT_RUN=(
     # rust-test-napi-production and rust-build-uniffi-production jobs of
     # .github/workflows/ci.yml run it on the builds they already compile.
     scripts/check-build-script-rerun.py
+    # Compares the committed ScpBindings.swift with the Swift file uniffi-bindgen generates
+    # from a scp-ffi-uniffi library built with its default features. No step of this run
+    # builds that library, so the gate has no input here. The rust-build-uniffi-production
+    # job of .github/workflows/ci.yml builds it and runs the gate and its --self-test.
+    scripts/check-swift-bindings-fresh.py
 )
 
 # Every GATES_NOT_RUN entry but `scripts/check-resolved-rustc.sh`, which the toolchain
