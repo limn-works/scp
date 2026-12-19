@@ -437,9 +437,17 @@ jobs:
               # Nextest reads its `default-filter` out of this file, which decides
               # which tests every `cargo nextest run` in rust-test runs.
               - '.config/nextest.toml'
-              # Job `personal-relay-template` compiles this crate, which declares its
-              # own `[workspace]`, so no other cargo command in this file reaches it.
-              - 'templates/personal-relay/**'
+              # Job `standalone-crates` checks every crate under templates/ and
+              # scaffolds/ that declares its own `[workspace]`, which no other cargo
+              # command in this file reaches. These globs match the files cargo reads
+              # there, so a crate added later reaches the job, and an edit to a
+              # Python, TypeScript, Swift or Kotlin scaffold does not.
+              - 'templates/**/Cargo.toml'
+              - 'templates/**/*.rs'
+              - 'scaffolds/**/Cargo.toml'
+              - 'scaffolds/**/*.rs'
+              - 'scripts/check-standalone-crates.sh'
+              - 'scripts/tests/standalone-crates/**'
               # The `docker-image` job builds from these three and is guarded by this
               # filter, so a change to any of them has to reach it. The Dockerfile copies
               # the fetch step's script in and runs it before compiling offline.
@@ -3274,29 +3282,33 @@ jobs:
         run: cargo deny --manifest-path ./fuzz/Cargo.toml fetch db
       - run: cargo deny --log-level warn --manifest-path ./fuzz/Cargo.toml --all-features --offline check advisories bans sources
 
-  # ── Personal relay template ─────────────────────────────────────────
-  # `templates/personal-relay` declares its own `[workspace]` and commits no
-  # Cargo.lock, so no other cargo command in this file compiles it, and it stopped
-  # compiling once when the node construction API it called was deleted. This job
-  # seeds its lockfile from the root `Cargo.lock`, which the fetch step downloads
-  # and then takes cargo offline: cargo drops the packages the template does not
-  # use and, offline, cannot resolve any version the root lockfile does not pin.
-  personal-relay-template:
+  # ── Standalone template and scaffold crates ─────────────────────────
+  # Every crate under templates/ and scaffolds/ that declares its own `[workspace]`
+  # sits outside the root workspace, so no other cargo command in this file compiles
+  # it, and three of them stopped compiling while every other job stayed green.
+  # scripts/check-standalone-crates.sh finds them by walking those directories, so a
+  # crate added later is checked without editing this job. It seeds each crate's
+  # lockfile from the root `Cargo.lock`, which the fetch step downloads before it
+  # takes cargo offline, so a crate cannot resolve a version the root lockfile does
+  # not pin. The self-test runs first and feeds the gate trees it must reject.
+  # RUSTFLAGS sits in the job's `env:`, where the cache-key rule in the header wants
+  # an artifact-changing variable, although this job restores no cache.
+  standalone-crates:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
-    name: Rust / personal-relay template
+    name: Rust / standalone template and scaffold crates
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/cargo-fetch
-      - name: Seed the template's lockfile from the root lockfile
-        run: cp Cargo.lock templates/personal-relay/Cargo.lock
-      - name: Check the template compiles without warnings
-        env:
-          RUSTFLAGS: -D warnings
-        run: cargo check --manifest-path templates/personal-relay/Cargo.toml
+      - name: Self-test the standalone-crate gate
+        run: bash scripts/tests/standalone-crates/run-tests.sh
+      - name: Check every standalone template and scaffold crate
+        run: bash scripts/check-standalone-crates.sh
 
   # ── Container image ─────────────────────────────────────────────────
   # Builds the `Dockerfile` that ships `scp-relay` and `scp-node`, and that
@@ -6048,7 +6060,7 @@ jobs:
       - toolchain-wiring
       - toolchain-wiring-cases
       - fix-round-check-selftest
-      - personal-relay-template
+      - standalone-crates
       - docker-image
       - docker-image-cache
       - no-mutable-globals-rust
