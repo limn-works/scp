@@ -1016,7 +1016,7 @@ mod tests {
         assert!(state.class_s.pseudonym_rotation.membership_change_pending);
         assert!(!state.membership.contains(PEER));
         assert!(!state.members.contains(&scp_did::DID::from(PEER)));
-        assert!(!state.role_state.members.contains(PEER));
+        assert!(!state.role_state.members().contains(PEER));
         assert!(state.role_state.assignment(PEER).is_none());
         assert!(state.role_state.effective_capabilities(PEER).is_empty());
         assert!(state.access.access_key_store.get(CTX, PEER).is_none());
@@ -1070,7 +1070,7 @@ mod tests {
             .membership
             .add_member(scp_did::DID::from(did), "member".to_owned(), Vec::new());
         state.members.insert(scp_did::DID::from(did));
-        state.role_state.members.insert(did.to_owned());
+        state.role_state.insert_member_for_test(did.to_owned());
         let write = [scp_protocol::context::roles::Capability::MessagesWrite];
         let widened = scp_protocol::context::roles::CapabilityCeiling::new(
             state

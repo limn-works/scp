@@ -4403,7 +4403,7 @@ mod pseudonym_routing_tests {
             .membership
             .add_member(DID(did.to_owned()), "member".to_owned(), Vec::new());
         state.members.insert(DID(did.to_owned()));
-        state.role_state.members.insert(did.to_owned());
+        state.role_state.insert_member_for_test(did.to_owned());
         let widened = CapabilityCeiling::new(
             state
                 .role_state

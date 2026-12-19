@@ -198,8 +198,10 @@ async fn supervisor_send_emits_stripped_message_sent_to_subscriber() {
     let params = ContextParams {
         ceiling: messaging_ceiling(),
         governance: GovernanceModel::Threshold {
-            threshold: 2,
-            signers: vec![alice(), bob()],
+            // Alice alone signs, so her AddMember proposal executes at once:
+            // a signer votes only once it is a member (ADR-031 §6).
+            threshold: 1,
+            signers: vec![alice()],
         },
         ..ContextParams::default()
     };
@@ -212,7 +214,6 @@ async fn supervisor_send_emits_stripped_message_sent_to_subscriber() {
     // Add Bob via threshold governance so the encrypted send has a real fan-out
     // target, then seed his pseudonym (production: Bob announces it).
     let sk_alice = signing_key_for_did(&alice());
-    let sk_bob = signing_key_for_did(&bob());
     let (prop, _, _) = supervisor
         .propose_governance_action(
             ctx_id,
@@ -225,16 +226,11 @@ async fn supervisor_send_emits_stripped_message_sent_to_subscriber() {
         )
         .await
         .expect("proposing AddMember should succeed");
-    supervisor
-        .vote_on_proposal(
-            ctx_id,
-            &prop.proposal_id,
-            &bob(),
-            true,
-            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_bob.clone()),
-        )
-        .await
-        .expect("Bob voting to approve his own add should succeed");
+    assert_eq!(
+        prop.status,
+        scp_protocol::context::governance::ProposalStatus::Approved,
+        "Alice alone signs, so the AddMember executes"
+    );
     supervisor
         .seed_peer_pseudonym(ctx_id, bob(), [0x42u8; 32])
         .await

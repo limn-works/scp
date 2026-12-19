@@ -549,9 +549,13 @@ async fn consequence_suspension_persists_fail_closed_and_keeps_suspension() {
     use scp_runtime_core::context::shared::governance::EnforceConsequencesCtx;
 
     let deps = build_deps(Box::new(FailPersistence)).await;
-    let mut cell = ClassSCell::new_for_test(fresh_state(0x71));
-    let ctx = ctx_hex(0x71);
     let subject = DID("did:example:suspend-subject".to_owned());
+    // The role state holds the subject as a member, as an admitted member is:
+    // it refuses to suspend a DID it does not hold.
+    let mut state = fresh_state(0x71);
+    state.role_state.insert_member_for_test(subject.as_ref());
+    let mut cell = ClassSCell::new_for_test(state);
+    let ctx = ctx_hex(0x71);
 
     // The subject must be a member for enforcement to apply a suspension.
     {
@@ -720,7 +724,11 @@ async fn paid_send_with_suspension_owes_single_fail_closed_persist() {
     // FailPersistence ⇒ the single nonce-token commit must surface the §9
     // durability error (not a silent coalesced ack).
     let deps = build_deps_with_event_log(Box::new(FailPersistence), Box::new(event_log)).await;
-    let mut cell = ClassSCell::new_for_test(fresh_state(ctx_byte));
+    // The role state holds the sender as a member, as an admitted member is:
+    // it refuses to suspend a DID it does not hold.
+    let mut state = fresh_state(ctx_byte);
+    state.role_state.insert_member_for_test(sender.as_ref());
+    let mut cell = ClassSCell::new_for_test(state);
 
     // The send path requires an ACTIVE context (else `finalize_send` takes the
     // TTL-inactive early return and never runs consequence enforcement).
@@ -843,9 +851,11 @@ async fn consequence_assign_role_demotion_owes_fail_closed_persist() {
             })
             .expect("the role's capabilities are in the ceiling");
     }
+    let subject = DID("did:example:demote-subject".to_owned());
+    // No Class-C view inserts a role-state member, so the fixture seeds it.
+    state.role_state.insert_member_for_test(subject.as_ref());
     let mut cell = ClassSCell::new_for_test(state);
     let ctx = ctx_hex(0x72);
-    let subject = DID("did:example:demote-subject".to_owned());
 
     // Seed: a HIGH role ({MessagesRead, MessagesWrite}) and a LOW role
     // ({MessagesRead}); the subject starts holding the HIGH role's
@@ -857,7 +867,6 @@ async fn consequence_assign_role_demotion_owes_fail_closed_persist() {
         view.membership_class_c_mut()
             .add_member(subject.clone(), "high".to_owned(), Vec::new());
         let mut role_state = view.role_state_class_c_mut();
-        role_state.members_mut().insert(subject.as_ref().to_owned());
         // Seed the subject's HIGH-role granted capabilities ({MessagesRead,
         // MessagesWrite}) through the sanctioned `system_assign_role` REPLACEMENT
         // (no raw role or grant map is reachable from this best-effort view).
@@ -1902,30 +1911,6 @@ async fn best_effort_receive_buffer_mut_pushes_through_view() {
     );
 }
 
-/// `ClassCMut::role_state_class_c_mut` hands out a `RoleStateClassCMut` (no
-/// whole `&mut`, no GROW); a member inserted into its `members` set via
-/// `members_mut()` is observable on the underlying `cell.role_state`.
-#[tokio::test]
-async fn best_effort_role_state_class_c_mut_mutates_members_through_view() {
-    let deps = build_deps(Box::new(OkPersistence)).await;
-    let mut cell = ClassSCell::new_for_test(fresh_state(0x58));
-    let ctx = ctx_hex(0x58);
-    let member_did = "did:example:role-member".to_owned();
-    let member_for_assert = member_did.clone();
-
-    cell.commit_class_c_best_effort(&deps, &ctx, move |mut view| {
-        view.role_state_class_c_mut()
-            .members_mut()
-            .insert(member_did);
-    })
-    .await;
-
-    assert!(
-        cell.role_state.members.contains(&member_for_assert),
-        "member inserted through role_state_class_c_mut().members_mut()"
-    );
-}
-
 // ------------------------------------------------------------------
 // class_c_view (Add #1 — non-persisting Class-C view)
 // ------------------------------------------------------------------
@@ -1973,15 +1958,28 @@ async fn class_c_view_mutates_without_persisting() {
 #[tokio::test]
 async fn role_state_class_c_mut_mutates_structural_and_reads_downward_auth() {
     let deps = build_deps(Box::new(OkPersistence)).await;
-    let mut cell = ClassSCell::new_for_test(fresh_state(0x72));
-    let ctx = ctx_hex(0x72);
+    let mut state = fresh_state(0x72);
     let member = "did:example:rs-classc-member".to_owned();
+    // The view inserts no member (only the fail-closed admission does), so
+    // the fixture seeds one for the view's role assignment.
+    state.role_state.insert_member_for_test(member.as_str());
+    state
+        .role_state
+        .define_role_for_test(scp_protocol::context::roles::RoleDefinition {
+            name: "member".to_owned(),
+            capabilities: [scp_protocol::context::roles::Capability::MessagesRead].into(),
+        })
+        .expect("the role's capability is in the ceiling");
+    let mut cell = ClassSCell::new_for_test(state);
+    let ctx = ctx_hex(0x72);
     let member_for_f = member.clone();
+    let clock = Arc::clone(&deps.clock);
 
     cell.commit_class_c_best_effort(&deps, &ctx, move |mut view| {
         let mut rs = view.role_state_class_c_mut();
-        // Structural &mut: add a member to the role-state member set.
-        rs.members_mut().insert(member_for_f);
+        // Structural &mut: assign a role through the checked seam.
+        rs.system_assign_role(&member_for_f, "member", &*clock)
+            .expect("a member takes a defined role");
         // Read-only downward-auth accessors are reachable and return refs.
         let _ceiling: &CapabilityCeiling = rs.ceiling_for_test();
         let _suspended = rs.suspended_capabilities();
@@ -1995,9 +1993,12 @@ async fn role_state_class_c_mut_mutates_structural_and_reads_downward_auth() {
     })
     .await;
 
-    assert!(
-        cell.role_state.members.contains(&member),
-        "structural member add landed through role_state_class_c_mut"
+    assert_eq!(
+        cell.role_state
+            .assignment(&member)
+            .map(|a| a.role_name.as_str()),
+        Some("member"),
+        "structural role assignment landed through role_state_class_c_mut"
     );
 }
 

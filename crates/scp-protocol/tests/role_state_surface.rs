@@ -21,8 +21,8 @@ fn outside_code_reads_and_writes_role_state_through_methods()
         vec![],
         &clock,
     )?;
-    state.members.insert("did:dht:alice".to_owned());
-    state.system_assign_role("did:dht:alice", "member", &clock)?;
+    let admission = state.check_admission("did:dht:alice", "member")?;
+    state.admit(admission, &clock);
     state.add_signer("did:dht:alice")?;
 
     assert!(state.role_definitions().any(|r| r.name == "member"));
@@ -36,11 +36,15 @@ fn outside_code_reads_and_writes_role_state_through_methods()
     assert!(state.is_signer("did:dht:alice"));
     assert_eq!(state.signers().len(), 1);
 
-    let parts = state.class_c_parts();
+    let mut parts = state.class_c_parts();
     assert!(parts.assignment("did:dht:alice").is_some());
     assert!(parts.signers.contains("did:dht:alice"));
     assert!(parts.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
-    parts.members.insert("did:dht:bob".to_owned());
+    assert!(parts.members.contains("did:dht:alice"));
+    assert!(
+        parts.block("did:dht:bob").is_err(),
+        "the parts refuse to block a DID that is not a member"
+    );
 
     assert!(state.remove_signer("did:dht:alice"));
     assert!(!state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));

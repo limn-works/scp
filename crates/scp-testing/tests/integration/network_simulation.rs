@@ -1111,7 +1111,7 @@ async fn application_layer_demo() {
         &scp_clock::TestClock::new(1_700_000_000),
     )
     .unwrap();
-    role_state.members.insert(ALICE_DID.to_owned());
+    role_state.insert_member_for_test(ALICE_DID.to_owned());
     role_state
         .assign_fixture_capabilities(
             ALICE_DID,
@@ -1120,7 +1120,7 @@ async fn application_layer_demo() {
         )
         .expect("both capabilities are in the ceiling");
     for invoker in [BOB_DID, CHARLIE_DID] {
-        role_state.members.insert(invoker.to_owned());
+        role_state.insert_member_for_test(invoker.to_owned());
         role_state
             .assign_fixture_capabilities(
                 invoker,

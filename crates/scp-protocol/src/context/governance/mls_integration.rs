@@ -522,6 +522,7 @@ mod tests {
     /// Create a test governance context with standard members.
     fn test_governance_context() -> GovernanceContext {
         GovernanceContext {
+            quorum: crate::context::governance::SignerQuorum::default(),
             context_id: "ctx-mls-test".to_owned(),
             members: vec![
                 (alice(), "admin".to_owned()),

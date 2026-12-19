@@ -206,6 +206,13 @@ async fn setup_threshold_context_with_dave(ctx_id: &str) -> std::sync::Arc<Super
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    // The genesis signers are members, so each can vote (ADR-031 §6).
+    for signer in [bob(), carol()] {
+        manager
+            .test_insert_member(ctx_id, signer, "member")
+            .await
+            .unwrap();
+    }
 
     // Add Dave as a member via governance (Alice proposes, Bob approves = 2/2).
     let sk_alice = signing_key_for_did(&alice());
@@ -698,6 +705,13 @@ async fn revoked_member_can_still_participate_in_governance() {
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    // The genesis signers are members, so each can vote (ADR-031 §6).
+    for signer in [bob(), carol()] {
+        manager
+            .test_insert_member(ctx_id, signer, "member")
+            .await
+            .unwrap();
+    }
 
     // Add Dave as a member first (signers are not auto-added as members).
     let sk_alice = signing_key_for_did(&alice());

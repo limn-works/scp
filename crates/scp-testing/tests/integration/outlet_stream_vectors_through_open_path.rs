@@ -99,7 +99,7 @@ fn registering_role_state(ctx_id: &str, creator: &str) -> ContextRoleState {
         &scp_clock::TestClock::new(1_700_000_000),
     )
     .expect("role state");
-    role_state.members.insert(creator.to_owned());
+    role_state.insert_member_for_test(creator.to_owned());
     role_state
         .assign_fixture_capabilities(
             creator,

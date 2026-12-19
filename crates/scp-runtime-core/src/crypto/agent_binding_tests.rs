@@ -374,6 +374,7 @@ mod tests {
         .unwrap();
 
         let ctx = GovernanceContext {
+            quorum: scp_protocol::context::governance::SignerQuorum::default(),
             context_id: "ctx-gov-test".to_owned(),
             members: vec![
                 (admin_did.clone(), "admin".to_owned()),

@@ -2605,7 +2605,7 @@ mod tests {
             state
                 .membership
                 .add_member(DID(INVOKER.to_owned()), "member".to_owned(), Vec::new());
-            state.role_state.members.insert(INVOKER.to_owned());
+            state.role_state.insert_member_for_test(INVOKER.to_owned());
             state
                 .role_state
                 .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(

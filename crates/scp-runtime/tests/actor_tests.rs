@@ -308,7 +308,7 @@ fn writable_encrypted_state(ctx_byte: u8, member: &str) -> state::PerContextStat
         Vec::new(),
     );
     st.members.insert(scp_did::DID(member.to_owned()));
-    st.role_state.members.insert(member.to_owned());
+    st.role_state.insert_member_for_test(member.to_owned());
     st.role_state
         .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
             Capability::MessagesWrite,

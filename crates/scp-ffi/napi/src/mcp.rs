@@ -610,7 +610,7 @@ impl ContextProvider for McpNapiBridgeProvider {
         let mut served = Vec::new();
         for id in &self.context_ids {
             if supervised_role_state(&bi, id)?
-                .is_some_and(|role_state| role_state.members.contains(&self.agent_did))
+                .is_some_and(|role_state| role_state.members().contains(&self.agent_did))
             {
                 served.push(id.clone());
             }
@@ -730,7 +730,7 @@ impl ContextProvider for McpNapiBridgeProvider {
         let bi = self.upgrade_bi()?;
         let role_state = live_role_state(&bi, context_id)?;
         Ok(role_state
-            .members
+            .members()
             .iter()
             .map(|did| scp_mcp::server::MemberInfo {
                 did: did.clone(),

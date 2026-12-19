@@ -82,7 +82,10 @@ fn emit(state: &mut PerContextState, event: ContextEvent, context_id: &str, deps
 /// Build a [`GovernanceContext`] from actor-owned state + a clock.
 ///
 /// Used by every governance engine call that needs membership +
-/// admin + epoch + wall-clock context. Pure projection; no I/O.
+/// admin + epoch + wall-clock context, and the signer quorum: a `Threshold`
+/// engine stores no signer set and no threshold, so each call reads them
+/// here, from the role state and the stored threshold
+/// ([`PerContextState::signer_quorum`], ADR-031 §6). Pure projection; no I/O.
 pub fn build_governance_context(state: &PerContextState, clock: &dyn Clock) -> GovernanceContext {
     let members: Vec<(DID, String)> = state
         .membership
@@ -97,6 +100,7 @@ pub fn build_governance_context(state: &PerContextState, clock: &dyn Clock) -> G
         .collect();
     GovernanceContext {
         context_id: state.handle.context_id().to_owned(),
+        quorum: state.signer_quorum(),
         members,
         admin_dids,
         current_epoch: Some(state.epoch().mls_epoch),
@@ -765,9 +769,13 @@ pub async fn execute_suspend_member(
         }
 
         let state = view.rest_mut();
+        // The role state refuses a DID it does not hold as a member (a
+        // broadcast subscriber is in `membership` only), before any write, so
+        // no suspension reaches a record that restore refuses.
         state
             .role_state
-            .suspend_capabilities(did.as_ref(), capabilities.iter().cloned());
+            .suspend_capabilities(did.as_ref(), capabilities.iter().cloned())
+            .map_err(|_| ContextError::MemberNotFound(did.to_string()))?;
 
         emit(
             state,
@@ -861,10 +869,19 @@ pub async fn execute_revoke(
             let mut rotated_authors: Vec<AuthorKeyRotation> = Vec::new();
 
             // Write revocation.
+            // A suspension is written only for a DID the role state holds as a
+            // member: a broadcast subscriber is in `membership` only, holds no
+            // role capability to suspend, and its revocation is the author
+            // block, the ban and the read exclusion below. Writing one for it
+            // would store an entry that restore refuses.
+            let role_member = state.role_state.is_member(did.as_ref());
             if matches!(access, AccessScope::Write | AccessScope::Both) {
-                state
-                    .role_state
-                    .suspend_capabilities(did.as_ref(), [Capability::MessagesWrite]);
+                if role_member {
+                    state
+                        .role_state
+                        .suspend_capabilities(did.as_ref(), [Capability::MessagesWrite])
+                        .map_err(|_| ContextError::MemberNotFound(did.to_string()))?;
+                }
 
                 if let Some(ref mut bc) = state.broadcast_context {
                     match bc.block_author(&did.0) {
@@ -883,9 +900,12 @@ pub async fn execute_revoke(
 
             // Read revocation.
             if matches!(access, AccessScope::Read | AccessScope::Both) {
-                state
-                    .role_state
-                    .suspend_capabilities(did.as_ref(), [Capability::MessagesRead]);
+                if role_member {
+                    state
+                        .role_state
+                        .suspend_capabilities(did.as_ref(), [Capability::MessagesRead])
+                        .map_err(|_| ContextError::MemberNotFound(did.to_string()))?;
+                }
 
                 state.access_mut().read_exclusion_list.insert(did.clone());
 
@@ -1230,16 +1250,15 @@ pub async fn execute_add_member(
 
     require_active(&cell.handle)?;
 
-    // Every precondition of the role assignment that follows the MLS add is
+    // Every precondition of the admission that follows the MLS add is
     // checked here, before it (spec 05 §5.3.2 step 8): the add is irreversible,
     // so a role the context does not define must refuse the admission with no
-    // MLS member added. The assignment's other precondition, membership in the
-    // role state, is written by the admission itself.
-    if cell.role_state.role_definition(role).is_none() {
-        return Err(ContextError::MembershipFailed(
-            roles::RoleError::RoleNotFound(role.to_owned()).to_string(),
-        ));
-    }
+    // MLS member added. The check returns the `Admission` that the step after
+    // the add consumes, and `ContextRoleState::admit` cannot fail.
+    let admission = cell
+        .role_state
+        .check_admission(did.as_ref(), role)
+        .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
 
     // Bind the supplied KeyPackage to the target DID BEFORE the add: the KP's
     // MLS credential DID MUST equal `did`, or a caller could add a member under
@@ -1293,15 +1312,24 @@ pub async fn execute_add_member(
     // `rest_mut()` inside `commit_class_s_keep`, mirroring the `join_context`
     // add path. On add failure NO MLS rollback is needed (no member was added),
     // matching the prior provider disposition; the error propagates unchanged.
-    let add_output = cell
+    //
+    // The role-state admission runs in the same fail-closed step, after the
+    // add and with no fallible call after it: a member the signer set names
+    // holds the signer capabilities from admission (ADR-031 §6), so the insert
+    // can grant and is persisted fail-closed with the add.
+    let (add_output, tokens) = cell
         .commit_class_s_keep(deps, context_id, |mut v| {
-            scp_runtime_core::context::shared::lifecycle::add_member_and_queue_distribution(
-                v.rest_mut(),
-                deps,
-                did.as_ref(),
-                key_package,
-            )
-            .map_err(|e| ContextError::MembershipFailed(e.to_string()))
+            let state = v.rest_mut();
+            let add_output =
+                scp_runtime_core::context::shared::lifecycle::add_member_and_queue_distribution(
+                    state,
+                    deps,
+                    did.as_ref(),
+                    key_package,
+                )
+                .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
+            let tokens = state.role_state.admit(admission, &*deps.clock);
+            Ok((add_output, tokens))
         })
         .await?;
 
@@ -1316,26 +1344,6 @@ pub async fn execute_add_member(
     let commit_bytes_out = add_output.commit_bytes.clone();
     let commit_for_broadcast = add_output.commit_bytes.clone();
 
-    // The fallible role assignment + structural member insert run through the
-    // field-granular Class-C role view (ADR-049 §9): `system_assign_role` mints and
-    // inserts the assignment and runs the SHRINK-only suspension prune over the
-    // view's own disjoint fields — no whole `&mut ContextRoleState`, no
-    // downward-auth GROW. Admission writes nothing for a signer: a member the
-    // signer set names holds its signer capabilities, derived on read and
-    // masked by the ceiling, from the moment it is a member (ADR-031 §6). It
-    // runs in a NON-PERSISTING Class-C view borrow (the
-    // run-loop / the best-effort persist below covers it): this site is best-effort
-    // BY DESIGN — member ADD is coalesce-window-rollback acceptable (ADR-049 §9), so
-    // the suspension prune rides the SAME best-effort persist it always did. It is
-    // NOT strengthened to fail-closed.
-    let tokens = {
-        let mut view = cell.class_c_view();
-        let mut role_state = view.role_state_class_c_mut();
-        role_state.members_mut().insert(did.to_string());
-        role_state
-            .system_assign_role(did, role, &*deps.clock)
-            .map_err(|e| ContextError::MembershipFailed(e.to_string()))?
-    };
     let creator_did = cell.role_state.creator_did.clone();
 
     // Infallible in-state mutations + the MemberJoined / WelcomeGenerated emits,
@@ -2432,7 +2440,7 @@ pub async fn execute_add_signer(
     // role state's signer set (ADR-031 §6), whose `add_signer` refuses a
     // non-member, a present signer, a full set and a ceiling without
     // `GovernanceVote` before writing (no persist on refusal). The model
-    // check runs at dispatch (`require_model_allows`).
+    // check runs at proposal and at dispatch (`GovernanceAction::check_model`).
     cell.commit_class_s_keep(deps, context_id, |mut view| {
         require_active(&view.handle)?;
         if !view.membership.contains(did) {
@@ -2499,6 +2507,14 @@ pub async fn execute_remove_signer(
         Ok(())
     })
     .await?;
+    // The removed signer's votes leave every pending proposal (ADR-031 §6).
+    // The tally counts only the quorum's voting signers, so they no longer
+    // count either way; pending proposals are engine memory, not snapshot
+    // state, so this rides the Class-C view.
+    cell.class_c_view()
+        .governance_class_c_mut()
+        .engine_mut()
+        .discard_votes_of(did);
     deps.event_log
         .append_context_event(
             scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
@@ -3228,6 +3244,47 @@ pub async fn execute_rotate_content_keys(
     Ok(())
 }
 
+/// Applies a `ReconfigureGovernance` change list to a copy of the signer set
+/// and threshold: returns the removed signers and the new threshold, or the
+/// refusal when a reduced threshold leaves `1..=signers` (ADR-031 §6).
+fn reconfigured_signers(
+    current: &[String],
+    mut threshold_value: u32,
+    changes: &[scp_protocol::context::governance::GovernanceReconfigAction],
+) -> Result<(Vec<DID>, u32), ContextError> {
+    use scp_protocol::context::governance::GovernanceReconfigAction;
+    let mut remaining_signers: std::collections::BTreeSet<&str> =
+        current.iter().map(String::as_str).collect();
+    for change in changes {
+        match change {
+            GovernanceReconfigAction::RemoveInactiveSigner { did } => {
+                remaining_signers.remove(did.as_ref());
+            }
+            GovernanceReconfigAction::ReduceThreshold { new_threshold } => {
+                let signer_count = u32::try_from(remaining_signers.len()).unwrap_or(u32::MAX);
+                if *new_threshold == 0 || *new_threshold > signer_count {
+                    return Err(ContextError::PermissionDenied(format!(
+                        "reconfigured threshold must be 1..={signer_count}, got {new_threshold}"
+                    )));
+                }
+                threshold_value = *new_threshold;
+            }
+        }
+    }
+    let remaining = u32::try_from(remaining_signers.len()).unwrap_or(u32::MAX);
+    if threshold_value > remaining {
+        return Err(ContextError::PermissionDenied(format!(
+            "reconfiguration left {remaining} signers < threshold {threshold_value}"
+        )));
+    }
+    let removed = current
+        .iter()
+        .filter(|did| !remaining_signers.contains(did.as_str()))
+        .map(|did| DID::from(did.as_str()))
+        .collect();
+    Ok((removed, threshold_value))
+}
+
 // ---------------------------------------------------------------------------
 // execute_reconfigure_governance (per-action leaf helper)
 // ---------------------------------------------------------------------------
@@ -3275,51 +3332,28 @@ pub async fn execute_reconfigure_governance(
     // reconfiguration leaves memory untouched (the combinator returns a
     // closure error without restoring). A persist failure restores both the
     // governance sub-struct and the role state's signer set.
-    cell.commit_class_s_restore(deps, context_id, |mut view| {
-        require_active(&view.handle)?;
+    let removed = cell
+        .commit_class_s_restore(deps, context_id, |mut view| {
+            require_active(&view.handle)?;
 
-        let current: Vec<String> = view.rest_mut().role_state.signers().cloned().collect();
-        let mut remaining_signers: std::collections::BTreeSet<&str> =
-            current.iter().map(String::as_str).collect();
-        let mut threshold_value = view.governance().class_s.threshold_value;
-        for change in changes {
-            match change {
-                scp_protocol::context::governance::GovernanceReconfigAction::RemoveInactiveSigner {
-                    did,
-                } => {
-                    remaining_signers.remove(did.as_ref());
-                }
-                scp_protocol::context::governance::GovernanceReconfigAction::ReduceThreshold {
-                    new_threshold,
-                } => {
-                    let signer_count =
-                        u32::try_from(remaining_signers.len()).unwrap_or(u32::MAX);
-                    if *new_threshold == 0 || *new_threshold > signer_count {
-                        return Err(ContextError::PermissionDenied(format!(
-                            "reconfigured threshold must be 1..={signer_count}, got {new_threshold}"
-                        )));
-                    }
-                    threshold_value = *new_threshold;
-                }
+            let current: Vec<String> = view.rest_mut().role_state.signers().cloned().collect();
+            let (removed, threshold_value) =
+                reconfigured_signers(&current, view.governance().class_s.threshold_value, changes)?;
+            for did in &removed {
+                view.rest_mut().role_state.remove_signer(did.as_ref());
             }
-        }
-        let remaining = u32::try_from(remaining_signers.len()).unwrap_or(u32::MAX);
-        if threshold_value > remaining {
-            return Err(ContextError::PermissionDenied(format!(
-                "reconfiguration left {remaining} signers < threshold {threshold_value}"
-            )));
-        }
-
-        for did in current
-            .iter()
-            .filter(|did| !remaining_signers.contains(did.as_str()))
-        {
-            view.rest_mut().role_state.remove_signer(did);
-        }
-        view.governance_class_s_mut().threshold_value = threshold_value;
-        Ok(())
-    })
-    .await?;
+            view.governance_class_s_mut().threshold_value = threshold_value;
+            Ok(removed)
+        })
+        .await?;
+    // Each removed signer's votes leave every pending proposal, as for
+    // `RemoveSigner` (ADR-031 §6).
+    for did in &removed {
+        cell.class_c_view()
+            .governance_class_c_mut()
+            .engine_mut()
+            .discard_votes_of(did);
+    }
     deps.event_log
         .append_context_event(
             scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
@@ -4234,6 +4268,11 @@ pub async fn propose_governance_action_inner(
         GovernanceAction::CreateChildContext { params } => Some(params.as_ref()),
         _ => None,
     };
+    // ADR-049 Decision 7a: precheck, sign once, apply, all on this one
+    // `gov_ctx`. The engines require the signed vote's timestamp to equal
+    // `gov_ctx.now`, and the single-admin proposal id hashes it, so the
+    // context is never rebuilt after the sign await.
+    let gov_ctx = build_governance_context(&*cell, &*deps.clock);
     if let Some(Err(rejection)) = proposed_params.map(|params| {
         scp_runtime_core::context::params_validation::validate_params(
             params,
@@ -4242,16 +4281,14 @@ pub async fn propose_governance_action_inner(
     }) {
         cell.governance()
             .engine
-            .check_proposer(proposer_did)
+            .check_proposer(proposer_did, &gov_ctx)
             .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
         return Err(rejection.into_proposal_error());
     }
-
-    // ADR-049 Decision 7a: precheck, sign once, apply, all on this one
-    // `gov_ctx`. The engines require the signed vote's timestamp to equal
-    // `gov_ctx.now`, and the single-admin proposal id hashes it, so the
-    // context is never rebuilt after the sign await.
-    let gov_ctx = build_governance_context(&*cell, &*deps.clock);
+    // The model table (ADR-031 §6), checked when the proposal is created as
+    // well as at dispatch, so no voter spends a vote on an action the
+    // context's governance model refuses.
+    action.check_model(&cell.handle.params().governance)?;
     let intent = cell
         .governance()
         .engine
@@ -5490,7 +5527,12 @@ async fn dispatch_governance_action(
                     return Err(ContextError::MemberNotFound(did.to_string()));
                 }
 
-                state.role_state.suspend_all(did.as_ref());
+                // The role state refuses a DID it does not hold as a member,
+                // before any write (see `execute_suspend_member`).
+                state
+                    .role_state
+                    .suspend_all(did.as_ref())
+                    .map_err(|_| ContextError::MemberNotFound(did.to_string()))?;
 
                 emit(
                     state,
@@ -5882,7 +5924,7 @@ async fn finalize_governance_action(
     let (required_signers, minimum_count) = state
         .governance()
         .engine
-        .checkpoint_cosignature_requirements();
+        .checkpoint_cosignature_requirements(&state.signer_quorum());
     if minimum_count > 0 {
         emit(
             state,
@@ -7794,7 +7836,7 @@ mod commit_broadcast_retry_tests {
             let mut role_state =
                 ContextRoleState::from_genesis(ctx_hex(), ADMIN, state.handle.params(), &clock)
                     .expect("role state");
-            role_state.members.insert(TARGET.to_owned());
+            role_state.insert_member_for_test(TARGET.to_owned());
             let tokens = role_state
                 .system_assign_role(TARGET, target_role, &clock)
                 .expect("target role");
@@ -7921,7 +7963,7 @@ mod commit_broadcast_retry_tests {
             .expect_err("an undefined role refuses the admission");
             assert!(matches!(err, ContextError::MembershipFailed(_)), "{err:?}");
             assert!(
-                !cell.role_state.members.contains(NEWCOMER),
+                !cell.role_state.members().contains(NEWCOMER),
                 "no role-state member"
             );
             assert!(!cell.membership.contains(NEWCOMER), "no membership entry");
@@ -8238,7 +8280,7 @@ mod commit_broadcast_retry_tests {
             ProposalStatus,
         };
         use scp_protocol::context::params::GovernanceModel;
-        use scp_protocol::context::roles::{CapabilityCeiling, ContextRoleState};
+        use scp_protocol::context::roles::ContextRoleState;
         use scp_protocol::context::{Capability, ContextParams, ContextState};
 
         use super::{
@@ -8368,26 +8410,27 @@ mod commit_broadcast_retry_tests {
             clock: &scp_clock::TestClock,
         ) -> ClassSCell {
             let mut state = fresh_state();
-            state.handle = ContextHandle::new(
-                ctx_hex(),
-                ContextParams {
-                    ceiling: ceiling(),
-                    governance,
-                    ..ContextParams::default()
-                },
-            );
+            let params = ContextParams {
+                ceiling: ceiling(),
+                governance,
+                ..ContextParams::default()
+            };
+            // The role state names the signer set and the stored threshold,
+            // which every engine call reads (ADR-031 §6); B, C and D are
+            // members, so each signer among them can sign.
+            state.role_state =
+                ContextRoleState::from_genesis(ctx_hex(), A, &params, clock).expect("role state");
+            for member in [B, C, D] {
+                state.role_state.insert_member_for_test(member);
+            }
+            if let GovernanceModel::Threshold { threshold, .. } = &params.governance {
+                state.governance_mut().class_s.threshold_value = *threshold;
+            }
+            state.handle = ContextHandle::new(ctx_hex(), params);
             state
                 .handle
                 .transition_to(&ContextState::Active)
                 .expect("activate");
-            state.role_state = ContextRoleState::new(
-                ctx_hex(),
-                A,
-                CapabilityCeiling::new(ceiling()),
-                Vec::new(),
-                clock,
-            )
-            .expect("role state");
             state
                 .membership
                 .add_member(did(A), "admin".to_owned(), vec![]);
@@ -8832,8 +8875,7 @@ mod commit_broadcast_retry_tests {
         async fn vote_applies_when_clock_advances_during_sign() {
             let (deps, clock, _) = deps_and_clock().await;
             let signers = vec![did(A), did(B), did(C), did(D)];
-            let engine = ThresholdEngine::new(signers.clone(), 3, WINDOW, resolver())
-                .expect("threshold engine");
+            let engine = ThresholdEngine::new(WINDOW, resolver()).expect("threshold engine");
             let mut cell = cell_with(
                 GovernanceModel::Threshold {
                     signers,

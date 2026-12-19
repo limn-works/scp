@@ -245,13 +245,15 @@
 //! `commit_class_s_keep`).
 //!
 //! The structural-field surface is closed too (ADR-049 §9 amendment of
-//! 2026-12-19): `ContextRoleState.role_definitions`, `assignments` and
-//! `signers` are private to `scp-protocol`'s `roles` module, in
-//! `ContextRoleState` and in `ContextRoleClassCParts`, and every capability
-//! answer is derived from them and masked by the ceiling in effect
-//! (`07-trust-validation-and-capabilities.md` §7.2.2). `members` stays `pub`:
-//! the answer reads it only to withhold signer capabilities from a
-//! non-member, so writing it can only narrow an answer.
+//! 2026-12-19): `ContextRoleState.role_definitions`, `assignments`, `members`
+//! and `signers` are private to `scp-protocol`'s `roles` module, and every
+//! capability answer is derived from them and masked by the ceiling in effect
+//! (`07-trust-validation-and-capabilities.md` §7.2.2). A member the signer set
+//! names holds the signer capabilities, so a member insert can grant:
+//! `ContextRoleClassCParts` lends `members` shared, no Class-C view writes it,
+//! and the only insert is `ContextRoleState::admit`, behind a whole
+//! `&mut ContextRoleState` inside the fail-closed combinator that runs the MLS
+//! add.
 //!
 //! # Final enforcement model
 //!
@@ -318,7 +320,7 @@ use scp_protocol::context::membership::{MemberInfo, MembershipState, ReceiveBuff
 use scp_protocol::context::outlets::interface::OutletInterface;
 use scp_protocol::context::params::OutletRegistration;
 use scp_protocol::context::roles::{
-    Capability, CapabilityCeiling, ContextRoleClassCParts, ContextRoleState, RoleError, UcanToken,
+    Capability, ContextRoleClassCParts, ContextRoleState, RoleError, UcanToken,
 };
 use scp_protocol::crypto::ucan::validate::InMemoryProofResolver;
 use scp_protocol::economy::antispam::{
@@ -1351,17 +1353,8 @@ impl<'a> RoleStateClassCMut<'a> {
     /// Compiled only under `testing` (ADR-070 §4).
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
-    pub const fn ceiling_for_test(&self) -> &CapabilityCeiling {
+    pub const fn ceiling_for_test(&self) -> &scp_protocol::context::roles::CapabilityCeiling {
         self.parts.ceiling
-    }
-
-    /// `&mut` access to the member DID set (Class-C / structural). NOT a
-    /// downward-auth witness: a coalesce-window rollback of a structural member
-    /// add re-derives from the durable membership flow, and
-    /// [`Self::member_has_capability`] reads this set only to withhold signer
-    /// capabilities from a non-member.
-    pub const fn members_mut(&mut self) -> &mut HashSet<String> {
-        self.parts.members
     }
 
     /// READ-ONLY access to the per-member capability suspension set.
@@ -1371,14 +1364,14 @@ impl<'a> RoleStateClassCMut<'a> {
     /// inside a fail-closed combinator.
     #[must_use]
     pub const fn suspended_capabilities(&self) -> &HashMap<String, HashSet<Capability>> {
-        self.parts.suspended_capabilities
+        self.parts.suspended_capabilities()
     }
 
     /// Mint and apply a system-level role assignment through the protocol seam
     /// (ADR-049 §9): see
-    /// [`ContextRoleClassCParts::system_assign_role`]. A best-effort structural
-    /// write at the member ADD / JOIN sites; a coalesce-window rollback
-    /// re-derives from the durable membership flow.
+    /// [`ContextRoleClassCParts::system_assign_role`]. It assigns a role to a
+    /// DID that is already a member and cannot admit one: admission is
+    /// `ContextRoleState::admit`, inside a fail-closed combinator.
     ///
     /// # Errors
     ///
@@ -1440,24 +1433,24 @@ impl<'a> ConsequenceRoleStateMut<'a> {
     /// a capability is actually added; an empty or fully redundant suspend leaves
     /// it untouched. The cell-holding caller discharges the populated sink
     /// fail-closed after the view drops.
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::MemberNotInContext`] when `member_did` is not a member of
+    /// the role state, so no restore refuses the stored suspension; nothing is
+    /// written and the sink stays untouched.
     pub fn suspend_capabilities(
         &mut self,
         member_did: &str,
         capabilities: impl IntoIterator<Item = Capability>,
         obligation: &mut Option<ClassSCommitToken>,
         context_id: &str,
-    ) {
-        let entry = self
-            .parts
-            .suspended_capabilities
-            .entry(member_did.to_owned())
-            .or_default();
-        let before = entry.len();
-        entry.extend(capabilities);
+    ) -> Result<(), RoleError> {
+        let did_grow = self.parts.suspend(member_did, capabilities)?;
         // The token is minted against the AUTHORITATIVE dispatch `context_id`,
         // not the role state's own (possibly unset) one.
-        let did_grow = entry.len() != before;
         ClassSCommitToken::note_downward_auth(obligation, did_grow, context_id);
+        Ok(())
     }
 
     /// DOWNWARD-AUTH GROW: block the member (the H10 `SuspendAll` escalation /
@@ -1468,14 +1461,20 @@ impl<'a> ConsequenceRoleStateMut<'a> {
     /// Always arms the fail-closed obligation, matching the dispatch's
     /// `downward_auth: true` contract for `SuspendAccess` (over-persisting is the
     /// safe direction).
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::MemberNotInContext`] when `member_did` is not a member of
+    /// the role state; nothing is written and the sink stays untouched.
     pub fn suspend_all(
         &mut self,
         member_did: &str,
         obligation: &mut Option<ClassSCommitToken>,
         context_id: &str,
-    ) {
-        self.parts.block(member_did);
+    ) -> Result<(), RoleError> {
+        self.parts.block(member_did)?;
         ClassSCommitToken::note_downward_auth(obligation, true, context_id);
+        Ok(())
     }
 
     /// Demotion / system-level role assignment (downward-auth on a demotion),

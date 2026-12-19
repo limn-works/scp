@@ -5878,7 +5878,8 @@ impl scp_mcp::server::ContextProvider for McpUniFfiBridgeProvider {
         let bi = self.upgrade_bi()?;
         let mut served = Vec::new();
         for id in &self.context_ids {
-            if Self::role_state_of(&bi, id)?.is_some_and(|rs| rs.members.contains(&self.agent_did))
+            if Self::role_state_of(&bi, id)?
+                .is_some_and(|rs| rs.members().contains(&self.agent_did))
             {
                 served.push(id.clone());
             }
@@ -6009,7 +6010,7 @@ impl scp_mcp::server::ContextProvider for McpUniFfiBridgeProvider {
         let role_state = Self::role_state_of(&bi, context_id)?
             .ok_or_else(|| format!("context '{context_id}' could not be read — no role state"))?;
         Ok(role_state
-            .members
+            .members()
             .iter()
             .map(|did| scp_mcp::server::MemberInfo {
                 did: did.clone(),
@@ -16899,7 +16900,7 @@ impl Scp {
                                 }
                             })
                             .await?;
-                        if !role_state.members.contains(&gate_identity) {
+                        if !role_state.members().contains(&gate_identity) {
                             return Err(ScpError::Transport {
                                 msg: format!(
                                     "cannot serve context '{ctx_id}': '{gate_identity}' is not a \

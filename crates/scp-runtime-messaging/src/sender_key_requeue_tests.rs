@@ -342,7 +342,7 @@ fn activate(state: &mut PerContextState) {
             .membership
             .add_member(DID::from(did), "member".to_owned(), Vec::new());
         state.members.insert(DID::from(did));
-        state.role_state.members.insert(did.to_owned());
+        state.role_state.insert_member_for_test(did.to_owned());
         state
             .role_state
             .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(

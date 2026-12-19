@@ -407,7 +407,7 @@ async fn phase2_end_to_end_integration() {
     );
 
     // Bob joins: add to member set.
-    role_state.members.insert(bob_did.to_string());
+    role_state.insert_member_for_test(bob_did.to_string());
 
     // Log the MemberJoined event.
     let bob_joined_event = sign_event(

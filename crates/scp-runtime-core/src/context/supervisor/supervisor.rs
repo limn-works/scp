@@ -17780,15 +17780,14 @@ impl Supervisor {
 
         // Role state: the genesis role state of `params` (its ceiling, custom
         // roles and `Threshold` signer set, ADR-031 §6), the creator as admin
-        // and the joiner as "member". `system_assign_role` requires the member
-        // to be present in the role state's member set first.
+        // and the joiner admitted as "member".
         let mut role_state =
             ContextRoleState::from_genesis(context_id, creator_did.as_ref(), params, &*deps.clock)
                 .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
-        role_state.members.insert(joiner_did.as_ref().to_owned());
-        let joiner_tokens = role_state
-            .system_assign_role(joiner_did.as_ref(), "member", &*deps.clock)
+        let admission = role_state
+            .check_admission(joiner_did.as_ref(), "member")
             .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
+        let joiner_tokens = role_state.admit(admission, &*deps.clock);
         let creator_tokens = role_state
             .assignment(creator_did.as_ref())
             .map(|a| a.tokens.clone())

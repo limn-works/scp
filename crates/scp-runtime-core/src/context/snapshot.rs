@@ -264,7 +264,8 @@ pub fn build_snapshot_from_state(
     // compile here until the author decides which bucket it belongs to.
     let GovernanceState {
         // --- Persisted: threaded into ContextSnapshot below. ---
-        // `engine` is persisted via `governance_model_config: Some(engine.model_config())`.
+        // `engine` is persisted via `governance_model_config`, derived from the engine
+        // and the role state's signer quorum (`PerContextState::governance_model_config`).
         engine: _engine_persisted_as_model_config,
         approved_proposals: _approved_proposals,
         next_proposal_seq: _next_proposal_seq,
@@ -337,7 +338,7 @@ pub fn build_snapshot_from_state(
         threshold_value: state.governance.class_s.threshold_value,
         capability_requirements: state.governance.class_s.capability_requirements.clone(),
         pruning_policy: state.governance.pruning_policy.clone(),
-        governance_model_config: Some(state.governance.engine.model_config()),
+        governance_model_config: Some(state.governance_model_config()),
         economic_policy: state.governance.economic_policy.clone(),
         budget_tracker: state.governance.budget_tracker.clone(),
         approved_proposals: state.governance.approved_proposals.clone(),

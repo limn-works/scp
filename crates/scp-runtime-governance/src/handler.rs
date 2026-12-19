@@ -1429,7 +1429,7 @@ mod consequence_fail_closed_tests {
         state
             .membership
             .add_member(DID(SUBJECT.to_owned()), "member".to_owned(), Vec::new());
-        state.role_state.members.insert(SUBJECT.to_owned());
+        state.role_state.insert_member_for_test(SUBJECT.to_owned());
         state
             .role_state
             .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(

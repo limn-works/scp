@@ -1685,6 +1685,30 @@ pub enum RoleStateError {
     /// creation refuses, so no role definition can be derived from them.
     #[error("the genesis params define an invalid role or ceiling: {0}")]
     GenesisRolesInvalid(String),
+    /// The record names a context other than the snapshot that carries it.
+    #[error("the role-state record names context {record}, the snapshot {snapshot}")]
+    ContextIdMismatch {
+        /// The record's `context_id`.
+        record: String,
+        /// The carrying snapshot's `context_id`.
+        snapshot: String,
+    },
+    /// The stored ceiling breaks the ceiling-entry grammar (spec 05 §5.3.1.1).
+    #[error("the stored ceiling is malformed: {0}")]
+    CeilingMalformed(String),
+    /// A `Threshold` model names one signer more than once.
+    #[error("the Threshold model names signer {did} more than once")]
+    DuplicateSigner {
+        /// The repeated signer.
+        did: String,
+    },
+    /// The stored governance model configuration differs from the one the
+    /// genesis params and the role state determine.
+    #[error("the stored governance model configuration differs in its {field}")]
+    GovernanceConfigDiffers {
+        /// `"model"`, `"signers"`, `"threshold"` or `"voters"`.
+        field: &'static str,
+    },
 }
 
 /// The stored form of a [`ContextRoleState`], the one a `ContextSnapshot`
@@ -1763,6 +1787,11 @@ pub struct SignerSetSnapshot(BTreeSet<String>);
 /// state.signers.clear();
 /// ```
 ///
+/// ```compile_fail,E0616
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// state.members.insert("did:dht:alice".to_owned());
+/// ```
+///
 /// The control compiles, so each failure above comes from the field and not
 /// from the setup:
 ///
@@ -1771,6 +1800,7 @@ pub struct SignerSetSnapshot(BTreeSet<String>);
 /// assert_eq!(state.role_definitions().count(), 0);
 /// assert_eq!(state.assignments().count(), 0);
 /// assert!(!state.is_signer("did:dht:alice"));
+/// assert!(!state.is_member("did:dht:alice"));
 /// ```
 ///
 /// The type is not serialized: [`Self::to_record`] produces the stored
@@ -1797,7 +1827,12 @@ pub struct ContextRoleState {
     /// Current role assignments: member DID -> assignment.
     assignments: HashMap<String, RoleAssignment>,
     /// Set of member DIDs currently in the context.
-    pub members: HashSet<String>,
+    ///
+    /// PRIVATE (`pub(crate)`): a member that the signer set names holds the
+    /// [`SIGNER_CAPABILITIES`], so an insert can grant. It is written only by
+    /// [`Self::admit`], [`Self::remove_member`] and [`Self::from_record`];
+    /// cross-crate reads go through [`Self::members`] and [`Self::is_member`].
+    pub(crate) members: HashSet<String>,
     /// The signer set (ADR-031 §6): the `signers` of a `Threshold` model,
     /// empty under every other model. A member in it holds the
     /// [`SIGNER_CAPABILITIES`] the ceiling in effect contains.
@@ -1978,13 +2013,17 @@ impl ContextRoleState {
     ///
     /// # Errors
     ///
-    /// As [`Self::new`].
+    /// As [`Self::new`], and [`RoleError::Context`] carrying
+    /// [`ContextError::RoleStateRejected`] when the governance model breaks
+    /// [`Self::check_genesis_signers`].
     pub fn from_genesis(
         context_id: impl Into<String>,
         creator_did: impl Into<String>,
         params: &ContextParams,
         clock: &dyn Clock,
     ) -> Result<Self, RoleError> {
+        Self::check_genesis_signers(&params.governance)
+            .map_err(|e| RoleError::Context(ContextError::RoleStateRejected(e)))?;
         let mut state = Self::new(
             context_id,
             creator_did,
@@ -2013,12 +2052,19 @@ impl ContextRoleState {
         }
     }
 
-    /// Rebuilds a state from its stored `record` and its context's genesis
+    /// Rebuilds a state from its stored `record`, the carrying snapshot's
+    /// `context_id` and stored `threshold`, and its context's genesis
     /// `params`, deriving the role definitions from `params` and refusing a
-    /// record that breaks a rule `params` or its governance model sets.
+    /// record that breaks a rule `params` or its governance model sets. The
+    /// signer and threshold rules are [`Self::check_signer_rules`], the ones
+    /// creation applies.
     ///
     /// # Errors
     ///
+    /// - [`RoleStateError::ContextIdMismatch`] when the record names another
+    ///   context.
+    /// - [`RoleStateError::CeilingMalformed`] for a stored ceiling that breaks
+    ///   the ceiling-entry grammar.
     /// - [`RoleStateError::GenesisRolesInvalid`] when `params` define a role or
     ///   ceiling entry that context creation refuses.
     /// - [`RoleStateError::AssignmentKeyMismatch`] and
@@ -2026,15 +2072,26 @@ impl ContextRoleState {
     ///   another member or naming a role the genesis params do not define.
     /// - [`RoleStateError::EntryForNonMember`] for an assignment, suspension or
     ///   block of a non-member.
-    /// - [`RoleStateError::SignersOutsideModel`] and
-    ///   [`RoleStateError::SignerCountOutOfRange`] for a signer set the model
-    ///   does not allow.
+    /// - Every error of [`Self::check_signer_rules`] for the signer set and
+    ///   `threshold`.
     /// - [`RoleStateError::CeilingDiffersFromGenesis`] for a stored ceiling
     ///   that differs from an immutable genesis ceiling.
     pub fn from_record(
         record: RoleStateRecord,
+        context_id: &str,
+        threshold: u32,
         params: &ContextParams,
     ) -> Result<Self, RoleStateError> {
+        if record.context_id != context_id {
+            return Err(RoleStateError::ContextIdMismatch {
+                record: record.context_id,
+                snapshot: context_id.to_owned(),
+            });
+        }
+        record
+            .ceiling
+            .validate_entries()
+            .map_err(|e| RoleStateError::CeilingMalformed(e.to_string()))?;
         let genesis_ceiling = CapabilityCeiling::new(params.ceiling.iter().cloned());
         let role_definitions = genesis_role_definitions(&genesis_ceiling, params.roles.clone())
             .map_err(|e| RoleStateError::GenesisRolesInvalid(e.to_string()))?;
@@ -2064,21 +2121,7 @@ impl ContextRoleState {
                 });
             }
         }
-        let count = record.signers.len();
-        match params.governance {
-            GovernanceModel::Threshold { .. } => {
-                if count == 0 || count > MAX_SIGNERS {
-                    return Err(RoleStateError::SignerCountOutOfRange { count });
-                }
-            }
-            GovernanceModel::SingleAdmin
-            | GovernanceModel::Majority { .. }
-            | GovernanceModel::Unanimity { .. } => {
-                if count != 0 {
-                    return Err(RoleStateError::SignersOutsideModel { count });
-                }
-            }
-        }
+        Self::check_signer_rules(&params.governance, record.signers.len(), threshold)?;
         if params.ceiling_policy == CeilingPolicy::Immutable && record.ceiling != genesis_ceiling {
             return Err(RoleStateError::CeilingDiffersFromGenesis);
         }
@@ -2095,22 +2138,28 @@ impl ContextRoleState {
         })
     }
 
-    /// Checks a stored governance `threshold` against this state's signer set
-    /// under `model`: a `Threshold` model needs `1..=` the signer count, and
-    /// every other model stores zero.
+    /// The signer and threshold rules of `model`, the one rule set that
+    /// context creation, Welcome join, import and restore apply (ADR-031 §6):
+    /// a `Threshold` model holds from one to [`MAX_SIGNERS`] distinct signers
+    /// and a threshold from one to that count; every other model holds no
+    /// signer and a zero threshold.
     ///
     /// # Errors
     ///
+    /// [`RoleStateError::SignerCountOutOfRange`],
+    /// [`RoleStateError::SignersOutsideModel`],
     /// [`RoleStateError::ThresholdOutOfRange`] or
     /// [`RoleStateError::ThresholdOutsideModel`].
-    pub fn check_threshold(
-        &self,
-        threshold: u32,
+    pub fn check_signer_rules(
         model: &GovernanceModel,
+        signers: usize,
+        threshold: u32,
     ) -> Result<(), RoleStateError> {
-        let signers = self.signers.len();
         match model {
             GovernanceModel::Threshold { .. } => {
+                if signers == 0 || signers > MAX_SIGNERS {
+                    return Err(RoleStateError::SignerCountOutOfRange { count: signers });
+                }
                 if threshold == 0 || usize::try_from(threshold).map_or(true, |t| t > signers) {
                     return Err(RoleStateError::ThresholdOutOfRange { threshold, signers });
                 }
@@ -2118,6 +2167,9 @@ impl ContextRoleState {
             GovernanceModel::SingleAdmin
             | GovernanceModel::Majority { .. }
             | GovernanceModel::Unanimity { .. } => {
+                if signers != 0 {
+                    return Err(RoleStateError::SignersOutsideModel { count: signers });
+                }
                 if threshold != 0 {
                     return Err(RoleStateError::ThresholdOutsideModel { threshold });
                 }
@@ -2126,11 +2178,52 @@ impl ContextRoleState {
         Ok(())
     }
 
+    /// [`Self::check_signer_rules`] over the signer list and threshold a
+    /// genesis `model` names, refusing a repeated signer first, so creation
+    /// and Welcome join refuse every model a later restore would refuse.
+    ///
+    /// # Errors
+    ///
+    /// [`RoleStateError::DuplicateSigner`], or an error of
+    /// [`Self::check_signer_rules`].
+    pub fn check_genesis_signers(model: &GovernanceModel) -> Result<(), RoleStateError> {
+        let GovernanceModel::Threshold { threshold, signers } = model else {
+            return Self::check_signer_rules(model, 0, 0);
+        };
+        let mut distinct: BTreeSet<&scp_did::DID> = BTreeSet::new();
+        if let Some(repeated) = signers.iter().find(|&did| !distinct.insert(did)) {
+            return Err(RoleStateError::DuplicateSigner {
+                did: repeated.as_ref().to_owned(),
+            });
+        }
+        Self::check_signer_rules(model, distinct.len(), *threshold)
+    }
+
+    /// The signer set and `threshold` as a governance engine reads them: every
+    /// signer, and the signers that are members (ADR-031 §6). The runtime
+    /// builds this for each engine call from the context's stored threshold.
+    #[must_use]
+    pub fn signer_quorum(&self, threshold: u32) -> crate::context::governance::SignerQuorum {
+        let did = |s: &String| scp_did::DID::from(s.as_str());
+        crate::context::governance::SignerQuorum {
+            signers: self.signers.iter().map(did).collect(),
+            voting: self
+                .signers
+                .iter()
+                .filter(|s| self.members.contains(*s))
+                .map(did)
+                .collect(),
+            threshold,
+        }
+    }
+
     /// Construct an EMPTY `ContextRoleState` skeleton (ADR-049 §9). `#[doc(hidden)]`
     /// — a test-fixture constructor, exposed `pub` so cross-crate test fixtures
     /// can build the skeleton now that the fields are private. Production
     /// construction goes through [`Self::from_genesis`]; this empty shape
-    /// defines no role, holds no member, and grants nothing.
+    /// defines no role, holds no member, and grants nothing. Compiled only
+    /// under `test` or the `testing` feature.
+    #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     #[must_use]
     pub fn empty_for_test() -> Self {
@@ -2140,7 +2233,9 @@ impl ContextRoleState {
     /// The [`Self::empty_for_test`] skeleton holding `ceiling`, for a fixture
     /// whose genesis params name that ceiling: restore refuses a stored
     /// ceiling that differs from an immutable genesis ceiling, so a persisted
-    /// fixture carries the genesis one. `#[doc(hidden)]`, test fixtures only.
+    /// fixture carries the genesis one. `#[doc(hidden)]`; compiled only under
+    /// `test` or the `testing` feature.
+    #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     #[must_use]
     pub fn empty_for_test_with_ceiling(ceiling: CapabilityCeiling) -> Self {
@@ -2204,6 +2299,66 @@ impl ContextRoleState {
     /// Every role assignment, in no fixed order.
     pub fn assignments(&self) -> impl Iterator<Item = &RoleAssignment> {
         self.assignments.values()
+    }
+
+    /// The member set, in no fixed order.
+    #[must_use]
+    pub const fn members(&self) -> &HashSet<String> {
+        &self.members
+    }
+
+    /// Whether `did` is a member.
+    #[must_use]
+    pub fn is_member(&self, did: &str) -> bool {
+        self.members.contains(did)
+    }
+
+    /// Checks that `role_name` is defined and returns the admission of
+    /// `member_did` under it, for [`Self::admit`]. Admission runs this before
+    /// its irreversible step (the MLS add), so the admission that follows
+    /// cannot fail (spec 05 §5.3.2 step 8).
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::RoleNotFound`]; nothing is written.
+    pub fn check_admission(
+        &self,
+        member_did: &str,
+        role_name: &str,
+    ) -> Result<Admission, RoleError> {
+        let role = self
+            .role_definitions
+            .get(role_name)
+            .ok_or_else(|| RoleError::RoleNotFound(role_name.to_owned()))?
+            .clone();
+        Ok(Admission {
+            member_did: member_did.to_owned(),
+            role,
+        })
+    }
+
+    /// Admits the member `admission` names: adds it to the member set and
+    /// assigns the role [`Self::check_admission`] found, minting a token for
+    /// each of the role's capabilities the ceiling in effect contains. It
+    /// cannot fail. Admission writes nothing for a signer: a member the signer
+    /// set names holds its signer capabilities from this moment (ADR-031 §6).
+    ///
+    /// # §9 caller obligation (ADR-049 §9)
+    ///
+    /// A member insert can give signer capabilities, so the caller holds the
+    /// whole `&mut` only inside a fail-closed-persisting combinator.
+    pub fn admit(&mut self, admission: Admission, clock: &dyn Clock) -> Vec<UcanToken> {
+        let Admission { member_did, role } = admission;
+        self.members.insert(member_did.clone());
+        self.class_c_parts()
+            .apply_assignment(&member_did, &role, clock)
+    }
+
+    /// Adds `member_did` to the member set with no role, for a test fixture.
+    /// Compiled only under `test` or the `testing` feature.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn insert_member_for_test(&mut self, member_did: impl Into<String>) {
+        self.members.insert(member_did.into());
     }
 
     /// Whether `did` is in the signer set, member or not.
@@ -2299,10 +2454,10 @@ impl ContextRoleState {
     /// besides those its current role gives, by assigning it a role named
     /// `fixture:<member_did>` that lists both.
     ///
-    /// Compiled only under `test`, the `testing` feature, or the
-    /// `outlet-capability-test-grant` feature (whose seam writes through it).
-    /// It never widens the ceiling: it refuses a capability the ceiling in
-    /// effect does not contain and a non-member, before any write. A role
+    /// Compiled only under `test` or the `testing` feature, which the
+    /// runtime's `outlet-capability-test-grant` seam enables. It never widens
+    /// the ceiling: it refuses a capability the ceiling in effect does not
+    /// contain and a non-member, before any write. A role
     /// named this way is not a genesis role, so a state holding one does not
     /// survive a [`Self::to_record`] and [`Self::from_record`] round trip:
     /// restore refuses it with [`RoleStateError::AssignmentRoleUndefined`].
@@ -2311,7 +2466,7 @@ impl ContextRoleState {
     ///
     /// [`RoleError::MemberNotInContext`] or
     /// [`RoleError::CapabilityOutsideCeiling`]; nothing is written.
-    #[cfg(any(test, feature = "testing", feature = "outlet-capability-test-grant"))]
+    #[cfg(any(test, feature = "testing"))]
     pub fn assign_fixture_capabilities(
         &mut self,
         member_did: &str,
@@ -2358,15 +2513,20 @@ impl ContextRoleState {
     /// CALLER MUST persist the resulting `suspended_capabilities` GROW
     /// **fail-closed before ack**: hold the `&mut ContextRoleState` only inside a
     /// fail-closed-persisting combinator, or use the consequence-only role view.
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::MemberNotInContext`] when `member_did` is not a member, so
+    /// no writer stores a suspension that a restore refuses; nothing is
+    /// written.
     pub fn suspend_capabilities(
         &mut self,
         member_did: &str,
         capabilities: impl IntoIterator<Item = Capability>,
-    ) {
-        self.suspended_capabilities
-            .entry(member_did.to_owned())
-            .or_default()
-            .extend(capabilities);
+    ) -> Result<(), RoleError> {
+        self.class_c_parts()
+            .suspend(member_did, capabilities)
+            .map(|_| ())
     }
 
     /// Restores capabilities for a member (`RestoreAccess`): removes them from
@@ -2414,8 +2574,13 @@ impl ContextRoleState {
     ///
     /// Like [`Self::suspend_capabilities`], the CALLER MUST persist the resulting
     /// GROW **fail-closed before ack**.
-    pub fn suspend_all(&mut self, member_did: &str) {
-        self.blocked.insert(member_did.to_owned(), HashSet::new());
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::MemberNotInContext`] when `member_did` is not a member;
+    /// nothing is written.
+    pub fn suspend_all(&mut self, member_did: &str) -> Result<(), RoleError> {
+        self.class_c_parts().block(member_did)
     }
 
     /// Whether `member_did` is blocked.
@@ -2535,10 +2700,11 @@ impl ContextRoleState {
 /// (ADR-049 §9).
 ///
 /// Produced by [`ContextRoleState::class_c_parts`]. `context_id`,
-/// `creator_did`, `ceiling` and `signers` are shared `&`. `members` is a `pub`
-/// `&mut`; [`ContextRoleState::member_has_capability`] reads it only to
-/// withhold signer capabilities from a non-member, so a write to it grants no
-/// role capability. `suspended_capabilities` and `blocked` are `pub` `&mut`
+/// `creator_did`, `ceiling`, `members` and `signers` are shared `&`: a member
+/// the signer set names holds the signer capabilities, so a member insert can
+/// grant, and only [`ContextRoleState::admit`] (behind a whole `&mut`) writes
+/// one. `suspended_capabilities` and `blocked` are private `&mut`, written
+/// only by [`Self::suspend`] and [`Self::block`], which refuse a non-member,
 /// under ADR-049 §9's GROW discipline: the consuming view decides whether it
 /// exposes a GROW, and a suspension or block only denies.
 ///
@@ -2559,7 +2725,8 @@ impl ContextRoleState {
 /// let _ = parts.role_definitions.len();
 /// ```
 ///
-/// The signer set arrives shared, so a holder cannot write it:
+/// The signer set and the member set arrive shared, so a holder cannot write
+/// them:
 ///
 /// ```compile_fail,E0596
 /// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
@@ -2567,12 +2734,18 @@ impl ContextRoleState {
 /// parts.signers.clear();
 /// ```
 ///
+/// ```compile_fail,E0596
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// let parts = state.class_c_parts();
+/// parts.members.insert("did:dht:alice".to_owned());
+/// ```
+///
 /// The control compiles:
 ///
 /// ```
 /// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
 /// let parts = state.class_c_parts();
-/// parts.members.clear();
+/// assert!(parts.members.is_empty());
 /// assert!(parts.signers.is_empty());
 /// assert!(parts.assignment("did:dht:alice").is_none());
 /// ```
@@ -2589,8 +2762,9 @@ pub struct ContextRoleClassCParts<'a> {
     /// `&mut` to the role assignments, written only by
     /// [`Self::system_assign_role`].
     assignments: &'a mut HashMap<String, RoleAssignment>,
-    /// `&mut` to the member DID set (Class-C / structural).
-    pub members: &'a mut HashSet<String>,
+    /// Shared `&` to the member DID set; only [`ContextRoleState::admit`] and
+    /// [`ContextRoleState::remove_member`] write it.
+    pub members: &'a HashSet<String>,
     /// Shared `&` to the signer set — Class-S, read-only through the seam.
     pub signers: &'a BTreeSet<String>,
     /// `&mut` to the per-member suspension map. DOWNWARD-AUTH Class-S. The
@@ -2598,10 +2772,10 @@ pub struct ContextRoleClassCParts<'a> {
     /// `RoleStateClassCMut` exposes a read only, and the consequence-only
     /// `ConsequenceRoleStateMut` exposes the GROW, persisted fail-closed by its
     /// caller.
-    pub suspended_capabilities: &'a mut HashMap<String, HashSet<Capability>>,
+    suspended_capabilities: &'a mut HashMap<String, HashSet<Capability>>,
     /// `&mut` to the per-member block map, under the same discipline as
     /// `suspended_capabilities`.
-    pub blocked: &'a mut HashMap<String, HashSet<Capability>>,
+    blocked: &'a mut HashMap<String, HashSet<Capability>>,
 }
 
 impl ContextRoleClassCParts<'_> {
@@ -2610,7 +2784,7 @@ impl ContextRoleClassCParts<'_> {
             ceiling: self.ceiling,
             role_definitions: self.role_definitions,
             assignments: &*self.assignments,
-            members: &*self.members,
+            members: self.members,
             signers: self.signers,
             suspended: &*self.suspended_capabilities,
             blocked: &*self.blocked,
@@ -2625,7 +2799,7 @@ impl ContextRoleClassCParts<'_> {
             ceiling: self.ceiling,
             role_definitions: self.role_definitions,
             assignments: &mut *self.assignments,
-            members: &mut *self.members,
+            members: self.members,
             signers: self.signers,
             suspended_capabilities: &mut *self.suspended_capabilities,
             blocked: &mut *self.blocked,
@@ -2650,6 +2824,12 @@ impl ContextRoleClassCParts<'_> {
         self.assignments.get(member_did)
     }
 
+    /// Every member's suspended capabilities.
+    #[must_use]
+    pub const fn suspended_capabilities(&self) -> &HashMap<String, HashSet<Capability>> {
+        self.suspended_capabilities
+    }
+
     /// See [`ContextRoleState::role_definition`].
     #[must_use]
     pub fn role_definition(&self, name: &str) -> Option<&RoleDefinition> {
@@ -2657,8 +2837,42 @@ impl ContextRoleClassCParts<'_> {
     }
 
     /// Blocks `member_did`; see [`ContextRoleState::suspend_all`].
-    pub fn block(&mut self, member_did: &str) {
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::MemberNotInContext`] when `member_did` is not a member;
+    /// nothing is written.
+    pub fn block(&mut self, member_did: &str) -> Result<(), RoleError> {
+        if !self.members.contains(member_did) {
+            return Err(RoleError::MemberNotInContext(member_did.to_owned()));
+        }
         self.blocked.insert(member_did.to_owned(), HashSet::new());
+        Ok(())
+    }
+
+    /// Suspends `capabilities` for `member_did` and reports whether the
+    /// member's suspended set grew; see
+    /// [`ContextRoleState::suspend_capabilities`].
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::MemberNotInContext`] when `member_did` is not a member;
+    /// nothing is written.
+    pub fn suspend(
+        &mut self,
+        member_did: &str,
+        capabilities: impl IntoIterator<Item = Capability>,
+    ) -> Result<bool, RoleError> {
+        if !self.members.contains(member_did) {
+            return Err(RoleError::MemberNotInContext(member_did.to_owned()));
+        }
+        let entry = self
+            .suspended_capabilities
+            .entry(member_did.to_owned())
+            .or_default();
+        let before = entry.len();
+        entry.extend(capabilities);
+        Ok(entry.len() != before)
     }
 
     /// Drops every suspension of `member_did` that neither its role nor its
@@ -2702,28 +2916,64 @@ impl ContextRoleClassCParts<'_> {
         let role_def = self
             .role_definitions
             .get(role_name)
-            .ok_or_else(|| RoleError::RoleNotFound(role_name.to_owned()))?;
+            .ok_or_else(|| RoleError::RoleNotFound(role_name.to_owned()))?
+            .clone();
+        Ok(self.apply_assignment(member_did, &role_def, clock))
+    }
+
+    /// Assigns `role` to `member_did`, a member, minting a token for each of
+    /// its capabilities the ceiling in effect contains, then drops the
+    /// suspensions nothing gives any longer. It cannot fail.
+    fn apply_assignment(
+        &mut self,
+        member_did: &str,
+        role: &RoleDefinition,
+        clock: &dyn Clock,
+    ) -> Vec<UcanToken> {
         let ceiling = self.ceiling;
         let tokens = mint_role_tokens(
             self.context_id,
             self.creator_did,
             member_did,
-            role_def
-                .capabilities
-                .iter()
-                .filter(|cap| ceiling.contains(cap)),
+            role.capabilities.iter().filter(|cap| ceiling.contains(cap)),
             clock,
         );
         self.assignments.insert(
             member_did.to_owned(),
             RoleAssignment {
                 member_did: member_did.to_owned(),
-                role_name: role_name.to_owned(),
+                role_name: role.name.clone(),
                 tokens: tokens.clone(),
             },
         );
         self.prune_suspensions_to_grants(member_did);
-        Ok(tokens)
+        tokens
+    }
+}
+
+/// A checked admission of one member under one defined role.
+///
+/// [`ContextRoleState::check_admission`] makes it before an irreversible step
+/// and [`ContextRoleState::admit`], which cannot fail, consumes it. It carries
+/// the role's definition, so the admission needs no lookup that could miss.
+#[derive(Debug)]
+#[must_use]
+pub struct Admission {
+    member_did: String,
+    role: RoleDefinition,
+}
+
+impl Admission {
+    /// The member this admission admits.
+    #[must_use]
+    pub fn member_did(&self) -> &str {
+        &self.member_did
+    }
+
+    /// The name of the role this admission assigns.
+    #[must_use]
+    pub fn role_name(&self) -> &str {
+        &self.role.name
     }
 }
 
@@ -3839,7 +4089,9 @@ mod tests {
         .unwrap();
 
         // Suspend Alice's GovernanceVote capability.
-        state.suspend_capabilities("did:dht:alice", [Capability::GovernanceVote]);
+        state
+            .suspend_capabilities("did:dht:alice", [Capability::GovernanceVote])
+            .unwrap();
         assert!(
             state
                 .suspended_capabilities
@@ -3895,7 +4147,9 @@ mod tests {
         .unwrap();
 
         // Suspend GovernanceVote.
-        state.suspend_capabilities("did:dht:alice", [Capability::GovernanceVote]);
+        state
+            .suspend_capabilities("did:dht:alice", [Capability::GovernanceVote])
+            .unwrap();
 
         // Promote Alice to admin (which also grants GovernanceVote).
         assign_role(
@@ -3948,10 +4202,12 @@ mod tests {
 
         // Suspend BOTH GovernanceVote (not granted by observer) AND
         // MessagesRead (still granted by observer).
-        state.suspend_capabilities(
-            "did:dht:alice",
-            [Capability::GovernanceVote, Capability::MessagesRead],
-        );
+        state
+            .suspend_capabilities(
+                "did:dht:alice",
+                [Capability::GovernanceVote, Capability::MessagesRead],
+            )
+            .unwrap();
 
         // Demote to observer.
         assign_role(
@@ -4114,7 +4370,9 @@ mod tests {
         assert!(state.member_has_capability("did:dht:alice", &Capability::GovernancePropose));
 
         // Suspend only MessagesWrite.
-        state.suspend_capabilities("did:dht:alice", [Capability::MessagesWrite]);
+        state
+            .suspend_capabilities("did:dht:alice", [Capability::MessagesWrite])
+            .unwrap();
 
         // Only MessagesWrite is blocked. Everything else still passes.
         assert!(!state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
@@ -4163,7 +4421,9 @@ mod tests {
         assert!(state.member_has_capability("did:dht:alice", &custom));
 
         // Suspend the custom capability.
-        state.suspend_capabilities("did:dht:alice", [custom.clone()]);
+        state
+            .suspend_capabilities("did:dht:alice", [custom.clone()])
+            .unwrap();
 
         // The custom capability is blocked; standard ones remain passable.
         assert!(!state.member_has_capability("did:dht:alice", &custom));
@@ -4205,10 +4465,12 @@ mod tests {
             )
             .unwrap();
 
-        state.suspend_capabilities(
-            "did:dht:alice",
-            [Capability::GovernanceVote, custom.clone()],
-        );
+        state
+            .suspend_capabilities(
+                "did:dht:alice",
+                [Capability::GovernanceVote, custom.clone()],
+            )
+            .unwrap();
 
         // Both suspended capabilities are blocked.
         assert!(!state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
@@ -4242,7 +4504,9 @@ mod tests {
             &scp_clock::SystemClock,
         )
         .unwrap();
-        state.suspend_capabilities("did:dht:alice", [Capability::MessagesWrite]);
+        state
+            .suspend_capabilities("did:dht:alice", [Capability::MessagesWrite])
+            .unwrap();
         assert!(!state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
 
         state.restore_capabilities("did:dht:alice", &[Capability::MessagesWrite]);
@@ -5519,7 +5783,7 @@ mod tests {
                 .collect(),
             ..ContextParams::default()
         };
-        let decoded = ContextRoleState::from_record(record, &params).expect("rebuild");
+        let decoded = ContextRoleState::from_record(record, "ctx-1", 0, &params).expect("rebuild");
 
         assert_eq!(state, decoded);
     }
@@ -5849,7 +6113,7 @@ mod tests {
         assert!(!pre_caps.is_empty(), "alice has role-granted capabilities");
 
         // Apply the consequence.
-        state.suspend_all("did:dht:alice");
+        state.suspend_all("did:dht:alice").unwrap();
 
         // Membership set: UNCHANGED. A consequence does not destroy
         // membership.
@@ -5914,7 +6178,7 @@ mod tests {
 
         // Apply the consequence against the creator (standing in for a
         // policy-violating participant).
-        state.suspend_all("did:dht:creator");
+        state.suspend_all("did:dht:creator").unwrap();
 
         // Governance participation is blocked.
         assert!(
@@ -5963,9 +6227,11 @@ mod tests {
             .unwrap();
         // Suspend a capability the role grants, so a dangling suspension is
         // possible if removal does not clear it.
-        state.suspend_capabilities("did:dht:alice", [Capability::MessagesWrite]);
+        state
+            .suspend_capabilities("did:dht:alice", [Capability::MessagesWrite])
+            .unwrap();
         state.add_signer("did:dht:alice").unwrap();
-        state.suspend_all("did:dht:alice");
+        state.suspend_all("did:dht:alice").unwrap();
 
         // Preconditions: present in all four per-identity maps and the set.
         assert!(state.members.contains("did:dht:alice"));
@@ -6040,7 +6306,9 @@ mod tests {
         state
             .system_assign_role("did:dht:alice", "member", &scp_clock::SystemClock)
             .unwrap();
-        state.suspend_capabilities("did:dht:alice", [Capability::MessagesWrite]);
+        state
+            .suspend_capabilities("did:dht:alice", [Capability::MessagesWrite])
+            .unwrap();
         assert!(
             !state.member_has_capability("did:dht:alice", &Capability::MessagesWrite),
             "suspension denies the capability during the first tenure"
@@ -6617,7 +6885,9 @@ mod tests {
     #[test]
     fn suspended_out_of_ceiling_stays_denied() {
         let mut state = state_with_member();
-        state.suspend_capabilities("did:dht:alice", [Capability::MessagesWrite]);
+        state
+            .suspend_capabilities("did:dht:alice", [Capability::MessagesWrite])
+            .unwrap();
         assert!(!state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
         state
             .set_ceiling(ceiling_without(&state, &[Capability::MessagesWrite]))
@@ -6662,7 +6932,7 @@ mod tests {
         state
             .set_ceiling(ceiling_without(&state, &[Capability::MessagesWrite]))
             .unwrap();
-        state.suspend_all("did:dht:alice");
+        state.suspend_all("did:dht:alice").unwrap();
         assert!(state.is_blocked("did:dht:alice"));
 
         state.set_ceiling(full).unwrap();
@@ -6688,7 +6958,7 @@ mod tests {
         assert!(!state.restores_anything("did:dht:alice", &[Capability::MessagesRead]));
 
         // A new block replaces the restorations of the earlier one.
-        state.suspend_all("did:dht:alice");
+        state.suspend_all("did:dht:alice").unwrap();
         assert!(state.effective_capabilities("did:dht:alice").is_empty());
     }
 
@@ -6700,7 +6970,7 @@ mod tests {
         state
             .set_ceiling(ceiling_without(&state, &[Capability::MessagesWrite]))
             .unwrap();
-        state.suspend_all("did:dht:alice");
+        state.suspend_all("did:dht:alice").unwrap();
         state.set_ceiling(full).unwrap();
         assert!(!state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
         assert!(state.effective_capabilities("did:dht:alice").is_empty());
@@ -6784,7 +7054,110 @@ mod tests {
         let mut value = serde_json::to_value(state.to_record()).unwrap();
         corrupt(&mut value);
         let record: RoleStateRecord = serde_json::from_value(value).map_err(|e| e.to_string())?;
-        ContextRoleState::from_record(record, params).map_err(|e| format!("{e:?}"))
+        ContextRoleState::from_record(record, &state.context_id, stored_threshold(params), params)
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// The threshold a context of `params` stores: the `Threshold` model's,
+    /// and zero under every other model.
+    fn stored_threshold(params: &ContextParams) -> u32 {
+        match &params.governance {
+            GovernanceModel::Threshold { threshold, .. } => *threshold,
+            _ => 0,
+        }
+    }
+
+    /// A record of another context, and a record whose ceiling breaks the
+    /// ceiling-entry grammar (spec §5.3.1.1), are refused. The ceiling is
+    /// built through `CapabilityCeiling::new`, which does not validate, as an
+    /// in-memory export or snapshot can carry it without crossing the
+    /// validating `Deserialize`.
+    #[test]
+    fn from_record_refuses_another_context_and_a_malformed_ceiling() {
+        let (state, params) = genesis_state(CeilingPolicy::Governed);
+        let threshold = stored_threshold(&params);
+        let err = ContextRoleState::from_record(state.to_record(), "ctx-other", threshold, &params)
+            .unwrap_err();
+        assert!(
+            matches!(err, RoleStateError::ContextIdMismatch { ref snapshot, .. } if snapshot == "ctx-other"),
+            "{err:?}"
+        );
+        let mut record = state.to_record();
+        record.ceiling = CapabilityCeiling::new([
+            Capability::MessagesRead,
+            Capability::Custom("outlet:call:*".to_owned()),
+        ]);
+        let err = ContextRoleState::from_record(record, &state.context_id, threshold, &params)
+            .unwrap_err();
+        assert!(
+            matches!(err, RoleStateError::CeilingMalformed(_)),
+            "{err:?}"
+        );
+        assert!(
+            ContextRoleState::from_record(state.to_record(), &state.context_id, threshold, &params)
+                .is_ok(),
+            "the control record rebuilds"
+        );
+    }
+
+    /// Creation refuses a repeated signer and more than 64 signers, as a
+    /// restore of such a record would (ADR-031 §6).
+    #[test]
+    fn genesis_refuses_a_repeated_signer_and_65_signers() {
+        let repeated = threshold_params(
+            test_ceiling().iter().cloned().collect(),
+            &["did:dht:alice", "did:dht:alice"],
+            CeilingPolicy::Governed,
+            vec![],
+        );
+        let mut repeated = repeated;
+        if let GovernanceModel::Threshold { threshold, .. } = &mut repeated.governance {
+            *threshold = 2;
+        }
+        let err = ContextRoleState::from_genesis(
+            "ctx-dup",
+            "did:dht:creator",
+            &repeated,
+            &scp_clock::SystemClock,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RoleError::Context(crate::context::ContextError::RoleStateRejected(
+                    RoleStateError::DuplicateSigner { .. }
+                ))
+            ),
+            "{err:?}"
+        );
+        let many: Vec<String> = (0..=MAX_SIGNERS).map(|i| format!("did:dht:s{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let too_many = threshold_params(
+            test_ceiling().iter().cloned().collect(),
+            &many,
+            CeilingPolicy::Governed,
+            vec![],
+        );
+        assert!(matches!(
+            ContextRoleState::check_genesis_signers(&too_many.governance),
+            Err(RoleStateError::SignerCountOutOfRange { count }) if count == MAX_SIGNERS + 1
+        ));
+        assert!(
+            ContextRoleState::from_genesis(
+                "ctx-many",
+                "did:dht:creator",
+                &too_many,
+                &scp_clock::SystemClock
+            )
+            .is_err()
+        );
+        let at_limit = threshold_params(
+            test_ceiling().iter().cloned().collect(),
+            &many[..MAX_SIGNERS],
+            CeilingPolicy::Governed,
+            vec![],
+        );
+        assert!(ContextRoleState::check_genesis_signers(&at_limit.governance).is_ok());
     }
 
     /// The genesis custom role is a definition after creation and after a
@@ -6800,7 +7173,13 @@ mod tests {
         let bytes = rmp_serde::to_vec_named(&state.to_record()).unwrap();
         let record: RoleStateRecord = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(
-            ContextRoleState::from_record(record, &params).unwrap(),
+            ContextRoleState::from_record(
+                record,
+                &state.context_id,
+                stored_threshold(&params),
+                &params
+            )
+            .unwrap(),
             state
         );
     }
@@ -6922,7 +7301,6 @@ mod tests {
     #[derive(Debug, Clone)]
     enum Op {
         Admit(usize),
-        PartsMembers(usize, bool),
         SystemAssign(usize, usize),
         Assign(usize, usize, usize),
         AddSigner(usize),
@@ -6945,7 +7323,6 @@ mod tests {
         let caps = proptest::collection::vec(0..universe().len(), 0..4);
         prop_oneof![
             did.clone().prop_map(Op::Admit),
-            (did.clone(), any::<bool>()).prop_map(|(m, add)| Op::PartsMembers(m, add)),
             (did.clone(), role.clone()).prop_map(|(m, r)| Op::SystemAssign(m, r)),
             (did.clone(), did.clone(), role).prop_map(|(a, m, r)| Op::Assign(a, m, r)),
             did.clone().prop_map(Op::AddSigner),
@@ -7082,18 +7459,8 @@ mod tests {
         let clock = scp_clock::SystemClock;
         match op {
             Op::Admit(m) => {
-                state.members.insert(DIDS[*m].to_owned());
+                state.insert_member_for_test(DIDS[*m]);
                 model.members.insert(DIDS[*m].to_owned());
-            }
-            Op::PartsMembers(m, add) => {
-                let parts = state.class_c_parts();
-                if *add {
-                    parts.members.insert(DIDS[*m].to_owned());
-                    model.members.insert(DIDS[*m].to_owned());
-                } else {
-                    parts.members.remove(DIDS[*m]);
-                    model.members.remove(DIDS[*m]);
-                }
             }
             Op::SystemAssign(m, r) => {
                 let ok = state
@@ -7133,22 +7500,31 @@ mod tests {
             }
             Op::Suspend(m, caps) => {
                 let caps = pick(caps);
-                state.suspend_capabilities(DIDS[*m], caps.iter().cloned());
-                model.suspend(DIDS[*m], caps);
+                let ok = state
+                    .suspend_capabilities(DIDS[*m], caps.iter().cloned())
+                    .is_ok();
+                assert_eq!(ok, model.members.contains(DIDS[*m]), "{op:?}");
+                if ok {
+                    model.suspend(DIDS[*m], caps);
+                }
             }
             Op::PartsSuspend(m, caps) => {
                 let caps = pick(caps);
-                state
+                let ok = state
                     .class_c_parts()
-                    .suspended_capabilities
-                    .entry(DIDS[*m].to_owned())
-                    .or_default()
-                    .extend(caps.iter().cloned());
-                model.suspend(DIDS[*m], caps);
+                    .suspend(DIDS[*m], caps.iter().cloned())
+                    .is_ok();
+                assert_eq!(ok, model.members.contains(DIDS[*m]), "{op:?}");
+                if ok {
+                    model.suspend(DIDS[*m], caps);
+                }
             }
             Op::SuspendAll(m) => {
-                state.suspend_all(DIDS[*m]);
-                model.blocked.insert(DIDS[*m].to_owned(), HashSet::new());
+                let ok = state.suspend_all(DIDS[*m]).is_ok();
+                assert_eq!(ok, model.members.contains(DIDS[*m]), "{op:?}");
+                if ok {
+                    model.blocked.insert(DIDS[*m].to_owned(), HashSet::new());
+                }
             }
             Op::Restore(m, caps) => {
                 let caps = pick(caps);
@@ -7186,7 +7562,13 @@ mod tests {
                 let rebuilt = serde_json::from_value::<RoleStateRecord>(value)
                     .map_err(|e| e.to_string())
                     .and_then(|r| {
-                        ContextRoleState::from_record(r, params).map_err(|e| e.to_string())
+                        ContextRoleState::from_record(
+                            r,
+                            &state.context_id,
+                            stored_threshold(params),
+                            params,
+                        )
+                        .map_err(|e| e.to_string())
                     });
                 assert!(rebuilt.is_err(), "{op:?} was accepted");
             }
@@ -7198,7 +7580,12 @@ mod tests {
                     let bytes = rmp_serde::to_vec_named(&state.to_record()).unwrap();
                     rmp_serde::from_slice::<RoleStateRecord>(&bytes).unwrap()
                 };
-                match ContextRoleState::from_record(record, params) {
+                match ContextRoleState::from_record(
+                    record,
+                    &state.context_id,
+                    stored_threshold(params),
+                    params,
+                ) {
                     Ok(rebuilt) => {
                         assert!(model.record_rebuilds(), "{op:?} accepted a broken record");
                         assert_eq!(&rebuilt, state);
@@ -7300,6 +7687,22 @@ mod tests {
                     .map(|r| (r.name.clone(), r.capabilities.clone()))
                     .collect();
                 proptest::prop_assert_eq!(&roles_now, &roles_at_start);
+                // No accepted operation leaves a record that a restore
+                // refuses: the record rebuilds to this state (spec 05
+                // §5.3.2 step 8).
+                let rebuilt = ContextRoleState::from_record(
+                    state.to_record(),
+                    &state.context_id,
+                    stored_threshold(&params),
+                    &params,
+                );
+                proptest::prop_assert_eq!(
+                    rebuilt.as_ref().ok(),
+                    Some(&state),
+                    "after {:?}: {:?}",
+                    op,
+                    rebuilt.as_ref().err()
+                );
             }
         }
     }

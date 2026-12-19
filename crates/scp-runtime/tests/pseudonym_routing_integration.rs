@@ -201,8 +201,10 @@ fn encrypted_params() -> ContextParams {
     ContextParams {
         ceiling: ceiling(),
         governance: GovernanceModel::Threshold {
-            threshold: 2,
-            signers: vec![alice(), bob()],
+            // Alice alone signs, so her AddMember proposal executes at once:
+            // a signer votes only once it is a member (ADR-031 §6).
+            threshold: 1,
+            signers: vec![alice()],
         },
         ..ContextParams::default()
     }
@@ -226,7 +228,6 @@ async fn encrypted_send_fans_out_to_peer_registry_not_shared_rid() {
 
     // Add Bob via threshold governance so the context is multi-member.
     let sk_alice = signing_key_for_did(&alice());
-    let sk_bob = signing_key_for_did(&bob());
     let (prop, _, _) = manager
         .propose_governance_action(
             ctx_id,
@@ -239,16 +240,11 @@ async fn encrypted_send_fans_out_to_peer_registry_not_shared_rid() {
         )
         .await
         .unwrap();
-    manager
-        .vote_on_proposal(
-            ctx_id,
-            &prop.proposal_id,
-            &bob(),
-            true,
-            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_bob.clone()),
-        )
-        .await
-        .unwrap();
+    assert_eq!(
+        prop.status,
+        scp_protocol::context::governance::ProposalStatus::Approved,
+        "Alice alone signs, so the AddMember executes"
+    );
 
     // Seed Bob's pseudonym (production: Bob announces it). Use a non-reserved
     // routing ID so the send has a real fan-out target.
@@ -306,7 +302,6 @@ async fn multi_member_empty_registry_send_errors_and_rolls_back() {
         .unwrap();
 
     let sk_alice = signing_key_for_did(&alice());
-    let sk_bob = signing_key_for_did(&bob());
     let (prop, _, _) = manager
         .propose_governance_action(
             ctx_id,
@@ -319,16 +314,11 @@ async fn multi_member_empty_registry_send_errors_and_rolls_back() {
         )
         .await
         .unwrap();
-    manager
-        .vote_on_proposal(
-            ctx_id,
-            &prop.proposal_id,
-            &bob(),
-            true,
-            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_bob.clone()),
-        )
-        .await
-        .unwrap();
+    assert_eq!(
+        prop.status,
+        scp_protocol::context::governance::ProposalStatus::Approved,
+        "Alice alone signs, so the AddMember executes"
+    );
 
     let handle = ContextHandle::new(ctx_id.to_owned(), encrypted_params());
     // No pseudonyms seeded → the registry is empty.
@@ -441,7 +431,6 @@ async fn lone_member_encrypted_send_is_noop_no_charge_no_event() {
     // pseudonym, the next send succeeds and DOES fan out + emit MessageSent —
     // proving the earlier no-op neither burned the sequence slot nor wedged the
     // sender.
-    let sk_bob = signing_key_for_did(&bob());
     let (prop, _, _) = manager
         .propose_governance_action(
             ctx_id,
@@ -454,16 +443,11 @@ async fn lone_member_encrypted_send_is_noop_no_charge_no_event() {
         )
         .await
         .unwrap();
-    manager
-        .vote_on_proposal(
-            ctx_id,
-            &prop.proposal_id,
-            &bob(),
-            true,
-            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_bob.clone()),
-        )
-        .await
-        .unwrap();
+    assert_eq!(
+        prop.status,
+        scp_protocol::context::governance::ProposalStatus::Approved,
+        "Alice alone signs, so the AddMember executes"
+    );
     manager
         .seed_peer_pseudonym(ctx_id, bob(), [0x66u8; 32])
         .await

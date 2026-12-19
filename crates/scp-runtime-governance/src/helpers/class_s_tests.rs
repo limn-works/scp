@@ -279,6 +279,74 @@ async fn awaiting_joiner_takes_the_list_governance_sets() {
     }
 }
 
+/// A suspension of a DID in the membership but not in the role state (a
+/// broadcast subscriber) is refused with `MemberNotFound` before any write, so
+/// no suspension is stored that a restore refuses (spec 05 §5.3.2 step 8). A
+/// role-state member's suspension applies.
+#[tokio::test]
+async fn suspending_a_membership_only_did_is_refused() {
+    use scp_protocol::context::roles::{Capability, CapabilityCeiling};
+
+    let deps = build_deps(Box::new(OkPersistence)).await;
+    let ctx_id = ctx_hex(0xC5);
+    let outsider = DID("did:example:membership-only".to_owned());
+    let member = DID("did:example:role-member".to_owned());
+    let mut state = fresh_state(0xC5);
+    state.handle = scp_runtime_core::context::ContextHandle::new(
+        ctx_id.clone(),
+        scp_protocol::context::params::ContextParams::default(),
+    );
+    state
+        .handle
+        .transition_to(&scp_protocol::context::ContextState::Active)
+        .expect("transition to Active");
+    for did in [&outsider, &member] {
+        state
+            .membership
+            .add_member(did.clone(), "member".to_owned(), Vec::new());
+    }
+    state
+        .role_state
+        .set_ceiling(CapabilityCeiling::new([
+            Capability::MemberBan,
+            Capability::MessagesRead,
+        ]))
+        .expect("well-formed ceiling");
+    state.role_state.insert_member_for_test(member.as_ref());
+    let mut cell = ClassSCell::new_for_test(state);
+
+    let refused = crate::helpers::execute_suspend_member(
+        &mut cell,
+        &deps,
+        &ctx_id,
+        &outsider,
+        &[Capability::MessagesRead],
+        ceiling_commit_meta(),
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(ContextError::MemberNotFound(d)) if d == outsider.as_ref()),
+        "{refused:?}"
+    );
+    assert!(cell.role_state.suspended_for(outsider.as_ref()).is_none());
+
+    crate::helpers::execute_suspend_member(
+        &mut cell,
+        &deps,
+        &ctx_id,
+        &member,
+        &[Capability::MessagesRead],
+        ceiling_commit_meta(),
+    )
+    .await
+    .expect("a role-state member's suspension applies");
+    assert!(
+        cell.role_state
+            .suspended_for(member.as_ref())
+            .is_some_and(|s| s.contains(&Capability::MessagesRead))
+    );
+}
+
 #[tokio::test]
 async fn execute_modify_ceiling_rejects_malformed_proposal_at_propose_time() {
     use scp_protocol::context::roles::Capability;
