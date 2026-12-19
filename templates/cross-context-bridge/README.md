@@ -2,13 +2,20 @@
 
 A Rust template demonstrating cross-context tool interfaces (spec section 6.2). Two isolated SCP contexts exchange structured data through a governed bridge: Context A exposes a tool, Context B consumes it, and every interaction is mediated by both contexts' governance, rate-limited, and recorded in both event logs.
 
-## Known gaps
+## What it does today
 
-The template demonstrates the protocol's checks and does not run the way a production bridge runs. Three gaps remain, and each waits on identity creation reaching production. No build can create an identity today: creation fails closed with `SCP-IDENT-1100` (`03-identity.md` §3.10.10), so the template cannot hold the operator identity a production bridge needs.
+The bridge operator is a participant in both contexts, so the bridge first obtains the operator's identity through `create_operator_identity`. No build can create an identity today: creation needs a pre-rotation custody on a substrate that satisfies `09-security-model.md` §9.7.4.1 item 3a, and none ships. `create_operator_identity` is therefore a stub that fails closed with `IdentityError::NoIndependentSubstrate`, code `SCP-IDENT-1100` (`03-identity.md` §3.10.10); story SCP-311 ships the custody it waits on. The binary prints the error and exits 1 before any protocol step runs:
 
-1. **Invented operator identifier.** The operator is the string `did:dht:z6MkBridgeOperator`. No key derives it, and no DID document exists for it.
-2. **Unsigned outlet registrations.** Each `OutletRegistration` carries `signature: Vec::new()`, `registered_at: 0` and a constant `implementation_hash`. A production registration carries the operator's signature under the `SCP-OUTLET-REGISTRATION-V3:` domain (`05-contexts.md` §5.4.1, `09-security-model.md` §9.7.1).
-3. **Direct protocol calls.** The template calls the protocol functions `register_outlet`, `expose_outlet`, `create_interface_offer`, `accept_outlet_interface` and `invoke_cross_context` itself, on hand-built `ContextHandle` and `ContextState` values. A production bridge runs each step through a `Supervisor`; a cross-context call goes through `Supervisor::start_cross_context_outlet_invocation_saga`, which needs a loaded identity.
+```text
+error: SCP-IDENT-1100: no substrate satisfies the independent-residence requirement for next-set keys (security model 9.7.4.1 item 3a), so identity creation fails closed
+```
+
+`tests/no_identity.rs` checks that exit. `run_bridge` holds the steps below and takes the operator identity as a parameter; its unit test runs them as an identity built in the test.
+
+Below the identity step, the operator DID comes from the identity, `registered_at` is the current time, and `implementation_hash` is SHA-256 of `src/translator.rs`, the executor's source (`05-contexts.md` §5.4 lets the operator choose the artifact the hash covers). Two things still wait on story SCP-342, which registers an outlet at every member by Commit, and each carries a `// Stub — see SCP-342` marker:
+
+1. **The registration signature.** Each `OutletRegistration` carries `signature: Vec::new()`. The operator signs under `SCP-OUTLET-REGISTRATION-V3:` (`05-contexts.md` §5.4.1) when the registration is sent beside its Commit.
+2. **Hand-built contexts.** The template builds its `ContextHandle` and `ContextRoleState` values itself and calls `register_outlet`, `expose_outlet`, `create_interface_offer`, `accept_outlet_interface` and `invoke_cross_context` directly. A production bridge creates its contexts with `Supervisor::create_context`, and the interface and the call then run as governance actions and `Supervisor::start_cross_context_outlet_invocation_saga` on an outlet every member holds, which needs the SCP-342 registration first.
 
 ## How cross-context communication works
 
@@ -42,15 +49,19 @@ The bridge can be torn down unilaterally by either context using `revoke_outlet_
 
 ## Running
 
+Clone the SCP repository; this template uses path dependencies. It commits no `Cargo.lock`, so copy the repository's lockfile in first; the build then uses the dependency versions the workspace pins, as CI does. A copy outside the repository resolves its own dependency versions.
+
 ```sh
+cp ../../Cargo.lock .
 cargo run
+cargo test
 ```
 
 ## Customizing
 
 ### Change the tool
 
-Replace the `OutletRegistration` in step 3 with your own outlet schema and the executor closure in step 8 with your implementation. The schema must have at least two distinct fields in input or output (schema specificity floor, section 9.2.1).
+Replace the `OutletRegistration` in `translator_registration` with your own outlet schema and `src/translator.rs` with your implementation. The schema must have at least two distinct fields in input or output (schema specificity floor, section 9.2.1).
 
 ### Restrict callers
 
