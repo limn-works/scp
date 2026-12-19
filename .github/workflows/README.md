@@ -62,7 +62,7 @@ DocC generates documentation from a resolved Swift package. The `SCP` package de
 
 The `swift-xcframework` job in `build-matrix.yml` already performs this full cross-compilation. DocC runs as a post-step after the XCFramework is built, when SPM can resolve successfully. Running DocC standalone in `docs.yml` would require duplicating the entire Rust cross-compilation pipeline.
 
-The `docs-swift` artifact name is the same regardless of which workflow produces it. The `publish-docs` job in `docs.yml` downloads by pattern (`docs-*`), so Swift docs are included when both workflows run on the same release tag. On PRs, Swift docs are simply absent (tolerated via `if-no-files-found: ignore`).
+The `swift-xcframework` job uploads the DocC output as the `docs-swift` artifact, one `swift-docs.tar.gz` archive, because DocC writes file names containing `:`, which upload-artifact refuses. Nothing consumes that artifact: the `publish-docs` job in `docs.yml` downloads `docs-*` from its own run only, and `build-matrix.yml` is a different run, so the published site carries no Swift docs.
 
 ### Runner pinning
 
@@ -76,7 +76,7 @@ The `publish-docs` job in `docs.yml` runs only on release tags (`scp-core@*`). I
 2. Generates an index page linking to each language's docs
 3. Deploys to GitHub Pages
 
-Swift docs (`docs-swift`) come from `build-matrix.yml` running on the same tag. Because `publish-docs` downloads by artifact name pattern, cross-workflow artifacts from the same commit are collected automatically.
+It publishes no Swift docs: `docs-swift` is uploaded by a `build-matrix.yml` run, and `actions/download-artifact` without a `run-id` reads only the current run's artifacts.
 
 ### Local generation
 
