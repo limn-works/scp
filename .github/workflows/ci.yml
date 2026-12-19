@@ -3306,7 +3306,10 @@ jobs:
       RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # The gate and its suite run `cargo clippy` on every standalone crate.
       - uses: ./.github/actions/rust-toolchain
+        with:
+          components: clippy
       - uses: ./.github/actions/cargo-fetch
       - name: Self-test the standalone-crate gate
         run: bash scripts/tests/standalone-crates/run-tests.sh
