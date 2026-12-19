@@ -3741,9 +3741,9 @@ def emit_participation_seed() -> None:
 
 
 # ---------------------------------------------------------------------------
-# §25.23 Vectors 80-82: key positions, the re-seat request and answer, and the
-# answer's seal (`09-security-model.md` §9.7.1, §9.10.12, §9.18;
-# `05-contexts.md` §5.13.3 "Key positions", §5.12.3.4, §5.12.3.5;
+# §25.23 Vector 80: key positions, `KeyHistoryAdvance` bodies and
+# `KeyPositionRecorded` (`09-security-model.md` §9.7.1, §9.10.12;
+# `05-contexts.md` §5.13.3 "Key positions";
 # `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6).
 #
 # The two branch events of the Contested position are §25.29's Vector 53
@@ -3752,9 +3752,6 @@ def emit_participation_seed() -> None:
 # ---------------------------------------------------------------------------
 
 KEY_EVENT_FRAME_VERSION = 0x02
-RESEAT_CONTEXT_ID = "context-alpha"
-RESEAT_REQUEST_DOMAIN = "SCP-RESEAT-REQUEST-V1:"
-RESEAT_GROUPINFO_DOMAIN = "SCP-RESEAT-GROUPINFO-V1:"
 KEY_POSITION_NAMES = ("contested", "linear", "unheld", "displaced")
 
 
@@ -3861,67 +3858,8 @@ def fixture_digest(label: str) -> bytes:
     return sha256(f"SCP test vector {label}".encode())
 
 
-def fixture_bytes(label: str, length: int) -> bytes:
-    out = b""
-    counter = 0
-    while len(out) < length:
-        out += sha256(f"SCP test vector {label} {counter}".encode())
-        counter += 1
-    return out[:length]
-
-
-def mp_header(item: bytes) -> bytes:
-    """The MessagePack header of one encoded item: a fixint or nil is its own
-    header; a fixstr has one byte; str8 and bin8 two; bin16 three; a uint8 one."""
-    first = item[0]
-    if first < 0x80 or first == 0xC0:
-        return item[:1]
-    if 0xA0 <= first <= 0xBF or first == 0xCC:
-        return item[:1]
-    if first in (0xD9, 0xC4):
-        return item[:2]
-    if first in (0xDA, 0xC5):
-        return item[:3]
-    raise AssertionError(f"no header rule for 0x{first:02x}")
-
-
-def hpke_seal_base(
-    recipient: KeyPair, ephemeral: KeyPair, info: bytes, aad: bytes, plaintext: bytes
-) -> dict[str, bytes]:
-    """RFC 9180 single-shot Seal in mode base under DHKEM(P-256, HKDF-SHA256),
-    HKDF-SHA256 and AES-128-GCM, the suite §5.12.3.1 seals an `InvitationBundle`
-    under (§9.5). The ephemeral key is a fixture, so the bytes are reproducible."""
-    enc = ephemeral.uncompressed
-    dh = ecdh_p256(ephemeral.d, recipient.point)
-    assert dh == ecdh_p256(recipient.d, ephemeral.point)
-    eae_prk = hpke_labeled_extract(HPKE_SUITE_KEM, b"", b"eae_prk", dh)
-    shared_secret = hpke_labeled_expand(
-        HPKE_SUITE_KEM, eae_prk, b"shared_secret", enc + recipient.uncompressed, 32
-    )
-    psk_id_hash = hpke_labeled_extract(HPKE_SUITE, b"", b"psk_id_hash", b"")
-    info_hash = hpke_labeled_extract(HPKE_SUITE, b"", b"info_hash", info)
-    context = b"\x00" + psk_id_hash + info_hash
-    secret = hpke_labeled_extract(HPKE_SUITE, shared_secret, b"secret", b"")
-    key = hpke_labeled_expand(HPKE_SUITE, secret, b"key", context, 16)
-    base_nonce = hpke_labeled_expand(HPKE_SUITE, secret, b"base_nonce", context, 12)
-    return {
-        "enc": enc,
-        "shared_secret": shared_secret,
-        "key": key,
-        "base_nonce": base_nonce,
-        "ciphertext": aes128_gcm_encrypt(key, base_nonce, plaintext, aad),
-    }
-
-
-def reseat_seal_label(label: str, context_id: str, request_digest: bytes) -> bytes:
-    """`09-security-model.md` §9.18's HPKE rows for the re-seat seals:
-    label || BE32(len(context_id)) || context_id || request_digest."""
-    assert len(request_digest) == 32
-    return label.encode() + var_field(context_id) + request_digest
-
-
-def emit_key_positions_and_reseat() -> None:
-    section("§25.23 Vectors 80-82 key positions, re-seat request and answer, seals")
+def emit_key_positions() -> None:
+    section("§25.23 Vector 80 key positions, KeyHistoryAdvance bodies, KeyPositionRecorded")
     identifier = INCEPTION_IDENTIFIER
     identifier_text = scp_text_form(identifier)
     fork_point = INCEPTION_DIGEST
@@ -4069,147 +4007,6 @@ def emit_key_positions_and_reseat() -> None:
         "vector_80.key_positions_hash_resolved",
         key_positions_hash(3, [resolved, linear, unheld, displaced]),
     )
-
-    # --- Vector 82: the re-seat request, signed by Vector 41's #active key. ---
-    request_nonce = fixture_digest("re-seat request nonce")[:16]
-    anchor_digest = fixture_digest("re-seat anchor")
-    head_digest = fixture_digest("re-seat head")
-    key_package = fixture_bytes("re-seat key package", 96)
-    key_package_hash = sha256(key_package)
-    assert len(RESEAT_REQUEST_DOMAIN) == 22
-    request_preimage = canonical_preimage(
-        RESEAT_REQUEST_DOMAIN,
-        var_field(RESEAT_CONTEXT_ID),
-        var_field(identifier_text),
-        fixed_field(request_nonce),
-        u64(11),
-        fixed_field(anchor_digest),
-        u64(12),
-        fixed_field(head_digest),
-        fixed_field(key_package_hash),
-    )
-    request_digest = sha256(request_preimage)
-    request_signature = sign_group(REF_KEY_2, request_digest, "vector_82")
-    request_items = [
-        mp_str(RESEAT_CONTEXT_ID),
-        mp_str(identifier_text),
-        mp_bin(request_nonce),
-        mp_uint(11),
-        mp_bin(anchor_digest),
-        mp_uint(12),
-        mp_bin(head_digest),
-        mp_bin(key_package),
-        mp_bin(request_signature),
-    ]
-    request = mp_array(request_items)
-    assert request[0] == 0x99
-    emit("vector_82.context_id", RESEAT_CONTEXT_ID)
-    emit("vector_82.identifier", identifier_text)
-    emit_hex("vector_82.request_nonce", request_nonce)
-    emit_hex("vector_82.anchor_digest", anchor_digest)
-    emit_hex("vector_82.head_digest", head_digest)
-    emit_hex("vector_82.key_package", key_package)
-    emit_hex("vector_82.key_package_hash", key_package_hash)
-    emit("vector_82.preimage_len", len(request_preimage))
-    emit_hex("vector_82.preimage", request_preimage)
-    emit_hex("vector_82.request_digest", request_digest)
-    emit_hex("vector_82.signature", request_signature)
-    emit(
-        "vector_82.item_headers",
-        " ".join(hexs(mp_header(item)) for item in request_items),
-    )
-    emit("vector_82.request_len", len(request))
-    emit_hex("vector_82.request", request)
-    ten_items = b"\x9a" + request[1:] + mp_uint(41)
-    emit("vector_82.rejected_ten_items_len", len(ten_items))
-    emit_hex("vector_82.rejected_ten_items_tail", ten_items[-(2 + 64 + 1) :])
-    long_signature = mp_bin(request_signature + b"\x00")
-    emit_hex("vector_82.rejected_65_byte_signature_item", long_signature)
-    emit_hex("vector_82.info", b"scp-reseat-request-v1" + var_field(RESEAT_CONTEXT_ID))
-    emit_hex(
-        "vector_82.aad", b"scp-reseat-request-aad-v1" + var_field(RESEAT_CONTEXT_ID)
-    )
-
-    # --- Vector 81: the re-seat answer, published by carol for epoch 7. ---
-    group_info = fixture_bytes("re-seat group info", 300)
-    wrap_key = fixture_digest("re-seat wrap key")[:16]
-    key_material = jcs(
-        {
-            "context_metadata_key": fixture_digest("re-seat metadata key").hex(),
-            "sender_key_seed": None,
-        }
-    )
-    context_params = jcs(
-        {"governance": "SingleAdmin", "mode": "Encrypted", "ttl": None}
-    )
-    reordered_params = b'{"mode":"Encrypted","governance":"SingleAdmin","ttl":null}'
-    assert json.loads(reordered_params) == json.loads(context_params)
-    assert reordered_params != context_params
-    publisher = ID_CAROL
-    assert len(RESEAT_GROUPINFO_DOMAIN) == 24
-    answer_preimage = canonical_preimage(
-        RESEAT_GROUPINFO_DOMAIN,
-        var_field(RESEAT_CONTEXT_ID),
-        u64(7),
-        fixed_field(request_digest),
-        var_field(identifier_text),
-        fixed_field(sha256(group_info)),
-        fixed_field(sha256(wrap_key)),
-        fixed_field(sha256(key_material)),
-        fixed_field(sha256(context_params)),
-        var_field(publisher),
-    )
-    answer_digest = sha256(answer_preimage)
-    answer_signature = sign_group(REF_KEY_1, answer_digest, "vector_81")
-    answer_items = [
-        mp_str(RESEAT_CONTEXT_ID),
-        mp_uint(7),
-        mp_bin(request_digest),
-        mp_bin(group_info),
-        mp_bin(wrap_key),
-        mp_bin(key_material),
-        mp_bin(context_params),
-        mp_str(publisher),
-        mp_bin(answer_signature),
-    ]
-    answer = mp_array(answer_items)
-    emit_hex("vector_81.group_info", group_info)
-    emit_hex("vector_81.wrap_key", wrap_key)
-    emit("vector_81.key_material", key_material.decode())
-    emit("vector_81.context_params", context_params.decode())
-    emit("vector_81.context_params_rejected", reordered_params.decode())
-    emit("vector_81.publisher_did", publisher)
-    emit("vector_81.preimage_len", len(answer_preimage))
-    emit_hex("vector_81.preimage", answer_preimage)
-    emit_hex("vector_81.canonical_hash", answer_digest)
-    emit_hex("vector_81.signature", answer_signature)
-    emit(
-        "vector_81.item_headers",
-        " ".join(hexs(mp_header(item)) for item in answer_items),
-    )
-    emit("vector_81.answer_len", len(answer))
-    emit_hex("vector_81.answer_sha256", sha256(answer))
-
-    # --- The answer's seal, binding request_digest in info and aad.
-    # The recipient key is Vector 37's wrapping key; the ephemeral key is
-    # §25.2's tertiary key.
-    recipient = keypair_from_seed(
-        WRAPPING_KEY_SEED, TEST_VECTOR_KEY_LABEL, "wrapping key"
-    )
-    info = reseat_seal_label(
-        "scp-reseat-groupinfo-v1", RESEAT_CONTEXT_ID, request_digest
-    )
-    aad = reseat_seal_label(
-        "scp-reseat-groupinfo-aad-v1", RESEAT_CONTEXT_ID, request_digest
-    )
-    sealed = hpke_seal_base(recipient, REF_KEY_3, info, aad, answer)
-    emit_hex("vector_81.seal_groupinfo.info", info)
-    emit_hex("vector_81.seal_groupinfo.aad", aad)
-    emit_hex("vector_81.seal_groupinfo.shared_secret", sealed["shared_secret"])
-    emit_hex("vector_81.seal_groupinfo.key", sealed["key"])
-    emit_hex("vector_81.seal_groupinfo.base_nonce", sealed["base_nonce"])
-    emit("vector_81.seal_groupinfo.ciphertext_len", len(sealed["ciphertext"]))
-    emit_hex("vector_81.seal_groupinfo.ciphertext_sha256", sha256(sealed["ciphertext"]))
 
 
 # --- §25.34 Vector 83: the custody-reachability probe ---
@@ -4386,138 +4183,6 @@ def emit_device_attestation() -> None:
     emit("vector_88.root_der_length", len(root_der))
     emit_hex("vector_88.root_sha256", sha256(root_der))
 
-# --- §25.36 Vectors 92-95: the context operator binding, the context node
-# address, a chain entry and a receipt (`09-security-model.md` §9.5.2) ---
-
-CONTEXT_OPERATOR_SEPARATOR = "SCP-CONTEXT-OPERATOR-V1:"
-CONTEXT_NODE_ADDRESS_SEPARATOR = "SCP-CONTEXT-NODE-ADDRESS-V1:"
-CONTEXT_CHAIN_SEPARATOR = "SCP-CONTEXT-CHAIN-V1:"
-CONTEXT_RECEIPT_SEPARATOR = "SCP-CONTEXT-RECEIPT-V1:"
-# The context id is a string; the fixture is the lowercase hex of a stated
-# label's digest. The operator is Vector 41's identity and its key_state_head
-# is Vector 41's inception digest, so a reader verifies the binding under the
-# `#active` it reads from Vector 41's log at that position: §25.2's secondary
-# key. context_key is §25.2's tertiary key, which signs every address, entry
-# and receipt, and is not the operator's `#active`.
-CONTEXT_OPERATOR_CONTEXT_ID = sha256(b"scp-25-context-operator-context").hex()
-CONTEXT_OPERATOR_ACTIVE = REF_KEY_2
-CONTEXT_KEY = REF_KEY_3
-CONTEXT_DIRECT_URL = "wss://context-node.example.com/scp/v1"
-CONTEXT_BRIDGE_URL = "wss://bridge.example.com/scp/v1"
-CONTEXT_SUBMISSION = b"scp-25-context-submission"
-CONTEXT_POSITION = 7
-CONTEXT_PREVIOUS_HASH = sha256(b"scp-25-context-chain-entry-6")
-
-
-def node_address_bytes(url: str, bridge: tuple[bytes, bytes, bytes] | None) -> bytes:
-    """§9.5.2 NodeAddress: var(url) || var(body), where body is via ||
-    bridge_target || wrapping_key (97 bytes) or SHA-256(0x00) when absent."""
-    if bridge is None:
-        body = ABSENT_SENTINEL
-    else:
-        via, target, wrapping_key = bridge
-        assert len(via) == 32 and len(target) == 32 and len(wrapping_key) == 33
-        assert target != ABSENT_SENTINEL, "a present bridge_target is not the sentinel"
-        assert wrapping_key[0] in (2, 3), "wrapping_key is compressed"
-        assert url.startswith("wss://"), "a bridge needs a wss url"
-        body = via + target + wrapping_key
-        assert len(body) == 97, len(body)
-    return var_field(url) + var_field(body)
-
-
-def emit_context_operator() -> None:
-    section("§25.36 Vectors 92-95 context operator binding, node address, chain entry, receipt")
-
-    # Vector 92: the binding, by Vector 41's identity at its inception.
-    operator, operator_head = INCEPTION_IDENTIFIER, INCEPTION_DIGEST
-    assert len(operator) == 32 and len(operator_head) == 32, "Vector 41 runs first"
-    assert CONTEXT_KEY.compressed != CONTEXT_OPERATOR_ACTIVE.compressed
-    context_key = CONTEXT_KEY.compressed
-    fields = (
-        var_field(CONTEXT_OPERATOR_CONTEXT_ID)
-        + fixed_field(operator)
-        + fixed_field(context_key)
-        + fixed_field(operator_head)
-    )
-    preimage = canonical_preimage(CONTEXT_OPERATOR_SEPARATOR, fields)
-    assert len(preimage) == 24 + 4 + 64 + 32 + 33 + 32, len(preimage)
-    binding_hash = sha256(preimage)
-    signature = sign_group(CONTEXT_OPERATOR_ACTIVE, binding_hash, "vector_92")
-    wire = fields + signature
-    assert len(wire) == 165 + len(CONTEXT_OPERATOR_CONTEXT_ID), len(wire)
-    emit("vector_92.context_id", CONTEXT_OPERATOR_CONTEXT_ID)
-    emit_hex("vector_92.operator", operator)
-    emit_hex("vector_92.operator_active", CONTEXT_OPERATOR_ACTIVE.compressed)
-    emit_hex("vector_92.context_key", context_key)
-    emit_hex("vector_92.key_state_head", operator_head)
-    emit("vector_92.preimage_len", len(preimage))
-    emit_hex("vector_92.preimage", preimage)
-    emit_hex("vector_92.binding_hash", binding_hash)
-    emit_hex("vector_92.signature", signature)
-    emit("vector_92.bytes_len", len(wire))
-    emit_hex("vector_92.bytes", wire)
-
-    # Vector 93: a direct address at sequence 1 and a bridged one at 2.
-    bridge = (
-        node_id(REF_KEY_1.compressed),
-        service_record_bridge_target(INCEPTION_IDENTIFIER),
-        SERVICE_RECORD_WRAPPING_KEY.compressed,
-    )
-    for label, sequence, url, bridge_value in (
-        ("vector_93a", 1, CONTEXT_DIRECT_URL, None),
-        ("vector_93b", 2, CONTEXT_BRIDGE_URL, bridge),
-    ):
-        node = node_address_bytes(url, bridge_value)
-        preimage = canonical_preimage(
-            CONTEXT_NODE_ADDRESS_SEPARATOR,
-            fixed_field(binding_hash) + u64(sequence) + node,
-        )
-        digest = sha256(preimage)
-        signature = sign_group(CONTEXT_KEY, digest, label)
-        wire = binding_hash + u64(sequence) + node + signature
-        emit(f"{label}.sequence", sequence)
-        emit(f"{label}.url", url)
-        if bridge_value is not None:
-            emit_hex(f"{label}.via", bridge_value[0])
-            emit_hex(f"{label}.bridge_target", bridge_value[1])
-            emit_hex(f"{label}.wrapping_key", bridge_value[2])
-        emit(f"{label}.node_len", len(node))
-        emit_hex(f"{label}.node", node)
-        emit(f"{label}.preimage_len", len(preimage))
-        emit_hex(f"{label}.preimage", preimage)
-        emit_hex(f"{label}.digest", digest)
-        emit_hex(f"{label}.signature", signature)
-        emit(f"{label}.bytes_len", len(wire))
-        emit_hex(f"{label}.bytes", wire)
-
-    # Vectors 94 and 95: one submission's chain entry and receipt. They hash
-    # the same bytes, so item_hash equals submission_hash.
-    submission_hash = sha256(CONTEXT_SUBMISSION)
-    entry_preimage = canonical_preimage(
-        CONTEXT_CHAIN_SEPARATOR,
-        fixed_field(binding_hash)
-        + u64(CONTEXT_POSITION)
-        + fixed_field(submission_hash)
-        + fixed_field(CONTEXT_PREVIOUS_HASH),
-    )
-    assert len(entry_preimage) == 21 + 32 + 8 + 32 + 32, len(entry_preimage)
-    entry_digest = sha256(entry_preimage)
-    emit("vector_94.position", CONTEXT_POSITION)
-    emit_hex("vector_94.item_hash", submission_hash)
-    emit_hex("vector_94.previous_hash", CONTEXT_PREVIOUS_HASH)
-    emit_hex("vector_94.preimage", entry_preimage)
-    emit_hex("vector_94.digest", entry_digest)
-    emit_hex("vector_94.signature", sign_group(CONTEXT_KEY, entry_digest, "vector_94"))
-    receipt_preimage = canonical_preimage(
-        CONTEXT_RECEIPT_SEPARATOR,
-        fixed_field(binding_hash) + u64(CONTEXT_POSITION) + fixed_field(submission_hash),
-    )
-    assert len(receipt_preimage) == 23 + 32 + 8 + 32, len(receipt_preimage)
-    receipt_digest = sha256(receipt_preimage)
-    emit_hex("vector_95.preimage", receipt_preimage)
-    emit_hex("vector_95.digest", receipt_digest)
-    emit_hex("vector_95.signature", sign_group(CONTEXT_KEY, receipt_digest, "vector_95"))
-
 
 def main() -> int:
     self_test()
@@ -4553,10 +4218,9 @@ def main() -> int:
     emit_challenge_vectors()
     emit_participation_seed()
     emit_push_signing_bytes()
-    emit_key_positions_and_reseat()
+    emit_key_positions()
     emit_custody_probe()
     emit_device_attestation()
-    emit_context_operator()
     print("\n".join(_LINES))
     return 0
 
