@@ -67,7 +67,7 @@ async def main(path: str, case: str) -> None:
 asyncio.run(main(sys.argv[1], sys.argv[2]))
 """
 
-_ROOT = Path(__file__).resolve().parent.parent
+_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _run_child(parent: str, case: str) -> subprocess.CompletedProcess[bytes]:
