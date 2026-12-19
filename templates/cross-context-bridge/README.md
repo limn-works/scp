@@ -2,6 +2,14 @@
 
 A Rust template demonstrating cross-context tool interfaces (spec section 6.2). Two isolated SCP contexts exchange structured data through a governed bridge: Context A exposes a tool, Context B consumes it, and every interaction is mediated by both contexts' governance, rate-limited, and recorded in both event logs.
 
+## Known gaps
+
+The template demonstrates the protocol's checks and does not run the way a production bridge runs. Three gaps remain, and each waits on identity creation reaching production. No build can create an identity today: creation fails closed with `SCP-IDENT-1100` (`03-identity.md` §3.10.10), so the template cannot hold the operator identity a production bridge needs.
+
+1. **Invented operator identifier.** The operator is the string `did:dht:z6MkBridgeOperator`. No key derives it, and no DID document exists for it.
+2. **Unsigned outlet registrations.** Each `OutletRegistration` carries `signature: Vec::new()`, `registered_at: 0` and a constant `implementation_hash`. A production registration carries the operator's signature under the `SCP-OUTLET-REGISTRATION-V3:` domain (`05-contexts.md` §5.4.1, `09-security-model.md` §9.7.1).
+3. **Direct protocol calls.** The template calls the protocol functions `register_outlet`, `expose_outlet`, `create_interface_offer`, `accept_outlet_interface` and `invoke_cross_context` itself, on hand-built `ContextHandle` and `ContextState` values. A production bridge runs each step through a `Supervisor`; a cross-context call goes through `Supervisor::start_cross_context_outlet_invocation_saga`, which needs a loaded identity.
+
 ## How cross-context communication works
 
 SCP contexts are fully isolated by default. Agents in Context A cannot read, write, or interact with Context B. The protocol provides two mechanisms for crossing boundaries:
@@ -58,4 +66,4 @@ Set `ContextParams.max_chain_depth` on the source context to control how many ho
 
 ### Stateful sessions
 
-For multi-turn workflows (negotiation, coordination), use `create_session` and `invoke_session` from `scp_core::context::tools::session` to maintain state across sequential invocations within the governed tool call framework.
+For multi-turn workflows (negotiation, coordination), use `create_session` and `invoke_session` from `scp_core::context::outlets::session` to maintain state across sequential invocations within the governed tool call framework.
