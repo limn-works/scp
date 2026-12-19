@@ -118,10 +118,18 @@
 //! entry is removed. Until then no other custody object can read the entry: a
 //! second object importing the same seed would otherwise deduplicate to it and
 //! hand its own caller a handle that the removal empties. When that removal
-//! fails, a generated key, whose handle exists nowhere else, is removed by the
-//! next operation on the same object; an imported key stays, because another
-//! object may adopt it once the lock drops, and its importer, who still holds
-//! the seed, gets its handle back by importing the seed again.
+//! fails, the id of a generated key, whose handle exists nowhere else, goes
+//! into an in-memory set, and every later operation on the same object retries
+//! the removal before its own work, waiting for the key-file lock as other
+//! writers do; a retry that cannot take the lock or fails again logs a warning
+//! and keeps the id. An imported key stays, because another object may adopt
+//! it once the lock drops, and its importer, who still holds the seed, gets its
+//! handle back by importing the seed again.
+//!
+//! That set lives in memory only. A custody object dropped, or a process that
+//! exits, before a retry succeeds leaves the key's encrypted entry in the
+//! file, and a later `open` maps it as an ordinary entry to which no caller
+//! holds a handle.
 //!
 //! Every write goes through [`crate::durable_file`], and opening the file
 //! removes any temporary copy of it that a crashed write left behind.
@@ -603,6 +611,17 @@ struct MappedEntry {
     entry_id: EntryId,
 }
 
+/// What a removal found in the key file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// The entry was in the file, and the file and the handle map no longer
+    /// hold it.
+    Removed,
+    /// The file holds no entry under the handle's identifier; the file and
+    /// the handle map are unchanged.
+    AbsentFromFile,
+}
+
 /// Maps handle IDs to their entries.
 struct HandleMap {
     entries: HashMap<u64, MappedEntry>,
@@ -867,12 +886,15 @@ fn verify_file(data: &[u8], mac_key: &Zeroizing<[u8; DIGEST_LEN]>) -> Result<usi
 ///
 /// A blocking task holds this object's handle-map lock for its whole run, so a
 /// caller that drops a future cannot separate a file write from the handle-map
-/// change that records it. A dropped `generate_keypair`,
+/// change that records it. When a dropped `generate_keypair`,
 /// `generate_key_event_keypair`, `generate_identity_keypair` or
-/// `import_ed25519_signing_key` writes no key that outlives it: when the
-/// minted handle cannot reach the caller, the entry that call wrote is removed
-/// from the file and from the handle map before the lock is released. A
-/// dropped `destroy_key` runs to completion, so the key it names is gone.
+/// `import_ed25519_signing_key` wrote an entry whose handle cannot reach the
+/// caller, that entry's removal from the file and from the handle map runs
+/// before the lock is released. When that removal fails, a generated key's id
+/// waits in memory for a later operation on this object to retry it (see the
+/// module documentation, which states what stays in the file when no retry
+/// succeeds), and an imported key stays with its seed. A dropped
+/// `destroy_key` runs to completion, so the key it names is gone.
 ///
 /// See GitHub issue #391 and ADR-006.
 pub struct FileKeyCustody {
@@ -935,9 +957,10 @@ struct MintWrite {
 /// [`FileKeyCustody::mint_with_key_file`].
 ///
 /// [`Self::deliver`] hands the handle over. Dropping this value undelivered,
-/// which happens when that caller's future was dropped first, undoes the
-/// mint's write on the blocking pool of `runtime`, never inline: the drop can
-/// run on an async worker thread.
+/// which happens when that caller's future was dropped first, runs the undo of
+/// the mint's write ([`PendingUndo`]) on the blocking pool of `runtime`, never
+/// inline: the drop can run on an async worker thread. That undo can fail, and
+/// [`PendingUndo`] states what then stays in the file.
 struct UndeliveredKey {
     handle: KeyHandle,
     /// The write to undo, absent when the mint wrote nothing.
@@ -971,12 +994,18 @@ impl Drop for UndeliveredKey {
 /// key-file lock of that write, so no other custody object over the same file
 /// does either.
 ///
+/// The removal can fail. A failed removal of a generated key leaves the entry
+/// in the file and its id in `HandleMap::unremoved` for a later operation on
+/// this object to retry; the module documentation states what stays in the
+/// file when no retry succeeds. A failed removal of an imported key leaves the
+/// entry to the importer, who still holds the seed.
+///
 /// Its `Drop` releases the key-file lock before the handle-map lock, armed or
-/// not. The next operation on this object takes the handle-map lock and then
-/// retries a failed removal with a key-file lock it does not wait for
-/// ([`KeyFile::retry_unremoved`]); released in the other order, that retry can
-/// find the lock still held by this value and skip, so the operation returns
-/// with the orphan still in the file.
+/// not, so the next operation on this object, which takes the handle-map lock
+/// and then retries a failed removal under the key-file lock
+/// ([`KeyFile::retry_unremoved`]), never finds that lock held by this value.
+/// Another custody object or process can still hold it; the retry then waits
+/// as other writers do.
 struct PendingUndo {
     file: Arc<KeyFile>,
     map: tokio::sync::OwnedMutexGuard<HandleMap>,
@@ -1292,7 +1321,9 @@ impl FileKeyCustody {
     /// entry `work` wrote is removed again: the blocking task hands back an
     /// [`UndeliveredKey`] that owns the handle-map lock, this future disarms it
     /// in the same poll that receives it, and an armed one undoes the write
-    /// when it is dropped, before that lock is released.
+    /// when it is dropped, before that lock is released. A removal that fails
+    /// leaves the key in the file under the terms the module documentation
+    /// states.
     ///
     /// # Errors
     ///
@@ -1715,24 +1746,48 @@ impl KeyFile {
     /// Retries the removal of every generated key in `map.unremoved`, under a
     /// `handle_map` lock the caller holds, before that caller's own work.
     ///
-    /// Best effort and never waiting: when another writer holds the key-file
-    /// lock, or a removal fails again, the id stays for the next operation, and
+    /// It takes the key-file lock as every writer does, waiting at most
+    /// [`KEY_FILE_LOCK_WAIT`] for another custody object or process to release
+    /// it. When it cannot take its locks or a removal fails again, it logs a
+    /// warning for each id it keeps, the id stays for the next operation, and
     /// the caller's work runs either way. An id whose entry this file no longer
-    /// holds leaves the set and `map`.
+    /// holds, because another custody object removed it or the file was
+    /// replaced, leaves the set and `map`.
+    ///
+    /// `map.unremoved` lives in memory only. When this custody object is
+    /// dropped, or its process exits, before a retry succeeds, the key's
+    /// encrypted entry stays in the file, and a later `open` maps it as an
+    /// ordinary entry that no caller holds a handle to.
     fn retry_unremoved(&self, map: &mut HandleMap) {
         if map.unremoved.is_empty() {
             return;
         }
-        let Ok(_lock) = self.file_write_lock.lock() else {
-            return;
-        };
-        let Ok(_file_lock) = lock_key_file_for_write_within(&self.path, std::time::Duration::ZERO)
-        else {
-            return;
+        let locks = self
+            .file_write_lock
+            .lock()
+            .map_err(|_| PlatformError::CustodyError("file write lock poisoned".into()))
+            .and_then(|lock| Ok((lock, lock_key_file_for_write(&self.path)?)));
+        let _locks = match locks {
+            Ok(locks) => locks,
+            Err(error) => {
+                for key_id in &map.unremoved {
+                    tracing::warn!(
+                        key_id,
+                        %error,
+                        "FileKeyCustody could not take the key-file locks to remove a \
+                         generated key whose handle never reached its caller; the next \
+                         operation retries"
+                    );
+                }
+                return;
+            }
         };
         for key_id in std::mem::take(&mut map.unremoved) {
-            match self.remove_entry_holding_the_write_locks(map, key_id) {
-                Ok(()) | Err(PlatformError::KeyNotFound) => {}
+            match self.remove_entry_from_file(map, key_id) {
+                Ok(Removal::Removed) | Err(PlatformError::KeyNotFound) => {}
+                Ok(Removal::AbsentFromFile) => {
+                    map.entries.remove(&key_id);
+                }
                 Err(error) => {
                     tracing::warn!(
                         key_id,
@@ -1757,6 +1812,41 @@ impl KeyFile {
         map: &mut HandleMap,
         key_id: u64,
     ) -> Result<(), PlatformError> {
+        match self.remove_entry_from_file(map, key_id)? {
+            Removal::Removed => Ok(()),
+            // A file that carries no entry under this identifier is one that
+            // another custody object already rewrote, or a copy an operator
+            // restored from before this key existed; this call wrote nothing
+            // and left the handle map alone, so its caller reads an error
+            // rather than a report that custody destroyed a key this file
+            // never held.
+            Removal::AbsentFromFile => {
+                tracing::warn!(
+                    key_id,
+                    "FileKeyCustody::destroy_key found no entry carrying the identifier this \
+                     handle names — writing nothing"
+                );
+                Err(PlatformError::CustodyError(format!(
+                    "destroy_key: this key file holds no entry with the identifier handle \
+                     {key_id} names — another custody object over this file destroyed that \
+                     key, or this file was replaced by a copy written before that key existed"
+                )))
+            }
+        }
+    }
+
+    /// The body of [`Self::remove_entry_holding_the_write_locks`], reporting a
+    /// file that holds no entry under the identifier `key_id` names as
+    /// [`Removal::AbsentFromFile`], with the file and `map` left as they were.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::remove_entry_locked`], except for that absent entry.
+    fn remove_entry_from_file(
+        &self,
+        map: &mut HandleMap,
+        key_id: u64,
+    ) -> Result<Removal, PlatformError> {
         // Look up — do NOT mutate the map yet. Map mutation is
         // deferred until after the file rewrite succeeds, so a
         // failed `read_file` or `atomic_write` cannot orphan
@@ -1778,23 +1868,9 @@ impl KeyFile {
 
         // Find the entry this handle names. An identifier names one entry
         // for that entry's whole life, so this lookup reaches the key its
-        // caller designated and reaches no other key. A file that carries
-        // no entry under this identifier is one that another custody
-        // object already rewrote, or a copy an operator restored from
-        // before this key existed; this call then writes nothing and
-        // leaves the handle map alone, so its caller reads an error rather
-        // than a report that custody destroyed a key this file never held.
+        // caller designated and reaches no other key.
         let Some(removed_index) = find_entry_index(&data, &entry_id) else {
-            tracing::warn!(
-                key_id,
-                "FileKeyCustody::destroy_key found no entry carrying the identifier this \
-             handle names — writing nothing"
-            );
-            return Err(PlatformError::CustodyError(format!(
-                "destroy_key: this key file holds no entry with the identifier handle \
-             {key_id} names — another custody object over this file destroyed that key, \
-             or this file was replaced by a copy written before that key existed"
-            )));
+            return Ok(Removal::AbsentFromFile);
         };
 
         // The type and role this file records against the type and role
@@ -1873,7 +1949,7 @@ impl KeyFile {
         // entry moves down a position.
         map.entries.remove(&key_id);
 
-        Ok(())
+        Ok(Removal::Removed)
     }
 
     /// The Ed25519 seed of a pseudonym-derivation source, after the role and
@@ -5266,6 +5342,116 @@ mod tests {
         );
         custody.destroy_key(&reimported).await.unwrap();
         assert_eq!(handles_of(&custody).await, vec![kept]);
+    }
+
+    /// Leaves `custody` holding a generated key whose removal failed, with
+    /// its key file back in place, and returns that key's handle.
+    async fn orphan_a_generated_key(custody: &FileKeyCustody, path: &Path) -> KeyHandle {
+        let undelivered = custody
+            .mint_undelivered(|file, map| {
+                file.generate_locked(map, KeyType::Ed25519, KeyRole::Operational)
+            })
+            .await
+            .unwrap();
+        let orphan = KeyHandle::new(undelivered.handle.id());
+        let aside = hide_key_file(path);
+        drop(undelivered);
+        assert!(
+            custody
+                .handle_map
+                .lock()
+                .await
+                .unremoved
+                .contains(&orphan.id()),
+            "the removal must have failed while the key file was hidden"
+        );
+        restore_key_file(path, &aside);
+        orphan
+    }
+
+    /// The retry of a failed removal waits for a key-file lock that another
+    /// custody object over the same file holds, as every writer does, and
+    /// removes the orphan once that lock is released.
+    ///
+    /// The second object's undelivered mint holds the key-file lock while the
+    /// first object's operation runs. That operation must still be waiting
+    /// after one second, far inside `KEY_FILE_LOCK_WAIT`, and once the lock is
+    /// released its retry must remove the orphan. The second has no part in
+    /// the waiting operation's correctness: it only gives a retry that does
+    /// not wait time to return. A retry that takes the key-file lock without
+    /// waiting returns within that second and fails the first assertion.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_waits_for_a_key_file_lock_another_object_holds() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("keys.scp");
+        let runtime = tokio::runtime::Handle::current();
+        let first = Arc::new(
+            FileKeyCustody::open(&path, "pw", runtime.clone())
+                .await
+                .unwrap(),
+        );
+        let kept = first.generate_keypair(KeyType::Ed25519).await.unwrap();
+        orphan_a_generated_key(&first, &path).await;
+        let second = FileKeyCustody::open(&path, "pw", runtime).await.unwrap();
+
+        let mut operation = None;
+        let delivered = {
+            let holding = second
+                .mint_undelivered(|file, map| {
+                    file.generate_locked(map, KeyType::Ed25519, KeyRole::Operational)
+                })
+                .await
+                .unwrap();
+            let first = Arc::clone(&first);
+            let waiting =
+                operation.insert(tokio::spawn(async move { first.public_key(&kept).await }));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+                    .await
+                    .is_err(),
+                "the operation must wait for the key-file lock the second object holds"
+            );
+            holding.deliver()
+        };
+        operation.unwrap().await.unwrap().unwrap();
+
+        assert_eq!(handles_of(&first).await, vec![kept]);
+        let reopened = FileKeyCustody::open(&path, "pw", tokio::runtime::Handle::current())
+            .await
+            .unwrap();
+        let mut expected = vec![kept, delivered];
+        expected.sort_unstable_by_key(KeyHandle::id);
+        let mut found = handles_of(&reopened).await;
+        found.sort_unstable_by_key(KeyHandle::id);
+        assert_eq!(found, expected);
+    }
+
+    /// A retry whose orphan the key file no longer holds drops the id and its
+    /// handle instead of retrying it on every later operation.
+    ///
+    /// The key file is put back as it was before the orphan was written.
+    /// Treating that absence as a failed removal keeps the id in
+    /// `unremoved` and the orphan's handle in the map, and fails both
+    /// assertions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_forgets_an_orphan_the_key_file_no_longer_holds() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("keys.scp");
+        let custody = FileKeyCustody::open(&path, "pw", tokio::runtime::Handle::current())
+            .await
+            .unwrap();
+        let kept = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
+        let before_the_orphan = std::fs::read(&path).unwrap();
+        orphan_a_generated_key(&custody, &path).await;
+        std::fs::write(&path, &before_the_orphan).unwrap();
+
+        custody.public_key(&kept).await.unwrap();
+        let map = custody.handle_map.lock().await;
+        assert!(map.unremoved.is_empty(), "the retry must forget the id");
+        assert_eq!(
+            map.entries.keys().copied().collect::<Vec<_>>(),
+            vec![kept.id()]
+        );
     }
 
     /// A waker that, when the handle-map lock's release wakes it, records
