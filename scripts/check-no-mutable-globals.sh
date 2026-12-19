@@ -119,6 +119,9 @@ ALLOWLIST=(
     # Global allocator (Alec approved this one entry, 2026-10-04; §9.15 of 09-security-model.md)
     WIPING_ALLOCATOR                # why: the one `#[global_allocator]` in `crates/scp-alloc/src/lib.rs`, a zero-sized immutable `WipingAllocator<System>`; Rust admits one global allocator per artifact, and every shipped artifact links this one.
 
+    # SQLite page-cache configuration record (Alec approved this one entry, 2026-12-19; §17.6 of 17-persistence-and-storage.md)
+    PAGECACHE_CONFIG                # why: `OnceLock<c_int>` in `crates/scp-sqlite-pools/src/lib.rs` holding the result of the process's one `sqlite3_config(SQLITE_CONFIG_PAGECACHE, NULL, 0, 0)` call; SQLite's configuration is process-global and accepts that call only before SQLite starts, so every later open reads this record instead of calling again.
+
     # ID generators (safe — monotonic counters, no shared mutable state)
     INSTANCE_ID_COUNTER             # why: monotonic `AtomicU64` used to assign each `*BridgeInstance` a unique u64 identifier at construction.
     NEXT_HANDLE                     # why: test-clock monotonic handle allocator — AtomicU64, no cross-instance coupling.

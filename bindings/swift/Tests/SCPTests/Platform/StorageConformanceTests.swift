@@ -53,6 +53,9 @@
         private let queue = DispatchQueue(label: "dev.limn.scp.test-storage")
 
         init() throws {
+            // The raw open below starts SQLite; configuring first keeps the Rust
+            // stores other tests in this process open from refusing (spec §17.6).
+            try configureSqlitePageCache()
             var handle: OpaquePointer?
             // swiftlint:disable:next identifier_name
             guard sqlite3_open(":memory:", &handle) == SQLITE_OK, let db = handle else {

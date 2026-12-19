@@ -34,6 +34,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
+# Every cargo command below runs from the repository root. rustup picks the
+# toolchain from the `rust-toolchain.toml` it finds by searching upward from the
+# working directory, and cargo finds `.cargo/config.toml` the same way; neither reads
+# `--manifest-path`. A run started outside the checkout would otherwise build with the
+# toolchain and configuration of the directory it started in.
+# `scripts/tests/xcframework-cwd/run-tests.sh` holds this.
+cd "$REPO_ROOT"
+
 # Rust crate that produces the static library
 FFI_CRATE_DIR="$REPO_ROOT/crates/scp-ffi/uniffi"
 FFI_LIB_NAME="libscp_ffi_uniffi.a"

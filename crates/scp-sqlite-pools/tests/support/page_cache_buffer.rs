@@ -1,14 +1,20 @@
-//! Hands `SQLite` a page-cache buffer with `SQLITE_CONFIG_PAGECACHE` before it
-//! starts, shared by the test binaries that check each constructor refuses
-//! such a process (spec §17.6, `SQLCipher` configuration). `scp-platform` and
-//! `scp-transport` include this file by path.
+//! Hands `SQLite` a page-cache buffer with `SQLITE_CONFIG_PAGECACHE`, shared by
+//! the test binaries that check each constructor refuses such a process (spec
+//! §17.6, `SQLCipher` configuration). `scp-platform` and `scp-transport`
+//! include this file by path.
 //!
 //! `SQLite` serves pages from the buffer's slots and returns a freed slot to
 //! its own free list without calling `sqlite3_free`, so `SQLCipher`'s memory
-//! security never wipes it. Each including test binary installs the buffer
-//! once, before anything starts `SQLite`, calls the constructor under test
-//! first, and runs one test. Nothing reads a page before that constructor, so
-//! only the constructor's own probe can raise the high-water mark it refuses.
+//! security never wipes it. The first `scp_sqlite_pools` open configures no
+//! buffer and so discards one configured before it, so a buffer reaches
+//! `SQLite` only through code that reconfigures `SQLite` after that open:
+//! [`install`] opens and closes one in-memory connection through the crate,
+//! shuts `SQLite` down, and configures the buffer. Each including test binary
+//! installs the buffer once, calls the constructor under test next, and runs
+//! one test. The first open configured no buffer, so its probe left the
+//! high-water mark at 0, and nothing reads a page between the shutdown and the
+//! constructor: only the constructor's own probe can raise the high-water mark
+//! it refuses.
 
 use std::ffi::{c_int, c_void};
 use std::path::Path;
@@ -21,11 +27,23 @@ const SLOTS: c_int = 16;
 const REFUSAL: &str = "SQLITE_CONFIG_PAGECACHE buffer has held pages in this process \
                        (high-water mark ";
 
-/// Installs a leaked, 8-byte-aligned buffer of [`SLOTS`] slots, each large
+/// Runs the crate's page-cache configuration through one in-memory open,
+/// shuts `SQLite` down, and installs a buffer as [`configure_buffer`] does.
+/// Must run before anything else in the process uses `SQLite`.
+pub fn install(page: c_int) {
+    drop(scp_sqlite_pools::open_in_memory().expect("the first open configures the page cache"));
+    // SAFETY: `sqlite3_shutdown` takes no arguments; the only connection this
+    // process opened is closed, and no other thread uses `SQLite`.
+    let code = unsafe { ffi::sqlite3_shutdown() };
+    assert_eq!(code, ffi::SQLITE_OK, "SQLite must shut down");
+    configure_buffer(page);
+}
+
+/// Configures a leaked, 8-byte-aligned buffer of [`SLOTS`] slots, each large
 /// enough for a page of `page` bytes and its header and for no larger page;
 /// `65_536`, `SQLite`'s largest page size, makes every page fit a slot. Must
-/// run before `SQLite` starts.
-pub fn install(page: c_int) {
+/// run while `SQLite` is not started.
+pub fn configure_buffer(page: c_int) {
     let mut header: c_int = 0;
     // SAFETY: `SQLITE_CONFIG_PCACHE_HDRSZ` takes one `int*` and writes the
     // bytes each page-cache slot needs beyond the page; nothing runs `SQLite`

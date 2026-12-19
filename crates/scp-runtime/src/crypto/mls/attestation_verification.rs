@@ -140,7 +140,6 @@ pub(crate) async fn verify_add_attestation(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use rand::rngs::OsRng;
     use scp_mls::ScpCredential;
     use std::sync::Arc;
     use std::sync::mpsc;
@@ -188,7 +187,9 @@ mod tests {
     fn fresh_leaf() -> [u8; 65] {
         scp_crypto::p256::P256SecretKey::from_seed(
             scp_crypto::p256::SeedLabel::TestVectorKey,
-            &SigningKey::generate(&mut OsRng).verifying_key().to_bytes(),
+            &SigningKey::from_bytes(&rand::random())
+                .verifying_key()
+                .to_bytes(),
         )
         .public_key()
         .to_uncompressed()
@@ -253,7 +254,7 @@ mod tests {
             did,
             SigningKeyId::Active,
             SigningKeyId::Active,
-            &SigningKey::generate(&mut OsRng),
+            &SigningKey::from_bytes(&rand::random()),
         )
     }
 
@@ -282,7 +283,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_agent_role_is_refused_before_the_resolver_runs() {
-        let agent = SigningKey::generate(&mut OsRng);
+        let agent = SigningKey::from_bytes(&rand::random());
         for (credential_role, attestation_role) in [
             (SigningKeyId::Agent, SigningKeyId::Agent),
             (SigningKeyId::Active, SigningKeyId::Agent),
@@ -311,8 +312,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_agent_key_cannot_attest_as_active() {
-        let active = SigningKey::generate(&mut OsRng);
-        let agent = SigningKey::generate(&mut OsRng);
+        let active = SigningKey::from_bytes(&rand::random());
+        let agent = SigningKey::from_bytes(&rand::random());
         let fx = fixture_with(TEST_DID, SigningKeyId::Active, SigningKeyId::Active, &agent);
         let (resolver, calls) =
             recording_resolver(Some(active.verifying_key()), Some(agent.verifying_key()));
@@ -334,7 +335,7 @@ mod tests {
     #[tokio::test]
     async fn resolved_rotated_key_drives_check3_signature_invalid() {
         let fx = add_fixture(TEST_DID);
-        let rotated = SigningKey::generate(&mut OsRng).verifying_key();
+        let rotated = SigningKey::from_bytes(&rand::random()).verifying_key();
         let (resolver, _calls) = recording_resolver(Some(rotated), None);
 
         assert_eq!(

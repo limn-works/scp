@@ -141,6 +141,7 @@ pub mod push;
 pub mod runtime;
 pub mod scp;
 pub mod scpid;
+pub mod sqlite_page_cache;
 pub mod sync;
 pub mod transport;
 pub mod trust;

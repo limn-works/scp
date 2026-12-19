@@ -194,7 +194,7 @@ against that release's glibc 2.41 fails to exec against Debian 12's glibc 2.36.
 Every crate sets `#![forbid(unsafe_code)]` at the crate root. Unsafe code is forbidden across the entire workspace, with three exceptions, and each exception documents every `unsafe` block with a `// SAFETY:` comment explaining the invariant:
 - an FFI bridge crate that requires unsafe (e.g., cbindgen C ABI);
 - `crates/scp-alloc`, the wiping global allocator, whose crate root sets `#![deny(unsafe_code)]` and allows unsafe only on its `GlobalAlloc` implementation and on the wipe routine that implementation calls;
-- `crates/scp-sqlite-pools`, which checks SQLite's lookaside pool and page-cache bulk block off, and no page-cache buffer slot used, for every SQLCipher connection SCP's Rust crates open on a database SCP stores data in (§17.6 of the persistence spec), whose crate root sets `#![deny(unsafe_code)]` and allows unsafe only on its calls into SQLite's C API (`sqlite3_compileoption_used`, `sqlite3_db_config`, `sqlite3_db_status`, `sqlite3_status64`).
+- `crates/scp-sqlite-pools`, which turns SQLite's page-cache bulk block and lookaside pool off, and checks that no page-cache buffer slot has held a page, for every SQLCipher connection SCP's Rust crates open on a database SCP stores data in (§17.6 of the persistence spec), whose crate root sets `#![deny(unsafe_code)]` and allows unsafe only on its calls into SQLite's C API (`sqlite3_config`, `sqlite3_db_config`, `sqlite3_db_status`, `sqlite3_status64`).
 
 `crates/scp-alloc/src/lib.rs` holds the workspace's one `#[global_allocator]` static. The crate root of each shipped binary and cdylib (`scp-node`, `scp-relay`, `scp-ffi`, `scp-ffi-napi`, `scp-ffi-uniffi`, and `scp-client-wasm`) links that static with `use scp_alloc as _;` and defines no global allocator of its own, because §9.15 of the security-model spec (freed heap memory) requires every shipped artifact to wipe each heap block before freeing it. The relay template `templates/personal-relay` and the relay scaffold `scaffolds/relay` link it the same way.
 
@@ -494,9 +494,9 @@ refused 1.144.0 only because `Cargo.lock` held `sha2 0.11.0-rc.5`, which mainlin
 Prove the result resolves with `cargo metadata --locked --all-features`.
 
 **Verifying.** Run the cargo-deny version CI runs, not whatever `cargo install` left on
-the machine. `EmbarkStudios/cargo-deny-action@v2` is a floating major tag, not a pin:
-upstream moves it to each new release, so look up in the action's repository which
-cargo-deny release the tag points at on the day you run. CI's verdict is the one that gates the merge,
+the machine. Jobs `rust-deny` and `rust-deny-fuzz` in `.github/workflows/ci.yml` install
+a pinned cargo-deny release through `taiki-e/install-action` (the `tool: cargo-deny@<version>`
+line), so install that version locally. CI's verdict is the one that gates the merge,
 so a local run only predicts CI when the binary matches. `.mise.toml` declares
 `"cargo:cargo-deny" = "latest"`, which pins nothing and drifts, so check the installed
 version rather than assuming the toolchain manifest supplied the one CI runs. Two
@@ -506,7 +506,8 @@ an entry on an `advisory-not-detected` from a binary whose version differs from 
 `Cargo.lock` and in `fuzz/Cargo.lock` before calling an advisory cleared: a bump that adds
 a patched version on top of unpatched duplicates leaves the unpatched ones compiling into
 the shipped artifact. `fuzz/` is a standalone crate whose own lockfile resolves the
-workspace crates through path dependencies, and no CI job runs `cargo deny` against it, so
+workspace crates through path dependencies, and job `rust-deny-fuzz` in
+`.github/workflows/ci.yml` runs `cargo deny check advisories bans sources` against it, so
 repeat every lock-only fix there with `cd fuzz && cargo update -p <crate> --precise <version>`.
 cargo-deny reports a vulnerability advisory against every affected copy, but its
 `[advisories] unsound` key decides which copies an `unsound` informational advisory

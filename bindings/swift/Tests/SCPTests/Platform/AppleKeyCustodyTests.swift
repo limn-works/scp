@@ -105,7 +105,7 @@
         }
 
         @Test("generateKeypair rejects unknown key type")
-        func generateUnknownKeyType() async throws {
+        func generateUnknownKeyType() async {
             await #expect(throws: PlatformError.self) {
                 _ = try await custody.generateKeypair(keyType: "rsa-4096")
             }

@@ -37,6 +37,10 @@ WHERE EACH DIGEST COMES FROM.
            which the archive fetched on 2026-11-03 matched.
   maturin  the SHA-256 GitHub records for each PyO3/maturin release asset
            (`gh api repos/PyO3/maturin/releases/tags/<tag>`, field `digest`).
+  swiftformat, swiftlint
+           the same GitHub-recorded digest for the nicklockwood/SwiftFormat and
+           realm/SwiftLint release assets, which the archives fetched on 2026-12-19
+           matched.
   codeql   the same GitHub-recorded digest for each asset of the bundle release the
            pinned init action links (codeql-bundle-v2.27.4 for init v4.39.2).
   crates   the checksum crates.io records for the version, which the downloaded
@@ -96,6 +100,11 @@ PYTHON_VERSIONS_URL = "https://github.com/actions/python-versions/releases/downl
 # The binaryen release wasm-pack 0.14.0 downloads for wasm-opt (src/install/mod.rs:206).
 BINARYEN_VERSION = "version_117"
 CODEQL_URL = "https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.4/"
+# The `Swift / lint + format` job in ci.yml lints with these. A formatter or linter
+# release can add a rule that fails unchanged code, so the job runs the pinned
+# versions, not whatever Homebrew or the runner image has.
+SWIFTFORMAT_VERSION = "0.64.8"
+SWIFTLINT_VERSION = "0.65.1"
 
 # (tool, runner OS, CPU) -> archive.
 PINS: dict[tuple[str, str, str], Archive] = {
@@ -159,6 +168,21 @@ PINS: dict[tuple[str, str, str], Archive] = {
         91090107,
         "3dc677006555b355ea2da5e82602065a161d5e83eaefd3f759afa00b96e83212",
         (f"binaryen-{BINARYEN_VERSION}/bin/wasm-opt",),
+    ),
+    # Universal macOS binaries.
+    ("swiftformat", "macOS", "ARM64"): Archive(
+        "https://github.com/nicklockwood/SwiftFormat/releases/download/"
+        f"{SWIFTFORMAT_VERSION}/swiftformat.zip",
+        3129802,
+        "0e72c4bbd35c795723fcb1d9baf672eecac1a9569fed1bd8afc2f79f0c0ce67b",
+        ("swiftformat",),
+    ),
+    ("swiftlint", "macOS", "ARM64"): Archive(
+        "https://github.com/realm/SwiftLint/releases/download/"
+        f"{SWIFTLINT_VERSION}/portable_swiftlint.zip",
+        11952647,
+        "c1e429b0599cf1b516f369a2d9ec04eaf0e436f3c12b637df8851fa52ff694d0",
+        ("swiftlint",),
     ),
     ("python3.10", "Linux", "X64"): Archive(
         PYTHON_VERSIONS_URL

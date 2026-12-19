@@ -364,7 +364,7 @@ mod tests {
     /// arbitrary `[Nu8; 32]` byte patterns — they must be real public
     /// keys.
     fn fresh_ed25519_pub() -> [u8; 32] {
-        ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng)
+        ed25519_dalek::SigningKey::from_bytes(&rand::random())
             .verifying_key()
             .to_bytes()
     }

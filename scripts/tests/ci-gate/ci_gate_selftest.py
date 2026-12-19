@@ -826,6 +826,7 @@ RUST_ONLY = {
     "fuzz": "false",
     "code": "true",
     "rust-prose": "false",
+    "native-c": "false",
 }
 DOCS_ONLY = dict.fromkeys(RUST_ONLY, "false")
 
@@ -860,6 +861,14 @@ EVENT_ONLY_JOBS = ("cross-layer",)
 # it carries cross-layer's event condition, and the `code` output skips it on a
 # prose-only change.
 PULL_REQUEST_ONLY_FILTER_JOBS = ("fix-round-check-selftest",)
+
+# Jobs the `native-c` output selects, each with `if: github.event_name ==
+# 'pull_request' && needs.changes.outputs.native-c == 'true'`: they compile the
+# bundled C sources for the release targets only build-matrix.yml otherwise
+# compiles them for, and only a pull request that changes a C-compiling package
+# needs that.
+NATIVE_C_JOBS = ("native-c-manylinux-aarch64", "native-c-universal2", "native-c-windows")
+PULL_REQUEST_ONLY_FILTER_JOBS += NATIVE_C_JOBS
 
 # Jobs a `changes` filter output selects whose `if:` also reads
 # `github.event_name == 'push' && …`.
@@ -1000,7 +1009,7 @@ RUST_ONLY_RUNS = {
     "typescript-wasm-check": False,
     "uniffi-cdylib-linux": True,
     "xcframework": True,
-} | dict.fromkeys(CODE_JOBS, True)
+} | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(NATIVE_C_JOBS, False)
 DOCS_ONLY_RUNS = dict.fromkeys(RUST_ONLY_RUNS, False)
 # A Rust-only pull request skips the four macOS bridge jobs, while a Rust-only
 # merge_group run runs all four and a Rust-only push runs the two producers among
@@ -1078,6 +1087,13 @@ FUZZ_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys
 # no filter but `rust-prose` lists it, and it is prose, so `code` is false too.
 RUST_PROSE_ONLY = DOCS_ONLY | {"rust-prose": "true"}
 RUST_PROSE_ONLY_RUNS = DOCS_ONLY_RUNS | {"rust-test-prose": True}
+# A change whose only effect on the filters is the `native-c` output, so dropping
+# that clause from a native-c job's `if:` changes this scenario's answer, and the
+# merge_group and push events show the event clause skipping the three jobs.
+NATIVE_C_ONLY = DOCS_ONLY | {"native-c": "true", "code": "true"}
+NATIVE_C_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(
+    NATIVE_C_JOBS, True
+)
 
 SCENARIOS = {
     "rust-only, pull_request": Scenario(
@@ -1148,6 +1164,14 @@ SCENARIOS = {
         filters=RUST_PROSE_ONLY,
         event=event,
         runs=on_event(RUST_PROSE_ONLY_RUNS, event),
+    )
+    for event in ("pull_request", "merge_group", "push")
+} | {
+    f"native-c-only, {event}": Scenario(
+        name=f"native-c-only, {event}",
+        filters=NATIVE_C_ONLY,
+        event=event,
+        runs=on_event(NATIVE_C_ONLY_RUNS, event),
     )
     for event in ("pull_request", "merge_group", "push")
 }
@@ -8519,7 +8543,6 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
             "cargo nextest run --no-tests=fail -p scp-testing --features sqlite --test saga_bridge_journal_swap -E 'test(=journal_swap_sqlite_durable_crash_recovery_round_trips_on_disk)'",
             'cargo check -p scp-testing --lib',
             'cargo check -p scp-testing --lib --features testing',
-            "cargo nextest run --no-tests=fail -p scp-sqlite-pools --lib --run-ignored only -E 'test(=tests::open_refuses_a_sqlite_built_without_memory_management)'",
         ),
     ),
     (
@@ -8896,10 +8919,7 @@ PUSH_WRITER_SHAPE: dict[str, tuple[str, ...]] = {
     "rust-clippy": ("clippy-examples",),
     "rust-test": (),
     "rust-test-macos": (),
-    "rust-test-optional-features": (
-        "optional-features",
-        "transport-optional-sqlite-without-memory-management",
-    ),
+    "rust-test-optional-features": ("optional-features",),
 }
 PUSH_GUARD = "github.event_name != 'push' && "
 
@@ -9043,8 +9063,8 @@ def check_push_writer_mutants(live: dict) -> None:
         f"{gaps}",
     )
 
-    # rust-test-optional-features and rust-clippy each write one rust-cache entry
-    # per push value of their axis through a writing step gated on that value. A push matrix dropping a value leaves its entry
+    # rust-clippy writes one rust-cache entry per push value of its axis through a
+    # writing step gated on that value. A push matrix dropping a value leaves its entry
     # unwritten; a push matrix keeping every value leaves nothing to report.
     # A job whose `runs-on` reads an `os` axis writes one rust-cache entry per `os`
     # value, because rust-cache keys by platform. No job in ci.yml has such an axis
@@ -9060,12 +9080,6 @@ def check_push_writer_mutants(live: dict) -> None:
         return widened
 
     for job_id, axis, dropped_value, reported in (
-        (
-            "rust-test-optional-features",
-            "group",
-            "sqlite-without-memory-management",
-            "only from matrix leg `group == sqlite-without-memory-management`",
-        ),
         (
             "rust-test",
             "os",

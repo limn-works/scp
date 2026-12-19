@@ -80,6 +80,7 @@ pub mod push;
 pub mod recovery_hosts;
 pub mod runtime;
 pub mod scp;
+pub mod sqlite_page_cache;
 // Test-only custody handle and P-256 oracles for host tests; never in a
 // shipped library.
 #[cfg(feature = "testing")]

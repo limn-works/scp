@@ -1264,10 +1264,10 @@ mod tests {
         // enforces curve-point validity, so the wrong key must still
         // decompress — otherwise the test trips that gate instead of
         // exercising the signature-mismatch path it's named for.
-        let wrong_identity_pk = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng)
+        let wrong_identity_pk = ed25519_dalek::SigningKey::from_bytes(&rand::random())
             .verifying_key()
             .to_bytes();
-        let wrong_active_pk = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng)
+        let wrong_active_pk = ed25519_dalek::SigningKey::from_bytes(&rand::random())
             .verifying_key()
             .to_bytes();
         let wrong_doc = scp_did::DidDocument::new_with_agent_key(

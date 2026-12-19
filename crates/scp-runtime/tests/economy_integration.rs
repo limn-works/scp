@@ -341,7 +341,7 @@ fn leaf_hash_of(event: &Event) -> [u8; 32] {
 
 /// Creates a test keypair and returns (`did_string`, `signing_key`).
 fn test_keypair() -> (String, ed25519_dalek::SigningKey) {
-    let signing_key = ed25519_dalek::SigningKey::generate(&mut rand::thread_rng());
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
     let verifying_key = signing_key.verifying_key();
     let hex: String = verifying_key
         .as_bytes()

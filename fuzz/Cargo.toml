@@ -36,7 +36,7 @@ serde_json = { version = "1", features = ["unbounded_depth"] }
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 scp-protocol = { path = "../crates/scp-protocol", features = ["testing"] }
 scp-relay-client = { path = "../crates/scp-relay-client" }
 scp-runtime = { path = "../crates/scp-runtime", features = ["testing"] }

@@ -119,6 +119,17 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
             }
         ),
     ),
+    "crates/scp-crypto/src/lib.rs": (
+        "RFC 8032 §7.1 TEST 1 and TEST 2 Ed25519 public keys and signatures",
+        frozenset(
+            {
+                "324fa446f3610375",
+                "4ebbe859de728e52",
+                "5c8d7a1d8520a293",
+                "9ee202a85da63321",
+            }
+        ),
+    ),
     "crates/scp-ffi/src/custody.rs": (
         "the compressed point 2G",
         frozenset({"1535d448d15d9886"}),
