@@ -4278,7 +4278,7 @@ The decisions below apply those rulings. The normative protocol is in `07-trust-
 | `FORK_RETAIN_SECS` (W) | 600 s of connected time | Non-tip deletion |
 | `FORK_RETAIN_WALL_SECS` | 604,800 s (7 days) of local time | Non-tip deletion |
 | `K(e)` | 2·n_e + 8 canonical Commits | Admission depth and import deadline |
-| `MERGE_CARRY_ITEMS` | 8 (`00-open-questions.md` "Fork-merge carry cap", resolved 2026-10-24) | Pending items one Commit carries before its own action |
+| `MERGE_CARRY_ITEMS` | 8 (resolved 2026-10-24 by orchestrator decision; the `00-open-questions.md` entry was removed when ADR-069 superseded this record) | Pending items one Commit carries before its own action |
 
 | Change | Change identity |
 |---|---|
