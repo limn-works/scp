@@ -71,13 +71,15 @@ fn governance_context_for_members(
     now: u64,
 ) -> GovernanceContext {
     GovernanceContext {
-        quorum: scp_core::context::governance::SignerQuorum::default(),
+        quorum: admin_dids.first().map_or_else(
+            scp_core::context::governance::GovernanceRoster::default,
+            |admin| scp_core::context::governance::GovernanceRoster::single_admin(admin.clone()),
+        ),
         context_id: ctx_id.to_owned(),
         members: members
             .iter()
             .map(|(d, r)| (d.clone(), (*r).to_owned()))
             .collect(),
-        admin_dids: admin_dids.to_vec(),
         current_epoch: Some(1),
         now,
     }
@@ -300,8 +302,8 @@ async fn proposal_id_deterministic() {
     let ctx =
         governance_context_for_members("ctx-deterministic", &[(alice(), "admin")], &[alice()], now);
 
-    let mut engine1 = SingleAdminEngine::new(alice(), mock_resolver());
-    let mut engine2 = SingleAdminEngine::new(alice(), mock_resolver());
+    let mut engine1 = SingleAdminEngine::new(mock_resolver());
+    let mut engine2 = SingleAdminEngine::new(mock_resolver());
 
     let (p1, _) = engine1
         .propose(&alice(), action.clone(), &ctx, &sk_for(1))
@@ -329,7 +331,7 @@ async fn proposal_id_differs_on_input_change() {
     );
 
     // Base proposal.
-    let mut engine1 = SingleAdminEngine::new(alice(), mock_resolver());
+    let mut engine1 = SingleAdminEngine::new(mock_resolver());
     let (base, _) = engine1
         .propose(
             &alice(),
@@ -343,7 +345,7 @@ async fn proposal_id_differs_on_input_change() {
         .unwrap();
 
     // Different action.
-    let mut engine2 = SingleAdminEngine::new(alice(), mock_resolver());
+    let mut engine2 = SingleAdminEngine::new(mock_resolver());
     let (diff_action, _) = engine2
         .propose(
             &alice(),
@@ -357,8 +359,11 @@ async fn proposal_id_differs_on_input_change() {
         "different action -> different ID"
     );
 
-    // Different proposer (Bob is admin in a fresh engine).
-    let mut engine3 = SingleAdminEngine::new(bob(), mock_resolver());
+    // Different proposer (the role state names Bob as admin).
+    let mut engine3 = SingleAdminEngine::new(mock_resolver());
+    let bob_admin_ctx = base_ctx
+        .clone()
+        .with_quorum(scp_core::context::governance::GovernanceRoster::single_admin(bob()));
     let (diff_proposer, _) = engine3
         .propose(
             &bob(),
@@ -366,7 +371,7 @@ async fn proposal_id_differs_on_input_change() {
                 did: dave(),
                 role: "member".to_owned(),
             },
-            &base_ctx,
+            &bob_admin_ctx,
             &sk_for(2),
         )
         .unwrap();
@@ -380,7 +385,7 @@ async fn proposal_id_differs_on_input_change() {
         now: now + 1,
         ..base_ctx.clone()
     };
-    let mut engine4 = SingleAdminEngine::new(alice(), mock_resolver());
+    let mut engine4 = SingleAdminEngine::new(mock_resolver());
     let (diff_ts, _) = engine4
         .propose(
             &alice(),
@@ -449,7 +454,7 @@ async fn vote_verify_wrong_key_fails() {
 
 #[tokio::test]
 async fn single_admin_auto_approves() {
-    let mut engine = SingleAdminEngine::new(alice(), mock_resolver());
+    let mut engine = SingleAdminEngine::new(mock_resolver());
     let ctx = governance_context_for_members(
         "ctx-sa-auto",
         &[(alice(), "admin"), (bob(), "member")],
@@ -488,7 +493,7 @@ async fn single_admin_auto_approves() {
 
 #[tokio::test]
 async fn single_admin_non_admin_rejects() {
-    let mut engine = SingleAdminEngine::new(alice(), mock_resolver());
+    let mut engine = SingleAdminEngine::new(mock_resolver());
     let ctx = governance_context_for_members(
         "ctx-sa-reject",
         &[(alice(), "admin"), (bob(), "member")],
@@ -661,9 +666,7 @@ async fn threshold_m_of_n() {
         &[alice(), bob(), carol()],
         now,
     )
-    .with_quorum(scp_core::context::governance::SignerQuorum::all_members(
-        &signers, 2,
-    ));
+    .with_quorum(scp_core::context::governance::GovernanceRoster::all_members(&signers, 2));
 
     let (proposal, _) = engine
         .propose(
@@ -780,9 +783,7 @@ async fn already_voted_error() {
         &[alice(), bob(), carol()],
         now,
     )
-    .with_quorum(scp_core::context::governance::SignerQuorum::all_members(
-        &signers, 3,
-    ));
+    .with_quorum(scp_core::context::governance::GovernanceRoster::all_members(&signers, 3));
 
     let (proposal, _) = engine
         .propose(
@@ -821,9 +822,7 @@ async fn voting_window_expired() {
         &[alice(), bob(), carol()],
         now,
     )
-    .with_quorum(scp_core::context::governance::SignerQuorum::all_members(
-        &signers, 2,
-    ));
+    .with_quorum(scp_core::context::governance::GovernanceRoster::all_members(&signers, 2));
 
     let (proposal, _) = engine
         .propose(
@@ -1001,10 +1000,11 @@ async fn deadlock_detection() {
         &[alice(), bob()],
         1_700_000_000,
     )
-    .with_quorum(scp_core::context::governance::SignerQuorum {
+    .with_quorum(scp_core::context::governance::GovernanceRoster {
         signers,
         voting: vec![alice(), bob()],
         threshold: 3,
+        ..scp_core::context::governance::GovernanceRoster::default()
     });
 
     let detection_state = DeadlockDetectionState::default();
@@ -1141,7 +1141,7 @@ async fn revocation_scope_variants() {
 
 #[tokio::test]
 async fn economic_governance_actions() {
-    let mut engine = SingleAdminEngine::new(alice(), mock_resolver());
+    let mut engine = SingleAdminEngine::new(mock_resolver());
     let ctx = governance_context_for_members(
         "ctx-econ",
         &[(alice(), "admin"), (bob(), "member")],

@@ -81,28 +81,21 @@ fn emit(state: &mut PerContextState, event: ContextEvent, context_id: &str, deps
 
 /// Build a [`GovernanceContext`] from actor-owned state + a clock.
 ///
-/// Used by every governance engine call that needs membership +
-/// admin + epoch + wall-clock context, and the signer quorum: a `Threshold`
-/// engine stores no signer set and no threshold, so each call reads them
-/// here, from the role state and the stored threshold
-/// ([`PerContextState::signer_quorum`], ADR-031 §6). Pure projection; no I/O.
+/// Used by every governance engine call that needs membership + epoch +
+/// wall-clock context, and the roster: a `SingleAdmin` engine stores no admin
+/// and a `Threshold` engine no signer set or threshold, so each call reads
+/// them here, from the role state and the stored threshold
+/// ([`PerContextState::governance_roster`], ADR-031 §6). Pure projection; no I/O.
 pub fn build_governance_context(state: &PerContextState, clock: &dyn Clock) -> GovernanceContext {
     let members: Vec<(DID, String)> = state
         .membership
         .members()
         .map(|m| (m.did.clone(), m.role_name.clone()))
         .collect();
-    let admin_dids: Vec<DID> = state
-        .membership
-        .members()
-        .filter(|m| m.role_name == "admin")
-        .map(|m| m.did.clone())
-        .collect();
     GovernanceContext {
         context_id: state.handle.context_id().to_owned(),
-        quorum: state.signer_quorum(),
+        quorum: state.governance_roster(),
         members,
-        admin_dids,
         current_epoch: Some(state.epoch().mls_epoch),
         now: clock.now_secs(),
     }
@@ -1313,11 +1306,12 @@ pub async fn execute_add_member(
     // add path. On add failure NO MLS rollback is needed (no member was added),
     // matching the prior provider disposition; the error propagates unchanged.
     //
-    // The role-state admission runs in the same fail-closed step, after the
-    // add and with no fallible call after it: a member the signer set names
-    // holds the signer capabilities from admission (ADR-031 §6), so the insert
-    // can grant and is persisted fail-closed with the add.
-    let (add_output, tokens) = cell
+    // The role-state admission and the membership-list add run in the same
+    // fail-closed step, after the MLS add and with no fallible call after
+    // them: a member the signer set names holds the signer capabilities from
+    // admission (ADR-031 §6), so the insert can grant, and a failed persist
+    // leaves neither the role-state member nor the membership-list entry.
+    let add_output = cell
         .commit_class_s_keep(deps, context_id, |mut v| {
             let state = v.rest_mut();
             let add_output =
@@ -1329,7 +1323,10 @@ pub async fn execute_add_member(
                 )
                 .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
             let tokens = state.role_state.admit(admission, &*deps.clock);
-            Ok((add_output, tokens))
+            state
+                .membership
+                .add_member(did.clone(), role.to_owned(), tokens);
+            Ok(add_output)
         })
         .await?;
 
@@ -1347,12 +1344,8 @@ pub async fn execute_add_member(
     let creator_did = cell.role_state.creator_did.clone();
 
     // Infallible in-state mutations + the MemberJoined / WelcomeGenerated emits,
-    // all riding ONE best-effort persist (unchanged from the pre-migration
-    // single `persist_state_best_effort`).
+    // all riding ONE best-effort persist.
     cell.commit_class_c_best_effort(deps, context_id, |mut view| {
-        view.membership_class_c_mut()
-            .add_member(did.clone(), role.to_owned(), tokens);
-
         let access_key =
             scp_protocol::crypto::access_keys::generate_access_key(context_id, did.as_ref());
         view.access_mut()
@@ -2253,6 +2246,13 @@ pub async fn execute_transfer_admin(
         if !state.membership.contains(new_admin) {
             return Err(ContextError::MemberNotFound(new_admin.to_string()));
         }
+        // The role state's admin is the one copy every engine call reads
+        // (ADR-031 §6). It refuses a DID outside the role state's members
+        // before anything is written.
+        state
+            .role_state
+            .transfer_admin(new_admin.as_ref())
+            .map_err(|_| ContextError::MemberNotFound(new_admin.to_string()))?;
 
         let current_admins: Vec<String> = state
             .role_state
@@ -5924,7 +5924,7 @@ async fn finalize_governance_action(
     let (required_signers, minimum_count) = state
         .governance()
         .engine
-        .checkpoint_cosignature_requirements(&state.signer_quorum());
+        .checkpoint_cosignature_requirements(&state.governance_roster());
     if minimum_count > 0 {
         emit(
             state,
@@ -7898,21 +7898,22 @@ mod commit_broadcast_retry_tests {
 
         /// ADR-031 §6: admission writes nothing for a signer and cannot fail
         /// on a signer rule. A member that genesis `signers` names, invited
-        /// under a ceiling in effect without either signer capability, is
-        /// admitted holding neither, and holds both once a `ModifyCeiling`
-        /// adds them.
+        /// under a ceiling in effect without `GovernancePropose`, is admitted
+        /// holding `GovernanceVote` and not the proposal right, and holds it
+        /// once a `ModifyCeiling` adds it. (A `Threshold` ceiling always holds
+        /// `GovernanceVote`.)
         #[tokio::test]
-        async fn add_member_admits_named_signer_under_voteless_ceiling() {
+        async fn add_member_admits_named_signer_under_proposeless_ceiling() {
             let deps = deps().await;
             let governance = GovernanceModel::Threshold {
                 threshold: 1,
                 signers: vec![DID(ADMIN.to_owned()), DID(NEWCOMER.to_owned())],
             };
-            let voteless: Vec<Capability> = full_ceiling()
+            let proposeless: Vec<Capability> = full_ceiling()
                 .into_iter()
-                .filter(|c| *c != Capability::GovernanceVote && *c != Capability::GovernancePropose)
+                .filter(|c| *c != Capability::GovernancePropose)
                 .collect();
-            let mut cell = cell(governance, voteless, "member");
+            let mut cell = cell(governance, proposeless, "member");
             super::super::execute_add_member(
                 &mut cell,
                 &deps,
@@ -7923,23 +7924,25 @@ mod commit_broadcast_retry_tests {
                 meta(),
             )
             .await
-            .expect("a named signer is admitted under a voteless ceiling");
+            .expect("a named signer is admitted under a proposeless ceiling");
             assert!(cell.membership.contains(NEWCOMER));
             assert!(cell.role_state.is_signer(NEWCOMER));
-            for cap in [Capability::GovernanceVote, Capability::GovernancePropose] {
-                assert!(
-                    !cell.role_state.member_has_capability(NEWCOMER, &cap),
-                    "{cap}"
-                );
-            }
+            assert!(
+                cell.role_state
+                    .member_has_capability(NEWCOMER, &Capability::GovernanceVote)
+            );
+            assert!(
+                !cell
+                    .role_state
+                    .member_has_capability(NEWCOMER, &Capability::GovernancePropose)
+            );
 
             apply_ceiling(&mut cell, &deps, full_ceiling()).await;
-            for cap in [Capability::GovernanceVote, Capability::GovernancePropose] {
-                assert!(
-                    cell.role_state.member_has_capability(NEWCOMER, &cap),
-                    "the raise gives the signer {cap}; the observer role does not"
-                );
-            }
+            assert!(
+                cell.role_state
+                    .member_has_capability(NEWCOMER, &Capability::GovernancePropose),
+                "the raise gives the signer governance:propose; the observer role does not"
+            );
         }
 
         /// Spec 05 §5.3.2 step 8: the role assignment's precondition is

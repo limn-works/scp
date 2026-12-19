@@ -31,8 +31,8 @@ use std::collections::{HashMap, HashSet};
 use super::{
     CheckpointAttestationStatus, CosignedCheckpoint, GovernanceAction, GovernanceContext,
     GovernanceEngine, GovernanceError, GovernanceEvent, GovernanceModelConfig, GovernanceProposal,
-    KeyResolver, ProposalId, ProposalStatus, ProposeIntent, RejectionReason, SignedVote,
-    SignerQuorum, VoteIntent, VoteType,
+    GovernanceRoster, KeyResolver, ProposalId, ProposalStatus, ProposeIntent, RejectionReason,
+    SignedVote, VoteIntent, VoteType,
 };
 use scp_did::{DID, SigningKeyId};
 
@@ -617,11 +617,11 @@ impl GovernanceEngine for MajorityVoteEngine {
         Box::new(self.clone())
     }
 
-    fn model_config(&self, _quorum: &SignerQuorum) -> GovernanceModelConfig {
-        GovernanceModelConfig::Majority {
+    fn model_config(&self, _quorum: &GovernanceRoster) -> Option<GovernanceModelConfig> {
+        Some(GovernanceModelConfig::Majority {
             voting_window_secs: self.voting_window_secs,
             min_participation_bps: self.min_participation_bps,
-        }
+        })
     }
 
     fn eligible_voters(&self, _context: &GovernanceContext) -> Vec<DID> {
@@ -697,7 +697,7 @@ impl GovernanceEngine for MajorityVoteEngine {
         }])
     }
 
-    fn checkpoint_cosignature_requirements(&self, _quorum: &SignerQuorum) -> (Vec<DID>, usize) {
+    fn checkpoint_cosignature_requirements(&self, _quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
         // Majority: require >50% cosignatures from eligible voters (ADR-031 §9)
         let majority_count = (self.eligible_voter_dids.len() / 2) + 1;
         (self.eligible_voter_dids.clone(), majority_count)
@@ -705,7 +705,7 @@ impl GovernanceEngine for MajorityVoteEngine {
 
     fn validate_checkpoint_cosignatures(
         &self,
-        _quorum: &SignerQuorum,
+        _quorum: &GovernanceRoster,
         cosignatures: &[CosignedCheckpoint],
         checkpoint_hash: &[u8; 32],
     ) -> Result<CheckpointAttestationStatus, GovernanceError> {
@@ -851,13 +851,12 @@ mod tests {
     /// Create a governance context with the given voters as members.
     fn test_context(voters: &[DID], now: u64) -> GovernanceContext {
         GovernanceContext {
-            quorum: crate::context::governance::SignerQuorum::default(),
+            quorum: crate::context::governance::GovernanceRoster::single_admin(voters[0].clone()),
             context_id: "ctx-majority-test".to_owned(),
             members: voters
                 .iter()
                 .map(|d| (d.clone(), "member".to_owned()))
                 .collect(),
-            admin_dids: vec![voters[0].clone()],
             current_epoch: Some(1),
             now,
         }
@@ -1876,13 +1875,13 @@ mod tests {
     #[test]
     fn model_config_returns_majority() {
         let engine = default_engine(three_voters());
-        let config = engine.model_config(&SignerQuorum::default());
+        let config = engine.model_config(&GovernanceRoster::default());
         assert_eq!(
             config,
-            GovernanceModelConfig::Majority {
+            Some(GovernanceModelConfig::Majority {
                 voting_window_secs: WINDOW,
                 min_participation_bps: 5000,
-            }
+            })
         );
     }
 

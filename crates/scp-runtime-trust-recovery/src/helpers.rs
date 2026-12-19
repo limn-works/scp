@@ -100,7 +100,7 @@ pub fn add_checkpoint_cosignature(
     let status = cell
         .governance()
         .engine
-        .validate_checkpoint_cosignatures(&cell.signer_quorum(), &candidate, &checkpoint_hash)
+        .validate_checkpoint_cosignatures(&cell.governance_roster(), &candidate, &checkpoint_hash)
         .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
 
     // Validation passed — commit the mutation.

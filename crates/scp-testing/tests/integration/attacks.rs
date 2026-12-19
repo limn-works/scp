@@ -135,13 +135,15 @@ fn governance_context(
     now: u64,
 ) -> GovernanceContext {
     GovernanceContext {
-        quorum: scp_core::context::governance::SignerQuorum::default(),
+        quorum: admin_dids.first().map_or_else(
+            scp_core::context::governance::GovernanceRoster::default,
+            |admin| scp_core::context::governance::GovernanceRoster::single_admin(admin.clone()),
+        ),
         context_id: ctx_id.to_owned(),
         members: members
             .iter()
             .map(|(d, r)| (d.clone(), (*r).to_owned()))
             .collect(),
-        admin_dids: admin_dids.to_vec(),
         current_epoch: Some(1),
         now,
     }
@@ -1700,9 +1702,7 @@ async fn threshold_voting_after_window_expired() {
         &[alice_did(), bob_did(), carol_did()],
         now,
     )
-    .with_quorum(scp_core::context::governance::SignerQuorum::all_members(
-        &signers, 2,
-    ));
+    .with_quorum(scp_core::context::governance::GovernanceRoster::all_members(&signers, 2));
 
     let (proposal, _) = engine
         .propose(
@@ -1724,9 +1724,7 @@ async fn threshold_voting_after_window_expired() {
         &[alice_did(), bob_did(), carol_did()],
         now + 301,
     )
-    .with_quorum(scp_core::context::governance::SignerQuorum::all_members(
-        &signers, 2,
-    ));
+    .with_quorum(scp_core::context::governance::GovernanceRoster::all_members(&signers, 2));
 
     let result = engine.approve(&proposal.proposal_id, &bob_did(), &expired_ctx, &sk_for(2));
     assert!(result.is_err());

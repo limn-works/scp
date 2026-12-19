@@ -374,14 +374,15 @@ mod tests {
         .unwrap();
 
         let ctx = GovernanceContext {
-            quorum: scp_protocol::context::governance::SignerQuorum::default(),
+            quorum: scp_protocol::context::governance::GovernanceRoster::single_admin(
+                admin_did.clone(),
+            ),
             context_id: "ctx-gov-test".to_owned(),
             members: vec![
                 (admin_did.clone(), "admin".to_owned()),
                 (voter_did.clone(), "member".to_owned()),
                 (third_did, "member".to_owned()),
             ],
-            admin_dids: vec![admin_did.clone()],
             current_epoch: Some(1),
             now: 1000,
         };

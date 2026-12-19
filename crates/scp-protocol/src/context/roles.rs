@@ -1706,9 +1706,12 @@ pub enum RoleStateError {
     /// genesis params and the role state determine.
     #[error("the stored governance model configuration differs in its {field}")]
     GovernanceConfigDiffers {
-        /// `"model"`, `"signers"`, `"threshold"` or `"voters"`.
+        /// `"model"`, `"admin"`, `"signers"` or `"threshold"`.
         field: &'static str,
     },
+    /// The record names no admin.
+    #[error("the role-state record names no admin")]
+    AdminMissing,
 }
 
 /// The stored form of a [`ContextRoleState`], the one a `ContextSnapshot`
@@ -1737,6 +1740,9 @@ pub struct RoleStateRecord {
     pub members: HashSet<String>,
     /// The signer set (ADR-031 §6).
     pub signers: BTreeSet<String>,
+    /// The context's admin (ADR-031 §2, §6): the creator until a
+    /// `TransferAdmin` names another.
+    pub admin: String,
     /// Suspended capabilities per member DID, each set content-sorted.
     #[serde(with = "crate::serde_util::serde_sorted_set_map")]
     pub suspended_capabilities: HashMap<String, HashSet<Capability>>,
@@ -1829,9 +1835,13 @@ pub struct ContextRoleState {
     /// Set of member DIDs currently in the context.
     ///
     /// PRIVATE (`pub(crate)`): a member that the signer set names holds the
-    /// [`SIGNER_CAPABILITIES`], so an insert can grant. It is written only by
-    /// [`Self::admit`], [`Self::remove_member`] and [`Self::from_record`];
-    /// cross-crate reads go through [`Self::members`] and [`Self::is_member`].
+    /// [`SIGNER_CAPABILITIES`], and the admin acts only while it is a member,
+    /// so an insert can grant. Its writers are [`Self::new`] (the creator, for
+    /// [`Self::from_genesis`]), [`Self::admit`], [`Self::remove_member`],
+    /// [`Self::from_record`], and, under `test` or the `testing` feature,
+    /// `empty_for_test_with_ceiling`, `insert_member_for_test`,
+    /// `insert_admin_for_test` and this module's unit tests. Cross-crate reads go through
+    /// [`Self::members`] and [`Self::is_member`].
     pub(crate) members: HashSet<String>,
     /// The signer set (ADR-031 §6): the `signers` of a `Threshold` model,
     /// empty under every other model. A member in it holds the
@@ -1842,6 +1852,14 @@ pub struct ContextRoleState {
     /// [`Self::restore_signers`], each reached through a whole
     /// `&mut ContextRoleState` inside a fail-closed combinator.
     pub(crate) signers: BTreeSet<String>,
+    /// The context's admin (ADR-031 §2, §6): the creator at genesis, changed
+    /// only by [`Self::transfer_admin`]. It is the `admin_did` of a
+    /// `SingleAdmin` governance policy, the one copy a governance engine reads
+    /// through [`Self::governance_roster`]. Like a signer, an admin that leaves
+    /// stays named here, and acts only while it is a member.
+    ///
+    /// PRIVATE (`pub(crate)`) — ADR-049 §9 Class-S field.
+    pub(crate) admin: String,
     /// Suspended capabilities per member DID. A member whose DID appears here
     /// is denied the listed capabilities even if its role or the signer set
     /// gives them.
@@ -1994,6 +2012,7 @@ impl ContextRoleState {
             assignments: HashMap::new(),
             members: HashSet::from([creator_did.clone()]),
             signers: BTreeSet::new(),
+            admin: creator_did.clone(),
             suspended_capabilities: HashMap::new(),
             blocked: HashMap::new(),
         };
@@ -2047,6 +2066,7 @@ impl ContextRoleState {
             assignments: self.assignments.clone(),
             members: self.members.clone(),
             signers: self.signers.clone(),
+            admin: self.admin.clone(),
             suspended_capabilities: self.suspended_capabilities.clone(),
             blocked: self.blocked.clone(),
         }
@@ -2074,6 +2094,7 @@ impl ContextRoleState {
     ///   block of a non-member.
     /// - Every error of [`Self::check_signer_rules`] for the signer set and
     ///   `threshold`.
+    /// - [`RoleStateError::AdminMissing`] for a record that names no admin.
     /// - [`RoleStateError::CeilingDiffersFromGenesis`] for a stored ceiling
     ///   that differs from an immutable genesis ceiling.
     pub fn from_record(
@@ -2122,6 +2143,9 @@ impl ContextRoleState {
             }
         }
         Self::check_signer_rules(&params.governance, record.signers.len(), threshold)?;
+        if record.admin.is_empty() {
+            return Err(RoleStateError::AdminMissing);
+        }
         if params.ceiling_policy == CeilingPolicy::Immutable && record.ceiling != genesis_ceiling {
             return Err(RoleStateError::CeilingDiffersFromGenesis);
         }
@@ -2133,9 +2157,28 @@ impl ContextRoleState {
             assignments: record.assignments,
             members: record.members,
             signers: record.signers,
+            admin: record.admin,
             suspended_capabilities: record.suspended_capabilities,
             blocked: record.blocked,
         })
+    }
+
+    /// The genesis role rules of `params`, the ones [`Self::from_genesis`]
+    /// and [`Self::from_record`] apply: the ceiling-entry grammar, and a valid
+    /// name and a definition inside the genesis ceiling for each custom role.
+    /// `validate_params` calls it, so a Welcome join refuses such params
+    /// before it consumes its `KeyPackage`.
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::InvalidCeilingCategory`], [`RoleError::InvalidRoleName`]
+    /// or [`RoleError::CapabilityOutsideCeiling`].
+    pub fn check_genesis_roles(params: &ContextParams) -> Result<(), RoleError> {
+        genesis_role_definitions(
+            &CapabilityCeiling::new(params.ceiling.iter().cloned()),
+            params.roles.clone(),
+        )
+        .map(|_| ())
     }
 
     /// The signer and threshold rules of `model`, the one rule set that
@@ -2199,22 +2242,55 @@ impl ContextRoleState {
         Self::check_signer_rules(model, distinct.len(), *threshold)
     }
 
-    /// The signer set and `threshold` as a governance engine reads them: every
-    /// signer, and the signers that are members (ADR-031 §6). The runtime
-    /// builds this for each engine call from the context's stored threshold.
+    /// The admin, the signer set and `threshold` as a governance engine reads
+    /// them (ADR-031 §6): the admin and whether it is a member, every signer,
+    /// and the signers that hold `GovernanceVote` under the capability answer
+    /// of [`Self::member_has_capability`], so a signer that is not a member,
+    /// is suspended or blocked from voting, or sits under a ceiling without
+    /// `GovernanceVote` neither votes nor counts (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1.1). The runtime builds this for each engine call from the
+    /// context's stored threshold.
     #[must_use]
-    pub fn signer_quorum(&self, threshold: u32) -> crate::context::governance::SignerQuorum {
+    pub fn governance_roster(
+        &self,
+        threshold: u32,
+    ) -> crate::context::governance::GovernanceRoster {
         let did = |s: &String| scp_did::DID::from(s.as_str());
-        crate::context::governance::SignerQuorum {
+        let held = self.held();
+        crate::context::governance::GovernanceRoster {
+            admin: Some(did(&self.admin)),
+            admin_is_member: self.members.contains(&self.admin),
             signers: self.signers.iter().map(did).collect(),
             voting: self
                 .signers
                 .iter()
-                .filter(|s| self.members.contains(*s))
+                .filter(|s| held.holds(s, &Capability::GovernanceVote))
                 .map(did)
                 .collect(),
             threshold,
         }
+    }
+
+    /// The context's admin (ADR-031 §2): the creator until a `TransferAdmin`
+    /// names another.
+    #[must_use]
+    pub fn admin(&self) -> &str {
+        &self.admin
+    }
+
+    /// Names `member_did` the context's admin (`TransferAdmin`). The caller
+    /// persists the change fail-closed, as for every Class-S field.
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::MemberNotInContext`] when `member_did` is not a member;
+    /// nothing is written.
+    pub fn transfer_admin(&mut self, member_did: &str) -> Result<(), RoleError> {
+        if !self.members.contains(member_did) {
+            return Err(RoleError::MemberNotInContext(member_did.to_owned()));
+        }
+        member_did.clone_into(&mut self.admin);
+        Ok(())
     }
 
     /// Construct an EMPTY `ContextRoleState` skeleton (ADR-049 §9). `#[doc(hidden)]`
@@ -2247,6 +2323,7 @@ impl ContextRoleState {
             assignments: HashMap::new(),
             members: HashSet::new(),
             signers: BTreeSet::new(),
+            admin: String::new(),
             suspended_capabilities: HashMap::new(),
             blocked: HashMap::new(),
         }
@@ -2359,6 +2436,16 @@ impl ContextRoleState {
     #[cfg(any(test, feature = "testing"))]
     pub fn insert_member_for_test(&mut self, member_did: impl Into<String>) {
         self.members.insert(member_did.into());
+    }
+
+    /// Adds `admin_did` to the member set and names it the admin, as genesis
+    /// does for the creator, for a test fixture. Compiled only under `test` or
+    /// the `testing` feature.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn insert_admin_for_test(&mut self, admin_did: impl Into<String>) {
+        let admin_did = admin_did.into();
+        self.members.insert(admin_did.clone());
+        self.admin = admin_did;
     }
 
     /// Whether `did` is in the signer set, member or not.
@@ -2678,6 +2765,7 @@ impl ContextRoleState {
             assignments,
             members,
             signers,
+            admin: _,
             suspended_capabilities,
             blocked,
         } = self;
@@ -6653,19 +6741,24 @@ mod tests {
         )
     }
 
+    /// A ceiling that drops a capability denies it at once, whether a role
+    /// or the signer set gives it. The signer-set case drops
+    /// `GovernancePropose`: a `Threshold` ceiling always keeps
+    /// `GovernanceVote`, because creation and `ModifyCeiling` refuse one
+    /// without it.
     #[test]
     fn lowered_ceiling_denies_held_capability() {
         let mut state = state_with_member();
         state.add_signer("did:dht:alice").unwrap();
         assert!(state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
-        assert!(state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
+        assert!(state.member_has_capability("did:dht:alice", &Capability::GovernancePropose));
         assert!(state.member_has_capability("did:dht:creator", &Capability::ContextClose));
 
         let lowered = ceiling_without(
             &state,
             &[
                 Capability::MessagesWrite,
-                Capability::GovernanceVote,
+                Capability::GovernancePropose,
                 Capability::ContextClose,
             ],
         );
@@ -6674,7 +6767,7 @@ mod tests {
         // A role grant, a signer capability, and an admin's role grant are each
         // denied the moment the ceiling drops them.
         assert!(!state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
-        assert!(!state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
+        assert!(!state.member_has_capability("did:dht:alice", &Capability::GovernancePropose));
         assert!(!state.member_has_capability("did:dht:creator", &Capability::ContextClose));
         assert!(
             !state
@@ -6683,7 +6776,7 @@ mod tests {
         );
         // A capability the ceiling still contains stays held.
         assert!(state.member_has_capability("did:dht:alice", &Capability::MessagesRead));
-        assert!(state.member_has_capability("did:dht:alice", &Capability::GovernancePropose));
+        assert!(state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
     }
 
     #[test]
@@ -6694,10 +6787,11 @@ mod tests {
         state
             .set_ceiling(ceiling_without(
                 &state,
-                &[Capability::MessagesWrite, Capability::GovernanceVote],
+                &[Capability::MessagesWrite, Capability::GovernancePropose],
             ))
             .unwrap();
         assert!(!state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
+        assert!(!state.member_has_capability("did:dht:alice", &Capability::GovernancePropose));
 
         state.set_ceiling(full).unwrap();
         assert!(
@@ -6705,7 +6799,7 @@ mod tests {
             "a raise restores what the role gives: set_ceiling rewrote no role"
         );
         assert!(
-            state.member_has_capability("did:dht:alice", &Capability::GovernanceVote),
+            state.member_has_capability("did:dht:alice", &Capability::GovernancePropose),
             "a raise restores what the signer set gives"
         );
     }
@@ -6766,19 +6860,21 @@ mod tests {
         }
     }
 
-    /// A genesis signer holds no signer capability before admission, none
-    /// after admission while the ceiling lacks `GovernanceVote`, the vote once
-    /// a raise adds it, and none again once it leaves.
+    /// A genesis signer holds no signer capability before admission;
+    /// once admitted it holds `GovernanceVote` and, while the ceiling lacks
+    /// `GovernancePropose`, not the proposal right, which a raise restores;
+    /// it holds neither once it leaves. (A `Threshold` ceiling always holds
+    /// `GovernanceVote`: creation and `ModifyCeiling` refuse one without it.)
     #[test]
-    fn signer_set_member_holds_vote_only_under_ceiling() {
+    fn signer_set_member_holds_propose_only_under_ceiling() {
         let full: Vec<Capability> = test_ceiling().iter().cloned().collect();
-        let voteless: Vec<Capability> = full
+        let proposeless: Vec<Capability> = full
             .iter()
-            .filter(|c| **c != Capability::GovernanceVote)
+            .filter(|c| **c != Capability::GovernancePropose)
             .cloned()
             .collect();
         let params = threshold_params(
-            voteless,
+            proposeless,
             &["did:dht:alice"],
             CeilingPolicy::Governed,
             vec![],
@@ -6791,22 +6887,68 @@ mod tests {
         )
         .unwrap();
         assert!(state.is_signer("did:dht:alice"));
-        assert!(!state.member_has_capability("did:dht:alice", &Capability::GovernancePropose));
+        assert!(!state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
 
         state.members.insert("did:dht:alice".to_owned());
-        assert!(!state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
+        assert!(state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
         assert!(
-            state.member_has_capability("did:dht:alice", &Capability::GovernancePropose),
-            "the ceiling contains propose, so the admitted signer holds it"
+            !state.member_has_capability("did:dht:alice", &Capability::GovernancePropose),
+            "the ceiling lacks propose, so the admitted signer does not hold it"
         );
 
         state
             .set_ceiling(CapabilityCeiling::new(full.iter().cloned()))
             .unwrap();
-        assert!(state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
+        assert!(state.member_has_capability("did:dht:alice", &Capability::GovernancePropose));
 
         state.remove_member("did:dht:alice");
-        assert!(!state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
+        for cap in [Capability::GovernanceVote, Capability::GovernancePropose] {
+            assert!(!state.member_has_capability("did:dht:alice", &cap), "{cap}");
+        }
+    }
+
+    /// Spec 07 §7.3.1.1: the `Threshold` voting set is the signers that hold
+    /// `GovernanceVote`, so a signer that is not a member, whose vote is
+    /// suspended, or that is blocked neither votes nor cosigns, and the
+    /// roster names the role state's admin.
+    #[test]
+    fn governance_roster_votes_only_signers_holding_governance_vote() {
+        let full: Vec<Capability> = test_ceiling().iter().cloned().collect();
+        let params = threshold_params(
+            full,
+            &[
+                "did:dht:alice",
+                "did:dht:bob",
+                "did:dht:carol",
+                "did:dht:dave",
+            ],
+            CeilingPolicy::Governed,
+            vec![],
+        );
+        let mut state = ContextRoleState::from_genesis(
+            "ctx-roster",
+            "did:dht:creator",
+            &params,
+            &scp_clock::SystemClock,
+        )
+        .unwrap();
+        for did in ["did:dht:alice", "did:dht:bob", "did:dht:carol"] {
+            state.members.insert(did.to_owned());
+        }
+        state
+            .suspend_capabilities("did:dht:bob", [Capability::GovernanceVote])
+            .unwrap();
+        state.class_c_parts().block("did:dht:carol").unwrap();
+
+        let roster = state.governance_roster(2);
+        assert_eq!(roster.signers.len(), 4);
+        assert_eq!(
+            roster.voting,
+            vec![scp_did::DID::from("did:dht:alice")],
+            "Bob is suspended, Carol is blocked and Dave is not a member"
+        );
+        assert_eq!(roster.admin, Some(scp_did::DID::from("did:dht:creator")));
+        assert!(roster.admin_is_member);
     }
 
     #[test]

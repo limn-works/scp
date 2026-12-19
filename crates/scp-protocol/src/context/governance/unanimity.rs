@@ -30,8 +30,8 @@ use std::collections::{HashMap, HashSet};
 use super::{
     CheckpointAttestationStatus, CosignedCheckpoint, GovernanceAction, GovernanceContext,
     GovernanceEngine, GovernanceError, GovernanceEvent, GovernanceModelConfig, GovernanceProposal,
-    KeyResolver, ProposalId, ProposalStatus, ProposeIntent, RejectionReason, SignedVote,
-    SignerQuorum, VoteIntent, VoteType,
+    GovernanceRoster, KeyResolver, ProposalId, ProposalStatus, ProposeIntent, RejectionReason,
+    SignedVote, VoteIntent, VoteType,
 };
 use scp_did::{DID, SigningKeyId};
 
@@ -541,10 +541,10 @@ impl GovernanceEngine for UnanimityEngine {
         Box::new(self.clone())
     }
 
-    fn model_config(&self, _quorum: &SignerQuorum) -> GovernanceModelConfig {
-        GovernanceModelConfig::Unanimity {
+    fn model_config(&self, _quorum: &GovernanceRoster) -> Option<GovernanceModelConfig> {
+        Some(GovernanceModelConfig::Unanimity {
             voting_window_secs: self.voting_window_secs,
-        }
+        })
     }
 
     fn eligible_voters(&self, _context: &GovernanceContext) -> Vec<DID> {
@@ -622,14 +622,14 @@ impl GovernanceEngine for UnanimityEngine {
         }])
     }
 
-    fn checkpoint_cosignature_requirements(&self, _quorum: &SignerQuorum) -> (Vec<DID>, usize) {
+    fn checkpoint_cosignature_requirements(&self, _quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
         // Unanimity: all voters must cosign for full attestation (ADR-031 §9)
         (self.voters.clone(), self.voters.len())
     }
 
     fn validate_checkpoint_cosignatures(
         &self,
-        _quorum: &SignerQuorum,
+        _quorum: &GovernanceRoster,
         cosignatures: &[CosignedCheckpoint],
         checkpoint_hash: &[u8; 32],
     ) -> Result<CheckpointAttestationStatus, GovernanceError> {
@@ -761,14 +761,13 @@ mod tests {
     /// Create a test context at a given timestamp.
     fn test_context_at(now: u64) -> GovernanceContext {
         GovernanceContext {
-            quorum: crate::context::governance::SignerQuorum::default(),
+            quorum: crate::context::governance::GovernanceRoster::single_admin(alice()),
             context_id: "ctx-unanimity-001".to_owned(),
             members: vec![
                 (alice(), "admin".to_owned()),
                 (bob(), "member".to_owned()),
                 (carol(), "member".to_owned()),
             ],
-            admin_dids: vec![alice()],
             current_epoch: Some(1),
             now,
         }
@@ -1496,12 +1495,12 @@ mod tests {
     fn model_config_returns_unanimity_variant() {
         let engine =
             UnanimityEngine::new(vec![alice(), bob()], 172_800, mock_resolver()).expect("valid");
-        let config = engine.model_config(&SignerQuorum::default());
+        let config = engine.model_config(&GovernanceRoster::default());
         assert_eq!(
             config,
-            GovernanceModelConfig::Unanimity {
+            Some(GovernanceModelConfig::Unanimity {
                 voting_window_secs: 172_800,
-            }
+            })
         );
     }
 

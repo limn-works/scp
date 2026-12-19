@@ -261,9 +261,10 @@ fn activate(state: &mut PerContextState, members: &[&str]) {
     let mut params = state.handle.params().clone();
     params.pseudonym_rotation = Some(membership_policy());
     params.ceiling = vec![Capability::MessagesRead, Capability::MessagesWrite];
+    // The fixture's admin creates the context, so genesis names an admin.
     state.role_state = scp_protocol::context::roles::ContextRoleState::from_genesis(
         state.handle.context_id(),
-        state.role_state.creator_did.clone(),
+        state.role_state.admin().to_owned(),
         &params,
         &scp_clock::SystemClock,
     )

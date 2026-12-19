@@ -47,7 +47,7 @@ pub async fn create_governance_checkpoint(
     let (_, min_count) = cell
         .governance
         .engine
-        .checkpoint_cosignature_requirements(&cell.signer_quorum());
+        .checkpoint_cosignature_requirements(&cell.governance_roster());
     let attestation_status = if min_count == 0 {
         CheckpointAttestationStatus::FullyAttested
     } else {

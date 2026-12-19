@@ -1767,7 +1767,8 @@ impl TtlState {
 
 impl GovernanceState {
     /// Construct a fresh, empty `GovernanceState` seeded with a
-    /// `SingleAdminEngine` for `admin_did`, a no-op key resolver, and the
+    /// `SingleAdminEngine` (which reads its admin from the role state), a
+    /// no-op key resolver, and the
     /// given clock. Intended exclusively as the default fixture for the
     /// actor's [`crate::context::actor::state::PerContextState`]
     /// default-for-test helper (ADR-049 §15). Production paths
@@ -1775,15 +1776,10 @@ impl GovernanceState {
     /// Compiled only under `testing`, like that fixture (ADR-070 §4).
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
-    pub(crate) fn new_fresh_for_actor(
-        context_id: &str,
-        admin_did: DID,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
+    pub(crate) fn new_fresh_for_actor(context_id: &str, clock: Arc<dyn Clock>) -> Self {
         let resolver: scp_protocol::context::governance::KeyResolver =
             Arc::new(|_did: &DID, _kid: scp_did::SigningKeyId| None);
-        let engine: Box<dyn GovernanceEngine> =
-            Box::new(SingleAdminEngine::new(admin_did, resolver));
+        let engine: Box<dyn GovernanceEngine> = Box::new(SingleAdminEngine::new(resolver));
         Self {
             engine,
             approved_proposals: HashMap::new(),
@@ -1989,8 +1985,8 @@ pub fn strip_event_payload(event: &ContextEvent) -> ContextEvent {
     }
 }
 
-/// Creates a governance engine from a [`GovernanceModel`] selector and
-/// the context creator's DID.
+/// Creates a governance engine from a [`GovernanceModel`] selector. The
+/// engine stores no admin and no signer set; it reads both from the role state.
 ///
 /// This maps the creation-time `GovernanceModel` (which lives in
 /// `ContextParams`) to the runtime `GovernanceEngine` implementation.
@@ -2001,14 +1997,12 @@ pub fn strip_event_payload(event: &ContextEvent) -> ContextEvent {
 /// invalid (e.g., threshold > signers, empty voter sets).
 pub fn create_governance_engine(
     model: &GovernanceModel,
-    creator_did: &DID,
     key_resolver: KeyResolver,
 ) -> Result<Box<dyn GovernanceEngine>, ContextCreationError> {
     match model {
-        GovernanceModel::SingleAdmin => Ok(Box::new(SingleAdminEngine::new(
-            creator_did.clone(),
-            key_resolver,
-        ))),
+        // The admin lives in the role state, which every engine call reads
+        // (ADR-031 §6).
+        GovernanceModel::SingleAdmin => Ok(Box::new(SingleAdminEngine::new(key_resolver))),
         // The signers and threshold live in the role state and the stored
         // threshold, which every engine call reads (ADR-031 §6).
         GovernanceModel::Threshold { .. } => {
@@ -2388,11 +2382,12 @@ pub fn restore_grace_store_from_snapshot(
 /// configuration that disagrees with the genesis params and the role state.
 ///
 /// The engine's model is always `context_params.governance`'s. A stored
-/// [`GovernanceModelConfig`] supplies only what the engine keeps (the
-/// single admin, the voting window, the participation floor), and must agree
-/// with the params' model, the role-state record's signer set and the stored
-/// threshold. An absent configuration is rebuilt from the params and the
-/// record's creator, as creation builds it. The caller rebuilds the role
+/// [`GovernanceModelConfig`] supplies only what the engine keeps (the voting
+/// window, the participation floor), and must agree with the params' model,
+/// the role-state record's admin and signer set, and the stored threshold.
+/// No engine keeps the admin, the signers or the threshold: each call reads
+/// them from the role state. An absent configuration is rebuilt from the
+/// params, as creation builds it. The caller rebuilds the role
 /// state first ([`ContextSnapshot::rebuild_role_state`]), so the record's
 /// signer set and threshold already meet the model's rules.
 ///
@@ -2400,7 +2395,8 @@ pub fn restore_grace_store_from_snapshot(
 ///
 /// [`ContextError::RoleStateRejected`] carrying
 /// [`RoleStateError::GovernanceConfigDiffers`] for a stored configuration of
-/// another model, or whose signers or threshold differ from the role state's;
+/// another model, or whose admin, signers or threshold differ from the role
+/// state's;
 /// [`ContextError::CreationFailed`] when the engine cannot be built.
 pub fn restore_governance_engine_from_snapshot(
     snapshot: &ContextSnapshot,
@@ -2410,16 +2406,15 @@ pub fn restore_governance_engine_from_snapshot(
         |field| ContextError::RoleStateRejected(RoleStateError::GovernanceConfigDiffers { field });
     let built = |e: GovernanceError| ContextError::CreationFailed(e.to_string());
     let Some(config) = snapshot.governance_model_config.clone() else {
-        return create_governance_engine(
-            &snapshot.context_params.governance,
-            &DID::from(snapshot.role_state.creator_did.as_str()),
-            key_resolver,
-        )
-        .map_err(|e| ContextError::CreationFailed(e.to_string()));
+        return create_governance_engine(&snapshot.context_params.governance, key_resolver)
+            .map_err(|e| ContextError::CreationFailed(e.to_string()));
     };
     match (&snapshot.context_params.governance, config) {
         (GovernanceModel::SingleAdmin, GovernanceModelConfig::SingleAdmin { admin_did }) => {
-            Ok(Box::new(SingleAdminEngine::new(admin_did, key_resolver)))
+            if admin_did.as_ref() != snapshot.role_state.admin {
+                return Err(differs("admin"));
+            }
+            Ok(Box::new(SingleAdminEngine::new(key_resolver)))
         }
         (
             GovernanceModel::Threshold { .. },

@@ -17773,7 +17773,6 @@ impl Supervisor {
 
         let governance_engine = crate::context::state::create_governance_engine(
             &params.governance,
-            creator_did,
             Arc::clone(&deps.key_resolver),
         )
         .map_err(|e| ContextError::CreationFailed(e.to_string()))?;

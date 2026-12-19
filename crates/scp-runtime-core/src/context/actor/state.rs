@@ -1718,24 +1718,26 @@ impl PerContextState {
         &self.governance
     }
 
-    /// The signer set and threshold every governance engine call reads
-    /// (ADR-031 §6): the role state's signer set, the signers in it that are
-    /// members, and the stored threshold. The engine stores neither, so this
-    /// is the one derivation; `build_governance_context` carries it, and the
+    /// The roster every governance engine call reads (ADR-031 §6): the role
+    /// state's admin, its signer set, the signers in it that hold
+    /// `GovernanceVote`, and the stored threshold. No engine stores any of
+    /// them, so this is the one derivation; `build_governance_context` carries it, and the
     /// snapshot derives `governance_model_config` from it.
     #[must_use]
-    pub fn signer_quorum(&self) -> scp_protocol::context::governance::SignerQuorum {
+    pub fn governance_roster(&self) -> scp_protocol::context::governance::GovernanceRoster {
         self.role_state
-            .signer_quorum(self.governance.class_s.threshold_value)
+            .governance_roster(self.governance.class_s.threshold_value)
     }
 
     /// The governance model configuration a snapshot stores, derived from the
-    /// engine (single admin, voting window) and [`Self::signer_quorum`].
+    /// engine (single admin, voting window) and [`Self::governance_roster`].
     #[must_use]
     pub fn governance_model_config(
         &self,
-    ) -> scp_protocol::context::governance::GovernanceModelConfig {
-        self.governance.engine.model_config(&self.signer_quorum())
+    ) -> Option<scp_protocol::context::governance::GovernanceModelConfig> {
+        self.governance
+            .engine
+            .model_config(&self.governance_roster())
     }
 
     /// The MLS epoch and reconnection state. Domain crates call it on a state
@@ -1971,8 +1973,8 @@ impl PerContextState {
     /// supplies real values from snapshots or from governance-config.
     ///
     /// `context_id` is the canonical 32-byte SHA-256; `created_at` is
-    /// Unix-ms. `admin_did` seeds the governance engine (`SingleAdminEngine`)
-    /// and owns all context-creation authority in the fixture.
+    /// Unix-ms. `admin_did` is the fixture's one role-state member and the
+    /// role state's admin, which the `SingleAdminEngine` reads.
     #[must_use]
     pub fn new_for_test_encrypted(context_id: [u8; 32], created_at: u64, admin_did: DID) -> Self {
         let context_id_hex = hex_encode_context_id(&context_id);
@@ -2021,6 +2023,10 @@ impl PerContextState {
         // refuses a record whose context id is not the snapshot's.
         let mut role_state = genesis_role_state_for_test(handle.params());
         context_id_str.clone_into(&mut role_state.context_id);
+        // The fixture's admin is a role-state member and the role state's
+        // admin, the one copy a `SingleAdmin` engine reads (ADR-031 §6). The
+        // creator stays empty, as the fixtures' `0xFF02` extensions name it.
+        role_state.insert_admin_for_test(admin_did.0);
         // Routing axis mirrors the crypto axis: encrypted ⇒ pseudonymous,
         // broadcast ⇒ broadcast. Test fixtures start the pseudonymous
         // registry empty with a zero local pseudonym; a real local pseudonym
@@ -2050,7 +2056,7 @@ impl PerContextState {
             payment_receipts: VecDeque::new(),
             broadcast_context: None,
             migration_state: None,
-            governance: GovernanceState::new_fresh_for_actor(context_id_str, admin_did, clock),
+            governance: GovernanceState::new_fresh_for_actor(context_id_str, clock),
             epoch: EpochState::new_fresh_for_actor(context_id_str),
             access: AccessControlState::new_empty_for_actor(),
             ttl: TtlState::new_fresh_for_actor(),
@@ -4380,7 +4386,9 @@ mod tests {
         // Membership + role.
         assert_eq!(membership.count(), 0);
         assert!(members.is_empty());
-        assert!(role_state.members().is_empty());
+        // The role state holds the fixture admin alone, as genesis does.
+        assert_eq!(role_state.members().len(), 1);
+        assert!(!role_state.admin().is_empty());
 
         // Event buffers + logs.
         assert!(event_log.is_none());

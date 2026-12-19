@@ -265,7 +265,7 @@ pub fn snapshot_context(ctx: &PerContextState) -> ContextSnapshot {
         threshold_value: ctx.governance.class_s.threshold_value,
         capability_requirements: ctx.governance.class_s.capability_requirements.clone(),
         pruning_policy: ctx.governance.pruning_policy.clone(),
-        governance_model_config: Some(ctx.governance_model_config()),
+        governance_model_config: ctx.governance_model_config(),
         economic_policy: ctx.governance.economic_policy.clone(),
         budget_tracker: ctx.governance.budget_tracker.clone(),
         approved_proposals: ctx.governance.approved_proposals.clone(),

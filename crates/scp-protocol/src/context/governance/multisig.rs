@@ -5,7 +5,7 @@
 //! [`GovernanceContext::quorum`], which the runtime builds from the context's
 //! role state and stored threshold on every call (ADR-031 §6), so a signer or
 //! threshold change applies to the next decision with no copy to update. Only a
-//! signer that is a member ([`SignerQuorum::voting`]) proposes, votes, withdraws,
+//! signer that is a member ([`GovernanceRoster::voting`]) proposes, votes, withdraws,
 //! cosigns, or counts in the tally. Votes are order-independent. Vote withdrawal is permitted while
 //! the proposal is [`Pending`](super::ProposalStatus::Pending). Proposals
 //! that do not reach quorum within the voting window expire.
@@ -14,7 +14,7 @@
 //!
 //! After each vote, `resolve()` checks:
 //!
-//! Only votes from [`SignerQuorum::voting`] count, and a zero threshold approves
+//! Only votes from [`GovernanceRoster::voting`] count, and a zero threshold approves
 //! nothing.
 //!
 //! 1. `approvals >= threshold` -> [`Approved`](super::ProposalStatus::Approved).
@@ -34,8 +34,8 @@ use std::collections::{HashMap, HashSet};
 use super::{
     CheckpointAttestationStatus, CosignedCheckpoint, GovernanceAction, GovernanceContext,
     GovernanceEngine, GovernanceError, GovernanceEvent, GovernanceModelConfig, GovernanceProposal,
-    KeyResolver, ProposalId, ProposalStatus, ProposeIntent, RejectionReason, SignedVote,
-    SignerQuorum, VoteIntent, VoteType,
+    GovernanceRoster, KeyResolver, ProposalId, ProposalStatus, ProposeIntent, RejectionReason,
+    SignedVote, VoteIntent, VoteType,
 };
 use scp_did::{DID, SigningKeyId};
 
@@ -124,7 +124,7 @@ impl ThresholdEngine {
     /// if it remains `Pending`. A zero threshold approves nothing.
     fn evaluate_resolution(
         proposal: &GovernanceProposal,
-        quorum: &SignerQuorum,
+        quorum: &GovernanceRoster,
         now: u64,
     ) -> Option<ProposalStatus> {
         let counted = |votes: &[SignedVote]| -> usize {
@@ -540,12 +540,12 @@ impl GovernanceEngine for ThresholdEngine {
         Box::new(self.clone())
     }
 
-    fn model_config(&self, quorum: &SignerQuorum) -> GovernanceModelConfig {
-        GovernanceModelConfig::Threshold {
+    fn model_config(&self, quorum: &GovernanceRoster) -> Option<GovernanceModelConfig> {
+        Some(GovernanceModelConfig::Threshold {
             signers: quorum.signers.clone(),
             threshold: quorum.threshold,
             voting_window_secs: self.voting_window_secs,
-        }
+        })
     }
 
     fn eligible_voters(&self, context: &GovernanceContext) -> Vec<DID> {
@@ -632,7 +632,7 @@ impl GovernanceEngine for ThresholdEngine {
         }
     }
 
-    fn checkpoint_cosignature_requirements(&self, quorum: &SignerQuorum) -> (Vec<DID>, usize) {
+    fn checkpoint_cosignature_requirements(&self, quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
         // Threshold: require M-of-N cosignatures from the signers that are
         // members (ADR-031 §9).
         (
@@ -643,7 +643,7 @@ impl GovernanceEngine for ThresholdEngine {
 
     fn validate_checkpoint_cosignatures(
         &self,
-        quorum: &SignerQuorum,
+        quorum: &GovernanceRoster,
         cosignatures: &[CosignedCheckpoint],
         checkpoint_hash: &[u8; 32],
     ) -> Result<CheckpointAttestationStatus, GovernanceError> {
@@ -767,13 +767,12 @@ mod tests {
     fn test_context_at(now: u64) -> GovernanceContext {
         GovernanceContext {
             context_id: "ctx-multisig-001".to_owned(),
-            quorum: SignerQuorum::default(),
+            quorum: GovernanceRoster::single_admin(alice()),
             members: vec![
                 (alice(), "admin".to_owned()),
                 (bob(), "member".to_owned()),
                 (carol(), "member".to_owned()),
             ],
-            admin_dids: vec![alice()],
             current_epoch: Some(1),
             now,
         }
@@ -823,11 +822,12 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// A quorum of `voting` members out of `signers`, with `threshold`.
-    fn quorum(signers: &[DID], voting: &[DID], threshold: u32) -> SignerQuorum {
-        SignerQuorum {
+    fn quorum(signers: &[DID], voting: &[DID], threshold: u32) -> GovernanceRoster {
+        GovernanceRoster {
             signers: signers.to_vec(),
             voting: voting.to_vec(),
             threshold,
+            ..GovernanceRoster::default()
         }
     }
 
@@ -909,11 +909,11 @@ mod tests {
         assert_eq!(minimum, 2);
         assert_eq!(
             engine.model_config(&ctx.quorum),
-            GovernanceModelConfig::Threshold {
+            Some(GovernanceModelConfig::Threshold {
                 signers: abc.to_vec(),
                 threshold: 2,
                 voting_window_secs: 86_400,
-            },
+            }),
             "the stored configuration names every signer, departed or not"
         );
         assert_eq!(engine.eligible_voters(&ctx), vec![alice(), bob()]);
@@ -947,8 +947,8 @@ mod tests {
     #[test]
     fn propose_creates_pending_with_first_approval() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, events) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -970,8 +970,8 @@ mod tests {
     #[test]
     fn propose_1_of_n_auto_resolves() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 1));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 1));
 
         let (proposal, events) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -992,7 +992,7 @@ mod tests {
     #[test]
     fn propose_rejects_non_signer() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx = test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob()], 2));
+        let ctx = test_context().with_quorum(GovernanceRoster::all_members(&[alice(), bob()], 2));
 
         let result = engine.propose(&dave(), default_action(), &ctx, &sk_dave());
         assert!(matches!(
@@ -1008,8 +1008,8 @@ mod tests {
     #[test]
     fn approve_reaches_threshold() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1033,7 +1033,7 @@ mod tests {
     #[test]
     fn approve_rejects_non_signer() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx = test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob()], 2));
+        let ctx = test_context().with_quorum(GovernanceRoster::all_members(&[alice(), bob()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1048,8 +1048,8 @@ mod tests {
     #[test]
     fn approve_rejects_duplicate_vote() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 3));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 3));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1066,8 +1066,8 @@ mod tests {
     fn reject_makes_approval_impossible() {
         // 2-of-3: if 2 reject, approval is impossible (rejections > 3 - 2 = 1).
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1099,8 +1099,8 @@ mod tests {
     #[test]
     fn approve_rejected_after_deadline() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1109,7 +1109,7 @@ mod tests {
 
         // Advance time past the deadline.
         let expired_ctx = test_context_at(ctx.now + 86_400)
-            .with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let result = engine.approve(&pid, &bob(), &expired_ctx, &sk_bob());
         assert!(matches!(
@@ -1121,8 +1121,8 @@ mod tests {
     #[test]
     fn reject_rejected_after_deadline() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1131,7 +1131,7 @@ mod tests {
 
         // Advance time past the deadline.
         let expired_ctx = test_context_at(ctx.now + 86_400)
-            .with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let result = engine.reject(&pid, &bob(), &expired_ctx, &sk_bob());
         assert!(matches!(
@@ -1143,8 +1143,8 @@ mod tests {
     #[test]
     fn approve_accepted_just_before_deadline() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1153,7 +1153,7 @@ mod tests {
 
         // One second before deadline should still work.
         let just_before = test_context_at(ctx.now + 86_400 - 1)
-            .with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let result = engine.approve(&pid, &bob(), &just_before, &sk_bob());
         assert!(result.is_ok());
@@ -1166,8 +1166,8 @@ mod tests {
     #[test]
     fn resolve_produces_expired_event() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1176,7 +1176,7 @@ mod tests {
 
         // Advance time past the deadline.
         let expired_ctx = test_context_at(ctx.now + 86_400)
-            .with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (status, events) = engine.resolve(&pid, &expired_ctx).expect("ok");
         assert_eq!(status, ProposalStatus::Expired);
@@ -1195,8 +1195,8 @@ mod tests {
     #[test]
     fn resolve_no_events_when_still_pending() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1212,8 +1212,8 @@ mod tests {
     #[test]
     fn resolve_returns_status_and_events_for_already_terminal() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1237,8 +1237,8 @@ mod tests {
     fn withdraw_vote_accessible_via_trait() {
         let engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
         let mut boxed: Box<dyn GovernanceEngine> = Box::new(engine);
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = boxed
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1257,8 +1257,8 @@ mod tests {
     fn resolve_accessible_via_trait() {
         let engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
         let mut boxed: Box<dyn GovernanceEngine> = Box::new(engine);
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = boxed
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1275,7 +1275,7 @@ mod tests {
         use super::super::SingleAdminEngine;
 
         let mut engine: Box<dyn GovernanceEngine> =
-            Box::new(SingleAdminEngine::new(alice(), mock_resolver()));
+            Box::new(SingleAdminEngine::new(mock_resolver()));
         let ctx = test_context();
 
         let action = GovernanceAction::CloseContext { reason: None };
@@ -1304,8 +1304,8 @@ mod tests {
     #[test]
     fn withdraw_vote_allows_revote() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1330,8 +1330,8 @@ mod tests {
     #[test]
     fn withdraw_vote_rejects_non_voter() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1349,8 +1349,8 @@ mod tests {
     #[test]
     fn withdraw_vote_rejects_after_deadline() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1358,7 +1358,7 @@ mod tests {
         let pid = proposal.proposal_id;
 
         let expired_ctx = test_context_at(ctx.now + 86_400)
-            .with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
         let result = engine.withdraw_vote(&pid, &alice(), &expired_ctx);
         assert!(matches!(
             result.unwrap_err(),
@@ -1373,22 +1373,22 @@ mod tests {
     #[test]
     fn model_config_returns_threshold_variant() {
         let engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let config = engine.model_config(&SignerQuorum::all_members(&[alice(), bob()], 2));
+        let config = engine.model_config(&GovernanceRoster::all_members(&[alice(), bob()], 2));
         assert_eq!(
             config,
-            GovernanceModelConfig::Threshold {
+            Some(GovernanceModelConfig::Threshold {
                 signers: vec![alice(), bob()],
                 threshold: 2,
                 voting_window_secs: 86_400,
-            }
+            })
         );
     }
 
     #[test]
     fn eligible_voters_returns_signers() {
         let engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
         let voters = engine.eligible_voters(&ctx);
         assert_eq!(voters, vec![alice(), bob(), carol()]);
     }
@@ -1410,7 +1410,7 @@ mod tests {
     #[test]
     fn duplicate_proposal_rejected() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx = test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob()], 2));
+        let ctx = test_context().with_quorum(GovernanceRoster::all_members(&[alice(), bob()], 2));
 
         let _ = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1429,7 +1429,7 @@ mod tests {
     #[test]
     fn approve_unknown_proposal() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx = test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob()], 2));
+        let ctx = test_context().with_quorum(GovernanceRoster::all_members(&[alice(), bob()], 2));
         let fake_id = [0u8; 32];
 
         let result = engine.approve(&fake_id, &alice(), &ctx, &sk_alice());
@@ -1442,7 +1442,7 @@ mod tests {
     #[test]
     fn reject_unknown_proposal() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx = test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob()], 2));
+        let ctx = test_context().with_quorum(GovernanceRoster::all_members(&[alice(), bob()], 2));
         let fake_id = [0u8; 32];
 
         let result = engine.reject(&fake_id, &alice(), &ctx, &sk_alice());
@@ -1459,8 +1459,8 @@ mod tests {
     #[test]
     fn full_lifecycle_2_of_3_approval() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         // 1. Alice proposes (counts as first approval).
         let (proposal, create_events) = engine
@@ -1496,8 +1496,8 @@ mod tests {
     #[test]
     fn full_lifecycle_2_of_3_rejection() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1527,8 +1527,8 @@ mod tests {
     #[test]
     fn full_lifecycle_expiry() {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1537,7 +1537,7 @@ mod tests {
 
         // Advance time past deadline.
         let expired_ctx = test_context_at(ctx.now + 86_400)
-            .with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         // resolve() triggers expiry.
         let (status, events) = engine.resolve(&pid, &expired_ctx).expect("ok");
@@ -1554,8 +1554,8 @@ mod tests {
         use crate::context::governance::verify_vote;
 
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1576,8 +1576,8 @@ mod tests {
         use crate::context::governance::verify_vote;
 
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1602,8 +1602,8 @@ mod tests {
         use crate::context::governance::verify_proposal_votes;
 
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1647,8 +1647,8 @@ mod tests {
         // AC: construct a ThresholdEngine with a mock resolver, submit a vote
         // with a valid signature from a known key, verify it is recorded.
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1679,8 +1679,8 @@ mod tests {
         // but we sign with Carol's key ([3u8;32]) while claiming to be Bob.
         // This simulates a forgery: correct DID, wrong signing key.
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1731,7 +1731,7 @@ mod tests {
         };
 
         let mut engine = ThresholdEngine::new(86_400, resolver_without_dave).expect("valid");
-        let ctx = test_context().with_quorum(SignerQuorum::all_members(
+        let ctx = test_context().with_quorum(GovernanceRoster::all_members(
             &[alice(), bob(), carol(), dave()],
             2,
         ));
@@ -1757,8 +1757,8 @@ mod tests {
 
         // Part 1: valid votes reach Approved.
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1801,7 +1801,7 @@ mod tests {
         let signers = vec![alice(), bob()];
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid config");
         let ctx =
-            test_context_at(1_700_000_000).with_quorum(SignerQuorum::all_members(&signers, 2));
+            test_context_at(1_700_000_000).with_quorum(GovernanceRoster::all_members(&signers, 2));
 
         let action = GovernanceAction::SetEconomicPolicy {
             policy: crate::economy::types::EconomicPolicy {
@@ -1829,7 +1829,7 @@ mod tests {
         let signers = vec![alice(), bob()];
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid config");
         let ctx =
-            test_context_at(1_700_000_000).with_quorum(SignerQuorum::all_members(&signers, 2));
+            test_context_at(1_700_000_000).with_quorum(GovernanceRoster::all_members(&signers, 2));
 
         let action = GovernanceAction::ApproveSpend {
             spender: alice(),
@@ -1846,7 +1846,7 @@ mod tests {
         let signers = vec![alice(), bob()];
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid config");
         let ctx =
-            test_context_at(1_700_000_000).with_quorum(SignerQuorum::all_members(&signers, 2));
+            test_context_at(1_700_000_000).with_quorum(GovernanceRoster::all_members(&signers, 2));
 
         let action = GovernanceAction::LockEconomicPolicy;
 
@@ -1872,8 +1872,8 @@ mod tests {
         // attempt would fail signature verification — but the AlreadyVoted
         // dedup runs first, so it is caught as a double vote.
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 3));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 3));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1898,8 +1898,8 @@ mod tests {
         // signature verification, so the error is NotEligible — not
         // InvalidSignature / UnknownVoter.
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
-        let ctx =
-            test_context().with_quorum(SignerQuorum::all_members(&[alice(), bob(), carol()], 2));
+        let ctx = test_context()
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())

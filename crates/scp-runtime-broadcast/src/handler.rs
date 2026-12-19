@@ -1847,16 +1847,17 @@ mod tests {
                 None
             }
         });
-        let mut engine = SingleAdminEngine::new(DID(CREATOR_DID.to_owned()), resolver);
+        let mut engine = SingleAdminEngine::new(resolver);
         let (proposal, _events) = engine
             .propose(
                 &DID(CREATOR_DID.to_owned()),
                 action,
                 &GovernanceContext {
-                    quorum: scp_protocol::context::governance::SignerQuorum::default(),
+                    quorum: scp_protocol::context::governance::GovernanceRoster::single_admin(DID(
+                        CREATOR_DID.to_owned(),
+                    )),
                     context_id: ctx_hex.to_owned(),
                     members: vec![(DID(CREATOR_DID.to_owned()), "admin".to_owned())],
-                    admin_dids: vec![DID(CREATOR_DID.to_owned())],
                     current_epoch: Some(0),
                     now: 1_700_000_000,
                 },
@@ -2108,7 +2109,7 @@ mod tests {
                 None
             }
         });
-        let mut engine = SingleAdminEngine::new(DID(CREATOR_DID.to_owned()), resolver);
+        let mut engine = SingleAdminEngine::new(resolver);
         let (proposal, _events) = engine
             .propose(
                 &DID(CREATOR_DID.to_owned()),
@@ -2117,10 +2118,11 @@ mod tests {
                     access: AccessScope::Read,
                 },
                 &GovernanceContext {
-                    quorum: scp_protocol::context::governance::SignerQuorum::default(),
+                    quorum: scp_protocol::context::governance::GovernanceRoster::single_admin(DID(
+                        CREATOR_DID.to_owned(),
+                    )),
                     context_id: ctx_hex.clone(),
                     members: vec![(DID(CREATOR_DID.to_owned()), "admin".to_owned())],
-                    admin_dids: vec![DID(CREATOR_DID.to_owned())],
                     current_epoch: Some(0),
                     now: 1_700_000_000,
                 },
@@ -2612,8 +2614,8 @@ mod tests {
 
         fn model_config(
             &self,
-            quorum: &scp_protocol::context::governance::SignerQuorum,
-        ) -> scp_protocol::context::governance::GovernanceModelConfig {
+            quorum: &scp_protocol::context::governance::GovernanceRoster,
+        ) -> Option<scp_protocol::context::governance::GovernanceModelConfig> {
             self.inner.model_config(quorum)
         }
 
@@ -2660,14 +2662,14 @@ mod tests {
 
         fn checkpoint_cosignature_requirements(
             &self,
-            quorum: &scp_protocol::context::governance::SignerQuorum,
+            quorum: &scp_protocol::context::governance::GovernanceRoster,
         ) -> (Vec<DID>, usize) {
             self.inner.checkpoint_cosignature_requirements(quorum)
         }
 
         fn validate_checkpoint_cosignatures(
             &self,
-            quorum: &scp_protocol::context::governance::SignerQuorum,
+            quorum: &scp_protocol::context::governance::GovernanceRoster,
             cosignatures: &[scp_protocol::context::governance::CosignedCheckpoint],
             checkpoint_hash: &[u8; 32],
         ) -> Result<
@@ -3747,7 +3749,6 @@ mod tests {
         let creator_vk = creator_key().verifying_key();
         state.governance_mut().engine =
             Box::new(scp_protocol::context::governance::SingleAdminEngine::new(
-                DID(CREATOR_DID.to_owned()),
                 Arc::new(move |did: &DID, kid: SigningKeyId| {
                     (did.as_ref() == CREATOR_DID && kid == SigningKeyId::Active)
                         .then_some(creator_vk)

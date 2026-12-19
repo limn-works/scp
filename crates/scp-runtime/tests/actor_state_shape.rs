@@ -72,7 +72,8 @@ fn per_context_state_encrypted_public_fields_accessible() {
     // Membership + role.
     assert_eq!(s.membership.count(), 0);
     assert_eq!(s.members.len(), 0);
-    assert_eq!(s.role_state.members().len(), 0);
+    // The role state holds the fixture admin alone, as genesis does.
+    assert_eq!(s.role_state.members().len(), 1);
 
     // Event buffers + logs.
     assert!(s.event_log.is_none());

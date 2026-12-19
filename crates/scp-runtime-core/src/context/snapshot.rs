@@ -338,7 +338,7 @@ pub fn build_snapshot_from_state(
         threshold_value: state.governance.class_s.threshold_value,
         capability_requirements: state.governance.class_s.capability_requirements.clone(),
         pruning_policy: state.governance.pruning_policy.clone(),
-        governance_model_config: Some(state.governance_model_config()),
+        governance_model_config: state.governance_model_config(),
         economic_policy: state.governance.economic_policy.clone(),
         budget_tracker: state.governance.budget_tracker.clone(),
         approved_proposals: state.governance.approved_proposals.clone(),

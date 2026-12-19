@@ -6345,6 +6345,7 @@ struct RoleStateRefusal {
 fn role_state_refusal_cases() -> Vec<RoleStateRefusal> {
     let mut cases = entry_refusals();
     cases.extend(model_refusals());
+    cases.extend(config_refusals());
     cases
 }
 
@@ -6414,7 +6415,6 @@ fn entry_refusals() -> Vec<RoleStateRefusal> {
 /// The cases that break a rule the governance model or the ceiling policy
 /// sets.
 fn model_refusals() -> Vec<RoleStateRefusal> {
-    use scp_protocol::context::governance::GovernanceModelConfig;
     use scp_protocol::context::roles::{Capability, CapabilityCeiling, RoleStateError};
     vec![
         RoleStateRefusal {
@@ -6466,6 +6466,15 @@ fn model_refusals() -> Vec<RoleStateRefusal> {
             }),
             want: RoleStateError::CeilingDiffersFromGenesis,
         },
+    ]
+}
+
+/// The cases whose stored governance configuration or admin disagrees with
+/// the params and the role state.
+fn config_refusals() -> Vec<RoleStateRefusal> {
+    use scp_protocol::context::governance::GovernanceModelConfig;
+    use scp_protocol::context::roles::RoleStateError;
+    vec![
         RoleStateRefusal {
             name: "stored engine configuration names another signer set",
             threshold: true,
@@ -6489,6 +6498,22 @@ fn model_refusals() -> Vec<RoleStateRefusal> {
                 }
             }),
             want: RoleStateError::GovernanceConfigDiffers { field: "threshold" },
+        },
+        RoleStateRefusal {
+            name: "stored engine configuration names another admin",
+            threshold: false,
+            edit: Box::new(|s| {
+                s.governance_model_config = Some(GovernanceModelConfig::SingleAdmin {
+                    admin_did: DID("did:example:not-the-admin".to_owned()),
+                });
+            }),
+            want: RoleStateError::GovernanceConfigDiffers { field: "admin" },
+        },
+        RoleStateRefusal {
+            name: "role-state record names no admin",
+            threshold: false,
+            edit: Box::new(|s| s.role_state.admin.clear()),
+            want: RoleStateError::AdminMissing,
         },
         RoleStateRefusal {
             name: "stored engine configuration names another model",

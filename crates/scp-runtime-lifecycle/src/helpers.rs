@@ -81,7 +81,6 @@ use std::sync::Arc;
 
 use scp_did::DID;
 use scp_protocol::context::builder::ContextCreationError;
-use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::mls_integration::EpochCoordinator;
 use scp_protocol::context::membership::{ContextEvent, KeyPackage, MembershipState, ReceiveBuffer};
 use scp_protocol::context::roles::{Capability, ContextRoleState};
@@ -713,7 +712,7 @@ async fn final_close_checkpoint(
 ///
 /// Multi-admin contexts (any governance model other than `SingleAdmin`)
 /// MUST close through the governance path. The actor-shape body
-/// enforces that gate against `state.governance_model_config()`.
+/// enforces that gate against the context's governance model.
 ///
 /// # Errors
 ///
@@ -740,8 +739,8 @@ pub async fn close_context_with_key(
 
     // Gate: multi-admin models must use governance path (SCP-270, ADR-031).
     if !matches!(
-        cell.governance_model_config(),
-        GovernanceModelConfig::SingleAdmin { .. }
+        cell.handle.params().governance,
+        scp_protocol::context::params::GovernanceModel::SingleAdmin
     ) {
         return Err(ContextError::PermissionDenied(
             "multi-admin contexts must close through governance \
@@ -1704,11 +1703,8 @@ pub async fn create_context(
         &params,
         scp_runtime_core::context::params_validation::ParamsOrigin::Creation,
     )?;
-    let governance_engine = state::create_governance_engine(
-        &params.governance,
-        &creator_did,
-        Arc::clone(&deps.key_resolver),
-    )?;
+    let governance_engine =
+        state::create_governance_engine(&params.governance, Arc::clone(&deps.key_resolver))?;
     // Creator assigns the ContextCreated leaf timestamp from its own clock.
     // This is the convergent-by-construction value WHEN cross-member leaf
     // replication lands (every member would copy it); the receive-side append
@@ -3844,10 +3840,12 @@ mod restore_reconcile_tests {
 
     /// ADR-031 §6: a self-service join writes nothing for a signer and cannot
     /// fail on a signer rule. A joiner that genesis `signers` names, joining
-    /// under a ceiling in effect without either signer capability, is admitted
-    /// holding neither, and holds both once the ceiling contains them again.
+    /// under a ceiling in effect without `GovernancePropose`, is admitted
+    /// holding `GovernanceVote` and not the proposal right, and holds it once
+    /// the ceiling contains it again. (A `Threshold` ceiling always holds
+    /// `GovernanceVote`.)
     #[tokio::test]
-    async fn self_service_join_admits_named_signer_under_voteless_ceiling() {
+    async fn self_service_join_admits_named_signer_under_proposeless_ceiling() {
         use scp_protocol::context::params::{CeilingPolicy, GovernanceModel};
         use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
 
@@ -3899,6 +3897,7 @@ mod restore_reconcile_tests {
             .set_ceiling(CapabilityCeiling::new([
                 Capability::MessagesRead,
                 Capability::MessagesWrite,
+                Capability::GovernanceVote,
             ]))
             .expect("well-formed ceiling");
         let mut cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(state);
@@ -3913,7 +3912,7 @@ mod restore_reconcile_tests {
                 Ok(state.role_state.admit(admission, &scp_clock::SystemClock))
             })
             .await
-            .expect("a named signer is admitted under a voteless ceiling");
+            .expect("a named signer is admitted under a proposeless ceiling");
         helpers::join_context_membership(
             &mut cell.class_c_view(),
             &deps,
@@ -3922,15 +3921,18 @@ mod restore_reconcile_tests {
             tokens,
             scp_protocol::context::builder::AddMemberOutput::default(),
         )
-        .expect("a named signer joins under a voteless ceiling");
+        .expect("a named signer joins under a proposeless ceiling");
         assert!(cell.membership.contains(&joiner));
         assert!(cell.role_state.is_signer(joiner.as_ref()));
-        for cap in [Capability::GovernanceVote, Capability::GovernancePropose] {
-            assert!(
-                !cell.role_state.member_has_capability(joiner.as_ref(), &cap),
-                "{cap}"
-            );
-        }
+        assert!(
+            cell.role_state
+                .member_has_capability(joiner.as_ref(), &Capability::GovernanceVote)
+        );
+        assert!(
+            !cell
+                .role_state
+                .member_has_capability(joiner.as_ref(), &Capability::GovernancePropose)
+        );
 
         cell.commit_class_s_keep(&deps, &ctx_id, |mut view| {
             view.rest_mut()
@@ -3940,12 +3942,11 @@ mod restore_reconcile_tests {
         })
         .await
         .expect("raise the ceiling");
-        for cap in [Capability::GovernanceVote, Capability::GovernancePropose] {
-            assert!(
-                cell.role_state.member_has_capability(joiner.as_ref(), &cap),
-                "the raise gives the signer {cap}; the member role does not"
-            );
-        }
+        assert!(
+            cell.role_state
+                .member_has_capability(joiner.as_ref(), &Capability::GovernancePropose),
+            "the raise gives the signer governance:propose; the member role does not"
+        );
     }
 
     /// A first-state writes future dropped before its first poll, as a task
