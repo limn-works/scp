@@ -151,6 +151,42 @@ impl Drop for NapiRelayHandle {
 /// only the relay is bound.
 #[napi]
 pub struct NapiNodeHandle {
+    /// The handle's state, shared with every clone an in-flight async export
+    /// owns. An async export clones the handle on the JS thread before it spawns its
+    /// future, so the future never reads the JS-owned object, which the host
+    /// may finalize while the future runs (persistence spec §17.6).
+    shared: Arc<NapiNodeHandleShared>,
+}
+
+impl Clone for NapiNodeHandle {
+    /// Shares the state; the state's own `Drop` runs once, when the last
+    /// clone drops.
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl std::ops::Deref for NapiNodeHandle {
+    type Target = NapiNodeHandleShared;
+
+    fn deref(&self) -> &NapiNodeHandleShared {
+        &self.shared
+    }
+}
+
+impl NapiNodeHandle {
+    /// Wraps freshly built handle state.
+    fn from_shared(shared: NapiNodeHandleShared) -> Self {
+        Self {
+            shared: Arc::new(shared),
+        }
+    }
+}
+
+/// The state of a [`NapiNodeHandle`].
+pub struct NapiNodeHandleShared {
     /// Shared with this instance's borrower registry, which holds a `Weak` to
     /// this same node so `SCP.shutdown()` stops it before releasing storage
     /// (see `scp_ffi_common::bridge_instance::InstanceBorrower`).
@@ -228,7 +264,6 @@ impl NapiNodeHandle {
     /// - `maxDeploySizeBytes`: max total deploy size in bytes (default 536870912).
     /// - `deployRetentionCount`: deploys to retain (default 2, max 8).
     /// - `cspOverride`: optional Content-Security-Policy override.
-    #[napi]
     #[allow(clippy::too_many_arguments)]
     pub async fn enable_site_projection(
         &self,
@@ -306,10 +341,48 @@ impl NapiNodeHandle {
             .map_err(node_err)
     }
 
+    /// The JS entry point of [`Self::enable_site_projection`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[allow(clippy::too_many_arguments)]
+    #[napi(js_name = "enableSiteProjection")]
+    pub fn spawn_enable_site_projection<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        admission: String,
+        hostname: String,
+        broadcast_key_hex: Option<String>,
+        author_did: Option<String>,
+        index_path: Option<String>,
+        max_assets_per_deploy: Option<u32>,
+        max_deploy_size_bytes: Option<i64>,
+        deploy_retention_count: Option<u32>,
+        csp_override: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.enable_site_projection(
+                context_id,
+                admission,
+                hostname,
+                broadcast_key_hex,
+                author_did,
+                index_path,
+                max_assets_per_deploy,
+                max_deploy_size_bytes,
+                deploy_retention_count,
+                csp_override,
+            )
+            .await
+        })
+    }
+
     /// Commits a deploy for a projected context (section 18.11.11).
     ///
     /// Returns the number of assets in the committed deploy.
-    #[napi]
     pub async fn commit_deploy(&self, context_id: String, deploy_id: String) -> napi::Result<u32> {
         validate_context_id(&context_id).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
         validate_deploy_id(&deploy_id).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
@@ -322,8 +395,23 @@ impl NapiNodeHandle {
             .map_err(|_| NapiError::from_reason(format!("asset count {count} exceeds u32::MAX")))
     }
 
+    /// The JS entry point of [`Self::commit_deploy`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "commitDeploy")]
+    pub fn spawn_commit_deploy<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        deploy_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, u32>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.commit_deploy(context_id, deploy_id).await })
+    }
+
     /// Rolls back to a previous deploy for a projected context (section 18.11.11).
-    #[napi]
     pub async fn rollback_deploy(&self, context_id: String, deploy_id: String) -> napi::Result<()> {
         validate_context_id(&context_id).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
         validate_deploy_id(&deploy_id).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
@@ -333,12 +421,42 @@ impl NapiNodeHandle {
             .map_err(node_err)
     }
 
+    /// The JS entry point of [`Self::rollback_deploy`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "rollbackDeploy")]
+    pub fn spawn_rollback_deploy<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        deploy_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.rollback_deploy(context_id, deploy_id).await })
+    }
+
     /// Deactivates HTTP broadcast projection for the given context.
-    #[napi]
     pub async fn disable_site_projection(&self, context_id: String) -> napi::Result<()> {
         validate_context_id(&context_id).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
         self.inner.disable_broadcast_projection(&context_id).await;
         Ok(())
+    }
+
+    /// The JS entry point of [`Self::disable_site_projection`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "disableSiteProjection")]
+    pub fn spawn_disable_site_projection<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.disable_site_projection(context_id).await })
     }
 
     /// Starts the HTTP server in the background on the given bind address.
@@ -353,7 +471,6 @@ impl NapiNodeHandle {
     /// with TLS configuration.
     ///
     /// Throws if the server is already running or binding fails.
-    #[napi]
     pub async fn serve(&self, bind_addr: Option<String>) -> napi::Result<String> {
         let addr = bind_addr
             .map(|s| {
@@ -374,17 +491,45 @@ impl NapiNodeHandle {
             .map_err(node_err)
     }
 
+    /// The JS entry point of [`Self::serve`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "serve")]
+    pub fn spawn_serve<'env>(
+        &self,
+        env: &'env napi::Env,
+        bind_addr: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.serve(bind_addr).await })
+    }
+
     /// Returns the HTTP URL of the background server, or `null` if not serving.
     ///
     /// Returns the literal bind address, which may contain `0.0.0.0` if the
     /// server was bound to the unspecified address.
-    #[napi]
     pub async fn http_url(&self) -> Option<String> {
         self.inner.http_url().await
     }
+
+    /// The JS entry point of [`Self::http_url`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "httpUrl")]
+    pub fn spawn_http_url<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Option<String>>> {
+        let this = self.clone();
+        env.spawn_future(async move { Ok(this.http_url().await) })
+    }
 }
 
-impl Drop for NapiNodeHandle {
+impl Drop for NapiNodeHandleShared {
     fn drop(&mut self) {
         server::stop_node(&self.bi.core, &self.inner);
         decrement_handle_count();
@@ -524,11 +669,11 @@ pub(crate) async fn node_start_on(
     let inner = server::register_node(&bi.core, node);
     auto_wire_context_manager(bi, &inner, &inner.internal_relay_url()).await?;
     increment_handle_count();
-    Ok(NapiNodeHandle {
+    Ok(NapiNodeHandle::from_shared(NapiNodeHandleShared {
         inner,
         bi: Arc::clone(bi),
         instance_id: bi.instance_id(),
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -623,11 +768,11 @@ pub(crate) async fn node_start_in_memory_on(
     auto_wire_context_manager(bi, &inner, &inner.internal_relay_url()).await?;
 
     increment_handle_count();
-    Ok(NapiNodeHandle {
+    Ok(NapiNodeHandle::from_shared(NapiNodeHandleShared {
         inner,
         bi: Arc::clone(bi),
         instance_id: bi.instance_id(),
-    })
+    }))
 }
 
 /// Per-bridge-instance implementation of `node_start_local` on a `testing`
@@ -692,11 +837,11 @@ pub(crate) async fn node_start_local_on(
     auto_wire_context_manager(bi, &inner, &inner.internal_relay_url()).await?;
 
     increment_handle_count();
-    Ok(NapiNodeHandle {
+    Ok(NapiNodeHandle::from_shared(NapiNodeHandleShared {
         inner,
         bi: Arc::clone(bi),
         instance_id: bi.instance_id(),
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------

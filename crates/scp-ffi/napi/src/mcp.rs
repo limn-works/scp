@@ -93,6 +93,19 @@ impl NapiMcpServerHandle {
     }
 }
 
+impl Clone for NapiMcpServerHandle {
+    /// Copies the id an in-flight async export reads, and counts the new
+    /// handle as every constructor does, because each handle's `Drop`
+    /// decrements the count (persistence spec §17.6).
+    fn clone(&self) -> Self {
+        crate::increment_handle_count();
+        Self {
+            handle_id: self.handle_id.clone(),
+            instance_id: self.instance_id,
+        }
+    }
+}
+
 impl Drop for NapiMcpServerHandle {
     fn drop(&mut self) {
         crate::decrement_handle_count();
@@ -114,6 +127,19 @@ impl NapiMcpClientHandle {
     #[must_use]
     pub fn handle_id(&self) -> String {
         self.handle_id.clone()
+    }
+}
+
+impl Clone for NapiMcpClientHandle {
+    /// Copies the id an in-flight async export reads, and counts the new
+    /// handle as every constructor does, because each handle's `Drop`
+    /// decrements the count (persistence spec §17.6).
+    fn clone(&self) -> Self {
+        crate::increment_handle_count();
+        Self {
+            handle_id: self.handle_id.clone(),
+            instance_id: self.instance_id,
+        }
     }
 }
 

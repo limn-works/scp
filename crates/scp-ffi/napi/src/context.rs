@@ -49,6 +49,50 @@ use crate::{decrement_handle_count, increment_handle_count};
 /// ```
 #[napi]
 pub struct NapiContextHandle {
+    /// The handle's state, shared with every clone an in-flight async export
+    /// owns. An async export clones the handle on the JS thread before it
+    /// spawns its future, so the future never reads the JS-owned object, which
+    /// the host may finalize while the future runs (persistence spec §17.6).
+    inner: Arc<NapiContextHandleInner>,
+}
+
+impl Clone for NapiContextHandle {
+    /// Shares the state; the handle count and the subscription teardown
+    /// belong to [`NapiContextHandleInner`], so they run once, when the last
+    /// clone drops.
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl std::ops::Deref for NapiContextHandle {
+    type Target = NapiContextHandleInner;
+
+    fn deref(&self) -> &NapiContextHandleInner {
+        &self.inner
+    }
+}
+
+impl NapiContextHandle {
+    /// Wraps freshly built handle state.
+    pub(crate) fn from_inner(inner: NapiContextHandleInner) -> Self {
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// The state of a handle no clone shares, for a test that edits a field
+    /// after building the handle; `None` once a clone exists.
+    #[cfg(all(test, feature = "testing"))]
+    pub(crate) fn inner_mut(&mut self) -> Option<&mut NapiContextHandleInner> {
+        Arc::get_mut(&mut self.inner)
+    }
+}
+
+/// The state of a [`NapiContextHandle`].
+pub struct NapiContextHandleInner {
     /// Unique identifier for this context.
     context_id: String,
     /// Current lifecycle state (guarded by a Mutex for interior mutability).
@@ -236,7 +280,7 @@ impl NapiContextHandle {
     }
 }
 
-impl Drop for NapiContextHandle {
+impl Drop for NapiContextHandleInner {
     fn drop(&mut self) {
         if let Ok(token) = self.subscription_cancel.lock() {
             token.cancel();
@@ -258,7 +302,7 @@ impl NapiContextHandle {
     ) -> Self {
         increment_handle_count();
         let instance_id = bi.instance_id();
-        let handle = Self {
+        let handle = Self::from_inner(NapiContextHandleInner {
             context_id,
             state: std::sync::Mutex::new(ContextState::Active),
             creator_did,
@@ -276,7 +320,7 @@ impl NapiContextHandle {
             subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bi: Arc::clone(bi),
             instance_id,
-        };
+        });
         crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
         handle
     }
@@ -888,7 +932,7 @@ pub(crate) async fn context_create_on(
     // no-op announcement; not replicating it here is intentional. Converging
     // the reference bridge is tracked separately.
 
-    let handle = NapiContextHandle {
+    let handle = NapiContextHandle::from_inner(NapiContextHandleInner {
         context_id,
         state: std::sync::Mutex::new(ContextState::Active),
         creator_did,
@@ -912,7 +956,7 @@ pub(crate) async fn context_create_on(
         subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         bi: Arc::clone(bi),
         instance_id: bi.instance_id(),
-    };
+    });
     crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
     increment_handle_count();
     Ok(handle)
@@ -1503,7 +1547,7 @@ pub(crate) async fn context_join_from_welcome_on(
     // actually signed. The custody + `#active` KeyHandle resolved above are
     // retained so the handle can sign subsequent context ops (send / export).
     let fields = handle_fields_from_core_params(core_handle.params());
-    let handle = NapiContextHandle {
+    let handle = NapiContextHandle::from_inner(NapiContextHandleInner {
         context_id: sealed.context_id,
         state: std::sync::Mutex::new(ContextState::Active),
         creator_did: sealed.creator_did,
@@ -1521,7 +1565,7 @@ pub(crate) async fn context_join_from_welcome_on(
         subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         bi: Arc::clone(bi),
         instance_id: bi.instance_id(),
-    };
+    });
     crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
     increment_handle_count();
     Ok(handle)
@@ -5763,7 +5807,7 @@ mod tests {
         );
         // Balances the decrement `NapiContextHandle`'s `Drop` runs.
         crate::increment_handle_count();
-        let handle = super::NapiContextHandle {
+        let handle = super::NapiContextHandle::from_inner(super::NapiContextHandleInner {
             context_id: format!("persona-test-{}", uuid::Uuid::new_v4()),
             state: std::sync::Mutex::new(super::ContextState::Active),
             creator_did: did.clone(),
@@ -5781,7 +5825,7 @@ mod tests {
             subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bi: Arc::clone(bi),
             instance_id: bi.instance_id(),
-        };
+        });
         crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
         (did, active_key, agent_key, handle)
     }
@@ -5917,7 +5961,7 @@ mod tests {
         )));
         // Balances the decrement `NapiContextHandle`'s `Drop` runs.
         crate::increment_handle_count();
-        let handle = super::NapiContextHandle {
+        let handle = super::NapiContextHandle::from_inner(super::NapiContextHandleInner {
             context_id: format!("persona-regress-{}", uuid::Uuid::new_v4()),
             state: std::sync::Mutex::new(super::ContextState::Active),
             creator_did: did.clone(),
@@ -5935,7 +5979,7 @@ mod tests {
             subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bi: Arc::clone(&bi),
             instance_id: bi.instance_id(),
-        };
+        });
         crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
 
         let signer =
@@ -6959,7 +7003,7 @@ mod tests {
 
         // Balances the decrement `NapiContextHandle`'s `Drop` runs.
         crate::increment_handle_count();
-        let mut handle = NapiContextHandle {
+        let mut handle = NapiContextHandle::from_inner(NapiContextHandleInner {
             context_id: "test-ctx-econ".to_owned(),
             state: Mutex::new(ContextState::Active),
             creator_did: "did:key:z6MkTest".to_owned(),
@@ -6977,7 +7021,7 @@ mod tests {
             subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bi: std::sync::Arc::clone(&bi),
             instance_id,
-        };
+        });
         crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
 
         // Initially None.
@@ -7088,7 +7132,10 @@ mod tests {
         creator_did: &str,
     ) -> super::NapiContextHandle {
         let mut handle = active_handle_for(bi, context_id, creator_did);
-        handle.ceiling = scp_core::context::roles::default_ceiling()
+        handle
+            .inner_mut()
+            .expect("no clone shares a fresh handle")
+            .ceiling = scp_core::context::roles::default_ceiling()
             .to_ucan_string_set()
             .into_iter()
             .collect();
@@ -7725,8 +7772,9 @@ mod tests {
         .expect("test supervisor context creation must succeed");
         crate::runtime::register_test_context(&bi, &ctx_id);
         let mut handle = active_handle_for(&bi, &ctx_id, &owner_did);
-        handle.custody.clone_from(&stranger.inner.custody);
-        handle.signing_key = stranger
+        let fields = handle.inner_mut().expect("no clone shares a fresh handle");
+        fields.custody.clone_from(&stranger.inner.custody);
+        fields.signing_key = stranger
             .inner
             .scp_identity
             .as_ref()
@@ -9647,7 +9695,7 @@ mod tests {
         // Build a handle with NO retained custody — the externally-loaded shape.
         // Balances the decrement `NapiContextHandle`'s `Drop` runs.
         crate::increment_handle_count();
-        let handle = NapiContextHandle {
+        let handle = NapiContextHandle::from_inner(NapiContextHandleInner {
             context_id: ctx_id.clone(),
             state: std::sync::Mutex::new(ContextState::Active),
             creator_did: creator.0.clone(),
@@ -9665,7 +9713,7 @@ mod tests {
             subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bi: std::sync::Arc::clone(&bi),
             instance_id: bi.instance_id(),
-        };
+        });
         crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
 
         let err = super::context_export_on(&bi, &handle)

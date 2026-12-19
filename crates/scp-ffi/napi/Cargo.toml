@@ -136,6 +136,9 @@ scp-crypto = { path = "../../scp-crypto", features = ["testing"] }
 
 [build-dependencies]
 napi-build = "2"
+# build.rs parses `src/` to refuse `#[napi] async fn` (persistence spec §17.6).
+# `full` parses items and statements; `visit` walks them.
+syn = { version = "2", features = ["full", "visit"] }
 
 [lints]
 workspace = true

@@ -81,8 +81,11 @@ use crate::ucan::NapiUcanToken;
 // CodeQL flags this as an invalid-pointer deref. It is safe by construction:
 // `ToNapiValue` boxes the `Scp` via `Box::into_raw` and registers a
 // finalizer (`ObjectFinalize`) with N-API. The pointer is non-null,
-// well-aligned, and live for as long as the JS object is reachable —
-// standard napi-rs class plumbing. The identical pattern is used by 10
+// well-aligned, and live until the finalizer runs — standard napi-rs class
+// plumbing. The host runs every finalizer when its environment tears down at
+// process exit, whether or not the object is still reachable, so no async
+// export reads the object from its future: each one clones what it needs on
+// the JS thread before it spawns (persistence spec §17.6). The identical pattern is used by 10
 // other `#[napi]` structs in this crate (NapiContextHandle, NapiIdentity,
 // NapiMcpServerHandle, NapiMcpClientHandle, NapiTransportManager,
 // NapiUcanToken, NapiRelayHandle, NapiNodeHandle, NapiFullStackNode, Scp)
@@ -92,6 +95,16 @@ use crate::ucan::NapiUcanToken;
 pub struct Scp {
     /// The underlying per-bridge concrete instance.
     pub(crate) inner: Arc<NapiBridgeInstance>,
+}
+
+impl Clone for Scp {
+    /// Shares the bridge instance, for an async export's future to own
+    /// (persistence spec §17.6).
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 #[napi]
@@ -303,10 +316,24 @@ impl Scp {
     /// snapshot did not persist or the flush missed the deadline, and a
     /// transport error with `SCP-TRANS-5001` when the transport lock is
     /// poisoned. The instance stays running on either error.
-    #[napi]
     pub async fn suspend(&self, timeout_millis: napi::bindgen_prelude::BigInt) -> napi::Result<()> {
         let deadline = timeout_from_bigint(&timeout_millis).map_err(napi::Error::from)?;
         sdk_suspend(Arc::clone(&self.inner).suspend(deadline).await).map_err(napi::Error::from)
+    }
+
+    /// The JS entry point of [`Self::suspend`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "suspend")]
+    pub fn spawn_suspend<'env>(
+        &self,
+        env: &'env napi::Env,
+        timeout_millis: napi::bindgen_prelude::BigInt,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.suspend(timeout_millis).await })
     }
 
     /// Resumes a suspended bridge instance.
@@ -314,7 +341,6 @@ impl Scp {
     /// Clears the suspended flag, then runs the async work in the
     /// `BridgeInstanceCore::resume` default body (transport reconnect
     /// from pending relay URLs, persisted-context restoration).
-    #[napi]
     pub async fn resume(&self) -> napi::Result<()> {
         Arc::clone(&self.inner).resume().await.map_err(|e| {
             napi::Error::from(ScpNapiError::Context {
@@ -322,6 +348,20 @@ impl Scp {
                 code: codes::CTX_2000.to_owned(),
             })
         })
+    }
+
+    /// The JS entry point of [`Self::resume`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "resume")]
+    pub fn spawn_resume<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.resume().await })
     }
 
     /// Shuts down this bridge instance with a graceful deadline.
@@ -345,13 +385,27 @@ impl Scp {
     /// `SCP-STORAGE-8015` when the store was released but a context snapshot
     /// did not persist (the flush failed or missed the deadline). The
     /// instance is shut down either way.
-    #[napi]
     pub async fn shutdown(
         &self,
         timeout_millis: napi::bindgen_prelude::BigInt,
     ) -> napi::Result<()> {
         let timeout = timeout_from_bigint(&timeout_millis).map_err(napi::Error::from)?;
         sdk_shutdown(Arc::clone(&self.inner).shutdown(timeout).await).map_err(Into::into)
+    }
+
+    /// The JS entry point of [`Self::shutdown`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "shutdown")]
+    pub fn spawn_shutdown<'env>(
+        &self,
+        env: &'env napi::Env,
+        timeout_millis: napi::bindgen_prelude::BigInt,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.shutdown(timeout_millis).await })
     }
 
     /// Returns the instance id as a base-10 string.
@@ -397,7 +451,6 @@ impl Scp {
     /// `"encrypted_file"` resolves its inputs (`SCP-VALID-7001` for a bad
     /// `HOME` or `SCP_KEY_PASSPHRASE`) and then returns `SCP-IDENT-1100` before
     /// the key file opens (`03-identity.md` §3.10.10).
-    #[napi(js_name = "identityCreate")]
     pub async fn identity_create(
         &self,
         custody: String,
@@ -453,12 +506,27 @@ impl Scp {
         create_identity(Arc::clone(&self.inner), selection, false).await
     }
 
+    /// The JS entry point of [`Self::identity_create`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "identityCreate")]
+    pub fn spawn_identity_create<'env>(
+        &self,
+        env: &'env napi::Env,
+        custody: String,
+        testing_seed: Option<napi::bindgen_prelude::Buffer>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::identity::NapiIdentity>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.identity_create(custody, testing_seed).await })
+    }
+
     /// Per-instance equivalent of `identity_create_with_agent_key`.
     ///
     /// Same as [`Self::identity_create`] with no `testing_seed`, and the
     /// resulting identity also includes an `#agent` verification method in
     /// the DID document.
-    #[napi(js_name = "identityCreateWithAgentKey")]
     pub async fn identity_create_with_agent_key(
         &self,
         custody: String,
@@ -476,6 +544,21 @@ impl Scp {
         ensure_did_resolver_initialized_on(&self.inner).map_err(NapiError::from)?;
 
         create_identity(Arc::clone(&self.inner), selection, true).await
+    }
+
+    /// The JS entry point of [`Self::identity_create_with_agent_key`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "identityCreateWithAgentKey")]
+    pub fn spawn_identity_create_with_agent_key<'env>(
+        &self,
+        env: &'env napi::Env,
+        custody: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::identity::NapiIdentity>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.identity_create_with_agent_key(custody).await })
     }
 
     /// Creates a new DID identity whose key material lives in a caller-provided
@@ -574,7 +657,6 @@ impl Scp {
     /// back to DHT resolution. An identity created with
     /// `identityCreateWithCustody` is refused with `SCP-IDENT-1003`: it loads
     /// only through `identityLoadWithCustody` (spec §17.3).
-    #[napi(js_name = "identityLoad")]
     pub async fn identity_load(&self, did: String) -> napi::Result<crate::identity::NapiIdentity> {
         use crate::identity::NapiIdentityInner;
 
@@ -647,6 +729,21 @@ impl Scp {
         };
         crate::increment_handle_count();
         Ok(handle)
+    }
+
+    /// The JS entry point of [`Self::identity_load`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "identityLoad")]
+    pub fn spawn_identity_load<'env>(
+        &self,
+        env: &'env napi::Env,
+        did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::identity::NapiIdentity>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.identity_load(did).await })
     }
 
     /// Loads an identity created with `identityCreateWithCustody` on this
@@ -764,7 +861,6 @@ impl Scp {
     }
 
     /// Per-instance equivalent of `identity_resolve`.
-    #[napi(js_name = "identityResolve")]
     pub async fn identity_resolve(
         &self,
         did: String,
@@ -794,8 +890,23 @@ impl Scp {
         Ok(crate::identity::NapiDIDDocument::from(&document))
     }
 
+    /// The JS entry point of [`Self::identity_resolve`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "identityResolve")]
+    pub fn spawn_identity_resolve<'env>(
+        &self,
+        env: &'env napi::Env,
+        did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::identity::NapiDIDDocument>>
+    {
+        let this = self.clone();
+        env.spawn_future(async move { this.identity_resolve(did).await })
+    }
+
     /// Per-instance equivalent of `identity_create_link_attestation`.
-    #[napi(js_name = "identityCreateLinkAttestation")]
     #[allow(clippy::unused_async)] // napi-rs requires async for Promise return
     pub async fn identity_create_link_attestation(
         &self,
@@ -888,6 +999,37 @@ impl Scp {
         })
     }
 
+    /// The JS entry point of [`Self::identity_create_link_attestation`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[allow(clippy::too_many_arguments)]
+    #[napi(js_name = "identityCreateLinkAttestation")]
+    pub fn spawn_identity_create_link_attestation<'env>(
+        &self,
+        env: &'env napi::Env,
+        did: String,
+        platform: String,
+        handle: String,
+        proof: String,
+        verification_method: String,
+        platform_id: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.identity_create_link_attestation(
+                did,
+                platform,
+                handle,
+                proof,
+                verification_method,
+                platform_id,
+            )
+            .await
+        })
+    }
+
     /// Per-instance equivalent of `identity_link_attestations`.
     #[napi(js_name = "identityLinkAttestations")]
     pub fn identity_link_attestations(&self, did: String) -> napi::Result<String> {
@@ -970,7 +1112,6 @@ impl Scp {
     /// (`signed_post` / `dns_record`) attestation whose external proof
     /// resource this bridge does not fetch. None of those four conditions is
     /// reported as `false`, because `false` on this surface reads as "forged".
-    #[napi]
     pub async fn identity_verify_link_attestation(
         &self,
         attestation_json: String,
@@ -1020,6 +1161,30 @@ impl Scp {
         )
         .await
         .map_err(|e| to_napi(&e))
+    }
+
+    /// The JS entry point of [`Self::identity_verify_link_attestation`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "identityVerifyLinkAttestation")]
+    pub fn spawn_identity_verify_link_attestation<'env>(
+        &self,
+        env: &'env napi::Env,
+        attestation_json: String,
+        issuer_public_key_hex: String,
+        reference_proof: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.identity_verify_link_attestation(
+                attestation_json,
+                issuer_public_key_hex,
+                reference_proof,
+            )
+            .await
+        })
     }
 
     /// Per-instance equivalent of `identity_execute_recovery` (spec §9.12).
@@ -1880,7 +2045,6 @@ impl Scp {
     /// `AddressResolution` objects sorted by trust level, and
     /// `unavailable_layers` names each layer this build could not query,
     /// with the reason.
-    #[napi(js_name = "addressResolve")]
     pub async fn address_resolve(
         &self,
         owner_did: String,
@@ -1962,6 +2126,26 @@ impl Scp {
         })
     }
 
+    /// The JS entry point of [`Self::address_resolve`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "addressResolve")]
+    pub fn spawn_address_resolve<'env>(
+        &self,
+        env: &'env napi::Env,
+        owner_did: String,
+        address: String,
+        known_contexts_json: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.address_resolve(owner_did, address, known_contexts_json)
+                .await
+        })
+    }
+
     // ====================================================================
     // #1549 Phase 4 PR 4 — sub-slice C: context operations on SCP.
     //
@@ -1973,7 +2157,6 @@ impl Scp {
     // ====================================================================
 
     /// Per-instance equivalent of the free-function `context_create`.
-    #[napi(js_name = "contextCreate")]
     pub async fn context_create(
         &self,
         identity: &NapiIdentity,
@@ -1981,6 +2164,26 @@ impl Scp {
     ) -> napi::Result<NapiContextHandle> {
         crate::napi_check_handle!(&self.inner.core, identity);
         crate::context::context_create_on(&self.inner, identity, params_json).await
+    }
+
+    /// The JS entry point of [`Self::context_create`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextCreate")]
+    pub fn spawn_context_create<'env>(
+        &self,
+        env: &'env napi::Env,
+        identity: &NapiIdentity,
+        params_json: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiContextHandle>> {
+        let this = self.clone();
+        let identity = identity.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &identity);
+            this.context_create(&identity, params_json).await
+        })
     }
 
     /// Reserves a pooled MLS `KeyPackage` under the owning identity for a
@@ -1991,12 +2194,26 @@ impl Scp {
     /// Welcome addressed to this reservation; the `reservationId` is passed back
     /// to `contextJoinFromWelcome`. The joiner's private signer state never
     /// leaves the node. `owningDid` MUST be a locally-custodied identity.
-    #[napi(js_name = "reserveKeyPackage")]
     pub async fn reserve_key_package(
         &self,
         owning_did: String,
     ) -> napi::Result<NapiKeyPackageReservation> {
         crate::context::reserve_key_package_on(&self.inner, owning_did).await
+    }
+
+    /// The JS entry point of [`Self::reserve_key_package`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "reserveKeyPackage")]
+    pub fn spawn_reserve_key_package<'env>(
+        &self,
+        env: &'env napi::Env,
+        owning_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiKeyPackageReservation>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.reserve_key_package(owning_did).await })
     }
 
     /// Joins an existing SCP context by opening a received sealed, signed
@@ -2011,7 +2228,6 @@ impl Scp {
     /// identity (never caller-supplied); a non-custodied joiner hard-fails before
     /// the single-use `KeyPackage` is consumed. Returns an active
     /// [`NapiContextHandle`] rebuilt from the AUTHENTICATED bundle params.
-    #[napi(js_name = "contextJoinFromWelcome")]
     pub async fn context_join_from_welcome(
         &self,
         owning_did: String,
@@ -2027,6 +2243,26 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::context_join_from_welcome`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextJoinFromWelcome")]
+    pub fn spawn_context_join_from_welcome<'env>(
+        &self,
+        env: &'env napi::Env,
+        owning_did: String,
+        sealed: NapiSealedInvitation,
+        reservation_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiContextHandle>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.context_join_from_welcome(owning_did, sealed, reservation_id)
+                .await
+        })
+    }
+
     /// Invites a member to an existing context, producing a sealed, signed
     /// invitation bundle (ADR-049 Phase 2J; FFI-02 Option A).
     ///
@@ -2040,7 +2276,6 @@ impl Scp {
     /// locally-custodied identity; the invite is signed under its `#active` key.
     /// The bundle carries the context's stored relay set (§5.12.3.1
     /// `relay_urls`), which the runtime reads; the caller supplies none.
-    #[napi(js_name = "inviteMember")]
     pub async fn invite_member(
         &self,
         context_id: String,
@@ -2058,8 +2293,28 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::invite_member`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "inviteMember")]
+    pub fn spawn_invite_member<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        creator_did: String,
+        invitee_did: String,
+        invitee_key_package: Vec<u8>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiInviteMemberOutcome>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.invite_member(context_id, creator_did, invitee_did, invitee_key_package)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_join`.
-    #[napi(js_name = "contextJoin")]
     pub async fn context_join(
         &self,
         handle: &NapiContextHandle,
@@ -2070,8 +2325,30 @@ impl Scp {
         crate::context::context_join_on(&self.inner, handle, identity_did, spending_ucan_jwt).await
     }
 
+    /// The JS entry point of [`Self::context_join`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextJoin")]
+    pub fn spawn_context_join<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        identity_did: String,
+        spending_ucan_jwt: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_join(&handle, identity_did, spending_ucan_jwt)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_leave`.
-    #[napi(js_name = "contextLeave")]
     pub async fn context_leave(
         &self,
         handle: &NapiContextHandle,
@@ -2081,8 +2358,27 @@ impl Scp {
         crate::context::context_leave_on(&self.inner, handle, identity_did).await
     }
 
+    /// The JS entry point of [`Self::context_leave`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextLeave")]
+    pub fn spawn_context_leave<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        identity_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_leave(&handle, identity_did).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_close`.
-    #[napi(js_name = "contextClose")]
     pub async fn context_close(
         &self,
         handle: &NapiContextHandle,
@@ -2092,8 +2388,27 @@ impl Scp {
         crate::context::context_close_on(&self.inner, handle, identity_did).await
     }
 
+    /// The JS entry point of [`Self::context_close`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextClose")]
+    pub fn spawn_context_close<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        identity_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_close(&handle, identity_did).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_send`.
-    #[napi(js_name = "contextSend")]
     pub async fn context_send(
         &self,
         handle: &NapiContextHandle,
@@ -2112,8 +2427,31 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::context_send`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextSend")]
+    pub fn spawn_context_send<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        identity_did: String,
+        payload: Vec<u8>,
+        spending_ucan_jwt: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_send(&handle, identity_did, payload, spending_ucan_jwt)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_subscribe`.
-    #[napi(js_name = "contextSubscribe")]
     pub async fn context_subscribe(
         &self,
         handle: &NapiContextHandle,
@@ -2124,6 +2462,29 @@ impl Scp {
         crate::context::context_subscribe_on(&self.inner, handle, identity_did, on_message).await
     }
 
+    /// The JS entry point of [`Self::context_subscribe`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextSubscribe")]
+    pub fn spawn_context_subscribe<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        identity_did: String,
+        on_message: napi::threadsafe_function::ThreadsafeFunction<Option<NapiMessage>>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_subscribe(&handle, identity_did, on_message)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_cancel_subscription`.
     #[napi(js_name = "contextCancelSubscription")]
     pub fn context_cancel_subscription(&self, handle: &NapiContextHandle) -> napi::Result<()> {
@@ -2132,10 +2493,28 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_member_count`.
-    #[napi(js_name = "contextMemberCount")]
     pub async fn context_member_count(&self, handle: &NapiContextHandle) -> napi::Result<u32> {
         crate::napi_check_handle!(&self.inner.core, handle);
         crate::context::context_member_count_on(&self.inner, handle).await
+    }
+
+    /// The JS entry point of [`Self::context_member_count`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextMemberCount")]
+    pub fn spawn_context_member_count<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, u32>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_member_count(&handle).await
+        })
     }
 
     /// Reconnects `identity_did`'s contexts after an offline period,
@@ -2152,13 +2531,29 @@ impl Scp {
     /// reported `failed` with no tier and its own `failure_code`
     /// (`SCP-TRANS-5102` absent, `SCP-TRANS-5103` unreadable) and keeps
     /// `needs_reconnect` set; the other contexts reconnect.
-    #[napi(js_name = "contextReconnect")]
     pub async fn context_reconnect(
         &self,
         identity_did: String,
         context_ids: Vec<String>,
     ) -> napi::Result<crate::context::NapiReconnectReport> {
         crate::context::context_reconnect_on(&self.inner, identity_did, context_ids).await
+    }
+
+    /// The JS entry point of [`Self::context_reconnect`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextReconnect")]
+    pub fn spawn_context_reconnect<'env>(
+        &self,
+        env: &'env napi::Env,
+        identity_did: String,
+        context_ids: Vec<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::context::NapiReconnectReport>>
+    {
+        let this = self.clone();
+        env.spawn_future(async move { this.context_reconnect(identity_did, context_ids).await })
     }
 
     /// Enables push: registers the device's push `token` for `platform` with
@@ -2171,13 +2566,29 @@ impl Scp {
     /// instance, `SCP-IDENT-1002` for one with no local member DID, and
     /// otherwise `SCP-TRANS-5104`: the device has no P-256 `#active` signing
     /// key to sign a `PushRegistration` with.
-    #[napi(js_name = "pushEnable")]
     pub async fn push_enable(
         &self,
         platform: crate::push::NapiPushPlatform,
         token: Vec<u8>,
     ) -> napi::Result<crate::push::NapiPushRelayOutcomes> {
         crate::push::push_enable_on(&self.inner, platform, &token).await
+    }
+
+    /// The JS entry point of [`Self::push_enable`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "pushEnable")]
+    pub fn spawn_push_enable<'env>(
+        &self,
+        env: &'env napi::Env,
+        platform: crate::push::NapiPushPlatform,
+        token: Vec<u8>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::push::NapiPushRelayOutcomes>>
+    {
+        let this = self.clone();
+        env.spawn_future(async move { this.push_enable(platform, token).await })
     }
 
     /// Disables push: deregisters the device's push token from every relay
@@ -2189,9 +2600,23 @@ impl Scp {
     /// `SCP-CTX-2138` for a shut-down instance, `SCP-IDENT-1002` for one with
     /// no local member DID, and otherwise `SCP-TRANS-5104`: the device has no
     /// P-256 `#active` signing key to sign a `PushDeregistration` with.
-    #[napi(js_name = "pushDisable")]
     pub async fn push_disable(&self) -> napi::Result<crate::push::NapiPushRelayOutcomes> {
         crate::push::push_disable_on(&self.inner).await
+    }
+
+    /// The JS entry point of [`Self::push_disable`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "pushDisable")]
+    pub fn spawn_push_disable<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::push::NapiPushRelayOutcomes>>
+    {
+        let this = self.clone();
+        env.spawn_future(async move { this.push_disable().await })
     }
 
     /// Handles a silent push: `payload` is what the enabled platform
@@ -2203,7 +2628,6 @@ impl Scp {
     /// `SCP-TRANS-5105` when push is not enabled, `SCP-TRANS-5080` for a
     /// payload that is not the enabled platform's wake signal (no connection
     /// opens). Every later failure is a `failed` outcome.
-    #[napi(js_name = "pushHandleWake")]
     pub async fn push_handle_wake(
         &self,
         payload: Vec<u8>,
@@ -2211,8 +2635,22 @@ impl Scp {
         crate::push::push_handle_wake_on(&self.inner, &payload).await
     }
 
+    /// The JS entry point of [`Self::push_handle_wake`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "pushHandleWake")]
+    pub fn spawn_push_handle_wake<'env>(
+        &self,
+        env: &'env napi::Env,
+        payload: Vec<u8>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::push::NapiWakeOutcome>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.push_handle_wake(payload).await })
+    }
+
     /// Per-instance equivalent of the free-function `context_is_member`.
-    #[napi(js_name = "contextIsMember")]
     pub async fn context_is_member(
         &self,
         handle: &NapiContextHandle,
@@ -2222,8 +2660,27 @@ impl Scp {
         crate::context::context_is_member_on(&self.inner, handle, did).await
     }
 
+    /// The JS entry point of [`Self::context_is_member`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextIsMember")]
+    pub fn spawn_context_is_member<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_is_member(&handle, did).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_member_dids`.
-    #[napi(js_name = "contextMemberDids")]
     pub async fn context_member_dids(
         &self,
         handle: &NapiContextHandle,
@@ -2232,8 +2689,26 @@ impl Scp {
         crate::context::context_member_dids_on(&self.inner, handle).await
     }
 
+    /// The JS entry point of [`Self::context_member_dids`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextMemberDids")]
+    pub fn spawn_context_member_dids<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Vec<String>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_member_dids(&handle).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_member_role`.
-    #[napi(js_name = "contextMemberRole")]
     pub async fn context_member_role(
         &self,
         handle: &NapiContextHandle,
@@ -2243,8 +2718,27 @@ impl Scp {
         crate::context::context_member_role_on(&self.inner, handle, did).await
     }
 
+    /// The JS entry point of [`Self::context_member_role`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextMemberRole")]
+    pub fn spawn_context_member_role<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Option<String>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_member_role(&handle, did).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_drain_events`.
-    #[napi(js_name = "contextDrainEvents")]
     pub async fn context_drain_events(
         &self,
         handle: &NapiContextHandle,
@@ -2253,8 +2747,26 @@ impl Scp {
         crate::context::context_drain_events_on(&self.inner, handle).await
     }
 
+    /// The JS entry point of [`Self::context_drain_events`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextDrainEvents")]
+    pub fn spawn_context_drain_events<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Vec<String>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_drain_events(&handle).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `access_key_generate`.
-    #[napi(js_name = "accessKeyGenerate")]
     pub async fn access_key_generate(
         &self,
         context_id: String,
@@ -2265,8 +2777,27 @@ impl Scp {
             .await
     }
 
+    /// The JS entry point of [`Self::access_key_generate`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "accessKeyGenerate")]
+    pub fn spawn_access_key_generate<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        member_did: String,
+        caller_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.access_key_generate(context_id, member_did, caller_did)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `access_key_revoke`.
-    #[napi(js_name = "accessKeyRevoke")]
     pub async fn access_key_revoke(
         &self,
         context_id: String,
@@ -2276,8 +2807,27 @@ impl Scp {
         crate::context::access_key_revoke_on(&self.inner, context_id, member_did, caller_did).await
     }
 
+    /// The JS entry point of [`Self::access_key_revoke`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "accessKeyRevoke")]
+    pub fn spawn_access_key_revoke<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        member_did: String,
+        caller_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.access_key_revoke(context_id, member_did, caller_did)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `access_key_restore`.
-    #[napi(js_name = "accessKeyRestore")]
     pub async fn access_key_restore(
         &self,
         context_id: String,
@@ -2287,8 +2837,27 @@ impl Scp {
         crate::context::access_key_restore_on(&self.inner, context_id, member_did, caller_did).await
     }
 
+    /// The JS entry point of [`Self::access_key_restore`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "accessKeyRestore")]
+    pub fn spawn_access_key_restore<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        member_did: String,
+        caller_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.access_key_restore(context_id, member_did, caller_did)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_broadcast_subscriber_count`.
-    #[napi(js_name = "contextBroadcastSubscriberCount")]
     pub async fn context_broadcast_subscriber_count(
         &self,
         handle: &NapiContextHandle,
@@ -2297,8 +2866,26 @@ impl Scp {
         crate::context::context_broadcast_subscriber_count_on(&self.inner, handle).await
     }
 
+    /// The JS entry point of [`Self::context_broadcast_subscriber_count`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextBroadcastSubscriberCount")]
+    pub fn spawn_context_broadcast_subscriber_count<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Option<u32>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_broadcast_subscriber_count(&handle).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_is_broadcast_subscriber`.
-    #[napi(js_name = "contextIsBroadcastSubscriber")]
     pub async fn context_is_broadcast_subscriber(
         &self,
         handle: &NapiContextHandle,
@@ -2308,8 +2895,27 @@ impl Scp {
         crate::context::context_is_broadcast_subscriber_on(&self.inner, handle, did).await
     }
 
+    /// The JS entry point of [`Self::context_is_broadcast_subscriber`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextIsBroadcastSubscriber")]
+    pub fn spawn_context_is_broadcast_subscriber<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_is_broadcast_subscriber(&handle, did).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_broadcast_admission`.
-    #[napi(js_name = "contextBroadcastAdmission")]
     pub async fn context_broadcast_admission(
         &self,
         handle: &NapiContextHandle,
@@ -2318,12 +2924,30 @@ impl Scp {
         crate::context::context_broadcast_admission_on(&self.inner, handle).await
     }
 
+    /// The JS entry point of [`Self::context_broadcast_admission`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextBroadcastAdmission")]
+    pub fn spawn_context_broadcast_admission<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Option<String>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_broadcast_admission(&handle).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `broadcast_subscribe`.
     ///
     /// For a GATED broadcast context, `messagesReadUcanJwt` MUST carry the
     /// `messages:read` JWT issued to `subscriberDid` by the context admin/creator
     /// (spec §5.14.4).
-    #[napi(js_name = "broadcastSubscribe")]
     pub async fn broadcast_subscribe(
         &self,
         handle: &NapiContextHandle,
@@ -2340,8 +2964,30 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::broadcast_subscribe`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "broadcastSubscribe")]
+    pub fn spawn_broadcast_subscribe<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        subscriber_did: String,
+        messages_read_ucan_jwt: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.broadcast_subscribe(&handle, subscriber_did, messages_read_ucan_jwt)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `broadcast_unsubscribe`.
-    #[napi(js_name = "broadcastUnsubscribe")]
     pub async fn broadcast_unsubscribe(
         &self,
         handle: &NapiContextHandle,
@@ -2353,8 +2999,30 @@ impl Scp {
             .await
     }
 
+    /// The JS entry point of [`Self::broadcast_unsubscribe`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "broadcastUnsubscribe")]
+    pub fn spawn_broadcast_unsubscribe<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        subscriber_did: String,
+        rotate_keys: Option<bool>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.broadcast_unsubscribe(&handle, subscriber_did, rotate_keys)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `broadcast_publish`.
-    #[napi(js_name = "broadcastPublish")]
     pub async fn broadcast_publish(
         &self,
         handle: &NapiContextHandle,
@@ -2365,8 +3033,28 @@ impl Scp {
         crate::context::broadcast_publish_on(&self.inner, handle, author_did, payload).await
     }
 
+    /// The JS entry point of [`Self::broadcast_publish`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "broadcastPublish")]
+    pub fn spawn_broadcast_publish<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        author_did: String,
+        payload: Vec<u8>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.broadcast_publish(&handle, author_did, payload).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `broadcast_publish_asset`.
-    #[napi(js_name = "broadcastPublishAsset")]
     pub async fn broadcast_publish_asset(
         &self,
         handle: &NapiContextHandle,
@@ -2385,8 +3073,31 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::broadcast_publish_asset`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "broadcastPublishAsset")]
+    pub fn spawn_broadcast_publish_asset<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        author_did: String,
+        asset: NapiAssetEntry,
+        deploy_id: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiPublishResult>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.broadcast_publish_asset(&handle, author_did, asset, deploy_id)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `broadcast_publish_assets`.
-    #[napi(js_name = "broadcastPublishAssets")]
     pub async fn broadcast_publish_assets(
         &self,
         handle: &NapiContextHandle,
@@ -2405,8 +3116,31 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::broadcast_publish_assets`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "broadcastPublishAssets")]
+    pub fn spawn_broadcast_publish_assets<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        author_did: String,
+        assets: Vec<NapiAssetEntry>,
+        deploy_id: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiBatchPublishResult>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.broadcast_publish_assets(&handle, author_did, assets, deploy_id)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `broadcast_block_subscriber`.
-    #[napi(js_name = "broadcastBlockSubscriber")]
     pub async fn broadcast_block_subscriber(
         &self,
         handle: &NapiContextHandle,
@@ -2423,8 +3157,30 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::broadcast_block_subscriber`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "broadcastBlockSubscriber")]
+    pub fn spawn_broadcast_block_subscriber<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        subscriber_did: String,
+        blocker_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.broadcast_block_subscriber(&handle, subscriber_did, blocker_did)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `broadcast_unblock_subscriber`.
-    #[napi(js_name = "broadcastUnblockSubscriber")]
     pub async fn broadcast_unblock_subscriber(
         &self,
         handle: &NapiContextHandle,
@@ -2441,6 +3197,29 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::broadcast_unblock_subscriber`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "broadcastUnblockSubscriber")]
+    pub fn spawn_broadcast_unblock_subscriber<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        subscriber_did: String,
+        unblocker_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.broadcast_unblock_subscriber(&handle, subscriber_did, unblocker_did)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `broadcast_handle_key_request`.
     ///
     /// `wrapping_pubkey` is the requester's 65-byte uncompressed DHKEM(P-256)
@@ -2449,7 +3228,6 @@ impl Scp {
     /// (§5.14.2, §9.5).
     /// Returns `Some(json)` (a serialized `SealedBroadcastKey`) on grant or
     /// `None` on deny.
-    #[napi(js_name = "broadcastHandleKeyRequest")]
     pub async fn broadcast_handle_key_request(
         &self,
         handle: &NapiContextHandle,
@@ -2468,11 +3246,34 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::broadcast_handle_key_request`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "broadcastHandleKeyRequest")]
+    pub fn spawn_broadcast_handle_key_request<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        author_did: String,
+        requester_did: String,
+        wrapping_pubkey: Vec<u8>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Option<String>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.broadcast_handle_key_request(&handle, author_did, requester_did, wrapping_pubkey)
+                .await
+        })
+    }
+
     /// Executes a previously-approved governance proposal BY ID. Takes only
     /// `(handle, proposalIdHex)`: the executor and consequence subject are
     /// resolved from the tracked proposal's proposer inside the runtime, never
     /// from a caller-supplied DID.
-    #[napi(js_name = "contextExecuteGovernanceAction")]
     pub async fn context_execute_governance_action(
         &self,
         handle: &NapiContextHandle,
@@ -2483,8 +3284,29 @@ impl Scp {
             .await
     }
 
+    /// The JS entry point of [`Self::context_execute_governance_action`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextExecuteGovernanceAction")]
+    pub fn spawn_context_execute_governance_action<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        proposal_id_hex: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_execute_governance_action(&handle, proposal_id_hex)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_governance_propose`.
-    #[napi(js_name = "contextGovernancePropose")]
     pub async fn context_governance_propose(
         &self,
         handle: &NapiContextHandle,
@@ -2501,11 +3323,33 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::context_governance_propose`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextGovernancePropose")]
+    pub fn spawn_context_governance_propose<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        action_json: String,
+        proposer_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_governance_propose(&handle, action_json, proposer_did)
+                .await
+        })
+    }
+
     /// Proposes `ModifyCapabilityRequirements` (spec 07 §7.3.4.4):
     /// `requirements_json` is the complete new list as a JSON array, and `[]`
     /// clears it. A malformed list throws `SCP-VALID-7000`, a requirement
     /// that breaks a §7.3.4.4 rule throws its own code (7147, 7148, 7150).
-    #[napi(js_name = "contextGovernanceModifyCapabilityRequirements")]
     pub async fn context_governance_modify_capability_requirements(
         &self,
         handle: &NapiContextHandle,
@@ -2522,8 +3366,34 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::context_governance_modify_capability_requirements`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextGovernanceModifyCapabilityRequirements")]
+    pub fn spawn_context_governance_modify_capability_requirements<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        requirements_json: String,
+        proposer_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_governance_modify_capability_requirements(
+                &handle,
+                requirements_json,
+                proposer_did,
+            )
+            .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_governance_approve`.
-    #[napi(js_name = "contextGovernanceApprove")]
     pub async fn context_governance_approve(
         &self,
         handle: &NapiContextHandle,
@@ -2540,8 +3410,30 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::context_governance_approve`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextGovernanceApprove")]
+    pub fn spawn_context_governance_approve<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        proposal_id_hex: String,
+        voter_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_governance_approve(&handle, proposal_id_hex, voter_did)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_governance_reject`.
-    #[napi(js_name = "contextGovernanceReject")]
     pub async fn context_governance_reject(
         &self,
         handle: &NapiContextHandle,
@@ -2558,8 +3450,30 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::context_governance_reject`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextGovernanceReject")]
+    pub fn spawn_context_governance_reject<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        proposal_id_hex: String,
+        voter_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_governance_reject(&handle, proposal_id_hex, voter_did)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_governance_withdraw`.
-    #[napi(js_name = "contextGovernanceWithdraw")]
     pub async fn context_governance_withdraw(
         &self,
         handle: &NapiContextHandle,
@@ -2576,8 +3490,30 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::context_governance_withdraw`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextGovernanceWithdraw")]
+    pub fn spawn_context_governance_withdraw<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        proposal_id_hex: String,
+        voter_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_governance_withdraw(&handle, proposal_id_hex, voter_did)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_governance_get_proposal`.
-    #[napi(js_name = "contextGovernanceGetProposal")]
     pub async fn context_governance_get_proposal(
         &self,
         handle: &NapiContextHandle,
@@ -2588,8 +3524,29 @@ impl Scp {
             .await
     }
 
+    /// The JS entry point of [`Self::context_governance_get_proposal`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextGovernanceGetProposal")]
+    pub fn spawn_context_governance_get_proposal<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        proposal_id_hex: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_governance_get_proposal(&handle, proposal_id_hex)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_governance_list_proposals`.
-    #[napi(js_name = "contextGovernanceListProposals")]
     pub async fn context_governance_list_proposals(
         &self,
         handle: &NapiContextHandle,
@@ -2598,8 +3555,26 @@ impl Scp {
         crate::context::context_governance_list_proposals_on(&self.inner, handle).await
     }
 
+    /// The JS entry point of [`Self::context_governance_list_proposals`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextGovernanceListProposals")]
+    pub fn spawn_context_governance_list_proposals<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_governance_list_proposals(&handle).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_apply_pending_ceiling_modification`.
-    #[napi(js_name = "contextApplyPendingCeilingModification")]
     pub async fn context_apply_pending_ceiling_modification(
         &self,
         handle: &NapiContextHandle,
@@ -2614,15 +3589,54 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::context_apply_pending_ceiling_modification`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextApplyPendingCeilingModification")]
+    pub fn spawn_context_apply_pending_ceiling_modification<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        current_timestamp: f64,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_apply_pending_ceiling_modification(&handle, current_timestamp)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_finalize_close`.
-    #[napi(js_name = "contextFinalizeClose")]
     pub async fn context_finalize_close(&self, handle: &NapiContextHandle) -> napi::Result<()> {
         crate::napi_check_handle!(&self.inner.core, handle);
         crate::context::context_finalize_close_on(&self.inner, handle).await
     }
 
+    /// The JS entry point of [`Self::context_finalize_close`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextFinalizeClose")]
+    pub fn spawn_context_finalize_close<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_finalize_close(&handle).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_create_governance_checkpoint`.
-    #[napi(js_name = "contextCreateGovernanceCheckpoint")]
     #[allow(clippy::too_many_arguments)]
     pub async fn context_create_governance_checkpoint(
         &self,
@@ -2650,8 +3664,45 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::context_create_governance_checkpoint`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[allow(clippy::too_many_arguments)]
+    #[napi(js_name = "contextCreateGovernanceCheckpoint")]
+    pub fn spawn_context_create_governance_checkpoint<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        checkpoint_seq: f64,
+        merkle_root_hex: String,
+        event_count: f64,
+        last_event_hash_hex: String,
+        state_snapshot_hash_hex: String,
+        creator_did: String,
+        creator_signature_hex: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_create_governance_checkpoint(
+                &handle,
+                checkpoint_seq,
+                merkle_root_hex,
+                event_count,
+                last_event_hash_hex,
+                state_snapshot_hash_hex,
+                creator_did,
+                creator_signature_hex,
+            )
+            .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_add_checkpoint_cosignature`.
-    #[napi(js_name = "contextAddCheckpointCosignature")]
     pub async fn context_add_checkpoint_cosignature(
         &self,
         handle: &NapiContextHandle,
@@ -2670,27 +3721,100 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::context_add_checkpoint_cosignature`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextAddCheckpointCosignature")]
+    pub fn spawn_context_add_checkpoint_cosignature<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        checkpoint_json: String,
+        signer_did: String,
+        signature_hex: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_add_checkpoint_cosignature(
+                &handle,
+                checkpoint_json,
+                signer_did,
+                signature_hex,
+            )
+            .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_restore`.
-    #[napi(js_name = "contextRestore")]
     pub async fn context_restore(&self, context_id: String) -> napi::Result<()> {
         crate::context::context_restore_on(&self.inner, context_id).await
     }
 
+    /// The JS entry point of [`Self::context_restore`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextRestore")]
+    pub fn spawn_context_restore<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.context_restore(context_id).await })
+    }
+
     /// Per-instance equivalent of the free-function `context_restore_all`.
-    #[napi(js_name = "contextRestoreAll")]
     pub async fn context_restore_all(&self) -> napi::Result<String> {
         crate::context::context_restore_all_on(&self.inner).await
     }
 
+    /// The JS entry point of [`Self::context_restore_all`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextRestoreAll")]
+    pub fn spawn_context_restore_all<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.context_restore_all().await })
+    }
+
     /// Per-instance equivalent of the free-function `context_tombstone_migrated`.
-    #[napi(js_name = "contextTombstoneMigrated")]
     pub async fn context_tombstone_migrated(&self, handle: &NapiContextHandle) -> napi::Result<()> {
         crate::napi_check_handle!(&self.inner.core, handle);
         crate::context::context_tombstone_migrated_on(&self.inner, handle).await
     }
 
+    /// The JS entry point of [`Self::context_tombstone_migrated`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextTombstoneMigrated")]
+    pub fn spawn_context_tombstone_migrated<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_tombstone_migrated(&handle).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_migration_state`.
-    #[napi(js_name = "contextMigrationState")]
     pub async fn context_migration_state(
         &self,
         handle: &NapiContextHandle,
@@ -2699,15 +3823,51 @@ impl Scp {
         crate::context::context_migration_state_on(&self.inner, handle).await
     }
 
+    /// The JS entry point of [`Self::context_migration_state`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextMigrationState")]
+    pub fn spawn_context_migration_state<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Option<String>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_migration_state(&handle).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_handle_ttl_expiry`.
-    #[napi(js_name = "contextHandleTtlExpiry")]
     pub async fn context_handle_ttl_expiry(&self, handle: &NapiContextHandle) -> napi::Result<()> {
         crate::napi_check_handle!(&self.inner.core, handle);
         crate::context::context_handle_ttl_expiry_on(&self.inner, handle).await
     }
 
+    /// The JS entry point of [`Self::context_handle_ttl_expiry`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextHandleTtlExpiry")]
+    pub fn spawn_context_handle_ttl_expiry<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_handle_ttl_expiry(&handle).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_propose_ttl_extension`.
-    #[napi(js_name = "contextProposeTtlExtension")]
     pub async fn context_propose_ttl_extension(
         &self,
         handle: &NapiContextHandle,
@@ -2724,8 +3884,30 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::context_propose_ttl_extension`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextProposeTtlExtension")]
+    pub fn spawn_context_propose_ttl_extension<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        proposer_did: String,
+        extension_secs: u32,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_propose_ttl_extension(&handle, proposer_did, extension_secs)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_reset_ttl_timer`.
-    #[napi(js_name = "contextResetTtlTimer")]
     pub async fn context_reset_ttl_timer(
         &self,
         handle: &NapiContextHandle,
@@ -2735,11 +3917,51 @@ impl Scp {
         crate::context::context_reset_ttl_timer_on(&self.inner, handle, new_duration_secs).await
     }
 
+    /// The JS entry point of [`Self::context_reset_ttl_timer`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextResetTtlTimer")]
+    pub fn spawn_context_reset_ttl_timer<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        new_duration_secs: u32,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_reset_ttl_timer(&handle, new_duration_secs)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `context_export`.
-    #[napi(js_name = "contextExport")]
     pub async fn context_export(&self, handle: &NapiContextHandle) -> napi::Result<Vec<u8>> {
         crate::napi_check_handle!(&self.inner.core, handle);
         crate::context::context_export_on(&self.inner, handle).await
+    }
+
+    /// The JS entry point of [`Self::context_export`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextExport")]
+    pub fn spawn_context_export<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Vec<u8>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.context_export(&handle).await
+        })
     }
 
     /// Per-instance equivalent of the free-function `context_import`.
@@ -2749,13 +3971,28 @@ impl Scp {
     /// routing ID, so the importer routes under its OWN pseudonym rather than
     /// inheriting the exporter's local-instance pseudonym. Mirrors the
     /// `contextJoin` DID-string convention.
-    #[napi(js_name = "contextImport")]
     pub async fn context_import(
         &self,
         data: Vec<u8>,
         importer_did: String,
     ) -> napi::Result<String> {
         crate::context::context_import_on(&self.inner, data, importer_did).await
+    }
+
+    /// The JS entry point of [`Self::context_import`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextImport")]
+    pub fn spawn_context_import<'env>(
+        &self,
+        env: &'env napi::Env,
+        data: Vec<u8>,
+        importer_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.context_import(data, importer_did).await })
     }
 
     /// Per-instance equivalent of the free-function `context_set_economic_policy`.
@@ -2851,7 +4088,6 @@ impl Scp {
     // ===== sub-slice C: outlets =====
 
     /// Per-instance equivalent of the free-function `outlet_register`.
-    #[napi(js_name = "outletRegister")]
     pub async fn outlet_register(
         &self,
         handle: &NapiContextHandle,
@@ -2861,8 +4097,27 @@ impl Scp {
         crate::outlets::outlet_register_on(&self.inner, handle, definition).await
     }
 
+    /// The JS entry point of [`Self::outlet_register`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletRegister")]
+    pub fn spawn_outlet_register<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        definition: NapiOutletDefinition,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.outlet_register(&handle, definition).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `outlet_invoke`.
-    #[napi(js_name = "outletInvoke")]
     #[allow(clippy::too_many_arguments)]
     pub async fn outlet_invoke(
         &self,
@@ -2888,8 +4143,43 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::outlet_invoke`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[allow(clippy::too_many_arguments)]
+    #[napi(js_name = "outletInvoke")]
+    pub fn spawn_outlet_invoke<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+        input_json: String,
+        identity_did: String,
+        ucan_token: String,
+        proof_tokens: Option<Vec<String>>,
+        spending_ucan_jwt: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.outlet_invoke(
+                &handle,
+                outlet_id,
+                input_json,
+                identity_did,
+                ucan_token,
+                proof_tokens,
+                spending_ucan_jwt,
+            )
+            .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `outlet_verify`.
-    #[napi(js_name = "outletVerify")]
     pub async fn outlet_verify(
         &self,
         handle: &NapiContextHandle,
@@ -2897,6 +4187,26 @@ impl Scp {
     ) -> napi::Result<NapiOutletVerificationResult> {
         crate::napi_check_handle!(&self.inner.core, handle);
         crate::outlets::outlet_verify_on(&self.inner, handle, outlet_id).await
+    }
+
+    /// The JS entry point of [`Self::outlet_verify`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletVerify")]
+    pub fn spawn_outlet_verify<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiOutletVerificationResult>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.outlet_verify(&handle, outlet_id).await
+        })
     }
 
     // ===== §5.4.5 streaming-native outlet invocation (SCP-OUT-037, C8a) =====
@@ -2908,7 +4218,6 @@ impl Scp {
     /// the invoker is pinned for the stream's lifetime. Drive the stream via
     /// `outletStreamPollNext` / `_grantCredit` / `_cancel` / `_terminate` with
     /// the SAME `caller_did`.
-    #[napi(js_name = "outletStreamOpen")]
     #[allow(clippy::too_many_arguments)]
     pub async fn outlet_stream_open(
         &self,
@@ -2938,22 +4247,75 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::outlet_stream_open`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[allow(clippy::too_many_arguments)]
+    #[napi(js_name = "outletStreamOpen")]
+    pub fn spawn_outlet_stream_open<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+        input_json: String,
+        caller_did: String,
+        ucan_token: String,
+        proof_tokens: Option<Vec<String>>,
+        spending_ucan: Option<String>,
+        timeout_ms: Option<u32>,
+        estimated_chunk_count: Option<u32>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.outlet_stream_open(
+                &handle,
+                outlet_id,
+                input_json,
+                caller_did,
+                ucan_token,
+                proof_tokens,
+                spending_ucan,
+                timeout_ms,
+                estimated_chunk_count,
+            )
+            .await
+        })
+    }
+
     /// Drains one chunk from a live stream, awaiting the pump until a chunk
     /// arrives or the stream closes. Returns the JSON-serialized
     /// `OutletStreamChunk` bytes, or `None` at the terminal (which evicts the
     /// stream). An unknown/evicted handle is a DISTINCT error, never `None`.
-    #[napi(js_name = "outletStreamPollNext")]
     pub async fn outlet_stream_poll_next(&self, handle_id: String) -> napi::Result<Option<Buffer>> {
         crate::outlet_stream::outlet_stream_poll_next_on(&self.inner, &handle_id)
             .await
             .map(|opt| opt.map(Buffer::from))
     }
 
+    /// The JS entry point of [`Self::outlet_stream_poll_next`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletStreamPollNext")]
+    pub fn spawn_outlet_stream_poll_next<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Option<Buffer>>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.outlet_stream_poll_next(handle_id).await })
+    }
+
     /// Grants `grant` additional billable chunks of credit to a live stream. The
     /// bridge signs the `OutletStreamCredit` internally under the pinned
     /// invoker's custody key and auto-assigns the monotonic sequence, so the
     /// caller supplies only a `u32` — no key access, no replay-counter tracking.
-    #[napi(js_name = "outletStreamGrantCredit")]
     pub async fn outlet_stream_grant_credit(
         &self,
         handle_id: String,
@@ -2969,9 +4331,28 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::outlet_stream_grant_credit`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletStreamGrantCredit")]
+    pub fn spawn_outlet_stream_grant_credit<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle_id: String,
+        caller_did: String,
+        grant: u32,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.outlet_stream_grant_credit(handle_id, caller_did, grant)
+                .await
+        })
+    }
+
     /// Signs and applies a stream cancel at the runtime-derived cursor
     /// (CRITICAL #3 — the bridge never supplies a `next_seq`).
-    #[napi(js_name = "outletStreamCancel")]
     pub async fn outlet_stream_cancel(
         &self,
         handle_id: String,
@@ -2980,10 +4361,25 @@ impl Scp {
         crate::outlet_stream::outlet_stream_cancel_on(&self.inner, &handle_id, &caller_did).await
     }
 
+    /// The JS entry point of [`Self::outlet_stream_cancel`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletStreamCancel")]
+    pub fn spawn_outlet_stream_cancel<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle_id: String,
+        caller_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.outlet_stream_cancel(handle_id, caller_did).await })
+    }
+
     /// Forces a framework terminal chunk. `slug` selects a closed-set terminal
     /// reason; the canonical code is derived internally from the reason;
     /// `message` is a human suffix.
-    #[napi(js_name = "outletStreamTerminate")]
     pub async fn outlet_stream_terminate(
         &self,
         handle_id: String,
@@ -2999,6 +4395,27 @@ impl Scp {
             &message,
         )
         .await
+    }
+
+    /// The JS entry point of [`Self::outlet_stream_terminate`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletStreamTerminate")]
+    pub fn spawn_outlet_stream_terminate<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle_id: String,
+        caller_did: String,
+        slug: String,
+        message: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.outlet_stream_terminate(handle_id, caller_did, slug, message)
+                .await
+        })
     }
 
     /// Pure wrapper: verifies a chunk's operator signature (§5.4.5).
@@ -3072,7 +4489,6 @@ impl Scp {
     /// * `ucan_proof_id` — Optional id of the spending UCAN proof, resolved
     ///   target-side at Prepare-B.
     /// * `timeout_ms` / `estimated_chunk_count` — Optional stream policy hints.
-    #[napi(js_name = "outletStreamingSagaOpen")]
     #[allow(clippy::too_many_arguments)]
     pub async fn outlet_streaming_saga_open(
         &self,
@@ -3125,12 +4541,60 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::outlet_streaming_saga_open`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[allow(clippy::too_many_arguments)]
+    #[napi(js_name = "outletStreamingSagaOpen")]
+    pub fn spawn_outlet_streaming_saga_open<'env>(
+        &self,
+        env: &'env napi::Env,
+        source_handle: &NapiContextHandle,
+        target_handle: &NapiContextHandle,
+        caller_did: String,
+        outlet_registration_id: String,
+        input_json: String,
+        asserted_nonce_hex: String,
+        timestamp_ms: napi::bindgen_prelude::BigInt,
+        chain_depth: u8,
+        ucan_token: String,
+        proof_tokens: Option<Vec<String>>,
+        ucan_proof_id: Option<String>,
+        timeout_ms: Option<u32>,
+        estimated_chunk_count: Option<u32>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let source_handle = source_handle.clone();
+        let target_handle = target_handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &source_handle, &target_handle);
+
+            this.outlet_streaming_saga_open(
+                &source_handle,
+                &target_handle,
+                caller_did,
+                outlet_registration_id,
+                input_json,
+                asserted_nonce_hex,
+                timestamp_ms,
+                chain_depth,
+                ucan_token,
+                proof_tokens,
+                ucan_proof_id,
+                timeout_ms,
+                estimated_chunk_count,
+            )
+            .await
+        })
+    }
+
     /// Drains one chunk from a live cross-context streaming saga, awaiting until
     /// a chunk arrives or the stream closes. Returns the JSON-serialized
     /// `OutletStreamChunk` bytes (A's plaintext operator-signed frame), or `None`
     /// at the terminal (which evicts the saga stream). An unknown/evicted
     /// `saga_id` is a DISTINCT error, never `None`.
-    #[napi(js_name = "outletStreamingSagaPollNext")]
     pub async fn outlet_streaming_saga_poll_next(
         &self,
         saga_id: String,
@@ -3138,6 +4602,21 @@ impl Scp {
         crate::outlet_stream::outlet_streaming_saga_poll_next_on(&self.inner, &saga_id)
             .await
             .map(|opt| opt.map(Buffer::from))
+    }
+
+    /// The JS entry point of [`Self::outlet_streaming_saga_poll_next`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletStreamingSagaPollNext")]
+    pub fn spawn_outlet_streaming_saga_poll_next<'env>(
+        &self,
+        env: &'env napi::Env,
+        saga_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Option<Buffer>>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.outlet_streaming_saga_poll_next(saga_id).await })
     }
 
     /// Key-bearing in-session reconnect/repair truncated-close for a cross-context
@@ -3152,7 +4631,6 @@ impl Scp {
     /// channel-auth) AND the invoker pinned at open (CRITICAL #1 — recovery is
     /// money-moving; rejects `SCP-PERM-3001` otherwise). On success the saga
     /// registry entry is evicted.
-    #[napi(js_name = "outletStreamingSagaRecoverTruncatedClose")]
     pub async fn outlet_streaming_saga_recover_truncated_close(
         &self,
         saga_id: String,
@@ -3166,8 +4644,26 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::outlet_streaming_saga_recover_truncated_close`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletStreamingSagaRecoverTruncatedClose")]
+    pub fn spawn_outlet_streaming_saga_recover_truncated_close<'env>(
+        &self,
+        env: &'env napi::Env,
+        saga_id: String,
+        caller_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.outlet_streaming_saga_recover_truncated_close(saga_id, caller_did)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `outlet_invoke_cross_context`.
-    #[napi(js_name = "outletInvokeCrossContext")]
     #[allow(clippy::too_many_arguments)]
     pub async fn outlet_invoke_cross_context(
         &self,
@@ -3193,6 +4689,45 @@ impl Scp {
             proof_tokens,
         )
         .await
+    }
+
+    /// The JS entry point of [`Self::outlet_invoke_cross_context`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[allow(clippy::too_many_arguments)]
+    #[napi(js_name = "outletInvokeCrossContext")]
+    pub fn spawn_outlet_invoke_cross_context<'env>(
+        &self,
+        env: &'env napi::Env,
+        source_handle: &NapiContextHandle,
+        target_handle: &NapiContextHandle,
+        outlet_id: String,
+        input_json: String,
+        invoker_did: String,
+        ucan_token: String,
+        chain_depth: u8,
+        proof_tokens: Option<Vec<String>>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let source_handle = source_handle.clone();
+        let target_handle = target_handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &source_handle, &target_handle);
+
+            this.outlet_invoke_cross_context(
+                &source_handle,
+                &target_handle,
+                outlet_id,
+                input_json,
+                invoker_did,
+                ucan_token,
+                chain_depth,
+                proof_tokens,
+            )
+            .await
+        })
     }
 
     /// Invokes an outlet across context boundaries as an atomic two-phase saga
@@ -3272,7 +4807,6 @@ impl Scp {
     /// decode to 16 bytes.
     ///
     /// See spec §6.2.4 and ADR-049 §3a.
-    #[napi(js_name = "outletInvokeCrossContextSaga")]
     #[allow(clippy::too_many_arguments)]
     pub async fn outlet_invoke_cross_context_saga(
         &self,
@@ -3319,8 +4853,48 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::outlet_invoke_cross_context_saga`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[allow(clippy::too_many_arguments)]
+    #[napi(js_name = "outletInvokeCrossContextSaga")]
+    pub fn spawn_outlet_invoke_cross_context_saga<'env>(
+        &self,
+        env: &'env napi::Env,
+        source_handle: &NapiContextHandle,
+        target_handle: &NapiContextHandle,
+        caller_did: String,
+        outlet_registration_id: String,
+        input_json: String,
+        asserted_nonce_hex: String,
+        timestamp_ms: napi::bindgen_prelude::BigInt,
+        chain_depth: u8,
+        ucan_proof_id: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::outlets::NapiSagaResult>> {
+        let this = self.clone();
+        let source_handle = source_handle.clone();
+        let target_handle = target_handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &source_handle, &target_handle);
+
+            this.outlet_invoke_cross_context_saga(
+                &source_handle,
+                &target_handle,
+                caller_did,
+                outlet_registration_id,
+                input_json,
+                asserted_nonce_hex,
+                timestamp_ms,
+                chain_depth,
+                ucan_proof_id,
+            )
+            .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `outlet_session_create`.
-    #[napi(js_name = "outletSessionCreate")]
     pub async fn outlet_session_create(
         &self,
         handle: &NapiContextHandle,
@@ -3339,8 +4913,31 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::outlet_session_create`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletSessionCreate")]
+    pub fn spawn_outlet_session_create<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+        source_context_id: String,
+        ttl_seconds: Option<u32>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.outlet_session_create(&handle, outlet_id, source_context_id, ttl_seconds)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `outlet_session_invoke`.
-    #[napi(js_name = "outletSessionInvoke")]
     pub async fn outlet_session_invoke(
         &self,
         handle: &NapiContextHandle,
@@ -3363,8 +4960,41 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::outlet_session_invoke`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[allow(clippy::too_many_arguments)]
+    #[napi(js_name = "outletSessionInvoke")]
+    pub fn spawn_outlet_session_invoke<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        session_id: String,
+        input_json: String,
+        invoker_did: String,
+        ucan_token: String,
+        proof_tokens: Option<Vec<String>>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.outlet_session_invoke(
+                &handle,
+                session_id,
+                input_json,
+                invoker_did,
+                ucan_token,
+                proof_tokens,
+            )
+            .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `outlet_session_close`.
-    #[napi(js_name = "outletSessionClose")]
     pub async fn outlet_session_close(
         &self,
         handle: &NapiContextHandle,
@@ -3374,8 +5004,27 @@ impl Scp {
         crate::outlets::outlet_session_close_on(&self.inner, handle, session_id).await
     }
 
+    /// The JS entry point of [`Self::outlet_session_close`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletSessionClose")]
+    pub fn spawn_outlet_session_close<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        session_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.outlet_session_close(&handle, session_id).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `outlet_interface_expose`.
-    #[napi(js_name = "outletInterfaceExpose")]
     pub async fn outlet_interface_expose(
         &self,
         handle: &NapiContextHandle,
@@ -3394,8 +5043,31 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::outlet_interface_expose`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletInterfaceExpose")]
+    pub fn spawn_outlet_interface_expose<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+        target_context_id: String,
+        rate_limit_json: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.outlet_interface_expose(&handle, outlet_id, target_context_id, rate_limit_json)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `outlet_interface_accept`.
-    #[napi(js_name = "outletInterfaceAccept")]
     pub async fn outlet_interface_accept(
         &self,
         handle: &NapiContextHandle,
@@ -3405,8 +5077,27 @@ impl Scp {
         crate::outlets::outlet_interface_accept_on(&self.inner, handle, interface_json).await
     }
 
+    /// The JS entry point of [`Self::outlet_interface_accept`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletInterfaceAccept")]
+    pub fn spawn_outlet_interface_accept<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        interface_json: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.outlet_interface_accept(&handle, interface_json).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `outlet_interface_revoke`.
-    #[napi(js_name = "outletInterfaceRevoke")]
     pub async fn outlet_interface_revoke(
         &self,
         handle: &NapiContextHandle,
@@ -3414,6 +5105,28 @@ impl Scp {
     ) -> napi::Result<String> {
         crate::napi_check_handle!(&self.inner.core, handle);
         crate::outlets::outlet_interface_revoke_on(&self.inner, handle, interface_id_hex).await
+    }
+
+    /// The JS entry point of [`Self::outlet_interface_revoke`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "outletInterfaceRevoke")]
+    pub fn spawn_outlet_interface_revoke<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        interface_id_hex: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.outlet_interface_revoke(&handle, interface_id_hex)
+                .await
+        })
     }
 
     // ====================================================================
@@ -3434,7 +5147,6 @@ impl Scp {
     // -------------------------------------------------------------------
 
     /// Per-instance equivalent of the free-function `ucan_validate`.
-    #[napi(js_name = "ucanValidate")]
     pub async fn ucan_validate(
         &self,
         handle: &NapiContextHandle,
@@ -3455,6 +5167,37 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::ucan_validate`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "ucanValidate")]
+    pub fn spawn_ucan_validate<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        token: String,
+        capability: String,
+        presenting_agent_did: String,
+        proof_tokens: Option<Vec<String>>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.ucan_validate(
+                &handle,
+                token,
+                capability,
+                presenting_agent_did,
+                proof_tokens,
+            )
+            .await
+        })
+    }
+
     /// Diagnostic, read-only evaluation of a UCAN token.
     ///
     /// Counterpart to `ucanValidate`: runs the same 11-step ADR-016 pipeline
@@ -3467,7 +5210,6 @@ impl Scp {
     /// challenge — the mode the SDK trust signal uses. Pass a capability to
     /// additionally require the token grants it. (The enforcing `ucanValidate`
     /// gate keeps a mandatory capability.)
-    #[napi(js_name = "ucanEvaluate")]
     pub async fn ucan_evaluate(
         &self,
         handle: &NapiContextHandle,
@@ -3488,8 +5230,39 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::ucan_evaluate`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "ucanEvaluate")]
+    pub fn spawn_ucan_evaluate<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        token: String,
+        capability: Option<String>,
+        presenting_agent_did: String,
+        proof_tokens: Option<Vec<String>>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::ucan::NapiCapabilityValidation>>
+    {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.ucan_evaluate(
+                &handle,
+                token,
+                capability,
+                presenting_agent_did,
+                proof_tokens,
+            )
+            .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `ucan_mint`.
-    #[napi(js_name = "ucanMint")]
     pub async fn ucan_mint(
         &self,
         handle: &NapiContextHandle,
@@ -3501,8 +5274,31 @@ impl Scp {
         crate::ucan::ucan_mint_on(&self.inner, handle, member_did, capabilities, proofs).await
     }
 
+    /// The JS entry point of [`Self::ucan_mint`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "ucanMint")]
+    pub fn spawn_ucan_mint<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        member_did: String,
+        capabilities: Vec<String>,
+        proofs: Option<Vec<String>>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiUcanToken>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.ucan_mint(&handle, member_did, capabilities, proofs)
+                .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `ucan_delegate`.
-    #[napi(js_name = "ucanDelegate")]
     pub async fn ucan_delegate(
         &self,
         handle: &NapiContextHandle,
@@ -3523,8 +5319,38 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::ucan_delegate`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "ucanDelegate")]
+    pub fn spawn_ucan_delegate<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        delegator_did: String,
+        delegatee_did: String,
+        parent_token: String,
+        capabilities: Vec<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiUcanToken>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.ucan_delegate(
+                &handle,
+                delegator_did,
+                delegatee_did,
+                parent_token,
+                capabilities,
+            )
+            .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `ucan_revoke`.
-    #[napi(js_name = "ucanRevoke")]
     pub async fn ucan_revoke(
         &self,
         handle: &NapiContextHandle,
@@ -3535,12 +5361,32 @@ impl Scp {
         crate::ucan::ucan_revoke_on(&self.inner, handle, token, revoker_did).await
     }
 
+    /// The JS entry point of [`Self::ucan_revoke`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "ucanRevoke")]
+    pub fn spawn_ucan_revoke<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        token: String,
+        revoker_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.ucan_revoke(&handle, token, revoker_did).await
+        })
+    }
+
     // -------------------------------------------------------------------
     // Event log
     // -------------------------------------------------------------------
 
     /// Per-instance equivalent of the free-function `event_log_query`.
-    #[napi(js_name = "eventLogQuery")]
     pub async fn event_log_query(
         &self,
         handle: &NapiContextHandle,
@@ -3550,8 +5396,27 @@ impl Scp {
         crate::event_log::event_log_query_on(&self.inner, handle, filter_json).await
     }
 
+    /// The JS entry point of [`Self::event_log_query`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "eventLogQuery")]
+    pub fn spawn_event_log_query<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        filter_json: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Vec<NapiEvent>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.event_log_query(&handle, filter_json).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `event_log_verify`.
-    #[napi(js_name = "eventLogVerify")]
     pub async fn event_log_verify(
         &self,
         handle: &NapiContextHandle,
@@ -3559,6 +5424,26 @@ impl Scp {
     ) -> napi::Result<NapiProof> {
         crate::napi_check_handle!(&self.inner.core, handle);
         crate::event_log::event_log_verify_on(&self.inner, handle, claim_json).await
+    }
+
+    /// The JS entry point of [`Self::event_log_verify`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "eventLogVerify")]
+    pub fn spawn_event_log_verify<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        claim_json: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiProof>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.event_log_verify(&handle, claim_json).await
+        })
     }
 
     /// Per-instance equivalent of the free-function `event_log_checkpoint`.
@@ -3590,28 +5475,83 @@ impl Scp {
     // -------------------------------------------------------------------
 
     /// Per-instance equivalent of the free-function `transport_connect`.
-    #[napi(js_name = "transportConnect")]
     pub async fn transport_connect(&self, relay_url: String) -> napi::Result<NapiTransportManager> {
         crate::transport::transport_connect_on(&self.inner, relay_url).await
+    }
+
+    /// The JS entry point of [`Self::transport_connect`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "transportConnect")]
+    pub fn spawn_transport_connect<'env>(
+        &self,
+        env: &'env napi::Env,
+        relay_url: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiTransportManager>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.transport_connect(relay_url).await })
     }
 
     /// Per-instance equivalent of the free-function `transport_status`.
     ///
     /// Accepts an optional transport manager handle. When `null`/`undefined`,
     /// returns the bridge-scoped handleless probe (mirrors `PyO3`).
-    #[napi(js_name = "transportStatus")]
     pub async fn transport_status(
         &self,
         manager: Option<&NapiTransportManager>,
     ) -> napi::Result<NapiTransportStatus> {
+        if let Some(manager) = manager {
+            crate::napi_check_handle!(&self.inner.core, manager);
+        }
         crate::transport::transport_status_on(&self.inner, manager).await
     }
 
+    /// The JS entry point of [`Self::transport_status`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "transportStatus")]
+    pub fn spawn_transport_status<'env>(
+        &self,
+        env: &'env napi::Env,
+        manager: Option<&NapiTransportManager>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiTransportStatus>> {
+        let this = self.clone();
+        let manager = manager.cloned();
+        env.spawn_future(async move {
+            if let Some(manager) = manager.as_ref() {
+                crate::napi_check_handle!(&this.inner.core, manager);
+            }
+            this.transport_status(manager.as_ref()).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `transport_disconnect`.
-    #[napi(js_name = "transportDisconnect")]
     pub async fn transport_disconnect(&self, manager: &NapiTransportManager) -> napi::Result<()> {
         crate::napi_check_handle!(&self.inner.core, manager);
         crate::transport::transport_disconnect_on(&self.inner, manager).await
+    }
+
+    /// The JS entry point of [`Self::transport_disconnect`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "transportDisconnect")]
+    pub fn spawn_transport_disconnect<'env>(
+        &self,
+        env: &'env napi::Env,
+        manager: &NapiTransportManager,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let manager = manager.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &manager);
+            this.transport_disconnect(&manager).await
+        })
     }
 
     /// Per-instance equivalent of the free-function `configure_local_transport`.
@@ -3621,7 +5561,6 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `configure_relay_transport`.
-    #[napi(js_name = "configureRelayTransport")]
     pub async fn configure_relay_transport(
         &self,
         relay_url: String,
@@ -3630,10 +5569,40 @@ impl Scp {
         crate::transport::configure_relay_transport_on(&self.inner, relay_url, local_did).await
     }
 
+    /// The JS entry point of [`Self::configure_relay_transport`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "configureRelayTransport")]
+    pub fn spawn_configure_relay_transport<'env>(
+        &self,
+        env: &'env napi::Env,
+        relay_url: String,
+        local_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.configure_relay_transport(relay_url, local_did).await })
+    }
+
     /// Per-instance equivalent of the free-function `transport_add_relay`.
-    #[napi(js_name = "transportAddRelay")]
     pub async fn transport_add_relay(&self, relay_url: String) -> napi::Result<u32> {
         crate::transport::transport_add_relay_on(&self.inner, relay_url).await
+    }
+
+    /// The JS entry point of [`Self::transport_add_relay`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "transportAddRelay")]
+    pub fn spawn_transport_add_relay<'env>(
+        &self,
+        env: &'env napi::Env,
+        relay_url: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, u32>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.transport_add_relay(relay_url).await })
     }
 
     /// Per-instance equivalent of the free-function `transport_assign_relay_set`.
@@ -3815,12 +5784,26 @@ impl Scp {
     /// returns a JSON `{"results":[...]}` document with one entry per receipt.
     /// Async: the supervisor reply is awaited, never waited on from the JS
     /// thread.
-    #[napi(js_name = "economyVerifyPaymentReceipts")]
     pub async fn economy_verify_payment_receipts(
         &self,
         receipts_json: String,
     ) -> napi::Result<String> {
         crate::economy::economy_verify_payment_receipts_on(&self.inner, receipts_json).await
+    }
+
+    /// The JS entry point of [`Self::economy_verify_payment_receipts`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "economyVerifyPaymentReceipts")]
+    pub fn spawn_economy_verify_payment_receipts<'env>(
+        &self,
+        env: &'env napi::Env,
+        receipts_json: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.economy_verify_payment_receipts(receipts_json).await })
     }
 
     // -------------------------------------------------------------------
@@ -3839,7 +5822,6 @@ impl Scp {
 
     /// Verifies an attestation, including this instance's revocation list for
     /// `context_id`.
-    #[napi(js_name = "trustVerifyAttestation")]
     pub async fn trust_verify_attestation(
         &self,
         context_id: String,
@@ -3852,6 +5834,26 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::trust_verify_attestation`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "trustVerifyAttestation")]
+    pub fn spawn_trust_verify_attestation<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        attestation_json: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiAttestationVerificationResult>>
+    {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.trust_verify_attestation(context_id, attestation_json)
+                .await
+        })
+    }
+
     /// Creates a challenge for `subject` from the challenger-written test cases
     /// (`testCasesJson`, a JSON array of `TestCase` with their answers),
     /// records it in `verifier`'s ledger, and returns the request signed with
@@ -3859,7 +5861,6 @@ impl Scp {
     /// fewer retries or a longer cooldown than the capability definition's;
     /// `evaluatorContextId` names the context of the `CustomEval` evaluator
     /// outlets.
-    #[napi(js_name = "trustCreateChallenge")]
     #[allow(clippy::too_many_arguments)]
     pub async fn trust_create_challenge(
         &self,
@@ -3886,11 +5887,45 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::trust_create_challenge`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[allow(clippy::too_many_arguments)]
+    #[napi(js_name = "trustCreateChallenge")]
+    pub fn spawn_trust_create_challenge<'env>(
+        &self,
+        env: &'env napi::Env,
+        verifier: String,
+        subject: String,
+        capability_uri: String,
+        test_cases_json: String,
+        context_id: String,
+        window_secs: u32,
+        evaluator_context_id: Option<String>,
+        policy: Option<crate::trust::NapiPolicyPick>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiChallengeRequest>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.trust_create_challenge(
+                verifier,
+                subject,
+                capability_uri,
+                test_cases_json,
+                context_id,
+                window_secs,
+                evaluator_context_id,
+                policy,
+            )
+            .await
+        })
+    }
+
     /// Answers a challenge: checks the challenger's signature on
     /// `requestJson`, and returns the `ChallengeResponse` JSON of
     /// `outputsJson` for `attempt`, signed with `subject`'s `#active` key
     /// (spec 07 §7.3.4 step 2).
-    #[napi(js_name = "trustRespondToChallenge")]
     pub async fn trust_respond_to_challenge(
         &self,
         subject: String,
@@ -3908,10 +5943,30 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::trust_respond_to_challenge`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "trustRespondToChallenge")]
+    pub fn spawn_trust_respond_to_challenge<'env>(
+        &self,
+        env: &'env napi::Env,
+        subject: String,
+        request_json: String,
+        outputs_json: String,
+        attempt: u32,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.trust_respond_to_challenge(subject, request_json, outputs_json, attempt)
+                .await
+        })
+    }
+
     /// Grades a subject's response in `verifier`'s ledger and returns the
     /// record signed with `verifier`'s `#active` key, with the per-case
     /// results (spec 07 §7.3.4 steps 3 and 4).
-    #[napi(js_name = "trustGradeResponse")]
     pub async fn trust_grade_response(
         &self,
         verifier: String,
@@ -3920,6 +5975,26 @@ impl Scp {
     ) -> napi::Result<crate::trust::NapiGradeResult> {
         crate::trust::trust_grade_response_on(&self.inner, verifier, request_json, response_json)
             .await
+    }
+
+    /// The JS entry point of [`Self::trust_grade_response`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "trustGradeResponse")]
+    pub fn spawn_trust_grade_response<'env>(
+        &self,
+        env: &'env napi::Env,
+        verifier: String,
+        request_json: String,
+        response_json: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::trust::NapiGradeResult>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.trust_grade_response(verifier, request_json, response_json)
+                .await
+        })
     }
 
     /// Per-instance equivalent of the free-function `verify_participation_requirements`.
@@ -3945,7 +6020,6 @@ impl Scp {
     /// `#active` key through this instance's DID resolver. Returns normally
     /// when all requirements are satisfied; throws on any unmet requirement or
     /// malformed JSON.
-    #[napi(js_name = "checkCapabilityRequirements")]
     pub async fn check_capability_requirements(
         &self,
         context_id: String,
@@ -3963,8 +6037,33 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::check_capability_requirements`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "checkCapabilityRequirements")]
+    pub fn spawn_check_capability_requirements<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        subject_did: String,
+        agent_capabilities_json: String,
+        challenge_verifications_json: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.check_capability_requirements(
+                context_id,
+                subject_did,
+                agent_capabilities_json,
+                challenge_verifications_json,
+            )
+            .await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `aggregate_trust_input`.
-    #[napi(js_name = "aggregateTrustInput")]
     #[allow(clippy::too_many_arguments)]
     pub async fn aggregate_trust_input(
         &self,
@@ -3997,6 +6096,43 @@ impl Scp {
         .await
     }
 
+    /// The JS entry point of [`Self::aggregate_trust_input`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[allow(clippy::too_many_arguments)]
+    #[napi(js_name = "aggregateTrustInput")]
+    pub fn spawn_aggregate_trust_input<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        subject_did: String,
+        events_json: String,
+        merkle_root_json: String,
+        consequence_rules_json: String,
+        threshold_requirements_json: String,
+        attestor_sets_json: String,
+        cached_attestations_json: String,
+        challenge_results_json: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.aggregate_trust_input(
+                context_id,
+                subject_did,
+                events_json,
+                merkle_root_json,
+                consequence_rules_json,
+                threshold_requirements_json,
+                attestor_sets_json,
+                cached_attestations_json,
+                challenge_results_json,
+            )
+            .await
+        })
+    }
+
     /// Computes the structured participation record (§7.3.2) for `subjectDid`
     /// in `contextId`.
     ///
@@ -4006,7 +6142,6 @@ impl Scp {
     /// Supervisor gathers the FULL event log to derive every other fact. Returns
     /// a typed `NapiParticipationRecord` — the SDK receives the flattened facts
     /// and never re-aggregates event-log collections. See ADR-017, spec §7.3.2.
-    #[napi(js_name = "participationRecord")]
     pub async fn participation_record(
         &self,
         context_id: String,
@@ -4024,6 +6159,27 @@ impl Scp {
             )
         })
         .await
+    }
+
+    /// The JS entry point of [`Self::participation_record`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "participationRecord")]
+    pub fn spawn_participation_record<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        subject_did: String,
+        cached_attestations_json: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::trust::NapiParticipationRecord>>
+    {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.participation_record(context_id, subject_did, cached_attestations_json)
+                .await
+        })
     }
 
     // ====================================================================
@@ -4058,7 +6214,6 @@ impl Scp {
     /// attached and from the actor once one is, so attaching a supervisor
     /// changes which contexts a running server serves from the next request
     /// on.
-    #[napi(js_name = "mcpServerCreate")]
     pub async fn mcp_server_create(
         &self,
         config: NapiMcpServerConfig,
@@ -4066,15 +6221,47 @@ impl Scp {
         crate::mcp::mcp_server_create_on(&self.inner, config).await
     }
 
+    /// The JS entry point of [`Self::mcp_server_create`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "mcpServerCreate")]
+    pub fn spawn_mcp_server_create<'env>(
+        &self,
+        env: &'env napi::Env,
+        config: NapiMcpServerConfig,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiMcpServerHandle>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.mcp_server_create(config).await })
+    }
+
     /// Per-instance equivalent of the free-function `mcp_server_stop`.
-    #[napi(js_name = "mcpServerStop")]
     pub async fn mcp_server_stop(&self, handle: &NapiMcpServerHandle) -> napi::Result<()> {
         crate::napi_check_handle!(&self.inner.core, handle);
         crate::mcp::mcp_server_stop_on(&self.inner, handle).await
     }
 
+    /// The JS entry point of [`Self::mcp_server_stop`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "mcpServerStop")]
+    pub fn spawn_mcp_server_stop<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiMcpServerHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.mcp_server_stop(&handle).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `mcp_client_connect_stdio`.
-    #[napi(js_name = "mcpClientConnectStdio")]
     pub async fn mcp_client_connect_stdio(
         &self,
         command: Vec<String>,
@@ -4082,18 +6269,48 @@ impl Scp {
         crate::mcp::mcp_client_connect_stdio_on(&self.inner, command).await
     }
 
+    /// The JS entry point of [`Self::mcp_client_connect_stdio`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "mcpClientConnectStdio")]
+    pub fn spawn_mcp_client_connect_stdio<'env>(
+        &self,
+        env: &'env napi::Env,
+        command: Vec<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiMcpClientHandle>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.mcp_client_connect_stdio(command).await })
+    }
+
     /// Per-instance equivalent of the free-function `mcp_client_connect_sse`.
     /// `auth_token` is sent as `Authorization: Bearer <token>` on the `GET`
     /// and on every POST, or `None` for a server that runs no bearer check; an
     /// SCP SSE server always runs one (ADR-015). The transport has no TLS, so a
     /// token is sent only to a loopback host.
-    #[napi(js_name = "mcpClientConnectSse")]
     pub async fn mcp_client_connect_sse(
         &self,
         url: String,
         auth_token: Option<String>,
     ) -> napi::Result<NapiMcpClientHandle> {
         crate::mcp::mcp_client_connect_sse_on(&self.inner, url, auth_token).await
+    }
+
+    /// The JS entry point of [`Self::mcp_client_connect_sse`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "mcpClientConnectSse")]
+    pub fn spawn_mcp_client_connect_sse<'env>(
+        &self,
+        env: &'env napi::Env,
+        url: String,
+        auth_token: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiMcpClientHandle>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.mcp_client_connect_sse(url, auth_token).await })
     }
 
     /// Per-instance equivalent of the free-function `mcp_client_disconnect`.
@@ -4104,14 +6321,31 @@ impl Scp {
     /// client, on either transport, and sends no request. A connect still
     /// waiting for its server to answer `initialize` (stdio or SSE) has no
     /// handle yet, so no disconnect, and no instance shutdown, ends it.
-    #[napi(js_name = "mcpClientDisconnect")]
     pub async fn mcp_client_disconnect(&self, handle: &NapiMcpClientHandle) -> napi::Result<()> {
         crate::napi_check_handle!(&self.inner.core, handle);
         crate::mcp::mcp_client_disconnect_on(&self.inner, handle).await
     }
 
+    /// The JS entry point of [`Self::mcp_client_disconnect`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "mcpClientDisconnect")]
+    pub fn spawn_mcp_client_disconnect<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiMcpClientHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.mcp_client_disconnect(&handle).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `mcp_client_list_tools`.
-    #[napi(js_name = "mcpClientListTools")]
     pub async fn mcp_client_list_tools(
         &self,
         handle: &NapiMcpClientHandle,
@@ -4120,8 +6354,26 @@ impl Scp {
         crate::mcp::mcp_client_list_tools_on(&self.inner, handle).await
     }
 
+    /// The JS entry point of [`Self::mcp_client_list_tools`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "mcpClientListTools")]
+    pub fn spawn_mcp_client_list_tools<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiMcpClientHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Vec<NapiMcpToolInfo>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.mcp_client_list_tools(&handle).await
+        })
+    }
+
     /// Per-instance equivalent of the free-function `mcp_client_invoke`.
-    #[napi(js_name = "mcpClientInvoke")]
     pub async fn mcp_client_invoke(
         &self,
         handle: &NapiMcpClientHandle,
@@ -4140,6 +6392,31 @@ impl Scp {
             invoker_did,
         )
         .await
+    }
+
+    /// The JS entry point of [`Self::mcp_client_invoke`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "mcpClientInvoke")]
+    pub fn spawn_mcp_client_invoke<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiMcpClientHandle,
+        outlet_name: String,
+        input_json: String,
+        context_id: String,
+        invoker_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiMcpInvokeResult>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.mcp_client_invoke(&handle, outlet_name, input_json, context_id, invoker_did)
+                .await
+        })
     }
 
     /// Adds binary names to THIS instance's MCP stdio allowlist.
@@ -4308,7 +6585,6 @@ impl Scp {
     // -------------------------------------------------------------------
 
     /// Per-instance equivalent of the free-function `evaluate_provenance_quality`.
-    #[napi(js_name = "evaluateProvenanceQuality")]
     pub async fn evaluate_provenance_quality(
         &self,
         source_context: Option<String>,
@@ -4324,6 +6600,32 @@ impl Scp {
             counterparties,
         )
         .await
+    }
+
+    /// The JS entry point of [`Self::evaluate_provenance_quality`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "evaluateProvenanceQuality")]
+    pub fn spawn_evaluate_provenance_quality<'env>(
+        &self,
+        env: &'env napi::Env,
+        source_context: Option<String>,
+        source_type: String,
+        context_state: String,
+        counterparties: Option<Vec<String>>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, u32>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.evaluate_provenance_quality(
+                source_context,
+                source_type,
+                context_state,
+                counterparties,
+            )
+            .await
+        })
     }
 
     /// Per-instance equivalent of the free-function `provenance_attach`.
@@ -4552,15 +6854,42 @@ impl Scp {
 #[napi]
 impl Scp {
     /// Per-instance equivalent of the free-function `relay_start_in_memory`.
-    #[napi(js_name = "relayStartInMemory")]
     pub async fn relay_start_in_memory(&self) -> napi::Result<NapiRelayHandle> {
         crate::server::relay_start_in_memory_on(&self.inner).await
     }
 
+    /// The JS entry point of [`Self::relay_start_in_memory`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "relayStartInMemory")]
+    pub fn spawn_relay_start_in_memory<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiRelayHandle>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.relay_start_in_memory().await })
+    }
+
     /// Per-instance equivalent of the free-function `relay_start_local`.
-    #[napi(js_name = "relayStartLocal")]
     pub async fn relay_start_local(&self, data_dir: String) -> napi::Result<NapiRelayHandle> {
         crate::server::relay_start_local_on(&self.inner, data_dir).await
+    }
+
+    /// The JS entry point of [`Self::relay_start_local`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "relayStartLocal")]
+    pub fn spawn_relay_start_local<'env>(
+        &self,
+        env: &'env napi::Env,
+        data_dir: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiRelayHandle>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.relay_start_local(data_dir).await })
     }
 
     /// Starts a development node on encrypted in-memory storage.
@@ -4569,12 +6898,26 @@ impl Scp {
     /// the node; a shipped addon rejects with `SCP-TRANS-5055`
     /// (`DevStartUnavailable`) and starts nothing. Production callers use
     /// `nodeStart`.
-    #[napi(js_name = "nodeStartInMemory")]
     pub async fn node_start_in_memory(
         &self,
         identity_did: Option<String>,
     ) -> napi::Result<NapiNodeHandle> {
         crate::server::node_start_in_memory_on(&self.inner, identity_did).await
+    }
+
+    /// The JS entry point of [`Self::node_start_in_memory`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "nodeStartInMemory")]
+    pub fn spawn_node_start_in_memory<'env>(
+        &self,
+        env: &'env napi::Env,
+        identity_did: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiNodeHandle>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.node_start_in_memory(identity_did).await })
     }
 
     /// Starts a development node on this instance's own storage.
@@ -4583,7 +6926,6 @@ impl Scp {
     /// the node; a shipped addon rejects with `SCP-TRANS-5055`
     /// (`DevStartUnavailable`) and creates nothing under `data_dir`.
     /// Production callers use `nodeStart`.
-    #[napi(js_name = "nodeStartLocal")]
     pub async fn node_start_local(
         &self,
         data_dir: String,
@@ -4591,6 +6933,26 @@ impl Scp {
         passphrase: Option<String>,
     ) -> napi::Result<NapiNodeHandle> {
         crate::server::node_start_local_on(&self.inner, data_dir, identity_did, passphrase).await
+    }
+
+    /// The JS entry point of [`Self::node_start_local`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "nodeStartLocal")]
+    pub fn spawn_node_start_local<'env>(
+        &self,
+        env: &'env napi::Env,
+        data_dir: String,
+        identity_did: Option<String>,
+        passphrase: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiNodeHandle>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.node_start_local(data_dir, identity_did, passphrase)
+                .await
+        })
     }
 
     /// Starts a production node from this `SCP` instance.
@@ -4604,7 +6966,6 @@ impl Scp {
     /// (ADR-048), checked before the config is read, and `SCP-IDENT-1063` for
     /// an unregistered operator DID or a config that names a DID other than
     /// `identity`'s.
-    #[napi(js_name = "nodeStart")]
     pub async fn node_start(
         &self,
         config_json: String,
@@ -4612,6 +6973,26 @@ impl Scp {
     ) -> napi::Result<NapiNodeHandle> {
         crate::napi_check_handle!(&self.inner.core, identity);
         crate::server::node_start_on(&self.inner, config_json, &identity.did()).await
+    }
+
+    /// The JS entry point of [`Self::node_start`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "nodeStart")]
+    pub fn spawn_node_start<'env>(
+        &self,
+        env: &'env napi::Env,
+        config_json: String,
+        identity: &NapiIdentity,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiNodeHandle>> {
+        let this = self.clone();
+        let identity = identity.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &identity);
+            this.node_start(config_json, &identity).await
+        })
     }
 }
 
@@ -4643,7 +7024,6 @@ impl Scp {
     /// Returns [`codes::IDENT_1015`] (device attestation unavailable — no
     /// production backend wired yet; spec §9:187 / ADR-062 §Decision 3) rather
     /// than reaching for the severed `InMemoryDeviceAttestation` nullifier.
-    #[napi(js_name = "identityAttestDevice")]
     // napi requires `async` for the `Promise` return type; the fail-closed body
     // has no `.await`. It DOES dereference `self`: the identity is resolved
     // against THIS instance's registry first, so an unregistered DID surfaces
@@ -4665,13 +7045,27 @@ impl Scp {
         .map_err(NapiError::from)
     }
 
+    /// The JS entry point of [`Self::identity_attest_device`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "identityAttestDevice")]
+    pub fn spawn_identity_attest_device<'env>(
+        &self,
+        env: &'env napi::Env,
+        did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.identity_attest_device(did).await })
+    }
+
     /// Fail-closed [`Self::identity_verify_device_attestation`] on a shipped
     /// build.
     ///
     /// Returns [`codes::IDENT_1016`] (device attestation unavailable — no
     /// production backend wired yet; spec §9:187 / ADR-062 §Decision 3) rather
     /// than a silently-valid result.
-    #[napi(js_name = "identityVerifyDeviceAttestation")]
     // Fail-closed body has no `.await`; it DOES dereference `self` by resolving
     // the identity against THIS instance's registry before the typed decline.
     #[allow(clippy::unused_async)]
@@ -4693,6 +7087,25 @@ impl Scp {
             })
         })
         .map_err(NapiError::from)
+    }
+
+    /// The JS entry point of [`Self::identity_verify_device_attestation`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "identityVerifyDeviceAttestation")]
+    pub fn spawn_identity_verify_device_attestation<'env>(
+        &self,
+        env: &'env napi::Env,
+        did: String,
+        token_base64: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.identity_verify_device_attestation(did, token_base64)
+                .await
+        })
     }
 }
 
@@ -4719,7 +7132,6 @@ impl Scp {
     ///
     /// The attestation is device-local; the DID argument is retained for
     /// API symmetry with the free function.
-    #[napi(js_name = "identityAttestDevice")]
     pub async fn identity_attest_device(&self, did: String) -> napi::Result<String> {
         use base64::Engine;
         use scp_platform::testing::InMemoryDeviceAttestation;
@@ -4739,8 +7151,22 @@ impl Scp {
         Ok(base64::engine::general_purpose::STANDARD.encode(token.as_bytes()))
     }
 
+    /// The JS entry point of [`Self::identity_attest_device`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "identityAttestDevice")]
+    pub fn spawn_identity_attest_device<'env>(
+        &self,
+        env: &'env napi::Env,
+        did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.identity_attest_device(did).await })
+    }
+
     /// Per-instance equivalent of `identity_verify_device_attestation`.
-    #[napi(js_name = "identityVerifyDeviceAttestation")]
     pub async fn identity_verify_device_attestation(
         &self,
         did: String,
@@ -4769,6 +7195,25 @@ impl Scp {
                 message: format!("device attestation verification failed: {e}"),
                 code: codes::IDENT_1012.to_owned(),
             })
+        })
+    }
+
+    /// The JS entry point of [`Self::identity_verify_device_attestation`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "identityVerifyDeviceAttestation")]
+    pub fn spawn_identity_verify_device_attestation<'env>(
+        &self,
+        env: &'env napi::Env,
+        did: String,
+        token_base64: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.identity_verify_device_attestation(did, token_base64)
+                .await
         })
     }
 
@@ -4802,13 +7247,30 @@ impl Scp {
     /// # Errors
     ///
     /// A context error when the supervisor or actor is gone.
-    #[napi(js_name = "testingDeliverIncoming")]
     pub async fn testing_deliver_incoming(
         &self,
         context_id: String,
         payloads: Vec<Buffer>,
     ) -> napi::Result<Vec<crate::testing::NapiDeliveryResult>> {
         crate::testing::deliver_incoming_on(&self.inner, context_id, payloads).await
+    }
+
+    /// The JS entry point of [`Self::testing_deliver_incoming`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "testingDeliverIncoming")]
+    pub fn spawn_testing_deliver_incoming<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        payloads: Vec<Buffer>,
+    ) -> napi::Result<
+        napi::bindgen_prelude::PromiseRaw<'env, Vec<crate::testing::NapiDeliveryResult>>,
+    > {
+        let this = self.clone();
+        env.spawn_future(async move { this.testing_deliver_incoming(context_id, payloads).await })
     }
 
     /// Per-instance equivalent of the free-function `fullstack_reset_network`.
@@ -4935,7 +7397,6 @@ impl Scp {
     /// Lives in this `testing`-gated `#[napi] impl Scp` block
     /// (never shipped in production) so napi-rs does not emit a dangling
     /// `_c_callback` registration reference in bare builds.
-    #[napi(js_name = "contextSeedPeerPseudonym")]
     pub async fn context_seed_peer_pseudonym(
         &self,
         handle: &NapiContextHandle,
@@ -4945,6 +7406,29 @@ impl Scp {
         crate::napi_check_handle!(&self.inner.core, handle);
         crate::context::context_seed_peer_pseudonym_on(&self.inner, handle, peer_did, pseudonym)
             .await
+    }
+
+    /// The JS entry point of [`Self::context_seed_peer_pseudonym`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "contextSeedPeerPseudonym")]
+    pub fn spawn_context_seed_peer_pseudonym<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        peer_did: String,
+        pseudonym: Buffer,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.context_seed_peer_pseudonym(&handle, peer_did, pseudonym)
+                .await
+        })
     }
 }
 

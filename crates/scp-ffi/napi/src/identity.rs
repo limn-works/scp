@@ -82,10 +82,6 @@ use std::fmt;
 
 use crate::decrement_handle_count;
 use crate::error::ScpNapiError;
-// `increment_handle_count` is only reached from `testing`-gated create /
-// rotation / migration paths in this module; production create fails closed
-// before minting a handle (ADR-062 §Decision 6).
-#[cfg(feature = "testing")]
 use crate::increment_handle_count;
 
 /// Builds the shared [`FfiDhtClient`] for this process, **failing closed**.
@@ -600,7 +596,6 @@ impl NapiIdentity {
     /// - `SCP-IDENT-1001`: Key generation or DHT publishing failed.
     ///
     /// See §3.9 Key Lifecycle, ADR-003 DID Creation.
-    #[napi]
     #[allow(clippy::unused_async)] // napi requires async for Promise return type
     pub async fn rotate_key(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped (no-`testing`) build: no identity can exist
@@ -715,6 +710,20 @@ impl NapiIdentity {
         }
     }
 
+    /// The JS entry point of [`Self::rotate_key`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "rotateKey")]
+    pub fn spawn_rotate_key<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.rotate_key().await })
+    }
+
     /// Adds an agent signing key to this identity (ADR-039).
     ///
     /// Generates a new Ed25519 keypair for the `#agent` verification method,
@@ -734,7 +743,6 @@ impl NapiIdentity {
     /// - `SCP-IDENT-1001`: Key generation or DHT publishing failed.
     ///
     /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    #[napi(js_name = "addAgentKey")]
     #[allow(clippy::unused_async)] // napi requires async for Promise return type
     pub async fn add_agent_key(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped build: no identity can exist, so agent-key
@@ -845,6 +853,20 @@ impl NapiIdentity {
         }
     }
 
+    /// The JS entry point of [`Self::add_agent_key`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "addAgentKey")]
+    pub fn spawn_add_agent_key<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.add_agent_key().await })
+    }
+
     /// Rotates the agent signing key for this identity (ADR-039).
     ///
     /// Generates a new Ed25519 keypair, retires the old `#agent` key as
@@ -864,7 +886,6 @@ impl NapiIdentity {
     /// - `SCP-IDENT-1001`: Key generation or DHT publishing failed.
     ///
     /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    #[napi(js_name = "rotateAgentKey")]
     #[allow(clippy::unused_async)] // napi requires async for Promise return type
     pub async fn rotate_agent_key(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped build: no identity can exist, so agent-key
@@ -974,6 +995,20 @@ impl NapiIdentity {
         }
     }
 
+    /// The JS entry point of [`Self::rotate_agent_key`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "rotateAgentKey")]
+    pub fn spawn_rotate_agent_key<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.rotate_agent_key().await })
+    }
+
     /// Removes the agent signing key from this identity (ADR-039).
     ///
     /// Removes the `#agent` verification method from the DID document and
@@ -993,7 +1028,6 @@ impl NapiIdentity {
     /// - `SCP-IDENT-1001`: DHT publishing failed.
     ///
     /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    #[napi(js_name = "removeAgentKey")]
     #[allow(clippy::unused_async)] // napi requires async for Promise return type
     pub async fn remove_agent_key(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped build: no identity can exist, so agent-key
@@ -1103,6 +1137,20 @@ impl NapiIdentity {
         }
     }
 
+    /// The JS entry point of [`Self::remove_agent_key`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "removeAgentKey")]
+    pub fn spawn_remove_agent_key<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.remove_agent_key().await })
+    }
+
     /// Migrates this identity to a new DID (Layer 2 DID rotation, spec §9.12).
     ///
     /// Creates a new DID with a pre-rotation key, preserving identity
@@ -1133,7 +1181,6 @@ impl NapiIdentity {
     /// (spec §9.12, ADR-003 §4b/4c). The SDK distributes the event to
     /// active context members per spec §9.12, ADR-003 §4b. Wire shape is
     /// `serde_json::to_string(&scp_did::DidRotationEvent)`.
-    #[napi]
     #[allow(clippy::unused_async)] // napi requires async for Promise return type
     pub async fn migrate(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped build: no identity can exist, so DID
@@ -1274,6 +1321,20 @@ impl NapiIdentity {
         }
     }
 
+    /// The JS entry point of [`Self::migrate`].
+    ///
+    /// Clones what the call reads on the JS thread and spawns a future that
+    /// owns the clones, so the future never reads an object the host
+    /// finalizes at exit (persistence spec §17.6).
+    #[napi(js_name = "migrate")]
+    pub fn spawn_migrate<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.migrate().await })
+    }
+
     /// Returns the JSON-serialized `DidRotationEvent` if this handle was
     /// produced by [`NapiIdentity::migrate`]; `None` otherwise. The SDK
     /// distributes the event to active context members per spec §9.12,
@@ -1394,6 +1455,18 @@ impl NapiIdentity {
             .clone();
 
         Ok((scp_identity, custody, document))
+    }
+}
+
+impl Clone for NapiIdentity {
+    /// Shares the state an in-flight async export reads, and counts the new
+    /// handle as every constructor does, because each handle's `Drop`
+    /// decrements the count (persistence spec §17.6).
+    fn clone(&self) -> Self {
+        increment_handle_count();
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
     }
 }
 
