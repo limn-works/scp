@@ -12,7 +12,9 @@ A node that cannot decrypt a Commit cannot refuse an invalid one or execute gove
 
 **Do not build:** a node that orders, admits, refuses or signs a context's traffic; a `context_key`, `ContextOperatorBinding` or `ContextNodeAddress`; a "first valid Commit in a chain" rule; an external re-seat.
 
-## Where each decision went
+## Decision
+
+This record's nine decisions, each with where it went:
 
 1. The node orders as Delivery Service, holding no group secret: replaced by a running context that orders and holds its secrets (ADR-071 decision 3).
 2. Priority classes outside the MLS message: survives with classes Remove, re-join and arrival, decided by a Commit's proposals (`05-contexts.md` §5.16.2 item 1).
