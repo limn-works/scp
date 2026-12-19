@@ -5508,10 +5508,12 @@ jobs:
   # and asserts nothing. The `rust` and `python` outputs select it because the DLL
   # step loads scp-ffi, whose dependency closure is most of the workspace.
   # It runs in the merge queue only, before every merge those outputs select. On a
-  # Windows runner with no cargo cache it compiles OpenSSL and SQLCipher from
-  # source, about seven minutes, and scp-ffi's closure, about five more, which a
-  # pull request's wall-time bound does not hold; both steps build under the
-  # `ci-bridge` profile, so OpenSSL and SQLCipher compile once.
+  # Windows runner with no cargo cache it took 1125 s (2026-12-19): the executable
+  # test's build, OpenSSL and SQLCipher from source included, 443 s; the PyO3
+  # extension's build 569 s; the two child-process steps 10 s and 22 s. A pull
+  # request's wall-time bound does not hold that. Both builds use the `ci-bridge`
+  # profile, so OpenSSL and SQLCipher compile once. The timeout leaves the cold
+  # run about 60% headroom.
   sqlite-exit-windows:
     needs: changes
     if: >-
@@ -5520,7 +5522,7 @@ jobs:
       needs.changes.outputs.python == 'true')
     name: SQLCipher exit fence (x86_64-pc-windows-msvc)
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     env:
       RUSTFLAGS: "-D warnings"
     steps:
