@@ -95,7 +95,7 @@ edit() {
     git add "$1"
 }
 
-ALL_FEATURES="scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime-types/testing,scp-runtime-core/testing,scp-runtime-core/saga-witness-test-mint,scp-runtime-broadcast/testing,scp-runtime-economy/testing,scp-runtime-governance/testing,scp-runtime-lifecycle/testing,scp-runtime-lifecycle-control/testing,scp-runtime-messaging/testing,scp-runtime-outlets/testing,scp-runtime-push/testing,scp-runtime-queries/testing,scp-runtime-saga/testing,scp-runtime-standing/testing,scp-runtime-trust-recovery/testing,scp-runtime-ttl-close/testing"
+ALL_FEATURES="scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime-types/testing,scp-runtime-core/testing,scp-runtime-core/saga-witness-test-mint,scp-runtime-broadcast/testing,scp-runtime-economy/testing,scp-runtime-governance/testing,scp-runtime-lifecycle/testing,scp-runtime-lifecycle-control/testing,scp-runtime-messaging/testing,scp-runtime-outlets/testing,scp-runtime-push/testing,scp-runtime-queries/testing,scp-runtime-saga/testing,scp-runtime-standing/testing,scp-runtime-trust-recovery/testing,scp-runtime-ttl-close/testing,scp-node/testing"
 TAIL="--all-targets -- -D warnings"
 
 # assert_clippy <name> <want: the exact `cargo clippy` line, or "none"> [protocol: yes|no]
@@ -174,6 +174,15 @@ edit crates/scp-runtime-governance/src/lib.rs
 g commit -q -m "runtime domain change" >/dev/null
 assert_clippy "a change in scp-runtime-governance lints it with its testing feature only" \
     "cargo clippy -p scp-runtime-governance --features scp-runtime-governance/testing $TAIL"
+
+# Case 2e: scp-node, whose integration tests call `Node::start_for_testing`, which its
+# `testing` feature gates. A `-p scp-node` lint without that feature fails to compile them.
+new_repo "$WORK/node-tests"
+edit crates/scp-node/tests/integration.rs
+: > "$LOG"
+g commit -q -m "node test change" >/dev/null
+assert_clippy "a change in scp-node lints it with its testing feature" \
+    "cargo clippy -p scp-node --features scp-node/testing $TAIL"
 
 # Case 3: the root manifest beside a leaf change.
 new_repo "$WORK/manifest"
