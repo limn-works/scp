@@ -2608,7 +2608,22 @@ mod tests {
             state.role_state.members.insert(INVOKER.to_owned());
             state
                 .role_state
-                .grant_for_test(INVOKER, &[Capability::MessagesWrite])
+                .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(
+                    state
+                        .role_state
+                        .ceiling()
+                        .iter()
+                        .cloned()
+                        .chain([Capability::MessagesWrite]),
+                ))
+                .expect("well-formed ceiling");
+            state
+                .role_state
+                .assign_fixture_capabilities(
+                    INVOKER,
+                    &[Capability::MessagesWrite],
+                    &scp_clock::SystemClock,
+                )
                 .unwrap();
             // Buffer per-author MessageSent events so a MessageVelocity rule with
             // threshold 1 fires for INVOKER when the settle runs its consequence
@@ -2670,12 +2685,8 @@ mod tests {
                  still persist the suspension fail-closed; a failing persist surfaces \
                  PersistenceFailed; got {result:?}"
             );
-            let suspended = cell
-                .role_state
-                .suspended_for(INVOKER)
-                .expect("INVOKER must have been suspended by the outlet-rate consequence");
             assert!(
-                suspended.contains(&Capability::MessagesWrite),
+                cell.role_state.denies(INVOKER, &Capability::MessagesWrite),
                 "the suspended capability is retained in memory (keep-direction) even \
                  though the payment capture failed"
             );

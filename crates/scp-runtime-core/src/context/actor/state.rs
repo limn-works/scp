@@ -1692,18 +1692,15 @@ pub struct PerContextState {
     pub mode: ContextModeState,
 }
 
-/// Construct an empty [`ContextRoleState`] for test-fixture use only.
-/// Production construction goes through
-/// [`ContextRoleState::new`] which enforces ceiling / role-definition
-/// validation and auto-assigns the creator to the `admin` role. The
-/// skeleton test path does not touch role logic, so a hand-rolled
-/// empty shape is sufficient.
+/// The role state a fixture context holds on its genesis `params`: the
+/// empty skeleton with the genesis ceiling. Restore refuses a stored ceiling
+/// that differs from an immutable genesis ceiling (`05-contexts.md` §5.3.2
+/// step 8), so a persisted fixture restores.
 #[cfg(any(test, feature = "testing"))]
-fn empty_role_state_for_test() -> ContextRoleState {
-    // ADR-049 §9: `ContextRoleState`'s `ceiling` / `suspended_capabilities` fields
-    // are private, so the skeleton is built via the crate's `empty_for_test`
-    // constructor rather than a cross-crate struct literal.
-    ContextRoleState::empty_for_test()
+fn genesis_role_state_for_test(params: &scp_protocol::context::ContextParams) -> ContextRoleState {
+    ContextRoleState::empty_for_test_with_ceiling(
+        scp_protocol::context::roles::CapabilityCeiling::new(params.ceiling.iter().cloned()),
+    )
 }
 
 /// Read access to the five fields that stay restricted to core.
@@ -2000,6 +1997,7 @@ impl PerContextState {
                 ..scp_protocol::context::ContextParams::default()
             },
         );
+        let role_state = genesis_role_state_for_test(handle.params());
         // Routing axis mirrors the crypto axis: encrypted ⇒ pseudonymous,
         // broadcast ⇒ broadcast. Test fixtures start the pseudonymous
         // registry empty with a zero local pseudonym; a real local pseudonym
@@ -2023,7 +2021,7 @@ impl PerContextState {
             handle,
             membership: MembershipState::new(),
             members: HashSet::new(),
-            role_state: empty_role_state_for_test(),
+            role_state,
             event_log: None,
             receive_buffer: ReceiveBuffer::new(),
             payment_receipts: VecDeque::new(),
@@ -4724,11 +4722,6 @@ mod tests {
             .class_s
             .executed_proposals
             .insert(executed_id, 1_700_000_000);
-        state
-            .governance
-            .class_s
-            .threshold_signers
-            .push(DID("did:example:signer-1".to_owned()));
         state.governance.class_s.threshold_value = 3;
         // Seed a consumed spending-UCAN nonce so the tracker carries durable
         // state. Seed via `from_snapshot` (explicit entries) rather than
@@ -4757,7 +4750,6 @@ mod tests {
         state.class_s.xctx_committed_invocations.clear();
         state.class_s.xctx_caller_reservations.clear();
         state.governance.class_s.executed_proposals.clear();
-        state.governance.class_s.threshold_signers.clear();
         state.governance.class_s.threshold_value = 0;
         state.governance.class_s.spending_nonce_tracker =
             scp_protocol::crypto::ucan::nonce::NonceTracker::new(
@@ -4865,10 +4857,6 @@ mod tests {
                 .class_s
                 .executed_proposals
                 .contains_key(&executed_id)
-        );
-        assert_eq!(
-            state.governance.class_s.threshold_signers,
-            vec![DID("did:example:signer-1".to_owned())]
         );
         assert_eq!(state.governance.class_s.threshold_value, 3);
         // The spending-nonce tracker rehydrates value-stable: the consumed nonce

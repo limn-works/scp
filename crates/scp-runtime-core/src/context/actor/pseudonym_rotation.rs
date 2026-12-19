@@ -1018,7 +1018,7 @@ mod tests {
         assert!(!state.members.contains(&scp_did::DID::from(PEER)));
         assert!(!state.role_state.members.contains(PEER));
         assert!(state.role_state.assignment(PEER).is_none());
-        assert!(state.role_state.signer_grant(PEER).is_none());
+        assert!(state.role_state.effective_capabilities(PEER).is_empty());
         assert!(state.access.access_key_store.get(CTX, PEER).is_none());
     }
 
@@ -1071,12 +1071,19 @@ mod tests {
             .add_member(scp_did::DID::from(did), "member".to_owned(), Vec::new());
         state.members.insert(scp_did::DID::from(did));
         state.role_state.members.insert(did.to_owned());
+        let write = [scp_protocol::context::roles::Capability::MessagesWrite];
+        let widened = scp_protocol::context::roles::CapabilityCeiling::new(
+            state
+                .role_state
+                .ceiling()
+                .iter()
+                .cloned()
+                .chain(write.clone()),
+        );
+        state.role_state.set_ceiling(widened).unwrap();
         state
             .role_state
-            .grant_for_test(
-                did,
-                &[scp_protocol::context::roles::Capability::MessagesWrite],
-            )
+            .assign_fixture_capabilities(did, &write, &scp_clock::SystemClock)
             .unwrap();
         let key = scp_protocol::crypto::access_keys::generate_access_key(CTX, did);
         state.access.access_key_store.set(CTX, did, key);

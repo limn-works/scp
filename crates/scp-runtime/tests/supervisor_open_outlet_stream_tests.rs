@@ -151,7 +151,7 @@ fn authorizing_role_state() -> ContextRoleState {
     .expect("role state");
     role_state.members.insert(invoker().0);
     role_state
-        .grant_signer_capabilities(
+        .assign_fixture_capabilities(
             &invoker().0,
             &[Capability::OutletCallAll, Capability::OutletRegister],
             &scp_clock::TestClock::new(NOW),

@@ -1,12 +1,10 @@
 //! Positive control for the `compile_fail` doctests on `ContextRoleState` and
 //! `ContextRoleClassCParts` (`roles.rs`): code outside `scp-protocol` reads
-//! roles, assignments, and signer grants through methods and writes them only
+//! roles, assignments, and the signer set through methods and writes them only
 //! through the checked writers. `cargo nextest` does not run doctests, so this
 //! integration test keeps the control in the default test run.
 
-use scp_protocol::context::roles::{
-    Capability, CapabilityCeiling, ContextRoleState, SIGNER_CAPABILITIES,
-};
+use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
 
 #[test]
 fn outside_code_reads_and_writes_role_state_through_methods()
@@ -25,7 +23,7 @@ fn outside_code_reads_and_writes_role_state_through_methods()
     )?;
     state.members.insert("did:dht:alice".to_owned());
     state.system_assign_role("did:dht:alice", "member", &clock)?;
-    state.grant_signer("did:dht:alice", &clock)?;
+    state.add_signer("did:dht:alice")?;
 
     assert!(state.role_definitions().any(|r| r.name == "member"));
     assert_eq!(
@@ -35,18 +33,16 @@ fn outside_code_reads_and_writes_role_state_through_methods()
         Some("member")
     );
     assert!(state.assignments().count() >= 2);
-    assert!(
-        state
-            .signer_grant("did:dht:alice")
-            .is_some_and(|g| g.contains(&Capability::GovernanceVote))
-    );
+    assert!(state.is_signer("did:dht:alice"));
+    assert_eq!(state.signers().len(), 1);
 
     let parts = state.class_c_parts();
     assert!(parts.assignment("did:dht:alice").is_some());
+    assert!(parts.signers.contains("did:dht:alice"));
     assert!(parts.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
     parts.members.insert("did:dht:bob".to_owned());
 
-    state.revoke_signer_capabilities("did:dht:alice", &SIGNER_CAPABILITIES);
+    assert!(state.remove_signer("did:dht:alice"));
     assert!(!state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
     Ok(())
 }

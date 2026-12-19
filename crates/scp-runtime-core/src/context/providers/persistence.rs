@@ -161,7 +161,8 @@ mod tests {
             Vec::new(),
             &scp_clock::SystemClock,
         )
-        .unwrap();
+        .unwrap()
+        .to_record();
 
         ContextSnapshot {
             context_id: context_id.to_owned(),
@@ -176,7 +177,6 @@ mod tests {
             registered_outlets: Vec::new(),
             read_exclusion_list: HashSet::default(),
             outlet_interfaces: Vec::new(),
-            threshold_signers: Vec::new(),
             threshold_value: 0,
             capability_requirements: crate::context::state::Replicated::Live(
                 scp_protocol::trust::CapabilityRequirements::default(),

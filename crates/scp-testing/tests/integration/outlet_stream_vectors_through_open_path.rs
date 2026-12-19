@@ -101,7 +101,7 @@ fn registering_role_state(ctx_id: &str, creator: &str) -> ContextRoleState {
     .expect("role state");
     role_state.members.insert(creator.to_owned());
     role_state
-        .grant_signer_capabilities(
+        .assign_fixture_capabilities(
             creator,
             &[Capability::OutletRegister, Capability::OutletCallAll],
             &scp_clock::TestClock::new(1_700_000_000),

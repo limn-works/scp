@@ -4394,10 +4394,37 @@ mod pseudonym_routing_tests {
             .expect("build_actor_deps")
     }
 
+    /// Admits `did` as a member whose fixture grant holds `messages:write`,
+    /// widening the ceiling in effect to contain it: the drain loop re-checks
+    /// membership and `MessagesWrite` before delivering a buffered message.
+    fn admit_writer(state: &mut PerContextState, did: &str) {
+        use scp_protocol::context::roles::{Capability, CapabilityCeiling};
+        state
+            .membership
+            .add_member(DID(did.to_owned()), "member".to_owned(), Vec::new());
+        state.members.insert(DID(did.to_owned()));
+        state.role_state.members.insert(did.to_owned());
+        let widened = CapabilityCeiling::new(
+            state
+                .role_state
+                .ceiling()
+                .iter()
+                .cloned()
+                .chain([Capability::MessagesWrite]),
+        );
+        state
+            .role_state
+            .set_ceiling(widened)
+            .expect("well-formed ceiling");
+        state
+            .role_state
+            .assign_fixture_capabilities(did, &[Capability::MessagesWrite], &scp_clock::SystemClock)
+            .expect("an in-ceiling fixture grant to a member");
+    }
+
     #[tokio::test]
     async fn buffered_drain_call_site_runs_governance_for_application_message() {
         use crate::helpers::validate_and_drain_timeouts;
-        use scp_protocol::context::roles::Capability;
         use scp_protocol::envelope::validation::{BufferedMessage, DEFAULT_GAP_TIMEOUT_MS};
         use scp_protocol::trust::consequence::{
             ConsequenceAction, ConsequenceRule, ConsequenceTrigger, EnforcementSeverity,
@@ -4410,17 +4437,7 @@ mod pseudonym_routing_tests {
 
         // ALICE must be a writable member: the drain loop re-checks membership +
         // `MessagesWrite` before delivering each buffered message.
-        state
-            .membership
-            .add_member(DID(ALICE.to_owned()), "member".to_owned(), Vec::new());
-        state.members.insert(DID(ALICE.to_owned()));
-        state.role_state.members.insert(ALICE.to_owned());
-        let mut caps = std::collections::HashSet::new();
-        caps.insert(Capability::MessagesWrite);
-        state
-            .role_state
-            .grant_for_test(ALICE, &caps.iter().cloned().collect::<Vec<_>>())
-            .unwrap();
+        admit_writer(&mut state, ALICE);
 
         // A MessageVelocity rule that trips on the first message. Received
         // application messages project to `EventType::MessageSent` for
@@ -4565,7 +4582,6 @@ mod pseudonym_routing_tests {
     #[tokio::test]
     async fn received_announcement_updates_registry_without_durable_append() {
         use crate::helpers::deliver_message_and_drain_buffered;
-        use scp_protocol::context::roles::Capability;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
@@ -4583,17 +4599,7 @@ mod pseudonym_routing_tests {
 
         // ALICE must be a writable member: the direct path checks membership +
         // `MessagesWrite` before delivering.
-        state
-            .membership
-            .add_member(DID(ALICE.to_owned()), "member".to_owned(), Vec::new());
-        state.members.insert(DID(ALICE.to_owned()));
-        state.role_state.members.insert(ALICE.to_owned());
-        let mut caps = std::collections::HashSet::new();
-        caps.insert(Capability::MessagesWrite);
-        state
-            .role_state
-            .grant_for_test(ALICE, &caps.iter().cloned().collect::<Vec<_>>())
-            .unwrap();
+        admit_writer(&mut state, ALICE);
 
         let saw_any_append = Arc::new(AtomicBool::new(false));
         let event_log: Box<dyn scp_runtime_core::context::builder::ContextEventLogProvider> =

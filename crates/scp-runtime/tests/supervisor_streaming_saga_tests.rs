@@ -317,7 +317,7 @@ fn ss_grant_outlet_caps(st: &mut PerContextState) {
         ]))
         .expect("well-formed built-in ceiling");
     st.role_state
-        .grant_signer_capabilities(
+        .assign_fixture_capabilities(
             &ss_invoker().0,
             &[Capability::OutletInterface, Capability::OutletCallAll],
             &scp_clock::TestClock::new(SS_NOW),
@@ -403,7 +403,7 @@ fn ss_registry() -> OutletRegistry {
     .expect("role state");
     role_state.members.insert(ss_invoker().0);
     role_state
-        .grant_signer_capabilities(
+        .assign_fixture_capabilities(
             &ss_invoker().0,
             &[Capability::OutletCallAll, Capability::OutletRegister],
             &scp_clock::TestClock::new(SS_NOW),

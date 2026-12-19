@@ -1432,7 +1432,22 @@ mod consequence_fail_closed_tests {
         state.role_state.members.insert(SUBJECT.to_owned());
         state
             .role_state
-            .grant_for_test(SUBJECT, &[Capability::MessagesWrite])
+            .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(
+                state
+                    .role_state
+                    .ceiling()
+                    .iter()
+                    .cloned()
+                    .chain([Capability::MessagesWrite]),
+            ))
+            .expect("well-formed ceiling");
+        state
+            .role_state
+            .assign_fixture_capabilities(
+                SUBJECT,
+                &[Capability::MessagesWrite],
+                &scp_clock::SystemClock,
+            )
             .unwrap();
         // Buffer per-author MessageSent events so a MessageVelocity rule with
         // threshold 1 fires for SUBJECT on the next sweep.
@@ -1482,7 +1497,8 @@ mod consequence_fail_closed_tests {
             "the sweep fails with the read error; got {reply:?}"
         );
         assert!(
-            cell.role_state.suspended_for(SUBJECT).is_none(),
+            cell.role_state.suspended_for(SUBJECT).is_none()
+                && !cell.role_state.is_blocked(SUBJECT),
             "no consequence is enforced over an unreadable log"
         );
     }
@@ -1511,12 +1527,8 @@ mod consequence_fail_closed_tests {
         // Keep-direction: the suspension STAYS in memory even though the persist
         // failed (it must not be silently un-applied — that would re-open the
         // re-grant window on the next coalesced write).
-        let suspended = cell
-            .role_state
-            .suspended_for(SUBJECT)
-            .expect("SUBJECT must have been suspended by the sweep");
         assert!(
-            suspended.contains(&Capability::MessagesWrite),
+            cell.role_state.denies(SUBJECT, &Capability::MessagesWrite),
             "the suspended capability is retained in memory (keep-direction) after \
              the fail-closed persist failure"
         );
@@ -1577,12 +1589,8 @@ mod consequence_fail_closed_tests {
             "a send that applies a consequence suspension must persist fail-closed; \
              a failing persist must surface PersistenceFailed, not Ok; got {result:?}"
         );
-        let suspended = cell
-            .role_state
-            .suspended_for(SUBJECT)
-            .expect("SUBJECT must have been suspended by the send-path consequence");
         assert!(
-            suspended.contains(&Capability::MessagesWrite),
+            cell.role_state.denies(SUBJECT, &Capability::MessagesWrite),
             "the suspended capability is retained in memory (keep-direction) after \
              the send-path fail-closed persist failure"
         );
@@ -1671,11 +1679,11 @@ mod consequence_fail_closed_tests {
         // read the cell directly.
         // The suspension landed in memory through the cascade (the cell holder
         // would then persist it fail-closed via the now-set sink).
-        let suspended = cell
-            .role_state
-            .suspended_for(SUBJECT)
-            .expect("SUBJECT must have been suspended by the receive-path consequence");
-        assert!(suspended.contains(&Capability::MessagesWrite));
+        assert!(
+            cell.role_state.denies(SUBJECT, &Capability::MessagesWrite),
+            "SUBJECT must have been suspended by the receive-path consequence",
+        );
+        assert!(cell.role_state.denies(SUBJECT, &Capability::MessagesWrite));
     }
 
     mod commit_retry_framing_tests {

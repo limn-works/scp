@@ -1113,7 +1113,7 @@ async fn application_layer_demo() {
     .unwrap();
     role_state.members.insert(ALICE_DID.to_owned());
     role_state
-        .grant_signer_capabilities(
+        .assign_fixture_capabilities(
             ALICE_DID,
             &[Capability::OutletRegister, Capability::OutletCallAll],
             &scp_clock::TestClock::new(1_700_000_000),
@@ -1122,7 +1122,7 @@ async fn application_layer_demo() {
     for invoker in [BOB_DID, CHARLIE_DID] {
         role_state.members.insert(invoker.to_owned());
         role_state
-            .grant_signer_capabilities(
+            .assign_fixture_capabilities(
                 invoker,
                 &[Capability::OutletCallAll],
                 &scp_clock::TestClock::new(1_700_000_000),
