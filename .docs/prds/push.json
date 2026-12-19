@@ -36,7 +36,6 @@
         "PUSH-013",
         "PUSH-014",
         "PUSH-015",
-        "PUSH-016",
         "PUSH-019",
         "PUSH-025",
         "PUSH-026",
@@ -994,7 +993,6 @@
       ],
       "blockedBy": [
         "PUSH-014",
-        "PUSH-016",
         "PUSH-019"
       ],
       "sources": [
@@ -1022,141 +1020,6 @@
           "pw": "yes",
           "matrix": "yes",
           "sdk": "PUSH-017, PUSH-018, PUSH-020"
-        }
-      }
-    },
-    {
-      "id": "PUSH-016",
-      "title": "Device wake handling (connect and pull)",
-      "gate": "gate-push-client",
-      "priority": "P0",
-      "severity": "critical",
-      "status": "pending",
-      "files": [
-        "crates/scp-ffi/common/src/push.rs",
-        "crates/scp-ffi/common/src/lib.rs",
-        "crates/scp-ffi/common/src/reconnect.rs",
-        "crates/scp-ffi/common/src/bridge_instance.rs",
-        "crates/scp-ffi/common/src/bridge_runtime.rs",
-        "crates/scp-ffi/napi/src/runtime.rs",
-        "crates/scp-ffi/napi/src/context.rs",
-        "crates/scp-ffi/uniffi/src/runtime.rs",
-        "crates/scp-ffi/src/runtime.rs",
-        "crates/scp-runtime/src/store/sync.rs",
-        "crates/scp-runtime/src/store/mod.rs",
-        "crates/scp-runtime/src/context/supervisor/supervisor.rs",
-        "crates/scp-runtime/src/context/push_helpers.rs",
-        "crates/scp-runtime/src/context/actor/commands.rs",
-        "crates/scp-runtime/src/context/actor/handlers/push.rs",
-        "crates/scp-transport/src/manager.rs",
-        "crates/scp-transport/src/native/adapter.rs",
-        "crates/scp-testing/tests/integration/push_wake.rs",
-        "crates/scp-testing/tests/integration/pipeline_wiring.rs",
-        "crates/scp-testing/tests/integration/reconnect_sync.rs",
-        "crates/scp-testing/src/fullstack/node.rs",
-        "crates/scp-testing/Cargo.toml",
-        "crates/scp-ffi/common/Cargo.toml",
-        "crates/scp-ffi/src/context.rs",
-        "crates/scp-ffi/uniffi/src/bridge.rs",
-        "crates/scp-core/src/lib.rs",
-        "crates/scp-runtime/src/context/mod.rs",
-        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
-        "bindings/python/scp_sdk/_scp_core.pyi",
-        "bindings/python/scp_sdk/scp.py",
-        "bindings/swift/Sources/SCP/Scp.swift",
-        "bindings/swift/Sources/SCP/Internal/ScpBindings.swift",
-        "bindings/typescript/src/scp.ts",
-        "crates/scp-ffi/common/src/error_codes.rs",
-        "crates/scp-ffi/napi/src/scp.rs",
-        "crates/scp-node/src/self_host.rs",
-        "crates/scp-runtime/src/context/actor/handlers/messaging.rs",
-        "crates/scp-runtime/src/context/processed_commit_tests.rs",
-        "crates/scp-runtime/src/context/supervisor/two_instance_seams.rs",
-        "crates/scp-testing/tests/integration/encrypted_relay_roundtrip.rs",
-        "crates/scp-testing/tests/integration/fullstack.rs",
-        "crates/scp-testing/tests/integration/sdk_usability.rs",
-        "crates/scp-testing/tests/integration/transport.rs",
-        "crates/scp-testing/tests/integration/welcome_delivery.rs",
-        "crates/scp-transport/examples/relay-chat.rs",
-        "crates/scp-transport/examples/relay-listen.rs",
-        "crates/scp-transport/examples/relay-send.rs",
-        "crates/scp-transport/src/provider.rs",
-        "crates/scp-transport/src/selection.rs",
-        "crates/scp-transport/tests/relay_querier_fail_closed.rs",
-        "crates/scp-runtime/src/context/actor/mod.rs",
-        "crates/scp-runtime/src/crypto/mls/provider.rs",
-        "crates/scp-runtime/src/context/lifecycle_helpers.rs",
-        "crates/scp-runtime/src/context/manager_methods.rs",
-        "crates/scp-runtime/src/context/supervisor/handle.rs",
-        "crates/scp-runtime/src/sync/hours_offline.rs",
-        "crates/scp-protocol/src/sync/mod.rs"
-      ],
-      "description": "`handle_wake(core, platform, payload)` in `scp-ffi-common` applies the \u00a710.7.1 device receipt rule for the platform, then runs the push-wake pull mode of ADR-029 \u00a72 under one 25-second deadline (ADR-025 criterion 4, ADR-027 criterion 10). An invalid payload returns `SCP-TRANS-5080` before any connection. The handler restores every persisted Active context that is not resident: the startup restore in a process with no known context, and each missing context alone, with no saga replay, in a process that knows one. It dials the union of the Active contexts' persisted relay URLs once, on a transient transport with cover traffic off (\u00a79.10.6) whose connection budget is the size of that union, so it evicts no relay; it never installs that transport. It runs Phases 1, 2 and 4 for every Active context. Phase 1 queries only the relays in that context's own relay set, for the shared routing ID and each pseudonym routing ID the member holds, from the stored `sync/{context_id}/last_relay_contact` minus 5 seconds. The actor handles every pulled envelope in pull-only delivery mode, so a sender-key answer a delivered `KeyRequest` queues stays queued until the next full reconnection sends it. The pull runs no checkpoint, Update, queue drain, or Tier 2 or Tier 3 engine, so it signs, ratchets and publishes nothing, and it leaves `needs_reconnect` set. The handler writes a context's `last_relay_contact` only after Phases 2 and 4 have fed every blob of its buffer to the actor; a context that fails or that the deadline stops keeps its stored value. The outcome is `NewData` when the actor accepted at least one application envelope in any context; otherwise `Failed` when any cause ADR-029 \u00a72 step 7 lists holds; otherwise `NoData`. A failure is a `WakeFailure` with a stable per-variant error code and a flat view for the FFI. A full reconnection reads each context's `last_relay_contact` from the store instead of taking it from the caller, reports `envelopes_delivered` and `relay_contact_error` on every bridge, sends the queued sender-key answers, and reports a Tier 3 reset only when the epoch advanced. Every native adapter connection names its cover-traffic choice. The FFI exports of `handle_wake` belong to PUSH-015.",
-      "acceptanceCriteria": [
-        "With one envelope buffered on a test relay, `handle_wake` returns `NewData` and the woken member's receive buffer holds a `MessageReceived` event.",
-        "With none buffered, it returns `NoData`.",
-        "With the relay unreachable, or with a relay that accepts the WebSocket upgrade and never answers QUERY, it returns `Failed` within 26 seconds; the silent relay gives `Failed(DeadlineExpired)`.",
-        "An invalid payload for each of APNs, FCM and WebPush returns `SCP-TRANS-5080` and opens no relay connection.",
-        "A cold start over the same storage with no prior `connect` restores the contexts and returns `NewData`.",
-        "A persisted Active context whose restore fails returns `Failed`, not `NoData`, and a later wake restores a persisted Active context that is not resident even when another context is.",
-        "The woken device publishes nothing to the relay, and `needs_reconnect` stays set after the wake.",
-        "A blob addressed to the woken member's pseudonym routing ID is pulled and delivered.",
-        "The wake writes `sync/{context_id}/last_relay_contact`, and a second wake queries from the stored value minus 5 seconds.",
-        "A blob the actor refuses on the Phase 4 re-feed is not counted as delivered.",
-        "A full reconnection that clears `needs_reconnect` writes `sync/{context_id}/last_relay_contact`, and so does each envelope a live subscription delivers on every bridge that has a live delivery path.",
-        "`pipeline_wiring.rs` asserts `handle_wake` \u2192 `wake_pull_contexts` \u2192 the catch-up path, that `wake_pull_contexts` calls no checkpoint or Update builder, that the wake passes the pull-only delivery mode, and `Supervisor::wake_targets` \u2192 `PushCommand::WakeTarget` \u2192 `handlers/push.rs` \u2192 `push_helpers::wake_target`.",
-        "A peer's `KeyRequest` that a wake delivers, with the instance transport installed, makes the wake publish nothing and leaves the answer queued; the next full reconnection sends it.",
-        "When the deadline stops a wake during delivery, the context's `last_relay_contact` is unchanged and the next wake delivers the blobs the first did not.",
-        "With two contexts on disjoint relays, each relay sees queries only for its own context's routing IDs, and a dead relay that serves only one context fails that context while the other still gives `NewData`.",
-        "A wake over more relays than the Mobile connection budget (10) queries every relay and evicts none.",
-        "A full reconnection takes no caller-supplied contact map on any bridge or SDK, and every bridge reconnect result carries `envelopes_delivered`, `relay_contact_error` and `failure_code`.",
-        "A Tier 3 reconnection that receives no Welcome reports `failed`, leaves `needs_reconnect` set and writes no contact.",
-        "Creating, joining by Welcome, and importing a context each write `last_relay_contact` before the operation returns, and a failed write fails the operation without starting the actor; restoring writes nothing.",
-        "Create and import persist the context's snapshot before they start its actor, and a failed write fails the operation without starting the actor.",
-        "Create, Welcome join and import write `last_relay_contact` before the snapshot; when the operation fails or times out after a write, the snapshot and contact stored before it began are back in place, or absent where none was, and a contact is never removed while its snapshot remains. A create over the id of a running context fails and leaves that context's snapshot and contact unchanged.",
-        "A full reconnection reports a context with no stored `last_relay_contact`, or whose stored value cannot be read, as `Failed` with its own typed code, classifies no tier for it, keeps its `needs_reconnect` set, and reconnects every other context.",
-        "`WakeFailure` and each per-context pull failure carry a stable `SCP-` error code, and every failure has a unit test."
-      ],
-      "actionItems": [
-        "Amend ADR-029, ADR-025 criterion 4 and ADR-027 criterion 10 with the push-wake pull mode.",
-        "Write `handle_wake` and `wake_pull_contexts` over signer-free Phase 1, 2 and 4 functions that deliver in pull-only mode.",
-        "Carry a required `DeliveryMode` on `DeliverIncoming`, and send queued sender-key answers on every full reconnection.",
-        "Add a per-relay query to `TransportManager` for the wake, keep `query` on the first adapter for every other caller, size the wake's transport to its dial set, and make the native adapter's cover-traffic choice a required parameter.",
-        "Add the `last_relay_contact` store on the runtime repository, derive it in `DurableProviders::from_handle` from the supervisor's storage handle, write it at create, Welcome join and import, advance it from the three paths, and read it in the full reconnection through the supervisor.",
-        "Add the real-relay integration tests and the wiring assertions."
-      ],
-      "blockedBy": [
-        "PUSH-013"
-      ],
-      "sources": [
-        {
-          "file": ".docs/specs/10-infrastructure-and-self-hosting.md",
-          "section": "### 10.7.1 Push Registration Protocol"
-        },
-        {
-          "file": ".docs/adrs/phase-5.md",
-          "section": "## ADR-025: Apple Platform Adapter"
-        },
-        {
-          "file": ".docs/adrs/phase-6.md",
-          "section": "## ADR-027: Android Platform Adapter"
-        },
-        {
-          "file": ".docs/adrs/phase-6.md",
-          "section": "## ADR-029: Offline/Sync Strategy"
-        },
-        {
-          "file": ".docs/specs/09-security-model.md",
-          "section": "### 9.10.6 Cover Traffic"
-        }
-      ],
-      "details": {
-        "checklist": {
-          "dispatch": "reuses the Supervisor reconnect path",
-          "pw": "yes",
-          "ffi": "PUSH-015",
-          "sdk": "PUSH-015",
-          "matrix": "PUSH-015"
         }
       }
     },
@@ -1590,20 +1453,19 @@
         "bindings/typescript/src/push-service-worker.ts",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "Gives the ADR-057 in-browser client WebPush. For each relay that holds one of its contexts, the client reads the relay's VAPID public key, subscribes with `userVisibleOnly: true` and that key under the per-relay rule of PUSH-021, encodes the subscription as the PUSH-021 token, and publishes a signed registration through the PUSH-004 canonical-bytes function, signing with the browser's own identity key (ADR-057, keys on-device). It deregisters on `pushsubscriptionchange` and re-registers with the new subscription. The service worker applies the PUSH-021 receipt rule, shows the constant notification for every accepted push, and posts the wake to each open page of the app. ADR-057 gives the browser cold presence: it participates only while a page is open. So an open page runs relay catch-up on the wake, and with no page open, catch-up runs when the user opens one. A rejected payload shows the constant notification, because the browser requires one, and causes no relay connection. Module paths are indicators.",
+      "description": "Gives the ADR-057 in-browser client WebPush. For each of its contexts, the client registers at the node that the latest accepted address record of that context names (`10-infrastructure-and-self-hosting.md` \u00a710.7.1 step 2, `05-contexts.md` \u00a75.16.5 \"Address record\"): it reads that node's VAPID public key, subscribes with `userVisibleOnly: true` and that key under the per-relay rule of PUSH-021, encodes the subscription as the PUSH-021 token, and publishes a signed registration through the PUSH-004 canonical-bytes function, signing with the browser's own identity key (ADR-057, keys on-device). It deregisters on `pushsubscriptionchange` and re-registers with the new subscription. The service worker applies the PUSH-021 receipt rule, shows the constant notification for every accepted push, and posts the wake to each open page of the app. What a wake triggers, and the pull after it, are held by `00-open-questions.md` \"Push-wake over context links\", so this story builds no wake pull. A rejected payload shows the constant notification, because the browser requires one, and causes no relay connection. Module paths are indicators.",
       "acceptanceCriteria": [
-        "With contexts on two relays, the client holds one subscription per relay, each made with that relay's VAPID public key, and one registration per relay.",
+        "With contexts whose latest accepted address records name two nodes, the client holds one subscription per node, each made with that node's VAPID public key, and one registration per node.",
         "The published registration's token decodes to the subscription's endpoint, `p256dh` and `auth`, and its signature verifies under the signature-checking test verifier of PUSH-005, which checks a real P-256 signature against a key the test supplies and compiles only under `testing`.",
         "A `pushsubscriptionchange` event deregisters the old token and registers the new one.",
         "The service worker accepts exactly `{\"scp\":\"1\"}`, and rejects a payload with an extra key, a missing `scp`, or a non-string value.",
         "Every push, accepted or rejected, shows the same constant notification text, and a test checks that the text contains no data from the payload.",
-        "An accepted push with an open page makes that page run catch-up, and a test with one envelope buffered on a test relay sees it delivered.",
         "The matrix `Push` rows record the TypeScript browser cells."
       ],
       "actionItems": [
         "Write the subscription and registration flow in the browser client.",
         "Write the service worker push handler with the receipt rule and the constant notification.",
-        "Wire the page-side wake to catch-up and update the matrix."
+        "Update the matrix."
       ],
       "blockedBy": [
         "PUSH-021",
@@ -1632,6 +1494,10 @@
         {
           "file": ".docs/specs/10-infrastructure-and-self-hosting.md",
           "section": "## 10.7 Notifications and Push"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
         }
       ],
       "details": {
@@ -1700,7 +1566,10 @@
           "ffi": "create passes the relay set",
           "sdk": "no API change",
           "matrix": "no new row"
-        }
+        },
+        "superseded_by": [
+          "SCP-375"
+        ]
       }
     },
     {
@@ -1711,6 +1580,7 @@
       "severity": "major",
       "status": "in-progress",
       "files": [
+        "crates/scp-client/src/member.rs",
         "crates/scp-protocol/src/context/params.rs",
         "crates/scp-protocol/src/context/governance/mod.rs",
         "crates/scp-protocol/src/context/governance/mls_integration.rs",
@@ -1736,19 +1606,19 @@
         "crates/scp-ffi/common/src/validate.rs",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs"
       ],
-      "description": "Implements the runtime half of pseudonym rotation, which \u00a79.10.4.1 of the security-model spec (pseudonym rotation, the BLACK-001 mitigation) specifies; issue #366, the closed pseudonym-rotation feature issue, tracked it. PUSH-027, the rotation spec amendment, wrote every clause this story cites. A context opts into rotation through `ContextParams.pseudonym_rotation`, which context governance sets through `ModifyPseudonymRotationPolicy` (ADR-031, multi-admin governance models). Contexts that do not opt in keep the v1 static pseudonym of \u00a79.10.4, as a per-context configuration choice and not a compatibility shim. The context actor owns rotation timing: an actor-owned timer arm, armed from persisted state like the TTL arm (ADR-049, the actor-per-context concurrency model, Decision 1 and A3), plus the membership-change trigger. The actor holds no signer and no KeyCustody, so the actor only signals that a rotation is due. PUSH-028, the rotation bridge story, builds the bridge-side driver that derives the new routing ID through `KeyCustody::derive_rotatable_pseudonym` and dispatches it back as `RotatePseudonym`. This story builds everything the driver dispatches into: the command, the fail-closed persist of the rotation state, the v2 announcement, the epoch-ordered receipt in `scp-runtime` and `scp-client`, the local-routing-ID query, and the `LocalPseudonymRotated` event. Bindings from keri: rotation reads no key state; any change to the key or secret that `pseudonym_secret` derives from (\u00a79.10.4.A) (keri slice S12) changes every pseudonym, so no persisted routing ID is assumed to survive that change; native and browser pseudonyms differ by design (\u00a79.10.4.A). Merge order: the PR that adds the rotation state to `ContextSnapshot` merges after PUSH-025 and rebases on it. PUSH-025 is a story not yet on main that changes `PerContextState` and `ContextSnapshot` through the same `build_snapshot_from_state`, `strip_snapshot_for_public` and governance-migration paths, and its field has no serde default. PUSH-025 stays out of `blockedBy` because `scripts/validate-prd.py` rejects a reference to a story that push.json does not contain. The push registrar's re-registration on rotation is PUSH-029, not this story. The DID-level membership-change classifier, and the rotation-due signal and record deletion on a processed membership Commit, are PUSH-030, the non-committing member story. Types and file locations named here (`RotatePseudonym`, `LocalRoutingIds`, `LocalPseudonymRotated`, `PseudonymRotationState`) are indicators. The rejoin half of the receipt-ordering criterion depends on SCP-330 in main.json, under which a non-committer learns a re-added member's role only from the governance leaves the committer carries in the Commit (\u00a77.3.1.1 of the trust spec, ADR-066). SCP-330 is not in blockedBy, because this story can start without it and only that criterion cannot pass before it lands.",
+      "description": "Implements the runtime half of pseudonym rotation, which \u00a79.10.4.1 of the security-model spec (pseudonym rotation, the BLACK-001 mitigation) specifies; issue #366, the closed pseudonym-rotation feature issue, tracked it. PUSH-027, the rotation spec amendment, wrote every clause this story cites. A context opts into rotation through `ContextParams.pseudonym_rotation`, which context governance sets through `ModifyPseudonymRotationPolicy` (ADR-031, multi-admin governance models). Contexts that do not opt in keep the v1 static pseudonym of \u00a79.10.4, as a per-context configuration choice and not a compatibility shim. Rotation runs in the member client in `scp-client` (`05-contexts.md` \u00a75.16.7): the member client owns rotation timing, a timer armed from its persisted state, plus the membership-change trigger, which its verified chain drives (a membership Commit counts once the member client merges it at a verified chain position). The member client signals that a rotation is due. PUSH-028, the rotation bridge story, builds the bridge-side driver that derives the new routing ID through `KeyCustody::derive_rotatable_pseudonym` and dispatches it back as `RotatePseudonym`. This story builds everything the driver dispatches into: the command, the fail-closed persist of the rotation state, the v2 announcement, the epoch-ordered receipt in `scp-runtime` and `scp-client`, the local-routing-ID query, and the `LocalPseudonymRotated` event. Bindings from keri: rotation reads no key state; any change to the key or secret that `pseudonym_secret` derives from (\u00a79.10.4.A) (keri slice S12) changes every pseudonym, so no persisted routing ID is assumed to survive that change; native and browser pseudonyms differ by design (\u00a79.10.4.A). Merge order: the PR that adds the rotation state to `ContextSnapshot` merges after PUSH-025 and rebases on it. PUSH-025 is a story not yet on main that changes `PerContextState` and `ContextSnapshot` through the same `build_snapshot_from_state`, `strip_snapshot_for_public` and governance-migration paths, and its field has no serde default. PUSH-025 stays out of `blockedBy` because `scripts/validate-prd.py` rejects a reference to a story that push.json does not contain. The push registrar's re-registration on rotation is PUSH-029, not this story. The DID-level membership-change classifier, and the rotation-due signal and record deletion on a processed membership Commit, are PUSH-030, the non-committing member story. Types and file locations named here (`RotatePseudonym`, `LocalRoutingIds`, `LocalPseudonymRotated`, `PseudonymRotationState`) are indicators. The rejoin half of the receipt-ordering criterion depends on SCP-330 in main.json, under which a non-committer learns a re-added member's role only from the governance leaves the committer carries in the Commit (\u00a77.3.1.1 of the trust spec, ADR-066). SCP-330 is not in blockedBy, because this story can start without it and only that criterion cannot pass before it lands.",
       "acceptanceCriteria": [
         "Opt-in (\u00a79.10.4.1 'Rotation is opt-in'): in a context created without a rotation policy, the local routing ID equals the v1 derivation (\u00a79.10.4), and a test clock advanced past 1000 policy periods produces zero rotation signals and an unchanged routing ID.",
         "Policy in governance (\u00a79.10.4.1 'Rotation policy, and where it lives'): a context created with a rotation policy persists it in `ContextParams`. An executed `ModifyPseudonymRotationPolicy` that sets or changes the policy takes effect on the next actor turn and survives restore. A non-member's or unapproved proposal leaves the policy unchanged. Context creation and the action each reject a policy that sets no trigger, and a policy whose `interval_secs` is below 600 s. An executed action that sets `None` produces zero later rotation signals, and the local routing ID stays the routing ID held before the action.",
-        "Trigger in the context actor (\u00a79.10.4.1 'Epoch schedule'): with an interval policy and a test clock, the context actor signals 'rotation due' at `T0 + j \u00d7 interval_secs` for j = 1, 2, 3, where `T0` is the context's convergent creation timestamp, with no bridge or caller action. A test clock that jumps past three boundaries while the actor is stopped yields exactly one signal after restore. With `on_membership_change`, each committed AddMember or RemoveMember yields exactly one signal on every member except the added or removed member. Because the signal channel is lossy, the actor repeats the signal until the epoch advances.",
+        "Trigger in the member client (\u00a79.10.4.1 'Epoch schedule', `05-contexts.md` \u00a75.16.7): with an interval policy and a test clock, the member client signals 'rotation due' at `T0 + j \u00d7 interval_secs` for j = 1, 2, 3, where `T0` is the context's convergent creation timestamp, with no bridge or caller action. A test clock that jumps past three boundaries while the member client is stopped yields exactly one signal after restore. With `on_membership_change`, each AddMember or RemoveMember merged at a verified chain position yields exactly one signal on every member except the added or removed member. Because the signal channel is lossy, the member client repeats the signal until the epoch advances.",
         "Persisted epoch (\u00a79.10.4.1 'Rotation order and crash recovery'): after `RotatePseudonym` with epoch N+1 commits, the persisted `ContextSnapshot` holds epoch N+1, the new local routing ID, `announce_pending`, and the previous routing ID as a `query_only` entry. A `RotatePseudonym` whose epoch is not the persisted epoch plus one, or not the schedule index k of the 'First v2 derivation' clause for a member with no v2 epoch yet, is rejected and changes nothing. A snapshot written before this change decodes as 'no rotation state'. If the fail-closed persist fails, the epoch, local routing ID and query-only list stay unchanged and no announcement is sent.",
         "Announcement (\u00a79.10.4.1 'Announcement wire format (v2)' and 'Announcement channel'; \u00a725.19 Vector 58): each committed rotation sends exactly one MLS application message, published only to the shared `context_routing_id`. Its plaintext is byte-equal to the Vector 58 encoding of `pseudonym_epoch = N+1` and the new routing ID, and `announce_pending` is clear after the publish succeeds.",
         "Vector 58 (\u00a725.19): a test in `scp-protocol` and a native plus `wasm32` test in `scp-client-wasm` reproduce both Vector 58 byte strings, and every decision and `reason` string in the Vector 58 classifier table.",
-        "Peers record the announced routing ID (\u00a79.10.4 announcement validation; \u00a79.10.4.A 'no member ever recomputes a peer's pseudonym'): a native peer (`scp-runtime`) and a browser peer (`scp-client`) that receive the announcement set the sender's registry record to the announced epoch and a routing ID byte-equal to the announced `routing_id`. The test uses a custody whose routing ID no peer can compute. Their next application send addresses only the new routing ID, and each emits one `ContextEvent::PseudonymAnnounced`.",
+        "Peers record the announced routing ID (\u00a79.10.4 announcement validation; \u00a79.10.4.A 'no member ever recomputes a peer's pseudonym'): a native member client and a browser member client (both `scp-client`) that receive the announcement set the sender's registry record to the announced epoch and a routing ID byte-equal to the announced `routing_id`. The test uses a custody whose routing ID no peer can compute. Their next application send addresses only the new routing ID, and each emits one `ContextEvent::PseudonymAnnounced`.",
         "Receipt ordering (\u00a79.10.4.1 'Receipt ordering'): an announcement with the zero sentinel, the shared `context_routing_id`, the broadcast RID, a routing ID registered to another DID, or the receiver's own current routing ID or a routing ID on its query-only list is rejected and leaves the registry unchanged. A v2 announcement with a lower epoch, or with an equal epoch and a different routing ID, is rejected and leaves the registry unchanged. An equal epoch with an equal routing ID changes nothing and emits no event. A v1 announcement from a DID whose record holds a v2 epoch is rejected. Committing a member's removal or departure deletes that member's record, and the member's v2 announcement at a lower epoch after rejoining is accepted, once the receiver holds the member again by verifying and applying the governance leaves of the Commit that re-adds it (SCP-330 in main.json). The registry epochs survive snapshot and restore.",
         "No grace, and leave (\u00a79.10.4.1 'Transition protocol: query-only until expiry' and 'Leave, close and expiry'): a rotation keeps the previous routing ID only as a `query_only` entry, with no grace end, no grace timer arm and no grace-end event. Leaving, closing or expiring a context discards the query-only list and disarms the rotation arm.",
         "Routing-ID query and event (needed by PUSH-029): after a rotation, `Supervisor::push_routing_ids()` (PUSH-013) holds the new pseudonym routing ID and not the old one, and `LocalRoutingIds` returns the current routing ID and the live `query_only` entries, and no previous routing ID to subscribe to. The supervisor event channel carries `LocalPseudonymRotated` once per committed rotation, and that event carries no routing ID.",
-        "Runtime wiring (AGENTS.md integration checklist): rotation commits through `dispatch_command` \u2192 actor mailbox \u2192 `handlers/messaging.rs` \u2192 `messaging_helpers.rs`; the local-routing-ID query runs `dispatch_query` \u2192 `handlers/queries.rs` \u2192 `queries_helpers.rs`. `pipeline_wiring.rs` asserts both steps, and asserts that the rotation helper calls `send_pseudonym_announcement`."
+        "Member-client wiring (AGENTS.md integration checklist item 1, member path): rotation commits through the SDK call to the member client in `scp-client`, and the local-routing-ID query reads the member client; `pipeline_wiring.rs` asserts both steps, and asserts that the rotation step calls `send_pseudonym_announcement`."
       ],
       "actionItems": [
         "Add `PseudonymRotationPolicy` and `ContextParams.pseudonym_rotation`, and the `ModifyPseudonymRotationPolicy` governance action with its validity check, with every exhaustive match updated (`NoMlsChange` in `mls_integration.rs`).",
@@ -1798,6 +1668,10 @@
         {
           "file": ".docs/adrs/phase-2.md",
           "section": "## ADR-011: Verifiable Event Log (Merkle Tree)"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
         }
       ],
       "details": {
@@ -1898,7 +1772,7 @@
         "crates/scp-testing/tests/integration/pipeline_wiring.rs",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "Implements the bridge half of pseudonym rotation (\u00a79.10.4.1 of the security-model spec), on top of the runtime half in PUSH-026. The context actor holds no KeyCustody, so a bridge-side driver in `scp-ffi-common`, modelled on `heartbeat_scheduler.rs`, holds a weak Supervisor reference, the custody, the identity key handle and a cancel token. On a 'rotation due' signal or on start, the driver reads `LocalRoutingIds`, calls `derive_rotatable_pseudonym` at the next epoch, and dispatches `RotatePseudonym`. At start it also runs the \u00a79.10.4.1 re-derivation check for a change of the pseudonym-secret source and re-publishes a pending announcement. napi `context_subscribe_on` replaces its one-time pseudonym subscription with the routing-ID set that `LocalRoutingIds` returns, re-read on rotation events and on a periodic tick, and spawns and tears down the driver next to the heartbeat scheduler. Reconnect catch-up queries the shared routing ID, the current routing ID and each live query-only routing ID. The PUSH-016 device-wake pull queries the shared and current routing IDs only (ADR-029 \u00a72 step 4). UniFFI (whose `context_subscribe` is a stub) and PyO3 (which has no subscribe loop) export only the policy through `ContextParams` and the governance action, and the capability matrix records their dual-subscription rows as exemptions. Per the plan's PR split, the dual-subscription, restore-subscription and napi/matrix wiring criteria move here from PUSH-026. The custody-call, pseudonym-secret-source and destroyed-identity criteria also move here, because the driver this story builds is the only caller of the custody. Type and file names (`pseudonym_rotation_scheduler.rs`) are indicators. Under Alec's 2026-10-24 ruling \"Query-only until expiry\", the runtime keeps each previous routing ID on a bounded query-only list until rotation time + `MAX_BLOB_TTL`; this story's reconnect catch-up owns querying that list.",
+      "description": "Implements the bridge half of pseudonym rotation (\u00a79.10.4.1 of the security-model spec), on top of the runtime half in PUSH-026. The context actor holds no KeyCustody, so a bridge-side driver in `scp-ffi-common`, modelled on `heartbeat_scheduler.rs`, holds the member client (`05-contexts.md` \u00a75.16.7), not a weak Supervisor reference, and holds the custody, the identity key handle and a cancel token. On a 'rotation due' signal or on start, the driver reads `LocalRoutingIds`, calls `derive_rotatable_pseudonym` at the next epoch, and dispatches `RotatePseudonym`. At start it also runs the \u00a79.10.4.1 re-derivation check for a change of the pseudonym-secret source and re-publishes a pending announcement. napi `context_subscribe_on` replaces its one-time pseudonym subscription with the routing-ID set that `LocalRoutingIds` returns, re-read on rotation events and on a periodic tick, and spawns and tears down the driver next to the heartbeat scheduler. Reconnect catch-up queries the shared routing ID, the current routing ID and each live query-only routing ID. UniFFI (whose `context_subscribe` is a stub) and PyO3 (which has no subscribe loop) export only the policy through `ContextParams` and the governance action, and the capability matrix records their dual-subscription rows as exemptions. Per the plan's PR split, the dual-subscription, restore-subscription and napi/matrix wiring criteria move here from PUSH-026. The custody-call, pseudonym-secret-source and destroyed-identity criteria also move here, because the driver this story builds is the only caller of the custody. Type and file names (`pseudonym_rotation_scheduler.rs`) are indicators. Under Alec's 2026-10-24 ruling \"Query-only until expiry\", the runtime keeps each previous routing ID on a bounded query-only list until rotation time + `MAX_BLOB_TTL`; this story's reconnect catch-up owns querying that list.",
       "acceptanceCriteria": [
         "Custody call only (\u00a79.10.4.1 'Custody compatibility'; keri ruling): a counting custody double records exactly one `derive_rotatable_pseudonym` call per rotation, with `pseudonym_epoch` = persisted epoch + 1, and no other custody or key-state read. For identity seed 0x01\u00d732 at epoch 1 the new routing ID equals the \u00a725.19 Vector 30 v2 routing ID.",
         "First v2 derivation (\u00a79.10.4.1 'First v2 derivation, at join and when rotation is enabled'): a member that joins a context whose interval policy puts the test clock at schedule index k = 3 derives its routing ID with v2 at epoch 3. A v1 member of a live context on which governance enables rotation keeps its v1 routing ID until its next trigger, and that rotation derives v2 at the schedule index k of that moment.",
@@ -1908,7 +1782,8 @@
         "Destroyed identity (\u00a79.10.4.A 'Destruction'): after the identity is destroyed, the driver's derive fails with key-not-found (SCP-CRYPTO-4006). The context keeps its epoch and routing ID, sends no announcement, and stays subscribed.",
         "Leave, close and expiry (\u00a79.10.4.1 'Leave, close and expiry'): leaving, closing or expiring a context calls `TransportManager::unsubscribe` for the current routing ID, and stops the driver.",
         "Reconnect catch-up (\u00a79.10.4.1 'Reconnect catch-up' and 'Query-only list'): a reconnect queries the shared `context_routing_id`, the current routing ID, and every routing ID in `LocalRoutingIds.query_only` (the runtime list, built in `scp-runtime`) whose expiry lies in the future. A blob stored on a listed routing ID after the rotation is delivered at the next reconnect, and a listed routing ID whose expiry has passed is not queried.",
-        "Bridge wiring (AGENTS.md integration checklist): `pipeline_wiring.rs` asserts that the driver calls `derive_rotatable_pseudonym` and `rotate_pseudonym`, and that napi `context_subscribe_on` spawns and tears down the driver and calls `unsubscribe`. The capability matrix lists the rotation policy for every binding and records the napi-only rotation-following subscription, with exemptions for UniFFI (stub `context_subscribe`) and PyO3 (no subscribe loop). The TypeScript, Python, Kotlin and Swift SDKs expose the policy field and the policy `EventType` string."
+        "Bridge wiring (AGENTS.md integration checklist): `pipeline_wiring.rs` asserts that the driver calls `derive_rotatable_pseudonym` and `rotate_pseudonym`, and that napi `context_subscribe_on` spawns and tears down the driver and calls `unsubscribe`. The capability matrix lists the rotation policy for every binding and records the napi-only rotation-following subscription, with exemptions for UniFFI (stub `context_subscribe`) and PyO3 (no subscribe loop). The TypeScript, Python, Kotlin and Swift SDKs expose the policy field and the policy `EventType` string.",
+        "The driver holds the member client and no Supervisor reference, and dispatches `RotatePseudonym` to the member client."
       ],
       "actionItems": [
         "Add the `scp-ffi-common` rotation driver, including the re-derivation check for a change of the pseudonym-secret source and the pending re-announce at start.",
@@ -1937,6 +1812,10 @@
         {
           "file": ".docs/adrs/phase-6.md",
           "section": "## ADR-029: Offline/Sync Strategy"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
         }
       ],
       "details": {
@@ -1957,15 +1836,15 @@
       "severity": "major",
       "status": "pending",
       "files": [
-        "crates/scp-runtime/src/context/pseudonym_rotation_runtime_tests.rs",
+        "crates/scp-client/src/member.rs",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs"
       ],
-      "description": "Verifies and pins the pseudonym-rotation path of the PUSH-014 push registrar, so that a relay wakes a device for its current pseudonym routing ID after a rotation (\u00a710.7.1 **Re-registration**; \u00a79.10.4.1 pseudonym rotation). PUSH-014 built the trigger: a context actor compares its push routes (`push_helpers::push_routes`) at the top of every run-loop turn and, when they changed, bumps the Supervisor's `push_routes_changed` watch, and the registrar task reconciles on every bump. A committed local rotation changes the actor's local pseudonym routing ID, so it reaches the registrar through that watch; PUSH-014 tests one rotation on one relay. This story adds what remains on top of the watch. A rotation of a context hosted on several relays re-registers on each of them once. `push_routes` lists the current pseudonym only, so a routing ID on the query-only list never gets a registration. A watch coalesces bumps instead of dropping them, and the registrar marks the watch seen before it reads the routes, so a second rotation committed while a reconcile runs causes one more reconcile, and the relay ends holding the newest routing ID. `pipeline_wiring.rs` pins the path from the actor's route check to the registrar's reconcile. Module locations are indicators.",
+      "description": "Verifies and pins the pseudonym-rotation path of the PUSH-014 push registrar, so that a relay wakes a device for its current pseudonym routing ID after a rotation (\u00a710.7.1 **Re-registration**; \u00a79.10.4.1 pseudonym rotation). The trigger is the member client's route change (`05-contexts.md` \u00a75.16.7): the member client in `scp-client` notes when its push routes change and bumps the registrar's watch, and the registrar task reconciles on every bump. A committed local rotation changes the member client's local pseudonym routing ID, so it reaches the registrar through that watch. PUSH-014 built the earlier actor-side trigger; PUSH-014 tests one rotation on one relay. This story adds what remains on top of the watch. A rotation of a context hosted on several relays re-registers on each of them once. `push_routes` lists the current pseudonym only, so a routing ID on the query-only list never gets a registration. A watch coalesces bumps instead of dropping them, and the registrar marks the watch seen before it reads the routes, so a second rotation committed while a reconcile runs causes one more reconcile, and the relay ends holding the newest routing ID. `pipeline_wiring.rs` pins the path from the actor's route check to the registrar's reconcile. Module locations are indicators.",
       "acceptanceCriteria": [
         "A committed rotation of a context hosted on two relays sends each of those relays exactly one `PushRegistration`, holding the new pseudonym routing ID and not the old one, and sends a third relay, which hosts only another context of the device, nothing.",
         "No step after a rotation publishes a registration: the rotation starts no timer that ends later, so the registrar publishes once per rotation and never again for the old routing ID.",
         "Two rotations committed in quick succession, the second while the registrar's reconcile for the first is still publishing, leave the relay's last accepted `PushRegistration` holding the second rotation's routing ID, with no registration of the first one after it.",
-        "`pipeline_wiring.rs` asserts the step from the actor run loop to `push.register`: `ContextActor::run` calls `note_push_route_change`, which calls `SupervisorHandle::note_push_routes_changed`, which calls `Supervisor::note_push_routes_changed`; and the registrar task's `routes.changed()` arm leads to `reconcile`."
+        "`pipeline_wiring.rs` asserts the step from the member client's route change to `push.register`: the member client's route-change notification bumps the registrar's watch, and the registrar task's `routes.changed()` arm leads to `reconcile`."
       ],
       "actionItems": [
         "Write the runtime tests for a rotation on several relays, and two rotations in quick succession.",
@@ -1983,6 +1862,10 @@
         {
           "file": ".docs/specs/09-security-model.md",
           "section": "#### 9.10.4.1 Pseudonym Rotation (BLACK-001 Mitigation)"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
         }
       ],
       "details": {
@@ -2003,6 +1886,7 @@
       "severity": "major",
       "status": "in-progress",
       "files": [
+        "crates/scp-client/src/member.rs",
         "crates/scp-protocol/src/context/membership.rs",
         "crates/scp-runtime/src/context/messaging_helpers.rs",
         "crates/scp-runtime/src/context/actor/handlers/messaging.rs",
@@ -2015,9 +1899,9 @@
         "crates/scp-mls/src/encrypt.rs",
         "crates/scp-runtime/src/context/supervisor/supervisor.rs"
       ],
-      "description": "Implements the membership trigger of \u00a79.10.4.1 of the security-model spec (pseudonym rotation, the BLACK-001 mitigation) for a member that did not commit the membership change. \u00a79.10.4.1 'Epoch schedule' states that the member that commits an AddMember or RemoveMember rotates after it commits, and that every other member rotates when it processes the Commit that applies the change; it also states the membership-change criterion, which counts changes by DID and not by MLS leaf. A Commit is an AddMember for each DID that held no leaf before the Commit, and a RemoveMember for each DID whose last leaf the Commit removes. A Commit that adds or removes a device leaf of a DID that holds another leaf before and after the Commit is neither. A removed member does not rotate, and a Commit that applies several membership changes triggers one rotation. \u00a79.10.4.1 'Receipt ordering', in its record-lifetime rule, also has a member that processes a RemoveMember Commit delete the removed DID's pseudonym-registry record. This story builds the DID-level classifier over the leaf sets before and after a Commit, and calls it on the path where the context actor processes an incoming Commit (`DeliverIncoming`, which merges the staged Commit), so that processing emits the rotation-due signal and deletes the record. PUSH-026, the runtime rotation story, owns the rotation-due signal's consumer, the committer's trigger, the timer arms and `RotatePseudonym`, and is blocked by this story. Types and file locations named here are indicators. The rejoin half of the record-deletion criterion depends on SCP-330 in main.json, under which a non-committer learns a re-added member's role only from the governance leaves the committer carries in the Commit (\u00a77.3.1.1 of the trust spec, ADR-066); a role assumed at the receiver is a fail-open that criterion forbids. SCP-330 is not in blockedBy, because this story can start without it and only that criterion cannot pass before it lands.",
+      "description": "Implements the membership trigger of \u00a79.10.4.1 of the security-model spec (pseudonym rotation, the BLACK-001 mitigation) for a member that did not commit the membership change. \u00a79.10.4.1 'Epoch schedule' states that the member that commits an AddMember or RemoveMember rotates after it commits, and that every other member rotates when it processes the Commit that applies the change; it also states the membership-change criterion, which counts changes by DID and not by MLS leaf. A Commit is an AddMember for each DID that held no leaf before the Commit, and a RemoveMember for each DID whose last leaf the Commit removes. A Commit that adds or removes a device leaf of a DID that holds another leaf before and after the Commit is neither. A removed member does not rotate, and a Commit that applies several membership changes triggers one rotation. \u00a79.10.4.1 'Receipt ordering', in its record-lifetime rule, also has a member that processes a RemoveMember Commit delete the removed DID's pseudonym-registry record. This story builds the DID-level classifier over the leaf sets before and after a Commit, and calls it where the member client in `scp-client` processes an incoming Commit, which means merging it at a verified chain position (`05-contexts.md` \u00a75.16.7 \"What it never finalizes\", SCP-351), so that processing emits the rotation-due signal and deletes the record. PUSH-026, the runtime rotation story, owns the rotation-due signal's consumer, the committer's trigger, the timer arms and `RotatePseudonym`, and is blocked by this story. Types and file locations named here are indicators. The rejoin half of the record-deletion criterion depends on SCP-330 in main.json, under which a non-committer learns a re-added member's role only from the governance leaves the committer carries in the Commit (\u00a77.3.1.1 of the trust spec, ADR-066); a role assumed at the receiver is a fail-open that criterion forbids. SCP-330 is not in blockedBy, because this story can start without it and only that criterion cannot pass before it lands.",
       "acceptanceCriteria": [
-        "Non-committer trigger (\u00a79.10.4.1 'Epoch schedule', membership trigger and membership-change criterion): in a context whose policy sets `on_membership_change`, a member that did not commit an AddMember or a RemoveMember emits exactly one rotation-due signal when it processes the Commit that applies that change, and a Commit that adds a second device leaf for a DID that already holds a leaf yields zero signals. Test: a two-node test in which node A creates the context, node B joins by Welcome, and A adds and then removes a third identity C; B emits one rotation-due signal when it processes the Commit adding C and one when it processes the Commit removing C. The device-leaf rule is asserted on the DID classifier, because step 1.6 of \u00a77.3.1.1 of the trust spec admits no Commit that adds a leaf for a member without removing one: an `AddMember` Add binds a non-member, and a Commit with no proposal that carries an Add re-adding no removed member is rejected. Test: leaf sets before and after a Commit in which C holds a leaf on both sides, one with a second leaf added beside C's and one with C's leaf removed and re-added, each classify as no membership change. Test: A executes a `ResetMember` for C, which is one Commit holding the Remove of C's leaf and the Add of C's fresh leaf (step 1.6 of \u00a77.3.1.1); B processes that Commit and emits no rotation-due signal, and B's persisted rotation trigger is unchanged.",
+        "Non-committer trigger (\u00a79.10.4.1 'Epoch schedule', membership trigger and membership-change criterion): in a context whose policy sets `on_membership_change`, a member that did not commit an AddMember or a RemoveMember emits exactly one rotation-due signal when it processes the Commit that applies that change, where processing means merging the Commit at a verified chain position, and a Commit that adds a second device leaf for a DID that already holds a leaf yields zero signals. Test: a two-node test in which node A creates the context, node B joins by Welcome, and A adds and then removes a third identity C; B emits one rotation-due signal when it processes the Commit adding C and one when it processes the Commit removing C. The device-leaf rule is asserted on the DID classifier, because step 1.6 of \u00a77.3.1.1 of the trust spec admits no Commit that adds a leaf for a member without removing one: an `AddMember` Add binds a non-member, and a Commit with no proposal that carries an Add re-adding no removed member is rejected. Test: leaf sets before and after a Commit in which C holds a leaf on both sides, one with a second leaf added beside C's and one with C's leaf removed and re-added, each classify as no membership change. Test: A executes a `ResetMember` for C, which is one Commit holding the Remove of C's leaf and the Add of C's fresh leaf (step 1.6 of \u00a77.3.1.1); B processes that Commit and emits no rotation-due signal, and B's persisted rotation trigger is unchanged.",
         "Record deletion on a processed Commit (\u00a79.10.4.1 'Receipt ordering', record lifetime): in the same two-node test, after B processes A's Commit removing C, B's pseudonym registry holds no record for C's DID, and B accepts a v2 announcement from C at a lower epoch after C rejoins. B holds C as a member after C rejoins only by verifying and applying the governance leaves of the Commit that re-adds C, per SCP-330 in main.json and \u00a77.3.1.1 of the trust spec; the test builds that Commit with its governance leaf block and asserts no role was assigned to C at B by any other path."
       ],
       "actionItems": [
@@ -2034,6 +1918,10 @@
         {
           "file": ".docs/specs/26-conformance-suite.md",
           "section": "### CONF-005: Multi-Device (One Identity, Different Device Leaf Keys)"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
         }
       ],
       "details": {
