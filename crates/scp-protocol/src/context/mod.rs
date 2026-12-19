@@ -512,6 +512,19 @@ pub enum ContextError {
         recomputed: String,
     },
 
+    /// A signer grant was refused because the context's ceiling in effect does
+    /// not contain `GovernanceVote`: an `AddSigner` under such a ceiling, or a
+    /// `Threshold` context created with one (ADR-031 §6 amendment). Without
+    /// `GovernanceVote` a signer could never vote, so its grant would be dead.
+    #[error("the context's ceiling does not contain governance:vote, so no member can be a signer")]
+    CeilingExcludesSignerCapability,
+
+    /// An `AddSigner` or `RemoveSigner` was refused because the context's
+    /// governance model is not `Threshold`; only a `Threshold` context keeps a
+    /// signer set (ADR-031 §6 amendment).
+    #[error("signer actions apply only to a Threshold governance model")]
+    SignerActionRequiresThreshold,
+
     /// Context creation failed due to invalid parameters or internal error.
     #[error("creation failed: {0}")]
     CreationFailed(String),

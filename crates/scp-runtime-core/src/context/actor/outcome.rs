@@ -123,6 +123,10 @@ pub fn outcome_error_sketch(err: &ContextError) -> ContextError {
             id: id.clone(),
             recomputed: recomputed.clone(),
         },
+        ContextError::CeilingExcludesSignerCapability => {
+            ContextError::CeilingExcludesSignerCapability
+        }
+        ContextError::SignerActionRequiresThreshold => ContextError::SignerActionRequiresThreshold,
         ContextError::InvalidState(msg) => ContextError::InvalidState(msg.clone()),
         ContextError::NotImplemented(msg) => ContextError::NotImplemented(msg.clone()),
         ContextError::RateLimited {
@@ -273,6 +277,15 @@ mod outcome_sketch_tests {
             format!("{:?}", outcome_error_sketch(&mismatch)),
             format!("{mismatch:?}")
         );
+        for signer in [
+            ContextError::CeilingExcludesSignerCapability,
+            ContextError::SignerActionRequiresThreshold,
+        ] {
+            assert_eq!(
+                format!("{:?}", outcome_error_sketch(&signer)),
+                format!("{signer:?}")
+            );
+        }
         let unmapped = outcome_error_sketch(&ContextError::ActorBusy("busy".to_owned()));
         assert!(
             matches!(unmapped, ContextError::CryptoFailed(_)),
