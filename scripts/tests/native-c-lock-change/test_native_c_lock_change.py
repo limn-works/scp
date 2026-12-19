@@ -34,7 +34,10 @@ def package(
 
 BASE = (
     "version = 4\n\n"
-    + package("cc", "1.2.0")
+    + package("cc", "1.2.0", ("find-msvc-tools", "shlex"))
+    + package("find-msvc-tools", "0.1.9", ("msvc-probe",))
+    + package("msvc-probe", "0.3.0")
+    + package("shlex", "1.3.0")
     + package("sqlcipher-src", "419.0.0")
     + package("libsqlite3-sys", "0.39.0", ("cc", "sqlcipher-src"))
     + package("serde", "1.0.200")
@@ -79,6 +82,18 @@ class NativeCLockChange(unittest.TestCase):
 
     def test_the_c_driver_itself_is_selected(self) -> None:
         self.assert_changed(BASE.replace('"1.2.0"', '"1.2.1"'), "true")
+
+    def test_a_package_the_c_driver_depends_on_is_selected(self) -> None:
+        self.assert_changed(BASE.replace('"0.1.9"', '"0.1.10"'), "true")
+
+    def test_a_package_the_c_driver_reaches_transitively_is_selected(self) -> None:
+        self.assert_changed(BASE.replace('"0.3.0"', '"0.3.1"'), "true")
+
+    def test_a_package_depending_on_a_driver_dependency_is_not_selected(self) -> None:
+        # A package that uses `shlex` for its own purposes compiles no C.
+        base = BASE + package("argv-tool", "2.0.0", ("shlex",))
+        result = self.run_script(base, base.replace('"2.0.0"', '"2.0.1"'))
+        self.assertEqual(result.stdout.splitlines()[-1], "changed=false", result.stdout)
 
     def test_a_checksum_change_alone_is_selected(self) -> None:
         head = BASE.replace(

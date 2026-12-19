@@ -12,7 +12,10 @@ line to `$GITHUB_OUTPUT`, and the `native-c-*` jobs run only when it is true.
 The criterion, applied to each entry, keyed on (name, version, source), that
 one file holds and the other does not or holds with another checksum:
 
-- the entry is `cc` or `cmake`, the crates a build script compiles C through;
+- the entry is `cc` or `cmake`, the crates a build script compiles C through,
+  or a package either of them depends on, directly or transitively, in either
+  file (`find-msvc-tools` and `shlex` today): a change there changes how
+  every build script below finds and drives the C compiler;
 - the entry lists `cc` or `cmake` among its dependencies in either file, which
   is how a build script that compiles C shows up in `Cargo.lock`
   (`libsqlite3-sys`, `openssl-src`, `ring` today); or
@@ -21,8 +24,9 @@ one file holds and the other does not or holds with another checksum:
   `sqlcipher-src`, which compiles nothing itself.
 
 The package names in that list are indicators of today's lockfile, not the
-criterion. An absent or unparsable file exits 2: the job then fails instead of
-skipping the native builds on a pull request that may need them.
+criterion. Every set above is computed from the two lockfiles; the script names
+only `cc` and `cmake`. An absent or unparsable file exits 2: the job then fails
+instead of skipping the native builds on a pull request that may need them.
 """
 
 from __future__ import annotations
@@ -55,8 +59,25 @@ def entry_key(package: dict) -> tuple[str, str, str]:
     return (package["name"], package.get("version", ""), package.get("source", ""))
 
 
+def driver_closure(packages: list[dict]) -> set[str]:
+    """`cc`, `cmake`, and every package either reaches through its dependencies."""
+    dependencies: dict[str, set[str]] = {}
+    for package in packages:
+        dependencies.setdefault(package["name"], set()).update(
+            dependency_names(package)
+        )
+    closure: set[str] = set()
+    pending = list(C_DRIVERS)
+    while pending:
+        name = pending.pop()
+        if name not in closure:
+            closure.add(name)
+            pending.extend(dependencies.get(name, ()))
+    return closure
+
+
 def native_c_changes(base: list[dict], head: list[dict]) -> list[str]:
-    compiling: set[str] = set(C_DRIVERS)
+    compiling: set[str] = driver_closure(base + head)
     for package in base + head:
         if dependency_names(package) & C_DRIVERS:
             compiling.add(package["name"])
