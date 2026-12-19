@@ -48,7 +48,10 @@
 #     a schedule writes, and a compile-only twin script whose cargo commands differ
 #     from the gate script it stands in for. It passes a reader whose commands the
 #     writers of the groups it restores compile, on the same OS family, and a reader
-#     running `cargo test --doc` against a writer running it with `-- --list`.
+#     running `cargo test --doc` against a writer running it with `-- --list`. It fails
+#     a reader and a writer that run scripts/uniffi-bindgen.sh, which builds with
+#     `--target-dir "$TOOL_DIR/target"`, without that directory in `workspaces`, and
+#     passes the same pair naming `tools/uniffi-bindgen -> target`.
 #   * Check 4 (push runs) fails a job a push runs that writes no cache and that no
 #     writer needs, a writer that runs tests (`cargo nextest run` without `--no-run`,
 #     `wasm-pack test` without `-- --list`, a Gradle `test` task), one that lints with
@@ -121,6 +124,8 @@ FIXTURES=(
     "bad-bindgen-script-comment-flag"
     "bad-bindgen-script-manifest-path"
     "bad-bindgen-script-env-target"
+    "bad-cache-script-target-dir-uncached"
+    "good-script-target-dir-cached"
 )
 EXPECTED_EXITS=(
     "0"
@@ -165,6 +170,8 @@ EXPECTED_EXITS=(
     "1"
     "1"
     "1"
+    "1"
+    "0"
 )
 EXPECTED_SUBSTRINGS=(
     "OK: 6 rust-cache step(s) in 3 group(s)"
@@ -209,6 +216,8 @@ EXPECTED_SUBSTRINGS=(
     "reads the \`--library\` target/release/libscp_ffi_uniffi.so, and no earlier \`cargo build\` in this job writes its directory (they write: target/debug/)"
     "\`--manifest-path other/Cargo.toml\` names a manifest outside the root workspace"
     "\`cargo build -p scp-ffi-uniffi\` runs under CARGO_BUILD_TARGET"
+    "ci.yml: reader runs scripts/uniffi-bindgen.sh, which builds into tools/uniffi-bindgen/target, and its rust-cache \`workspaces\` ('. -> target') names no such target directory"
+    "OK: 1 cache-group reader(s)"
 )
 
 passed=0

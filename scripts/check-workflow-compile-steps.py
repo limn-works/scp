@@ -83,9 +83,17 @@ restores compiles.
   reader that runs on a pull request, a merge-queue run or a push has a writer that
   writes on a push to `main`, not only on a schedule. A compile-only script a writer
   runs in place of a gate script (SCRIPT_TWINS) holds the same compiling cargo
-  commands as that gate, and stands in for it in the comparison.
+  commands as that gate, and stands in for it in the comparison. A shell script a leg
+  runs that builds with `cargo … --target-dir <dir>`, itself or through a script it
+  runs, has `<dir>` among the target directories of the leg's `workspaces` input, on
+  the reader and on the writer alike, unless UNCACHED_TARGET_DIRS names the group and
+  directory with its reason.
 
-  Why: rust-cache saves only when the restored key was not an exact match, so a reader
+  Why: rust-cache saves and restores only the target directories its `workspaces`
+  input names, so a script that builds into another directory compiles everything
+  there from source on every run while the comparison above, which reads the script
+  as one opaque signature, passes it. rust-cache saves only when the restored key was
+  not an exact match, so a reader
   that compiles a feature set or a compile mode the writer did not compile rebuilds
   those dependency units from source on every run and never saves them. Merge-queue run
   41499098021 measured it: rust-doctest recompiled 223 crates, WASM / test 228,
@@ -1620,6 +1628,22 @@ SCRIPTS_COMPILING_ELSEWHERE = {
         "`target/` no cache group holds"
     ),
 }
+# Target directories a script builds into that a cache group's `workspaces` leaves out
+# on purpose, keyed by (group, directory), each with the reason. An entry no leg of its
+# group reaches fails the check, so an entry outlives no reason.
+UNCACHED_TARGET_DIRS = {
+    ("workspace-debug", "tools/uniffi-bindgen/target"): (
+        "scripts/generate-uniffi-kotlin.sh builds uniffi-bindgen there in "
+        "uniffi-cdylib-linux, which runs it only on a bridge-artifact miss, and in "
+        "cache-warm.yml's workspace-debug and gradle jobs; the build costs 25-33 s each "
+        "time. Naming the directory in this group would add the tool's dependency "
+        "artifacts (449 MB in a local macOS debug build) to an entry every "
+        "workspace-debug reader downloads on every run, rust-test's legs among them, "
+        "and lift the Actions cache over the 9 GB steady state its budget holds. The "
+        "android-x86_64-testing group holds the directory, because both emulator legs "
+        "build the tool on every run"
+    ),
+}
 CARGO_TEMPLATE = re.compile(
     r"\bcargo\s+(?:\+\S+\s+)?(?P<sub>[a-z][a-z-]*)(?P<rest>[^;|&<>\n]*)"
 )
@@ -1685,6 +1709,112 @@ def twin_signatures(signatures: set[str]) -> set[str]:
                 words = signature.split(" ")
                 covered.add(" ".join([words[0], gate] + words[2:]))
     return covered
+
+
+SCRIPT_DIR_EXPRESSIONS = (
+    '$(dirname "${BASH_SOURCE[0]}")',
+    '$(dirname "$BASH_SOURCE")',
+    '$(dirname "$0")',
+)
+CD_PWD = re.compile(r'^\$\(cd\s+"(?P<path>.+)"\s*&&\s*pwd\)$')
+SCRIPT_ASSIGNMENT = re.compile(
+    r"^\s*(?:export\s+|readonly\s+|local\s+)?(?P<name>[A-Za-z_]\w*)=(?P<value>.*)$"
+)
+
+
+def substitute_script_variables(word: str, variables: dict[str, str]) -> str:
+    for name, value in variables.items():
+        word = word.replace("${" + name + "}", value)
+        word = re.sub(r"\$" + name + r"\b", lambda _m, v=value: v, word)
+    return word
+
+
+def script_variables(text: str, script: str) -> dict[str, str]:
+    """The repository-relative paths a shell script assigns to its variables, where the
+    value is a literal path, a path under one it already assigned, or
+    `$(cd "<that>" && pwd)` with `<that>` naming the script's own directory."""
+    script_dir = posixpath.dirname(script) or "."
+    variables: dict[str, str] = {}
+    for line in text.splitlines():
+        match = SCRIPT_ASSIGNMENT.match(line)
+        if match is None:
+            continue
+        value = match.group("value").strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        cd = CD_PWD.match(value)
+        if cd is not None:
+            value = cd.group("path")
+            for expression in SCRIPT_DIR_EXPRESSIONS:
+                value = value.replace(expression, script_dir)
+        value = substitute_script_variables(value, variables)
+        if "$" in value or "`" in value or " " in value:
+            continue
+        variables[match.group("name")] = posixpath.normpath(value)
+    return variables
+
+
+def script_target_dirs(
+    repo_root: Path, script: str, seen: set[str] | None = None
+) -> tuple[set[str], list[str]]:
+    """The repository-relative `--target-dir` of each cargo command the shell script
+    `script` runs, and of each script under the repository it runs in turn, and what
+    could not be read."""
+    seen = set() if seen is None else seen
+    if script in seen:
+        return set(), []
+    seen.add(script)
+    try:
+        text = (repo_root / script).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return set(), []
+    variables = script_variables(text, script)
+    directories: set[str] = set()
+    problems: list[str] = []
+    for line in join_continuations(text).splitlines():
+        segments = split_segments(line)
+        if segments is None:
+            continue
+        for segment in segments:
+            words = [substitute_script_variables(w, variables) for w in segment]
+            for word in words:
+                if word.endswith(".sh") and "$" not in word:
+                    nested = posixpath.normpath(word)
+                    if nested != script and (repo_root / nested).is_file():
+                        found, nested_problems = script_target_dirs(
+                            repo_root, nested, seen
+                        )
+                        directories |= found
+                        problems.extend(nested_problems)
+            command, _ = command_words(words)
+            if not command or command[0] != "cargo":
+                continue
+            for index, word in enumerate(command):
+                name, equals, value = word.partition("=")
+                if name != "--target-dir":
+                    continue
+                if not equals:
+                    value = command[index + 1] if index + 1 < len(command) else ""
+                if "$" in value or not value:
+                    problems.append(
+                        f"{script} builds with `--target-dir {value}`, a directory this "
+                        f"check cannot name"
+                    )
+                else:
+                    directories.add(posixpath.normpath(value))
+    return directories, problems
+
+
+def workspace_targets(workspaces: str) -> set[str]:
+    """The target directories rust-cache's `workspaces` input names, repository-relative."""
+    targets: set[str] = set()
+    for line in workspaces.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        root, _, target = (part.strip() for part in line.partition("->"))
+        targets.add(posixpath.normpath(posixpath.join(root, target or "target")))
+    return targets
 
 
 def check_group_coverage(workflows_dir: Path, repo_root: Path) -> list[str]:
@@ -1833,6 +1963,7 @@ def check_group_coverage(workflows_dir: Path, repo_root: Path) -> list[str]:
         return a.runner == b.runner and a.workspaces == b.workspaces and a.env == b.env
 
     compared = 0
+    uncached_reached: set[tuple[str, str]] = set()
     for group, pairs in sorted(members.items()):
         writers = [p for p in pairs if p.writes]
         readers = [p for p in pairs if not p.writes]
@@ -1860,6 +1991,26 @@ def check_group_coverage(workflows_dir: Path, repo_root: Path) -> list[str]:
         for pair in writers + readers:
             for problem in pair.extraction.unreadable:
                 failures.append(f"cache group {group!r}: {problem}")
+            targets = workspace_targets(pair.workspaces)
+            for script in sorted(
+                {run_file_path(s) for s in pair.extraction.signatures} - {None}
+            ):
+                if script in SCRIPTS_COMPILING_ELSEWHERE:
+                    continue
+                directories, problems = script_target_dirs(repo_root, script)
+                for problem in problems:
+                    failures.append(f"cache group {group!r}: {pair.label} runs {problem}")
+                for directory in sorted(directories - targets):
+                    if (group, directory) in UNCACHED_TARGET_DIRS:
+                        uncached_reached.add((group, directory))
+                        continue
+                    failures.append(
+                        f"cache group {group!r}: {pair.label} runs {script}, which builds "
+                        f"into {directory}, and its rust-cache `workspaces` "
+                        f"({pair.workspaces!r}) names no such target directory, so that "
+                        f"build compiles from source on every run; add "
+                        f"`<workspace> -> target` for it to the group's reader and writer"
+                    )
         for reader in readers:
             compared += 1
             # rust-cache keys an entry on the runner OS, the workspaces and the
@@ -1917,6 +2068,17 @@ def check_group_coverage(workflows_dir: Path, repo_root: Path) -> list[str]:
                     f"it compiles those dependencies from source on every run and never "
                     f"saves them"
                 )
+    # The table describes this repository's workflows, so only a run over them can find
+    # an entry stale; a fixture directory reaches none of it.
+    own_workflows = workflows_dir.resolve() == (repo_root / ".github" / "workflows").resolve()
+    for group, directory in sorted(set(UNCACHED_TARGET_DIRS) - uncached_reached):
+        if not own_workflows:
+            break
+        failures.append(
+            f"UNCACHED_TARGET_DIRS names {directory} in cache group {group!r}, and no leg "
+            f"of that group runs a script that builds there outside its `workspaces`; "
+            f"delete the entry"
+        )
     if not failures:
         print(
             f"OK: {compared} cache-group reader(s), each compiling only what its group's "
