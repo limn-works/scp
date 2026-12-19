@@ -2341,9 +2341,9 @@ PreparingA --[A returns Prepared]--> PreparingB
 PreparingA --[A returns Rejected | Prepare timeout]--> Aborting
 PreparingB --[B returns Prepared]--> Committing
 PreparingB --[B returns Rejected | Prepare timeout]--> Aborting
-Committing --[B returns Committed]--> Committed (terminal)
+Committing --[B returns Committed and A applies Commit-A]--> Committed (terminal)
 Committing --[retry budget exhausted]--> NeedsRepair (terminal)
-Aborting   --[all participants ack Abort]--> Aborted (terminal)
+Aborting --[its side appends and sends an Abort phase record, or receives one]--> Aborted (terminal)
 ```
 
 Each phase transition is synchronously persisted to a durable journal (§17.16) before any outbound effect of that phase — including the phase record sent to the other side — is visible. Journal durability is the gate; the subsequent phase message and any other observer channel (§5.15.3) follow after the journal's durable acknowledgment. How each running context recovers its side of a saga after a restart, when the other side runs in another node, is open (`00-open-questions.md`, "Saga crash recovery across running contexts"). §17.16.4's restore-then-replay pass assumes every participant resident in one process.
