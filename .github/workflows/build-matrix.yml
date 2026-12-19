@@ -486,6 +486,15 @@ jobs:
     # Pinned: Package.swift requires swift-tools-version 6.2, which the macOS 26 image ships
     runs-on: macos-26
     timeout-minutes: 90
+    # The platform floors `bindings/swift/Package.swift` declares (`.iOS(.v17)`,
+    # `.macOS(.v14)`). rustc reads these to set the minimum OS version it links for, and
+    # cc-rs reads them to compile the C code in SQLCipher and ring. Without them rustc
+    # links aarch64-apple-ios for iOS 10.0 while cc-rs compiles for the SDK's own version,
+    # and the link fails on the `___chkstk_darwin` stack probe SQLCipher's object calls,
+    # which the iOS 10.0 libSystem does not export.
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
