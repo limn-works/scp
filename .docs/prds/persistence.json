@@ -53,7 +53,8 @@
         "SCP-PERSIST-031",
         "SCP-PERSIST-032",
         "SCP-PERSIST-073",
-        "SCP-PERSIST-074"
+        "SCP-PERSIST-074",
+        "SCP-PERSIST-075"
       ]
     },
     {
@@ -1793,6 +1794,43 @@
       ],
       "details": {
         "crate": "scp-ffi-napi"
+      }
+    },
+    {
+      "id": "SCP-PERSIST-075",
+      "title": "libcrypto runs no exit teardown in a process whose first connection pool initialized it",
+      "gate": "gate-persist-3",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "done",
+      "files": [
+        "crates/scp-sqlite-pools/src/lib.rs",
+        "crates/scp-sqlite-pools/tests/exit_fence.rs"
+      ],
+      "description": "libcrypto's exit handler (OPENSSL_cleanup) frees the thread-event state of every thread that used libcrypto without taking a lock, and a thread that ends while it runs frees the same memory from its thread-specific-data destructor, so glibc aborts with a double free. SQLCipher's OpenSSL provider gives every writer thread that state. After the fence of SCP-PERSIST-073 refuses a writer, the writer returns and its thread ends during exit; on Linux glibc 1 of 4000 such children aborted, and core dumps showed the exiting thread in libcrypto's destructor while the main thread ran OPENSSL_cleanup or had just finished it. Section 17.6 requires that libcrypto run no exit teardown in a process whose SDK instance, node, or relay opened a connection: before SQLite starts, the first pool initializes libcrypto with OPENSSL_INIT_NO_ATEXIT, which registers no exit handler. The option takes effect only on libcrypto's first initialization; section 17.6 states that limit and the Apple-target build that makes no call.",
+      "acceptanceCriteria": [
+        "On every target other than Apple, ConnectionPool::new calls OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, NULL) before it makes its page-cache configuration call or opens its probe connection, and returns PoolsError::CryptoInit when the call returns 0",
+        "A child process that registers an exit handler before its first pool, runs keyed writers, and returns reads OPENSSL_init_crypto(0, NULL) == 1 in that handler in 10 of 10 runs, and reads 0 when the option bit is cleared (test libcrypto_runs_no_exit_teardown)",
+        "On Linux glibc, a child with 4 keyed writer threads on one pool exits 0 with no signal in 200 of 200 runs (test exit_while_writers_run_exits_cleanly in CI's Linux rust-test job)",
+        "Persistence spec section 17.6 states the requirement, the limit when other code initialized the same libcrypto copy first, and the limit for a build that links libcrypto for an Apple target"
+      ],
+      "actionItems": [
+        "Add the libcrypto initialization to ConnectionPool::new and PoolsError::CryptoInit",
+        "Add the libcrypto_runs_no_exit_teardown child-process test"
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/17-persistence-and-storage.md",
+          "section": "### Connections at Process Exit"
+        },
+        {
+          "file": ".docs/adrs/ADR-048-scp-multi-instance.md",
+          "section": "### 5. `shutdown(timeout: Duration)` replaces terminal infallible shutdown"
+        }
+      ],
+      "details": {
+        "crate": "scp-sqlite-pools"
       }
     }
   ]

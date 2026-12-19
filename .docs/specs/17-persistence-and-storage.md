@@ -719,11 +719,14 @@ SQLCipher frees its crypto provider, private heap, and mutexes when the process 
 - When the process begins to exit, every later open through an SDK instance, node, or relay, and every later operation on a connection one of them opened, MUST fail with the typed closed-store error without running SQLCipher code.
 - An operation already running when exit begins MAY finish. The implementation waits a bounded time for it, then interrupts it, and when it is still running at the bound, ends the process without running later exit handlers.
 - An executable MUST NOT end the process through the C library's `exit` while a store it opened can still run SQLCipher code; it fences its connections, then returns from `main`.
+- libcrypto's exit handler frees the state of every thread that used libcrypto without taking a lock, so a thread that ends while the handler runs frees the same memory a second time. Threads end during exit: a fenced writer returns, and a runtime's worker threads finish. libcrypto MUST NOT run its exit teardown in a process whose SDK instance, node, or relay opened a connection. Before SQLite starts, the first connection pool in a process initializes libcrypto with its option that registers no exit handler (`OPENSSL_INIT_NO_ATEXIT`), and a pool fails with a typed error when that initialization fails. The operating system reclaims libcrypto's memory when the process ends.
 
 Limits:
 - A connection-pool object constructed after SQLCipher's teardown began opens its probe connection unfenced and reads freed memory.
 - On Apple platforms, `exit` takes no lock against a second thread calling `exit`, so a second `exit` can run SQLCipher's handler while the first is still waiting for an operation to finish.
 - On Apple platforms, the host application and the Swift SDK's `AppleStorage` open their own connections on the same SQLCipher copy, and nothing fences those connections.
+- The option takes effect only on libcrypto's first initialization. When other code in the process initialized the same libcrypto copy first, such as a Node host whose own OpenSSL the addon's SQLCipher binds to, or a Python interpreter that imported `ssl` before the SDK on a build that links the system libcrypto, libcrypto keeps its exit handler, and a thread that ends while it runs can free libcrypto's thread state twice. The PyPI wheel compiles a private libcrypto copy, so its pool's initialization is the first.
+- A build that links libcrypto for an Apple target (an Apple host with `OPENSSL_DIR` set, or a non-Apple host building an Apple target) makes no initialization call, so libcrypto keeps its exit handler.
 - A process ended without exit handlers (`_exit`, `abort`, a fatal signal, an operating-system kill) runs no teardown, so no thread reads freed memory; the database stays consistent through SQLite's atomic commit and the transaction in progress is lost.
 
 ### Browser Clients Run Storage In-Process
