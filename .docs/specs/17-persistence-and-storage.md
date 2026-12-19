@@ -305,8 +305,8 @@ impl<S: Storage> ProtocolRepository<S> {
     // --- Context state ---
     pub async fn store_context_state(&self, context_id: &ContextId, state: &ContextState) -> Result<(), StoreError>;
     pub async fn load_context_state(&self, context_id: &ContextId) -> Result<Option<ContextState>, StoreError>;
-    pub async fn store_context_params(&self, context_id: &ContextId, params: &ContextParams) -> Result<(), StoreError>;
-    pub async fn load_context_params(&self, context_id: &ContextId) -> Result<Option<ContextParams>, StoreError>;
+    pub async fn store_context_params(&self, context_id: &ContextId, params: &[u8]) -> Result<(), StoreError>;   // c as received (05-contexts.md §5.12.3.5)
+    pub async fn load_context_params(&self, context_id: &ContextId) -> Result<Option<Vec<u8>>, StoreError>;
     pub async fn list_active_contexts(&self) -> Result<Vec<ContextId>, StoreError>;
     pub async fn delete_context(&self, context_id: &ContextId) -> Result<u64, StoreError>;
 

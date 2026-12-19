@@ -386,7 +386,7 @@ Self-contained context state at a point in time, used for the Tier 2 delta sync 
 | `event_count` | u64 | Number of events in the log at snapshot time |
 | `members` | map | Identifier to `MembershipEntry`, ordered by key |
 | `role_definitions` | map | Role name to capability names |
-| `params_hash` | bytes (32) | SHA-256 of the serialized `ContextParams` |
+| `params_hash` | bytes (32) | SHA-256 of the RFC 8785 bytes of the genesis `ContextParams` (`05-contexts.md` §5.12.3.5) |
 | `outlet_names` | array of string | Registered outlet names at snapshot time |
 | `creator_did` | string | The snapshot creator's identifier |
 | `key_boundaries` | array of `KeyBoundaryEntry` | One entry per (identity, key) pair whose key this context retired, ascending by identifier then key bytes |

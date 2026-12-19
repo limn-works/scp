@@ -161,7 +161,7 @@ Implementations MUST ignore unknown fields in MessagePack maps. This is already 
 - **BroadcastEnvelope:** Same rule as InnerEnvelope — unknown fields MUST be ignored during processing but need not be preserved (broadcast envelopes are not forwarded by intermediaries).
 - **OuterEnvelope:** Unknown fields MUST be preserved during relay forwarding. Relays MUST NOT strip unknown fields from outer envelopes.
 - **Relay protocol messages:** Unknown fields MUST be ignored (existing ADR-004 rule).
-- **ContextParams:** Unknown fields in context metadata MUST be ignored during join evaluation. An SCP/1.0 client encountering a context with SCP/1.2 fields it doesn't recognize proceeds with the fields it understands.
+- **ContextParams:** A client rejects a `ContextParams` RFC 8785 form `c` that holds a member the `05-contexts.md` §5.12.3.5 table does not list for a protocol version the client implements, and joins no such context. A row a later version adds names that version and the value a reader uses when the member is absent, and a context whose `c` holds such a member sets `min_protocol_version` to that version, so a client that implements an earlier version refuses to join (§13.4).
 
 ### 13.5.2 Unknown Message Types
 
@@ -191,7 +191,7 @@ When an implementation encounters a context or peer using a higher minor version
 | Situation | Behavior |
 |-----------|----------|
 | Unknown fields in InnerEnvelope | Preserve for roundtrip forwarding. Process known fields normally. |
-| Unknown fields in ContextParams | Ignore. Join and participate using known parameters. A field that a Commit verdict reads is never unknown to a member, because adding one is a new rule set (§13.7.4). |
+| Unknown fields in ContextParams | Reject `c`, and refuse to join (§13.5.1, `05-contexts.md` §5.12.3.5). A field that a Commit verdict reads is never unknown to a member, because adding one is a new rule set (§13.7.4). |
 | Unknown relay EVENT type | Ignore. Continue normal operation. |
 | Context `min_protocol_version` exceeds SDK version | Refuse to join. Report to application layer. |
 | Unknown `ContextMode` | Refuse to join. Report to application layer. |
