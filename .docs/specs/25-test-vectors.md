@@ -2965,7 +2965,7 @@ Opening `enc` and `ciphertext` with the reference private scalar under the same 
 
 ## 25.33 Concurrent-Commit Fork-Merge Vectors — deleted 2026-11-02
 
-**These vectors are gone and this heading records why.** ADR-069 (node-ordered Commits) supersedes ADR-067: the context's node puts every Commit in one chain, and each member takes the first valid Commit for an epoch. No member keeps a second branch, so the `ForkNotice` and `DepartureRequest` preimages, the fork record, `merge_state_hash`, the PPRF over child init secrets, the signed-leaf import, the re-check, the merge function G and the rank no longer exist, and the generator builds none of them. Vector numbers 71 to 79 stay unused.
+**These vectors are gone and this heading records why.** ADR-067's forks are gone: a running context appends exactly one Commit per epoch to one chain, and each member merges that Commit after it verifies it (`05-contexts.md` §5.16.2 item 1, §5.16.7). No member keeps a second branch, so the `ForkNotice` and `DepartureRequest` preimages, the fork record, `merge_state_hash`, the PPRF over child init secrets, the signed-leaf import, the re-check, the merge function G and the rank no longer exist, and the generator builds none of them. Vector numbers 71 to 79 stay unused.
 
 ## 25.34 Custody-Reachability Probe Vectors (`09-security-model.md` §9.7.4.1 item 5)
 
