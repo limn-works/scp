@@ -17,33 +17,34 @@
  * the hook's time limit: bun kills the child when the limit expires, so the
  * suite's verdict would depend on how long cargo and wasm-opt take on the
  * machine. `bun run build:wasm:test` builds the test wasm before `bun test`
- * starts: CI runs it in a step of its own, and `bun run test` runs it first.
+ * starts: CI runs it in a step of its own, and `bun run test` runs it first. That
+ * build writes a stamp of its inputs, and this loader refuses the wasm when the
+ * stamp is missing or the inputs changed since.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { requireCurrentTestWasm, testWasmPath } from "../../scripts/test-wasm-stamp";
+import { buildArgs, repoRootFromPackageRoot, TEST_OUT_DIR } from "../../scripts/wasm-build";
 import { initScp } from "../../src/index";
 
 const packageRoot = fileURLToPath(new URL("../../", import.meta.url));
-const testWasmPath = join(packageRoot, "tests", ".wasm-test", "scp_client_wasm_bg.wasm");
-
-/** Throws an error naming the build command when the test wasm has not been built. */
-function requireTestWasm(): void {
-  if (!existsSync(testWasmPath)) {
-    throw new Error(
-      `the test wasm ${testWasmPath} does not exist — build it before the suite with \`bun run build:wasm:test\` in bindings/typescript-wasm (\`bun run test\` builds it and then runs \`bun test\`).`,
-    );
-  }
-}
+const repoRoot = repoRootFromPackageRoot(packageRoot);
+const outDir = join(packageRoot, TEST_OUT_DIR);
 
 let initPromise: Promise<void> | undefined;
 
-/** Initializes the SDK with the real test wasm exactly once for the suite. */
+/**
+ * Initializes the SDK with the real test wasm exactly once per test process. Bun runs
+ * every test file in one process, so the stamp check below runs once for the suite.
+ */
 export function loadRealWasm(): Promise<void> {
   if (!initPromise) {
-    requireTestWasm();
-    const bytes = readFileSync(testWasmPath);
+    // Refuses a missing wasm, one whose build did not finish, and one built from a
+    // source tree other than the current one (scripts/test-wasm-stamp.ts).
+    requireCurrentTestWasm(outDir, repoRoot, buildArgs({ test: true, repoRoot, packageRoot }));
+    const bytes = readFileSync(testWasmPath(outDir));
     // A fresh Uint8Array over the file bytes; the wasm-bindgen `init` accepts a
     // BufferSource and instantiates it against the (production) glue's imports.
     initPromise = initScp(new Uint8Array(bytes));

@@ -9,11 +9,15 @@
  * The build is ALWAYS `--release` (ADR-057 Prereq-4); there is no `--dev`
  * path. See scripts/wasm-build.ts for the profile invariant the
  * check-release-only guard enforces.
+ *
+ * The test build also writes `tests/.wasm-test/inputs.stamp.json` after it has fully
+ * succeeded; see scripts/test-wasm-stamp.ts for what the stamp covers and why.
  */
 
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { removeStamp, STAMP_NAME, writeStamp } from "./test-wasm-stamp";
 import {
   assertReleaseOnly,
   buildArgs,
@@ -41,6 +45,13 @@ try {
   process.exit(1);
 }
 
+const outDir = join(packageRoot, test ? TEST_OUT_DIR : PROD_OUT_DIR);
+if (test) {
+  // A build that fails or is killed from here on leaves no stamp, so the suite's loader
+  // refuses whatever wasm the build left in the directory.
+  removeStamp(outDir);
+}
+
 console.log(`wasm-pack ${args.join(" ")}`);
 const result = spawnSync("wasm-pack", args, { stdio: "inherit", cwd: repoRoot });
 
@@ -58,8 +69,7 @@ if ((result.status ?? 1) !== 0) {
 // bundle (ADR-057 Slice-3: ship the `.wasm` as a sibling via
 // `new URL('./..._bg.wasm', import.meta.url)`). wasm-pack emits it without the
 // `./`, which esbuild treats as a bare specifier and would NOT copy.
-const outDir = test ? TEST_OUT_DIR : PROD_OUT_DIR;
-const gluePath = join(packageRoot, outDir, `${OUT_NAME}.js`);
+const gluePath = join(outDir, `${OUT_NAME}.js`);
 const glue = readFileSync(gluePath, "utf8");
 const bareRef = `new URL('${OUT_NAME}_bg.wasm', import.meta.url)`;
 const relativeRef = `new URL('./${OUT_NAME}_bg.wasm', import.meta.url)`;
@@ -71,5 +81,9 @@ if (glue.includes(bareRef)) {
     `FATAL: expected the wasm-bindgen glue to reference the wasm via \`${bareRef}\` (or the './'-relative form); found neither. wasm-pack output shape changed — the sibling-asset copy would silently break.`,
   );
   process.exit(1);
+}
+if (test) {
+  writeStamp(outDir, repoRoot, args);
+  console.log(`wrote ${join(outDir, STAMP_NAME)}: the inputs this test wasm was built from`);
 }
 process.exit(0);
