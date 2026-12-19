@@ -883,6 +883,13 @@ PULL_REQUEST_ONLY_FILTER_JOBS = ("fix-round-check-selftest",)
 NATIVE_C_JOBS = ("native-c-manylinux-aarch64", "native-c-universal2", "native-c-windows")
 PULL_REQUEST_ONLY_FILTER_JOBS += NATIVE_C_JOBS
 
+# Jobs the `rust` and `python` outputs select whose `if:` also reads
+# `github.event_name == 'pull_request' && …`. sqlite-exit-windows runs the Windows
+# exit-fence test and records how `python.exe` children end, which a pull request
+# needs and a merge_group or push run repeats for nothing.
+SQLITE_EXIT_JOBS = ("sqlite-exit-windows",)
+PULL_REQUEST_ONLY_FILTER_JOBS += SQLITE_EXIT_JOBS
+
 # Jobs a `changes` filter output selects whose `if:` also reads
 # `github.event_name == 'push' && …`.
 PUSH_ONLY_FILTER_JOBS = ("docker-image-cache",)
@@ -1022,7 +1029,9 @@ RUST_ONLY_RUNS = {
     "typescript-wasm-check": False,
     "uniffi-cdylib-linux": True,
     "xcframework": True,
-} | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(NATIVE_C_JOBS, False)
+} | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(NATIVE_C_JOBS, False) | dict.fromkeys(
+    SQLITE_EXIT_JOBS, True
+)
 DOCS_ONLY_RUNS = dict.fromkeys(RUST_ONLY_RUNS, False)
 # A Rust-only pull request skips the four macOS bridge jobs, while a Rust-only
 # merge_group run runs all four and a Rust-only push runs the two producers among
@@ -1051,6 +1060,7 @@ PYTHON_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromke
         "python-test",
         "python-wheel-build",
         "rust-build-pyo3-production",
+        "sqlite-exit-windows",
         # Producer of the UniFFI cdylib and Kotlin bindings kotlin-test and
         # bridge-parity-kotlin download.
         "uniffi-cdylib-linux",

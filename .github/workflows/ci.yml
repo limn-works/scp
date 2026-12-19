@@ -5499,6 +5499,75 @@ jobs:
             "$IMAGE" \
             bash -euo pipefail -c "$IN_CONTAINER"
 
+  # Persistence spec §17.6, Connections at Process Exit. On Windows the connection
+  # pool registers no exit handler: an executable fences each pool before it returns
+  # from `main`, and test windows_executable_fences_then_returns asserts that over
+  # 100 child runs. A DLL host such as `python.exe` relies on process exit
+  # terminating every other thread before SQLCipher's `DllMain` runs, which the spec
+  # states as a limit, so the last step prints how 100 `python.exe` children end
+  # and asserts nothing. The `rust` and `python` outputs select it because the DLL
+  # step loads scp-ffi, whose dependency closure is most of the workspace. Like the
+  # native-c-* jobs it runs on a pull_request event only.
+  sqlite-exit-windows:
+    needs: changes
+    if: >-
+      github.event_name == 'pull_request' &&
+      (needs.changes.outputs.rust == 'true' ||
+      needs.changes.outputs.python == 'true')
+    name: SQLCipher exit fence (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      # NASM keeps the vendored OpenSSL's assembly routines, as in native-c-windows.
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: nasm
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: maturin
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/cargo-fetch
+      # pwsh for the reason native-c-windows states: under Git Bash, MSYS perl comes
+      # first on PATH and openssl-src's Configure exits 2.
+      - name: Test the executable exit fence
+        shell: pwsh
+        run: cargo test -p scp-sqlite-pools --test exit_windows
+      - name: Create virtualenv and install dependencies
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .venv\Scripts\python.exe -m pip install --require-hashes -r .github/requirements/python-test.txt
+      # `testing` compiles the in-memory identity the child uses. `-i` names the
+      # interpreter pyo3 builds for, because a Windows runner has no python3.12
+      # command for the workflow's PYO3_PYTHON to name.
+      - name: Build the PyO3 extension
+        shell: pwsh
+        working-directory: bindings/python
+        run: maturin build --profile ci-bridge --features testing --out dist -i python3.12
+      # The child imports `scp_sdk` from the source tree, as every other PyO3 consumer
+      # in this workflow does, so the extension goes beside the Python package.
+      - name: Place the extension beside the Python package
+        shell: pwsh
+        working-directory: bindings/python
+        run: |
+          python -m zipfile -e (Get-ChildItem dist\*.whl).FullName "$env:RUNNER_TEMP\wheel"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item "$env:RUNNER_TEMP\wheel\scp_sdk\_scp_core*.pyd" scp_sdk\
+      - name: Record how python.exe children end
+        shell: pwsh
+        working-directory: bindings/python
+        env:
+          PYTHONPATH: .
+        run: ..\..\.venv\Scripts\python.exe -m tests.test_exit_without_shutdown
+
   # ── Fuzz build check ─────────────────────────────────────────────────
   # Fast compilation check for the fuzz crate on every PR. Does not run
   # the fuzzer. Catches breakage when production APIs change and fuzz
@@ -6107,6 +6176,7 @@ jobs:
       - native-c-windows
       - native-c-universal2
       - native-c-manylinux-aarch64
+      - sqlite-exit-windows
       - fuzz-build
       - bridge-parity
       - bridge-parity-kotlin
