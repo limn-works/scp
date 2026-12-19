@@ -239,7 +239,7 @@ Each test specifies:
 | **Tier** | Core |
 | **Spec Sections** | §23 |
 | **Preconditions** | Member was offline for < 4 hours. Context had activity during absence (< 100 epochs). |
-| **Steps** | 1. Member reconnects. 2. Exchanges consistency checkpoints with peers. 3. Identifies missing epochs. 4. Replays commits sequentially. 5. Verifies MLS state converges with online members. |
+| **Steps** | 1. Member reconnects. 2. Publishes a head record and reads its context's head records. 3. Identifies missing epochs. 4. Replays commits sequentially. 5. Checks its log against its group context's committed `log_head_hash`. |
 | **Expected Outcome** | Member's MLS epoch matches current epoch. All missed messages are recoverable. No state divergence. |
 
 ### CONF-020: Days Offline — Snapshot + Delta

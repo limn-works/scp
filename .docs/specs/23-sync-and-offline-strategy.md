@@ -51,7 +51,7 @@ When a member client reaches its running context again, the SDK executes the fol
 
 **Phase 2 -- MLS epoch reconciliation.** For each context, compare the local MLS epoch number against the epoch numbers in received messages. If the local epoch is behind, enter the epoch catch-up procedure (section 23.4). If epochs match, the context is current.
 
-**Phase 3 -- Event log sync.** For each context, exchange consistency checkpoints (ADR-011 criterion 8) with online members. Compare Merkle roots. If roots match at the same event count, the logs are consistent. If they diverge, identify the first divergent event and resolve (section 23.6).
+**Phase 3 -- Head record.** For each context, the member client publishes a head record and reads the head records at its context's head route (`05-contexts.md` §5.16.7, "Heads"; `09-security-model.md` §9.9.2).
 
 **Phase 4 -- Sender key re-acquisition.** For each context, check for `SenderKeyEpochAdvance` events received during catch-up. For any sender whose key epoch has advanced beyond the locally cached version, issue `SenderKeyRequest` (ADR-007) to obtain the current key. Messages encrypted with missed sender key epochs are buffered until the key is obtained or the sender key timeout expires (RECOMMENDED default: **60 seconds**, configurable via `SyncPolicy`). After timeout, those messages are marked as `UnrecoverableSenderKey` and the application layer is notified.
 
@@ -178,12 +178,10 @@ Concurrent offline operations create conflicts when two or more members make inc
 
 ## 23.7 Event Log Reconciliation
 
-The Merkle event log (ADR-011) is the authoritative state record. After running-context catch-up and epoch reconciliation, the SDK verifies event log consistency:
+The Merkle event log (ADR-011) is the authoritative state record. After running-context catch-up and epoch reconciliation, the member's event log is the log its group context commits, because it merged each caught-up Commit only after rule 11 matched its derived `log_head_hash` (`05-contexts.md` §5.13.3 rule 11):
 
-1. **Exchange checkpoints.** The reconnecting member generates a `ConsistencyCheckpoint` from their local log state and sends it to the context. Online members compare and respond with their own checkpoints.
-2. **Compare Merkle roots.** If roots match at the same event count, the logs are consistent -- no further action.
-3. **Behind.** If the reconnecting member's event count is less than the group's (the expected case after offline), the member obtains the missing events through the **Phase 1 running-context catch-up** (CatchUp frames, section 23.3; `05-contexts.md` §5.16.7). The backfilled suffix events are independently authenticated by the normal MLS receive path: per-event signature verification (section 23.13 paragraph 1), sequence-number ordering (section 23.13 paragraph 3), and `prev_hash` chain continuity (section 23.13 paragraph 5). To confirm the fetched suffix is a genuine continuation of the member's own history -- and that its running context did not rewrite the events the member already held -- the member then verifies catch-up integrity **locally**: it computes a Merkle **consistency proof** (RFC 6962 section 2.1.2; ADR-011) via `verify_consistency` that its pre-gap last-known checkpoint root is a **prefix** of the root it reaches by replaying the backfilled events, and gates that reached root (via constant-time `ct_eq`) against the peer's **already-authenticated** signed `ConsistencyCheckpoint` target root (membership plus the P-256 signature, per section 23.12 and section 9.9.3). The member constructs and checks the consistency proof itself; no peer supplies it. This is the same-log catch-up integrity check, distinct from cross-member equivocation detection (which compares roots across members, per section 9.9.3).
-4. **Divergent.** If Merkle roots differ at one event count, the two members exchange the chain entries their running context signed at the first position where their logs differ (`09-security-model.md` §9.9.3, "Divergence resolution"). Honest members that verify one running context's chain hold one log, so no concurrent Commit explains a divergence. Two entries at that position with different `entry_digest`, each carrying record signatures of at least `operator_threshold` distinct operators, prove the equivocation of each operator that signed both, and a member that verifies such a proof raises the local, SDK-surfaced `EquivocationDetected` alert. A member acts on a proof only as `09-security-model.md` §9.9.3 "What a member does with a proof" states, and it re-founds only under `05-contexts.md` §5.16.7 "Re-founding". This is NOT a majority vote: no number of members outweighs a proof (`09-security-model.md` §9.9.3).
+1. **Behind.** If the reconnecting member's event count is less than the group's (the expected case after offline), the member obtains the missing events through the **Phase 1 running-context catch-up** (CatchUp frames, section 23.3; `05-contexts.md` §5.16.7). The backfilled suffix events are independently authenticated by the normal MLS receive path: per-event signature verification (section 23.13 paragraph 1), sequence-number ordering (section 23.13 paragraph 3), and `prev_hash` chain continuity (section 23.13 paragraph 5). Check 1 of `05-contexts.md` §5.16.7 "What it verifies" proves that each fetched entry extends the member's own chain, and rule 11 proves that each appended leaf batch reaches the committed head, so the member compares its log with no peer's root.
+2. **Divergent.** If a head record names a position the member holds with another `entry_digest`, the member posts its own entry at that position (`05-contexts.md` §5.16.7, "Divergence post"; `09-security-model.md` §9.9.3, "Divergence resolution"). Honest members that verify one running context's chain hold one log, so no concurrent Commit explains a divergence. Two entries at that position with different `entry_digest`, each carrying record signatures of at least `operator_threshold` distinct operators, prove the equivocation of each operator that signed both, and a member that verifies such a proof raises the local, SDK-surfaced `EquivocationDetected` alert. A member acts on a proof only as `09-security-model.md` §9.9.3 "What a member does with a proof" states, and it re-founds only under `05-contexts.md` §5.16.7 "Re-founding". This is NOT a majority vote: no number of members outweighs a proof (`09-security-model.md` §9.9.3).
 
 ## 23.8 Multi-Device Coordination
 
@@ -237,43 +235,31 @@ If the transaction fails, neither the MLS group state nor the grace window entri
 
 This fallback is conservative -- it prioritizes forward secrecy (destroy keys) over message recovery (retain keys). Messages encrypted under the lost epoch keys are unrecoverable, which is the same outcome as a grace window expiring normally.
 
-## 23.12 Checkpoint Signature Verification
+## 23.12 Checkpoint Signature Verification — deleted 2026-12-19
 
-Consistency checkpoints (ADR-011, section 23.7) are exchanged between members during event log reconciliation. Each checkpoint includes the Merkle root, event count, and a signature from the checkpoint's author. Without mandatory signature verification, a malicious relay or peer could forge checkpoints to trigger false equivocation alerts or suppress real equivocation detection.
-
-**Verification requirements:**
-
-1. Clients MUST verify the signature on every received `ConsistencyCheckpoint` before accepting it for comparison. The signature is verified against the key the author's key state lists `Current` in the role `signing_key_id` names, derived by replaying that author's key-event log (`03-identity.md` §3.10.4).
-
-2. If signature verification fails, the checkpoint MUST be rejected entirely. The client MUST NOT use the checkpoint's Merkle root or event count for any comparison or reconciliation decision. A failed verification SHOULD be reported as a `CheckpointSignatureFailure` event to the application layer, indicating a potential relay compromise or peer impersonation.
-
-3. A checkpoint with a valid signature from a known key but containing a Merkle root that diverges from the local log at the same event count is NOT a verification failure -- it is a legitimate equivocation detection signal. Signature verification confirms authenticity; divergence detection confirms consistency. These are separate concerns.
+**This section is gone and this heading records why.** Members exchange no consistency checkpoint. Rule 11 of `05-contexts.md` §5.13.3 checks every member's log against the head its group context commits, and head records detect a split (`09-security-model.md` §9.9.2).
 
 ## 23.13 Event Verification During Reconciliation
 
-During event log reconciliation (section 23.7, Phase 3 of the reconnection protocol), the reconnecting member receives events from peers to fill gaps in their local log. Without per-event verification, a malicious peer could inject fabricated events -- forging governance actions, membership changes, or other protocol events that never occurred.
+During event log reconciliation (section 23.7, Phase 3 of the reconnection protocol), the reconnecting member receives events through running-context catch-up to fill gaps in its local log. Without per-event verification, a running context could inject fabricated events -- forging governance actions, membership changes, or other protocol events that never occurred.
 
 **Per-event signature verification:**
 
 1. During reconciliation, each received event MUST be verified against the claimed sender's signing key before being accepted into the local event log. The verification reads the `actor_did`, `signing_key_id`, and `key_state_head` fields of the `Event` struct (ADR-011, as ADR-066 decision 23 amends it), replays that actor's key-event log (`03-identity.md` §3.10.4) to the position `key_state_head` names, and takes the key that held the role `signing_key_id` names at that position. An event's signature is log-anchored evidence (`09-security-model.md` §9.7.1, and the §9.5.2 Event preimage): it verifies iff that key was `Current` at that position, so a key the actor's state now lists `Superseded` or `Retired` keeps the event valid, and where the state lists the key `Compromised{from: N}` the verifier accepts the event only when first-seen holds as §9.7.1 defines it. The verifier needs no Commit history for the epoch that carried the event, which a member rebuilding from a checkpoint does not hold. Events that fail signature verification MUST be rejected and MUST NOT be added to the local log. **Amendment (2026-10-20, ADR-066 decision 27).** In an encrypted context, a member whose group context commits a `log_head_hash` accepts each event at a `sequence` that head covers by its inclusion alone, an RFC 6962 inclusion proof against the committed root or the `prev_hash` chain back from the committed head, and verifies no event signature (`05-contexts.md` §5.13.3 rule 14), because every member validated the Commit that appended the event before it merged it. The member receives every later event in the Commit that appends it, and verifies that event under the `active_key` of the leaf `09-security-model.md` §9.7.1 'The attested key is group state' names (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6). A leaf whose `signing_key_id` is `"#ctx"` carries 64 zero bytes as its signature. A verifier accepts it only in the Commit that carries it, under `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6; for a leaf before the founding Commit, as `05-contexts.md` §5.16.6 "Founding region" derives it; or by inclusion under a log head that a group context it holds commits. A verifier that holds neither rejects it and counts it as a failure under item 2. The key-state check above binds a verifier that holds no committed head for the context, such as a verifier outside the group.
 
-2. The SDK MUST log rejected events with the reason (`InvalidSignature`) and the claimed actor DID. If more than 3 events from the same peer fail verification in a single reconciliation session, the SDK MUST abort reconciliation with that peer and attempt reconciliation with a different online member.
+2. The SDK MUST log rejected events with the reason (`InvalidSignature`) and the claimed actor DID.
 
 **Sequence number ordering:**
 
 3. The reconciliation protocol MUST verify event ordering: sequence numbers MUST be monotonically increasing per sender within the context's event log. An event with a sequence number less than or equal to the last known sequence number from that sender (that is not already in the local log as a duplicate) indicates either replay or fabrication. Such events MUST be rejected.
 
-4. If the backfill yields events with gaps in the sequence (e.g., events 5 and 8 from a sender arrive but not events 6 and 7), the client MUST obtain the missing events -- via the Phase 1 running-context catch-up (CatchUp frames, section 23.3; `05-contexts.md` §5.16.7) -- and verify them (local consistency proof, section 23.7 step 3) before accepting the later ones. Events MUST NOT be accepted out of order -- the gap must be filled first. The suffix is authenticated by the normal MLS receive path (paragraphs 1, 3, and 5). If the missing events cannot be obtained within the reconnection timeout (section 23.3), the events after the gap are discarded and the gap is recorded as an `EventGapDetected` notification to the application layer.
+4. If the backfill yields events with gaps in the sequence (e.g., events 5 and 8 from a sender arrive but not events 6 and 7), the client MUST obtain the missing events -- via the Phase 1 running-context catch-up (CatchUp frames, section 23.3; `05-contexts.md` §5.16.7) -- and verify them (rule 11, section 23.7 "Behind") before accepting the later ones. Events MUST NOT be accepted out of order -- the gap must be filled first. The suffix is authenticated by the normal MLS receive path (paragraphs 1, 3, and 5). If the missing events cannot be obtained within the reconnection timeout (section 23.3), the events after the gap are discarded and the gap is recorded as an `EventGapDetected` notification to the application layer.
 
 **Hash chain continuity:**
 
 5. Each event's `prev_hash` field MUST chain to the hash of the immediately preceding event in the log (ADR-011 criterion 2). During reconciliation, the SDK MUST verify this chain for every received event. If an event's `prev_hash` does not match the hash of the event at `sequence - 1`, the chain is broken. A broken hash chain indicates tampering or data loss.
 
-6. When a hash chain break is detected, the SDK MUST reject the event and all subsequent events from that peer in the current reconciliation. The SDK MUST attempt to obtain the correct event chain from a different peer. If no peer can provide a consistent chain, the SDK MUST raise an `EventChainTampered` alert to the application layer and mark the context's event log as `Unverified` until a consistent chain is obtained.
-
-**Merkle proof verification:**
-
-7. After accepting events into the local log, the SDK MUST recompute the Merkle tree and verify -- via constant-time comparison (`ct_eq`) -- that the resulting root matches the root carried by the single signed `ConsistencyCheckpoint` target it is reconciling against (membership plus the P-256 signature verified per section 23.12). This is the same-log catch-up integrity check of section 23.7 step 3: the recomputed root is gated against one already-authenticated checkpoint, NOT against a root agreed by a majority of peers. There is no majority vote -- consistent with section 9.9.3, which detects cross-member equivocation by equal-count-different-root comparison between honest members and resolves it with inclusion proofs, never by majority. Individual event verification (paragraphs 1, 3, 5) ensures authenticity; this root comparison ensures completeness (no events were omitted).
+6. When a hash chain break is detected, the SDK MUST reject the event and all subsequent events in the current catch-up, and MUST raise an `EventChainTampered` alert to the application layer and mark the context's event log as `Unverified` until a consistent chain is obtained.
 
 ## 23.14 Constants
 
@@ -291,7 +277,6 @@ During event log reconciliation (section 23.7, Phase 3 of the reconnection proto
 | `RESET_REQUEST_FRESHNESS_WINDOW` | 30 seconds | Maximum age of a valid ResetRequest timestamp |
 | `RESET_NONCE_DEDUP_TTL` | 60 seconds | TTL for ResetRequest nonce deduplication cache entries |
 | `RESET_NONCE_DEDUP_CAPACITY` | 10,000 entries | Maximum entries in ResetRequest nonce dedup cache |
-| `MAX_PEER_VERIFICATION_FAILURES` | 3 | Maximum event signature failures from a single peer before aborting reconciliation with that peer |
 
 ## 23.15 Error Model
 
@@ -299,7 +284,7 @@ Sync errors are categorized by the reconnection phase in which they occur:
 
 - **RelayCatchUpFailed** -- Phase 1 running-context catch-up failed.
 - **EpochCatchUpFailed** -- Phase 2 MLS epoch catch-up failed.
-- **EventLogSyncFailed** -- Phase 3 event log sync failed.
+- **HeadRecordFailed** -- Phase 3 could not publish or read head records.
 - **SenderKeyTimeout** -- Phase 4 sender key re-acquisition timed out.
 - **MlsUpdateFailed** -- Phase 5 MLS Update issuance failed.
 - **QueueDrainFailed** -- Phase 6 queue drain failed.
@@ -309,7 +294,6 @@ Sync errors are categorized by the reconnection phase in which they occur:
 - **GapTimeoutExpired** -- Gap timeout expired before a missing chain position arrived.
 - **ReconnectionTimeout** -- Overall 120-second reconnection timeout exceeded.
 - **ResetRequestRejected** -- ResetRequest failed anti-replay validation (invalid signature, stale timestamp, or replayed nonce).
-- **CheckpointSignatureFailure** -- A received checkpoint failed signature verification (section 23.12).
 - **EpochGraceStoreInconsistency** -- Persisted grace state was inconsistent with MLS group state on recovery (section 23.11).
 - **EventSignatureFailure** -- A received event failed per-event signature verification during reconciliation (section 23.13).
 - **EventGapDetected** -- Gap in event sequence could not be filled during reconciliation (section 23.13).
@@ -328,23 +312,9 @@ Per-context sync outcomes are reported to the application layer:
 
 Every sync protocol message serializes as MessagePack with named fields (`rmp-serde` in its `named` configuration). Two implementations exchanging these types as MLS application messages, or as a plaintext `ResetRequest` (§23.5.2), use the exact field names and types below. Every signature is a 64-byte raw P-256 signature over a canonical hash the `09-security-model.md` §9.5.1 construction builds.
 
-### 23.16.1 ConsistencyCheckpoint
+### 23.16.1 ConsistencyCheckpoint — deleted 2026-12-19
 
-Exchanged between members as MLS application messages during event log reconciliation (§23.7, §9.9.3).
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `context_id` | string | Context identifier |
-| `sender_did` | string | The sending member's identifier |
-| `event_count` | u64 | Number of events in the sender's local event log |
-| `merkle_root` | bytes (32) | SHA-256 Merkle root of the sender's event log |
-| `epoch` | u64 | MLS epoch on the sender's device; in a Broadcast context, the authors group's (`05-contexts.md` §5.14.13) |
-| `timestamp` | u64 | Unix seconds when generated |
-| `signature` | bytes (64) | P-256 signature over the canonical hash of every field above |
-
-**Signature construction.** Domain separator `"SCP-CHECKPOINT-V1:"` (§9.18.2). The canonical hash is `SHA-256("SCP-CHECKPOINT-V1:" ‖ BE32(len(context_id)) ‖ context_id ‖ BE32(len(sender_did)) ‖ sender_did ‖ event_count ‖ merkle_root ‖ epoch_flag ‖ epoch ‖ timestamp)`, with every integer 8-byte big-endian, `merkle_root` carried raw as a fixed-length field, and `epoch_flag` one byte, `0x01` followed by the epoch when present and `0x00` alone when null. `sender_did` sits in the preimage so a checkpoint cannot be misattributed.
-
-**Who signs it.** In an MLS context, including a broadcast context's authors group, a member verifies the checkpoint under the tree-key arm (`09-security-model.md` §9.7.1). Toward a broadcast subscriber, which holds no tree, the verifier uses the key the sender's key state lists `Current` in `#active`.
+**This type is gone and this heading records why.** Members exchange no consistency checkpoint (section 23.12). `09-security-model.md` §9.5.2 retires `InnerEnvelope` message type 0x04, and `25-test-vectors.md` §25.8 retires `EventType` tag 15.
 
 ### 23.16.2 CommitRangeRequest
 
@@ -440,20 +410,17 @@ The computed difference between two `ContextSnapshot` values, for the efficient 
 
 ### 23.16.6 EquivocationAlert
 
-Raised when a member verifies a proof of an operator's equivocation (§9.9.3, §23.7 step 4), and recordable in the event log.
+Raised when a member verifies a proof of misconduct by its running context (`09-security-model.md` §9.9.3). It is a local `ContextEvent` surfaced to the application layer, never a log entry (`09-security-model.md` §9.9.3, "Convergent-log requirement").
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `context_id` | string | Where the detector observed the equivocation |
+| `context_id` | string | The context whose chain the proof covers |
 | `detector_did` | string | The detecting member's identifier |
-| `divergent_did` | string | The identifier whose checkpoint diverges |
-| `divergent_event_count` | u64 | Event count at which the Merkle roots diverge |
-| `local_merkle_root` / `remote_merkle_root` | bytes (32) | The two roots at that count |
-| `evidence` | `EquivocationEvidence` or null | The two conflicting checkpoints, where the detector holds them |
+| `position` | u64 | The chain position both records name |
+| `evidence` | bytes | The `evidence` bytes of `09-security-model.md` §9.9.3 step 1, tag 0x01 for an equivocation or 0x02 for a drop |
+| `operators` | array of string | The identifiers of the operators the evidence names (§9.9.3, "Who the evidence names") |
 | `detected_at` | u64 | Unix seconds when the alert was raised |
 | `local_epoch` | u64 or null | MLS epoch on the detector's device |
-
-`EquivocationEvidence` carries the detector's `ConsistencyCheckpoint`, the divergent member's, and the event count at divergence.
 
 ### 23.16.7 ResetRequest
 

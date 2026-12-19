@@ -500,13 +500,13 @@ p = 8
 
 A pruned log that holds the p = 7 compact range and the entry for leaf `"H"` gives root(8), the root the unpruned eight-leaf log gives, and the entry for `"H"` carries `prev_hash` = the p = 7 `last_leaf_hash`.
 
-Note: The vectors above use abstract `data` leaves to pin the RFC 6962 tree construction itself (leaf/interior domain prefixes, unbalanced promotion). The typed-leaf and checkpoint vectors below pin the *typed* leaf preimage and the checkpoint root.
+Note: The vectors above use abstract `data` leaves to pin the RFC 6962 tree construction itself (leaf/interior domain prefixes, unbalanced promotion). The typed-leaf vector below pins the *typed* leaf preimage.
 
 ### Vector 32: Typed-Leaf KAT (closed `EventType` taxonomy)
 
 Each leaf is `SHA-256(0x00 || rmp_serde(Event))` over a canonical `scp_event_log::Event` whose `event_type` is one of the closed `EventType` taxonomy (ADR-011 AC1 + typed-event unification Amendment + the cross-context-saga event model — Amendment §6 added `CrossContextOutletInvoked` (tag 76) and spec §6.2.4 added `CrossContextDivergenceMarker` (tag 77); the ADR-031 amendment of 2026-10-12 (`phase-6.md`) added the `ModifyPseudonymRotationPolicy` action that `PseudonymRotationPolicyModified` (tag 78) records). The events are signed with the §25.2 reference P-256 key under RFC 6979, so the full-event MessagePack bytes — and therefore the leaf hashes — are reproducible across runs and implementations. Structured payloads are encoded with positional `rmp_serde::to_vec` of the per-variant payload struct (`scp_event_log::payload`); the two opaque payloads carry the documented `key=value;…` bytes shown.
 
-**`EventType` tags.** This table is the complete closed `EventType` taxonomy and fixes the `event_type_tag` that the signed value below carries for each variant. The tags are protocol constants and never change. Tag 59 is retired: it belonged to `PseudonymAnnounced`, which is not a durable event, and no event carries it. Row 18 names `KeyEpochAdvance`, which the code carries today: no key epoch advance is a log record (ADR-066 decisions 36 and 37), so SCP-349 removes the variant from the code and retires tag 18 in this row together, as tag 59 was retired. Row 38 names `CeilingModificationPending`, the name the code carries today: ADR-066 decision 21 renames that variant `GovernanceProposalRecorded`, keeping tag 38, and SCP-335 renames it in the code and in this row together. ADR-066 decision 24 adds `Checkpoint` at tag 79, the leaf a checkpoint Commit carries, and SCP-337 adds the variant to the code and its row to this table together.
+**`EventType` tags.** This table is the complete closed `EventType` taxonomy and fixes the `event_type_tag` that the signed value below carries for each variant. The tags are protocol constants and never change. Tag 59 is retired: it belonged to `PseudonymAnnounced`, which is not a durable event, and no event carries it. Row 18 names `KeyEpochAdvance`, which the code carries today: no key epoch advance is a log record (ADR-066 decisions 36 and 37), so SCP-349 removes the variant from the code and retires tag 18 in this row together, as tag 59 was retired. Row 38 names `CeilingModificationPending`, the name the code carries today: ADR-066 decision 21 renames that variant `GovernanceProposalRecorded`, keeping tag 38, and SCP-335 renames it in the code and in this row together. ADR-066 decision 24 adds `Checkpoint` at tag 79, the leaf a checkpoint Commit carries, and SCP-337 adds the variant to the code. Row 79 names `Checkpoint`, which ADR-066 decision 24 added; the code carries no such variant until SCP-337 adds it. Tag 15 is retired: it belonged to `ConsistencyCheckpoint`, which members no longer exchange (`23-sync-and-offline-strategy.md` §23.16.1). Row 80 names `KeyPositionRecorded`, the leaf a key-position Commit derives for each identity it advances (`09-security-model.md` §9.7.1); the code carries no such variant until SCP-315 adds it. A new `EventType` variant takes the lowest tag above every tag ever allocated, and no tag is reused, a retired tag included.
 
 | Tag | `EventType` variant |
 |-----|---------------------|
@@ -525,7 +525,7 @@ Each leaf is `SHA-256(0x00 || rmp_serde(Event))` over a canonical `scp_event_log
 | 12 | `OutletVerified` |
 | 13 | `OutletInterfaceEstablished` |
 | 14 | `GovernanceAction` |
-| 15 | `ConsistencyCheckpoint` |
+| 15 | retired |
 | 16 | `AbsenceProofRequested` |
 | 17 | `MemberBlocked` |
 | 18 | `KeyEpochAdvance` |
@@ -589,6 +589,8 @@ Each leaf is `SHA-256(0x00 || rmp_serde(Event))` over a canonical `scp_event_log
 | 76 | `CrossContextOutletInvoked` |
 | 77 | `CrossContextDivergenceMarker` |
 | 78 | `PseudonymRotationPolicyModified` |
+| 79 | `Checkpoint` |
+| 80 | `KeyPositionRecorded` |
 
 **MessagePack layout of a signed `Event`.** The seven fields serialize positionally, so an implementer reproduces the bytes without reading Rust: a 7-element array holding the `EventType` variant **name** as a string, the actor DID as a string, the timestamp as an unsigned integer, the sequence as an unsigned integer, the one-element `EventPayload` array holding the payload as a MessagePack binary, the 32-byte `prev_hash` as a 32-element array of unsigned integers, and the 64-byte signature as a MessagePack binary. The signed value is `SHA-256("SCP-EVENT-V1:" || BE16(event_type_tag) || BE32(len(actor_did)) || actor_did || BE64(timestamp) || BE64(sequence) || BE32(len(payload)) || payload || prev_hash)`. This layout and this signed value are the V1 form the code carries today. ADR-066 decision 23 adds `signing_key_id` and `key_state_head` to `Event` and moves its signature to the `"SCP-EVENT-V2:"` preimage of `09-security-model.md` §9.5.2, and SCP-336 changes the code and this vector together.
 
@@ -654,17 +656,11 @@ RFC 6962 tree::root over the 9 leaves:
 
 **Only an RFC 6979 signer reproduces these leaves.** Each leaf hashes the event's signature bytes, so the leaf hash inherits the RFC 6979 determinism of the signature. A hardware signer or a platform signer (§9.5) produces a different signature for the same canonical hash and therefore a different leaf and a different root, which is correct behavior and not a conformance failure. A conformance check for such a signer verifies each event's signature against the signer's public key and compares the root only against a tree it built from its own events.
 
-### Vector 33: Checkpoint Root KAT (§23.16.1)
+Regenerate the vector with `python3.12 scripts/gen-test-vectors-p256.py` (§25.1). `crates/scp-event-log/tests/test_vectors.rs` asserts every leaf and the root.
 
-A `ConsistencyCheckpoint` generated over the Vector 32 log MUST carry `merkle_root == tree::root` (the RFC 6962 root above), NOT a hash-chain head. The checkpoint canonical hash is `SHA-256("SCP-CHECKPOINT-V1:" || len(context_id) || context_id || len(sender_did) || sender_did || event_count_BE || merkle_root || epoch_tag || timestamp_BE)` where `epoch_tag = 0x01 || epoch_BE` for `Some(epoch)` (§23.16.1); the checkpoint signature is the actor's P-256 signature over that canonical hash. The canonical hash and signature depend on the checkpoint `timestamp` (wall clock) and so are not pinned here; the pinned, timestamp-independent invariant is:
+### Vector 33: Checkpoint Root KAT — deleted 2026-12-19
 
-```
-checkpoint.merkle_root == tree::root (Vector 32)
-  = 0xd161de08f68888a0b13e7fb03e8bbc25758701ab247beb7b6bc2232c87971500
-checkpoint.event_count == 9
-```
-
-Regenerate both vectors with `python3.12 scripts/gen-test-vectors-p256.py` (§25.1). `crates/scp-event-log/tests/test_vectors.rs` asserts every leaf, the root, and the checkpoint invariant.
+**This vector is gone and this heading records why.** It pinned the `ConsistencyCheckpoint` root and the `SCP-CHECKPOINT-V1:` hash layout (`23-sync-and-offline-strategy.md` §23.16.1), and members no longer exchange consistency checkpoints. Vector 32 still pins the root it reused. The number 33 is not reused.
 
 ### Vector 35: `DataProvenance` -> `provenance_hash` KAT (§24.3.3)
 

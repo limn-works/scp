@@ -2337,8 +2337,6 @@ The context's commit-ordered event log is the authors group's (§5.14.13), and e
 
 A subscriber's registration and departure are not log records: each author keeps its own subscriber registry (§5.14.3). `WriteAccessRevoked`, `ReadAccessRevoked`, `ReadAccessRestored`, and `ContentKeysRotated` are local `ContextEvent`s that a member surfaces when it applies the `GovernanceActionExecuted` leaf, never leaves. Content is no event-log leaf: a running context appends each `BroadcastEnvelope` to its chain as an application message (§5.16.2 item 2), and no Commit orders it. No key epoch advance is a log record (ADR-066 decisions 36 and 37): a rotation that a governance Commit causes is recorded by that Commit's `GovernanceActionExecuted` leaf, and a block's rotation is the `BroadcastEpochAdvance` application message (§5.14.8), outside the log and the snapshot. The `KeyEpochAdvance` event type is removed and its tag 18 retired.
 
-`ConsistencyCheckpoint.epoch` is a `u64`; in a broadcast context it is the authors group's MLS epoch.
-
 ### 5.14.11 Discovery
 
 Broadcast contexts are discoverable through four mechanisms:
@@ -2975,7 +2973,7 @@ k      = HKDF(salt = salt, ikm = join_key, info = label, 32)
 sealed = salt ‖ AES-256-GCM(k, nonce = 0^96, aad = genesis_hash, plaintext)
 ```
 
-`label` is `SCP-CONTEXT-HEAD-SEAL-V1` for a head record, `SCP-CONTEXT-RESUBMIT-SEAL-V1` for a resubmission, `SCP-CONTEXT-EVIDENCE-SEAL-V1` for a context misconduct attestation (`09-security-model.md` §9.9.3 step 1), `SCP-CONTEXT-FOUNDING-SEAL-V1` for a founding confirmation ("Founding confirmation"), and `SCP-CONTEXT-CLOSE-SEAL-V1` for a close notice ("Close notice"). Members post sealed records at `head_route = SHA-256("SCP-CONTEXT-HEADS-V1:" ‖ join_key ‖ genesis_hash)` on nodes other than their running context's host node: on the node of every non-void entry of the node list (`09-security-model.md` §9.6.3) other than the node that its context's address record names (§5.16.5, "Address record"). A reader subscribes to `head_route` on those nodes, and queries each of them for `head_route` on every reconnect.
+`label` is `SCP-CONTEXT-HEAD-SEAL-V1` for a head record, `SCP-CONTEXT-DIVERGENCE-SEAL-V1` for a divergence post ("Divergence post"), `SCP-CONTEXT-RESUBMIT-SEAL-V1` for a resubmission, `SCP-CONTEXT-EVIDENCE-SEAL-V1` for a context misconduct attestation (`09-security-model.md` §9.9.3 step 1), `SCP-CONTEXT-FOUNDING-SEAL-V1` for a founding confirmation ("Founding confirmation"), and `SCP-CONTEXT-CLOSE-SEAL-V1` for a close notice ("Close notice"). Members post sealed records at `head_route = SHA-256("SCP-CONTEXT-HEADS-V1:" ‖ join_key ‖ genesis_hash)` on nodes other than their running context's host node: on the node of every non-void entry of the node list (`09-security-model.md` §9.6.3) other than the node that its context's address record names (§5.16.5, "Address record"). A reader subscribes to `head_route` on those nodes, and on every reconnect queries each of them for `head_route`, paging by `after_blob` from the cursor it kept for that node until that node returns no further blob or has returned `HEAD_ROUTE_PAGE_LIMIT` blobs in this reconnect (`09-security-model.md` §9.10.12, §9.18.11).
 
 **Records larger than one blob.** A record whose sealed form exceeds one node blob (`Max blob size`, 262,144 bytes, `09-security-model.md` §9.18.11) travels as a first blob and chunks. Two kinds of record can. Each kind names `A`, the part of the record a reader authenticates before it fetches any chunk, the check it runs on `A`, and its own bound on the record's length:
 
@@ -2996,7 +2994,7 @@ It posts each `s_i` at `chunk_route_i` on the nodes it posts the record to, with
 
 This carrier admits a record of at most its kind's bound, with an `A` of at most `MAX_RECORD_HEAD_BYTES`. A context whose invitation bundle for a joiner exceeds `MAX_BUNDLE_CHUNKS × MAX_RECORD_CHUNK_BYTES`, or whose bundle's `A` exceeds `MAX_RECORD_HEAD_BYTES`, can admit no member. Founding evidence that exceeds `MAX_EVIDENCE_CHUNKS × MAX_RECORD_CHUNK_BYTES` cannot be posted. No rule yet bounds either record below these limits (`00-open-questions.md`, "Bound and pruning of UCAN revocations and membership").
 
-**Heads.** A member client binds its head and sequence into every submission (§5.16.5). It also publishes a head record after every reconnect and periodically, as its context's sync policy sets:
+**Heads.** A member client binds its head and sequence into every submission (§5.16.5). It also publishes a head record after every reconnect, and every `HEAD_RECORD_INTERVAL_SECS` (600 s, `09-security-model.md` §9.18.11) while it runs, whether or not its context link is up, each with a `blob_ttl` of `HEAD_RECORD_BLOB_TTL_SECS` (1,200 s):
 
 ```text
 head_digest = SHA-256("SCP-CONTEXT-HEAD-V1:" ‖ genesis_hash ‖ BE64(position) ‖ entry_digest
@@ -3004,7 +3002,17 @@ head_digest = SHA-256("SCP-CONTEXT-HEAD-V1:" ‖ genesis_hash ‖ BE64(position)
 head_record = BE64(position) ‖ entry_digest ‖ BE64(last_sent_sequence) ‖ member ‖ BE32(leaf_index) ‖ key_state_head ‖ signature (64)
 ```
 
+A member appends to its head record `BE32(len(e)) ‖ e`, where `e` is its `chain_entry` at the head record's position with its full `record_sig` set. A reader rejects a head record whose `e` names another position or another `entry_digest`, and one whose `e` fails the trigger of "Divergence post". When `e` passes that trigger and fails the count "Re-founding" states, the reader counts no proof from it and raises the alert of `09-security-model.md` §9.9.2.
+
 Its member's `#active` key signs `head_digest`, and a reader verifies it as log-anchored evidence. A reader uses a head record only when its signer was a member at its named position.
+
+**Divergence post.** A member client holds another chain's entry at position p when a verified head record ("Heads") or a divergence post that passes the checks below carries a `chain_entry` at p whose `entry_digest` differs from that of the client's own verified entry at p. The client then posts, at a position where no post of its own is still stored (a post lives `MAX_BLOB_TTL`, `09-security-model.md` §9.10.2),
+
+```text
+divergence_post = BE32(len(e)) ‖ e
+```
+
+where `e` is its own `chain_entry` at p with its full `record_sig` set. It posts it at its head route as `0x00 ‖ R` ("Records larger than one blob"), sealed under its join-time key with label `SCP-CONTEXT-DIVERGENCE-SEAL-V1`, with a `blob_ttl` of `MAX_BLOB_TTL` (`09-security-model.md` §9.10.2). When the other entry's `previous_hash` also differs from the `entry_digest` of its own verified entry at p − 1, and it holds that entry, it also posts that entry in the same form. The members of the two chains therefore walk down one position per post to the lowest position both sides hold. A reader of a divergence post checks, in this order, that the post's genesis hash is its context's, that it holds its own verified entry at the post's position, that the post's `entry_digest` differs from its own at that position, and that the post's entry passes the trigger: at least `operator_threshold` of its record signatures name as `operator` distinct identities that its own chain names as operators in an operator set in force at or below that position (§5.16.4), which it checks before it resolves any signer's key-event log, and each such signature verifies under a host key `Current` in a host role at its named `key_state_head` (`09-security-model.md` §9.9.3), with no check of which of that operator's assignments names the host key. It discards a post that fails any check. The reader counts both its own entry and the posted entry under the assignments its own chain puts in force at that position ("Re-founding"). Two entries at one position that pass that count are an equivocation proof (`09-security-model.md` §9.9.3), and the evidence it builds carries the first such pair it holds. A posted entry that passes the trigger and fails the count raises the alert of `09-security-model.md` §9.9.2, and the walk continues below it.
 
 **Founding confirmation.** A genesis operator whose §5.16.6 check 9 passes posts, sealed under its join-time key with label `SCP-CONTEXT-FOUNDING-SEAL-V1` at its head route,
 
