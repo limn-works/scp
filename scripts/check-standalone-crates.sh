@@ -109,17 +109,19 @@ for manifest in ${roots[@]+"${roots[@]}"}; do
     continue
   fi
 
+  # `--color never`: CI sets CARGO_TERM_COLOR=always, which wraps the ` (*)` marker
+  # below in escape codes.
   if ! members="$(cargo tree --target all --manifest-path "$manifest" --workspace \
-    -e no-dev --depth 0 --prefix none --format '{p}')" ||
+    --color never -e no-dev --depth 0 --prefix none --format '{p}')" ||
     ! tree="$(cargo tree --target all --manifest-path "$manifest" --workspace \
-      -e features,no-dev --prefix none --format '{p}|{f}')"; then
+      --color never -e features,no-dev --prefix none --format '{p}|{f}')"; then
     fail "$rel: cargo tree failed, so its resolved graph is unknown"
     continue
   fi
   offenders=()
   while IFS= read -r line; do
     # cargo tree marks a package it has already printed with a trailing ` (*)`.
-    line="${line% (\*)}"
+    line="${line%" (*)"}"
     package="${line%%|*}"
     features="${line#*|}"
     [[ $package == *" (/"* ]] || continue

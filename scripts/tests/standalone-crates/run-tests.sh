@@ -29,8 +29,9 @@
 #   deniedfeature   the PERMITTED_ALLOWLIST rule
 #   novelfeature    the same rule, on a name no denylist holds
 #   targettesting   `--target all` on the features cargo tree
-#   repeated        stripping the ` (*)` cargo tree appends to a repeated package
-#                   (this case expects exit 0)
+#   repeated        stripping the ` (*)` cargo tree appends to a repeated package,
+#                   and `--color never` on the features cargo tree (this case
+#                   expects exit 0)
 #   devtesting      `no-dev` (this case expects exit 0)
 #   badlock         copying the tree's Cargo.lock into the root
 #   nolock          the refusal when the tree has no Cargo.lock
@@ -42,6 +43,9 @@ GATE="$REPO_ROOT/scripts/check-standalone-crates.sh"
 WORK="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$WORK"' EXIT
 export CARGO_TARGET_DIR="$WORK/target"
+# As the CI workflow sets it; cargo then colors the output the gate parses unless the
+# gate turns color off.
+export CARGO_TERM_COLOR=always
 
 passed=0
 failed=0
