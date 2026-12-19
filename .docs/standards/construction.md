@@ -239,6 +239,7 @@ Fold `HostSiteOptions` into `HostSiteConfig`:
 ```
 HostSiteConfig {
     reach: Reach,        // required
+    pool: ConnectionPool, // required: every SQLCipher store of the site opens under it (spec §17.6, Connections at Process Exit)
     tls: TlsMode,        // folds the `plaintext` bool (M1); the same enum as NodeConfig.tls
     dht: DhtMode,        // M2
     site_dir, port, storage_path, …
