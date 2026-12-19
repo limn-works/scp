@@ -130,6 +130,7 @@
 #      `scripts/tests/agent-verdict-criterion/run-tests.sh` in `agent-verdict-criterion`;
 #      `scripts/tests/examples-compile/run-tests.sh` in `rust-clippy`;
 #      `scripts/tests/deleted-primitives/run-tests.sh` in `deleted-primitives`;
+#      `scripts/tests/standalone-crates/run-tests.sh` in `standalone-crates`;
 #      `scripts/tests/ci-gate/run-tests.sh` in `ci-workflow-selftest-docs` and
 #      `ci-workflow-selftest`; and `scripts/tests/signing-guard/run-tests.sh` in
 #      `ci-workflow-selftest`. The
@@ -199,10 +200,10 @@
 #      line item 8 describes for an edited GATES_NOT_RUN entry.
 #  10. `scripts/check-standalone-crates.sh`, which GATES_NOT_RUN below lists and which the
 #      `standalone-crates` job runs after `scripts/tests/standalone-crates/run-tests.sh`.
-#      It runs `cargo check --workspace --all-targets` and `cargo tree` over every crate
-#      under `templates/` and `scaffolds/` that declares its own `[workspace]`, crates no
-#      `-p` compile above reaches, so no run starts it, and a branch that edits it gets
-#      the line item 8 describes for an edited GATES_NOT_RUN entry.
+#      It runs `cargo clippy -- -D warnings`, `cargo test` and `cargo tree` over every
+#      standalone Cargo workspace under `templates/` and `scaffolds/`, crates no `-p`
+#      compile above reaches, so no run starts it, and a branch that edits it gets the
+#      line item 8 describes for an edited GATES_NOT_RUN entry.
 #
 # USAGE
 #   bash scripts/fix-round-check.sh [crate ...]
@@ -535,7 +536,8 @@ UNRUN_LANES=(
     "bindings/python/|ruff and pytest, which the python-lint and python-test jobs of .github/workflows/ci.yml run"
     "bindings/typescript/|biome, tsc and bun test, which the typescript-check job of .github/workflows/ci.yml runs"
     "bindings/typescript-wasm/|the wasm build and its lint, which the typescript-wasm-check job of .github/workflows/ci.yml runs"
-    "scaffolds/|the scaffold build, check and lint, which the scaffold-typescript-web-check job of .github/workflows/ci.yml runs, and the cargo check of every standalone Rust crate under scaffolds/ and templates/, which the standalone-crates job runs"
+    "scaffolds/|the scaffold build, check and lint, which the scaffold-typescript-web-check job of .github/workflows/ci.yml runs, and the clippy, tests and feature check of every standalone Rust crate under scaffolds/, which scripts/check-standalone-crates.sh in the standalone-crates job runs"
+    "templates/|the clippy, tests and feature check of every standalone Rust crate under templates/, which scripts/check-standalone-crates.sh in the standalone-crates job of .github/workflows/ci.yml runs"
     "bindings/kotlin/|ktlint, detekt and the Gradle test task, which the kotlin-lint and kotlin-test jobs of .github/workflows/ci.yml run"
     "bindings/swift/|SwiftLint, SwiftFormat and swift build, which the swift-lint and swift-build-test jobs of .github/workflows/ci.yml run, and scripts/tests/xcframework-cwd/run-tests.sh, which the toolchain-wiring-cases job runs against bindings/swift/build-xcframework.sh and scripts/generate-uniffi-kotlin.sh"
     "fuzz/|cargo check inside fuzz/ on the nightly fuzz/rust-toolchain.toml names, which the fuzz-build job of .github/workflows/ci.yml runs"
@@ -1023,9 +1025,9 @@ GATES_NOT_RUN=(
     # rust-test-napi-production and rust-build-uniffi-production jobs of
     # .github/workflows/ci.yml run it on the builds they already compile.
     scripts/check-build-script-rerun.py
-    # Runs `cargo check --all-targets` over every standalone crate under templates/ and
-    # scaffolds/, each a separate workspace whose dependency graph reaches scp-node, so it
-    # compiles, which the criterion above GATES excludes. The standalone-crates job of
+    # Runs `cargo clippy` and `cargo test` over every standalone crate under templates/
+    # and scaffolds/, each a separate workspace whose dependency graph reaches scp-node, so
+    # it compiles, which the criterion above GATES excludes. The standalone-crates job of
     # .github/workflows/ci.yml runs it with its fixture suite.
     scripts/check-standalone-crates.sh
 )

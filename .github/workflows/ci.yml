@@ -437,17 +437,20 @@ jobs:
               # Nextest reads its `default-filter` out of this file, which decides
               # which tests every `cargo nextest run` in rust-test runs.
               - '.config/nextest.toml'
-              # Job `standalone-crates` checks every crate under templates/ and
-              # scaffolds/ that declares its own `[workspace]`, which no other cargo
-              # command in this file reaches. These globs match the files cargo reads
-              # there, so a crate added later reaches the job, and an edit to a
-              # Python, TypeScript, Swift or Kotlin scaffold does not.
-              - 'templates/**/Cargo.toml'
-              - 'templates/**/*.rs'
-              - 'scaffolds/**/Cargo.toml'
-              - 'scaffolds/**/*.rs'
+              # Job `standalone-crates` lints, tests and feature-checks every
+              # standalone Cargo workspace under templates/ and scaffolds/, which no
+              # other cargo command in this file reaches. These entries cover every
+              # file that job reads: the two directories whole, because the gate
+              # discovers crates there and a crate reads files beside its sources
+              # (`include_str!`, build scripts, test fixtures, a README its doc
+              # tests compile); the gate and its fixture suite; and
+              # check-shipped-feature-graph.sh, whose permitted crate and feature
+              # sets the gate holds each crate to.
+              - 'templates/**'
+              - 'scaffolds/**'
               - 'scripts/check-standalone-crates.sh'
               - 'scripts/tests/standalone-crates/**'
+              - 'scripts/check-shipped-feature-graph.sh'
               # The `docker-image` job builds from these three and is guarded by this
               # filter, so a change to any of them has to reach it. The Dockerfile copies
               # the fetch step's script in and runs it before compiling offline.

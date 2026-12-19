@@ -154,6 +154,12 @@
 #   scripts/check-shipped-feature-graph.sh --print-wheel-entries
 #       # write one `<maturin project file><TAB><ARTIFACTS entry>` line per
 #       # MATURIN_PROJECT_FILES entry, and run no check
+#   scripts/check-shipped-feature-graph.sh --print-permitted-features
+#       # write PERMITTED_ALLOWLIST, one `crate/feature` per line, and run no check
+#   scripts/check-shipped-feature-graph.sh --print-permitted-crates
+#       # write PERMITTED_CRATES, one crate per line, and run no check
+#       # (`scripts/check-standalone-crates.sh` holds the standalone crates under
+#       # templates/ and scaffolds/ to these two sets)
 #
 set -euo pipefail
 
@@ -1551,6 +1557,37 @@ assert_every_cargo_tree_resolves_every_target() {
     return
   fi
   echo "   ok   — every cargo tree invocation under scripts/ resolves every target triple"
+}
+
+# assert_permitted_print_modes_emit_the_lists
+#   CRITERION: `--print-permitted-features` writes PERMITTED_ALLOWLIST and
+#   `--print-permitted-crates` writes PERMITTED_CRATES, each exactly as this gate
+#   holds it and with no other line, and each exits non-zero, writing nothing to
+#   stdout, when its list is empty. `scripts/check-standalone-crates.sh` reads the
+#   two lists through these modes, so a standalone crate is held to the sets a
+#   shipped artifact is held to.
+assert_permitted_print_modes_emit_the_lists() {
+  echo ">> fixture: --print-permitted-features and --print-permitted-crates write the lists this gate holds"
+  local self printed rc plant_dir copy mode list
+  self="$GATE_SELF"
+  for mode in features crates; do
+    if [[ $mode == features ]]; then list="$PERMITTED_ALLOWLIST"; else list="$PERMITTED_CRATES"; fi
+    printed="$(bash "$self" --print-permitted-$mode)"; rc=$?
+    expect "(print-permitted) --print-permitted-$mode exits 0" "PASS" "$rc"
+    same_string "$printed" "$list"; rc=$?
+    expect "(print-permitted) --print-permitted-$mode writes its list and no other line" "PASS" "$rc"
+  done
+  plant_dir="$(mktemp -d)"
+  copy="$plant_dir/${self##*/}"
+  sed '$d' "$self" > "$copy"
+  printf '%s\n' 'PERMITTED_ALLOWLIST=""' 'PERMITTED_CRATES=""' 'main "$@"' >> "$copy"
+  for mode in features crates; do
+    printed="$(bash "$copy" --print-permitted-$mode 2>/dev/null)"; rc=$?
+    expect "(print-permitted) a copy whose list is empty FAILS --print-permitted-$mode" "FAIL" "$rc"
+    same_string "$printed" ""; rc=$?
+    expect "(print-permitted) that copy writes nothing to stdout for --print-permitted-$mode" "PASS" "$rc"
+  done
+  rm -rf "$plant_dir"
 }
 
 # assert_print_modes_emit_what_this_gate_holds
@@ -2957,6 +2994,7 @@ TREE
   assert_every_cargo_tree_resolves_every_target
 
   assert_print_modes_emit_what_this_gate_holds
+  assert_permitted_print_modes_emit_the_lists
 
   assert_allowlist_has_no_nullifier
 
@@ -3035,6 +3073,16 @@ main() {
         exit 1
       fi
       printf '%s\n' "${ARTIFACTS[@]}"
+      exit 0
+      ;;
+    --print-permitted-features | --print-permitted-crates)
+      local permitted="$PERMITTED_ALLOWLIST"
+      [[ $1 == --print-permitted-crates ]] && permitted="$PERMITTED_CRATES"
+      if ! resolution_is_nonempty "$permitted"; then
+        echo "$1: the list is empty" >&2
+        exit 1
+      fi
+      printf '%s\n' "$permitted"
       exit 0
       ;;
     --print-wheel-entries)
