@@ -683,6 +683,21 @@ pub const CTX_2141: &str = "SCP-CTX-2141";
 ///
 /// Maps from `ContextError::ProposalIdMismatch`.
 pub const CTX_2142: &str = "SCP-CTX-2142";
+/// Signer grant refused by the ceiling.
+///
+/// An `AddSigner`, or the creation of a `Threshold` context, was refused
+/// because the context's ceiling in effect does not contain
+/// `governance:vote` (ADR-031 §6 amendment).
+///
+/// Maps from `ContextError::CeilingExcludesSignerCapability`.
+pub const CTX_2143: &str = "SCP-CTX-2143";
+/// Signer action outside a `Threshold` context.
+///
+/// An `AddSigner` or `RemoveSigner` was refused because the context's
+/// governance model is not `Threshold` (ADR-031 §6 amendment).
+///
+/// Maps from `ContextError::SignerActionRequiresThreshold`.
+pub const CTX_2144: &str = "SCP-CTX-2144";
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.

@@ -1546,6 +1546,8 @@ pub const fn delivery_reached_verdict(error: &ContextError) -> bool {
         | ContextError::IntegrationFailed(_)
         | ContextError::GovernanceFailed(_)
         | ContextError::ProposalIdMismatch { .. }
+        | ContextError::CeilingExcludesSignerCapability
+        | ContextError::SignerActionRequiresThreshold
         | ContextError::CreationFailed(_)
         | ContextError::VersionIncompatible { .. }
         | ContextError::SnapshotFloorRegression { .. }
