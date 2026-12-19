@@ -3,6 +3,7 @@ name: inquisitor
 description: "Use this agent to interrogate whether the decision behind a change is sound and whether its premise still holds, challenging sunk-cost arguments, patterns copied from existing code, expired assumptions, and drift across slices. Invoke it when a change establishes or perpetuates a design decision, and on every design or architecture artifact."
 color: magenta
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

@@ -3,6 +3,7 @@ name: architect
 description: "Use this agent to decide crate and module boundaries, protocol definitions, and dependency edges before implementation starts. Invoke it when a change creates a crate or module, adds a dependency edge, or needs a protocol that no ADR yet governs."
 color: blue
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

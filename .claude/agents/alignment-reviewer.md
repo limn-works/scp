@@ -3,6 +3,7 @@ name: alignment-reviewer
 description: "Use this agent to check that a change does what its spec section, ADR, or PRD story asks for and serves the product direction recorded in `.docs/`. Invoke it when a change implements a story or spec section, or when a change alters scope."
 color: cyan
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

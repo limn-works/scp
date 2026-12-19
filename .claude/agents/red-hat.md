@@ -3,6 +3,7 @@ name: red-hat
 description: "Use this agent to build concrete exploitation chains against a change, each running from an unprivileged starting position to an attacker's objective. Invoke it when you need to know what an attacker would do with a security-sensitive change."
 color: red
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

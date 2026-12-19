@@ -3,6 +3,7 @@ name: chronicler
 description: "Use this agent to record decisions, corrections, and implementation learnings in `.docs/`, in auto-memory, and in `AGENTS.md`. Invoke it when a decision, a correction, or an artifact change needs recording, or when the human issues a new permanent instruction."
 color: yellow
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

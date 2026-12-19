@@ -3,6 +3,7 @@ name: lint-diagnostics
 description: "Use this agent to run builds and linters and report every compiler and linter diagnostic with its exact text, file, and line. Invoke it when the output of a build or lint run would crowd the requesting agent's context, or when an independent gate run is requested."
 color: blue
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

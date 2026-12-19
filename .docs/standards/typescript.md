@@ -173,14 +173,4 @@ cd crates/scp-ffi/napi && napi build --release
 
 ## CI Matrix
 
-| Job | Runs on | Runtime | Trigger |
-|-----|---------|---------|---------|
-| tsc | ubuntu-latest | Bun | Every PR |
-| biome | ubuntu-latest | Bun | Every PR |
-| npm audit | ubuntu-latest | Bun | Every PR |
-| test (Bun) | ubuntu-latest, macos-latest | Bun latest | Every PR |
-| test (Node) | ubuntu-latest | Node 22 LTS | Every PR |
-| build-esm | ubuntu-latest | Bun | Every PR |
-| build-napi | ubuntu-latest, macos-latest, windows-latest | napi-rs | Every PR |
-| conformance | ubuntu-latest | Bun | Every PR |
-| publish (npm) | ubuntu-latest | Bun | Tagged release |
+`.github/workflows/ci.yml` and `.github/workflows/build-matrix.yml` are the record of which jobs run for this SDK, on which runners, and on which trigger. Read the workflow before you state that a check exists: this file lists no jobs, so that no table here can name a job the workflows do not contain.

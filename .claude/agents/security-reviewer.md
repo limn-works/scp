@@ -3,6 +3,7 @@ name: security-reviewer
 description: "Use this agent to audit a change for injection, authorization gaps, secret exposure, and information leakage along every untrusted input the change admits. Invoke it when a change touches authentication, UCAN or DID handling, untrusted-input parsing, secrets, or error responses."
 color: blue
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

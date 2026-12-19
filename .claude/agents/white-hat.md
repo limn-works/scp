@@ -3,6 +3,7 @@ name: white-hat
 description: "Use this agent to design and assess defenses: security invariants, the mechanism that enforces each one, defense in depth, and fail-closed behavior. Invoke it when a change adds a defensive control, hardens an implementation, or defines a security invariant."
 color: green
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

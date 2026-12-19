@@ -3,6 +3,7 @@ name: cryptographer
 description: "Use this agent to design and review cryptographic constructions (MLS, AEAD, HPKE, HKDF, signatures, Merkle proofs, UCAN, and DID methods) for soundness and for fidelity between the code and the document that defines each construction. Invoke it when a change touches a hash, signature, encryption, key-lifecycle, or proof construction."
 color: cyan
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

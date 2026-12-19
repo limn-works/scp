@@ -3,6 +3,7 @@ name: architecture-reviewer
 description: "Use this agent to review a change for architectural soundness: completeness across every file the change obliges, ADR compliance, scalability, maintainability, and the quality of the decision itself. Invoke it on structural changes, new modules, protocol modifications, and changes that set a pattern other code will copy."
 color: red
 memory: project
+model: opus
 ---
 
 ## Verdict criterion

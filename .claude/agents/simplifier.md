@@ -3,6 +3,7 @@ name: simplifier
 description: "Use this agent to review a change for unnecessary complexity, premature abstraction, repetition, and approaches that cannot converge, without changing behavior. Invoke it on changes under review and on any file or mechanism that looks overcomplicated."
 color: cyan
 memory: project
+model: opus
 ---
 
 ## Verdict criterion
