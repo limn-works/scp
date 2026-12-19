@@ -20,7 +20,7 @@ signature.
 
 A local `cargo deny check advisories` (cargo-deny 0.19.0, advisory database fetched that day)
 reported RUSTSEC-2026-0097 as `advisory-not-detected` while `Cargo.lock` resolved an affected
-rand release; the `Rust / deny` job, which runs `EmbarkStudios/cargo-deny-action`, reported
+rand release; the `Rust / deny` job, which then ran `EmbarkStudios/cargo-deny-action`, reported
 the same advisory as `error[unsound]` against the same lockfile. The cause of the difference
 is unknown. So before deleting an ignore entry, open its record under
 `~/.cargo/advisory-db/`, read the `patched` range, and delete only when one of these holds:
@@ -33,5 +33,6 @@ is unknown. So before deleting an ignore entry, open its record under
 Otherwise the entry stays, and its comment names the release that clears it.
 
 `fuzz/Cargo.lock` is a second lockfile that resolves the workspace crates through path
-dependencies, and no CI job runs `cargo deny` against it. Repeat every lock-only fix inside
-`fuzz/`.
+dependencies. Job `rust-deny-fuzz` in `.github/workflows/ci.yml` runs
+`cargo deny check advisories bans sources` against it, so a lock-only fix made only at the
+root leaves that job red. Repeat every lock-only fix inside `fuzz/`.

@@ -494,9 +494,9 @@ refused 1.144.0 only because `Cargo.lock` held `sha2 0.11.0-rc.5`, which mainlin
 Prove the result resolves with `cargo metadata --locked --all-features`.
 
 **Verifying.** Run the cargo-deny version CI runs, not whatever `cargo install` left on
-the machine. `EmbarkStudios/cargo-deny-action@v2` is a floating major tag, not a pin:
-upstream moves it to each new release, so look up in the action's repository which
-cargo-deny release the tag points at on the day you run. CI's verdict is the one that gates the merge,
+the machine. Jobs `rust-deny` and `rust-deny-fuzz` in `.github/workflows/ci.yml` install
+a pinned cargo-deny release through `taiki-e/install-action` (the `tool: cargo-deny@<version>`
+line), so install that version locally. CI's verdict is the one that gates the merge,
 so a local run only predicts CI when the binary matches. `.mise.toml` declares
 `"cargo:cargo-deny" = "latest"`, which pins nothing and drifts, so check the installed
 version rather than assuming the toolchain manifest supplied the one CI runs. Two
