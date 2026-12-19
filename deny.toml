@@ -167,6 +167,13 @@ deny = [
     ], reason = "P-256 arithmetic stays in scp-crypto" },
     { crate = "lru:<0.18.2", wrappers = ["mainline"], reason = "RUSTSEC-2026-0253 is ignored only for mainline's copy" },
     { crate = "rsa", wrappers = ["scp-transport"], reason = "RUSTSEC-2023-0071 is ignored for every rsa version; only scp-transport may depend on rsa" },
+    # Every SQLCipher connection opens through `scp-sqlite-pools`, whose pool
+    # fences it at process exit (persistence spec §17.6, Connections at Process
+    # Exit). No other workspace crate may depend on rusqlite, and only rusqlite
+    # and scp-platform (which reads SQLCipher's configuration functions, never
+    # an open) may depend on libsqlite3-sys.
+    { crate = "rusqlite", wrappers = ["scp-sqlite-pools"], reason = "every SQLCipher connection opens through scp-sqlite-pools, whose pool fences it at process exit (spec §17.6, Connections at Process Exit)" },
+    { crate = "libsqlite3-sys", wrappers = ["rusqlite", "scp-platform"], reason = "every SQLCipher connection opens through scp-sqlite-pools, whose pool fences it at process exit (spec §17.6, Connections at Process Exit)" },
 ]
 
 # ── Sources ─────────────────────────────────────────────────────────────────
