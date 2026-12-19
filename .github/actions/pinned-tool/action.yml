@@ -8,7 +8,7 @@ description: >-
 inputs:
   tool:
     description: >-
-      A key of install.py's PINS (bun, nasm, maturin, python3.10), BUNDLES (the CodeQL
+      A key of install.py's PINS (bun, nasm, maturin, python3.10, swiftformat, swiftlint), BUNDLES (the CodeQL
       bundles) or CRATES (cargo-fuzz, cargo-llvm-lines).
     required: true
 outputs:

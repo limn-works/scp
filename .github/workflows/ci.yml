@@ -5187,13 +5187,21 @@ jobs:
         working-directory: bindings/swift
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: Install SwiftLint and SwiftFormat
-        # HOMEBREW_NO_AUTO_UPDATE prevents brew from auto-upgrading
-        # formulae between CI runs, reducing version drift risk.
-        # Known-good versions: swiftlint 0.63.2, swiftformat 0.60.1.
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-        run: brew install swiftlint swiftformat
+      # The runner image and Homebrew carry the newest release of each tool, and
+      # a release that adds or widens a rule fails unchanged code, as swiftformat
+      # 0.64.8's `redundantThrows` did. pinned-tool installs the versions its install.py pins
+      # ahead of the image's copies on PATH; the version checks below fail the job
+      # if another copy runs.
+      - name: Install SwiftLint
+        uses: ./.github/actions/pinned-tool
+        with:
+          tool: swiftlint
+      - name: Install SwiftFormat
+        uses: ./.github/actions/pinned-tool
+        with:
+          tool: swiftformat
+      - run: test "$(swiftlint version)" = 0.65.1
+      - run: test "$(swiftformat --version)" = 0.64.8
       - run: swiftlint lint --strict
       - run: swiftformat --lint Sources/ Tests/
 
