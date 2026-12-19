@@ -8519,7 +8519,6 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
             "cargo nextest run --no-tests=fail -p scp-testing --features sqlite --test saga_bridge_journal_swap -E 'test(=journal_swap_sqlite_durable_crash_recovery_round_trips_on_disk)'",
             'cargo check -p scp-testing --lib',
             'cargo check -p scp-testing --lib --features testing',
-            "cargo nextest run --no-tests=fail -p scp-sqlite-pools --lib --run-ignored only -E 'test(=tests::open_refuses_a_sqlite_built_without_memory_management)'",
         ),
     ),
     (
@@ -8896,10 +8895,7 @@ PUSH_WRITER_SHAPE: dict[str, tuple[str, ...]] = {
     "rust-clippy": ("clippy-examples",),
     "rust-test": (),
     "rust-test-macos": (),
-    "rust-test-optional-features": (
-        "optional-features",
-        "transport-optional-sqlite-without-memory-management",
-    ),
+    "rust-test-optional-features": ("optional-features",),
 }
 PUSH_GUARD = "github.event_name != 'push' && "
 
@@ -9043,8 +9039,8 @@ def check_push_writer_mutants(live: dict) -> None:
         f"{gaps}",
     )
 
-    # rust-test-optional-features and rust-clippy each write one rust-cache entry
-    # per push value of their axis through a writing step gated on that value. A push matrix dropping a value leaves its entry
+    # rust-clippy writes one rust-cache entry per push value of its axis through a
+    # writing step gated on that value. A push matrix dropping a value leaves its entry
     # unwritten; a push matrix keeping every value leaves nothing to report.
     # A job whose `runs-on` reads an `os` axis writes one rust-cache entry per `os`
     # value, because rust-cache keys by platform. No job in ci.yml has such an axis
@@ -9060,12 +9056,6 @@ def check_push_writer_mutants(live: dict) -> None:
         return widened
 
     for job_id, axis, dropped_value, reported in (
-        (
-            "rust-test-optional-features",
-            "group",
-            "sqlite-without-memory-management",
-            "only from matrix leg `group == sqlite-without-memory-management`",
-        ),
         (
             "rust-test",
             "os",

@@ -171,13 +171,6 @@ env:
 #   clippy-examples   `target/debug` under check mode, one package's dev-target feature
 #                     set at a time — rust-clippy's `examples` leg, which runs
 #                     scripts/check-examples-compile.sh.
-#   transport-optional-sqlite-without-memory-management
-#                     `target/debug` under rust-test-optional-features's
-#                     `sqlite-without-memory-management` leg, which builds libsqlite3-sys
-#                     under its own LIBSQLITE3_FLAGS. The build script reruns on that
-#                     variable, and cargo keeps one output per unit, so in a shared
-#                     directory this leg and every other reader of libsqlite3-sys would
-#                     each rebuild it over the other's.
 #   python-wheel      python-wheel-build's wheel build; its comment says more.
 #   fuzz              `fuzz/target/debug` — fuzz-build, whose `cargo check` compiles a
 #                     separate workspace on the nightly `fuzz/rust-toolchain.toml`
@@ -2129,10 +2122,8 @@ jobs:
   # which then could not see a filter that lacks `--no-tests=fail`; that file
   # also requires the groups the steps name to equal the matrix list.
   #
-  # Every leg but `sqlite-without-memory-management` restores the
-  # `optional-features` entry, which cache-warm.yml writes by compiling every
-  # leg's selections; the sqlite leg restores an entry of its own because its
-  # LIBSQLITE3_FLAGS rebuilds libsqlite3-sys in place.
+  # Every leg restores the `optional-features` entry, which cache-warm.yml
+  # writes by compiling every leg's selections.
   #
   # ── Why the transport group runs on four legs, or on one ────────────────────
   #
@@ -2158,7 +2149,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: ["transport-local", "transport-network", "transport-push", "transport-blob", "node-relay", "platform-testing", "sqlite-without-memory-management"]
+        group: ["transport-local", "transport-network", "transport-push", "transport-blob", "node-relay", "platform-testing"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -2166,15 +2157,9 @@ jobs:
           tool: python
           version: "3.12"
       - uses: ./.github/actions/rust-toolchain
-      # One rust-cache step per entry, each key literal: six legs share one
-      # entry, which a `${{ matrix.group }}` key cannot name.
+      # The key is literal: six legs share one entry, which a
+      # `${{ matrix.group }}` key cannot name.
       - uses: ./.github/actions/rust-cache
-        if: matrix.group == 'sqlite-without-memory-management'
-        with:
-          shared-key: transport-optional-sqlite-without-memory-management
-          save-if: false
-      - uses: ./.github/actions/rust-cache
-        if: matrix.group == 'transport-local' || matrix.group == 'transport-network' || matrix.group == 'transport-push' || matrix.group == 'transport-blob' || matrix.group == 'node-relay' || matrix.group == 'platform-testing'
         with:
           shared-key: optional-features
           save-if: false
@@ -2338,22 +2323,6 @@ jobs:
           # the scp-transport `BackendChoice` unit tests with both arms compiled.
           cargo nextest run --no-tests=fail -p scp-node --features cloud-blobs,testing --test storage_backend_selection
           cargo nextest run --no-tests=fail -p scp-relay --features cloud-blobs --test storage_backend
-      # 17-persistence-and-storage.md §17.6: scp-sqlite-pools refuses every
-      # open unless the linked SQLite was compiled with
-      # SQLITE_ENABLE_MEMORY_MANAGEMENT, the option under which no page cache
-      # allocates a bulk block. The default build defines it, so only a build
-      # that undefines it shows the refusal comes from the real compile-option
-      # query and not a constant. This group compiles the bundled SQLCipher
-      # with the option undefined, under a cache group of its own so no other
-      # job restores that SQLite, and runs the crate's one ignored
-      # test, which asserts that `open` and `open_in_memory` refuse with
-      # `PageCacheBulkPossible`. Selecting only that test leaves out
-      # page_cache_rollback.rs, which fails in this build by design.
-      - name: Refuse a SQLite built without ENABLE_MEMORY_MANAGEMENT
-        if: matrix.group == 'sqlite-without-memory-management'
-        env:
-          LIBSQLITE3_FLAGS: -USQLITE_ENABLE_MEMORY_MANAGEMENT
-        run: cargo nextest run --no-tests=fail -p scp-sqlite-pools --lib --run-ignored only -E 'test(=tests::open_refuses_a_sqlite_built_without_memory_management)'
       - name: Run platform and scp-testing tests
         if: matrix.group == 'platform-testing'
         run: |

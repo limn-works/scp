@@ -465,7 +465,7 @@ CACHE_ENV_PREFIXES = ("CARGO", "CC", "CFLAGS", "CXX", "CMAKE", "RUST")
 
 # A step's own `env:` entry that changes what a command in it compiles: the variables
 # rust-cache hashes, and the `<LIB>_FLAGS` variables a `-sys` crate's build script reads
-# (job rust-test-optional-features sets `LIBSQLITE3_FLAGS`).
+# (libsqlite3-sys reads `LIBSQLITE3_FLAGS`).
 def is_compile_env(name: str) -> bool:
     return name.startswith(CACHE_ENV_PREFIXES) or name.endswith("_FLAGS")
 
