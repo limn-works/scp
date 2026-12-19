@@ -134,6 +134,7 @@ mod relays {
     ) -> Result<Relay, Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let store = PushRegistrationStore::open_sqlite(
+            &scp_sqlite_pools::ConnectionPool::new()?,
             &dir.path().join("push.db"),
             crate::relay::push_store::PushStoreAtRest::Unkeyed,
         )

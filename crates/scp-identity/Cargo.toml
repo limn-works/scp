@@ -70,6 +70,9 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"
 # store the `kel/create.rs` tests reopen to read a device record a second
 # writer wrote; `testing` provides the in-memory custodies those tests record.
 scp-platform = { path = "../scp-platform", features = ["testing", "encrypting", "sqlite"] }
+# The pool those tests open `SqliteStorage` through (spec §17.6, Connections
+# at Process Exit).
+scp-sqlite-pools = { path = "../scp-sqlite-pools" }
 # The dht.rs `#[cfg(test)]` module constructs `InMemoryDhtClient` (now gated
 # behind `scp-dht/testing`); this dev-dep activates that feature for this
 # crate's own test build (per-crate `cargo test -p scp-identity`).

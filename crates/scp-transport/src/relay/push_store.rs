@@ -59,9 +59,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use scp_protocol::discovery::push::PushPlatform;
-use tokio::sync::Mutex;
+use scp_sqlite_pools::{
+    ConnectionPool, GuardedConnection, OptionalExtension, TransactionBehavior, params,
+};
 use zeroize::Zeroizing;
 
 /// The most registrations one registrant may hold on one relay.
@@ -374,10 +375,12 @@ impl PushRegistrationStore {
     /// task scheduled on it. A blocking-pool task that panics, or a runtime
     /// that shuts down under it, is [`PushStoreError::Storage`].
     pub async fn open_sqlite(
+        pool: &ConnectionPool,
         path: &Path,
         at_rest: PushStoreAtRest<'_>,
     ) -> Result<Self, PushStoreError> {
         let path = path.to_owned();
+        let pool = pool.clone();
         let key = match at_rest {
             PushStoreAtRest::Unkeyed => None,
             PushStoreAtRest::Keyed(key) => Some(Zeroizing::new(*key)),
@@ -386,7 +389,7 @@ impl PushRegistrationStore {
             let at_rest = key
                 .as_ref()
                 .map_or(PushStoreAtRest::Unkeyed, |key| PushStoreAtRest::Keyed(key));
-            SqlitePushStore::open(&path, at_rest)
+            SqlitePushStore::open(&pool, &path, at_rest)
         })
         .await
         .map_err(|e| {
@@ -699,8 +702,13 @@ fn normalize(mut record: PushRegistrationRecord) -> Result<PushRegistrationRecor
 /// and their tokens ([`PushStoreAtRest`]).
 #[derive(Clone)]
 pub struct SqlitePushStore {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<GuardedConnection>,
 }
+
+/// The connection a pool's [`ConnectionGuard`](scp_sqlite_pools::ConnectionGuard)
+/// dereferences to; owner code names it only through the guard (spec §17.6,
+/// Connections at Process Exit).
+type Connection = <scp_sqlite_pools::ConnectionGuard<'static> as std::ops::Deref>::Target;
 
 impl std::fmt::Debug for SqlitePushStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -708,8 +716,13 @@ impl std::fmt::Debug for SqlitePushStore {
     }
 }
 
-fn storage(context: &str, e: &rusqlite::Error) -> PushStoreError {
+fn storage(context: &str, e: &scp_sqlite_pools::Error) -> PushStoreError {
     PushStoreError::Storage(format!("{context}: {e}"))
+}
+
+/// Maps a pool error to the store's error, keeping its text.
+fn pools_error(e: &scp_sqlite_pools::PoolsError) -> PushStoreError {
+    PushStoreError::Storage(e.to_string())
 }
 
 fn platform_from_tag(tag: u8) -> Result<PushPlatform, PushStoreError> {
@@ -1020,7 +1033,9 @@ fn apply_key(conn: &Connection, key: &[u8; 32]) -> Result<(), PushStoreError> {
 }
 
 impl SqlitePushStore {
-    /// Opens (or creates) the store at `path`.
+    /// Opens (or creates) the store at `path`, with its connection tracked
+    /// by `pool`, which fences it at process exit (spec §17.6, Connections at
+    /// Process Exit).
     ///
     /// # Errors
     ///
@@ -1028,10 +1043,14 @@ impl SqlitePushStore {
     /// - [`PushStoreError::Storage`] when the database cannot be opened,
     ///   memory security cannot be confirmed, the key does not open it, or
     ///   the schema cannot be applied.
-    pub fn open(path: &Path, at_rest: PushStoreAtRest<'_>) -> Result<Self, PushStoreError> {
+    pub fn open(
+        pool: &ConnectionPool,
+        path: &Path,
+        at_rest: PushStoreAtRest<'_>,
+    ) -> Result<Self, PushStoreError> {
         prepare_owner_only(path)?;
-        let conn =
-            scp_sqlite_pools::open(path).map_err(|e| PushStoreError::Storage(e.to_string()))?;
+        let guarded = scp_sqlite_pools::open(pool, path).map_err(|e| pools_error(&e))?;
+        let conn = guarded.lock().map_err(|e| pools_error(&e))?;
         // The connection is a SQLCipher connection (`bundled-sqlcipher`).
         // `cipher_memory_security` wipes every block SQLCipher frees, under the
         // conditions `scp_sqlite_pools` checked before returning it (spec
@@ -1082,24 +1101,30 @@ impl SqlitePushStore {
                  ON push_deregistrations (timestamp);",
         )
         .map_err(|e| storage("schema", &e))?;
+        drop(conn);
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(guarded),
         })
     }
 
     /// Runs `f` on the connection on tokio's blocking pool, so no `SQLite`
-    /// call runs on an async worker thread. The connection lock is held until
-    /// `f` returns, even when the caller stops waiting, so a transaction
-    /// always commits or rolls back whole.
+    /// call runs on an async worker thread. The blocking-pool thread takes the
+    /// connection lock and holds it until `f` returns, even when the caller
+    /// stops waiting, so a transaction always commits or rolls back whole.
+    /// Once the pool's exit fence has begun, the lock refuses and `f` does
+    /// not run (spec §17.6, Connections at Process Exit).
     async fn with_conn<T, F>(&self, f: F) -> Result<T, PushStoreError>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, PushStoreError> + Send + 'static,
     {
-        let mut conn = Arc::clone(&self.conn).lock_owned().await;
-        tokio::task::spawn_blocking(move || f(&mut conn))
-            .await
-            .map_err(|e| PushStoreError::Storage(format!("store task failed: {e}")))?
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().map_err(|e| pools_error(&e))?;
+            f(&mut guard)
+        })
+        .await
+        .map_err(|e| PushStoreError::Storage(format!("store task failed: {e}")))?
     }
 
     async fn upsert(
@@ -1779,6 +1804,7 @@ mod tests {
         }
         let dir = tempfile::tempdir()?;
         let store = PushRegistrationStore::open_sqlite(
+            &scp_sqlite_pools::ConnectionPool::new()?,
             &dir.path().join("push.db"),
             PushStoreAtRest::Unkeyed,
         )
@@ -1841,7 +1867,12 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("push.db");
-        let store = PushRegistrationStore::open_sqlite(&path, PushStoreAtRest::Unkeyed).await?;
+        let store = PushRegistrationStore::open_sqlite(
+            &scp_sqlite_pools::ConnectionPool::new()?,
+            &path,
+            PushStoreAtRest::Unkeyed,
+        )
+        .await?;
         store.upsert(record_with(b"device-token")).await?;
         let files = store_files(&path);
         assert!(files.len() >= 2, "a WAL write leaves a sidecar: {files:?}");
@@ -1866,9 +1897,13 @@ mod tests {
         std::fs::write(&path, b"")?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
         assert_eq!(
-            PushRegistrationStore::open_sqlite(&path, PushStoreAtRest::Unkeyed)
-                .await
-                .err(),
+            PushRegistrationStore::open_sqlite(
+                &scp_sqlite_pools::ConnectionPool::new()?,
+                &path,
+                PushStoreAtRest::Unkeyed
+            )
+            .await
+            .err(),
             Some(PushStoreError::FileExposed {
                 path: path.clone(),
                 mode: 0o644
@@ -1880,9 +1915,13 @@ mod tests {
         std::fs::write(&wal, b"")?;
         std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o640))?;
         assert_eq!(
-            PushRegistrationStore::open_sqlite(&path, PushStoreAtRest::Unkeyed)
-                .await
-                .err(),
+            PushRegistrationStore::open_sqlite(
+                &scp_sqlite_pools::ConnectionPool::new()?,
+                &path,
+                PushStoreAtRest::Unkeyed
+            )
+            .await
+            .err(),
             Some(PushStoreError::FileExposed {
                 path: wal,
                 mode: 0o640
@@ -1892,9 +1931,13 @@ mod tests {
         let link = dir.path().join("link.db");
         std::os::unix::fs::symlink(&path, &link)?;
         assert_eq!(
-            PushRegistrationStore::open_sqlite(&link, PushStoreAtRest::Unkeyed)
-                .await
-                .err(),
+            PushRegistrationStore::open_sqlite(
+                &scp_sqlite_pools::ConnectionPool::new()?,
+                &link,
+                PushStoreAtRest::Unkeyed
+            )
+            .await
+            .err(),
             Some(PushStoreError::NotAFile { path: link })
         );
         Ok(())
@@ -1910,12 +1953,20 @@ mod tests {
         let dir = tempfile::tempdir()?;
 
         let keyed = dir.path().join("keyed.db");
-        let store =
-            PushRegistrationStore::open_sqlite(&keyed, PushStoreAtRest::Keyed(&key)).await?;
+        let store = PushRegistrationStore::open_sqlite(
+            &scp_sqlite_pools::ConnectionPool::new()?,
+            &keyed,
+            PushStoreAtRest::Keyed(&key),
+        )
+        .await?;
         store.upsert(record_with(TOKEN)).await?;
         drop(store);
-        let reopened =
-            PushRegistrationStore::open_sqlite(&keyed, PushStoreAtRest::Keyed(&key)).await?;
+        let reopened = PushRegistrationStore::open_sqlite(
+            &scp_sqlite_pools::ConnectionPool::new()?,
+            &keyed,
+            PushStoreAtRest::Keyed(&key),
+        )
+        .await?;
         assert_eq!(
             reopened.get(&record_with(TOKEN).key()).await?,
             Some(record_with(TOKEN))
@@ -1927,7 +1978,12 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    PushRegistrationStore::open_sqlite(&keyed, other).await,
+                    PushRegistrationStore::open_sqlite(
+                        &scp_sqlite_pools::ConnectionPool::new()?,
+                        &keyed,
+                        other
+                    )
+                    .await,
                     Err(PushStoreError::Storage(_))
                 ),
                 "{other:?} opened the keyed store"
@@ -1945,7 +2001,12 @@ mod tests {
         // The control: the same write to an unkeyed store leaves the token
         // readable in its files, so the search above can find it.
         let plain = dir.path().join("plain.db");
-        let store = PushRegistrationStore::open_sqlite(&plain, PushStoreAtRest::Unkeyed).await?;
+        let store = PushRegistrationStore::open_sqlite(
+            &scp_sqlite_pools::ConnectionPool::new()?,
+            &plain,
+            PushStoreAtRest::Unkeyed,
+        )
+        .await?;
         store.upsert(record_with(TOKEN)).await?;
         drop(store);
         let mut found = false;
@@ -1990,7 +2051,11 @@ mod tests {
         let key = [0x42; 32];
         let runtime = blocking_pool_of_one()?;
         let outcome = runtime.block_on(drive_while_the_blocking_pool_is_held(
-            PushRegistrationStore::open_sqlite(&path, PushStoreAtRest::Keyed(&key)),
+            PushRegistrationStore::open_sqlite(
+                &scp_sqlite_pools::ConnectionPool::new()?,
+                &path,
+                PushStoreAtRest::Keyed(&key),
+            ),
             || path.exists(),
         ))?;
         assert!(

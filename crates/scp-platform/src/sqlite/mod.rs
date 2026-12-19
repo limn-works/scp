@@ -1,7 +1,7 @@
 //! `SQLite`-backed [`Storage`] implementation with `SQLCipher` encryption.
 //!
 //! The production default storage adapter per spec section 17.6. Uses
-//! `rusqlite` with `bundled-sqlcipher` for at-rest encryption. WAL mode
+//! `SQLCipher` through `scp-sqlite-pools` for at-rest encryption. WAL mode
 //! enables concurrent readers with one writer. Schema is intentionally
 //! minimal — all structure lives in the key convention, not the table
 //! schema.
@@ -23,7 +23,9 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use rand::RngCore;
-use rusqlite::Connection;
+use scp_sqlite_pools::{
+    ConnectionGuard, ConnectionPool, GuardedConnection, OptionalExtension, ToSql,
+};
 
 use zeroize::Zeroize;
 
@@ -73,21 +75,24 @@ pub fn configure_sqlite_page_cache() -> Result<(), PlatformError> {
 ///
 /// See spec section 17.6.
 pub struct SqliteStorage {
-    // Uses `std::sync::Mutex` deliberately rather than `tokio::sync::Mutex`.
-    // All rusqlite operations are sub-millisecond (single-row KV on WAL-mode
+    // The connection's lock is a `std::sync::Mutex` inside the pool's slot,
+    // deliberately rather than `tokio::sync::Mutex`. All SQLite operations are sub-millisecond (single-row KV on WAL-mode
     // SQLite with no network I/O), so blocking the async runtime for that
     // duration is preferable to the overhead and complexity of
     // `spawn_blocking` per call. The mutex hold time is bounded by SQLite's
     // single-writer guarantee — only one thread can hold the lock at a time,
     // and each operation completes quickly.
     //
-    // `None` once [`close`](Self::close) has run: the connection is gone and
+    // Closed once [`close`](Self::close) has run: the connection is gone and
     // every operation returns [`PlatformError::StorageClosed`] (spec §17.6
     // "One Opener per Durable Directory": a closed store refuses operations
-    // and never reopens its database implicitly). Field order matters for
-    // `Drop` as well: the connection drops before the lock file, so the lock
-    // is never released while the connection is open.
-    conn: Mutex<Option<Connection>>,
+    // and never reopens its database implicitly). The pool that opened it
+    // fences it at process exit, after which every operation also returns
+    // [`PlatformError::StorageClosed`] (spec §17.6, Connections at Process
+    // Exit). Field order matters for `Drop` as well: the connection drops
+    // before the lock file, so the lock is never released while the
+    // connection is open.
+    conn: GuardedConnection,
     // Advisory exclusive lock on `{dir}/scp.db.lock`. Held for the lifetime
     // of the `SqliteStorage` — refuses a second process, or a second
     // in-process instance, trying to open the same database directory
@@ -109,7 +114,9 @@ pub struct SqliteStorage {
 }
 
 impl SqliteStorage {
-    /// Opens or creates an encrypted `SQLite` database at `{dir}/scp.db`.
+    /// Opens or creates an encrypted `SQLite` database at `{dir}/scp.db`,
+    /// with its connection tracked by `pool`, which fences it at process exit
+    /// (spec §17.6, Connections at Process Exit).
     ///
     /// An advisory exclusive file lock on `{dir}/scp.db.lock` is taken
     /// before the database opens and held until [`close`](Self::close) or
@@ -137,8 +144,9 @@ impl SqliteStorage {
     /// (same process or other) holds the directory's advisory lock, and
     /// [`PlatformError::StorageError`] if the lock file or database cannot
     /// be opened, the encryption key is rejected, or the schema cannot be
-    /// created.
-    pub fn new(dir: &Path, key: &[u8]) -> Result<Self, PlatformError> {
+    /// created, and [`PlatformError::StorageClosed`] once `pool`'s exit fence
+    /// has begun.
+    pub fn new(pool: &ConnectionPool, dir: &Path, key: &[u8]) -> Result<Self, PlatformError> {
         std::fs::create_dir_all(dir)
             .map_err(|e| PlatformError::StorageError(format!("failed to create directory: {e}")))?;
 
@@ -173,8 +181,8 @@ impl SqliteStorage {
         // holding the key, a statement, a bound value, or a decrypted page is
         // then freed through SQLCipher's allocator (spec section 17.6, which
         // names that limit's forms).
-        let conn = scp_sqlite_pools::open(&db_path)
-            .map_err(|e| PlatformError::StorageError(e.to_string()))?;
+        let guarded = scp_sqlite_pools::open(pool, &db_path).map_err(PlatformError::from_pools)?;
+        let conn = lock_conn(&guarded)?;
 
         // `cipher_memory_security` runs alone and is read back before the key
         // statement: SQLCipher allocates with the C library's `malloc`, which
@@ -228,9 +236,10 @@ impl SqliteStorage {
             ) WITHOUT ROWID;",
         )
         .map_err(|e| PlatformError::StorageError(format!("failed to create schema: {e}")))?;
+        drop(conn);
 
         Ok(Self {
-            conn: Mutex::new(Some(conn)),
+            conn: guarded,
             lock_file: Mutex::new(Some(lock_file)),
         })
     }
@@ -270,7 +279,11 @@ impl SqliteStorage {
     /// written, or if the database cannot be opened (including a rejected
     /// passphrase). Returns [`PlatformError::CustodyError`] if Argon2id
     /// derivation itself fails.
-    pub fn with_passphrase(dir: &Path, passphrase: &[u8]) -> Result<Self, PlatformError> {
+    pub fn with_passphrase(
+        pool: &ConnectionPool,
+        dir: &Path,
+        passphrase: &[u8],
+    ) -> Result<Self, PlatformError> {
         // Fail-closed ordering: never regenerate a salt beside an existing
         // database. A db with no salt is unrecoverable through this path, and
         // generating a fresh salt would derive a different key and brick it.
@@ -293,9 +306,17 @@ impl SqliteStorage {
         // different derived key; SQLCipher rejects it on the first query inside
         // `new`, and that error propagates here (fail closed) — `new` never
         // silently creates a fresh DB on key rejection.
-        Self::new(dir, key.as_ref())
+        Self::new(pool, dir, key.as_ref())
         // `key` (Zeroizing) is dropped here; SQLCipher retains its own derived
         // key internally for the connection lifetime.
+    }
+
+    /// The pool that tracks this store's connection (spec §17.6,
+    /// Connections at Process Exit). A bridge instance opens its SQLite blob
+    /// backend under it, so the instance's connections share one fence.
+    #[must_use]
+    pub fn pool(&self) -> scp_sqlite_pools::ConnectionPool {
+        self.conn.pool()
     }
 
     /// Releases the database connection, then the advisory exclusive lock
@@ -316,10 +337,11 @@ impl SqliteStorage {
     /// Supervisor's tracked tasks drain (ADR-048 §5 amendment, ADR-049
     /// Decision 16).
     ///
-    /// A poisoned mutex is recovered with
-    /// [`PoisonError::into_inner`](std::sync::PoisonError::into_inner): a
-    /// panic inside an operation leaves the `Option` itself well formed, and
-    /// skipping the release would hold the lock until drop.
+    /// A poisoned connection lock is recovered: a panic inside an operation
+    /// leaves the connection's slot well formed, and skipping the release
+    /// would hold the lock until drop. Once the pool's exit fence has begun,
+    /// the connection is leaked instead of closed, so no `SQLCipher` code runs
+    /// (spec §17.6, Connections at Process Exit).
     ///
     /// # Errors
     ///
@@ -333,22 +355,15 @@ impl SqliteStorage {
     /// either way, so the lock stays held only while a descriptor copy that
     /// another process inherited stays open; a later `close` returns `Ok`.
     pub fn close(&self) -> Result<(), PlatformError> {
-        let mut conn_guard = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(conn) = conn_guard.take()
-            && let Err((conn, e)) = conn.close()
-        {
-            *conn_guard = Some(conn);
-            return Err(PlatformError::StorageError(format!(
+        self.conn.close().map_err(|e| {
+            PlatformError::StorageError(format!(
                 "failed to close database connection: {e} — the store keeps its \
                      connection and advisory lock"
-            )));
-        }
-        // The connection is closed (now or by an earlier call), so releasing
-        // the lock cannot admit a second writer. Hold the connection guard
-        // across the release so no operation observes a half-closed store.
+            ))
+        })?;
+        // The connection is closed (now or by an earlier call) or leaked at
+        // exit, and every operation on it refuses, so releasing the lock
+        // cannot admit a second writer through this store.
         let mut lock_guard = self
             .lock_file
             .lock()
@@ -357,7 +372,6 @@ impl SqliteStorage {
         // flock(2) held while any inherited copy of the descriptor survives.
         let released = lock_guard.take().map_or(Ok(()), ExclusiveFileLock::release);
         drop(lock_guard);
-        drop(conn_guard);
         released.map_err(|e| {
             PlatformError::StorageError(format!(
                 "closed the database connection but failed to unlock its advisory lock: {e}"
@@ -516,44 +530,30 @@ fn lock_error(e: std::fs::TryLockError, dir: &Path, lock_path: &Path) -> Platfor
     }
 }
 
-/// Acquires the connection lock. A poisoned mutex maps to
-/// [`PlatformError::StorageClosed`] once [`SqliteStorage::close`] has taken
-/// the connection, and to [`PlatformError::StorageError`] before that.
-fn lock_conn(
-    conn: &Mutex<Option<Connection>>,
-) -> Result<std::sync::MutexGuard<'_, Option<Connection>>, PlatformError> {
-    conn.lock().map_err(|e| {
-        if e.get_ref().is_none() {
-            PlatformError::StorageClosed
-        } else {
-            PlatformError::StorageError(format!("mutex poisoned: {e}"))
-        }
-    })
-}
-
-/// Returns the open connection behind a held guard, or
-/// [`PlatformError::StorageClosed`] once [`SqliteStorage::close`] has run.
-fn open_conn<'g>(
-    guard: &'g std::sync::MutexGuard<'_, Option<Connection>>,
-) -> Result<&'g Connection, PlatformError> {
-    guard.as_ref().ok_or(PlatformError::StorageClosed)
+/// Takes the connection's lock. [`PlatformError::StorageClosed`] once
+/// [`SqliteStorage::close`] has run or the pool's exit fence has begun, and
+/// [`PlatformError::StorageError`] after a thread panicked holding the lock.
+fn lock_conn(conn: &GuardedConnection) -> Result<ConnectionGuard<'_>, PlatformError> {
+    conn.lock().map_err(PlatformError::from_pools)
 }
 
 #[cfg(test)]
 impl SqliteStorage {
-    /// Runs `f` on the open connection through the same [`lock_conn`] and
-    /// [`open_conn`] checks every [`Storage`] operation uses, so tests that
-    /// use the connection do not depend on the `conn` field's representation.
-    fn with_open_conn<R>(&self, f: impl FnOnce(&Connection) -> R) -> Result<R, PlatformError> {
-        let guard = lock_conn(&self.conn)?;
-        Ok(f(open_conn(&guard)?))
+    /// Runs `f` on the open connection through the same [`lock_conn`] check
+    /// every [`Storage`] operation uses, so tests that use the connection do
+    /// not depend on the `conn` field's representation.
+    fn with_open_conn<R>(
+        &self,
+        f: impl FnOnce(&ConnectionGuard<'_>) -> R,
+    ) -> Result<R, PlatformError> {
+        Ok(f(&lock_conn(&self.conn)?))
     }
 }
 
 /// Collects rows from a statement into a `Vec<String>`.
 fn collect_keys(
-    stmt: &mut rusqlite::CachedStatement<'_>,
-    params: &[&dyn rusqlite::types::ToSql],
+    stmt: &mut scp_sqlite_pools::CachedStatement<'_>,
+    params: &[&dyn ToSql],
 ) -> Result<Vec<String>, PlatformError> {
     stmt.query_map(params, |row| row.get::<_, String>(0))
         .map_err(|e| PlatformError::StorageError(format!("list_keys failed: {e}")))?
@@ -571,14 +571,13 @@ impl Storage for SqliteStorage {
         let key = key.to_owned();
         let data = data.to_vec();
         async move {
-            let guard = lock_conn(&self.conn)?;
-            let conn = open_conn(&guard)?;
+            let conn = lock_conn(&self.conn)?;
             conn.execute(
                 "INSERT OR REPLACE INTO kv (key, value) VALUES (?1, ?2)",
-                rusqlite::params![key, data],
+                scp_sqlite_pools::params![key, data],
             )
             .map_err(|e| PlatformError::StorageError(format!("store failed: {e}")))?;
-            drop(guard);
+            drop(conn);
             Ok(())
         }
     }
@@ -589,17 +588,18 @@ impl Storage for SqliteStorage {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, PlatformError>> + Send {
         let key = key.to_owned();
         async move {
-            let guard = lock_conn(&self.conn)?;
-            let conn = open_conn(&guard)?;
+            let conn = lock_conn(&self.conn)?;
             let mut stmt = conn
                 .prepare_cached("SELECT value FROM kv WHERE key = ?1")
                 .map_err(|e| PlatformError::StorageError(format!("prepare failed: {e}")))?;
             let result = stmt
-                .query_row(rusqlite::params![key], |row| row.get::<_, Vec<u8>>(0))
+                .query_row(scp_sqlite_pools::params![key], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })
                 .optional()
                 .map_err(|e| PlatformError::StorageError(format!("retrieve failed: {e}")))?;
             drop(stmt);
-            drop(guard);
+            drop(conn);
             Ok(result)
         }
     }
@@ -607,11 +607,13 @@ impl Storage for SqliteStorage {
     fn delete(&self, key: &str) -> impl Future<Output = Result<(), PlatformError>> + Send {
         let key = key.to_owned();
         async move {
-            let guard = lock_conn(&self.conn)?;
-            let conn = open_conn(&guard)?;
-            conn.execute("DELETE FROM kv WHERE key = ?1", rusqlite::params![key])
-                .map_err(|e| PlatformError::StorageError(format!("delete failed: {e}")))?;
-            drop(guard);
+            let conn = lock_conn(&self.conn)?;
+            conn.execute(
+                "DELETE FROM kv WHERE key = ?1",
+                scp_sqlite_pools::params![key],
+            )
+            .map_err(|e| PlatformError::StorageError(format!("delete failed: {e}")))?;
+            drop(conn);
             Ok(())
         }
     }
@@ -622,8 +624,7 @@ impl Storage for SqliteStorage {
     ) -> impl Future<Output = Result<Vec<String>, PlatformError>> + Send {
         let prefix = prefix.to_owned();
         async move {
-            let guard = lock_conn(&self.conn)?;
-            let conn = open_conn(&guard)?;
+            let conn = lock_conn(&self.conn)?;
 
             let keys = if prefix.is_empty() {
                 let mut stmt = conn
@@ -638,7 +639,7 @@ impl Storage for SqliteStorage {
                             .map_err(|e| {
                                 PlatformError::StorageError(format!("prepare failed: {e}"))
                             })?;
-                        collect_keys(&mut stmt, &[&prefix as &dyn rusqlite::types::ToSql])
+                        collect_keys(&mut stmt, &[&prefix as &dyn ToSql])
                     },
                     |successor| {
                         let mut stmt = conn
@@ -651,16 +652,13 @@ impl Storage for SqliteStorage {
                             })?;
                         collect_keys(
                             &mut stmt,
-                            &[
-                                &prefix as &dyn rusqlite::types::ToSql,
-                                &successor as &dyn rusqlite::types::ToSql,
-                            ],
+                            &[&prefix as &dyn ToSql, &successor as &dyn ToSql],
                         )
                     },
                 )
             }?;
 
-            drop(guard);
+            drop(conn);
             Ok(keys)
         }
     }
@@ -671,22 +669,26 @@ impl Storage for SqliteStorage {
     ) -> impl Future<Output = Result<u64, PlatformError>> + Send {
         let prefix = prefix.to_owned();
         async move {
-            let guard = lock_conn(&self.conn)?;
-            let conn = open_conn(&guard)?;
+            let conn = lock_conn(&self.conn)?;
 
             let deleted = prefix_successor(&prefix)
                 .map_or_else(
-                    || conn.execute("DELETE FROM kv WHERE key >= ?1", rusqlite::params![prefix]),
+                    || {
+                        conn.execute(
+                            "DELETE FROM kv WHERE key >= ?1",
+                            scp_sqlite_pools::params![prefix],
+                        )
+                    },
                     |successor| {
                         conn.execute(
                             "DELETE FROM kv WHERE key >= ?1 AND key < ?2",
-                            rusqlite::params![prefix, successor],
+                            scp_sqlite_pools::params![prefix, successor],
                         )
                     },
                 )
                 .map_err(|e| PlatformError::StorageError(format!("delete_prefix failed: {e}")))?;
 
-            drop(guard);
+            drop(conn);
             Ok(deleted as u64)
         }
     }
@@ -694,35 +696,16 @@ impl Storage for SqliteStorage {
     fn exists(&self, key: &str) -> impl Future<Output = Result<bool, PlatformError>> + Send {
         let key = key.to_owned();
         async move {
-            let guard = lock_conn(&self.conn)?;
-            let conn = open_conn(&guard)?;
+            let conn = lock_conn(&self.conn)?;
             let mut stmt = conn
                 .prepare_cached("SELECT COUNT(*) FROM kv WHERE key = ?1")
                 .map_err(|e| PlatformError::StorageError(format!("prepare failed: {e}")))?;
             let count: i64 = stmt
-                .query_row(rusqlite::params![key], |row| row.get(0))
+                .query_row(scp_sqlite_pools::params![key], |row| row.get(0))
                 .map_err(|e| PlatformError::StorageError(format!("exists failed: {e}")))?;
             drop(stmt);
-            drop(guard);
+            drop(conn);
             Ok(count > 0)
-        }
-    }
-}
-
-/// Extension trait for optional query results.
-///
-/// Mirrors `rusqlite::OptionalExtension` but works with the method
-/// resolution rules needed for `prepare_cached` statements.
-trait OptionalResult<T> {
-    fn optional(self) -> Result<Option<T>, rusqlite::Error>;
-}
-
-impl<T> OptionalResult<T> for Result<T, rusqlite::Error> {
-    fn optional(self) -> Result<Option<T>, rusqlite::Error> {
-        match self {
-            Ok(v) => Ok(Some(v)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e),
         }
     }
 }
@@ -731,7 +714,13 @@ impl<T> OptionalResult<T> for Result<T, rusqlite::Error> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use scp_sqlite_pools::PoolsError;
     use tempfile::TempDir;
+
+    /// A pool for one store; each registers its own exit handler.
+    fn test_pool() -> ConnectionPool {
+        ConnectionPool::new().expect("the connection pool should construct")
+    }
 
     /// Every test in this binary opens `SQLite` through `scp_sqlite_pools`,
     /// so the configuration call ran before `SQLite` started and the wrapper
@@ -747,7 +736,8 @@ mod tests {
     #[test]
     fn connection_serves_nothing_from_lookaside() {
         let dir = TempDir::new().expect("tempdir should succeed");
-        let storage = SqliteStorage::new(dir.path(), &[0xAB; 32]).expect("new should succeed");
+        let storage =
+            SqliteStorage::new(&test_pool(), dir.path(), &[0xAB; 32]).expect("new should succeed");
         let used = storage
             .with_open_conn(|conn| {
                 conn.execute_batch(
@@ -756,7 +746,7 @@ mod tests {
                 .expect("probe table should be created");
                 conn.execute(
                     "INSERT INTO lookaside_probe (k, v) VALUES (?1, ?2)",
-                    rusqlite::params!["a-key", vec![0x5A_u8; 64]],
+                    scp_sqlite_pools::params!["a-key", vec![0x5A_u8; 64]],
                 )
                 .expect("insert should run");
                 scp_sqlite_pools::lookaside_use(conn).expect("lookaside status should read")
@@ -926,14 +916,15 @@ mod tests {
         let passphrase = b"correct horse battery staple";
 
         // First open: creates db + salt, writes a value.
-        let storage = SqliteStorage::with_passphrase(dir.path(), passphrase).unwrap();
+        let storage = SqliteStorage::with_passphrase(&test_pool(), dir.path(), passphrase).unwrap();
         storage.store("k", b"v").await.unwrap();
         drop(storage);
 
         // Reopen with the SAME passphrase + same dir: salt is read back, the
         // key is deterministically re-derived, and the value is readable. This
         // proves the derived key is stable across a simulated restart.
-        let reopened = SqliteStorage::with_passphrase(dir.path(), passphrase).unwrap();
+        let reopened =
+            SqliteStorage::with_passphrase(&test_pool(), dir.path(), passphrase).unwrap();
         let value = reopened.retrieve("k").await.unwrap();
         assert_eq!(
             value.as_deref(),
@@ -947,14 +938,15 @@ mod tests {
         let dir = TempDir::new().unwrap();
 
         // Create with one passphrase and write a value.
-        let storage = SqliteStorage::with_passphrase(dir.path(), b"right-passphrase").unwrap();
+        let storage =
+            SqliteStorage::with_passphrase(&test_pool(), dir.path(), b"right-passphrase").unwrap();
         storage.store("k", b"secret").await.unwrap();
         drop(storage);
 
         // Reopen with a WRONG passphrase. SQLCipher rejects the derived key on
         // the first query during `new` — this must surface as an error, NOT a
         // silent fresh/empty database and NOT the old value.
-        let result = SqliteStorage::with_passphrase(dir.path(), b"wrong-passphrase");
+        let result = SqliteStorage::with_passphrase(&test_pool(), dir.path(), b"wrong-passphrase");
         assert!(
             result.is_err(),
             "wrong passphrase must fail closed (no silent fresh DB)"
@@ -967,7 +959,7 @@ mod tests {
         let passphrase = b"some-passphrase";
 
         // Create a db + salt, then delete the salt to simulate a lost sidecar.
-        let storage = SqliteStorage::with_passphrase(dir.path(), passphrase).unwrap();
+        let storage = SqliteStorage::with_passphrase(&test_pool(), dir.path(), passphrase).unwrap();
         storage.store("k", b"v").await.unwrap();
         drop(storage);
 
@@ -981,7 +973,7 @@ mod tests {
         // db present + salt missing → fail closed. The system MUST NOT
         // regenerate the salt (that would derive a different key and brick the
         // existing database).
-        let result = SqliteStorage::with_passphrase(dir.path(), passphrase);
+        let result = SqliteStorage::with_passphrase(&test_pool(), dir.path(), passphrase);
         assert!(
             result.is_err(),
             "missing salt beside existing db must fail closed"
@@ -1003,10 +995,11 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let key = [0u8; 32];
 
-        let first = SqliteStorage::new(tmp.path(), &key).expect("first open must succeed");
+        let first =
+            SqliteStorage::new(&test_pool(), tmp.path(), &key).expect("first open must succeed");
 
         // Second open while `first` is alive must fail.
-        let second = SqliteStorage::new(tmp.path(), &key);
+        let second = SqliteStorage::new(&test_pool(), tmp.path(), &key);
         assert!(
             second.is_err(),
             "second open on the same database directory must fail while the \
@@ -1026,7 +1019,7 @@ mod tests {
 
         // Dropping `first` releases the lock; a fresh open must succeed.
         drop(first);
-        SqliteStorage::new(tmp.path(), &key)
+        SqliteStorage::new(&test_pool(), tmp.path(), &key)
             .expect("fresh open after drop of prior instance must succeed");
     }
 
@@ -1042,22 +1035,23 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let key = [0u8; 32];
 
-        let first = SqliteStorage::new(tmp.path(), &key).expect("first open must succeed");
+        let first =
+            SqliteStorage::new(&test_pool(), tmp.path(), &key).expect("first open must succeed");
 
         // Explicit close releases the lock even though `first` is still alive.
         first.close().expect("close must succeed");
 
         // Re-open while `first` is in scope must now succeed on the first
         // attempt (spec §17.6).
-        let second =
-            SqliteStorage::new(tmp.path(), &key).expect("re-open after close must succeed");
+        let second = SqliteStorage::new(&test_pool(), tmp.path(), &key)
+            .expect("re-open after close must succeed");
 
         // `close()` is idempotent — a second call is a no-op and must not
         // touch the lock `second` now holds.
         first.close().expect("second close must succeed");
         assert!(
             matches!(
-                SqliteStorage::new(tmp.path(), &key),
+                SqliteStorage::new(&test_pool(), tmp.path(), &key),
                 Err(PlatformError::StorageLockHeld { .. })
             ),
             "a repeated close on the old handle must not release the new handle's lock"
@@ -1092,11 +1086,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let key = [3u8; 32];
-        let storage = SqliteStorage::new(tmp.path(), &key)?;
+        let storage = SqliteStorage::new(&test_pool(), tmp.path(), &key)?;
         let inherited = inherit_lock_descriptor(&storage)?;
 
         storage.close()?;
-        let reopened = SqliteStorage::new(tmp.path(), &key);
+        let reopened = SqliteStorage::new(&test_pool(), tmp.path(), &key);
         assert!(
             reopened.is_ok(),
             "close must unlock, not only close: {:?}",
@@ -1112,11 +1106,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let key = [4u8; 32];
-        let storage = SqliteStorage::new(tmp.path(), &key)?;
+        let storage = SqliteStorage::new(&test_pool(), tmp.path(), &key)?;
         let inherited = inherit_lock_descriptor(&storage)?;
 
         drop(storage);
-        let reopened = SqliteStorage::new(tmp.path(), &key);
+        let reopened = SqliteStorage::new(&test_pool(), tmp.path(), &key);
         assert!(
             reopened.is_ok(),
             "drop must unlock, not only close: {:?}",
@@ -1138,7 +1132,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let key = [7u8; 32];
 
-        let store = SqliteStorage::new(tmp.path(), &key).expect("open must succeed");
+        let store = SqliteStorage::new(&test_pool(), tmp.path(), &key).expect("open must succeed");
         store
             .store("k/live", b"v")
             .await
@@ -1180,7 +1174,8 @@ mod tests {
 
         // The lock is released: a reopen succeeds on its first attempt and
         // sees the pre-close write, and none of the refused operations.
-        let reopened = SqliteStorage::new(tmp.path(), &key).expect("reopen must succeed");
+        let reopened =
+            SqliteStorage::new(&test_pool(), tmp.path(), &key).expect("reopen must succeed");
         assert_eq!(
             reopened.retrieve("k/live").await.unwrap().as_deref(),
             Some(&b"v"[..])
@@ -1219,6 +1214,33 @@ mod tests {
         ));
     }
 
+    /// Once the store's pool has run its exit fence, every operation reports
+    /// the typed closed-store error without running `SQLCipher` code, and
+    /// `close` succeeds without closing the connection (spec §17.6,
+    /// Connections at Process Exit).
+    #[tokio::test]
+    async fn operations_after_the_exit_fence_report_storage_closed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pool = test_pool();
+        let store = SqliteStorage::new(&pool, tmp.path(), &[4u8; 32]).expect("open must succeed");
+        store
+            .store("k", b"v")
+            .await
+            .expect("store before the fence");
+        pool.fence().expect("the fence finds no lock held");
+        assert!(matches!(
+            store.store("k", b"w").await,
+            Err(PlatformError::StorageClosed)
+        ));
+        assert!(matches!(
+            store.retrieve("k").await,
+            Err(PlatformError::StorageClosed)
+        ));
+        store
+            .close()
+            .expect("close after the fence leaks and succeeds");
+    }
+
     /// A poisoned connection mutex refuses operations with a generic storage
     /// error while the connection is open, and with the typed closed-store
     /// error once `close()` has taken it.
@@ -1227,7 +1249,7 @@ mod tests {
     async fn poisoned_mutex_after_close_reports_storage_closed() {
         let tmp = tempfile::TempDir::new().unwrap();
         let key = [9u8; 32];
-        let store = SqliteStorage::new(tmp.path(), &key).expect("open must succeed");
+        let store = SqliteStorage::new(&test_pool(), tmp.path(), &key).expect("open must succeed");
 
         let poisoner = std::thread::scope(|s| {
             s.spawn(|| {
@@ -1237,7 +1259,7 @@ mod tests {
             .join()
         });
         assert!(poisoner.is_err(), "the poisoning thread must panic");
-        assert!(store.conn.is_poisoned());
+        assert!(matches!(store.conn.lock(), Err(PoolsError::Poisoned)));
 
         assert!(matches!(
             store.store("k", b"v").await,
@@ -1252,6 +1274,7 @@ mod tests {
             store.retrieve("k").await,
             Err(PlatformError::StorageClosed)
         ));
-        SqliteStorage::new(tmp.path(), &key).expect("reopen after close must succeed");
+        SqliteStorage::new(&test_pool(), tmp.path(), &key)
+            .expect("reopen after close must succeed");
     }
 }

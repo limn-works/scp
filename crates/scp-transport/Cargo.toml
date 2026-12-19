@@ -11,14 +11,14 @@ keywords = ["transport", "relay", "websocket", "adapter"]
 categories = ["network-programming", "asynchronous"]
 
 [features]
-sqlite-blob = ["dep:rusqlite", "dep:scp-sqlite-pools"]
+sqlite-blob = ["dep:scp-sqlite-pools"]
 redb-blob = ["dep:redb"]
 local-cache = []
-combined = ["dep:rusqlite", "dep:scp-sqlite-pools", "dep:scp-platform"]
+combined = ["dep:scp-sqlite-pools", "dep:scp-platform"]
 relay-persistence = ["dep:scp-platform"]
 # The relay push registration store (spec §10.7.1, PUSH-006). Its one shipped
 # arm is SQLite through scp-sqlite-pools.
-push-store = ["dep:rusqlite", "dep:scp-sqlite-pools"]
+push-store = ["dep:scp-sqlite-pools"]
 # The `WebPush` sender (PUSH-022), `PushRole::start_with_webpush`, and the
 # full-node push loader that builds the sender (PUSH-023). Only a relay that
 # publishes its VAPID key in a `.well-known/scp` document may wake browsers
@@ -97,9 +97,10 @@ tokio-util = { workspace = true }
 lru = { workspace = true }
 rand = { workspace = true }
 subtle = "2"
-rusqlite = { workspace = true, optional = true }
 # Opens this crate's SQLCipher connections with SQLite's lookaside pool and page-cache
-# bulk block off (spec section 17.6).
+# bulk block off, and fences them at process exit (spec section 17.6). No other
+# SQLite crate is a dependency: `scp-sqlite-pools` is the one crate that opens a
+# connection (spec §17.6, Connections at Process Exit).
 scp-sqlite-pools = { path = "../scp-sqlite-pools", version = "=0.1.0-beta.2", optional = true }
 redb = { workspace = true, optional = true }
 zeroize = { workspace = true }

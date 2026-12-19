@@ -75,7 +75,9 @@ custody = ["dep:scp-platform", "scp-platform?/file", "dep:ed25519-dalek", "dep:t
 # `scp-transport?/sqlite-blob` backs its `Sqlite` blob arm (the `?` form mints
 # no implicit `scp-transport` feature). `scp-node` already
 # enables `sqlite-blob`, so that edge resolves no new feature in a shipped graph.
-server = ["resolvers", "dep:scp-transport", "dep:scp-node", "dep:scp-platform", "scp-platform/in-memory-storage", "scp-platform/file", "scp-platform/encrypting", "dep:scp-identity", "dep:rand", "dep:tokio", "dep:tokio-util", "dep:tracing", "dep:thiserror", "dep:serde", "scp-transport?/sqlite-blob"]
+# `dep:scp-sqlite-pools` constructs the pool a `Sqlite` blob arm opens under when
+# the instance's own store is in memory (spec §17.6, Connections at Process Exit).
+server = ["resolvers", "dep:scp-transport", "dep:scp-node", "dep:scp-platform", "scp-platform/in-memory-storage", "scp-platform/file", "scp-platform/encrypting", "dep:scp-identity", "dep:rand", "dep:tokio", "dep:tokio-util", "dep:tracing", "dep:thiserror", "dep:serde", "scp-transport?/sqlite-blob", "dep:scp-sqlite-pools"]
 
 [dependencies]
 scp-core = { path = "../../scp-core", optional = true }
@@ -101,6 +103,7 @@ scp-transport = { path = "../../scp-transport", features = ["redb-blob"], option
 # feature added here that its allowlist omits (ADR-062 §Decision 6).
 scp-node = { path = "../../scp-node", default-features = false, optional = true }
 scp-platform = { path = "../../scp-platform", features = ["encrypting", "sqlite", "in-memory-storage"], optional = true }
+scp-sqlite-pools = { path = "../../scp-sqlite-pools", optional = true }
 # Unconditional: `error_codes::custody_failure_code` and `ucan_errors` read the
 # `CustodyFailure` the runtime carries, and `custody_parse` uses the P-256 point.
 scp-crypto = { path = "../../scp-crypto" }

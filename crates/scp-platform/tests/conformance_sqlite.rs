@@ -17,7 +17,12 @@ fn make_sqlite_storage() -> SqliteStorage {
     // on disk while the SQLite connection is open. Cleanup is not critical
     // for test directories; the OS reclaims on process exit.
     let _ = Box::leak(Box::new(dir));
-    SqliteStorage::new(&dir_path, &key).expect("SqliteStorage::new should succeed")
+    SqliteStorage::new(
+        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        &dir_path,
+        &key,
+    )
+    .expect("SqliteStorage::new should succeed")
 }
 
 scp_testing::storage_conformance!(make_sqlite_storage());

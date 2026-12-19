@@ -506,14 +506,23 @@ impl NapiBridgeInstance {
                 // Open the database ONCE — the same `Arc<SqliteStorage>` is
                 // shared across persistence, event log, and `mls_storage` (a
                 // second open would hit `SQLITE_BUSY` on first write).
-                let open_result = match &key {
-                    SqliteKeyMaterial::Raw(bytes) => {
-                        scp_platform::sqlite::SqliteStorage::new(&path, bytes)
-                    }
-                    SqliteKeyMaterial::Passphrase(pass) => {
-                        scp_platform::sqlite::SqliteStorage::with_passphrase(&path, pass.as_bytes())
-                    }
-                };
+                // The instance's pool tracks every SQLCipher connection the
+                // instance opens and fences them at process exit (spec §17.6,
+                // Connections at Process Exit); the store keeps it.
+                let open_result = scp_sqlite_pools::ConnectionPool::new()
+                    .map_err(|e| scp_platform::PlatformError::StorageError(e.to_string()))
+                    .and_then(|pool| match &key {
+                        SqliteKeyMaterial::Raw(bytes) => {
+                            scp_platform::sqlite::SqliteStorage::new(&pool, &path, bytes)
+                        }
+                        SqliteKeyMaterial::Passphrase(pass) => {
+                            scp_platform::sqlite::SqliteStorage::with_passphrase(
+                                &pool,
+                                &path,
+                                pass.as_bytes(),
+                            )
+                        }
+                    });
                 // Zero our copy of the raw key / passphrase regardless of
                 // outcome. The error message never carries key bytes.
                 drop(key);

@@ -31,12 +31,13 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-async fn send_message(adapter: &NativeRelayAdapter, routing_id: &[u8; 32], text: &str) {
+async fn send_message(
+    adapter: &NativeRelayAdapter,
+    routing_id: &[u8; 32],
+    text: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let envelope = create_outer_envelope(routing_id, None, 60, text.as_bytes().to_vec())
-        .unwrap_or_else(|e| {
-            eprintln!("failed to create envelope: {e}");
-            std::process::exit(1);
-        });
+        .map_err(|e| format!("failed to create envelope: {e}"))?;
 
     match adapter.send(&envelope).await {
         Ok(blob_id) => {
@@ -50,10 +51,11 @@ async fn send_message(adapter: &NativeRelayAdapter, routing_id: &[u8; 32], text:
             eprintln!("[ERR]  send failed: {e}");
         }
     }
+    Ok(())
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -87,17 +89,13 @@ async fn main() {
         scp_transport::native::adapter::CoverTraffic::FromProfile,
     )
     .await
-    .unwrap_or_else(|e| {
-        eprintln!("connection failed: {e}");
-        std::process::exit(1);
-    });
+    .map_err(|e| format!("connection failed: {e}"))?;
 
     eprintln!("Connected. Routing ID: {rid_hex}\n");
 
     // If a message was provided on the command line, send just that.
     if let Some(msg) = args.get(3) {
-        send_message(&adapter, &routing_id, msg).await;
-        return;
+        return send_message(&adapter, &routing_id, msg).await;
     }
 
     // Otherwise, send a demo conversation.
@@ -117,9 +115,10 @@ async fn main() {
     let _ = rid; // just used for printing
 
     for msg in &messages {
-        send_message(&adapter, &routing_id, msg).await;
+        send_message(&adapter, &routing_id, msg).await?;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 
     eprintln!("\nDone.");
+    Ok(())
 }

@@ -45,6 +45,7 @@ use scp_identity::{DidCache, DidDht, DidMethod as _, dht::IdentityError};
 use scp_platform::sqlite::{SqliteKeyCustody, SqliteStorage};
 use scp_platform::traits::Storage;
 use scp_platform::{KeyCustody, PlatformError};
+use scp_sqlite_pools::ConnectionPool;
 
 use crate::config::{DhtMode, IdentitySource, NatSlot, Node, NodeConfig, Reach, TlsMode};
 use crate::{ApplicationNode, NodeError, PublicSurface, projection};
@@ -1147,6 +1148,10 @@ pub struct HostSiteConfig {
     /// terminates externally), while [`Reach::NatTraversal`] probes NAT and
     /// publishes a routable address.
     pub reach: Reach,
+    /// The pool every `SQLCipher` store of the hosted site opens under: the
+    /// node, custody, and MLS stores and the blob database. It fences their
+    /// connections at process exit (spec §17.6, Connections at Process Exit).
+    pub pool: ConnectionPool,
 
     // --- Enums (M1) ---
     /// How TLS is provisioned for the public listener — the SAME enum as
@@ -1213,9 +1218,9 @@ pub struct HostSiteConfig {
 }
 
 impl HostSiteConfig {
-    /// Constructs a [`HostSiteConfig`] from the irreducible required field
-    /// (`reach`), filling every other field with its **fail-safe** default
-    /// (ADR-052 M4).
+    /// Constructs a [`HostSiteConfig`] from the irreducible required fields
+    /// (`reach` and `pool`), filling every other field with its **fail-safe**
+    /// default (ADR-052 M4).
     ///
     /// Fail-safe defaults: `tls = TlsMode::SelfSigned`, `dht = DhtMode::Disabled`
     /// (no publish), `site_dir = None` (embedded site), `port =
@@ -1223,20 +1228,21 @@ impl HostSiteConfig {
     /// `dht_gateways = []`, `projection_rate_limit = DEFAULT_PROJECTION_RATE_LIMIT`,
     /// `refresh_interval = 1800s`, `on_ready = None`.
     ///
-    /// This enables the spread idiom. Because `reach` is moved into the returned
-    /// struct, the caller passes a `reach` value to `defaults(...)` separate
+    /// This enables the spread idiom. Because `reach` and `pool` are moved into
+    /// the returned struct, the caller passes them to `defaults(...)` separate
     /// from any field it overrides:
     ///
     /// ```ignore
     /// HostSiteConfig {
     ///     tls: TlsMode::Plaintext,
-    ///     ..HostSiteConfig::defaults(Reach::Local)
+    ///     ..HostSiteConfig::defaults(Reach::Local, ConnectionPool::new()?)
     /// }
     /// ```
     #[must_use]
-    pub fn defaults(reach: Reach) -> Self {
+    pub fn defaults(reach: Reach, pool: ConnectionPool) -> Self {
         Self {
             reach,
+            pool,
             tls: TlsMode::SelfSigned,
             dht: DhtMode::Disabled,
             site_dir: None,
@@ -1254,6 +1260,7 @@ impl std::fmt::Debug for HostSiteConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostSiteConfig")
             .field("reach", &self.reach)
+            .field("pool", &self.pool)
             .field("tls", &tls_mode_label(&self.tls))
             .field("dht", &self.dht)
             .field("site_dir", &self.site_dir)
@@ -1533,6 +1540,7 @@ where
 {
     let HostSiteConfig {
         reach,
+        pool,
         tls,
         dht: dht_mode,
         site_dir,
@@ -1581,8 +1589,8 @@ where
     //    advisory lock on `{dir}/scp.db.lock`; it is shared via `Arc::clone`
     //    between the BEP44 sequence store and the node builder so there is
     //    exactly one lock holder. --
-    let node_storage_arc = Arc::new(open_sqlite(&storage_dir, &storage_key).await?);
-    let custody_storage = open_sqlite(&storage_dir.join("custody"), &storage_key).await?;
+    let node_storage_arc = Arc::new(open_sqlite(&pool, &storage_dir, &storage_key).await?);
+    let custody_storage = open_sqlite(&pool, &storage_dir.join("custody"), &storage_key).await?;
     let custody = Arc::new(
         SqliteKeyCustody::new(custody_storage)
             .await
@@ -1611,6 +1619,7 @@ where
         refresh_interval,
         storage_dir,
         storage_key,
+        pool,
         node_storage: node_storage_arc,
         custody,
         site_dir,
@@ -1768,6 +1777,8 @@ struct ServeHostedSite {
     refresh_interval: Duration,
     storage_dir: PathBuf,
     storage_key: Zeroizing<[u8; 32]>,
+    /// The pool the blob and MLS stores open under ([`HostSiteConfig::pool`]).
+    pool: ConnectionPool,
     node_storage: Arc<SqliteStorage>,
     custody: Arc<SqliteKeyCustody>,
     site_dir: Option<PathBuf>,
@@ -1805,6 +1816,7 @@ where
         refresh_interval,
         storage_dir,
         storage_key,
+        pool,
         node_storage,
         custody,
         site_dir,
@@ -1816,6 +1828,7 @@ where
     //    best-effort before returning. --
     let (node, upnp_mapper, natpmp_mapper) = build_host_site_node(
         http_addr,
+        &pool,
         &storage_dir,
         node_storage,
         Arc::clone(&custody),
@@ -1856,11 +1869,17 @@ where
     // -- Build the deployer ONCE (one supervisor/group/key, reused for the
     //    initial deploy and every refresh). The co-located participant carries
     //    the REAL document-derived governance resolver (ADR-053 / spec §10.17). --
+    let mls_store = match open_sqlite(&pool, &storage_dir.join("mls"), &storage_key).await {
+        Ok(store) => Arc::new(store),
+        Err(e) => {
+            release_self_host_mappings(upnp_mapper, natpmp_mapper, port).await;
+            return Err(e);
+        }
+    };
     let deployer = match build_host_site_deployer(
         node.as_ref(),
         &custody,
-        &storage_dir,
-        &storage_key,
+        mls_store,
         &node_did,
         &context_id,
         key_resolver,
@@ -2425,21 +2444,24 @@ fn read_storage_key_file(key_file: &Path) -> Result<Zeroizing<[u8; 32]>, HostSit
 /// Opens an encrypted `SQLite` database, returning a [`HostSiteError`] on
 /// failure (the Result-returning analogue of the binary's `open_sqlite_or_exit`).
 ///
-/// The open runs on tokio's blocking pool.
+/// The open runs on tokio's blocking pool, under `pool` (spec §17.6,
+/// Connections at Process Exit).
 ///
 /// # Errors
 ///
 /// Returns [`HostSiteError::StorageOpen`] if the database cannot be opened.
 pub async fn open_sqlite(
+    pool: &ConnectionPool,
     dir: &Path,
     key: &Zeroizing<[u8; 32]>,
 ) -> Result<SqliteStorage, HostSiteError> {
+    let pool = pool.clone();
     let dir = dir.to_path_buf();
     let lost_dir = dir.clone();
     let key = key.clone();
     on_blocking_pool(
         move || {
-            SqliteStorage::new(&dir, key.as_ref())
+            SqliteStorage::new(&pool, &dir, key.as_ref())
                 .map_err(|error| HostSiteError::StorageOpen { dir, error })
         },
         move |message| HostSiteError::StorageOpen {
@@ -2788,6 +2810,7 @@ fn derive_host_site_nat_slot(
 #[allow(clippy::too_many_arguments)]
 async fn build_host_site_node<D: scp_identity::DidMethod + 'static>(
     http_addr: SocketAddr,
+    pool: &ConnectionPool,
     storage_dir: &Path,
     node_storage: Arc<SqliteStorage>,
     custody: Arc<SqliteKeyCustody>,
@@ -2804,7 +2827,7 @@ async fn build_host_site_node<D: scp_identity::DidMethod + 'static>(
     HostSiteError,
 > {
     let blob_db = storage_dir.join("blobs");
-    let blob_storage = scp_transport::native::storage::BlobStorageBackend::sqlite(&blob_db)
+    let blob_storage = scp_transport::native::storage::BlobStorageBackend::sqlite(pool, &blob_db)
         .await
         .map_err(|e| {
             HostSiteError::BlobStorage(format!(
@@ -2877,14 +2900,13 @@ async fn build_host_site_node<D: scp_identity::DidMethod + 'static>(
     }
 }
 
-/// Performs the one-time [`SelfHostDeployer`] setup over a `SQLite` MLS store
-/// under `storage_dir/mls`, and returns the store with the deployer so the
-/// caller can close it after [`SelfHostDeployer::shutdown`].
+/// Performs the one-time [`SelfHostDeployer`] setup over `mls_inner`, the
+/// `SQLite` MLS store under `storage_dir/mls`, and returns the store with the
+/// deployer so the caller can close it after [`SelfHostDeployer::shutdown`].
 async fn build_host_site_deployer<S>(
     node: &ApplicationNode<S>,
     custody: &Arc<SqliteKeyCustody>,
-    storage_dir: &Path,
-    storage_key: &Zeroizing<[u8; 32]>,
+    mls_inner: Arc<SqliteStorage>,
     node_did: &str,
     context_id: &str,
     key_resolver: scp_core::context::governance::KeyResolver,
@@ -2892,7 +2914,6 @@ async fn build_host_site_deployer<S>(
 where
     S: scp_platform::EncryptedStorage + 'static,
 {
-    let mls_inner = Arc::new(open_sqlite(&storage_dir.join("mls"), storage_key).await?);
     // The durable saga journal and the `mls_storage` view are bound into one
     // `DurableProviders` derived from the SAME `Arc<SqliteStorage>`, so
     // crash-recovery replay and the `OpenMLS` view read and write one
@@ -3331,8 +3352,11 @@ mod tests {
         let key = key.expect("resolve the storage key");
         assert!(!early, "resolve_storage_key ran on the runtime thread");
 
-        let (early, store) =
-            finishes_while_the_blocking_pool_is_held(open_sqlite(&storage.join("mls"), &key));
+        let (early, store) = finishes_while_the_blocking_pool_is_held(open_sqlite(
+            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &storage.join("mls"),
+            &key,
+        ));
         drop(store.expect("open the SQLCipher store"));
         assert!(!early, "open_sqlite ran on the runtime thread");
 
@@ -3419,7 +3443,12 @@ mod tests {
         let key = [7u8; 32];
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("mls");
-        let store = SqliteStorage::new(&dir, &key).expect("open store");
+        let store = SqliteStorage::new(
+            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &dir,
+            &key,
+        )
+        .expect("open store");
 
         let timed_out = SelfHostError::DrainTimedOut {
             deadline: SELF_HOST_DRAIN_DEADLINE,
@@ -3433,7 +3462,12 @@ mod tests {
             ),
             "a setup drain timeout must be HostSiteError::Drain, got {err:?}"
         );
-        let held = open_sqlite(&dir, &Zeroizing::new(key)).await;
+        let held = open_sqlite(
+            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &dir,
+            &Zeroizing::new(key),
+        )
+        .await;
         assert!(
             matches!(
                 &held,
@@ -3456,7 +3490,12 @@ mod tests {
             matches!(err, HostSiteError::Drain(SelfHostError::DrainFailed { .. })),
             "a failed setup drain must be HostSiteError::Drain, got {err:?}"
         );
-        let held = open_sqlite(&dir, &Zeroizing::new(key)).await;
+        let held = open_sqlite(
+            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &dir,
+            &Zeroizing::new(key),
+        )
+        .await;
         assert!(
             matches!(
                 &held,
@@ -3475,7 +3514,12 @@ mod tests {
             matches!(&err, HostSiteError::DeployerSetup(m) if m == "failed to commit deploy: y"),
             "a drained setup failure must be DeployerSetup, got {err:?}"
         );
-        let reopened = open_sqlite(&dir, &Zeroizing::new(key)).await;
+        let reopened = open_sqlite(
+            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &dir,
+            &Zeroizing::new(key),
+        )
+        .await;
         assert!(
             reopened.is_ok(),
             "the store must release its lock after a drained setup failure: {:?}",
@@ -3562,7 +3606,11 @@ mod tests {
             site_dir: Some(site_dir),
             port: 0,
             storage_path: Some(storage_dir),
-            ..HostSiteConfig::defaults(Reach::Local)
+            ..HostSiteConfig::defaults(
+                Reach::Local,
+                scp_sqlite_pools::ConnectionPool::new()
+                    .expect("the connection pool should construct"),
+            )
         };
         // A shutdown that never fires: a regression that builds the node would
         // serve until the timeout below and fail instead of hanging.
@@ -3598,7 +3646,10 @@ mod tests {
     /// fail-safe value: self-signed TLS, no-publish DHT, embedded site.
     #[test]
     fn defaults_are_fail_safe() {
-        let config = HostSiteConfig::defaults(Reach::Local);
+        let config = HostSiteConfig::defaults(
+            Reach::Local,
+            scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        );
         assert!(
             matches!(config.tls, TlsMode::SelfSigned),
             "defaults must serve self-signed HTTPS, not plaintext"

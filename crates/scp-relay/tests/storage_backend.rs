@@ -427,9 +427,12 @@ async fn sqlite_blob_persistence_across_reopens() {
 
     // --- First open: store a blob ---
     {
-        let backend = BlobStorageBackend::sqlite(&db_path)
-            .await
-            .expect("failed to open sqlite backend");
+        let backend = BlobStorageBackend::sqlite(
+            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &db_path,
+        )
+        .await
+        .expect("failed to open sqlite backend");
 
         let stored = backend
             .store(
@@ -463,9 +466,12 @@ async fn sqlite_blob_persistence_across_reopens() {
 
     // --- Second open: verify the blob persisted ---
     {
-        let backend = BlobStorageBackend::sqlite(&db_path)
-            .await
-            .expect("failed to reopen sqlite backend");
+        let backend = BlobStorageBackend::sqlite(
+            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &db_path,
+        )
+        .await
+        .expect("failed to reopen sqlite backend");
 
         let retrieved = backend
             .get(&blob_id)
@@ -669,6 +675,7 @@ async fn sqlite_push_store_starts_the_relay_with_push_enabled() {
         push_path.display()
     );
     scp_transport::relay::push_store::PushRegistrationStore::open_sqlite(
+        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
         &push_path,
         scp_transport::relay::push_store::PushStoreAtRest::Unkeyed,
     )

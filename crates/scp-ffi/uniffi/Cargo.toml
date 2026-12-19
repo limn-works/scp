@@ -86,6 +86,9 @@ rmp-serde = { workspace = true }
 # `testing` crate-feature above adds `scp-platform/testing` for
 # dev/test/desktop builds only (ADR-062 §Decision 6).
 scp-platform = { path = "../../scp-platform", features = ["software_platform", "encrypting", "sqlite", "file"] }
+# The pool a `StorageConfig::Sqlite` instance opens its store under (spec
+# §17.6, Connections at Process Exit).
+scp-sqlite-pools = { path = "../../scp-sqlite-pools" }
 scp-mcp = { path = "../../scp-mcp" }
 scp-transport = { path = "../../scp-transport" }
 ed25519-dalek = { workspace = true }

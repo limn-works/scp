@@ -49,6 +49,12 @@ use scp_node::{
 use scp_platform::Storage;
 use scp_platform::sqlite::{SqliteKeyCustody, SqliteStorage};
 
+/// A fresh connection pool for one store (spec §17.6, Connections at Process
+/// Exit).
+fn pool() -> scp_sqlite_pools::ConnectionPool {
+    scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct")
+}
+
 /// Concrete `DidDht` type used in this test (in-memory DHT, system clock).
 ///
 /// An in-memory DHT client means the node's DID document is never published to
@@ -88,7 +94,7 @@ fn self_host_context_id(node_did: &str) -> String {
 /// Builds a real `SqliteKeyCustody` over an encrypted `SQLite` database in `dir`.
 async fn build_custody(dir: &std::path::Path, key: &[u8; 32]) -> Arc<SqliteKeyCustody> {
     let custody_storage =
-        SqliteStorage::new(&dir.join("custody"), key).expect("custody SQLite should open");
+        SqliteStorage::new(&pool(), &dir.join("custody"), key).expect("custody SQLite should open");
     Arc::new(
         SqliteKeyCustody::new(custody_storage)
             .await
@@ -148,8 +154,8 @@ async fn build_self_host_node() -> BuiltNode {
     let storage_key = Zeroizing::new([0x5Au8; 32]);
 
     // Real encrypted storage + custody (the production `.build()` path).
-    let node_storage =
-        SqliteStorage::new(&storage_dir, storage_key.as_ref()).expect("node SQLite should open");
+    let node_storage = SqliteStorage::new(&pool(), &storage_dir, storage_key.as_ref())
+        .expect("node SQLite should open");
     let custody = build_custody(&storage_dir, &storage_key).await;
 
     // DID method over an in-memory DHT (offline; nothing published externally).
@@ -169,10 +175,12 @@ async fn build_self_host_node() -> BuiltNode {
     // `--self-host` path uses (`run_self_host_with` calls `.blob_storage(...)`
     // with a SQLite backend under the storage dir). The relay and projection
     // share this `Arc`, so publish -> commit_deploy closes the loop on disk.
-    let blob_storage =
-        scp_transport::native::storage::BlobStorageBackend::sqlite(&storage_dir.join("blobs"))
-            .await
-            .expect("sqlite blob storage should open");
+    let blob_storage = scp_transport::native::storage::BlobStorageBackend::sqlite(
+        &pool(),
+        &storage_dir.join("blobs"),
+    )
+    .await
+    .expect("sqlite blob storage should open");
     // Retain a clone (the backend is `Arc`-backed and `Clone`) so the test can
     // read the relay's stored view directly (SHB-007 content-isolation proof).
     let blob_storage_handle = blob_storage.clone();
@@ -280,7 +288,7 @@ async fn self_host_deploys_embedded_site_and_serves_index_over_http() {
     // -- Supervisor MLS storage over a SECOND encrypted SQLite handle, exactly
     //    as the production binary does (`deploy_and_announce_self_host_site`).
     let mls_inner = Arc::new(
-        SqliteStorage::new(&storage_dir.join("mls"), storage_key.as_ref())
+        SqliteStorage::new(&pool(), &storage_dir.join("mls"), storage_key.as_ref())
             .expect("MLS SQLite should open"),
     );
     // Durable saga journal + `mls_storage` view bound into one `DurableProviders`
@@ -338,7 +346,7 @@ async fn self_host_deploys_embedded_site_and_serves_index_over_http() {
         "deploy_site must leave no task holding the MLS store"
     );
     mls_inner.close().expect("the drained MLS store must close");
-    SqliteStorage::new(&storage_dir.join("mls"), storage_key.as_ref())
+    SqliteStorage::new(&pool(), &storage_dir.join("mls"), storage_key.as_ref())
         .expect("the MLS directory must reopen on the first attempt after deploy_site");
 
     // -- Fetch /index.html back over HTTP from the node's real projection router.
@@ -402,8 +410,12 @@ async fn self_host_deploys_embedded_site_and_serves_index_over_http() {
 async fn build_deployer(built: &BuiltNode, context_id: &str) -> scp_node::SelfHostDeployer {
     let node_did = built.node.identity().did().to_owned();
     let mls_inner = Arc::new(
-        SqliteStorage::new(&built.storage_dir.join("mls"), built.storage_key.as_ref())
-            .expect("MLS SQLite should open"),
+        SqliteStorage::new(
+            &pool(),
+            &built.storage_dir.join("mls"),
+            built.storage_key.as_ref(),
+        )
+        .expect("MLS SQLite should open"),
     );
     let durable =
         scp_core::context::supervisor::DurableProviders::from_handle(Arc::clone(&mls_inner));
@@ -882,7 +894,7 @@ async fn self_host_shares_single_root_storage_handle_and_serves() {
     // -- Step 1: open the root DB ONCE, exactly as `init_persistent_storage` does,
     //    and keep the handle alive behind an `Arc`. --
     let root_storage = Arc::new(
-        SqliteStorage::new(&storage_dir, storage_key.as_ref())
+        SqliteStorage::new(&pool(), &storage_dir, storage_key.as_ref())
             .expect("root SQLite should open the first time"),
     );
 
@@ -890,7 +902,7 @@ async fn self_host_shares_single_root_storage_handle_and_serves() {
     //    the SAME root directory MUST be rejected by the advisory lock. This is
     //    precisely what the binary used to do at its second `open_sqlite_or_exit`
     //    call, and is the bug this fix removes. --
-    let second_open = scp_node::self_host::open_sqlite(&storage_dir, &storage_key).await;
+    let second_open = scp_node::self_host::open_sqlite(&pool(), &storage_dir, &storage_key).await;
     let err = second_open
         .err()
         .expect("opening the root DB twice (while the first handle lives) must fail");
@@ -930,10 +942,12 @@ async fn self_host_shares_single_root_storage_handle_and_serves() {
         sign_fn,
     ));
 
-    let blob_storage =
-        scp_transport::native::storage::BlobStorageBackend::sqlite(&storage_dir.join("blobs"))
-            .await
-            .expect("sqlite blob storage should open");
+    let blob_storage = scp_transport::native::storage::BlobStorageBackend::sqlite(
+        &pool(),
+        &storage_dir.join("blobs"),
+    )
+    .await
+    .expect("sqlite blob storage should open");
 
     // -- Step 2: build the node over the SHARED root handle (`Arc::clone`), exactly
     //    as the fixed `build_self_host_node` does. `Arc<SqliteStorage>` implements
@@ -1012,7 +1026,7 @@ async fn deploy_embedded_and_assert_serves<S>(
     let context_id = self_host_context_id(&node_did);
 
     let mls_inner = Arc::new(
-        SqliteStorage::new(&storage_dir.join("mls"), storage_key.as_ref())
+        SqliteStorage::new(&pool(), &storage_dir.join("mls"), storage_key.as_ref())
             .expect("MLS SQLite should open (distinct subdirectory)"),
     );
     let durable =
@@ -1094,7 +1108,7 @@ async fn build_self_host_node_over_dir(dir: &std::path::Path) -> ApplicationNode
     let storage_key = Zeroizing::new([0x5Au8; 32]);
 
     let node_storage =
-        SqliteStorage::new(dir, storage_key.as_ref()).expect("node SQLite should open");
+        SqliteStorage::new(&pool(), dir, storage_key.as_ref()).expect("node SQLite should open");
     let custody = build_custody(dir, &storage_key).await;
 
     let dht_client = Arc::new(InMemoryDhtClient::new());
@@ -1103,7 +1117,7 @@ async fn build_self_host_node_over_dir(dir: &std::path::Path) -> ApplicationNode
     let did_method = Arc::new(DidDht::with_client_and_signer(dht_client, cache, sign_fn));
 
     let blob_storage =
-        scp_transport::native::storage::BlobStorageBackend::sqlite(&dir.join("blobs"))
+        scp_transport::native::storage::BlobStorageBackend::sqlite(&pool(), &dir.join("blobs"))
             .await
             .expect("sqlite blob storage should open");
 
@@ -1190,8 +1204,8 @@ async fn nat_traversal_disabled_dht_node_starts_without_publishing() {
     let storage_dir = tmp.path().to_path_buf();
     let storage_key = Zeroizing::new([0x5Au8; 32]);
 
-    let node_storage =
-        SqliteStorage::new(&storage_dir, storage_key.as_ref()).expect("node SQLite should open");
+    let node_storage = SqliteStorage::new(&pool(), &storage_dir, storage_key.as_ref())
+        .expect("node SQLite should open");
     let custody = build_custody(&storage_dir, &storage_key).await;
 
     // DHT-layer-off DID method: `DisabledDhtClient::publish` fails closed. The
@@ -1272,7 +1286,7 @@ async fn skip_nat_probe_uses_loopback_relay_url_without_probing() {
     let storage_key = Zeroizing::new([0x5Au8; 32]);
 
     let node_storage =
-        SqliteStorage::new(&dir, storage_key.as_ref()).expect("node SQLite should open");
+        SqliteStorage::new(&pool(), &dir, storage_key.as_ref()).expect("node SQLite should open");
     let custody = build_custody(&dir, &storage_key).await;
 
     let dht_client = Arc::new(InMemoryDhtClient::new());
@@ -1281,7 +1295,7 @@ async fn skip_nat_probe_uses_loopback_relay_url_without_probing() {
     let did_method = Arc::new(DidDht::with_client_and_signer(dht_client, cache, sign_fn));
 
     let blob_storage =
-        scp_transport::native::storage::BlobStorageBackend::sqlite(&dir.join("blobs"))
+        scp_transport::native::storage::BlobStorageBackend::sqlite(&pool(), &dir.join("blobs"))
             .await
             .expect("sqlite blob storage should open");
 
@@ -1633,7 +1647,8 @@ async fn self_host_deployer_shutdown_drains_before_store_close() {
     let context_id = self_host_context_id(&node_did);
     let mls_dir = built.storage_dir.join("mls");
     let mls_inner = Arc::new(
-        SqliteStorage::new(&mls_dir, built.storage_key.as_ref()).expect("MLS SQLite should open"),
+        SqliteStorage::new(&pool(), &mls_dir, built.storage_key.as_ref())
+            .expect("MLS SQLite should open"),
     );
     let durable =
         scp_core::context::supervisor::DurableProviders::from_handle(Arc::clone(&mls_inner));
@@ -1673,6 +1688,6 @@ async fn self_host_deployer_shutdown_drains_before_store_close() {
         "no tracked task may hold the MLS store after the drain"
     );
     mls_inner.close().expect("the drained MLS store must close");
-    SqliteStorage::new(&mls_dir, built.storage_key.as_ref())
+    SqliteStorage::new(&pool(), &mls_dir, built.storage_key.as_ref())
         .expect("the MLS directory must reopen on the first attempt");
 }

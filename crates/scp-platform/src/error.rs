@@ -228,6 +228,22 @@ impl From<PlatformError> for scp_kel::KeyEventSignError {
     }
 }
 
+#[cfg(any(feature = "apple", feature = "sqlite"))]
+impl PlatformError {
+    /// Maps an error of a pool connection. The exit fence and a closed
+    /// connection are the typed closed-store error; every other error is a
+    /// storage error carrying its text (spec §17.6, Connections at Process
+    /// Exit).
+    pub(crate) fn from_pools(e: scp_sqlite_pools::PoolsError) -> Self {
+        use scp_sqlite_pools::PoolsError;
+        match e {
+            PoolsError::ProcessExiting | PoolsError::Closed => Self::StorageClosed,
+            PoolsError::Poisoned => Self::StorageError(format!("mutex poisoned: {e}")),
+            other => Self::StorageError(other.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use scp_crypto::{CustodyFailure, CustodyFailureKind};

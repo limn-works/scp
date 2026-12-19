@@ -669,12 +669,17 @@ impl PyBridgeInstance {
                 // `SqliteStorage::with_passphrase` (Argon2id key derivation with
                 // a persisted per-database salt sidecar). Both share the same
                 // single-open / shared-`Arc` / fail-closed contract below.
-                let open_result = match &key {
-                    SqliteKeyMaterial::Raw(bytes) => SqliteStorage::new(&path, bytes),
-                    SqliteKeyMaterial::Passphrase(pass) => {
-                        SqliteStorage::with_passphrase(&path, pass.as_bytes())
-                    }
-                };
+                // The instance's pool tracks every SQLCipher connection the
+                // instance opens and fences them at process exit (spec §17.6,
+                // Connections at Process Exit); the store keeps it.
+                let open_result = scp_sqlite_pools::ConnectionPool::new()
+                    .map_err(|e| scp_platform::PlatformError::StorageError(e.to_string()))
+                    .and_then(|pool| match &key {
+                        SqliteKeyMaterial::Raw(bytes) => SqliteStorage::new(&pool, &path, bytes),
+                        SqliteKeyMaterial::Passphrase(pass) => {
+                            SqliteStorage::with_passphrase(&pool, &path, pass.as_bytes())
+                        }
+                    });
                 let storage = open_result.map_err(|e| {
                     // FAIL CLOSED (spec §17.6): surface the error rather than
                     // degrading to in-memory. No silent fallback. The error

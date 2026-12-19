@@ -16,16 +16,21 @@ use scp_sqlite_pools::PoolsError;
 #[test]
 fn open_refuses_a_configured_buffer_before_opening() {
     // `SQLite`'s largest page size, so every page fits a slot.
-    page_cache_buffer::install(65_536);
+    let pool = page_cache_buffer::install(65_536);
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
     let path = dir.path().join("pools.db");
-    let e = scp_sqlite_pools::open(&path).expect_err(
+    let e = scp_sqlite_pools::open(&pool, &path).expect_err(
         "open must refuse a process whose SQLite serves pages from a page-cache buffer",
     );
     assert!(
         matches!(e, PoolsError::PageCacheBufferUsed { high_water } if high_water > 0),
         "open must refuse a page-cache buffer with a high-water mark above 0, got {e:?}"
     );
-    page_cache_buffer::assert_refused_before_open("scp_sqlite_pools::open", &e.to_string(), &path);
+    page_cache_buffer::assert_refused_before_open(
+        &pool,
+        "scp_sqlite_pools::open",
+        &e.to_string(),
+        &path,
+    );
 }

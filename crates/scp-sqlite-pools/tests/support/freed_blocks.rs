@@ -14,7 +14,7 @@ use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rusqlite::ffi;
+use scp_sqlite_pools::ffi;
 
 type FreeFn = unsafe extern "C" fn(*mut c_void);
 type SizeFn = unsafe extern "C" fn(*mut c_void) -> c_int;

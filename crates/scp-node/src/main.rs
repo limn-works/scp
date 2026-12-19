@@ -31,6 +31,7 @@ use scp_alloc as _;
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use zeroize::Zeroizing;
@@ -40,6 +41,7 @@ use scp_identity::dht::SequenceStore;
 use scp_node::{DhtMode, IdentitySource, Node, NodeConfig, PushSlot, Reach, TlsMode};
 use scp_platform::EncryptedStorage;
 use scp_platform::sqlite::{SqliteKeyCustody, SqliteStorage};
+use scp_sqlite_pools::ConnectionPool;
 use scp_transport::native::server::RelayServer;
 use scp_transport::native::storage::BlobStorageBackend;
 use scp_transport::relay::push_store::{PushRegistrationStore, PushStoreAtRest};
@@ -189,10 +191,9 @@ fn unavailable_mode(config: &CliConfig, ephemeral_compiled: bool) -> Option<&'st
     (config.ephemeral && !ephemeral_compiled).then_some(EPHEMERAL_UNAVAILABLE)
 }
 
-/// Prints usage information and exits with code 0.
-fn print_help() -> ! {
+/// Prints usage information; [`main`] then exits with code 0.
+fn print_help() {
     eprintln!("{}", help_text());
-    std::process::exit(0);
 }
 
 /// The usage text [`print_help`] prints.
@@ -298,17 +299,27 @@ ENVIRONMENT VARIABLES:
 
 // `env_or` is provided by `scp_transport::startup::env_or`.
 
+/// A run that stopped on a failure it already logged; [`main`] exits 1 on it.
+///
+/// No function in this binary calls `std::process::exit`: every failure returns
+/// here, so [`main`] shuts the runtime down and fences the connection pool
+/// before the process exits (spec §17.6, Connections at Process Exit).
+struct Failed;
+
+/// The result of a step of a run.
+type Run<T = ()> = Result<T, Failed>;
+
 /// Returns the value inside `result`, or prints its [`startup::StartupError`]
-/// to stderr and exits 1.
+/// to stderr and returns [`Failed`].
 ///
 /// The `startup` library returns every failure to this binary, and this
-/// function is where a failure becomes an exit code. The error goes to stderr
+/// function is where a failure becomes [`Failed`]. The error goes to stderr
 /// because tracing may not be installed yet.
-fn or_exit<T>(result: Result<T, startup::StartupError>) -> T {
-    result.unwrap_or_else(|e| {
+fn logged<T>(result: Result<T, startup::StartupError>) -> Run<T> {
+    result.map_err(|e| {
         eprintln!("error: {e}");
         tracing::error!(error = %e, "startup failed");
-        std::process::exit(1);
+        Failed
     })
 }
 
@@ -320,28 +331,28 @@ fn or_exit<T>(result: Result<T, startup::StartupError>) -> T {
 // `StorageSequenceStore` now live in the `scp_node` library
 // (`scp_node::self_host`) so the self-host `host_site` path and the full-node
 // paths below share one Result-returning implementation. The thin wrappers
-// `resolve_storage_path_or_exit` / `resolve_storage_key_or_exit` keep the
-// binary's exit-on-error behavior.
+// `resolve_storage_path` / `resolve_storage_key` log the error and return
+// [`Failed`].
 
-/// Binary wrapper over [`scp_node::self_host::resolve_storage_path`] that exits on error.
-fn resolve_storage_path_or_exit(cli_path: Option<&PathBuf>) -> PathBuf {
+/// Binary wrapper over [`scp_node::self_host::resolve_storage_path`] that logs an error.
+fn resolve_storage_path(cli_path: Option<&PathBuf>) -> Run<PathBuf> {
     match scp_node::self_host::resolve_storage_path(cli_path) {
-        Ok(p) => p,
+        Ok(p) => Ok(p),
         Err(e) => {
             tracing::error!(error = %e, "failed to resolve storage path");
             eprintln!("error: {e}");
-            std::process::exit(1);
+            Err(Failed)
         }
     }
 }
 
-/// Binary wrapper over [`scp_node::self_host::resolve_storage_key`] that exits on error.
-async fn resolve_storage_key_or_exit(storage_dir: &std::path::Path) -> Zeroizing<[u8; 32]> {
+/// Binary wrapper over [`scp_node::self_host::resolve_storage_key`] that logs an error.
+async fn resolve_storage_key(storage_dir: &std::path::Path) -> Run<Zeroizing<[u8; 32]>> {
     match scp_node::self_host::resolve_storage_key(storage_dir).await {
-        Ok(k) => k,
+        Ok(k) => Ok(k),
         Err(e) => {
             tracing::error!(error = %e, "failed to resolve storage encryption key");
-            std::process::exit(1);
+            Err(Failed)
         }
     }
 }
@@ -381,9 +392,9 @@ const CLOUD_BLOBS_FEATURE: &str = "cloud-blobs";
 // ---------------------------------------------------------------------------
 
 /// Runs a bare relay server (same as `scp-relay` binary).
-async fn run_relay_only() {
-    let backend = or_exit(startup::backend_choice_from_env(CLOUD_BLOBS_FEATURE));
-    let mut config = or_exit(startup::relay_config_from_env());
+async fn run_relay_only(pool: &ConnectionPool) -> Run {
+    let backend = logged(startup::backend_choice_from_env(CLOUD_BLOBS_FEATURE))?;
+    let mut config = logged(startup::relay_config_from_env())?;
     tracing::info!(
         bind_addr = %config.bind_addr,
         max_blob_size = config.max_blob_size,
@@ -394,19 +405,19 @@ async fn run_relay_only() {
     // A relay-only node is a standalone relay, so its operator selects push
     // exactly as an scp-relay operator does (PUSH-012). Read before the blob
     // store opens, so a refusal leaves no blob store behind.
-    let push = or_exit(startup::push_selection_from_env().await);
-    config.push = or_exit(startup::push_role_from(push).await);
+    let push = logged(startup::push_selection_from_env().await)?;
+    config.push = logged(startup::push_role_from(pool, push).await)?;
     startup::log_push_role(&config.push);
 
-    let storage = Arc::new(or_exit(startup::storage_from_env(backend).await));
-    let shutdown = or_exit(shutdown::shutdown_signal().map_err(startup::StartupError::from));
+    let storage = Arc::new(logged(startup::storage_from_env(pool, backend).await)?);
+    let shutdown = logged(shutdown::shutdown_signal().map_err(startup::StartupError::from))?;
     let server = RelayServer::new(config, storage);
 
     let (handle, local_addr) = match server.start().await {
         Ok(pair) => pair,
         Err(e) => {
             tracing::error!(error = %e, "relay failed to start");
-            std::process::exit(1);
+            return Err(Failed);
         }
     };
 
@@ -417,6 +428,7 @@ async fn run_relay_only() {
     tracing::info!("shutdown signal received, stopping relay");
     handle.shutdown();
     tracing::info!("relay stopped");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -459,16 +471,16 @@ fn ephemeral_blob_backend() -> BlobStorageBackend {
 /// no in-memory DHT client. A production build reached with `--ephemeral` exits
 /// with an error (see the dispatch in `main`).
 #[cfg(feature = "testing")]
-async fn run_full_node_ephemeral() {
+async fn run_full_node_ephemeral() -> Run {
     use scp_clock::SystemClock;
     use scp_dht::InMemoryDhtClient;
     use scp_identity::{DidDht, InMemorySequenceStore};
     use scp_platform::in_memory::InMemoryStorage;
     use scp_platform::testing::InMemoryKeyCustody;
 
-    exit_on_ignored_cloud_backend("--ephemeral", EPHEMERAL_STORE);
-    let domain = require_domain();
-    let http_addr = node_http_addr();
+    refuse_ignored_cloud_backend("--ephemeral", EPHEMERAL_STORE)?;
+    let domain = require_domain()?;
+    let http_addr = node_http_addr()?;
 
     tracing::info!(
         domain = %domain,
@@ -524,21 +536,25 @@ async fn run_full_node_ephemeral() {
         // registration store.
         PushSlot::Disabled,
     )
-    .await;
+    .await
 }
 
 // ---------------------------------------------------------------------------
 // Full node mode — persistent (default)
 // ---------------------------------------------------------------------------
 
-/// Opens an encrypted `SQLite` database via [`scp_node::self_host::open_sqlite`], exiting
-/// on failure.
-async fn open_sqlite_or_exit(dir: &std::path::Path, key: &Zeroizing<[u8; 32]>) -> SqliteStorage {
-    match scp_node::self_host::open_sqlite(dir, key).await {
-        Ok(s) => s,
+/// Opens an encrypted `SQLite` database under `pool` via
+/// [`scp_node::self_host::open_sqlite`], logging a failure.
+async fn open_sqlite(
+    pool: &ConnectionPool,
+    dir: &std::path::Path,
+    key: &Zeroizing<[u8; 32]>,
+) -> Run<SqliteStorage> {
+    match scp_node::self_host::open_sqlite(pool, dir, key).await {
+        Ok(s) => Ok(s),
         Err(e) => {
             tracing::error!(error = %e, path = %dir.display(), "failed to open SQLite storage");
-            std::process::exit(1);
+            Err(Failed)
         }
     }
 }
@@ -555,33 +571,34 @@ async fn open_sqlite_or_exit(dir: &std::path::Path, key: &Zeroizing<[u8; 32]>) -
 /// one handle via `Arc::clone` (which implements [`Storage`]/[`EncryptedStorage`]
 /// through the blanket `Arc<T>` impls) keeps exactly one lock holder.
 async fn init_persistent_storage(
+    pool: &ConnectionPool,
     storage_path: Option<&PathBuf>,
-) -> (
+) -> Run<(
     PathBuf,
     Zeroizing<[u8; 32]>,
     Arc<SqliteStorage>,
     Arc<SqliteKeyCustody>,
-) {
-    let storage_dir = resolve_storage_path_or_exit(storage_path);
-    let storage_key = resolve_storage_key_or_exit(&storage_dir).await;
+)> {
+    let storage_dir = resolve_storage_path(storage_path)?;
+    let storage_key = resolve_storage_key(&storage_dir).await?;
 
-    let node_storage = Arc::new(open_sqlite_or_exit(&storage_dir, &storage_key).await);
-    let custody_storage = open_sqlite_or_exit(&storage_dir.join("custody"), &storage_key).await;
+    let node_storage = Arc::new(open_sqlite(pool, &storage_dir, &storage_key).await?);
+    let custody_storage = open_sqlite(pool, &storage_dir.join("custody"), &storage_key).await?;
 
     let custody = match SqliteKeyCustody::new(custody_storage).await {
         Ok(c) => Arc::new(c),
         Err(e) => {
             tracing::error!(error = %e, "failed to initialize persistent key custody");
-            std::process::exit(1);
+            return Err(Failed);
         }
     };
 
-    (storage_dir, storage_key, node_storage, custody)
+    Ok((storage_dir, storage_key, node_storage, custody))
 }
 
 /// Validates that the storage directory can be created and is writable via
-/// [`scp_node::self_host::validate_storage_path`], exiting with a clear message on failure.
-async fn validate_storage_path_or_exit(dir: &std::path::Path) {
+/// [`scp_node::self_host::validate_storage_path`], logging a clear message on failure.
+async fn validate_storage_path(dir: &std::path::Path) -> Run {
     if let Err(e) = scp_node::self_host::validate_storage_path(dir).await {
         tracing::error!(error = %e, path = %dir.display(), "storage path is not usable");
         eprintln!(
@@ -589,8 +606,9 @@ async fn validate_storage_path_or_exit(dir: &std::path::Path) {
              Ensure the parent directory exists and is writable, \
              or specify a different path with --storage-path."
         );
-        std::process::exit(1);
+        return Err(Failed);
     }
+    Ok(())
 }
 
 /// Runs the full node with persistent `SQLite` storage (the default mode). A
@@ -598,30 +616,30 @@ async fn validate_storage_path_or_exit(dir: &std::path::Path) {
 /// requirement` (`IdentityError::NoIndependentSubstrate`, `SCP-IDENT-1100`) and
 /// exits 1, because the node asks for
 /// a newly generated identity on every run.
-async fn run_full_node_persistent(storage_path: Option<&PathBuf>) {
+async fn run_full_node_persistent(pool: &ConnectionPool, storage_path: Option<&PathBuf>) -> Run {
     // Parse the blob backend before anything below creates the storage
     // directory, the storage key, or a store, so a backend this build cannot
     // serve exits with nothing left on disk.
-    let backend = or_exit(startup::backend_choice_from_env(CLOUD_BLOBS_FEATURE));
+    let backend = logged(startup::backend_choice_from_env(CLOUD_BLOBS_FEATURE))?;
     // The push platforms and their credentials load here, through the loaders
     // `scp-relay` uses, for the same reason: an unset platform list or a bad
     // credential exits before the storage directory exists (PUSH-012, spec
     // §17.17.1 SCP-CAPSEL-8000). The store is the node's own, so a set store
     // variable exits here too (SCP-CAPSEL-8001).
-    let push_senders = or_exit(startup::push_senders_from_env().await);
-    let domain = require_domain();
-    let http_addr = node_http_addr();
+    let push_senders = logged(startup::push_senders_from_env().await)?;
+    let domain = require_domain()?;
+    let http_addr = node_http_addr()?;
 
     // Persistent mode: the durable blob backend the operator named in
     // `SCP_RELAY_STORAGE_BACKEND` (no default), configured by
     // `SCP_RELAY_STORAGE_PATH` — the same explicit selection relay-only mode
     // makes (SCP-CAPINJECT-010). It opens before the node storage directory and
     // key exist, so a missing or relative blob path exits with neither created.
-    let blob_storage = or_exit(startup::storage_from_env(backend).await);
+    let blob_storage = logged(startup::storage_from_env(pool, backend).await)?;
 
     // Validate the storage path upfront before attempting to open databases.
-    let resolved_path = resolve_storage_path_or_exit(storage_path);
-    validate_storage_path_or_exit(&resolved_path).await;
+    let resolved_path = resolve_storage_path(storage_path)?;
+    validate_storage_path(&resolved_path).await?;
 
     // The single root `SqliteStorage` handle `init_persistent_storage` opens
     // (held alive via `node_storage_arc`) is the ONLY root handle and is
@@ -630,12 +648,12 @@ async fn run_full_node_persistent(storage_path: Option<&PathBuf>) {
     // advisory-lock conflict. The storage key's one further use is the push
     // store below.
     let (storage_dir, storage_key, node_storage_arc, custody) =
-        init_persistent_storage(storage_path).await;
+        init_persistent_storage(pool, storage_path).await?;
 
     // Push registrations are relay data, kept beside the node's other stores
     // in its storage directory and keyed with the instance storage key, as
     // the node's other databases are (PUSH-012).
-    let push = or_exit(push_slot_from(push_senders, &storage_dir, &storage_key).await);
+    let push = logged(push_slot_from(pool, push_senders, &storage_dir, &storage_key).await)?;
     drop(storage_key);
 
     tracing::info!(
@@ -655,8 +673,8 @@ async fn run_full_node_persistent(storage_path: Option<&PathBuf>) {
 
     // Explicit parse: a typo (e.g. "memroy") must NOT silently fall through to
     // the production DHT, which would publish the host's address to the network.
-    match parse_dht_mode_or_exit() {
-        // `parse_dht_mode_or_exit` returns `Disabled` for `SCP_NODE_DHT_MODE=disabled`,
+    match parse_dht_mode()? {
+        // `parse_dht_mode` returns `Disabled` for `SCP_NODE_DHT_MODE=disabled`,
         // which only `--self-host` honours; the full relay node must publish its
         // DID, so this arm exits with guidance to use `--self-host`.
         scp_node::DhtMode::Disabled => {
@@ -664,7 +682,7 @@ async fn run_full_node_persistent(storage_path: Option<&PathBuf>) {
                 "DhtMode::Disabled is not a full-relay-node mode — the node must publish its DID. \
                  Use --self-host for a non-publishing hosted site."
             );
-            std::process::exit(1);
+            Err(Failed)
         }
         #[cfg(feature = "testing")]
         scp_node::DhtMode::Memory => {
@@ -688,7 +706,7 @@ async fn run_full_node_persistent(storage_path: Option<&PathBuf>) {
                 blob_storage,
                 push,
             )
-            .await;
+            .await
         }
         scp_node::DhtMode::Production => {
             // DHT HTTP gateways come from the same env var the self-host path
@@ -703,7 +721,7 @@ async fn run_full_node_persistent(storage_path: Option<&PathBuf>) {
                 Ok(method) => method,
                 Err(e) => {
                     tracing::error!(error = %e, "failed to build production DID method");
-                    std::process::exit(1);
+                    return Err(Failed);
                 }
             };
             // Reuse the single root handle (shared via `Arc`) rather than reopening,
@@ -717,7 +735,7 @@ async fn run_full_node_persistent(storage_path: Option<&PathBuf>) {
                 blob_storage,
                 push,
             )
-            .await;
+            .await
         }
     }
 }
@@ -735,6 +753,7 @@ const PUSH_STORE_FILE: &str = "push.sqlite";
 /// [`startup::PushStartupError::NodeStoreOpen`] when the store cannot be
 /// opened. Nothing falls back to another store (SCP-CAPSEL-8001).
 async fn push_slot_from(
+    pool: &ConnectionPool,
     senders: startup::PushSenderSelection,
     storage_dir: &std::path::Path,
     storage_key: &[u8; 32],
@@ -747,14 +766,15 @@ async fn push_slot_from(
         startup::PushSenderSelection::Enabled(senders) => *senders,
     };
     let path = storage_dir.join(PUSH_STORE_FILE);
-    let store = match PushRegistrationStore::open_sqlite(&path, PushStoreAtRest::Keyed(storage_key))
-        .await
-    {
-        Ok(store) => store,
-        Err(error) => {
-            return Err(startup::PushStartupError::NodeStoreOpen { path, error }.into());
-        }
-    };
+    let store =
+        match PushRegistrationStore::open_sqlite(pool, &path, PushStoreAtRest::Keyed(storage_key))
+            .await
+        {
+            Ok(store) => store,
+            Err(error) => {
+                return Err(startup::PushStartupError::NodeStoreOpen { path, error }.into());
+            }
+        };
     // No field carries a credential, only which platforms have a sender.
     tracing::info!(
         apns = senders.apns.is_some(),
@@ -773,10 +793,10 @@ async fn push_slot_from(
 // ---------------------------------------------------------------------------
 // Shared helpers
 
-/// Parses `SCP_NODE_DHT_MODE` from the environment and exits on unrecognised
-/// values. The fail-closed exit prevents a typo (e.g. "memroy") from silently
+/// Parses `SCP_NODE_DHT_MODE` from the environment and refuses unrecognised
+/// values. The fail-closed refusal prevents a typo (e.g. "memroy") from silently
 /// falling through to the production DHT and publishing the host's address.
-fn parse_dht_mode_or_exit() -> scp_node::DhtMode {
+fn parse_dht_mode() -> Run<scp_node::DhtMode> {
     // The full relay node publishes its DID so peers can discover it, so its
     // shipped DHT mode is `production`. `memory` (the in-memory §17.17.3
     // nullifier) is a test-harness value compiled only under `testing`. The
@@ -788,22 +808,22 @@ fn parse_dht_mode_or_exit() -> scp_node::DhtMode {
     // running a public server.)
     let raw = env::var("SCP_NODE_DHT_MODE").unwrap_or_else(|_| "production".into());
     match raw.as_str() {
-        "production" => scp_node::DhtMode::Production,
+        "production" => Ok(scp_node::DhtMode::Production),
         // `disabled` (DHT layer off, no publish) is honoured by the `--self-host`
         // path (`serve_hosted_site` resolves via the relay layer without
         // publishing). The full relay node rejects it in its own match — it must
         // publish its DID to be discoverable.
-        "disabled" => scp_node::DhtMode::Disabled,
+        "disabled" => Ok(scp_node::DhtMode::Disabled),
         // `memory` compiles only under the `testing` feature — never shipped.
         #[cfg(feature = "testing")]
-        "memory" => scp_node::DhtMode::Memory,
+        "memory" => Ok(scp_node::DhtMode::Memory),
         other => {
             tracing::error!(
                 value = %other,
                 "unrecognized SCP_NODE_DHT_MODE (expected 'production' or 'disabled'); \
                  refusing to default to production DHT to avoid unintended IP publication"
             );
-            std::process::exit(1);
+            Err(Failed)
         }
     }
 }
@@ -941,14 +961,15 @@ fn fixed_store_backend_conflict(flag: &str, store: &str, selected: Option<&str>)
     ))
 }
 
-/// Exits the process with [`fixed_store_backend_conflict`]'s error when
+/// Prints [`fixed_store_backend_conflict`]'s error and returns [`Failed`] when
 /// `SCP_RELAY_STORAGE_BACKEND` names `postgres` or `s3`.
-fn exit_on_ignored_cloud_backend(flag: &str, store: &str) {
+fn refuse_ignored_cloud_backend(flag: &str, store: &str) -> Run {
     let selected = std::env::var("SCP_RELAY_STORAGE_BACKEND").ok();
     if let Some(message) = fixed_store_backend_conflict(flag, store, selected.as_deref()) {
         eprintln!("{message}");
-        std::process::exit(1);
+        return Err(Failed);
     }
+    Ok(())
 }
 
 /// Where `--self-host` stores blobs, as its rejection message words it.
@@ -965,7 +986,7 @@ const EPHEMERAL_STORE: &str = "in memory";
 /// the [`scp_node::host_site_until`] library function. The library does the
 /// real work (build node, deploy, serve, refresh, teardown); this wrapper owns
 /// only the binary-only concerns: env/CLI parsing, the banner, and the live-URL
-/// banner (printed via the `on_ready` callback). On error the process exits 1.
+/// banner (printed via the `on_ready` callback). On error it returns [`Failed`].
 ///
 /// Opens an inbound TCP port to the public internet (via NAT-PMP/UPnP when the
 /// `upnp` feature is built). Whether the host's address is published to the
@@ -974,16 +995,20 @@ const EPHEMERAL_STORE: &str = "in memory";
 /// still reachable on the opened port, the address is just not DHT-discoverable
 /// (share it out-of-band). `disabled` is valid with NAT probing on or off. See the
 /// startup banner.
-async fn run_self_host(storage_path: Option<&PathBuf>, site_dir: Option<&PathBuf>) {
-    exit_on_ignored_cloud_backend("--self-host", SELF_HOST_STORE);
-    let port: u16 = or_exit(startup::env_or("SCP_NODE_SELF_HOST_PORT", 8443u16));
+async fn run_self_host(
+    pool: &ConnectionPool,
+    storage_path: Option<&PathBuf>,
+    site_dir: Option<&PathBuf>,
+) -> Run {
+    refuse_ignored_cloud_backend("--self-host", SELF_HOST_STORE)?;
+    let port: u16 = logged(startup::env_or("SCP_NODE_SELF_HOST_PORT", 8443u16))?;
     let plaintext = self_host_plaintext();
     let skip_nat = self_host_skip_nat();
 
     // -- DHT mode: production pkarr by default; disabled for "reachable but not
     //    DHT-discoverable" hosting. Parsed BEFORE the banner so the banner can
     //    state the actual disclosure posture (disabled = address NOT published). --
-    let dht_mode = parse_dht_mode_or_exit();
+    let dht_mode = parse_dht_mode()?;
     let publishes_dht = matches!(dht_mode, scp_node::DhtMode::Production);
 
     // -- Loud startup banner BEFORE opening any socket --
@@ -1002,20 +1027,20 @@ async fn run_self_host(storage_path: Option<&PathBuf>, site_dir: Option<&PathBuf
         "self-host mode enabled — opening inbound port to the public internet"
     );
 
-    let refresh_secs: u64 = or_exit(startup::env_or(
+    let refresh_secs: u64 = logged(startup::env_or(
         "SCP_NODE_SELF_HOST_REFRESH_SECS",
         // The default refresh interval is reach-independent; read it off a
         // throwaway `defaults(...)` (there is no whole-struct `Default` — M4).
-        scp_node::HostSiteConfig::defaults(Reach::Local)
+        scp_node::HostSiteConfig::defaults(Reach::Local, pool.clone())
             .refresh_interval
             .as_secs(),
-    ))
+    ))?
     .max(1);
 
-    let projection_rate_limit: u32 = or_exit(startup::env_or(
+    let projection_rate_limit: u32 = logged(startup::env_or(
         "SCP_NODE_PROJECTION_RATE_LIMIT",
         scp_node::DEFAULT_PROJECTION_RATE_LIMIT,
-    ));
+    ))?;
 
     // -- Lower the binary's `plaintext` / `skip_nat` booleans onto the
     //    construction-pattern enums (ADR-052 M1): `plaintext` → `TlsMode`,
@@ -1034,6 +1059,7 @@ async fn run_self_host(storage_path: Option<&PathBuf>, site_dir: Option<&PathBuf
 
     let config = scp_node::HostSiteConfig {
         reach,
+        pool: pool.clone(),
         tls,
         dht: dht_mode,
         site_dir: site_dir.cloned(),
@@ -1049,13 +1075,14 @@ async fn run_self_host(storage_path: Option<&PathBuf>, site_dir: Option<&PathBuf
         })),
     };
 
-    let shutdown = or_exit(shutdown::shutdown_signal().map_err(startup::StartupError::from));
+    let shutdown = logged(shutdown::shutdown_signal().map_err(startup::StartupError::from))?;
     if let Err(e) = scp_node::host_site_until(config, shutdown).await {
         tracing::error!(error = %e, "self-host mode failed");
-        std::process::exit(1);
+        return Err(Failed);
     }
 
     tracing::info!("scp-node (self-host) stopped");
+    Ok(())
 }
 
 /// Logs and prints the live site URL after a successful deploy.
@@ -1103,21 +1130,21 @@ fn print_self_host_live_url(ready: &scp_node::HostSiteReady) {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/// Reads `SCP_NODE_DOMAIN` or exits with an error.
-fn require_domain() -> String {
+/// Reads `SCP_NODE_DOMAIN`, logging an error when it is unset or empty.
+fn require_domain() -> Run<String> {
     match env::var("SCP_NODE_DOMAIN") {
-        Ok(d) if !d.is_empty() => d,
+        Ok(d) if !d.is_empty() => Ok(d),
         _ => {
             tracing::error!("SCP_NODE_DOMAIN is required in full node mode");
-            std::process::exit(1);
+            Err(Failed)
         }
     }
 }
 
 /// Reads the HTTP bind address from env, returns the default when it is unset,
-/// and exits 1 when it does not parse.
-fn node_http_addr() -> SocketAddr {
-    or_exit(startup::env_or(
+/// and returns [`Failed`] when it does not parse.
+fn node_http_addr() -> Run<SocketAddr> {
+    logged(startup::env_or(
         "SCP_NODE_BIND_ADDR",
         SocketAddr::from(([0, 0, 0, 0], 9000)),
     ))
@@ -1174,15 +1201,15 @@ async fn run_node_with<
     // Whether the relay offers push, selected by the caller like
     // `blob_storage` (PUSH-012).
     push: PushSlot,
-) {
+) -> Run {
     let use_self_signed = env_flag_is_truthy(env::var("SCP_NODE_TLS_SELF_SIGNED").ok().as_deref());
 
     let use_dns_provider = env_flag_is_truthy(env::var("SCP_NODE_DNS_PROVIDER").ok().as_deref());
 
-    let projection_rate: u32 = or_exit(startup::env_or(
+    let projection_rate: u32 = logged(startup::env_or(
         "SCP_NODE_PROJECTION_RATE_LIMIT",
         scp_node::DEFAULT_PROJECTION_RATE_LIMIT,
-    ));
+    ))?;
 
     // Decide TLS + DNS provider from the two env booleans BEFORE building the
     // config (ADR-052 Phase B-P2). The three TLS arms map exactly onto the
@@ -1200,16 +1227,17 @@ async fn run_node_with<
         // DNS subdomain provider: derive domain from DID, register with DNS
         // API for zero-config TLS (#642). The configured domain is overridden
         // during build() after identity resolution.
-        let public_ip: std::net::IpAddr = env::var("SCP_NODE_PUBLIC_IP")
-            .unwrap_or_else(|_| {
-                tracing::error!("SCP_NODE_PUBLIC_IP is required when SCP_NODE_DNS_PROVIDER=1");
-                std::process::exit(1);
-            })
-            .parse()
-            .unwrap_or_else(|e| {
+        let Ok(public_ip) = env::var("SCP_NODE_PUBLIC_IP") else {
+            tracing::error!("SCP_NODE_PUBLIC_IP is required when SCP_NODE_DNS_PROVIDER=1");
+            return Err(Failed);
+        };
+        let public_ip: std::net::IpAddr = match public_ip.parse() {
+            Ok(ip) => ip,
+            Err(e) => {
                 tracing::error!(error = %e, "invalid SCP_NODE_PUBLIC_IP");
-                std::process::exit(1);
-            });
+                return Err(Failed);
+            }
+        };
 
         let port = http_addr.port();
 
@@ -1266,7 +1294,7 @@ async fn run_node_with<
         Ok(n) => n,
         Err(e) => {
             tracing::error!(error = %e, "application node failed to build");
-            std::process::exit(1);
+            return Err(Failed);
         }
     };
 
@@ -1284,13 +1312,14 @@ async fn run_node_with<
     // Install Prometheus metrics recorder and add /metrics endpoint (#1467).
     let metrics_router = install_metrics_recorder();
 
-    let shutdown = or_exit(shutdown::shutdown_signal().map_err(startup::StartupError::from));
+    let shutdown = logged(shutdown::shutdown_signal().map_err(startup::StartupError::from))?;
     if let Err(e) = node.serve(metrics_router, shutdown).await {
         tracing::error!(error = %e, "application node exited with error");
-        std::process::exit(1);
+        return Err(Failed);
     }
 
     tracing::info!("scp-node stopped");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1333,55 +1362,105 @@ fn install_metrics_recorder() -> axum::Router {
 // Entry point
 // ---------------------------------------------------------------------------
 
-#[tokio::main]
-async fn main() {
+/// Exit status after a run panicked, matching the status Rust's runtime gives an
+/// uncaught panic.
+const PANIC_EXIT_STATUS: u8 = 101;
+
+/// How long [`main`] waits for the runtime's tasks before it fences the pool.
+/// Dropping the runtime instead would wait without bound for blocking tasks.
+const RUNTIME_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Builds the runtime and the connection pool, runs the selected mode, then
+/// shuts the runtime down and fences the pool before the process exits (spec
+/// §17.6, Connections at Process Exit).
+///
+/// No path in this binary calls `std::process::exit`: a failure returns
+/// [`Failed`], and a panic is caught here, so the fence runs on every exit
+/// path. A connection still held when the fence's limit passes ends the
+/// process with status 70.
+fn main() -> ExitCode {
     let config = parse_args();
 
     if config.show_help {
         print_help();
+        return ExitCode::SUCCESS;
     }
 
     if let Some(error) = conflicting_modes(&config) {
         eprintln!("{error}");
-        std::process::exit(1);
+        return ExitCode::FAILURE;
     }
 
     if let Some(error) = unavailable_mode(&config, cfg!(feature = "testing")) {
         eprintln!("{error}");
-        std::process::exit(1);
+        return ExitCode::FAILURE;
     }
 
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("error: failed to build the tokio runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let pool = match ConnectionPool::new() {
+        Ok(pool) => pool,
+        Err(e) => {
+            eprintln!("error: failed to construct the SQLCipher connection pool: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(run(&config, &pool))
+    }));
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+    pool.fence_or_terminate();
+
+    match outcome {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(Failed)) => ExitCode::FAILURE,
+        Err(_) => ExitCode::from(PANIC_EXIT_STATUS),
+    }
+}
+
+/// Runs the mode `config` selects, opening every `SQLCipher` store under `pool`.
+async fn run(config: &CliConfig, pool: &ConnectionPool) -> Run {
     // --health: probe the appropriate bind address and exit.
     if config.health {
         let addr: SocketAddr = if config.relay_only {
-            or_exit(startup::env_or(
+            logged(startup::env_or(
                 "SCP_RELAY_BIND_ADDR",
                 SocketAddr::from(([127, 0, 0, 1], 9000)),
-            ))
+            ))?
         } else if config.self_host {
             // Self-host binds the site listener on SCP_NODE_SELF_HOST_PORT
             // (default 8443), NOT SCP_NODE_BIND_ADDR. Probe that port on
             // loopback so `--health` matches the port `--self-host` opens.
-            let port: u16 = or_exit(startup::env_or("SCP_NODE_SELF_HOST_PORT", 8443u16));
+            let port: u16 = logged(startup::env_or("SCP_NODE_SELF_HOST_PORT", 8443u16))?;
             SocketAddr::from(([127, 0, 0, 1], port))
         } else {
-            or_exit(startup::env_or(
+            logged(startup::env_or(
                 "SCP_NODE_BIND_ADDR",
                 SocketAddr::from(([127, 0, 0, 1], 9000)),
-            ))
+            ))?
         };
-        if startup::health_check(addr).await {
-            return;
-        }
-        std::process::exit(1);
+        return if startup::health_check(addr).await {
+            Ok(())
+        } else {
+            Err(Failed)
+        };
     }
 
-    or_exit(startup::init_tracing());
+    logged(startup::init_tracing())?;
 
     if config.relay_only {
-        run_relay_only().await;
+        run_relay_only(pool).await
     } else if config.self_host {
-        run_self_host(config.storage_path.as_ref(), config.site_dir.as_ref()).await;
+        run_self_host(pool, config.storage_path.as_ref(), config.site_dir.as_ref()).await
     } else if config.ephemeral {
         // Ephemeral mode wires in-memory subsystems (incl. the §17.17.3 in-memory
         // DHT nullifier), so it is compiled only under the `testing` feature
@@ -1389,14 +1468,15 @@ async fn main() {
         // fails closed at `unavailable_mode` above, before the `--health`
         // probe; this arm refuses again rather than fall through to exit 0.
         #[cfg(feature = "testing")]
-        run_full_node_ephemeral().await;
+        let ran = run_full_node_ephemeral().await;
         #[cfg(not(feature = "testing"))]
-        {
+        let ran = {
             eprintln!("{EPHEMERAL_UNAVAILABLE}");
-            std::process::exit(1);
-        }
+            Err(Failed)
+        };
+        ran
     } else {
-        run_full_node_persistent(config.storage_path.as_ref()).await;
+        run_full_node_persistent(pool, config.storage_path.as_ref()).await
     }
 }
 
@@ -1496,13 +1576,20 @@ mod tests {
         };
         let dir = tempfile::tempdir()?;
         let key = [0x5a; 32];
+        let pool = scp_sqlite_pools::ConnectionPool::new()?;
 
-        let disabled =
-            push_slot_from(startup::PushSenderSelection::Disabled, dir.path(), &key).await;
+        let disabled = push_slot_from(
+            &pool,
+            startup::PushSenderSelection::Disabled,
+            dir.path(),
+            &key,
+        )
+        .await;
         assert!(matches!(disabled, Ok(PushSlot::Disabled)), "{disabled:?}");
         assert!(!dir.path().join(PUSH_STORE_FILE).exists());
 
         let enabled = push_slot_from(
+            &pool,
             startup::PushSenderSelection::Enabled(Box::new(startup::NodePushSenders {
                 senders: scp_transport::relay::push_gate::PushSenders {
                     apns: Some(apns()?),
@@ -1525,17 +1612,18 @@ mod tests {
 
         // The store is keyed with the instance key: it opens with that key
         // and with no other, and not unkeyed.
-        PushRegistrationStore::open_sqlite(&path, PushStoreAtRest::Keyed(&key)).await?;
+        PushRegistrationStore::open_sqlite(&pool, &path, PushStoreAtRest::Keyed(&key)).await?;
         for other in [
             PushStoreAtRest::Unkeyed,
             PushStoreAtRest::Keyed(&[0xa5; 32]),
         ] {
-            let opened = PushRegistrationStore::open_sqlite(&path, other).await;
+            let opened = PushRegistrationStore::open_sqlite(&pool, &path, other).await;
             assert!(opened.is_err(), "{other:?} opened the keyed store");
         }
 
         let missing = dir.path().join("no-such-dir");
         let refused = push_slot_from(
+            &pool,
             startup::PushSenderSelection::Enabled(Box::new(startup::NodePushSenders {
                 senders: scp_transport::relay::push_gate::PushSenders {
                     apns: Some(apns()?),

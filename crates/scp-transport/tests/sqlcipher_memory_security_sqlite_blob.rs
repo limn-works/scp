@@ -20,27 +20,31 @@ use scp_transport::native::sqlite_blob::SqliteBlobStore;
 /// `SQLCipher`'s process-wide memory-security setting as `PRAGMA
 /// cipher_memory_security` reports it on a fresh probe connection: `"1"` once
 /// a connection has turned it on and `SQLCipher`'s allocator has run.
-fn memory_security() -> String {
-    let probe = scp_sqlite_pools::open_in_memory().expect("probe connection should open");
+fn memory_security(pool: &scp_sqlite_pools::ConnectionPool) -> String {
+    let probe = scp_sqlite_pools::open_in_memory(pool).expect("probe connection should open");
     probe
+        .lock()
+        .expect("the probe connection should lock")
         .query_row("PRAGMA cipher_memory_security", [], |row| row.get(0))
         .expect("SQLCipher should report cipher_memory_security")
 }
 
 #[test]
 fn sqlite_blob_store_turns_on_sqlcipher_memory_security() {
+    let pool =
+        scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct");
     assert_eq!(
-        memory_security(),
+        memory_security(&pool),
         "0",
         "nothing has turned memory security on yet"
     );
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
-    let store = SqliteBlobStore::open(&dir.path().join("blobs.db"))
+    let store = SqliteBlobStore::open(&pool, &dir.path().join("blobs.db"))
         .expect("SqliteBlobStore::open should succeed");
 
     assert_eq!(
-        memory_security(),
+        memory_security(&pool),
         "1",
         "SqliteBlobStore::open must set PRAGMA cipher_memory_security = ON"
     );

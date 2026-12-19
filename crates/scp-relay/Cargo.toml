@@ -23,6 +23,9 @@ scp-transport = { path = "../scp-transport", version = "=0.1.0-beta.2", features
     "redb-blob",
     "startup",
 ] }
+# The pool the relay's SQLCipher stores open under; `main` fences it before
+# the process exits (spec §17.6, Connections at Process Exit).
+scp-sqlite-pools = { path = "../scp-sqlite-pools", version = "=0.1.0-beta.2" }
 axum = "0.8"
 tokio = { workspace = true }
 tracing = { workspace = true }

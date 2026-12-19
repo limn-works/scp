@@ -44,15 +44,21 @@
 //!
 //! # Shutdown ordering
 //!
-//! napi-rs registered cleanup hooks block the Node.js process from exiting
-//! until all outstanding JavaScript references to Rust objects are released.
-//! A global `HANDLE_COUNT` tracks live opaque handle objects; all four
-//! opaque types (`NapiIdentity`, `NapiContextHandle`, `NapiUcanToken`,
-//! `NapiTransportManager`) decrement it in their `Drop` impl.
+//! A global `HANDLE_COUNT` counts live opaque handle objects; all four opaque
+//! types (`NapiIdentity`, `NapiContextHandle`, `NapiUcanToken`,
+//! `NapiTransportManager`) decrement it in their `Drop` impl. Nothing waits
+//! on it at exit.
 //!
-//! `scp_shutdown` waits (with a configurable timeout, default 5 seconds)
-//! for `HANDLE_COUNT` to reach zero before allowing the tokio runtime to
-//! be dropped. See `sdk-common.md` "FFI Async Bridging Risks" rule 4.
+//! SCP registers no exit hook for `RUNTIME`, and Rust never drops a `static`,
+//! so the runtime's worker threads can still be running SCP code when the
+//! process exits. napi-rs 3.8.3's cleanup hook calls `shutdown_background()`
+//! on napi-rs's own runtime, which waits for nothing. An instance shut down
+//! with `shutdown(timeoutMillis)` has drained its contexts first; an instance
+//! that is not keeps its stores open through exit, and its
+//! `ConnectionPool`'s exit handler fences their `SQLCipher` connections
+//! before `SQLCipher`'s teardown runs (spec 17 §17.6, Connections at Process
+//! Exit; ADR-022 item 11, amended 2026-12-19; `sdk-common.md` "FFI Async
+//! Bridging Risks" rule 4).
 //!
 //! # Direct `scp-core` calls
 //!
@@ -74,7 +80,6 @@ use scp_alloc as _;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use napi_derive::napi;
 
@@ -169,11 +174,6 @@ pub mod testing;
 /// Stored in a `OnceLock` for thread-safe lazy initialization. All async
 /// bridge functions access this runtime via [`runtime()`].
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
-/// Grace period for in-flight tasks during process exit.
-/// 5 seconds per ADR-022 acceptance criterion 7.
-#[allow(dead_code)]
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Returns a handle to the shared tokio runtime, initializing it on first call.
 ///

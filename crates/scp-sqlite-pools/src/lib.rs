@@ -109,18 +109,89 @@
 //! a refusal after the key statement would come after `SQLite` had freed
 //! blocks holding the key's hex text unwiped. A plain `SQLite` returns no row,
 //! so the readback also shows `SQLCipher` is the linked engine.
+//!
+//! # Connections at process exit
+//!
+//! `SQLCipher` frees its crypto provider, private heap, and mutexes in an exit
+//! handler it registers when `SQLite` starts and in a static finalizer, and on
+//! the `OpenSSL` provider libcrypto frees its state in an exit handler of its
+//! own. A thread that runs `SQLCipher` code after that teardown begins reads
+//! freed memory (spec §17.6, Connections at Process Exit).
+//!
+//! Every connection therefore belongs to a [`ConnectionPool`]. [`open`] and
+//! [`open_in_memory`] take the pool and return a [`GuardedConnection`] that
+//! the pool tracks; [`ConnectionPool::new`] is the only way to obtain a pool,
+//! and the pool keeps its state in the object, never in process-global state
+//! (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment
+//! 2026-12-19). On Unix, `new` opens `SQLite`'s probe connection first, which
+//! makes `SQLCipher` and libcrypto register their exit handlers, and then
+//! registers the pool's own handler with `__cxa_atexit`. C runs exit handlers
+//! newest first, so the pool's handler runs before theirs and before the
+//! static finalizers.
+//!
+//! The handler and [`ConnectionPool::fence`] run one routine. It sets the
+//! pool's `exiting` flag, after which every open through the pool and every
+//! [`GuardedConnection::lock`] fails with [`PoolsError::ProcessExiting`]
+//! without running `SQLCipher` code. It waits [`EXIT_GRACE`] for opens in
+//! flight and for each connection's lock, interrupts every statement still
+//! running, and waits until [`EXIT_LIMIT`] in total. When a lock is still held
+//! then, the handler ends the process with `_exit(70)`, which runs no later
+//! exit handler. The routine closes no connection: a connection left open and
+//! untouched at exit is permitted, and a [`GuardedConnection`] that drops or
+//! closes after the flag is set leaks its connection instead of closing it.
+//!
+//! The crate's limits at exit are those §17.6 states: a pool constructed after
+//! `SQLCipher`'s teardown began opens its probe unfenced; on Apple platforms a
+//! second concurrent `exit` takes no lock; connections the host application or
+//! the Swift SDK's `AppleStorage` open on the same `SQLCipher` copy are outside
+//! every pool; and on Windows, where exit registration takes no argument, an
+//! executable calls [`ConnectionPool::fence_or_terminate`] before it returns
+//! from `main`, and a DLL host relies on process exit terminating every other
+//! thread before `SQLCipher`'s `DllMain` runs.
 
 #![deny(unsafe_code)]
 
 use std::ffi::{c_int, c_void};
 use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::ptr;
-use std::sync::OnceLock;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OptionalExtension, ffi};
+use rusqlite::{Connection, InterruptHandle};
 
-/// Why a `SQLCipher` connection cannot be opened with every reuse path off.
+/// `SQLite`'s C API, for the configuration and status calls a store's tests
+/// make. Clippy's `disallowed-methods` bans its `sqlite3_open` functions
+/// outside this crate, so every connection still opens through [`open`].
+pub use rusqlite::ffi;
+pub use rusqlite::types::{self, ToSql};
+pub use rusqlite::{
+    CachedStatement, Error, ErrorCode, OptionalExtension, Row, Rows, Statement, Transaction,
+    TransactionBehavior, params,
+};
+
+/// How long the exit fence waits for operations in progress before it
+/// interrupts them (spec §17.6, Connections at Process Exit).
+pub const EXIT_GRACE: Duration = Duration::from_secs(1);
+
+/// How long the exit fence waits in total, counted from the moment it sets the
+/// pool's `exiting` flag, before it reports [`PoolsError::ConnectionsStillHeld`]
+/// (spec §17.6, Connections at Process Exit).
+pub const EXIT_LIMIT: Duration = Duration::from_secs(10);
+
+/// The status [`ConnectionPool::fence_or_terminate`] and the exit handler end
+/// the process with when a connection lock is still held at [`EXIT_LIMIT`]
+/// (`EX_SOFTWARE` in `sysexits.h`).
+pub const EXIT_STATUS_STILL_HELD: c_int = 70;
+
+/// How often the fence polls the connection locks.
+const FENCE_POLL: Duration = Duration::from_millis(1);
+
+/// Why a `SQLCipher` connection cannot be opened with every reuse path off, or
+/// cannot be used.
 #[derive(Debug)]
 pub enum PoolsError {
     /// `sqlite3_config(SQLITE_CONFIG_PAGECACHE, NULL, 0, 0)` did not return
@@ -165,6 +236,32 @@ pub enum PoolsError {
     /// The throwaway in-memory connection that probes for a page-cache buffer
     /// could not open, run its statement, or close.
     Probe(rusqlite::Error),
+    /// The process has begun to exit, and the pool's fence has refused the
+    /// open or the operation without running `SQLCipher` code (spec §17.6,
+    /// Connections at Process Exit).
+    ProcessExiting,
+    /// [`GuardedConnection::close`] has closed the connection.
+    Closed,
+    /// A thread panicked while it held the connection's lock, so a statement
+    /// on the connection may have stopped part way.
+    Poisoned,
+    /// The fence reached [`EXIT_LIMIT`] while connection locks were still held
+    /// or opens were still in flight.
+    ConnectionsStillHeld {
+        /// The connection locks still held and the opens still in flight.
+        count: usize,
+    },
+    /// The pool could not keep the library image that holds its exit handler
+    /// loaded until the process exits.
+    PinFailed {
+        /// Which step failed.
+        reason: &'static str,
+    },
+    /// `__cxa_atexit` refused to register the pool's exit handler.
+    ExitRegistration {
+        /// The value `__cxa_atexit` returned.
+        code: c_int,
+    },
 }
 
 impl fmt::Display for PoolsError {
@@ -204,6 +301,30 @@ impl fmt::Display for PoolsError {
                  mark {high_water}), so freed pages could keep decrypted plaintext unwiped"
             ),
             Self::Probe(e) => write!(f, "the page-cache buffer probe failed: {e}"),
+            Self::ProcessExiting => f.write_str(
+                "the process is exiting, so the connection pool refuses every open and every \
+                 operation on its connections",
+            ),
+            Self::Closed => f.write_str("the connection is closed"),
+            Self::Poisoned => f.write_str(
+                "a thread panicked while it held the connection's lock, so the connection \
+                 refuses further operations",
+            ),
+            Self::ConnectionsStillHeld { count } => write!(
+                f,
+                "{count} connection lock(s) or open(s) were still held {} s after process exit \
+                 began",
+                EXIT_LIMIT.as_secs()
+            ),
+            Self::PinFailed { reason } => write!(
+                f,
+                "the connection pool could not keep its exit handler's library loaded: {reason}"
+            ),
+            Self::ExitRegistration { code } => write!(
+                f,
+                "__cxa_atexit refused to register the connection pool's exit handler (returned \
+                 {code})"
+            ),
         }
     }
 }
@@ -216,17 +337,169 @@ impl std::error::Error for PoolsError {
             | Self::LookasideOn { .. }
             | Self::Status { .. }
             | Self::MemorySecurityOff { .. }
-            | Self::PageCacheBufferUsed { .. } => None,
+            | Self::PageCacheBufferUsed { .. }
+            | Self::ProcessExiting
+            | Self::Closed
+            | Self::Poisoned
+            | Self::ConnectionsStillHeld { .. }
+            | Self::PinFailed { .. }
+            | Self::ExitRegistration { .. } => None,
         }
     }
 }
 
-/// Opens the database file at `path` with the page-cache bulk block, the
-/// page-cache buffer, and the lookaside pool all checked off. The caller runs
-/// its key statement next.
+/// Tracks every `SQLCipher` connection an SDK instance, a node, or a relay
+/// opens, and fences them at process exit (spec §17.6, Connections at Process
+/// Exit; ADR-048 §5 amendment 2026-12-19).
+///
+/// Clones share one pool. The owner constructs one pool and passes it, or a
+/// clone, to every store it opens; [`open`] and [`open_in_memory`] require it.
+#[derive(Clone)]
+pub struct ConnectionPool {
+    shared: Arc<PoolShared>,
+}
+
+impl fmt::Debug for ConnectionPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionPool")
+            .field("exiting", &self.shared.exiting.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+/// The state a pool's clones and its exit handler share.
+struct PoolShared {
+    /// Set once by the fence; never cleared.
+    exiting: AtomicBool,
+    /// Opens between their `exiting` check and the moment their connection
+    /// joins `slots`.
+    opens_in_flight: AtomicUsize,
+    /// Every connection the pool opened that has not dropped.
+    slots: Mutex<Vec<Weak<Slot>>>,
+    /// The process that constructed the pool. A fork child inherits the exit
+    /// handler, and the handler does nothing there.
+    #[cfg(unix)]
+    creator_pid: libc::pid_t,
+}
+
+/// One tracked connection.
+///
+/// Invariants: every `sqlite3_close` of the connection runs while the closing
+/// thread holds `conn`'s lock, and a `Slot` drops only with `None` in `conn`.
+struct Slot {
+    conn: Mutex<Option<Connection>>,
+    interrupt: InterruptHandle,
+    /// The thread that holds a [`ConnectionGuard`] on this slot.
+    holder: Mutex<Option<ThreadToken>>,
+}
+
+/// A thread identity the exit handler can read after the exiting thread's
+/// thread-local storage was destroyed: the kernel thread id on Unix.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ThreadToken(u64);
+
+impl ThreadToken {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[allow(unsafe_code)]
+    fn current() -> Self {
+        // SAFETY: `gettid` takes no argument, cannot fail, and reads no
+        // thread-local storage.
+        let tid = unsafe { libc::gettid() };
+        Self(u64::from(tid.unsigned_abs()))
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[allow(unsafe_code)]
+    fn current() -> Self {
+        let mut tid: u64 = 0;
+        // SAFETY: thread 0 names the calling thread, and `tid` is a live
+        // `u64` the call writes. The call reads no thread-local storage.
+        unsafe { libc::pthread_threadid_np(0, &raw mut tid) };
+        Self(tid)
+    }
+
+    /// Outside Linux, Android and Apple no exit handler runs, so the fence
+    /// runs only from code the owner calls, where thread-local storage is
+    /// live.
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    fn current() -> Self {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        Self(BuildHasherDefault::<DefaultHasher>::default().hash_one(std::thread::current().id()))
+    }
+}
+
+impl ConnectionPool {
+    /// Constructs a pool and, on Unix, registers its exit handler.
+    ///
+    /// The constructor makes the process's page-cache configuration call if
+    /// no open has made it, then opens and closes one probe connection
+    /// through the same checks as [`open_in_memory`]. That open starts
+    /// `SQLite`, which makes `SQLCipher` register its exit handler and, on the
+    /// `OpenSSL` provider, libcrypto register its own. On Unix the constructor
+    /// then keeps the library image that holds the pool's handler loaded until
+    /// exit (unless the image is the main executable) and registers the
+    /// handler with `__cxa_atexit`, so the handler runs before both teardown
+    /// handlers. On other targets it registers nothing.
+    ///
+    /// # Errors
+    ///
+    /// Every error [`open_in_memory`] returns before it connects, and
+    /// [`PoolsError::Probe`] when the probe connection fails;
+    /// [`PoolsError::PinFailed`] and [`PoolsError::ExitRegistration`] on Unix.
+    pub fn new() -> Result<Self, PoolsError> {
+        let configured = page_cache_configuration();
+        let probe = checked_connection(configured, Connection::open_in_memory)?;
+        probe.close().map_err(|(_, e)| PoolsError::Probe(e))?;
+        let shared = Arc::new(PoolShared {
+            exiting: AtomicBool::new(false),
+            opens_in_flight: AtomicUsize::new(0),
+            slots: Mutex::new(Vec::new()),
+            #[cfg(unix)]
+            creator_pid: exit::current_pid(),
+        });
+        #[cfg(unix)]
+        exit::register(&shared)?;
+        Ok(Self { shared })
+    }
+
+    /// Runs the exit fence on this pool and returns its outcome without ending
+    /// the process.
+    ///
+    /// Sets the pool's `exiting` flag, after which every open through the pool
+    /// and every [`GuardedConnection::lock`] fails with
+    /// [`PoolsError::ProcessExiting`]. Waits [`EXIT_GRACE`] for opens in
+    /// flight and for every connection lock another thread holds, then calls
+    /// `sqlite3_interrupt` on each connection whose lock is still held, and
+    /// keeps waiting until [`EXIT_LIMIT`] has passed in total. A lock the
+    /// calling thread holds is skipped. Closes no connection, and the flag
+    /// stays set.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolsError::ConnectionsStillHeld`] when a lock is still held, or an
+    /// open still in flight, at [`EXIT_LIMIT`].
+    pub fn fence(&self) -> Result<(), PoolsError> {
+        fence_shared(&self.shared)
+    }
+
+    /// Runs [`fence`](Self::fence) and, when it does not return `Ok`, writes
+    /// one line to standard error and ends the process with
+    /// [`EXIT_STATUS_STILL_HELD`] without running later exit handlers. The
+    /// Unix exit handler runs this routine; an executable calls it after its
+    /// runtime shut down and before it returns from `main` (spec §17.6).
+    pub fn fence_or_terminate(&self) {
+        fence_or_terminate(&self.shared);
+    }
+}
+
+/// Opens the database file at `path` and tracks the connection in `pool`.
+///
+/// The open checks the page-cache bulk block, the page-cache buffer, and the
+/// lookaside pool off. The caller runs its key statement next.
 ///
 /// # Errors
 ///
+/// [`PoolsError::ProcessExiting`] once the pool's fence has begun;
 /// [`PoolsError::SqliteStartedFirst`] when the process's one
 /// `SQLITE_CONFIG_PAGECACHE` call did not return `SQLITE_OK`,
 /// [`PoolsError::PageCacheBufferUsed`] when
@@ -235,18 +508,170 @@ impl std::error::Error for PoolsError {
 /// none of them having opened the file; [`PoolsError::Open`] when `SQLite`
 /// cannot open the file, and [`PoolsError::LookasideOn`] when lookaside cannot
 /// be turned off.
-pub fn open(path: &Path) -> Result<Connection, PoolsError> {
-    open_checked(page_cache_configuration(), || Connection::open(path))
+pub fn open(pool: &ConnectionPool, path: &Path) -> Result<GuardedConnection, PoolsError> {
+    open_checked(pool, page_cache_configuration(), || Connection::open(path))
 }
 
 /// Opens an in-memory database with every reuse path checked off, as [`open`]
-/// does.
+/// does, and tracks the connection in `pool`.
 ///
 /// # Errors
 ///
 /// As [`open`].
-pub fn open_in_memory() -> Result<Connection, PoolsError> {
-    open_checked(page_cache_configuration(), Connection::open_in_memory)
+pub fn open_in_memory(pool: &ConnectionPool) -> Result<GuardedConnection, PoolsError> {
+    open_checked(pool, page_cache_configuration(), Connection::open_in_memory)
+}
+
+/// A `SQLCipher` connection that a [`ConnectionPool`] tracks.
+///
+/// Every statement runs through a [`ConnectionGuard`] from
+/// [`lock`](Self::lock). Closing and dropping close the connection only while
+/// holding its lock, and leak it once the pool's fence has begun.
+pub struct GuardedConnection {
+    slot: Arc<Slot>,
+    pool: Arc<PoolShared>,
+}
+
+impl fmt::Debug for GuardedConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardedConnection").finish_non_exhaustive()
+    }
+}
+
+impl GuardedConnection {
+    /// The pool that tracks this connection, for an owner that opens a
+    /// further store under the same pool.
+    #[must_use]
+    pub fn pool(&self) -> ConnectionPool {
+        ConnectionPool {
+            shared: Arc::clone(&self.pool),
+        }
+    }
+
+    /// Takes the connection's lock.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolsError::ProcessExiting`] once the pool's fence has begun,
+    /// [`PoolsError::Closed`] after [`close`](Self::close) closed the
+    /// connection, and [`PoolsError::Poisoned`] after a thread panicked while
+    /// it held the lock. Each releases the lock before it returns and runs no
+    /// `SQLCipher` code.
+    pub fn lock(&self) -> Result<ConnectionGuard<'_>, PoolsError> {
+        let (mut guard, poisoned) = match self.slot.conn.lock() {
+            Ok(guard) => (guard, false),
+            Err(poison) => (poison.into_inner(), true),
+        };
+        if self.pool.exiting.load(Ordering::SeqCst) {
+            return Err(PoolsError::ProcessExiting);
+        }
+        let Some(conn) = guard.as_mut() else {
+            return Err(PoolsError::Closed);
+        };
+        if poisoned {
+            return Err(PoolsError::Poisoned);
+        }
+        let conn = NonNull::from(conn);
+        *lock_recovering(&self.slot.holder) = Some(ThreadToken::current());
+        Ok(ConnectionGuard {
+            conn,
+            slot: &self.slot,
+            _guard: guard,
+        })
+    }
+
+    /// Closes the connection while holding its lock. Idempotent: a closed
+    /// connection returns `Ok` and changes nothing.
+    ///
+    /// Once the pool's fence has begun, the connection is leaked with
+    /// `mem::forget` instead of closed, so no `SQLCipher` code runs.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolsError::Open`] carrying `SQLite`'s error when `SQLite` refuses to
+    /// close the connection. The connection then stays open and usable (spec
+    /// §17.6, "A refused close keeps the lock").
+    pub fn close(&self) -> Result<(), PoolsError> {
+        let mut guard = lock_recovering(&self.slot.conn);
+        let closed = match guard.take() {
+            None => Ok(()),
+            Some(conn) if self.pool.exiting.load(Ordering::SeqCst) => {
+                std::mem::forget(conn);
+                Ok(())
+            }
+            Some(conn) => conn.close().map_err(|(conn, e)| {
+                *guard = Some(conn);
+                PoolsError::Open(e)
+            }),
+        };
+        // The lock is held until the close above has returned (struct docs).
+        drop(guard);
+        closed
+    }
+}
+
+impl Drop for GuardedConnection {
+    /// Closes the connection while holding its lock, or leaks it once the
+    /// pool's fence has begun. A close `SQLite` refuses also leaks the
+    /// connection, so the `Slot` never drops holding one.
+    fn drop(&mut self) {
+        let mut guard = lock_recovering(&self.slot.conn);
+        match guard.take() {
+            None => {}
+            Some(conn) if self.pool.exiting.load(Ordering::SeqCst) => std::mem::forget(conn),
+            Some(conn) => {
+                if let Err((conn, _)) = conn.close() {
+                    std::mem::forget(conn);
+                }
+            }
+        }
+        // The lock is held until the close above has returned (struct docs).
+        drop(guard);
+    }
+}
+
+/// The held lock of a [`GuardedConnection`]; derefs to the connection.
+///
+/// Hold it only for the statements of one operation, and never across an
+/// `.await`: the exit fence waits for every guard another thread holds.
+pub struct ConnectionGuard<'a> {
+    /// Points into `_guard`'s `Some` value, which no code changes while this
+    /// guard holds the lock.
+    conn: NonNull<Connection>,
+    slot: &'a Slot,
+    _guard: MutexGuard<'a, Option<Connection>>,
+}
+
+impl Deref for ConnectionGuard<'_> {
+    type Target = Connection;
+
+    #[allow(unsafe_code)]
+    fn deref(&self) -> &Connection {
+        // SAFETY: `conn` was taken from the `Some` value `_guard` protects.
+        // `_guard` holds the slot's lock for this guard's life, and the only
+        // code that replaces the `Option` (`close` and `drop` of
+        // `GuardedConnection`) takes that same lock, so the value stays in
+        // place and initialized. Moving the `MutexGuard` into this struct does
+        // not move the data it protects. The returned borrow is tied to
+        // `&self`, so it ends before the guard releases the lock.
+        unsafe { self.conn.as_ref() }
+    }
+}
+
+impl DerefMut for ConnectionGuard<'_> {
+    #[allow(unsafe_code)]
+    fn deref_mut(&mut self) -> &mut Connection {
+        // SAFETY: as in `deref`; `&mut self` makes this the only borrow of the
+        // connection for its duration, and no code reads the `Option` through
+        // `_guard` while this guard lives.
+        unsafe { self.conn.as_mut() }
+    }
+}
+
+impl Drop for ConnectionGuard<'_> {
+    fn drop(&mut self) {
+        *lock_recovering(&self.slot.holder) = None;
+    }
 }
 
 /// Makes the process's one `sqlite3_config(SQLITE_CONFIG_PAGECACHE, NULL, 0,
@@ -320,7 +745,7 @@ fn configure_page_cache_count_zero() -> c_int {
 /// [`PoolsError::MemorySecurityOff`] when the pragma returns anything but `1`
 /// or no row, and [`PoolsError::MemorySecurityUnreadable`] when the query
 /// fails.
-pub fn require_memory_security(conn: &Connection) -> Result<(), PoolsError> {
+pub fn require_memory_security(conn: &ConnectionGuard<'_>) -> Result<(), PoolsError> {
     let reported: Option<String> = conn
         .query_row("PRAGMA cipher_memory_security", [], |row| row.get(0))
         .optional()
@@ -387,10 +812,60 @@ pub struct LookasideUse {
 /// # Errors
 ///
 /// [`PoolsError::Status`] when `sqlite3_db_status` fails.
-pub fn lookaside_use(conn: &Connection) -> Result<LookasideUse, PoolsError> {
+pub fn lookaside_use(conn: &ConnectionGuard<'_>) -> Result<LookasideUse, PoolsError> {
     Ok(LookasideUse {
         slots_high_water: status_high_water(conn, ffi::SQLITE_DBSTATUS_LOOKASIDE_USED)?,
         hits: status_high_water(conn, ffi::SQLITE_DBSTATUS_LOOKASIDE_HIT)?,
+    })
+}
+
+/// Counts an open in flight from its `exiting` check until it returns, so the
+/// fence can wait for it.
+struct OpenInFlight<'a>(&'a PoolShared);
+
+impl<'a> OpenInFlight<'a> {
+    /// Counts the open, then refuses it when the fence has begun. The fence
+    /// sets `exiting` before it reads the count, and both use `SeqCst`, so
+    /// either this open sees the flag or the fence sees this open.
+    fn enter(shared: &'a PoolShared) -> Result<Self, PoolsError> {
+        shared.opens_in_flight.fetch_add(1, Ordering::SeqCst);
+        let entered = Self(shared);
+        if shared.exiting.load(Ordering::SeqCst) {
+            return Err(PoolsError::ProcessExiting);
+        }
+        Ok(entered)
+    }
+}
+
+impl Drop for OpenInFlight<'_> {
+    fn drop(&mut self) {
+        self.0.opens_in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Refuses once the pool's fence has begun, then opens through
+/// [`checked_connection`] and tracks the connection in `pool`. [`open`] and
+/// [`open_in_memory`] pass the real configuration record; only this crate's
+/// unit tests pass another.
+fn open_checked(
+    pool: &ConnectionPool,
+    configured: c_int,
+    connect: impl FnOnce() -> rusqlite::Result<Connection>,
+) -> Result<GuardedConnection, PoolsError> {
+    let _in_flight = OpenInFlight::enter(&pool.shared)?;
+    let conn = checked_connection(configured, connect)?;
+    let slot = Arc::new(Slot {
+        interrupt: conn.get_interrupt_handle(),
+        conn: Mutex::new(Some(conn)),
+        holder: Mutex::new(None),
+    });
+    let mut slots = lock_recovering(&pool.shared.slots);
+    slots.retain(|tracked| tracked.strong_count() > 0);
+    slots.push(Arc::downgrade(&slot));
+    drop(slots);
+    Ok(GuardedConnection {
+        slot,
+        pool: Arc::clone(&pool.shared),
     })
 }
 
@@ -398,9 +873,8 @@ pub fn lookaside_use(conn: &Connection) -> Result<LookasideUse, PoolsError> {
 /// the page-cache configuration call) is `SQLITE_OK` and no page-cache buffer
 /// has held a page, then turns lookaside off on the new connection. The
 /// configuration check comes first, so a refusal opens no connection, the
-/// buffer probe's included. [`open`] and [`open_in_memory`] pass the real
-/// record; only this crate's unit tests pass another.
-fn open_checked(
+/// buffer probe's included.
+fn checked_connection(
     configured: c_int,
     connect: impl FnOnce() -> rusqlite::Result<Connection>,
 ) -> Result<Connection, PoolsError> {
@@ -409,6 +883,299 @@ fn open_checked(
     let conn = connect().map_err(PoolsError::Open)?;
     turn_lookaside_off(&conn)?;
     Ok(conn)
+}
+
+/// Locks `mutex`, recovering a poisoned lock: every value these locks protect
+/// stays well formed when a holder panics.
+fn lock_recovering<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The fence routine (crate docs, Connections at process exit). Touches no
+/// Rust thread-local, never calls `std::thread::current`, recovers every
+/// poisoned lock, and closes nothing.
+fn fence_shared(shared: &PoolShared) -> Result<(), PoolsError> {
+    shared.exiting.store(true, Ordering::SeqCst);
+    let start = Instant::now();
+    let me = ThreadToken::current();
+    loop {
+        let held = held_slots(shared, me);
+        let opening = shared.opens_in_flight.load(Ordering::SeqCst);
+        if held.is_empty() && opening == 0 {
+            return Ok(());
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= EXIT_GRACE {
+            for slot in &held {
+                slot.interrupt.interrupt();
+            }
+        }
+        if elapsed >= EXIT_LIMIT {
+            return Err(PoolsError::ConnectionsStillHeld {
+                count: held.len() + opening,
+            });
+        }
+        std::thread::sleep(FENCE_POLL);
+    }
+}
+
+/// The tracked connections whose lock a thread other than `me` holds. A slot
+/// whose lock is free, or poisoned and free, runs no `SQLCipher` code once
+/// `exiting` is set: a later `lock` refuses, and a later close or drop leaks.
+fn held_slots(shared: &PoolShared, me: ThreadToken) -> Vec<Arc<Slot>> {
+    lock_recovering(&shared.slots)
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|slot| match slot.conn.try_lock() {
+            Ok(_) | Err(TryLockError::Poisoned(_)) => false,
+            Err(TryLockError::WouldBlock) => *lock_recovering(&slot.holder) != Some(me),
+        })
+        .collect()
+}
+
+/// Runs the fence and ends the process when it does not return `Ok`. A panic
+/// inside the fence also ends the process, so no panic unwinds out of the
+/// exit handler.
+fn fence_or_terminate(shared: &PoolShared) {
+    let fenced = catch_unwind(AssertUnwindSafe(|| fence_shared(shared)));
+    if !matches!(fenced, Ok(Ok(()))) {
+        terminate_still_held();
+    }
+}
+
+/// Writes one line to standard error and ends the process with
+/// [`EXIT_STATUS_STILL_HELD`] without running later exit handlers.
+#[allow(unsafe_code)]
+fn terminate_still_held() -> ! {
+    const LINE: &[u8] = b"scp-sqlite-pools: a SQLCipher connection was still in use when the \
+        exit fence reached its limit; ending the process with status 70 (spec 17.6, \
+        Connections at Process Exit)\n";
+    #[cfg(unix)]
+    {
+        // SAFETY: `LINE` is a live static buffer of `LINE.len()` bytes, and fd 2
+        // is standard error; a failed write changes nothing. `_exit` takes a
+        // status, runs no exit handler, and does not return.
+        unsafe {
+            libc::write(2, LINE.as_ptr().cast(), LINE.len());
+            libc::_exit(EXIT_STATUS_STILL_HELD)
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        let _ = std::io::stderr().write_all(LINE);
+        // SAFETY: `_exit` takes a status, runs no exit handler, and does not
+        // return.
+        unsafe { libc::_exit(EXIT_STATUS_STILL_HELD) }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = LINE;
+        std::process::abort()
+    }
+}
+
+/// The Unix exit handler: its registration, the image pin, and the main-
+/// executable check.
+#[cfg(unix)]
+mod exit {
+    use std::ffi::{c_int, c_void};
+    use std::sync::Arc;
+
+    use super::{PoolShared, PoolsError, fence_or_terminate};
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        /// The C++ ABI's exit registration, which every Unix C library this
+        /// crate targets provides; `libc` declares it only for QNX. It
+        /// registers `func` to run with `arg` at `exit`, newest first; a null
+        /// `dso_handle` keeps `__cxa_finalize` at `dlclose` from running it.
+        fn __cxa_atexit(
+            func: unsafe extern "C" fn(*mut c_void),
+            arg: *mut c_void,
+            dso_handle: *mut c_void,
+        ) -> c_int;
+    }
+
+    #[allow(unsafe_code)]
+    pub fn current_pid() -> libc::pid_t {
+        // SAFETY: `getpid` takes no argument and cannot fail.
+        unsafe { libc::getpid() }
+    }
+
+    /// Pins the handler's image, then registers the handler with a leaked
+    /// reference to `shared` as its argument.
+    #[allow(unsafe_code)]
+    pub fn register(shared: &Arc<PoolShared>) -> Result<(), PoolsError> {
+        pin_handler_image()?;
+        let arg = Arc::into_raw(Arc::clone(shared));
+        // SAFETY: `pool_exit_handler` has the signature `__cxa_atexit` takes,
+        // and `arg` is a pointer `Arc::into_raw` produced, which stays valid
+        // until a matching `Arc::from_raw`; only the refusal below makes one.
+        let code = unsafe {
+            __cxa_atexit(
+                pool_exit_handler,
+                arg.cast_mut().cast(),
+                std::ptr::null_mut(),
+            )
+        };
+        if code != 0 {
+            // SAFETY: `__cxa_atexit` refused, so nothing else holds `arg`;
+            // this reclaims the reference `into_raw` leaked, once.
+            drop(unsafe { Arc::from_raw(arg) });
+            return Err(PoolsError::ExitRegistration { code });
+        }
+        Ok(())
+    }
+
+    /// Runs at `exit` with the pointer [`register`] leaked.
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn pool_exit_handler(arg: *mut c_void) {
+        // SAFETY: `arg` is the pointer `Arc::into_raw` produced in `register`,
+        // and nothing reclaims it, so it points at a live `PoolShared` for
+        // the rest of the process. The handler only borrows it.
+        let shared: &PoolShared = unsafe { &*arg.cast::<PoolShared>().cast_const() };
+        if current_pid() != shared.creator_pid {
+            return;
+        }
+        fence_or_terminate(shared);
+    }
+
+    fn handler_address() -> *const c_void {
+        let handler: unsafe extern "C" fn(*mut c_void) = pool_exit_handler;
+        handler as *const c_void
+    }
+
+    /// Keeps the library image that holds [`pool_exit_handler`] loaded until
+    /// the process exits, so the registered function pointer stays mapped
+    /// after a host `dlclose`. The main executable is never unloaded, so it
+    /// needs no pin.
+    #[allow(unsafe_code)]
+    fn pin_handler_image() -> Result<(), PoolsError> {
+        let address = handler_address();
+        if is_main_executable(address) {
+            return Ok(());
+        }
+        // SAFETY: `Dl_info` holds only raw pointers, for which all-zero bytes
+        // are a valid value, and `dladdr` overwrites it on success.
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        // SAFETY: `address` is a code address in this image and `info` is a
+        // live `Dl_info` the call writes.
+        if unsafe { libc::dladdr(address, &raw mut info) } == 0 || info.dli_fname.is_null() {
+            return Err(PoolsError::PinFailed {
+                reason: "dladdr found no image for the exit handler",
+            });
+        }
+        // SAFETY: `dli_fname` is the NUL-terminated path the loader recorded
+        // for the loaded image. `RTLD_NOLOAD` only takes a reference to that
+        // already-loaded image, and `RTLD_NODELETE` keeps it mapped until the
+        // process exits. The handle is kept, never closed.
+        let handle = unsafe {
+            libc::dlopen(
+                info.dli_fname,
+                libc::RTLD_NOW | libc::RTLD_NOLOAD | libc::RTLD_NODELETE,
+            )
+        };
+        if handle.is_null() {
+            return Err(PoolsError::PinFailed {
+                reason: "dlopen with RTLD_NOLOAD | RTLD_NODELETE returned null",
+            });
+        }
+        Ok(())
+    }
+
+    /// The image holding `address` is the main executable when it is the
+    /// first object `dl_iterate_phdr` reports.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[allow(unsafe_code)]
+    fn is_main_executable(address: *const c_void) -> bool {
+        struct Search {
+            address: usize,
+            index: usize,
+            found: Option<usize>,
+        }
+        unsafe extern "C" fn visit(
+            info: *mut libc::dl_phdr_info,
+            _size: libc::size_t,
+            data: *mut c_void,
+        ) -> c_int {
+            // SAFETY: `data` is the `Search` `is_main_executable` passed, live
+            // for the whole iteration, and `info` is the loader's record for
+            // one object, valid during this call.
+            let (search, info) = unsafe { (&mut *data.cast::<Search>(), &*info) };
+            for i in 0..usize::from(info.dlpi_phnum) {
+                // SAFETY: `dlpi_phdr` points at `dlpi_phnum` program headers.
+                let header = unsafe { &*info.dlpi_phdr.add(i) };
+                if header.p_type != libc::PT_LOAD {
+                    continue;
+                }
+                let (Ok(base), Ok(offset), Ok(size)) = (
+                    usize::try_from(info.dlpi_addr),
+                    usize::try_from(header.p_vaddr),
+                    usize::try_from(header.p_memsz),
+                ) else {
+                    continue;
+                };
+                let start = base.wrapping_add(offset);
+                if search.address >= start && search.address - start < size {
+                    search.found = Some(search.index);
+                    return 1;
+                }
+            }
+            search.index += 1;
+            0
+        }
+        let mut search = Search {
+            address: address as usize,
+            index: 0,
+            found: None,
+        };
+        // SAFETY: `visit` matches the callback type, and `search` outlives the
+        // call, which invokes `visit` only before it returns.
+        unsafe { libc::dl_iterate_phdr(Some(visit), (&raw mut search).cast()) };
+        search.found == Some(0)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        /// dyld's header of loaded image `image_index`; index 0 is the main
+        /// executable. Declared here because `libc` deprecates its own
+        /// declaration in favour of another crate.
+        fn _dyld_get_image_header(image_index: u32) -> *const c_void;
+    }
+
+    /// The image holding `address` is the main executable when its base is
+    /// image 0's Mach-O header.
+    #[cfg(target_vendor = "apple")]
+    #[allow(unsafe_code)]
+    fn is_main_executable(address: *const c_void) -> bool {
+        // SAFETY: as in `pin_handler_image`.
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        // SAFETY: as in `pin_handler_image`.
+        if unsafe { libc::dladdr(address, &raw mut info) } == 0 {
+            return false;
+        }
+        // SAFETY: image index 0 is the main executable, which is always loaded.
+        let main = unsafe { _dyld_get_image_header(0) };
+        info.dli_fbase.cast_const() == main
+    }
+
+    /// On other Unix targets the image is always pinned.
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    const fn is_main_executable(_address: *const c_void) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    mod tests {
+        /// The main-executable check reads `true` for code linked into the
+        /// test executable.
+        #[test]
+        fn handler_in_a_test_executable_is_in_the_main_executable() {
+            assert!(super::is_main_executable(super::handler_address()));
+        }
+    }
 }
 
 #[allow(unsafe_code)]
@@ -483,6 +1250,10 @@ mod tests {
 
     use super::*;
 
+    fn pool() -> Result<ConnectionPool, PoolsError> {
+        ConnectionPool::new()
+    }
+
     /// Every test in this binary opens through the crate, or configures the
     /// page cache, before any raw open, so the one configuration call ran
     /// before `SQLite` started and recorded `SQLITE_OK`.
@@ -521,12 +1292,13 @@ mod tests {
     }
 
     /// A failed configuration call is refused before the caller's connection
-    /// opens. `open_checked` checks the record before the buffer probe, so
-    /// the probe's connection does not open either.
+    /// opens. `checked_connection` checks the record before the buffer probe,
+    /// so the probe's connection does not open either.
     #[test]
-    fn open_refuses_when_configuration_failed_and_opens_nothing() {
+    fn open_refuses_when_configuration_failed_and_opens_nothing() -> Result<(), PoolsError> {
+        let pool = pool()?;
         let connected = Cell::new(false);
-        let result = open_checked(ffi::SQLITE_MISUSE, || {
+        let result = open_checked(&pool, ffi::SQLITE_MISUSE, || {
             connected.set(true);
             Connection::open_in_memory()
         });
@@ -541,6 +1313,7 @@ mod tests {
             !connected.get(),
             "the refusal must come before the connection opens"
         );
+        Ok(())
     }
 
     /// A connection on which no constructor ran the pragma is refused. The
@@ -548,8 +1321,9 @@ mod tests {
     /// test binary turns it on.
     #[test]
     fn require_memory_security_refuses_a_connection_without_the_pragma() -> Result<(), PoolsError> {
-        let conn = open_in_memory()?;
-        let result = require_memory_security(&conn);
+        let pool = pool()?;
+        let conn = open_in_memory(&pool)?;
+        let result = require_memory_security(&conn.lock()?);
         assert!(
             matches!(
                 &result,
@@ -590,8 +1364,10 @@ mod tests {
     /// counter reads 0 after the probe and a connection have read pages.
     #[test]
     fn page_cache_buffer_check_passes_without_a_buffer() -> Result<(), Box<dyn std::error::Error>> {
-        let conn = open_in_memory()?;
-        conn.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);")?;
+        let pool = pool()?;
+        let conn = open_in_memory(&pool)?;
+        conn.lock()?
+            .execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);")?;
         require_no_page_cache_buffer()?;
         Ok(())
     }
@@ -632,5 +1408,197 @@ mod tests {
         conn.flush_prepared_statement_cache();
         turn_lookaside_off(&conn)?;
         Ok(())
+    }
+
+    /// After the fence, an open through the pool and a lock on one of its
+    /// connections both refuse with `ProcessExiting`, while a second pool in
+    /// the same process keeps working (spec §17.6, Connections at Process
+    /// Exit).
+    #[test]
+    fn the_fence_refuses_later_opens_and_locks_on_its_own_pool_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fenced = pool()?;
+        let other = pool()?;
+        let conn = open_in_memory(&fenced)?;
+        conn.lock()?.execute_batch("CREATE TABLE t (x)")?;
+        fenced.fence()?;
+        assert!(matches!(conn.lock(), Err(PoolsError::ProcessExiting)));
+        assert!(matches!(
+            open_in_memory(&fenced),
+            Err(PoolsError::ProcessExiting)
+        ));
+        let unaffected = open_in_memory(&other)?;
+        unaffected.lock()?.execute_batch("CREATE TABLE t (x)")?;
+        Ok(())
+    }
+
+    /// The fence closes nothing, and a connection dropped after it is leaked,
+    /// not closed. `SQLite` checkpoints a WAL database and deletes its `-wal`
+    /// file when the last connection closes, so the file surviving the drop
+    /// shows the drop ran no close.
+    #[test]
+    fn drop_after_the_fence_does_not_close() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scp.db");
+        let wal = dir.path().join("scp.db-wal");
+
+        let control_pool = pool()?;
+        let control = open(&control_pool, &path)?;
+        wal_write(&control)?;
+        assert!(wal.exists(), "a WAL write must create the -wal file");
+        drop(control);
+        assert!(
+            !wal.exists(),
+            "control: closing the last connection must delete the -wal file"
+        );
+
+        let fenced_pool = pool()?;
+        let conn = open(&fenced_pool, &path)?;
+        wal_write(&conn)?;
+        fenced_pool.fence()?;
+        drop(conn);
+        assert!(
+            wal.exists(),
+            "a connection dropped after the fence must not be closed"
+        );
+        Ok(())
+    }
+
+    fn wal_write(conn: &GuardedConnection) -> Result<(), Box<dyn std::error::Error>> {
+        let guard = conn.lock()?;
+        guard.pragma_update(None, "journal_mode", "WAL")?;
+        guard.execute_batch("CREATE TABLE IF NOT EXISTS t (x); INSERT INTO t VALUES (1);")?;
+        drop(guard);
+        Ok(())
+    }
+
+    /// `close` after the fence leaks the connection and reports `Ok`, and a
+    /// lock afterwards reports the fence, not a closed connection.
+    #[test]
+    fn close_after_the_fence_does_not_close() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let pool = pool()?;
+        let conn = open(&pool, &dir.path().join("scp.db"))?;
+        wal_write(&conn)?;
+        pool.fence()?;
+        conn.close()?;
+        assert!(dir.path().join("scp.db-wal").exists());
+        assert!(matches!(conn.lock(), Err(PoolsError::ProcessExiting)));
+        Ok(())
+    }
+
+    /// A closed connection refuses a lock with `Closed`, and a second close
+    /// changes nothing.
+    #[test]
+    fn lock_after_close_reports_closed() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pool()?;
+        let conn = open_in_memory(&pool)?;
+        conn.close()?;
+        assert!(matches!(conn.lock(), Err(PoolsError::Closed)));
+        conn.close()?;
+        Ok(())
+    }
+
+    /// A thread that panics while it holds the lock leaves the connection
+    /// refusing with `Poisoned`, and `close` still closes it.
+    #[test]
+    fn a_poisoned_lock_refuses_until_closed() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pool()?;
+        let conn = open_in_memory(&pool)?;
+        let poisoner = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = conn.lock();
+                std::panic::resume_unwind(Box::new("poison the connection lock"));
+            })
+            .join()
+        });
+        assert!(poisoner.is_err());
+        assert!(matches!(conn.lock(), Err(PoolsError::Poisoned)));
+        conn.close()?;
+        assert!(matches!(conn.lock(), Err(PoolsError::Closed)));
+        Ok(())
+    }
+
+    /// The fence skips a lock the calling thread holds, because `exit` never
+    /// returns to that holder; it returns at once instead of waiting until
+    /// `EXIT_LIMIT`.
+    #[test]
+    fn the_fence_skips_a_lock_the_calling_thread_holds() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pool()?;
+        let conn = open_in_memory(&pool)?;
+        let guard = conn.lock()?;
+        let start = Instant::now();
+        pool.fence()?;
+        assert!(
+            start.elapsed() < EXIT_GRACE,
+            "the fence must not wait on its own thread"
+        );
+        drop(guard);
+        Ok(())
+    }
+
+    /// The fence waits for a lock another thread holds and returns once the
+    /// holder releases it. The holder releases only after it observes the
+    /// pool refusing a second connection's lock, which the fence causes, so
+    /// the order is forced, not timed.
+    #[test]
+    fn the_fence_waits_for_a_lock_another_thread_holds() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pool()?;
+        let held = open_in_memory(&pool)?;
+        let probe = open_in_memory(&pool)?;
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| -> Result<(), Box<dyn std::error::Error>> {
+            let holder = s.spawn(|| -> Result<bool, PoolsError> {
+                let guard = held.lock()?;
+                locked_tx.send(()).ok();
+                while !matches!(probe.lock(), Err(PoolsError::ProcessExiting)) {
+                    std::thread::yield_now();
+                }
+                guard
+                    .execute_batch("CREATE TABLE written_during_fence (x)")
+                    .map_err(PoolsError::Open)?;
+                drop(guard);
+                Ok(true)
+            });
+            locked_rx.recv()?;
+            pool.fence()?;
+            assert!(holder.join().map_err(|_| "the holder panicked")??);
+            Ok(())
+        })
+    }
+
+    /// A statement still running at `EXIT_GRACE` is interrupted, its holder
+    /// releases the lock, and the fence returns before `EXIT_LIMIT`.
+    #[test]
+    fn the_fence_interrupts_a_statement_past_the_grace() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pool()?;
+        let conn = open_in_memory(&pool)?;
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| -> Result<(), Box<dyn std::error::Error>> {
+            let reader = s.spawn(|| -> Result<rusqlite::Error, PoolsError> {
+                let guard = conn.lock()?;
+                locked_tx.send(()).ok();
+                // An unbounded recursive count runs until interrupted.
+                let outcome = guard.query_row(
+                    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) \
+                     SELECT count(*) FROM c",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                );
+                drop(guard);
+                outcome.err().ok_or(PoolsError::Closed)
+            });
+            locked_rx.recv()?;
+            let start = Instant::now();
+            pool.fence()?;
+            let elapsed = start.elapsed();
+            let error = reader.join().map_err(|_| "the reader panicked")??;
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::OperationInterrupted)
+            );
+            assert!(elapsed >= EXIT_GRACE && elapsed < EXIT_LIMIT, "{elapsed:?}");
+            Ok(())
+        })
     }
 }

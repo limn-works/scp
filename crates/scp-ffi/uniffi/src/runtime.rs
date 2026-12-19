@@ -565,18 +565,24 @@ impl UniffiBridgeInstance {
                 // `Arc<SqliteStorage>` is shared across persistence, event
                 // log, and `mls_storage` (a second open would hit
                 // `SQLITE_BUSY` on first write).
-                let open_result = match &key {
-                    SqliteKeyMaterial::Raw { key: bytes } => {
-                        scp_platform::sqlite::SqliteStorage::new(&path_buf, bytes)
-                    }
-                    SqliteKeyMaterial::Passphrase { passphrase } => {
-                        let pass = zeroize::Zeroizing::new(passphrase.clone());
-                        scp_platform::sqlite::SqliteStorage::with_passphrase(
-                            &path_buf,
-                            pass.as_bytes(),
-                        )
-                    }
-                };
+                // The instance's pool tracks every SQLCipher connection the
+                // instance opens and fences them at process exit (spec §17.6,
+                // Connections at Process Exit); the store keeps it.
+                let open_result = scp_sqlite_pools::ConnectionPool::new()
+                    .map_err(|e| scp_platform::PlatformError::StorageError(e.to_string()))
+                    .and_then(|pool| match &key {
+                        SqliteKeyMaterial::Raw { key: bytes } => {
+                            scp_platform::sqlite::SqliteStorage::new(&pool, &path_buf, bytes)
+                        }
+                        SqliteKeyMaterial::Passphrase { passphrase } => {
+                            let pass = zeroize::Zeroizing::new(passphrase.clone());
+                            scp_platform::sqlite::SqliteStorage::with_passphrase(
+                                &pool,
+                                &path_buf,
+                                pass.as_bytes(),
+                            )
+                        }
+                    });
                 // Zero our copy of the raw key / passphrase regardless of
                 // outcome. The caller's copy crossed the UniFFI boundary by
                 // value and cannot be zeroed from here.

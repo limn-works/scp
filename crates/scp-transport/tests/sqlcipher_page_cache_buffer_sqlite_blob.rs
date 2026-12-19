@@ -24,13 +24,14 @@ use scp_transport::native::sqlite_blob::SqliteBlobStore;
 #[test]
 fn sqlite_blob_store_refuses_a_page_cache_buffer() {
     // `SQLite`'s largest page size, so every page fits a slot.
-    page_cache_buffer::install(65_536);
+    let pool = page_cache_buffer::install(65_536);
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
     let database = dir.path().join("blobs.db");
-    let e = SqliteBlobStore::open(&database)
+    let e = SqliteBlobStore::open(&pool, &database)
         .expect_err("SqliteBlobStore::open must refuse a process whose SQLite serves pages from a page-cache buffer");
     page_cache_buffer::assert_refused_before_open(
+        &pool,
         "SqliteBlobStore::open",
         &e.to_string(),
         &database,

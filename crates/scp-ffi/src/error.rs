@@ -1402,7 +1402,11 @@ mod tests {
         let Ok(dir) = tempfile::tempdir() else {
             panic!("create a tempdir");
         };
-        let storage = match scp_platform::sqlite::SqliteStorage::new(dir.path(), &[0x5a; 32]) {
+        let Ok(pool) = scp_sqlite_pools::ConnectionPool::new() else {
+            panic!("construct the connection pool");
+        };
+        let storage = match scp_platform::sqlite::SqliteStorage::new(&pool, dir.path(), &[0x5a; 32])
+        {
             Ok(storage) => storage,
             Err(e) => panic!("open the store: {e}"),
         };

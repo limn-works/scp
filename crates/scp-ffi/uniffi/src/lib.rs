@@ -53,10 +53,17 @@
 //! # Shutdown ordering
 //!
 //! SCP opaque handle objects (`Identity`, `ContextHandle`, `UcanToken`,
-//! `TransportManager`) track their lifetime via a global reference counter,
-//! `HANDLE_COUNT`. Call `scp_shutdown` before dropping the tokio runtime
-//! to ensure all outstanding FFI handles are released first (see ADR-021
-//! acceptance criterion 1 and sdk-common.md §FFI Async Bridging Risks #4).
+//! `TransportManager`) count their lifetime in a global counter,
+//! `HANDLE_COUNT`. Nothing waits on it at exit.
+//!
+//! SCP registers no exit hook for `RUNTIME`, and Rust never drops a `static`,
+//! so the runtime's worker threads can still be running SCP code when the
+//! process exits. Dropping an instance cancels its tasks without waiting for
+//! them. An instance shut down with `shutdown(timeoutMillis)` has drained its
+//! contexts first; an instance that is not keeps its stores open through
+//! exit, and its `ConnectionPool`'s exit handler fences their `SQLCipher`
+//! connections before `SQLCipher`'s teardown runs (spec 17 §17.6, Connections
+//! at Process Exit; sdk-common.md §FFI Async Bridging Risks rule 4).
 
 // FFI bridge requires targeted unsafe for UniFFI scaffolding interop.
 // The uniffi::include_scaffolding! macro expands unsafe extern "C" declarations.
@@ -69,7 +76,6 @@ use scp_alloc as _;
 use scp_ffi_common::error_codes as codes;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 pub mod bridge;
 pub mod outlet_stream;
@@ -194,15 +200,6 @@ uniffi::include_scaffolding!("scp");
 /// Stored in a `OnceLock` for thread-safe lazy initialization. All async
 /// bridge functions access this runtime via [`runtime()`].
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
-/// Grace period for in-flight tokio tasks during library unload.
-/// 5 seconds per ADR-021 acceptance criterion 1. Exposed on the public
-/// API (via `scp_shutdown(timeout_millis)`) in milliseconds for
-/// cross-bridge unit unification; the internal constant stays in seconds
-/// because the unit divides evenly and `from_secs` is clearer at the
-/// definition site.
-#[allow(dead_code)]
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // Handle reference counter — shutdown ordering
@@ -945,14 +942,14 @@ mod tests {
         test_env::run_case(module_path!(), "no_test_has_this_name", "noop", &[]);
     }
 
-    /// `test_env::run_case` fails when the child case fails. The child exits
-    /// nonzero rather than panicking, because `should_panic` would turn a
-    /// panic in the child into a pass.
+    /// `test_env::run_case` fails when the child case fails. The child aborts
+    /// rather than panicking, because `should_panic` would turn a panic in the
+    /// child into a pass.
     #[test]
     #[should_panic(expected = "did not pass in its child process")]
     fn run_case_fails_when_the_child_case_fails() {
         if test_env::child_case().is_some() {
-            std::process::exit(1);
+            std::process::abort();
         }
         test_env::run_case(
             module_path!(),

@@ -57,7 +57,10 @@ fn rolled_back_pages_are_freed_through_sqlite_free() {
     );
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
-    let conn = scp_sqlite_pools::open(&dir.path().join("pools.db")).expect("open should succeed");
+    let pool = scp_sqlite_pools::ConnectionPool::new().expect("the pool should construct");
+    let guarded =
+        scp_sqlite_pools::open(&pool, &dir.path().join("pools.db")).expect("open should succeed");
+    let conn = guarded.lock().expect("the connection should lock");
     conn.execute_batch(
         "PRAGMA key = \"x'000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'\";\n\
          PRAGMA cipher_page_size = 4096;\n\

@@ -36,14 +36,18 @@
 //!
 //! # Shutdown
 //!
-//! Runtime shutdown is handled in two phases:
-//! 1. An `atexit` handler calls `shutdown_runtime()`, which blocks for 100ms
-//!    to let cooperative tasks observe shutdown. Kept short to avoid holding
-//!    the Python GIL.
-//! 2. On process exit, the static `OnceLock` is reclaimed and the tokio
-//!    runtime is dropped (which waits for remaining tasks to complete).
+//! A Python `atexit` handler calls `shutdown_runtime()`, which sleeps 100 ms
+//! on the runtime with the GIL released so cooperative tasks can observe
+//! shutdown, and waits on nothing else. Rust never drops a `static`, so the
+//! runtime in `RUNTIME` is never dropped and its tasks are never awaited:
+//! worker threads can still be running SCP code when C `exit` runs.
 //!
-//! See ADR-013 in `.docs/adrs/phase-3.md` for the full specification.
+//! An instance shut down with `SCP.shutdown(timeout_millis)` has drained its
+//! contexts first. An instance that is not shut down keeps its stores open
+//! through exit, and its `ConnectionPool`'s exit handler fences their
+//! `SQLCipher` connections before `SQLCipher`'s teardown runs (spec 17 §17.6,
+//! Connections at Process Exit; ADR-013 in `.docs/adrs/phase-3.md`, amended
+//! 2026-12-19).
 
 // FFI bridge requires targeted unsafe for PyO3 interop. Each usage is documented.
 #![allow(unsafe_code)]

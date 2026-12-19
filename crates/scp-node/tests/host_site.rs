@@ -27,6 +27,12 @@ const STEP_DEADLINE: Duration = Duration::from_mins(1);
 
 use scp_node::{HostSiteConfig, HostSiteReady, Reach, TlsMode, host_site_until};
 
+/// A fresh connection pool for one store (spec §17.6, Connections at Process
+/// Exit).
+fn pool() -> scp_sqlite_pools::ConnectionPool {
+    scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct")
+}
+
 /// Writes a minimal valid site (`index.html` + `style.css`) into `dir`.
 ///
 /// The marker string in `index.html` is asserted in the served response body.
@@ -86,7 +92,7 @@ async fn host_site_serves_a_deployed_site_over_http_and_shuts_down() {
                 let _ = tx.send(ready);
             }
         })),
-        ..HostSiteConfig::defaults(Reach::Local)
+        ..HostSiteConfig::defaults(Reach::Local, pool())
     };
 
     // -- Spawn the hosted site as a task; it serves until `shutdown` resolves. --
@@ -158,7 +164,7 @@ async fn assert_mls_store_reopens(storage_dir: &std::path::Path) {
     let key = scp_node::self_host::resolve_storage_key(storage_dir)
         .await
         .expect("storage key");
-    scp_platform::sqlite::SqliteStorage::new(&storage_dir.join("mls"), key.as_ref())
+    scp_platform::sqlite::SqliteStorage::new(&pool(), &storage_dir.join("mls"), key.as_ref())
         .expect("the MLS store must reopen on the first attempt after host_site_until returns");
 }
 
@@ -183,7 +189,7 @@ async fn host_site_failure_after_deploy_releases_the_mls_store() {
         site_dir: Some(site_dir),
         port: 0,
         storage_path: Some(storage_dir.clone()),
-        ..HostSiteConfig::defaults(Reach::Local)
+        ..HostSiteConfig::defaults(Reach::Local, pool())
     };
     let result = tokio::time::timeout(
         STEP_DEADLINE,
@@ -215,7 +221,7 @@ async fn host_site_held_port_fails_at_the_bind() {
         tls: TlsMode::Plaintext,
         port,
         storage_path: Some(storage_dir.clone()),
-        ..HostSiteConfig::defaults(Reach::Local)
+        ..HostSiteConfig::defaults(Reach::Local, pool())
     };
     let result = tokio::time::timeout(
         STEP_DEADLINE,

@@ -1543,6 +1543,7 @@ mod enabled {
         ) -> Result<(PushServiceConfig, TempDir), Box<dyn std::error::Error>> {
             let dir = tempfile::tempdir()?;
             let store = PushRegistrationStore::open_sqlite(
+                &scp_sqlite_pools::ConnectionPool::new()?,
                 &dir.path().join("push.db"),
                 crate::relay::push_store::PushStoreAtRest::Unkeyed,
             )
@@ -1765,7 +1766,9 @@ mod enabled {
             register(&push, REGISTRANT_A, PushPlatform::Apns, b"t1", &[RID]).await?;
             // Drop the routing index from beside the store: its next lookup
             // fails.
-            rusqlite::Connection::open(dir.path().join("push.db"))?
+            let pool = scp_sqlite_pools::ConnectionPool::new()?;
+            scp_sqlite_pools::open(&pool, &dir.path().join("push.db"))?
+                .lock()?
                 .execute_batch("DROP TABLE push_routing_index;")?;
             notify(&push, &RID);
             wait_for_log(&service.inner.logs.lookup_failed, 1).await
@@ -2722,6 +2725,7 @@ mod enabled {
                     senders: Arc::from(vec![recording(&sender)]),
                     index: 0,
                     store: PushRegistrationStore::open_sqlite(
+                        &scp_sqlite_pools::ConnectionPool::new()?,
                         &dir.path().join("push.db"),
                         crate::relay::push_store::PushStoreAtRest::Unkeyed,
                     )
@@ -2781,6 +2785,7 @@ mod enabled {
                     senders: Arc::from(vec![recording(&sender)]),
                     index: 0,
                     store: PushRegistrationStore::open_sqlite(
+                        &scp_sqlite_pools::ConnectionPool::new()?,
                         &dir.path().join("push.db"),
                         crate::relay::push_store::PushStoreAtRest::Unkeyed,
                     )
@@ -2957,12 +2962,17 @@ mod enabled {
 
                 // Move the count table aside: the reset after the delivery
                 // fails.
-                let beside = rusqlite::Connection::open(dir.path().join("push.db"))?;
-                beside.execute_batch("ALTER TABLE push_token_failures RENAME TO held_aside;")?;
+                let pool = scp_sqlite_pools::ConnectionPool::new()?;
+                let beside = scp_sqlite_pools::open(&pool, &dir.path().join("push.db"))?;
+                beside
+                    .lock()?
+                    .execute_batch("ALTER TABLE push_token_failures RENAME TO held_aside;")?;
                 notify(&push, &RID);
                 wait_for_sends(&sender, 3).await?;
                 wait_for_log(&service.inner.logs.store_failed, 1).await?;
-                beside.execute_batch("ALTER TABLE held_aside RENAME TO push_token_failures;")?;
+                beside
+                    .lock()?
+                    .execute_batch("ALTER TABLE held_aside RENAME TO push_token_failures;")?;
                 assert_eq!(
                     store
                         .invalid_token_failures(PushPlatform::Apns, b"t1")
@@ -3003,12 +3013,17 @@ mod enabled {
 
                 // Move the count table aside: the reset after the delivery
                 // fails, and the drain carries it in memory.
-                let beside = rusqlite::Connection::open(dir.path().join("push.db"))?;
-                beside.execute_batch("ALTER TABLE push_token_failures RENAME TO held_aside;")?;
+                let pool = scp_sqlite_pools::ConnectionPool::new()?;
+                let beside = scp_sqlite_pools::open(&pool, &dir.path().join("push.db"))?;
+                beside
+                    .lock()?
+                    .execute_batch("ALTER TABLE push_token_failures RENAME TO held_aside;")?;
                 notify(&push, &RID);
                 wait_for_sends(&sender, 3).await?;
                 wait_for_log(&service.inner.logs.store_failed, 1).await?;
-                beside.execute_batch("ALTER TABLE held_aside RENAME TO push_token_failures;")?;
+                beside
+                    .lock()?
+                    .execute_batch("ALTER TABLE held_aside RENAME TO push_token_failures;")?;
                 assert_eq!(
                     store
                         .invalid_token_failures(PushPlatform::Apns, b"t1")
@@ -3051,15 +3066,20 @@ mod enabled {
                 .await?;
                 drop(registering);
 
-                let beside = rusqlite::Connection::open(dir.path().join("push.db"))?;
-                beside.execute_batch("ALTER TABLE push_token_failures RENAME TO held_aside;")?;
+                let pool = scp_sqlite_pools::ConnectionPool::new()?;
+                let beside = scp_sqlite_pools::open(&pool, &dir.path().join("push.db"))?;
+                beside
+                    .lock()?
+                    .execute_batch("ALTER TABLE push_token_failures RENAME TO held_aside;")?;
                 let service = PushService::start(config)?;
                 notify(&PushRole::Enabled(service.clone()), &RID);
                 wait_for_log(&service.inner.logs.clear_failed, 1).await?;
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 assert!(sender.sent().await.is_empty(), "no wake before the clear");
 
-                beside.execute_batch("ALTER TABLE held_aside RENAME TO push_token_failures;")?;
+                beside
+                    .lock()?
+                    .execute_batch("ALTER TABLE held_aside RENAME TO push_token_failures;")?;
                 wait_for_sends(&sender, 1).await?;
                 assert_eq!(sender.sent().await, vec![b"t1".to_vec()]);
                 Ok(())
@@ -3393,6 +3413,7 @@ pub(crate) mod wake_harness {
         let signer = P256SecretKey::from_scalar_bytes(&[0x5A; 32])?;
         let service = PushService::start(PushServiceConfig {
             store: PushRegistrationStore::open_sqlite(
+                &scp_sqlite_pools::ConnectionPool::new()?,
                 &dir.path().join("push.db"),
                 crate::relay::push_store::PushStoreAtRest::Unkeyed,
             )

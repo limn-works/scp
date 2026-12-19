@@ -47,8 +47,12 @@ fn apple_storage_frees_no_block_holding_the_key() {
     // Positive control: before anything turns memory security on, a
     // statement holding the hex text frees blocks that still hold it, so the
     // recorder can see the key when a wipe is missing.
-    let control = scp_sqlite_pools::open_in_memory().expect("control connection should open");
+    let pool =
+        scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct");
+    let control = scp_sqlite_pools::open_in_memory(&pool).expect("control connection should open");
     control
+        .lock()
+        .expect("the control connection should lock")
         .execute_batch(&format!("SELECT '{hex_key}';"))
         .expect("control statement should run");
     drop(control);
@@ -58,7 +62,7 @@ fn apple_storage_frees_no_block_holding_the_key() {
     );
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
-    let opened = AppleStorage::open(dir.path(), KEY);
+    let opened = AppleStorage::open(&pool, dir.path(), KEY);
     let refusal = opened.as_ref().err().map(|e| format!("{e:?}"));
     drop(opened);
 

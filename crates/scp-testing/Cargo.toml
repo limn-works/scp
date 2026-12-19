@@ -141,6 +141,9 @@ scp-clock = { path = "../scp-clock" }
 scp-identity = { path = "../scp-identity", features = ["testing"] }
 scp-dht = { path = "../scp-dht", features = ["testing"] }
 scp-platform = { path = "../scp-platform", features = ["testing"] }
+# The pool the persistence tests open `SqliteStorage` through (spec §17.6,
+# Connections at Process Exit).
+scp-sqlite-pools = { path = "../scp-sqlite-pools" }
 scp-transport = { path = "../scp-transport" }
 scp-ffi-common = { path = "../scp-ffi/common", features = ["resolvers"] }
 # async-trait: the compromise-recovery integration test implements the async

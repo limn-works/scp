@@ -108,7 +108,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let scheme = if ready.plaintext { "http" } else { "https" };
             println!("Site is live — open: {scheme}://localhost:{}/", ready.port);
         })),
-        ..HostSiteConfig::defaults(Reach::Local)
+        // The pool every SQLCipher store of the site opens under; it fences
+        // their connections when the process exits (spec §17.6).
+        ..HostSiteConfig::defaults(Reach::Local, scp_sqlite_pools::ConnectionPool::new()?)
     })
     .await?;
     Ok(())

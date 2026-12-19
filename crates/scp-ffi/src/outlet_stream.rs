@@ -2176,7 +2176,13 @@ mod monotonic_seq_crash_safety_tests {
         //     capturing the assigned (strictly-increasing) in-flight seqs. ---
         let mut in_flight = Vec::new();
         {
-            let storage = SqliteStorage::new(dir.path(), &key).unwrap();
+            let storage = SqliteStorage::new(
+                &scp_sqlite_pools::ConnectionPool::new()
+                    .expect("the connection pool should construct"),
+                dir.path(),
+                &key,
+            )
+            .unwrap();
             for _ in 0..3 {
                 let seq = next_grant_monotonic_seq(&storage, ctx, &request_id)
                     .await
@@ -2194,7 +2200,12 @@ mod monotonic_seq_crash_safety_tests {
         // --- Simulated SDK restart: a brand-new storage handle over the SAME
         //     on-disk database. No in-memory seq survives the drop; the cursor
         //     is reloaded purely from durable storage. ---
-        let storage2 = SqliteStorage::new(dir.path(), &key).unwrap();
+        let storage2 = SqliteStorage::new(
+            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            dir.path(),
+            &key,
+        )
+        .unwrap();
         let resumed = next_grant_monotonic_seq(&storage2, ctx, &request_id)
             .await
             .unwrap();

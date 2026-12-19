@@ -9,9 +9,9 @@
 
 use scp_clock::Clock;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use rusqlite::{Connection, OptionalExtension};
+use scp_sqlite_pools::{ConnectionGuard, ConnectionPool, GuardedConnection, OptionalExtension};
 
 use scp_platform::{PlatformError, Storage};
 use zeroize::Zeroize;
@@ -75,7 +75,8 @@ fn prefix_successor(prefix: &str) -> Option<String> {
 /// - `kv` — key-value store implementing [`Storage`] (client `ProtocolRepository`)
 /// - `blobs` — blob store implementing [`BlobStorage`] (relay blob storage)
 ///
-/// Uses `Arc<std::sync::Mutex<Connection>>` (not `tokio::sync::Mutex`) because
+/// The connection's lock is the `std::sync::Mutex` of its pool slot (not a
+/// `tokio::sync::Mutex`) because
 /// all `SQLite` operations are sub-millisecond and blocking briefly is cheaper
 /// than the overhead of an async mutex. The `Arc` wrapper enables cheap clones
 /// for concurrent access patterns. This matches the pattern established by
@@ -84,7 +85,7 @@ fn prefix_successor(prefix: &str) -> Option<String> {
 /// # Construction
 ///
 /// ```ignore
-/// let storage = CombinedNodeStorage::open(dir, encryption_key)?;
+/// let storage = CombinedNodeStorage::open(&pool, dir, encryption_key)?;
 /// ```
 ///
 /// Creates `node.db` inside `dir` with WAL mode and `SQLCipher` encryption.
@@ -92,20 +93,22 @@ fn prefix_successor(prefix: &str) -> Option<String> {
 /// Clone is cheap — the connection and clock are shared via `Arc`.
 #[derive(Clone)]
 pub struct CombinedNodeStorage {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<GuardedConnection>,
     clock: ClockFn,
 }
 
 impl std::fmt::Debug for CombinedNodeStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CombinedNodeStorage")
-            .field("conn", &"<Arc<Mutex<Connection>>>")
+            .field("conn", &"<Arc<GuardedConnection>>")
             .finish()
     }
 }
 
 impl CombinedNodeStorage {
-    /// Opens (or creates) a combined node database at `dir/node.db`.
+    /// Opens (or creates) a combined node database at `dir/node.db`, with its
+    /// connection tracked by `pool`, which fences it at process exit (spec
+    /// §17.6, Connections at Process Exit).
     ///
     /// The database is encrypted with `SQLCipher` using the provided `key`.
     /// WAL mode is enabled for concurrent read performance.
@@ -114,8 +117,8 @@ impl CombinedNodeStorage {
     ///
     /// Returns [`StorageError::Internal`] if the database cannot be opened or
     /// the schema cannot be initialized.
-    pub fn open(dir: &Path, key: &[u8]) -> Result<Self, StorageError> {
-        Self::open_impl(dir, key, system_clock())
+    pub fn open(pool: &ConnectionPool, dir: &Path, key: &[u8]) -> Result<Self, StorageError> {
+        Self::open_impl(pool, dir, key, system_clock())
     }
 
     /// Opens (or creates) a combined node database with an injectable clock.
@@ -126,11 +129,21 @@ impl CombinedNodeStorage {
     ///
     /// Returns [`StorageError::Internal`] if the database cannot be opened or
     /// the schema cannot be initialized.
-    pub fn open_with_clock(dir: &Path, key: &[u8], clock: ClockFn) -> Result<Self, StorageError> {
-        Self::open_impl(dir, key, clock)
+    pub fn open_with_clock(
+        pool: &ConnectionPool,
+        dir: &Path,
+        key: &[u8],
+        clock: ClockFn,
+    ) -> Result<Self, StorageError> {
+        Self::open_impl(pool, dir, key, clock)
     }
 
-    fn open_impl(dir: &Path, key: &[u8], clock: ClockFn) -> Result<Self, StorageError> {
+    fn open_impl(
+        pool: &ConnectionPool,
+        dir: &Path,
+        key: &[u8],
+        clock: ClockFn,
+    ) -> Result<Self, StorageError> {
         // Ensure the target directory exists.
         std::fs::create_dir_all(dir)
             .map_err(|e| StorageError::Internal(format!("failed to create directory: {e}")))?;
@@ -139,8 +152,11 @@ impl CombinedNodeStorage {
         // Refuses, before it opens the file, unless SQLite's page-cache bulk
         // block is absent and no page-cache buffer has held a page, and then
         // unless this connection's lookaside pool is off (spec section 17.6).
-        let conn =
-            scp_sqlite_pools::open(&db_path).map_err(|e| StorageError::Internal(e.to_string()))?;
+        let guarded = scp_sqlite_pools::open(pool, &db_path)
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let conn = guarded
+            .lock()
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         // `cipher_memory_security` runs alone and is read back before the key
         // statement, so SQLCipher wipes every block its allocator frees from
@@ -190,9 +206,10 @@ impl CombinedNodeStorage {
         // Create the blobs table (BlobStorage trait) per spec section 17.7.
         conn.execute_batch(sql_blob::SCHEMA)
             .map_err(|e| StorageError::Internal(format!("failed to create blobs table: {e}")))?;
+        drop(conn);
 
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(guarded),
             clock,
         })
     }
@@ -201,11 +218,13 @@ impl CombinedNodeStorage {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Internal`] if the mutex is poisoned.
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StorageError> {
+    /// Returns [`StorageError::Internal`] if a thread panicked holding the
+    /// lock, or once the pool's exit fence has begun (spec §17.6,
+    /// Connections at Process Exit).
+    fn lock_conn(&self) -> Result<ConnectionGuard<'_>, StorageError> {
         self.conn
             .lock()
-            .map_err(|e| StorageError::Internal(format!("mutex poisoned: {e}")))
+            .map_err(|e| StorageError::Internal(e.to_string()))
     }
 }
 
@@ -228,7 +247,7 @@ impl Storage for CombinedNodeStorage {
                 .map_err(|e| PlatformError::StorageError(e.to_string()))?;
             conn.execute(
                 "INSERT OR REPLACE INTO kv (key, value) VALUES (?1, ?2)",
-                rusqlite::params![key, data],
+                scp_sqlite_pools::params![key, data],
             )
             .map_err(|e| PlatformError::StorageError(format!("insert failed: {e}")))?;
             Ok(())
@@ -248,7 +267,9 @@ impl Storage for CombinedNodeStorage {
                 .prepare_cached("SELECT value FROM kv WHERE key = ?1")
                 .map_err(|e| PlatformError::StorageError(format!("prepare failed: {e}")))?;
             let result = stmt
-                .query_row(rusqlite::params![key], |row| row.get::<_, Vec<u8>>(0))
+                .query_row(scp_sqlite_pools::params![key], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })
                 .optional()
                 .map_err(|e| PlatformError::StorageError(format!("query failed: {e}")))?;
             Ok(result)
@@ -264,8 +285,11 @@ impl Storage for CombinedNodeStorage {
             let conn = self
                 .lock_conn()
                 .map_err(|e| PlatformError::StorageError(e.to_string()))?;
-            conn.execute("DELETE FROM kv WHERE key = ?1", rusqlite::params![key])
-                .map_err(|e| PlatformError::StorageError(format!("delete failed: {e}")))?;
+            conn.execute(
+                "DELETE FROM kv WHERE key = ?1",
+                scp_sqlite_pools::params![key],
+            )
+            .map_err(|e| PlatformError::StorageError(format!("delete failed: {e}")))?;
             Ok(())
         }
     }
@@ -294,7 +318,7 @@ impl Storage for CombinedNodeStorage {
                 let mut stmt = conn
                     .prepare_cached("SELECT key FROM kv WHERE key >= ?1 AND key < ?2 ORDER BY key")
                     .map_err(|e| PlatformError::StorageError(format!("prepare failed: {e}")))?;
-                stmt.query_map(rusqlite::params![prefix, successor], |row| {
+                stmt.query_map(scp_sqlite_pools::params![prefix, successor], |row| {
                     row.get::<_, String>(0)
                 })
                 .map_err(|e| PlatformError::StorageError(format!("query failed: {e}")))?
@@ -305,19 +329,21 @@ impl Storage for CombinedNodeStorage {
                 let mut stmt = conn
                     .prepare_cached("SELECT key FROM kv WHERE key >= ?1 ORDER BY key")
                     .map_err(|e| PlatformError::StorageError(format!("prepare failed: {e}")))?;
-                stmt.query_map(rusqlite::params![prefix], |row| row.get::<_, String>(0))
-                    .map_err(|e| PlatformError::StorageError(format!("query failed: {e}")))?
-                    .filter_map(|r| {
-                        r.ok().and_then(|k| {
-                            if k.starts_with(&prefix) {
-                                Some(Ok(k))
-                            } else {
-                                None
-                            }
-                        })
+                stmt.query_map(scp_sqlite_pools::params![prefix], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|e| PlatformError::StorageError(format!("query failed: {e}")))?
+                .filter_map(|r| {
+                    r.ok().and_then(|k| {
+                        if k.starts_with(&prefix) {
+                            Some(Ok(k))
+                        } else {
+                            None
+                        }
                     })
-                    .collect::<Result<Vec<_>, rusqlite::Error>>()
-                    .map_err(|e| PlatformError::StorageError(format!("collect failed: {e}")))?
+                })
+                .collect::<Result<Vec<_>, scp_sqlite_pools::Error>>()
+                .map_err(|e| PlatformError::StorageError(format!("collect failed: {e}")))?
             };
 
             Ok(keys)
@@ -340,7 +366,7 @@ impl Storage for CombinedNodeStorage {
             } else if let Some(successor) = prefix_successor(&prefix) {
                 conn.execute(
                     "DELETE FROM kv WHERE key >= ?1 AND key < ?2",
-                    rusqlite::params![prefix, successor],
+                    scp_sqlite_pools::params![prefix, successor],
                 )
                 .map_err(|e| PlatformError::StorageError(format!("delete failed: {e}")))?
             } else {
@@ -350,14 +376,19 @@ impl Storage for CombinedNodeStorage {
                     .prepare_cached("SELECT key FROM kv WHERE key >= ?1 ORDER BY key")
                     .map_err(|e| PlatformError::StorageError(format!("prepare failed: {e}")))?;
                 let keys: Vec<String> = stmt
-                    .query_map(rusqlite::params![prefix], |row| row.get::<_, String>(0))
+                    .query_map(scp_sqlite_pools::params![prefix], |row| {
+                        row.get::<_, String>(0)
+                    })
                     .map_err(|e| PlatformError::StorageError(format!("query failed: {e}")))?
                     .filter_map(|r| r.ok().filter(|k| k.starts_with(&prefix)))
                     .collect();
                 let count = keys.len();
                 for key in &keys {
-                    conn.execute("DELETE FROM kv WHERE key = ?1", rusqlite::params![key])
-                        .map_err(|e| PlatformError::StorageError(format!("delete failed: {e}")))?;
+                    conn.execute(
+                        "DELETE FROM kv WHERE key = ?1",
+                        scp_sqlite_pools::params![key],
+                    )
+                    .map_err(|e| PlatformError::StorageError(format!("delete failed: {e}")))?;
                 }
                 count
             };
@@ -379,7 +410,7 @@ impl Storage for CombinedNodeStorage {
                 .prepare_cached("SELECT 1 FROM kv WHERE key = ?1")
                 .map_err(|e| PlatformError::StorageError(format!("prepare failed: {e}")))?;
             let exists = stmt
-                .query_row(rusqlite::params![key], |_| Ok(()))
+                .query_row(scp_sqlite_pools::params![key], |_| Ok(()))
                 .optional()
                 .map_err(|e| PlatformError::StorageError(format!("query failed: {e}")))?
                 .is_some();
@@ -453,6 +484,11 @@ impl BlobStorage for CombinedNodeStorage {
 mod tests {
     use super::*;
 
+    /// A pool for one store; each registers its own exit handler.
+    fn test_pool() -> ConnectionPool {
+        ConnectionPool::new().expect("the connection pool should construct")
+    }
+
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -468,7 +504,7 @@ mod tests {
     fn make_test_storage(dir: &Path, start_time: u64) -> (CombinedNodeStorage, Arc<AtomicU64>) {
         let key = [0u8; 32]; // Test encryption key.
         let (clock, time) = test_clock(start_time);
-        let storage = CombinedNodeStorage::open_with_clock(dir, &key, clock)
+        let storage = CombinedNodeStorage::open_with_clock(&test_pool(), dir, &key, clock)
             .expect("failed to create test storage");
         (storage, time)
     }
@@ -479,8 +515,8 @@ mod tests {
     #[test]
     fn connection_serves_nothing_from_lookaside() {
         let dir = tempfile::tempdir().expect("tempdir should succeed");
-        let storage =
-            CombinedNodeStorage::open(dir.path(), &[0xAB; 32]).expect("open should succeed");
+        let storage = CombinedNodeStorage::open(&test_pool(), dir.path(), &[0xAB; 32])
+            .expect("open should succeed");
         let conn = storage
             .conn
             .lock()
@@ -489,7 +525,7 @@ mod tests {
             .expect("probe table should be created");
         conn.execute(
             "INSERT INTO lookaside_probe (k, v) VALUES (?1, ?2)",
-            rusqlite::params!["a-key", vec![0x5A_u8; 64]],
+            scp_sqlite_pools::params!["a-key", vec![0x5A_u8; 64]],
         )
         .expect("insert should run");
         let used = scp_sqlite_pools::lookaside_use(&conn).expect("lookaside status should read");
@@ -1051,8 +1087,9 @@ mod tests {
         // Create storage, write data, drop it.
         {
             let (clock, _time) = test_clock(1_000_000);
-            let storage = CombinedNodeStorage::open_with_clock(dir.path(), &key, clock)
-                .expect("create storage");
+            let storage =
+                CombinedNodeStorage::open_with_clock(&test_pool(), dir.path(), &key, clock)
+                    .expect("create storage");
             Storage::store(&storage, "identity/did", b"did:dht:test")
                 .await
                 .unwrap();
@@ -1074,8 +1111,9 @@ mod tests {
         // Re-open from same directory — data should survive.
         {
             let (clock, _time) = test_clock(1_000_000);
-            let storage = CombinedNodeStorage::open_with_clock(dir.path(), &key, clock)
-                .expect("reopen storage");
+            let storage =
+                CombinedNodeStorage::open_with_clock(&test_pool(), dir.path(), &key, clock)
+                    .expect("reopen storage");
             let did = Storage::retrieve(&storage, "identity/did").await.unwrap();
             assert_eq!(did, Some(b"did:dht:test".to_vec()));
 

@@ -65,6 +65,9 @@ scp-transport = { path = "../scp-transport", version = "=0.1.0-beta.2", features
 # storage affordance. `ApplicationNode::dev` / `start_for_testing` re-add
 # `scp-platform/testing` via this crate's own `testing` feature only.
 scp-platform = { path = "../scp-platform", version = "=0.1.0-beta.2", features = ["software_platform", "in-memory-storage", "sqlite", "file", "encrypting"] }
+# The pool every SQLCipher store of the node opens under, which fences their
+# connections at process exit (spec §17.6, Connections at Process Exit).
+scp-sqlite-pools = { path = "../scp-sqlite-pools", version = "=0.1.0-beta.2" }
 # The public-record store (`09-security-model.md` §9.10.12) decodes the node
 # record frames, validates key-event chains and replays key state, and answers
 # with ADR-004's codes.

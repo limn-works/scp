@@ -12,9 +12,21 @@ categories = ["database", "cryptography"]
 
 [dependencies]
 rusqlite = { workspace = true }
+# The exit fence's C library calls (`getpid`, `gettid`, `pthread_threadid_np`,
+# `dladdr`, `dlopen`, `dl_iterate_phdr`, `_dyld_get_image_header`, `write`,
+# `_exit`); spec §17.6, Connections at Process Exit.
+libc = "0.2.191"
 
 [dev-dependencies]
 tempfile = "3"
+# `exit_on_main_thread.rs` exits from inside a runtime's `block_on` (spec §17.6).
+tokio = { workspace = true }
+
+# Runs its case on the process's main thread, which libtest never uses for a
+# test (spec §17.6, Connections at Process Exit).
+[[test]]
+name = "exit_on_main_thread"
+harness = false
 
 [lints]
 workspace = true

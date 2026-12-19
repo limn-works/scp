@@ -10839,4 +10839,153 @@ mod tests {
             .await
             .expect("B's shutdown must release the store");
     }
+
+    /// Process exit without a completed shutdown (spec §17.6, Connections at
+    /// Process Exit). Each test re-runs itself in child processes of this
+    /// test binary; a child builds an instance whose context actors write
+    /// through its `SQLCipher` store, leaves them running, and returns from its
+    /// test, so the process exits while they write. The instance's
+    /// connection pool must fence every connection before `SQLCipher`'s and
+    /// libcrypto's exit teardown, so every child exits 0.
+    #[cfg(feature = "testing")]
+    mod exit_without_shutdown {
+        use scp_ffi_common::bridge_instance::BridgeInstanceCore as _;
+        use std::sync::Arc;
+
+        /// Carries the case into a child process.
+        const CASE_VAR: &str = "SCP_NAPI_EXIT_CASE";
+        /// Carries the parent's temporary directory into a child process.
+        const DIR_VAR: &str = "SCP_NAPI_EXIT_DIR";
+        /// Child processes per case.
+        const RUNS: usize = 200;
+        /// Child processes that run at once.
+        const PARALLEL: usize = 8;
+
+        /// An instance over a `SQLCipher` store in a fresh directory under
+        /// `parent`, with two contexts created, flushed, despawned, and
+        /// restored, so their actors run and write through the store.
+        fn instance_with_restored_contexts(
+            parent: &std::path::Path,
+        ) -> Arc<crate::runtime::NapiBridgeInstance> {
+            use crate::runtime::{NapiBridgeInstance, SqliteKeyMaterial, StorageConfig};
+            let rt = crate::runtime();
+            let dir = tempfile::tempdir_in(parent).expect("tempdir");
+            let scp = crate::scp::Scp {
+                inner: Arc::new(
+                    NapiBridgeInstance::with_storage_napi(StorageConfig::Sqlite {
+                        path: dir.keep(),
+                        key: SqliteKeyMaterial::Raw(zeroize::Zeroizing::new(vec![0x5Cu8; 32])),
+                    })
+                    .expect("SQLCipher open must succeed"),
+                ),
+            };
+            let bi = Arc::clone(&scp.inner);
+            let identity = rt
+                .block_on(scp.identity_create("in_memory".to_owned(), None))
+                .expect("identity_create should succeed");
+            let params_json = serde_json::json!({
+                "ceiling": ["messages:read", "messages:write"],
+                "memoryScope": "full",
+                "governance": "single_admin",
+            })
+            .to_string();
+            for _ in 0..2 {
+                let handle = rt
+                    .block_on(super::super::context_create_on(
+                        &bi,
+                        &identity,
+                        params_json.clone(),
+                    ))
+                    .expect("context_create should succeed");
+                // The instance attaches its supervisor on its first context.
+                let sup = Arc::clone(crate::runtime::supervisor(&bi).expect("supervisor"));
+                rt.block_on(sup.flush_all_contexts())
+                    .expect("flush_all_contexts must succeed");
+                rt.block_on(sup.despawn_actor(&handle.context_id));
+            }
+            let restored = rt
+                .block_on(super::super::context_restore_all_on(&bi))
+                .expect("restore_all must succeed");
+            assert_ne!(restored, "[]", "the contexts must restore");
+            drop(identity);
+            drop(scp);
+            bi
+        }
+
+        /// Runs `test_fn` of this module `RUNS` times in child processes with
+        /// `CASE_VAR` set to `case`, and asserts that every child ran the one
+        /// test, passed it, and exited 0 with no signal.
+        fn run_children(test_fn: &str, case: &str) {
+            let module = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+            let name = format!("{module}::{test_fn}");
+            let exe = std::env::current_exe().expect("current_exe");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut failures = Vec::new();
+            for first in (0..RUNS).step_by(PARALLEL) {
+                let mut children = Vec::new();
+                for _ in first..(first + PARALLEL).min(RUNS) {
+                    children.push(
+                        std::process::Command::new(&exe)
+                            .args([name.as_str(), "--exact", "--test-threads=1"])
+                            .env(CASE_VAR, case)
+                            .env(DIR_VAR, dir.path())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped())
+                            .spawn()
+                            .expect("spawn the test binary"),
+                    );
+                }
+                for child in children {
+                    let out = child.wait_with_output().expect("wait for the child");
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if !(out.status.success() && stdout.contains("test result: ok. 1 passed;")) {
+                        failures.push(format!(
+                            "{:?}\n{stdout}\n{}",
+                            out.status,
+                            String::from_utf8_lossy(&out.stderr)
+                        ));
+                    }
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "{} of {RUNS} children of case {case} failed; the first:\n{}",
+                failures.len(),
+                failures.first().map_or("", String::as_str)
+            );
+        }
+
+        /// A child that drops its instance without `shutdown` exits 0.
+        #[test]
+        fn exit_after_dropping_an_instance_without_shutdown_exits_cleanly() {
+            if std::env::var(CASE_VAR).is_ok() {
+                let parent = std::env::var_os(DIR_VAR).expect("the parent's directory");
+                drop(instance_with_restored_contexts(std::path::Path::new(
+                    &parent,
+                )));
+                return;
+            }
+            run_children(
+                "exit_after_dropping_an_instance_without_shutdown_exits_cleanly",
+                "drop",
+            );
+        }
+
+        /// A child whose `shutdown` runs out of its 1 ms timeout exits 0.
+        #[test]
+        fn exit_after_a_shutdown_that_ran_out_of_time_exits_cleanly() {
+            if std::env::var(CASE_VAR).is_ok() {
+                let parent = std::env::var_os(DIR_VAR).expect("the parent's directory");
+                let bi = instance_with_restored_contexts(std::path::Path::new(&parent));
+                let outcome =
+                    crate::runtime().block_on(bi.shutdown(std::time::Duration::from_millis(1)));
+                drop(outcome);
+                return;
+            }
+            run_children(
+                "exit_after_a_shutdown_that_ran_out_of_time_exits_cleanly",
+                "shutdown",
+            );
+        }
+    }
 }

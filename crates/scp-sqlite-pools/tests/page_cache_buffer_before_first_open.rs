@@ -40,9 +40,13 @@ fn buffer_configured_before_the_first_open_is_discarded() {
     page_cache_buffer::configure_buffer(LARGEST_PAGE);
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
-    let conn = scp_sqlite_pools::open(&dir.path().join("first.db"))
+    let first_pool = scp_sqlite_pools::ConnectionPool::new()
+        .expect("the pool's probe must discard a buffer configured before it");
+    let conn = scp_sqlite_pools::open(&first_pool, &dir.path().join("first.db"))
         .expect("the first open must discard a buffer configured before it and open");
-    conn.execute_batch("CREATE TABLE t (b BLOB); INSERT INTO t VALUES (zeroblob(8192));")
+    conn.lock()
+        .expect("the connection should lock")
+        .execute_batch("CREATE TABLE t (b BLOB); INSERT INTO t VALUES (zeroblob(8192));")
         .expect("statements should run");
     assert_eq!(
         page_cache_used_high_water(),
@@ -53,9 +57,14 @@ fn buffer_configured_before_the_first_open_is_discarded() {
 
     // Control: the same buffer configured after a shutdown serves pages, so
     // the high-water mark above could have read above 0.
-    page_cache_buffer::install(LARGEST_PAGE);
+    let pool = page_cache_buffer::install(LARGEST_PAGE);
     let path = dir.path().join("second.db");
-    let e = scp_sqlite_pools::open(&path)
+    let e = scp_sqlite_pools::open(&pool, &path)
         .expect_err("open must refuse a buffer configured after a shutdown");
-    page_cache_buffer::assert_refused_before_open("scp_sqlite_pools::open", &e.to_string(), &path);
+    page_cache_buffer::assert_refused_before_open(
+        &pool,
+        "scp_sqlite_pools::open",
+        &e.to_string(),
+        &path,
+    );
 }

@@ -17,7 +17,11 @@ fn make_sqlite_blob_store() -> (SqliteBlobStore, Arc<AtomicU64>) {
         let c = clock.clone();
         Arc::new(move || c.load(Ordering::Relaxed))
     };
-    let store = SqliteBlobStore::in_memory_with_clock(clock_fn).expect("sqlite should open");
+    let store = SqliteBlobStore::in_memory_with_clock(
+        &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+        clock_fn,
+    )
+    .expect("sqlite should open");
     (store, clock)
 }
 

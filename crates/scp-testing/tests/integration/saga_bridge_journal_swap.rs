@@ -614,7 +614,13 @@ async fn journal_swap_sqlite_durable_crash_recovery_round_trips_on_disk() {
     // then CLOSE + drop the handle (= crash, releasing the exclusive lock). ===
     {
         let storage1 = Arc::new(
-            SqliteStorage::new(&db_dir, &db_key).expect("process-1 sqlite open must succeed"),
+            SqliteStorage::new(
+                &scp_sqlite_pools::ConnectionPool::new()
+                    .expect("the connection pool should construct"),
+                &db_dir,
+                &db_key,
+            )
+            .expect("process-1 sqlite open must succeed"),
         );
         let journal1 = ProtocolRepositorySagaJournal::new(Arc::clone(&storage1));
         journal1
@@ -651,7 +657,12 @@ async fn journal_swap_sqlite_durable_crash_recovery_round_trips_on_disk() {
     // production `with_providers_and_journal` bootstrap; restore_on_startup
     // reconciles the crash-orphaned saga to terminal. ===
     let storage2 = Arc::new(
-        SqliteStorage::new(&db_dir, &db_key).expect("process-2 sqlite reopen must succeed"),
+        SqliteStorage::new(
+            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            &db_dir,
+            &db_key,
+        )
+        .expect("process-2 sqlite reopen must succeed"),
     );
     let journal2: Arc<dyn SagaJournal> =
         Arc::new(ProtocolRepositorySagaJournal::new(Arc::clone(&storage2)));

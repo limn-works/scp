@@ -593,17 +593,20 @@ fn s3_prefix(raw: Option<OsString>) -> Result<String, StartupError> {
         reason = "only the store arms await, and this build compiled none of them"
     )
 )]
-pub async fn storage_from_env(choice: BackendChoice) -> Result<BlobStorageBackend, StartupError> {
+pub async fn storage_from_env(
+    pool: &scp_sqlite_pools::ConnectionPool,
+    choice: BackendChoice,
+) -> Result<BlobStorageBackend, StartupError> {
     match choice {
         #[cfg(feature = "sqlite-blob")]
         BackendChoice::Sqlite => {
             let path = storage_path("sqlite", env::var_os(STORAGE_PATH_VAR))?;
-            let store = BlobStorageBackend::sqlite(&path).await.map_err(|error| {
-                StartupError::StoreOpen {
+            let store = BlobStorageBackend::sqlite(pool, &path)
+                .await
+                .map_err(|error| StartupError::StoreOpen {
                     backend: "sqlite",
                     error,
-                }
-            })?;
+                })?;
             tracing::info!(path = %path.display(), "using sqlite blob storage");
             Ok(store)
         }
@@ -1833,7 +1836,10 @@ fn check_owner_only(
 ///   runtime's blocking pool and the service's lookup and drains run on the
 ///   caller's runtime, so an enabled selection polled outside one is refused
 ///   with [`PushRoleError::NoRuntime`] before the store opens.
-pub async fn push_role_from(selection: PushSelection) -> Result<PushRole, StartupError> {
+pub async fn push_role_from(
+    pool: &scp_sqlite_pools::ConnectionPool,
+    selection: PushSelection,
+) -> Result<PushRole, StartupError> {
     let PushBackends { store, senders } = match selection {
         PushSelection::Disabled => return Ok(PushRole::Disabled),
         PushSelection::Enabled(backends) => *backends,
@@ -1846,7 +1852,7 @@ pub async fn push_role_from(selection: PushSelection) -> Result<PushRole, Startu
     }
     let store = match store {
         PushStoreChoice::Sqlite { path } => {
-            match PushRegistrationStore::open_sqlite(&path, PushStoreAtRest::Unkeyed).await {
+            match PushRegistrationStore::open_sqlite(pool, &path, PushStoreAtRest::Unkeyed).await {
                 Ok(store) => store,
                 Err(error) => return Err(PushStartupError::StoreOpen { path, error }.into()),
             }
@@ -1881,7 +1887,9 @@ pub fn log_push_role(role: &PushRole) {
 ///
 /// This encapsulates the common pattern of reading config + storage from env,
 /// building the relay, starting it, and logging the result. `backend` comes
-/// from [`backend_choice_from_env`].
+/// from [`backend_choice_from_env`]. Every SQLite store it opens is tracked by
+/// `pool`, which the binary fences before it returns from `main` (spec §17.6,
+/// Connections at Process Exit).
 ///
 /// # Errors
 ///
@@ -1891,6 +1899,7 @@ pub fn log_push_role(role: &PushRole) {
 /// selection is read before any store opens, so a push configuration refusal
 /// leaves no store behind; the push store opens before the blob store.
 pub async fn start_relay_from_env(
+    pool: &scp_sqlite_pools::ConnectionPool,
     backend: BackendChoice,
 ) -> Result<
     (
@@ -1908,10 +1917,10 @@ pub async fn start_relay_from_env(
         "starting relay"
     );
 
-    config.push = push_role_from(push_selection_from_env().await?).await?;
+    config.push = push_role_from(pool, push_selection_from_env().await?).await?;
     log_push_role(&config.push);
 
-    let storage = Arc::new(storage_from_env(backend).await?);
+    let storage = Arc::new(storage_from_env(pool, backend).await?);
     let server = crate::native::server::RelayServer::new(config, Arc::clone(&storage));
     let (handle, local_addr) = server.start().await.map_err(StartupError::Relay)?;
 
@@ -2601,7 +2610,13 @@ mod push_tests {
             assert!(matches!(selection, PushSelection::Disabled));
             assert_eq!(*read.borrow(), vec![PUSH_PLATFORMS_VAR]);
             assert!(matches!(
-                push_role_from(selection).await.unwrap(),
+                push_role_from(
+                    &scp_sqlite_pools::ConnectionPool::new()
+                        .expect("the connection pool should construct"),
+                    selection
+                )
+                .await
+                .unwrap(),
                 PushRole::Disabled
             ));
         }
@@ -3084,7 +3099,8 @@ mod push_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("push.sqlite");
         let env = Env::full(dir.path());
-        let role = push_role_from(env.parse().unwrap()).await.unwrap();
+        let pool = scp_sqlite_pools::ConnectionPool::new().unwrap();
+        let role = push_role_from(&pool, env.parse().unwrap()).await.unwrap();
         assert!(
             path.exists(),
             "the push store was not opened at {}",
@@ -3166,7 +3182,7 @@ mod push_tests {
         drop(sink);
         drop(stream);
 
-        let reopened = PushRegistrationStore::open_sqlite(&path, PushStoreAtRest::Unkeyed)
+        let reopened = PushRegistrationStore::open_sqlite(&pool, &path, PushStoreAtRest::Unkeyed)
             .await
             .unwrap();
         assert_eq!(reopened.get(&key).await.unwrap(), Some(record));
@@ -3182,7 +3198,11 @@ mod push_tests {
         let path = blocker.join("push.sqlite");
         let mut env = Env::full(dir.path());
         env.set(PUSH_STORE_PATH_VAR, &path);
-        let result = push_role_from(env.parse().unwrap()).await;
+        let result = push_role_from(
+            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            env.parse().unwrap(),
+        )
+        .await;
         let Err(StartupError::Push(error)) = result else {
             panic!("expected a push refusal, got {result:?}");
         };
@@ -3605,7 +3625,11 @@ mod push_tests {
     fn enabled_push_outside_a_runtime_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let env = Env::full(dir.path());
-        let error = futures::executor::block_on(push_role_from(env.parse().unwrap())).unwrap_err();
+        let error = futures::executor::block_on(push_role_from(
+            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            env.parse().unwrap(),
+        ))
+        .unwrap_err();
         let StartupError::Push(error) = error else {
             panic!("expected a push refusal: {error:?}");
         };
@@ -3726,7 +3750,12 @@ mod push_tests {
         );
         env.set(FCM_SERVICE_ACCOUNT_PATH_VAR, p8_as_sa);
         refusals.push(env.parse().unwrap_err());
-        let role = push_role_from(selection).await.unwrap();
+        let role = push_role_from(
+            &scp_sqlite_pools::ConnectionPool::new().expect("the connection pool should construct"),
+            selection,
+        )
+        .await
+        .unwrap();
         let role_printed = format!("{role:?} {role:#?}");
         drop(role);
 
