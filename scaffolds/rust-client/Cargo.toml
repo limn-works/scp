@@ -5,12 +5,23 @@ edition = "2021"
 publish = false
 
 [dependencies]
-scp-core = { path = "../../crates/scp-core", features = ["testing"] }
-scp-dht = { path = "../../crates/scp-dht" }
+scp-alloc = { path = "../../crates/scp-alloc" }
+scp-clock = { path = "../../crates/scp-clock" }
+scp-core = { path = "../../crates/scp-core" }
+scp-crypto = { path = "../../crates/scp-crypto" }
 scp-did = { path = "../../crates/scp-did" }
 scp-identity = { path = "../../crates/scp-identity" }
-scp-platform = { path = "../../crates/scp-platform", features = ["testing"] }
+scp-node = { path = "../../crates/scp-node" }
+scp-platform = { path = "../../crates/scp-platform", features = ["sqlite"] }
+scp-transport = { path = "../../crates/scp-transport" }
+bs58 = "0.5"
+hex = "0.4"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [workspace]
 
