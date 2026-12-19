@@ -1918,7 +1918,7 @@ ScpContextExtension {
     context_update_run:       u8,                   // 1 after an Update of the context leaf alone, 0 after every other Commit
     key_positions_hash:       [u8; 32],            // SHA-256 of canonical_json_jcs([node_list_sequence, key_positions])
     parent_context_ids:       Vec<ContextId>,       // Sorted lexicographically; empty for root contexts
-    parent_governance_hash:   Option<[u8; 32]>,    // SHA-256 of canonical_json_jcs(parent_governance_configs); None for root contexts
+    parent_governance_hash:   Option<[u8; 32]>,    // SHA-256 of the RFC 8785 form of the genesis c's parents (rule 5); None for root contexts
 }
 ```
 

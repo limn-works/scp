@@ -287,7 +287,7 @@ An implementation claiming SCP/1.x conformance MUST:
 
 1. Include the `version` field as the first field in all wire structures (§13.2).
 2. Set `version` to `0x0100` (SCP/1.0) or the highest minor version it fully implements.
-3. Ignore unknown fields in all deserialized structures, except `InnerEnvelope` and `OuterEnvelope` where unknown fields MUST be preserved for forward-compatible roundtripping with full type fidelity (§13.5.1).
+3. Ignore unknown fields in all deserialized structures, except `InnerEnvelope` and `OuterEnvelope` where unknown fields MUST be preserved for forward-compatible roundtripping with full type fidelity (§13.5.1), and `ContextParams`, whose RFC 8785 form `c` a client rejects when it holds a member the `05-contexts.md` §5.12.3.5 table does not list (§13.5.1).
 4. Handle unknown relay ops without disconnecting (§13.5.2).
 5. Preserve unknown fields in `InnerEnvelope` and `OuterEnvelope` when forwarding or re-serializing — including intermediaries, SDK storage layers, and relays (§13.5.1).
 6. Refuse to join contexts with unrecognized `ContextMode` (§13.5.5).
