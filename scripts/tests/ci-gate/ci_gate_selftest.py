@@ -16217,7 +16217,11 @@ TEST_PREBUILDS: dict[str, tuple[str, str, tuple[str, ...]]] = {
 def test_prebuild_gaps(jobs: dict) -> list[str]:
     """Each TEST_PREBUILDS job that does not build its test artifact in a step before its tests."""
     gaps = []
-    for job_id, (directory, build, test_words) in TEST_PREBUILDS.items():
+    for job_id, entry in TEST_PREBUILDS.items():
+        if not (isinstance(entry, tuple) and len(entry) == 3 and all(entry)):
+            gaps.append(f"{job_id}: TEST_PREBUILDS entry {entry!r} is not (directory, build, test words)")
+            continue
+        directory, build, test_words = entry
         job = jobs.get(job_id)
         if not isinstance(job, dict):
             gaps.append(f"{job_id}: no such job")
@@ -16228,6 +16232,12 @@ def test_prebuild_gaps(jobs: dict) -> list[str]:
                 continue
             lines = logical_lines(str(step.get("run") or ""))
             builds = any(line == build for line in lines)
+            # A build step under `if:` can be skipped, and one under `continue-on-error`
+            # can fail while the job goes on, so the tests would read whatever a failed
+            # or absent build left on disk. Neither counts as the build step.
+            if builds and ("if" in step or step.get("continue-on-error", False) is not False):
+                gaps.append(f"{job_id}: step {index} runs `{build}` under `if:` or `continue-on-error`")
+                builds = False
             tests = any(tuple(split_command(line)[: len(test_words)]) == test_words for line in lines)
             if builds and tests:
                 mixed_steps.append(index)
@@ -16250,9 +16260,13 @@ def run_test_prebuild(inputs: Inputs) -> None:
     gaps = test_prebuild_gaps(inputs.jobs)
     check("every TEST_PREBUILDS job builds its test artifact in a step before its tests", not gaps, "; ".join(gaps))
 
-    # Controls: the build step removed, moved after the tests, or folded into the test
-    # step each report.
+    # Controls: the build step removed, moved after the tests, folded into the test
+    # step, gated on `if:`, or marked `continue-on-error` each report.
     job_id = "typescript-wasm-check"
+    check(f"TEST_PREBUILDS names {job_id}", job_id in TEST_PREBUILDS, f"{sorted(TEST_PREBUILDS)}")
+    check(f"ci.yml defines job {job_id}", job_id in inputs.jobs)
+    if job_id not in TEST_PREBUILDS or job_id not in inputs.jobs or gaps:
+        return
     directory, build, _ = TEST_PREBUILDS[job_id]
 
     def is_build_step(step: object) -> bool:
@@ -16279,6 +16293,15 @@ def run_test_prebuild(inputs: Inputs) -> None:
         last["run"] = f"{build}\n{last.get('run') or ''}"
         return kept
 
+    def with_key(key: str, value: object) -> Callable[[list], list]:
+        def change(steps: list) -> list:
+            for step in steps:
+                if is_build_step(step):
+                    step[key] = value
+            return steps
+
+        return change
+
     check(
         "the control job carries exactly one build step",
         sum(is_build_step(s) for s in inputs.jobs[job_id]["steps"]) == 1,
@@ -16287,6 +16310,8 @@ def run_test_prebuild(inputs: Inputs) -> None:
         ("removed", removed, "no step before step"),
         ("moved after the tests", moved_last, "no step before step"),
         ("folded into the test step", folded, "in one step"),
+        ("marked continue-on-error: true", with_key("continue-on-error", True), "under `if:` or `continue-on-error`"),
+        ("gated on if: false", with_key("if", False), "under `if:` or `continue-on-error`"),
     ):
         found = test_prebuild_gaps(mutated(change))
         check(
