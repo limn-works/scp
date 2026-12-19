@@ -98,7 +98,7 @@ cd bindings/python && sphinx-build -b html docs docs/_build/html
 cd bindings/typescript && npx typedoc
 
 # Swift (requires ScpFFI.xcframework to be present)
-cd bindings/swift && swift package generate-documentation --target SCP --output-path docs
+cd bindings/swift && swift package --allow-writing-to-directory docs generate-documentation --target SCP --output-path docs
 
 # Kotlin (requires Gradle project)
 cd bindings/kotlin && ./gradlew dokkaHtml
