@@ -1,0 +1,16 @@
+# A `for` list of one quoted word: the loop runs once and `$f` expands to two flags,
+# so the build writes target/x86_64-linux-android/release/, not the debug directory
+# the bindings step reads.
+name: Bad
+on: pull_request
+jobs:
+  instrumented:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          for f in "--release --target x86_64-linux-android"; do cargo build -p scp-ffi-uniffi $f; done
+      - run: |
+          ./scripts/uniffi-bindgen.sh generate \
+            --library target/debug/libscp_ffi_uniffi.so \
+            --language kotlin \
+            --out-dir out

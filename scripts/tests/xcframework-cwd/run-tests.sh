@@ -13,6 +13,13 @@
 # and `uname` are stubs on PATH. The cargo stub records its subcommand and `pwd -P`, and
 # writes the files the script expects each subcommand to produce. Each case then compares
 # every recorded working directory with `<tmp>/repo`.
+#
+# scripts/generate-uniffi-kotlin.sh generates through scripts/uniffi-bindgen.sh, so its
+# cases also copy that script and the two lock files it compares into `<tmp>/repo`. The
+# cargo stub honours `--target-dir` and writes there a uniffi-bindgen stub that records
+# `pwd -P` and writes the `scp.kt` the script requires. Those cases also fail unless that
+# tool ran exactly once and the bindings file exists, so a script that stops before
+# generating cannot pass.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -26,6 +33,7 @@ WORK="$(cd "$WORK" && pwd -P)"
 
 STUBS="$WORK/bin"
 LOG="$WORK/cargo.log"
+TOOL_LOG="$WORK/tool.log"
 TARGET="$WORK/target"
 mkdir -p "$STUBS"
 
@@ -37,19 +45,33 @@ case "\$1" in
     printf '{"packages":[],"target_directory":"%s","version":1}\n' "$TARGET"
     ;;
   build)
-    target=""; profile=debug
+    target=""; profile=debug; target_dir="$TARGET"
     while [ "\$#" -gt 0 ]; do
       case "\$1" in
         --target) target="\$2"; shift ;;
+        --target-dir) target_dir="\$2"; shift ;;
         --profile) profile="\$2"; shift ;;
         --release) profile=release ;;
       esac
       shift
     done
-    dir="$TARGET/\$target/\$profile"
+    dir="\$target_dir/\$target/\$profile"
     mkdir -p "\$dir"
     touch "\$dir/libscp_ffi_uniffi.a" "\$dir/libscp_ffi_uniffi.dylib"
-    printf '#!/usr/bin/env bash\nexit 0\n' > "\$dir/uniffi-bindgen"
+    cat > "\$dir/uniffi-bindgen" <<'TOOL'
+#!/usr/bin/env bash
+pwd -P >> "$TOOL_LOG"
+out=""
+while [ "\$#" -gt 0 ]; do
+  if [ "\$1" = --out-dir ]; then out="\$2"; fi
+  shift
+done
+if [ -n "\$out" ]; then
+  mkdir -p "\$out/uniffi/scp"
+  echo "package uniffi.scp" > "\$out/uniffi/scp/scp.kt"
+fi
+exit 0
+TOOL
     chmod +x "\$dir/uniffi-bindgen"
     ;;
   run)
@@ -97,6 +119,10 @@ STUB
 chmod +x "$STUBS"/*
 export PATH="$STUBS:$PATH"
 
+# The files scripts/uniffi-bindgen.sh reads besides itself: the two locks it compares.
+BINDGEN_FILES=(scripts/uniffi-bindgen.sh Cargo.lock tools/uniffi-bindgen/Cargo.lock)
+KOTLIN_BINDINGS=bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt
+
 # run_case <name> <script path relative to the repository root> [script arguments...]
 run_case() {
     local name="$1" script="$2"
@@ -105,7 +131,16 @@ run_case() {
     rm -rf "$repo" "$WORK/elsewhere" "$TARGET"
     mkdir -p "$repo/$(dirname "$script")" "$repo/crates/scp-ffi/uniffi" "$WORK/elsewhere"
     cp "$REPO_ROOT/$script" "$repo/$script"
+    local generates=false file
+    if [ "$script" = "$KOTLIN" ]; then
+        generates=true
+        for file in "${BINDGEN_FILES[@]}"; do
+            mkdir -p "$repo/$(dirname "$file")"
+            cp "$REPO_ROOT/$file" "$repo/$file"
+        done
+    fi
     : > "$LOG"
+    : > "$TOOL_LOG"
 
     local out
     if ! out="$(cd "$WORK/elsewhere" && bash "$repo/$script" "$@" 2>&1)"; then
@@ -120,6 +155,12 @@ run_case() {
     wrong="$(awk -v root="$repo" '$2 != root' "$LOG")"
     if [ "$calls" -eq 0 ]; then
         echo "FAIL $name: the script ran no cargo command"
+        FAILED=$((FAILED + 1))
+    elif [ "$generates" = true ] && [ "$(wc -l < "$TOOL_LOG" | tr -d ' ')" -ne 1 ]; then
+        echo "FAIL $name: scripts/uniffi-bindgen.sh's tool ran $(wc -l < "$TOOL_LOG" | tr -d ' ') times, not once"
+        FAILED=$((FAILED + 1))
+    elif [ "$generates" = true ] && [ ! -s "$repo/$KOTLIN_BINDINGS" ]; then
+        echo "FAIL $name: no $KOTLIN_BINDINGS was written"
         FAILED=$((FAILED + 1))
     elif [ -n "$wrong" ]; then
         echo "FAIL $name: cargo ran outside the repository root $repo:"

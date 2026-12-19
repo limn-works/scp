@@ -1,0 +1,30 @@
+# Both legs run scripts/uniffi-bindgen.sh and name the tool's target directory in
+# `workspaces`.
+name: Plant
+on: [push, pull_request]
+jobs:
+  writer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: android
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            tools/uniffi-bindgen -> target
+      - run: cargo build -p scp-ffi-uniffi --target x86_64-linux-android
+      - run: ./scripts/uniffi-bindgen.sh generate --library target/x86_64-linux-android/debug/libscp_ffi_uniffi.so --language kotlin --out-dir out
+  reader:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: android
+          save-if: false
+          workspaces: |
+            . -> target
+            tools/uniffi-bindgen -> target
+      - run: cargo build -p scp-ffi-uniffi --target x86_64-linux-android
+      - run: ./scripts/uniffi-bindgen.sh generate --library target/x86_64-linux-android/debug/libscp_ffi_uniffi.so --language kotlin --out-dir out

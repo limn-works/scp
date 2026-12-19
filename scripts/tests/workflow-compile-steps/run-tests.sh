@@ -29,6 +29,16 @@
 #     --target` reading `target/<triple>/ci-bridge`, with a bare `cargo run` reading
 #     `target/debug`, with `--profile test` reading `target/debug` and `--profile bench`
 #     reading `target/release`, and it joins backslash-continued lines before reading a command.
+#     For `scripts/uniffi-bindgen.sh generate` it fails a `--library` under the debug
+#     directory when the job's `for` loop builds release libraries only, and a
+#     `--library` whose build runs in a later step or after it on the same line, a
+#     `--library` under the debug directory when a one-word quoted `for` list puts
+#     `--release --target` on the build, a `--library` under the release directory
+#     when the build's `--release` sits in a comment, and a `--library` after a build
+#     through a `--manifest-path` outside the root workspace or under a
+#     CARGO_BUILD_TARGET in the step's env. It passes a `--library` under a
+#     directory an earlier step's `for` loop builds, one under a `--target-dir`, and one
+#     an earlier line of the same step builds.
 #   * Check 3 (group coverage) fails a reader that compiles a feature the writer does
 #     not, a reader that compiles in check mode against a build-mode writer, a reader
 #     whose command names a shell variable its script never sets, a reader whose
@@ -38,7 +48,10 @@
 #     a schedule writes, and a compile-only twin script whose cargo commands differ
 #     from the gate script it stands in for. It passes a reader whose commands the
 #     writers of the groups it restores compile, on the same OS family, and a reader
-#     running `cargo test --doc` against a writer running it with `-- --list`.
+#     running `cargo test --doc` against a writer running it with `-- --list`. It fails
+#     a reader and a writer that run scripts/uniffi-bindgen.sh, which builds with
+#     `--target-dir "$TOOL_DIR/target"`, without that directory in `workspaces`, and
+#     passes the same pair naming `tools/uniffi-bindgen -> target`.
 #   * Check 4 (push runs) fails a job a push runs that writes no cache and that no
 #     writer needs, a writer that runs tests (`cargo nextest run` without `--no-run`,
 #     `wasm-pack test` without `-- --list`, a Gradle `test` task), one that lints with
@@ -105,6 +118,14 @@ FIXTURES=(
     "bad-push-runs-unknown-action"
     "bad-push-runs-companion-if"
     "bad-cache-writer-main-or-failure"
+    "bad-bindgen-script-wrong-profile"
+    "bad-bindgen-script-before-build"
+    "bad-bindgen-script-for-quoted-list"
+    "bad-bindgen-script-comment-flag"
+    "bad-bindgen-script-manifest-path"
+    "bad-bindgen-script-env-target"
+    "bad-cache-script-target-dir-uncached"
+    "good-script-target-dir-cached"
 )
 EXPECTED_EXITS=(
     "0"
@@ -143,6 +164,14 @@ EXPECTED_EXITS=(
     "1"
     "1"
     "1"
+    "1"
+    "1"
+    "1"
+    "1"
+    "1"
+    "1"
+    "1"
+    "0"
 )
 EXPECTED_SUBSTRINGS=(
     "OK: 6 rust-cache step(s) in 3 group(s)"
@@ -181,6 +210,14 @@ EXPECTED_SUBSTRINGS=(
     "uses actions/download-artifact@v4 on a push"
     "job check-draft runs on a push as the companion of job changes"
     "does not name refs/heads/main"
+    "reads the \`--library\` target/x86_64-linux-android/debug/libscp_ffi_uniffi.so, and no earlier \`cargo build\` in this job writes its directory (they write: target/aarch64-linux-android/release/, target/x86_64-linux-android/release/)"
+    "reads the \`--library\` target/x86_64-linux-android/debug/libscp_ffi_uniffi.so, and no earlier \`cargo build\` in this job writes its directory (they write: nothing)"
+    "reads the \`--library\` target/debug/libscp_ffi_uniffi.so, and no earlier \`cargo build\` in this job writes its directory (they write: target/x86_64-linux-android/release/)"
+    "reads the \`--library\` target/release/libscp_ffi_uniffi.so, and no earlier \`cargo build\` in this job writes its directory (they write: target/debug/)"
+    "\`--manifest-path other/Cargo.toml\` names a manifest outside the root workspace"
+    "\`cargo build -p scp-ffi-uniffi\` runs under CARGO_BUILD_TARGET"
+    "ci.yml: reader runs scripts/uniffi-bindgen.sh, which builds into tools/uniffi-bindgen/target, and its rust-cache \`workspaces\` ('. -> target') names no such target directory"
+    "OK: 1 cache-group reader(s)"
 )
 
 passed=0
@@ -225,15 +262,28 @@ done
 
 # The good fixture reports every good shape it holds; a case that passed for the wrong
 # reason (a parser that saw no step at all) would print zero counts, so hold the
-# bindgen count too.
+# bindgen count too: six `cargo run` steps and three scripts/uniffi-bindgen.sh steps.
 set +e
 good_output="$("$PYTHON" "$CHECK" --workflows-dir "$FIXTURES_DIR/good-groups-and-bindgen" 2>&1)"
 set -e
-if [[ "$good_output" == *"OK: 6 uniffi-bindgen step(s)"* ]]; then
-    echo "PASS [good-groups-and-bindgen counts six bindgen steps]"
+if [[ "$good_output" == *"OK: 9 uniffi-bindgen step(s)"* ]]; then
+    echo "PASS [good-groups-and-bindgen counts nine bindgen steps]"
     passed=$((passed + 1))
 else
-    echo "FAIL [good-groups-and-bindgen counts six bindgen steps]: $good_output" >&2
+    echo "FAIL [good-groups-and-bindgen counts nine bindgen steps]: $good_output" >&2
+    failed=$((failed + 1))
+fi
+# bad-bindgen-script-before-build holds a second job whose build follows the bindings
+# command on the same line; the substring above matches the separate-step job, so hold
+# the same-line job's own failure here.
+set +e
+before_output="$("$PYTHON" "$CHECK" --workflows-dir "$FIXTURES_DIR/bad-bindgen-script-before-build" 2>&1)"
+set -e
+if [[ "$before_output" == *"job same-line, step 1: \`scripts/uniffi-bindgen.sh generate\` reads the \`--library\` target/debug/libx.so, and no earlier \`cargo build\` in this job writes its directory (they write: nothing)"* ]]; then
+    echo "PASS [bad-bindgen-script-before-build fails the build after the bindings command on one line]"
+    passed=$((passed + 1))
+else
+    echo "FAIL [bad-bindgen-script-before-build fails the build after the bindings command on one line]: $before_output" >&2
     failed=$((failed + 1))
 fi
 # Check 3 compares four readers there: job doc in both groups and the two fuzz legs

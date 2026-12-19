@@ -463,8 +463,10 @@ Run: python3 scripts/tests/ci-gate/ci_gate_selftest.py [--group docs|rest|all]
 from __future__ import annotations
 
 import argparse
+import ast
 import copy
 import functools
+import hashlib
 import itertools
 import json
 import os
@@ -6465,7 +6467,7 @@ OFFLINE_FLAGS = {"--offline", "--frozen"}
 DOCKER_OFFLINE_ENV = re.compile(r"""(?:^|\s)CARGO_NET_OFFLINE(?:=|\s+)(["']?)true\1(?:\s|$)""")
 
 
-def dockerfile_instructions(text: str) -> list[tuple[str, str]]:
+def offline_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
     """Return (KEYWORD, arguments) for each instruction, continuations joined.
 
     Docker drops a comment line even inside a continuation, so this reader does too.
@@ -6504,7 +6506,7 @@ def dockerfile_offline_gaps(label: str, text: str) -> list[str]:
     scripts: set[str] = set()
     fetched = offline = False
     current = None
-    for keyword, rest in dockerfile_instructions(text):
+    for keyword, rest in offline_dockerfile_instructions(text):
         flagless = [word for word in rest.split() if not word.startswith("--")]
         if keyword == "FROM":
             base = flagless[0].lower() if flagless else ""
@@ -6813,7 +6815,7 @@ def check_offline_cargo(documents: list[tuple[Path, dict]]) -> None:
 
     # Dockerfile controls: the reader, then the image the docker-image job builds,
     # broken one way at a time.
-    read = dockerfile_instructions("RUN a \\\n# note\n    && b\nENV X=1\n")
+    read = offline_dockerfile_instructions("RUN a \\\n# note\n    && b\nENV X=1\n")
     check(
         "the Dockerfile reader joins a continuation and drops a comment line inside it",
         read == [("RUN", "a  && b"), ("ENV", "X=1")],
@@ -13992,7 +13994,9 @@ def run_android_sdk_main(
             self.wfile.write(data)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     installer.BASE_URL = f"http://127.0.0.1:{server.server_address[1]}/"
     installer.PINS = {
         f"planted;{name}": installer.Pin(
@@ -14156,7 +14160,9 @@ def check_download_bounds() -> None:
                 pass
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     url = f"http://127.0.0.1:{server.server_address[1]}/planted.zip"
     quiet = functools.partial(contextlib.redirect_stdout, io.StringIO())
     real_fetch = downloads.fetch_once
@@ -14938,6 +14944,262 @@ def run_verified_download(inputs: Inputs) -> None:
         "unpacked"
     )
     check_verified_downloads(inputs.documents)
+
+
+UNIFFI_BINDGEN_SCRIPT = REPO / "scripts" / "uniffi-bindgen.sh"
+UNIFFI_BINDGEN_LOCK = REPO / "tools" / "uniffi-bindgen" / "Cargo.lock"
+
+# A `cargo` stand-in for scripts/uniffi-bindgen.sh: it fails when FAKE_CARGO_FAIL is
+# set, and otherwise copies a fake tool under the `--target-dir` it was given. The tool
+# prints its arguments, writes `<out-dir>/uniffi/scp/scp.kt` (non-empty; empty when
+# FAKE_TOOL_OUTPUT is `empty`; not at all when it is `none`) and exits with
+# FAKE_TOOL_EXIT.
+FAKE_TOOL = r"""#!/bin/sh
+echo "tool ran: $*"
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--out-dir" ]; then out="$2"; fi
+  shift
+done
+if [ -n "$out" ] && [ "${FAKE_TOOL_OUTPUT:-full}" != none ]; then
+  mkdir -p "$out/uniffi/scp"
+  if [ "${FAKE_TOOL_OUTPUT:-full}" = empty ]; then
+    : > "$out/uniffi/scp/scp.kt"
+  else
+    echo "package uniffi.scp" > "$out/uniffi/scp/scp.kt"
+  fi
+fi
+exit ${FAKE_TOOL_EXIT:-0}
+"""
+BINDGEN_FAKE_CARGO = """#!/bin/sh
+[ -n "${FAKE_CARGO_FAIL:-}" ] && exit 101
+target=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--target-dir" ]; then target="$2"; fi
+  shift
+done
+[ -n "$target" ] || exit 102
+mkdir -p "$target/debug"
+cp "$(dirname "$0")/fake-tool" "$target/debug/uniffi-bindgen"
+chmod +x "$target/debug/uniffi-bindgen"
+"""
+GENERATE_ARGS = ["--library", "lib.so", "--language", "kotlin", "--out-dir", "out"]
+FAKE_OUTPUT_DIGEST = hashlib.sha256(b"package uniffi.scp\n").hexdigest()
+
+
+def run_bindgen_script(
+    tool_lock: str | None,
+    root_lock: str | None,
+    env_extra: dict[str, str] | None = None,
+    args: list[str] | None = None,
+    stale_output: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], str | None]:
+    """Run scripts/uniffi-bindgen.sh in a planted tree, with a planted `cargo`.
+
+    Returns the result and the text of `out/uniffi/scp/scp.kt` afterwards (None when the
+    file is absent). A lock passed as None is not planted."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "scripts").mkdir()
+        (root / "tools" / "uniffi-bindgen").mkdir(parents=True)
+        (root / "bin").mkdir()
+        script = root / "scripts" / "uniffi-bindgen.sh"
+        script.write_text(UNIFFI_BINDGEN_SCRIPT.read_text())
+        if root_lock is not None:
+            (root / "Cargo.lock").write_text(root_lock)
+        if tool_lock is not None:
+            (root / "tools" / "uniffi-bindgen" / "Cargo.lock").write_text(tool_lock)
+        output = root / "out" / "uniffi" / "scp" / "scp.kt"
+        if stale_output:
+            output.parent.mkdir(parents=True)
+            output.write_text("package uniffi.scp // an earlier run's output\n")
+        (root / "bin" / "fake-tool").write_text(FAKE_TOOL)
+        cargo = root / "bin" / "cargo"
+        cargo.write_text(BINDGEN_FAKE_CARGO)
+        cargo.chmod(0o755)
+        env = {
+            key: value for key, value in os.environ.items() if key != "GITHUB_ACTIONS"
+        }
+        env["PATH"] = f"{root / 'bin'}:{os.environ['PATH']}"
+        env.update(env_extra or {})
+        result = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "generate",
+                *(GENERATE_ARGS if args is None else args),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=root,
+            timeout=60,
+        )
+        return result, (output.read_text() if output.is_file() else None)
+
+
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def lock_text(*packages: tuple[str, ...]) -> str:
+    """A Cargo.lock naming each `(name, version[, source[, checksum]])` package. The
+    source defaults to crates.io and the checksum to one derived from name and version;
+    an empty checksum writes no checksum line, as cargo does for a git package."""
+    text = "version = 4\n\n"
+    for name, version, *rest in packages:
+        source = rest[0] if rest else CRATES_IO
+        checksum = rest[1] if len(rest) > 1 else f"{name}-{version}".encode().hex()
+        text += f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
+        text += f'source = "{source}"\n'
+        if checksum:
+            text += f'checksum = "{checksum}"\n'
+        text += "\n"
+    return text
+
+
+def check_uniffi_bindgen_script() -> None:
+    real_tool_lock = UNIFFI_BINDGEN_LOCK.read_text()
+    real_root_lock = (REPO / "Cargo.lock").read_text()
+    result, output = run_bindgen_script(real_tool_lock, real_root_lock)
+    check(
+        "uniffi-bindgen.sh: the committed tools/uniffi-bindgen/Cargo.lock passes the "
+        "lock check against the root Cargo.lock, the tool gets the arguments, and the "
+        "script prints the SHA-256 of the scp.kt the tool wrote",
+        result.returncode == 0
+        and "tool ran: generate --library lib.so --language kotlin --out-dir out"
+        in result.stdout
+        and output == "package uniffi.scp\n"
+        and f"out/uniffi/scp/scp.kt sha256 {FAKE_OUTPUT_DIGEST}" in result.stdout,
+        f"exit {result.returncode}, stdout {result.stdout!r}, stderr {result.stderr!r}",
+    )
+    root = lock_text(("uniffi", "0.29.5"), ("clap", "4.5.0"))
+    git = "git+https://github.com/planted/clap?rev=1#0123456789abcdef"
+    cases = [
+        (
+            "a package at another version than the root lock's",
+            lock_text(("uniffi", "0.29.6")),
+            root,
+            "uniffi 0.29.6",
+        ),
+        (
+            "a package the root lock does not name",
+            lock_text(("uniffi", "0.29.5"), ("planted-crate", "1.0.0")),
+            root,
+            "planted-crate 1.0.0",
+        ),
+        (
+            "a package the root lock holds at the same version from crates.io, named "
+            "here from a git source",
+            lock_text(("uniffi", "0.29.5"), ("clap", "4.5.0", git, "")),
+            root,
+            f"clap 4.5.0 {git} -",
+        ),
+        (
+            "a package at the root lock's version and source with another checksum",
+            lock_text(("uniffi", "0.29.5"), ("clap", "4.5.0", CRATES_IO, "ff" * 32)),
+            root,
+            f"clap 4.5.0 {CRATES_IO} {'ff' * 32}",
+        ),
+        ("a lock that names no package", "version = 4\n", root, "names no package"),
+        (
+            "a missing tool lock",
+            None,
+            root,
+            "tools/uniffi-bindgen/Cargo.lock does not exist",
+        ),
+        (
+            "a missing root lock",
+            lock_text(("uniffi", "0.29.5")),
+            None,
+            "Cargo.lock does not exist",
+        ),
+    ]
+    for label, tool_lock, root_lock, needle in cases:
+        result, _ = run_bindgen_script(tool_lock, root_lock)
+        check(
+            f"uniffi-bindgen.sh: {label} exits 1 naming it, before any build",
+            result.returncode == 1
+            and needle in result.stderr
+            and "tool ran" not in result.stdout,
+            f"exit {result.returncode}, stdout {result.stdout!r}, stderr {result.stderr!r}",
+        )
+    matching = lock_text(("uniffi", "0.29.5"))
+    argument_cases = [
+        (
+            "a generate naming another language",
+            ["--library", "lib.so", "--language", "swift", "--out-dir", "out"],
+            "pass exactly --language kotlin",
+        ),
+        (
+            "a generate naming two languages",
+            ["--library", "lib.so", "-l", "kotlin", "-l", "swift", "--out-dir", "out"],
+            "pass exactly --language kotlin",
+        ),
+        (
+            "a generate naming no --out-dir",
+            ["--library", "lib.so", "--language=kotlin"],
+            "names no --out-dir",
+        ),
+    ]
+    for label, args, needle in argument_cases:
+        result, _ = run_bindgen_script(matching, root, args=args)
+        check(
+            f"uniffi-bindgen.sh: {label} exits 1 naming it, before any build",
+            result.returncode == 1
+            and needle in result.stderr
+            and "tool ran" not in result.stdout,
+            f"exit {result.returncode}, stdout {result.stdout!r}, stderr {result.stderr!r}",
+        )
+    result, _ = run_bindgen_script(matching, root, {"FAKE_CARGO_FAIL": "1"})
+    check(
+        "uniffi-bindgen.sh: a failed build exits 1, as the header documents, and runs "
+        "no tool",
+        result.returncode == 1
+        and "cargo build of" in result.stderr
+        and "tool ran" not in result.stdout,
+        f"exit {result.returncode}, stdout {result.stdout!r}, stderr {result.stderr!r}",
+    )
+    result, _ = run_bindgen_script(matching, root, {"FAKE_TOOL_EXIT": "3"})
+    check(
+        "uniffi-bindgen.sh: the tool's nonzero exit code is the script's",
+        result.returncode == 3 and "tool ran" in result.stdout,
+        f"exit {result.returncode}, stdout {result.stdout!r}",
+    )
+    output_cases = [
+        ("writes no scp.kt", {"FAKE_TOOL_OUTPUT": "none"}, False),
+        ("writes an empty scp.kt", {"FAKE_TOOL_OUTPUT": "empty"}, False),
+        (
+            "writes no scp.kt where an earlier run left a non-empty one",
+            {"FAKE_TOOL_OUTPUT": "none"},
+            True,
+        ),
+    ]
+    for label, env_extra, stale in output_cases:
+        result, _ = run_bindgen_script(matching, root, env_extra, stale_output=stale)
+        check(
+            f"uniffi-bindgen.sh: a tool that exits 0 and {label} fails the script with 1",
+            result.returncode == 1
+            and "tool ran" in result.stdout
+            and "wrote no" in result.stderr,
+            f"exit {result.returncode}, stdout {result.stdout!r}, stderr {result.stderr!r}",
+        )
+    result, _ = run_bindgen_script(matching, root, {"GITHUB_ACTIONS": "true"})
+    check(
+        "uniffi-bindgen.sh: under GitHub Actions the digest is a `::notice` annotation, "
+        "which the annotations API serves without a token",
+        result.returncode == 0
+        and "::notice title=uniffi-bindgen output::out/uniffi/scp/scp.kt sha256 "
+        f"{FAKE_OUTPUT_DIGEST}" in result.stdout,
+        f"exit {result.returncode}, stdout {result.stdout!r}",
+    )
+
+
+def run_uniffi_bindgen_script(inputs: Inputs) -> None:
+    print(
+        "uniffi-bindgen-script — scripts/uniffi-bindgen.sh builds the tool only from "
+        "crate versions the root Cargo.lock holds"
+    )
+    check_uniffi_bindgen_script()
 
 
 def run_timeout(inputs: Inputs) -> None:
@@ -16335,6 +16597,80 @@ def run_test_prebuild(inputs: Inputs) -> None:
         )
 
 
+def module_rebindings(source: str) -> list[str]:
+    """Each module-level name a Python source binds a second time.
+
+    CRITERION: among the statements directly in the module body, a `def`, `async def`
+    or `class`, and every name an assignment or annotated assignment binds, binds a
+    name no earlier such statement bound.
+
+    WHY: a module of several thousand lines that two branches extend can gain two
+    helpers of one name with different bodies. Both merge without a conflict, and the
+    later one replaces the earlier for every caller, so a check written against the
+    first body runs against the second and passes or fails for the wrong reason (a
+    branch's `FAKE_CARGO` once replaced the pyo3 layout check's own). A pytest file
+    loses the earlier test outright.
+    """
+    seen: dict[str, int] = {}
+    found: list[str] = []
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = [node.name]
+        elif isinstance(node, ast.Assign):
+            names = [
+                name.id
+                for target in node.targets
+                for name in ast.walk(target)
+                if isinstance(name, ast.Name)
+            ]
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names = [node.target.id]
+        else:
+            continue
+        for name in names:
+            if name in seen:
+                found.append(f"{name} (line {seen[name]}, again at line {node.lineno})")
+            else:
+                seen[name] = node.lineno
+    return found
+
+
+def run_module_names(inputs: Inputs) -> None:
+    print("module-names — no Python script under scripts/ binds a module-level name twice")
+    own = module_rebindings(Path(__file__).read_text(encoding="utf-8"))
+    check(
+        "ci_gate_selftest.py binds each module-level function, class and constant name once",
+        not own,
+        "; ".join(own),
+    )
+    others = {
+        str(path.relative_to(REPO)): module_rebindings(path.read_text(encoding="utf-8"))
+        for path in sorted((REPO / "scripts").rglob("*.py"))
+        if "__pycache__" not in path.parts
+    }
+    check(
+        "every Python script under scripts/ binds each module-level name once",
+        not any(others.values()),
+        "; ".join(f"{path}: {', '.join(found)}" for path, found in others.items() if found),
+    )
+    # Controls: a planted second binding of each kind is reported, and a rebinding
+    # inside a function or a class is not.
+    for label, source in (
+        ("a second `def`", "def f():\n    return 1\n\n\ndef f():\n    return 2\n"),
+        ("a `class` rebinding a function", "def f():\n    pass\n\n\nclass f:\n    pass\n"),
+        ("a second constant", "FAKE_CARGO = 'a'\nFAKE_CARGO = 'b'\n"),
+        ("an annotated rebinding", "X: int = 1\nX: int = 2\n"),
+        ("a tuple target", "A = 1\nA, B = 2, 3\n"),
+    ):
+        check(f"module-names reports {label}", bool(module_rebindings(source)), source)
+    control = "def f():\n    x = 1\n    x = 2\n\n\nclass C:\n    y = 1\n    y = 2\n"
+    check(
+        "module-names leaves a rebinding inside a function or a class alone",
+        not module_rebindings(control),
+        f"{module_rebindings(control)}",
+    )
+
+
 CHECKS: dict[str, Callable[[Inputs], None]] = {
     "timeout": run_timeout,
     "action-ref": run_action_ref,
@@ -16380,6 +16716,8 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
     "filter-key": run_filter_key,
     "verified-download": run_verified_download,
     "test-prebuild": run_test_prebuild,
+    "uniffi-bindgen-script": run_uniffi_bindgen_script,
+    "module-names": run_module_names,
 }
 
 # CRITERION for GROUPS: a check belongs to `docs` when a file outside the `code`
@@ -16441,6 +16779,8 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "filter-key",
         "verified-download",
         "test-prebuild",
+        "uniffi-bindgen-script",
+        "module-names",
     ),
 }
 
