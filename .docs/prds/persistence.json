@@ -52,7 +52,8 @@
         "SCP-PERSIST-030",
         "SCP-PERSIST-031",
         "SCP-PERSIST-032",
-        "SCP-PERSIST-073"
+        "SCP-PERSIST-073",
+        "SCP-PERSIST-074"
       ]
     },
     {
@@ -1743,6 +1744,55 @@
       ],
       "details": {
         "crate": "scp-sqlite-pools"
+      }
+    },
+    {
+      "id": "SCP-PERSIST-074",
+      "title": "Every NAPI async export owns the objects its future reads",
+      "gate": "gate-persist-3",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "done",
+      "files": [
+        "crates/scp-ffi/napi/build.rs",
+        "crates/scp-ffi/napi/Cargo.toml",
+        "crates/scp-ffi/napi/src/scp.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/napi/src/identity.rs",
+        "crates/scp-ffi/napi/src/mcp.rs",
+        "crates/scp-ffi/napi/src/transport.rs",
+        "crates/scp-ffi/napi/src/server.rs",
+        "crates/scp-ffi/napi/src/testing.rs",
+        "crates/scp-ffi/napi/src/discovery.rs",
+        "bindings/typescript/tests/exit-without-shutdown.test.ts"
+      ],
+      "description": "napi-rs compiles #[napi] async fn into a future that reads the receiver and every class argument through a pointer whose lifetime the macro widens to 'static. Bun and Node free each wrapped object when their environment tears down at process exit, whether or not a call still uses it, so a host that exits with SDK calls in flight reads freed memory: a Bun child exiting with eight contextCreate calls in flight crashed in about half its runs, with or without the SQLCipher fence of SCP-PERSIST-073. The ADR-048 section 5 amendment of 2026-12-19 requires each call to run on state it owns, and sdk-common.md rule 5 under FFI Async Bridging Risks states how: a NAPI export that returns a promise is a synchronous #[napi] function that clones what it reads on the JS thread and returns Env::spawn_future, whose 'static bound rejects a borrowing future, and build.rs refuses the async form because the macro launders the borrow where no type or lint can see it. UniFFI and PyO3 already own their objects across an await, as rule 5 states.",
+      "acceptanceCriteria": [
+        "No #[napi] item under crates/scp-ffi/napi/src is an async fn, and crates/scp-ffi/napi/build.rs fails the build on #[napi], #[<path>::napi], or a cfg_attr holding either over an async fn, on a use that renames napi, and on a source file that does not parse",
+        "Every NAPI export that returns a promise is a synchronous #[napi] function that clones its receiver and each class argument before it calls Env::spawn_future, and a future that borrows the receiver fails to compile with E0521",
+        "NapiContextHandle, NapiNodeHandle, and TestingCallbackCustody keep their state behind an Arc whose Drop runs once, and Scp, NapiIdentity, NapiMcpServerHandle, NapiMcpClientHandle, and NapiTransportManager implement Clone; a clone of a handle whose Drop decrements the handle count increments it",
+        "Every NAPI export that takes a handle argument checks handle affinity inside its future, so a handle from another instance rejects the promise with SCP-PERM-3030 (scripts/check-handle-affinity.sh passes)",
+        "A bun child with eight contextCreate calls in flight that calls process.exit(0) after 0 ms, after 5 ms, and after a 1 ms shutdown exits 0 with no signal in 100 of 100 runs of each case (bindings/typescript/tests/exit-without-shutdown.test.ts)"
+      ],
+      "actionItems": [
+        "Split each #[napi] async fn into a borrowing core and a synchronous #[napi] shell that clones and spawns",
+        "Move the state of the handles whose Drop has an effect behind an Arc, and add Clone to the rest",
+        "Add the syn scan to crates/scp-ffi/napi/build.rs",
+        "Rewrite the TypeScript exit test to exit with calls in flight"
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-048-scp-multi-instance.md",
+          "section": "### 5. `shutdown(timeout: Duration)` replaces terminal infallible shutdown"
+        },
+        {
+          "file": ".docs/standards/sdk-common.md",
+          "section": "### 5. An async NAPI export owns what its future reads"
+        }
+      ],
+      "details": {
+        "crate": "scp-ffi-napi"
       }
     }
   ]

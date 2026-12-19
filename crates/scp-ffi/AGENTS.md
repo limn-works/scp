@@ -38,6 +38,7 @@ This directory holds the PyO3 bridge (`src/`, the Python `_scp_core` module and 
 
 - `identity_execute_recovery` and `identity_execute_custody_migration` are synchronous napi entry points that drive the async orchestrator with `runtime().block_on`, because the napi-rs worker thread has no tokio context. Do not make them `async fn`. Before the orchestrator runs they check, in order, that this instance owns the DID, that the context list is within its cap, and that a recovery permit is free; an exhausted permit returns `SCP-VALID-7140` at once rather than queueing, since a queued wait would pin a libuv worker.
 - UCAN validation state (revocation lists, nonce trackers) lives in the bridge's own registry, not in the Supervisor. Every registration path loads it from the instance's storage, `ucan_revoke` writes the revocation list back before it returns, and every pipeline run that records a nonce writes the nonce entries back, each write made while holding the context's registry entry so concurrent writers land in order.
+- Never write `#[napi] async fn`: the host frees the receiver and every class argument at exit while the future still reads them. Write a synchronous `#[napi]` function that clones them and returns `env.spawn_future`; `build.rs` refuses the async form (`.docs/standards/sdk-common.md` §FFI Async Bridging Risks, rule 5).
 - `cargo test -p scp-ffi-napi` needs no Python linkage. `bindings/typescript/AGENTS.md` covers how napi values reach JavaScript.
 
 ## UniFFI (`uniffi/`)
