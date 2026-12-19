@@ -34,8 +34,13 @@ jobs:
   # ---------------------------------------------------------------------------
   # Rust crates — build and test on all platforms
   # ---------------------------------------------------------------------------
-  rust:
-    name: Rust (${{ matrix.target }})
+  # Compile coverage and the Windows DLLs release.yml signs, one job per target.
+  # Job rust below runs the tests for the same targets in its own job: on a 3-vCPU
+  # macOS runner the release-profile test compile alone takes 50-55 minutes and the
+  # build of `default-members` another 18, so the two in one job came within minutes
+  # of its 90-minute limit, and with the bridge build on top they exceeded it.
+  rust-build:
+    name: Rust build (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -47,8 +52,7 @@ jobs:
           # A native arm64 runner, not a cross-compile from x86_64: `scp-node` and
           # `scp-relay` link SQLCipher against the host's libcrypto, and an x86_64
           # runner has no arm64 OpenSSL headers or library, so the cross-compile
-          # failed on `openssl/opensslconf.h`. On this runner the leg also runs the
-          # tests, which a cross-compile could not.
+          # failed on `openssl/opensslconf.h`.
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
@@ -80,13 +84,6 @@ jobs:
       - name: Point PyO3 at Python 3.12
         shell: bash
         run: echo "PYO3_PYTHON=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
-
-      - name: Install the host OpenSSL headers (aarch64-linux)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config
 
       # Job sign-windows of `.github/workflows/release.yml` downloads artifact
       # `rust-x86_64-pc-windows-msvc` and Authenticode-signs every DLL in it; no
@@ -143,30 +140,64 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # The steps below compile and test `default-members`, which include `scp-node`
-      # and `scp-relay`. Those link SQLCipher against the host's libcrypto, as they do in
-      # the runtime image (`scripts/check-vendored-openssl-scope.sh` holds that), and a
-      # Windows runner has no OpenSSL that libsqlite3-sys's build script finds: it
-      # panics unless OPENSSL_DIR names one. vcpkg, which the Windows image ships,
-      # builds OpenSSL from a source archive whose SHA-512 its port pins. The test
-      # binaries load `libcrypto-3-x64.dll` from its `bin` directory, so that directory
-      # goes on PATH. Nothing built from here on is uploaded.
-      - name: Install OpenSSL for the server crates (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$(cygpath -u "${VCPKG_INSTALLATION_ROOT:?the Windows image sets VCPKG_INSTALLATION_ROOT}")"
-          "$root/vcpkg" install openssl:x64-windows-release
-          dir="$(cygpath -w "$root/installed/x64-windows-release")"
-          ls "$root/installed/x64-windows-release/lib" "$root/installed/x64-windows-release/bin"
-          echo "OPENSSL_DIR=$dir" >> "$GITHUB_ENV"
-          echo "$dir\\bin" >> "$GITHUB_PATH"
+      - name: Provide the host OpenSSL the server crates link
+        uses: ./.github/actions/server-openssl
 
-      # Compile coverage for this target across `default-members`.
+      # Compile coverage for this target across `default-members`. Nothing it
+      # writes is uploaded.
       - name: Build all crates
         shell: bash
         run: cargo build --release --target ${{ matrix.target }}
+
+  rust:
+    name: Rust (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          # A native arm64 runner, not a cross-compile from x86_64: `scp-node` and
+          # `scp-relay` link SQLCipher against the host's libcrypto, and an x86_64
+          # runner has no arm64 OpenSSL headers or library, so the cross-compile
+          # failed on `openssl/opensslconf.h`. On this runner the leg also runs the
+          # tests, which a cross-compile could not.
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # Every crate Cargo.lock names, downloaded once with retries; every later cargo
+      # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
+      - name: Fetch crates, then take cargo offline
+        uses: ./.github/actions/cargo-fetch
+
+      # Every cargo step below compiles scp-ffi, whose pyo3-ffi build script reads the
+      # interpreter PYO3_PYTHON names and fails when its version is newer than the
+      # newest one pyo3 supports. Without the pin it reads the runner image's default
+      # Python, which moves with the image.
+      - name: Setup Python 3.12
+        id: python
+        uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+
+      - name: Point PyO3 at Python 3.12
+        shell: bash
+        run: echo "PYO3_PYTHON=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
+
+      - name: Provide the host OpenSSL the server crates link
+        uses: ./.github/actions/server-openssl
 
       # The feature list is the one job rust-clippy's `workspace` leg in ci.yml lints
       # every pull request with, under `-- -D warnings`. With the same list, a
@@ -901,6 +932,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs:
+      - rust-build
       - rust
       - python-wheels
       - python-wheels-linux

@@ -1,0 +1,34 @@
+name: Provide the host OpenSSL the server crates link
+description: >-
+  `scp-node` and `scp-relay`, which `default-members` and `cargo test --workspace`
+  compile, link SQLCipher against the host's libcrypto, as they do in the runtime image
+  (`scripts/check-vendored-openssl-scope.sh` holds that). This action makes one
+  available where the runner image lacks it. On arm64 Linux it installs libssl-dev. On
+  Windows, where libsqlite3-sys's build script panics unless OPENSSL_DIR names an
+  OpenSSL, it builds one with the image's vcpkg from a source archive whose SHA-512 the
+  vcpkg port pins, exports OPENSSL_DIR for later steps, and puts its `bin` directory on
+  PATH, from which test binaries load `libcrypto-3-x64.dll`. Elsewhere it does nothing:
+  the x86_64 Linux image ships libssl-dev, and on macOS SQLCipher uses CommonCrypto.
+  A step that builds a client artifact must run before this action, because
+  OPENSSL_DIR stays set for every later step of the job.
+runs:
+  using: composite
+  steps:
+    - name: Install libssl-dev (arm64 Linux)
+      if: runner.os == 'Linux' && runner.arch == 'ARM64'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libssl-dev pkg-config
+
+    - name: Build OpenSSL with vcpkg (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        root="$(cygpath -u "${VCPKG_INSTALLATION_ROOT:?the Windows image sets VCPKG_INSTALLATION_ROOT}")"
+        "$root/vcpkg" install openssl:x64-windows-release
+        ls "$root/installed/x64-windows-release/lib" "$root/installed/x64-windows-release/bin"
+        dir="$(cygpath -w "$root/installed/x64-windows-release")"
+        echo "OPENSSL_DIR=$dir" >> "$GITHUB_ENV"
+        echo "$dir\\bin" >> "$GITHUB_PATH"
