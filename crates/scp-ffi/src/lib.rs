@@ -93,6 +93,7 @@ pub mod push;
 pub mod runtime;
 pub mod scp;
 pub mod scpid;
+pub mod sqlite_page_cache;
 pub mod sync;
 pub mod transport;
 pub mod trust;
@@ -292,6 +293,7 @@ pub fn _scp_core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     media::register_media(m)?;
     p256_host::register_p256_host(m)?;
     push::register_push(m)?;
+    sqlite_page_cache::register_sqlite_page_cache(m)?;
 
     // Server startup (relay + application node) — feature-gated.
     #[cfg(feature = "server")]
