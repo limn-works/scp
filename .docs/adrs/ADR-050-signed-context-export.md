@@ -1,6 +1,6 @@
 # ADR-050: Signed Context Export Over Full Canonical Snapshot
 
-**Status:** Accepted
+**Status:** Superseded by ADR-071 (2026-12-19)
 **Date:** 2026-06-08
 **Phase:** Phase 6 (production readiness, security)
 **Amended by ADR-055 (2026-06-29):** the WASM bridge is removed (browser clients are remote thin clients to a server-side `scp-node`); the reference signed-export construction is now the native runtime implementation `ContextExport::canonical_snapshot_hash` (`crates/scp-runtime/src/context/export_import.rs`). The signing construction below — domain separator, scope-tag byte, full-JCS digest, a P-256 signature under `creator_did`'s `#active` key, verify-before-restore — is unchanged; references below to a separate WASM reference bridge and its JSON-envelope variant are historical (the cross-family JSON-vs-MessagePack divergence no longer exists with a single native serializer).
