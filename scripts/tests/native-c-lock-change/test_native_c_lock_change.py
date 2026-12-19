@@ -111,6 +111,18 @@ class NativeCLockChange(unittest.TestCase):
         result = self.run_script(BASE, "version = 4\n")
         self.assertEqual(result.returncode, 2)
 
+    def test_a_missing_argument_prints_usage_even_without_docstrings(self) -> None:
+        # -OO strips `__doc__`, so a usage line read from it would crash.
+        result = subprocess.run(
+            [sys.executable, "-OO", str(SCRIPT), "only-one.lock"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Usage: native-c-lock-change.py", result.stderr)
+        self.assertNotIn("changed=", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

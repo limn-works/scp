@@ -31,6 +31,8 @@ import sys
 
 import tomllib
 
+# Not read from `__doc__`, which is None when Python runs with -OO.
+USAGE = "Usage: native-c-lock-change.py BASE_LOCK HEAD_LOCK"
 C_DRIVERS = frozenset({"cc", "cmake"})
 
 
@@ -85,7 +87,7 @@ def native_c_changes(base: list[dict], head: list[dict]) -> list[str]:
 
 def main(argv: list[str]) -> int:
     if len(argv) != 3:
-        print(__doc__.splitlines()[2], file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return 2
     try:
         base, head = load(argv[1]), load(argv[2])
