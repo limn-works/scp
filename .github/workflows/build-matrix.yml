@@ -541,12 +541,44 @@ jobs:
       # arm64, so the triple it names is the host's. The library it reads is the one that
       # step built, so the bindings match the dylib the XCFramework ships.
       # `scripts/check-workflow-compile-steps.py` holds every uniffi-bindgen step to this.
+      #
+      # uniffi-bindgen writes three files named after the UniFFI namespace: the Swift
+      # bindings, the C header and a module map naming that header. The step writes them
+      # outside the package and copies each to the path `bindings/swift/build-xcframework.sh`
+      # gives it: the bindings over the tracked `Sources/SCP/Internal/ScpBindings.swift`,
+      # because a second copy under `Sources/SCP` declares every type twice and fails the
+      # DocC compile below; the header and module map into `bindings/swift/Headers`, the
+      # directory the XCFramework takes its headers from, so the `scpFFI` module that
+      # `ScpBindings.swift` imports ships inside it.
       - name: Generate UniFFI Swift bindings
+        shell: bash
         run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/uniffi-swift"
+          rm -rf "$out"
           cargo run --release --target aarch64-apple-darwin -p scp-ffi-uniffi --features vendored-openssl --bin uniffi-bindgen -- generate \
             --library target/aarch64-apple-darwin/release/libscp_ffi_uniffi.dylib \
             --language swift \
-            --out-dir bindings/swift/Sources/SCP
+            --out-dir "$out"
+          ls -l "$out"
+          one() {
+            local matches
+            matches=$(find "$out" -maxdepth 1 -type f -name "$1")
+            if [ "$(printf '%s\n' "$matches" | grep -c .)" -ne 1 ]; then
+              echo "::error::uniffi-bindgen wrote $(printf '%s\n' "$matches" | grep -c .) files matching $1 in $out, expected one" >&2
+              exit 1
+            fi
+            printf '%s\n' "$matches"
+          }
+          swift_file=$(one '*.swift')
+          header=$(one '*FFI.h')
+          modulemap=$(one '*.modulemap')
+          cp "$swift_file" bindings/swift/Sources/SCP/Internal/ScpBindings.swift
+          rm -rf bindings/swift/Headers
+          mkdir -p bindings/swift/Headers
+          cp "$header" "bindings/swift/Headers/$(basename "$header")"
+          cp "$modulemap" bindings/swift/Headers/module.modulemap
+          cat bindings/swift/Headers/module.modulemap
 
       # Fails when the library loads a libcrypto or libssl, or leaves an OpenSSL symbol
       # for the loading machine to supply, and prints its dependency list either way.
@@ -565,25 +597,16 @@ jobs:
             target/aarch64-apple-ios/release/libscp_ffi_uniffi.a \
             target/universal-ios-sim/release/libscp_ffi_uniffi.a
 
-      - name: Create module map
-        run: |
-          mkdir -p bindings/swift/ScpFFI.xcframework/Headers
-          cat > bindings/swift/ScpFFI.xcframework/Headers/module.modulemap <<'MODULEMAP'
-          framework module ScpFFI {
-            header "scpFFI.h"
-            export *
-          }
-          MODULEMAP
-
       - name: Build XCFramework
         run: |
+          rm -rf bindings/swift/ScpFFI.xcframework
           xcodebuild -create-xcframework \
             -library target/universal-macos/release/libscp_ffi_uniffi.a \
-            -headers bindings/swift/ScpFFI.xcframework/Headers \
+            -headers bindings/swift/Headers \
             -library target/aarch64-apple-ios/release/libscp_ffi_uniffi.a \
-            -headers bindings/swift/ScpFFI.xcframework/Headers \
+            -headers bindings/swift/Headers \
             -library target/universal-ios-sim/release/libscp_ffi_uniffi.a \
-            -headers bindings/swift/ScpFFI.xcframework/Headers \
+            -headers bindings/swift/Headers \
             -output bindings/swift/ScpFFI.xcframework
 
       - name: Upload XCFramework
