@@ -129,7 +129,9 @@
 //! That set lives in memory only. A custody object dropped, or a process that
 //! exits, before a retry succeeds leaves the key's encrypted entry in the
 //! file, and a later `open` maps it as an ordinary entry to which no caller
-//! holds a handle.
+//! holds a handle. §17.8 of `.docs/specs/17-persistence-and-storage.md`,
+//! under "A mint whose handle does not reach its caller", states this
+//! guarantee and what it leaves.
 //!
 //! Every write goes through [`crate::durable_file`], and opening the file
 //! removes any temporary copy of it that a crashed write left behind.
@@ -894,7 +896,9 @@ fn verify_file(data: &[u8], mac_key: &Zeroizing<[u8; DIGEST_LEN]>) -> Result<usi
 /// waits in memory for a later operation on this object to retry it (see the
 /// module documentation, which states what stays in the file when no retry
 /// succeeds), and an imported key stays with its seed. A dropped
-/// `destroy_key` runs to completion, so the key it names is gone.
+/// `destroy_key` runs to completion, so the key it names is gone. §17.8 of
+/// `.docs/specs/17-persistence-and-storage.md`, under "A mint whose handle
+/// does not reach its caller", states this guarantee.
 ///
 /// See GitHub issue #391 and ADR-006.
 pub struct FileKeyCustody {
@@ -960,7 +964,9 @@ struct MintWrite {
 /// which happens when that caller's future was dropped first, runs the undo of
 /// the mint's write ([`PendingUndo`]) on the blocking pool of `runtime`, never
 /// inline: the drop can run on an async worker thread. That undo can fail, and
-/// [`PendingUndo`] states what then stays in the file.
+/// [`PendingUndo`] states what then stays in the file. §17.8 of
+/// `.docs/specs/17-persistence-and-storage.md`, under "A mint whose handle
+/// does not reach its caller", states this guarantee.
 struct UndeliveredKey {
     handle: KeyHandle,
     /// The write to undo, absent when the mint wrote nothing.
@@ -998,7 +1004,9 @@ impl Drop for UndeliveredKey {
 /// in the file and its id in `HandleMap::unremoved` for a later operation on
 /// this object to retry; the module documentation states what stays in the
 /// file when no retry succeeds. A failed removal of an imported key leaves the
-/// entry to the importer, who still holds the seed.
+/// entry to the importer, who still holds the seed. §17.8 of
+/// `.docs/specs/17-persistence-and-storage.md`, under "A mint whose handle
+/// does not reach its caller", states this guarantee.
 ///
 /// Its `Drop` releases the key-file lock before the handle-map lock, armed or
 /// not, so the next operation on this object, which takes the handle-map lock
@@ -1323,7 +1331,8 @@ impl FileKeyCustody {
     /// in the same poll that receives it, and an armed one undoes the write
     /// when it is dropped, before that lock is released. A removal that fails
     /// leaves the key in the file under the terms the module documentation
-    /// states.
+    /// states. §17.8 of `.docs/specs/17-persistence-and-storage.md`, under "A
+    /// mint whose handle does not reach its caller", states this guarantee.
     ///
     /// # Errors
     ///
@@ -1757,7 +1766,9 @@ impl KeyFile {
     /// `map.unremoved` lives in memory only. When this custody object is
     /// dropped, or its process exits, before a retry succeeds, the key's
     /// encrypted entry stays in the file, and a later `open` maps it as an
-    /// ordinary entry that no caller holds a handle to.
+    /// ordinary entry that no caller holds a handle to. §17.8 of
+    /// `.docs/specs/17-persistence-and-storage.md`, under "A mint whose handle
+    /// does not reach its caller", states this retry and what it leaves.
     fn retry_unremoved(&self, map: &mut HandleMap) {
         if map.unremoved.is_empty() {
             return;
