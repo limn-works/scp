@@ -198,7 +198,7 @@ async function signOperatorChunkWire(
 
 beforeAll(async () => {
   await loadRealWasm();
-}, 120_000);
+});
 
 /**
  * Builds a fully-connected operator↔invoker MLS pair over one relay. The

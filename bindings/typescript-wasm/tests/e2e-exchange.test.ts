@@ -35,7 +35,7 @@ const BOB = "did:key:z6MkBob3SurfaceExchangeFixtureKeyBBBBBBBBBB";
 
 beforeAll(async () => {
   await loadRealWasm();
-}, 120_000);
+});
 
 /** Connects a client over a fresh MockWebSocket on the shared relay, then opens it. */
 async function connectClient(
