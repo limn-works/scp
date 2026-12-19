@@ -12,9 +12,12 @@
 //! - [`CapabilityCeiling`] -- Immutable set of capabilities declared at context
 //!   creation.
 //! - [`RoleDefinition`] -- Named role mapping to a capability subset.
-//! - [`UcanToken`] -- Lightweight UCAN token representation that populates the
-//!   local `member_capabilities` cache (spec §7.2.2 Tier 2). See the type docs
-//!   for why it carries no per-token signature.
+//! - [`UcanToken`] -- Lightweight UCAN token representation minted at role
+//!   assignment and signer grant (spec §7.2.1). See the type docs for why it
+//!   carries no per-token signature.
+//! - [`ContextRoleState`] -- A context's roles, assignments, signer grants,
+//!   suspensions, and ceiling, from which every capability answer is derived
+//!   (spec §7.2.2).
 //! - [`RoleError`] -- Error type for role and capability operations.
 //!
 //! # Built-in Roles
@@ -600,9 +603,11 @@ impl std::fmt::Display for Capability {
 
 /// The capability ceiling for an SCP context.
 ///
-/// Declared at context creation and immutable for the lifetime of the context
-/// (spec section 5.3). The ceiling bounds the maximum set of operations any
-/// participant can perform. Role permission sets must be subsets of the
+/// Declared at context creation (spec section 5.3). Under the `immutable`
+/// ceiling policy it never changes; under `governed`, a `ModifyCeiling`
+/// replaces it (§5.3.2). The ceiling bounds the maximum set of operations any
+/// participant can perform: every capability check masks a member's role and
+/// signer grant with the ceiling in effect (§5.3.2 step 8). Role permission sets must be subsets of the
 /// ceiling. Members see the ceiling before joining -- it is part of the
 /// opt-in contract (spec section 5.7).
 ///
@@ -760,20 +765,6 @@ impl CapabilityCeiling {
             .intersection(&other.capabilities)
             .cloned()
             .collect()
-    }
-
-    /// TEST-ONLY mutable access to the backing capability set.
-    ///
-    /// Gated `#[cfg(any(test, feature = "testing"))]` — never compiled into a
-    /// production (non-`testing`) build. Used by determinism / canonicalization +
-    /// tamper-detection tests (including downstream `scp-runtime` export tests,
-    /// which enable `scp-protocol/testing`) that need to mutate the set in place.
-    /// Production ceiling writes go through [`ContextRoleState::set_ceiling`], which
-    /// replaces the WHOLE ceiling behind a fail-closed-persisting combinator
-    /// (ADR-049 §9).
-    #[cfg(any(test, feature = "testing"))]
-    pub const fn capabilities_mut(&mut self) -> &mut HashSet<Capability> {
-        &mut self.capabilities
     }
 
     /// Returns the capabilities as UCAN-formatted string names.
@@ -1477,8 +1468,8 @@ pub fn builtin_broadcast_roles(ceiling: &CapabilityCeiling) -> Vec<RoleDefinitio
 // UcanToken
 // ---------------------------------------------------------------------------
 
-/// Lightweight role-capability token used to populate the local
-/// `member_capabilities` cache (spec §7.2.2 Tier 2).
+/// Lightweight role-capability token minted at role assignment and signer
+/// grant (spec §7.2.1).
 ///
 /// This is a deliberately distinct type from the JWT-encoded
 /// [`crate::crypto::ucan::UcanToken`] (`header`/`payload`/`signature`/
@@ -1580,6 +1571,22 @@ pub enum RoleError {
     InvalidCeilingCategory(#[from] CeilingEntryError),
 }
 
+impl RoleError {
+    /// The [`ContextError`] a refused signer grant reports: the
+    /// [`ContextError`] it carries (a ceiling without `GovernanceVote` is
+    /// [`ContextError::CeilingExcludesSignerCapability`]),
+    /// [`ContextError::MemberNotFound`] for an absent member, and
+    /// [`ContextError::MembershipFailed`] otherwise.
+    #[must_use]
+    pub fn into_signer_grant_error(self) -> ContextError {
+        match self {
+            Self::Context(err) => err,
+            Self::MemberNotInContext(member) => ContextError::MemberNotFound(member),
+            other => ContextError::MembershipFailed(other.to_string()),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RoleAssignment
 // ---------------------------------------------------------------------------
@@ -1602,68 +1609,255 @@ pub struct RoleAssignment {
 // ContextRoleState
 // ---------------------------------------------------------------------------
 
+/// A [`ContextRoleState`] that deserialized bytes describe but that breaks one
+/// of the type's structural rules, so the bytes never become a state.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RoleStateError {
+    /// An `assignments` entry is keyed by an identifier other than its own
+    /// `member_did`, so a lookup by that member would find another member's
+    /// role.
+    #[error("assignment keyed {key} names member {member_did}")]
+    AssignmentKeyMismatch {
+        /// The map key.
+        key: String,
+        /// The assignment's own `member_did`.
+        member_did: String,
+    },
+    /// An assignment names a role that no role definition defines.
+    #[error("assignment of {member_did} names undefined role {role_name}")]
+    AssignmentRoleUndefined {
+        /// The assigned member.
+        member_did: String,
+        /// The role the assignment names.
+        role_name: String,
+    },
+    /// A `role_definitions` entry is keyed by a name other than its role's
+    /// own name.
+    #[error("role definition keyed {key} names role {name}")]
+    RoleDefinitionKeyMismatch {
+        /// The map key.
+        key: String,
+        /// The role's own name.
+        name: String,
+    },
+}
+
+/// Unvalidated deserialization waypoint of [`ContextRoleState`].
+///
+/// `#[serde(try_from)]` decodes bytes into this struct, then
+/// [`TryFrom<ContextRoleStateRaw> for ContextRoleState`] checks the
+/// structural rules [`RoleStateError`] names. No code builds or stores one, so
+/// a validated [`ContextRoleState`] is the only form bytes can produce.
+#[derive(Deserialize)]
+struct ContextRoleStateRaw {
+    context_id: String,
+    creator_did: String,
+    ceiling: CapabilityCeiling,
+    role_definitions: HashMap<String, RoleDefinition>,
+    assignments: HashMap<String, RoleAssignment>,
+    #[serde(with = "crate::serde_util::serde_sorted_set")]
+    members: HashSet<String>,
+    #[serde(with = "crate::serde_util::serde_sorted_set_map")]
+    signer_grants: HashMap<String, HashSet<Capability>>,
+    #[serde(default, with = "crate::serde_util::serde_sorted_set_map")]
+    suspended_capabilities: HashMap<String, HashSet<Capability>>,
+}
+
+impl TryFrom<ContextRoleStateRaw> for ContextRoleState {
+    type Error = RoleStateError;
+
+    /// Rejects a state whose `role_definitions` or `assignments` key disagrees
+    /// with its entry, or whose assignment names an undefined role. The
+    /// ceiling's own grammar check ran when `ceiling` decoded.
+    fn try_from(raw: ContextRoleStateRaw) -> Result<Self, Self::Error> {
+        for (key, role) in &raw.role_definitions {
+            if *key != role.name {
+                return Err(RoleStateError::RoleDefinitionKeyMismatch {
+                    key: key.clone(),
+                    name: role.name.clone(),
+                });
+            }
+        }
+        for (key, assignment) in &raw.assignments {
+            if *key != assignment.member_did {
+                return Err(RoleStateError::AssignmentKeyMismatch {
+                    key: key.clone(),
+                    member_did: assignment.member_did.clone(),
+                });
+            }
+            if !raw.role_definitions.contains_key(&assignment.role_name) {
+                return Err(RoleStateError::AssignmentRoleUndefined {
+                    member_did: assignment.member_did.clone(),
+                    role_name: assignment.role_name.clone(),
+                });
+            }
+        }
+        Ok(Self {
+            context_id: raw.context_id,
+            creator_did: raw.creator_did,
+            ceiling: raw.ceiling,
+            role_definitions: raw.role_definitions,
+            assignments: raw.assignments,
+            members: raw.members,
+            signer_grants: raw.signer_grants,
+            suspended_capabilities: raw.suspended_capabilities,
+        })
+    }
+}
+
 /// Encapsulates the role-related state for a context.
 ///
-/// This type is designed to be held alongside the context handle and provides
-/// all the state needed for role assignment operations without requiring
-/// access to `ContextHandle` internals. It is the primary input for
-/// [`assign_role`].
+/// # What a member holds
+///
+/// A member holds capability `c` exactly when its context's ceiling in effect
+/// contains `c`, its assigned role's definition or its signer grant contains
+/// `c`, and no suspension of that member denies `c` (`05-contexts.md` §5.3.2
+/// step 8, `07-trust-validation-and-capabilities.md` §7.2.2).
+/// [`Self::member_has_capability`] computes that answer from the stored
+/// inputs on every call; no derived capability set is stored. Role
+/// definitions are written only at construction, so a ceiling change rewrites
+/// no role and no grant, and a later raise of the ceiling restores what a role
+/// or signer grant gives.
+///
+/// `role_definitions`, `assignments` and `signer_grants` are private, so code
+/// outside this module reads them through [`Self::role_definition`],
+/// [`Self::assignment`] and [`Self::signer_grant`] and writes them only through
+/// this type's methods. A crate outside `scp-protocol` cannot name the fields:
+///
+/// ```compile_fail,E0616
+/// let state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// let _ = state.role_definitions.len();
+/// ```
+///
+/// ```compile_fail,E0616
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// state.assignments.clear();
+/// ```
+///
+/// ```compile_fail,E0616
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// state.signer_grants.clear();
+/// ```
+///
+/// The control compiles, so each failure above comes from the field and not
+/// from the setup:
+///
+/// ```
+/// let state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// assert_eq!(state.role_definitions().count(), 0);
+/// assert_eq!(state.assignments().count(), 0);
+/// assert!(state.signer_grant("did:dht:alice").is_none());
+/// ```
+///
+/// Deserialization runs [`RoleStateError`]'s structural checks and the
+/// ceiling's grammar check, and fails on either.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ContextRoleStateRaw")]
 pub struct ContextRoleState {
     /// The context's unique identifier.
     pub context_id: String,
     /// The DID of the context creator (UCAN root issuer).
     pub creator_did: String,
-    /// The immutable capability ceiling.
+    /// The capability ceiling in effect.
     ///
-    /// PRIVATE (`pub(crate)`) — ADR-049 §9 downward-authorization Class-S field. A
-    /// ceiling tightening that a coalesce-window rollback re-widens silently
-    /// re-grants authority the caller observed as narrowed. Cross-crate reads go
-    /// through [`Self::ceiling`]; the whole-ceiling WRITE goes through the named
-    /// [`Self::set_ceiling`] mutator (reachable only behind a whole
-    /// `&mut ContextRoleState`, which post-migration exists only inside a
-    /// fail-closed-persisting combinator). The Class-C role views expose `ceiling`
-    /// READ-ONLY.
+    /// PRIVATE (`pub(crate)`) — ADR-049 §9 downward-authorization Class-S field.
+    /// Cross-crate reads go through [`Self::ceiling`]; the whole-ceiling WRITE
+    /// goes through [`Self::set_ceiling`].
     pub(crate) ceiling: CapabilityCeiling,
-    /// All role definitions (built-in and custom).
-    pub role_definitions: HashMap<String, RoleDefinition>,
+    /// Every role definition, keyed by role name. Written only by
+    /// [`Self::new`], because no `GovernanceAction` defines, changes, or
+    /// removes a role (`05-contexts.md` §5.13.3).
+    role_definitions: HashMap<String, RoleDefinition>,
     /// Current role assignments: member DID -> assignment.
-    pub assignments: HashMap<String, RoleAssignment>,
+    assignments: HashMap<String, RoleAssignment>,
     /// Set of member DIDs currently in the context.
     ///
     /// Serialized in a deterministic (content-sorted) order so the signed
     /// context-export digest is reproducible (§23.16.8, ADR-050).
     #[serde(with = "crate::serde_util::serde_sorted_set")]
     pub members: HashSet<String>,
-    /// Capabilities held by each member (derived from assignments).
-    ///
-    /// Each inner capability set is serialized in a deterministic
-    /// (content-sorted) order so the signed context-export digest is
-    /// reproducible (§23.16.8, ADR-050). The outer DID-keyed map is already
-    /// canonicalized by RFC 8785 JCS object-key sorting.
+    /// Signer grants per member DID (ADR-031 §6): the governance capabilities an
+    /// `AddSigner` or a `Threshold` signer's admission gave, apart from any
+    /// role. Each inner set is serialized content-sorted (§23.16.8, ADR-050).
     #[serde(with = "crate::serde_util::serde_sorted_set_map")]
-    pub member_capabilities: HashMap<String, HashSet<Capability>>,
+    signer_grants: HashMap<String, HashSet<Capability>>,
     /// Suspended capabilities per member DID. A member whose DID appears here
-    /// is denied the listed capabilities even if their role grants them.
-    ///
-    /// Each inner capability set is serialized in a deterministic
-    /// (content-sorted) order so the signed context-export digest is
-    /// reproducible (§23.16.8, ADR-050).
+    /// is denied the listed capabilities even if its role or signer grant
+    /// gives them. Each inner set is serialized content-sorted (§23.16.8,
+    /// ADR-050).
     ///
     /// PRIVATE (`pub(crate)`) — ADR-049 §9 downward-authorization Class-S field. A
-    /// suspension GROW that a coalesce-window rollback loses silently re-grants a
+    /// suspension GROW that a coalesce-window rollback loses re-grants a
     /// capability the caller observed as denied. Cross-crate reads go through
     /// [`Self::suspended_for`]. The inherent GROW mutators
-    /// ([`Self::suspend_capabilities`], [`Self::suspend_all`]) are `pub`, so they are
-    /// reachable through ANY whole `&mut ContextRoleState` ("path B") AND via the
-    /// runtime's consequence-only role view; EITHER way the §9 obligation is on the
-    /// CALLER — persist the GROW fail-closed before ack (see those methods' docs).
-    /// The runtime's general-purpose FIELD-GRANULAR Class-C role view deliberately
-    /// exposes only the SHRINK-only [`Self::prune_suspensions_to_role_grants`] and a
-    /// read — no GROW accessor — so a GROW through THAT view is a compile error; the
-    /// privatization keeps OUTSIDE-CRATE code from writing the field directly.
-    #[serde(default, with = "crate::serde_util::serde_sorted_set_map")]
+    /// ([`Self::suspend_capabilities`], [`Self::suspend_all`]) are `pub`, so the
+    /// caller persists the GROW fail-closed before ack (see those methods' docs).
+    #[serde(with = "crate::serde_util::serde_sorted_set_map")]
     pub(crate) suspended_capabilities: HashMap<String, HashSet<Capability>>,
+}
+
+/// Shared read over the five inputs of a capability answer. Both
+/// [`ContextRoleState`] and [`ContextRoleClassCParts`] build one, so the two
+/// answer every query by the same code.
+#[derive(Clone, Copy)]
+struct HeldCapabilities<'a> {
+    ceiling: &'a CapabilityCeiling,
+    role_definitions: &'a HashMap<String, RoleDefinition>,
+    assignments: &'a HashMap<String, RoleAssignment>,
+    signer_grants: &'a HashMap<String, HashSet<Capability>>,
+    suspended: &'a HashMap<String, HashSet<Capability>>,
+}
+
+impl HeldCapabilities<'_> {
+    /// The capabilities `member_did`'s assigned role's definition lists, or
+    /// none when the member holds no assignment.
+    fn role_capabilities(&self, member_did: &str) -> Option<&HashSet<Capability>> {
+        self.assignments
+            .get(member_did)
+            .and_then(|assignment| self.role_definitions.get(&assignment.role_name))
+            .map(|role| &role.capabilities)
+    }
+
+    /// Whether `member_did`'s role or signer grant gives `capability`, without
+    /// the ceiling or any suspension applied.
+    fn granted(&self, member_did: &str, capability: &Capability) -> bool {
+        self.role_capabilities(member_did)
+            .is_some_and(|caps| caps.contains(capability))
+            || self
+                .signer_grants
+                .get(member_did)
+                .is_some_and(|caps| caps.contains(capability))
+    }
+
+    /// The union of `member_did`'s role capabilities and signer grant, without
+    /// the ceiling or any suspension applied.
+    fn granted_set(&self, member_did: &str) -> HashSet<Capability> {
+        let mut caps = self
+            .role_capabilities(member_did)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(grant) = self.signer_grants.get(member_did) {
+            caps.extend(grant.iter().cloned());
+        }
+        caps
+    }
+
+    /// The `05-contexts.md` §5.3.2 step 8 rule.
+    fn holds(&self, member_did: &str, capability: &Capability) -> bool {
+        self.ceiling.contains(capability)
+            && !self
+                .suspended
+                .get(member_did)
+                .is_some_and(|suspended| suspended.contains(capability))
+            && self.granted(member_did, capability)
+    }
+
+    /// Every capability [`Self::holds`] answers true for.
+    fn effective(&self, member_did: &str) -> HashSet<Capability> {
+        let mut caps = self.granted_set(member_did);
+        caps.retain(|cap| self.holds(member_did, cap));
+        caps
+    }
 }
 
 impl ContextRoleState {
@@ -1674,8 +1868,10 @@ impl ContextRoleState {
     ///
     /// # Errors
     ///
-    /// Returns [`RoleError::CapabilityOutsideCeiling`] if any custom role
-    /// definition includes capabilities outside the ceiling.
+    /// Returns [`RoleError::InvalidCeilingCategory`] for a malformed ceiling
+    /// entry, [`RoleError::InvalidRoleName`] for a bad custom role name, and
+    /// [`RoleError::CapabilityOutsideCeiling`] if any custom role definition
+    /// includes capabilities outside the ceiling.
     pub fn new(
         context_id: impl Into<String>,
         creator_did: impl Into<String>,
@@ -1686,29 +1882,16 @@ impl ContextRoleState {
         let context_id = context_id.into();
         let creator_did = creator_did.into();
 
-        // Ceiling-entry grammar enforcement (spec §5.3.1.1). Every ceiling entry
-        // must be a recognized built-in category or a well-formed custom
-        // capability; a malformed entry (single-token custom, stray `*`,
-        // multi-colon, bad charset, control/HTML char, oversize, …) fails
-        // creation with `InvalidCeilingCategory` and is never stored. This is the
-        // single canonical enforcement point — every context-creation path routes
-        // through `ContextRoleState::new`.
+        // Ceiling-entry grammar enforcement (spec §5.3.1.1): every
+        // context-creation path routes through this constructor.
         ceiling.validate_entries()?;
 
         // Validate custom roles: name format + capabilities against ceiling.
         for role in &custom_roles {
             validate_role_name(&role.name)?;
-            for cap in &role.capabilities {
-                if !ceiling.contains(cap) {
-                    return Err(RoleError::CapabilityOutsideCeiling {
-                        role: role.name.clone(),
-                        capability: cap.clone(),
-                    });
-                }
-            }
+            validate_role_definition(role, &ceiling)?;
         }
 
-        // Build role definitions map with built-in roles.
         let mut role_definitions = HashMap::new();
         for role in builtin_roles(&ceiling) {
             role_definitions.insert(role.name.clone(), role);
@@ -1723,44 +1906,29 @@ impl ContextRoleState {
         let mut members = HashSet::new();
         members.insert(creator_did.clone());
 
-        // Auto-assign creator as admin.
-        let admin_role = role_definitions
-            .get("admin")
-            .cloned()
-            .unwrap_or_else(|| builtin_admin(&ceiling));
-
-        let tokens = mint_role_tokens(&context_id, &creator_did, &creator_did, &admin_role, clock);
-
-        let mut assignments = HashMap::new();
-        let assignment = RoleAssignment {
-            member_did: creator_did.clone(),
-            role_name: "admin".to_owned(),
-            tokens,
-        };
-        assignments.insert(creator_did.clone(), assignment);
-
-        let mut member_capabilities = HashMap::new();
-        member_capabilities.insert(creator_did.clone(), admin_role.capabilities);
-
-        Ok(Self {
+        let mut state = Self {
             context_id,
-            creator_did,
+            creator_did: creator_did.clone(),
             ceiling,
             role_definitions,
-            assignments,
+            assignments: HashMap::new(),
             members,
-            member_capabilities,
+            signer_grants: HashMap::new(),
             suspended_capabilities: HashMap::new(),
-        })
+        };
+        // Auto-assign creator as admin. `builtin_roles` always defines
+        // `admin`, so the lookup cannot miss.
+        state
+            .class_c_parts()
+            .system_assign_role(&creator_did, "admin", clock)?;
+        Ok(state)
     }
 
     /// Construct an EMPTY `ContextRoleState` skeleton (ADR-049 §9). `#[doc(hidden)]`
-    /// — a test-fixture constructor (the only callers are the actor test-state
-    /// builders), exposed `pub` rather than `#[cfg(test)]` so cross-crate test
-    /// fixtures can build the skeleton now that the fields are private. Production
-    /// construction goes through [`Self::new`] (which validates the ceiling / role
-    /// definitions and auto-assigns the creator to `admin`); this empty shape
-    /// touches no role logic and grants no authority.
+    /// — a test-fixture constructor, exposed `pub` so cross-crate test fixtures
+    /// can build the skeleton now that the fields are private. Production
+    /// construction goes through [`Self::new`]; this empty shape defines no role,
+    /// holds no member, and grants nothing.
     #[doc(hidden)]
     #[must_use]
     pub fn empty_for_test() -> Self {
@@ -1771,28 +1939,161 @@ impl ContextRoleState {
             role_definitions: HashMap::new(),
             assignments: HashMap::new(),
             members: HashSet::new(),
-            member_capabilities: HashMap::new(),
+            signer_grants: HashMap::new(),
             suspended_capabilities: HashMap::new(),
         }
     }
 
-    /// Returns `true` if the given member has the specified capability.
-    ///
-    /// Suspension-aware: returns `false` if the capability is in the member's
-    /// suspended set, even if their role grants it.
+    const fn held(&self) -> HeldCapabilities<'_> {
+        HeldCapabilities {
+            ceiling: &self.ceiling,
+            role_definitions: &self.role_definitions,
+            assignments: &self.assignments,
+            signer_grants: &self.signer_grants,
+            suspended: &self.suspended_capabilities,
+        }
+    }
+
+    /// Returns `true` exactly when `member_did` holds `capability`: the ceiling
+    /// in effect contains it, the member's role definition or signer grant
+    /// gives it, and no suspension of the member denies it (type docs).
     #[must_use]
     pub fn member_has_capability(&self, member_did: &str, capability: &Capability) -> bool {
-        // Check suspension first.
-        if self
-            .suspended_capabilities
-            .get(member_did)
-            .is_some_and(|suspended| suspended.contains(capability))
-        {
-            return false;
+        self.held().holds(member_did, capability)
+    }
+
+    /// Every capability `member_did` holds under [`Self::member_has_capability`].
+    #[must_use]
+    pub fn effective_capabilities(&self, member_did: &str) -> HashSet<Capability> {
+        self.held().effective(member_did)
+    }
+
+    /// The genesis definition of role `name`, not masked by the ceiling.
+    #[must_use]
+    pub fn role_definition(&self, name: &str) -> Option<&RoleDefinition> {
+        self.role_definitions.get(name)
+    }
+
+    /// Every role definition, not masked by the ceiling, in no fixed order.
+    pub fn role_definitions(&self) -> impl Iterator<Item = &RoleDefinition> {
+        self.role_definitions.values()
+    }
+
+    /// `member_did`'s role assignment, if it holds one.
+    #[must_use]
+    pub fn assignment(&self, member_did: &str) -> Option<&RoleAssignment> {
+        self.assignments.get(member_did)
+    }
+
+    /// Every role assignment, in no fixed order.
+    pub fn assignments(&self) -> impl Iterator<Item = &RoleAssignment> {
+        self.assignments.values()
+    }
+
+    /// `member_did`'s signer grant (ADR-031 §6), not masked by the ceiling.
+    #[must_use]
+    pub fn signer_grant(&self, member_did: &str) -> Option<&HashSet<Capability>> {
+        self.signer_grants.get(member_did)
+    }
+
+    /// Adds `role` to the role definitions of a test fixture.
+    ///
+    /// Compiled only under `test` or the `testing` feature. It refuses a role
+    /// whose capabilities the ceiling in effect does not contain, so a fixture
+    /// cannot define a right its ceiling never allowed.
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::CapabilityOutsideCeiling`] for the first capability outside
+    /// the ceiling; the state is unchanged.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn define_role_for_test(&mut self, role: RoleDefinition) -> Result<(), RoleError> {
+        validate_role_definition(&role, &self.ceiling)?;
+        self.role_definitions.insert(role.name.clone(), role);
+        Ok(())
+    }
+
+    /// Test fixture: makes `member_did` a member holding `capabilities`.
+    ///
+    /// Compiled only under `test` or the `testing` feature. It widens the
+    /// ceiling in effect to contain `capabilities`, then records them as the
+    /// member's grant, so the fixture states a context in which the member
+    /// legitimately holds them. Production grants go through
+    /// [`Self::grant_signer`] and [`Self::grant_signer_capabilities`], which
+    /// never widen the ceiling.
+    ///
+    /// # Errors
+    ///
+    /// [`CeilingEntryError::InvalidCeilingCategory`] for a capability the
+    /// ceiling-entry grammar refuses; the state is unchanged.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn grant_for_test(
+        &mut self,
+        member_did: &str,
+        capabilities: &[Capability],
+    ) -> Result<(), CeilingEntryError> {
+        let widened = CapabilityCeiling::new(
+            self.ceiling
+                .iter()
+                .cloned()
+                .chain(capabilities.iter().cloned()),
+        );
+        self.set_ceiling(widened)?;
+        self.members.insert(member_did.to_owned());
+        self.signer_grants
+            .entry(member_did.to_owned())
+            .or_default()
+            .extend(capabilities.iter().cloned());
+        Ok(())
+    }
+
+    /// Grants `member_did` the signer capabilities `capabilities` (ADR-031 §6)
+    /// and returns one token per capability granted.
+    ///
+    /// All or nothing: the member must be in the context and the ceiling in
+    /// effect must contain every capability, so no grant is written outside
+    /// the ceiling in force when it is written
+    /// (`07-trust-validation-and-capabilities.md` §7.2.2).
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::MemberNotInContext`] or
+    /// [`RoleError::CapabilityOutsideCeiling`]; the state is unchanged.
+    pub fn grant_signer_capabilities(
+        &mut self,
+        member_did: &str,
+        capabilities: &[Capability],
+        clock: &dyn Clock,
+    ) -> Result<Vec<UcanToken>, RoleError> {
+        self.class_c_parts()
+            .grant_signer_capabilities(member_did, capabilities, clock)
+    }
+
+    /// Gives `member_did` its signer grant; see
+    /// [`ContextRoleClassCParts::grant_signer`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ContextRoleClassCParts::grant_signer`]; the state is unchanged.
+    pub fn grant_signer(
+        &mut self,
+        member_did: &str,
+        clock: &dyn Clock,
+    ) -> Result<Vec<UcanToken>, RoleError> {
+        self.class_c_parts().grant_signer(member_did, clock)
+    }
+
+    /// Removes `capabilities` from `member_did`'s signer grant. A capability
+    /// the member's role gives stays held (ADR-031 §6 amendment).
+    pub fn revoke_signer_capabilities(&mut self, member_did: &str, capabilities: &[Capability]) {
+        if let Some(grant) = self.signer_grants.get_mut(member_did) {
+            for cap in capabilities {
+                grant.remove(cap);
+            }
+            if grant.is_empty() {
+                self.signer_grants.remove(member_did);
+            }
         }
-        self.member_capabilities
-            .get(member_did)
-            .is_some_and(|caps| caps.contains(capability))
     }
 
     /// Suspends specific capabilities for a member.
@@ -1803,17 +2104,11 @@ impl ContextRoleState {
     ///
     /// # §9 caller obligation (ADR-049 §9 — downward-auth GROW)
     ///
-    /// This is a DOWNWARD-AUTHORIZATION GROW: it narrows a member's effective
-    /// authority, and a coalesce-window crash that rolled it back would silently
-    /// re-grant a capability the caller observed as denied. As an inherent `pub`
-    /// method it is reachable through ANY whole `&mut ContextRoleState` (this is
-    /// "path B" in the runtime's `class_s` module docs). The CALLER MUST persist the
-    /// resulting `suspended_capabilities` GROW **fail-closed before ack**: hold the
-    /// `&mut ContextRoleState` only inside a fail-closed-persisting combinator, or
-    /// use the consequence-only role view
-    /// (`scp_runtime::…::ConsequenceRoleStateMut`). Do NOT call this on a
-    /// best-effort / coalesced path — the runtime's field-granular best-effort role
-    /// view deliberately exposes no GROW accessor for exactly this reason.
+    /// This is a DOWNWARD-AUTHORIZATION GROW: a coalesce-window crash that rolled
+    /// it back would re-grant a capability the caller observed as denied. The
+    /// CALLER MUST persist the resulting `suspended_capabilities` GROW
+    /// **fail-closed before ack**: hold the `&mut ContextRoleState` only inside a
+    /// fail-closed-persisting combinator, or use the consequence-only role view.
     pub fn suspend_capabilities(
         &mut self,
         member_did: &str,
@@ -1842,82 +2137,42 @@ impl ContextRoleState {
 
     /// Suspends ALL capabilities for a member.
     ///
-    /// Copies every capability from the member's current capability set into
-    /// their suspended set. Equivalent to a full application-level block.
+    /// Copies every capability the member's role and signer grant give, with no
+    /// ceiling applied, into its suspended set, so a later raise of the ceiling
+    /// does not lift the block. Equivalent to a full application-level block.
     ///
     /// # §9 caller obligation (ADR-049 §9 — downward-auth GROW)
     ///
-    /// Like [`Self::suspend_capabilities`], this is a DOWNWARD-AUTHORIZATION GROW
-    /// reachable through any whole `&mut ContextRoleState` ("path B"). The CALLER
-    /// MUST persist the resulting `suspended_capabilities` GROW **fail-closed before
-    /// ack** (hold the `&mut` inside a fail-closed-persisting combinator, or use the
-    /// consequence-only role view); do NOT call it on a best-effort / coalesced
-    /// path, where a crash-window rollback would silently re-grant the blocked
-    /// member's authority.
+    /// Like [`Self::suspend_capabilities`], the CALLER MUST persist the resulting
+    /// GROW **fail-closed before ack**.
     pub fn suspend_all(&mut self, member_did: &str) {
-        if let Some(caps) = self.member_capabilities.get(member_did) {
-            let all_caps: HashSet<Capability> = caps.clone();
+        let all_caps = self.held().granted_set(member_did);
+        if !all_caps.is_empty() {
             self.suspended_capabilities
                 .insert(member_did.to_owned(), all_caps);
         }
     }
 
-    /// Prunes a member's suspended capabilities to only those that the
-    /// `new_role_capabilities` set actually grants. Called by
-    /// [`assign_role`] and [`system_assign_role`] after a role
-    /// replacement so suspensions for capabilities the member no longer
-    /// has become meaningless entries and are dropped.
-    ///
-    /// If all of a member's suspensions become meaningless, the entire
-    /// entry is removed from the map to avoid leaving dangling empty
-    /// sets.
-    ///
-    /// Semantics: suspensions PERSIST across role changes for
-    /// capabilities the new role still grants (a banned voter who
-    /// becomes an admin is still banned from voting), but are dropped
-    /// for capabilities the new role no longer grants (a banned voter
-    /// who becomes an observer has no vote to suspend).
-    pub fn prune_suspensions_to_role_grants(
-        &mut self,
-        member_did: &str,
-        new_role_capabilities: &HashSet<Capability>,
-    ) {
-        if let Some(suspended) = self.suspended_capabilities.get_mut(member_did) {
-            suspended.retain(|cap| new_role_capabilities.contains(cap));
-            if suspended.is_empty() {
-                self.suspended_capabilities.remove(member_did);
-            }
-        }
-    }
-
-    /// Read-only access to the immutable capability ceiling (ADR-049 §9
-    /// downward-auth Class-S — the backing field is private). Replaces direct
-    /// `state.ceiling` field reads.
+    /// Read-only access to the capability ceiling in effect (ADR-049 §9
+    /// downward-auth Class-S — the backing field is private).
     #[must_use]
     pub const fn ceiling(&self) -> &CapabilityCeiling {
         &self.ceiling
     }
 
     /// Replace the WHOLE capability ceiling (ADR-049 §9 downward-auth Class-S
-    /// mutator). NAMED and greppable: a ceiling modification is a
-    /// downward-authorization transition (§5.3.2) that, in the runtime, runs only
-    /// behind a whole `&mut ContextRoleState` inside a fail-closed-persisting
-    /// combinator — there is no `set_ceiling` on any best-effort role view. A
-    /// coalesce-window rollback of a ceiling tightening would silently re-widen the
-    /// authorization envelope, which is why the WRITE is centralized here rather
-    /// than via a public field.
+    /// mutator), run only behind a whole `&mut ContextRoleState` inside a
+    /// fail-closed-persisting combinator.
     ///
-    /// WELL-FORMEDNESS CONSTRUCTION INVARIANT (spec §5.3.1.1): every ceiling entry
-    /// is validated against the canonical ceiling-entry grammar BEFORE the
-    /// replacement is stored. This is the SINGLE whole-ceiling write chokepoint for
-    /// the runtime, so routing the grammar check here makes "a malformed
-    /// `CapabilityCeiling` can never be stored" true by construction on EVERY
-    /// mutation path — not just at context creation
-    /// ([`ContextRoleState::new`](Self::new)). A malformed entry (single-token
-    /// custom, stray `*`, multi-colon, bad charset, control/HTML char, oversize, …)
-    /// is rejected with [`CeilingEntryError::InvalidCeilingCategory`] and the prior
-    /// ceiling is left UNCHANGED (fail-closed: a rejected write never widens or
-    /// poisons the authorization envelope).
+    /// The replacement rewrites no role definition, assignment, signer grant or
+    /// suspension. [`Self::member_has_capability`] reads the new ceiling on its
+    /// next call, so a lowering denies every removed capability at once and a
+    /// later raise restores what a role or signer grant gives
+    /// (`05-contexts.md` §5.3.2 step 8).
+    ///
+    /// Every entry is validated against the ceiling-entry grammar (spec
+    /// §5.3.1.1) before the replacement is stored; a rejected write leaves the
+    /// prior ceiling unchanged.
     ///
     /// # Errors
     ///
@@ -1925,44 +2180,20 @@ impl ContextRoleState {
     /// `ceiling` is not a recognized built-in category nor a well-formed custom
     /// capability. The receiver is not mutated on error.
     pub fn set_ceiling(&mut self, ceiling: CapabilityCeiling) -> Result<(), CeilingEntryError> {
-        // Validate the WHOLE replacement before storing any of it, so a partially
-        // malformed ceiling cannot leave the state half-written.
         ceiling.validate_entries()?;
         self.ceiling = ceiling;
         Ok(())
     }
 
-    /// TEST-ONLY mutable access to the ceiling (ADR-049 §9). Gated
-    /// `#[cfg(any(test, feature = "testing"))]` — never compiled into a production
-    /// build. Used by downstream tamper-detection tests (e.g. `scp-runtime`'s
-    /// export tests, which enable `scp-protocol/testing`) that forge a ceiling
-    /// mutation in a signed snapshot. Production code replaces the whole ceiling
-    /// via [`Self::set_ceiling`] behind a fail-closed-persisting combinator.
-    #[cfg(any(test, feature = "testing"))]
-    pub const fn ceiling_mut(&mut self) -> &mut CapabilityCeiling {
-        &mut self.ceiling
-    }
-
     /// Read-only access to a member's suspended-capability set, if any (ADR-049 §9
-    /// downward-auth Class-S — the backing map is private). Replaces direct
-    /// `state.suspended_capabilities.get(member_did)` reads.
+    /// downward-auth Class-S — the backing map is private).
     #[must_use]
     pub fn suspended_for(&self, member_did: &str) -> Option<&HashSet<Capability>> {
         self.suspended_capabilities.get(member_did)
     }
 
-    /// Mint and structurally apply a system-level role assignment over `self`
-    /// (consequence-engine / membership path). Inherent-method form of the
-    /// [`system_assign_role`] free function — operating on `self.*` so a
-    /// field-granular role view can forward to it without a whole `&mut`
-    /// `ContextRoleState`.
-    ///
-    /// Bypasses the `RoleAssign` capability check (the governance consequence
-    /// engine must be able to demote regardless of who holds `RoleAssign`). The
-    /// `member_capabilities` REPLACEMENT it performs is a downward-auth shrink on a
-    /// demotion (ADR-049 §9) — the caller persists fail-closed when used on the
-    /// consequence path; the SHRINK-only suspension prune it runs rolls back in
-    /// lockstep with that same persist.
+    /// Mint and apply a system-level role assignment over `self`; see
+    /// [`ContextRoleClassCParts::system_assign_role`].
     ///
     /// # Errors
     ///
@@ -1974,59 +2205,14 @@ impl ContextRoleState {
         role_name: &str,
         clock: &dyn Clock,
     ) -> Result<Vec<UcanToken>, RoleError> {
-        // 1. Verify member is in the context.
-        if !self.members.contains(member_did) {
-            return Err(RoleError::MemberNotInContext(member_did.to_owned()));
-        }
-
-        // 2. Look up the role definition.
-        let role_def = self
-            .role_definitions
-            .get(role_name)
-            .ok_or_else(|| RoleError::RoleNotFound(role_name.to_owned()))?
-            .clone();
-
-        // 2a. Mint-time ceiling enforcement (spec §7.2.1 step 8 — "the same
-        // all-attestations rule applies at mint time"). EVERY capability in the
-        // role definition must be within the context's immutable ceiling before
-        // any token is minted, even on the system path. Mirrors the gate-local
-        // re-check in `assign_role`.
-        validate_role_definition(&role_def, &self.ceiling)?;
-
-        // 3. Mint UCAN tokens for each capability in the role.
-        let tokens = mint_role_tokens(
-            &self.context_id,
-            &self.creator_did,
-            member_did,
-            &role_def,
-            clock,
-        );
-
-        // 4. Update state: replace any previous assignment.
-        let assignment = RoleAssignment {
-            member_did: member_did.to_owned(),
-            role_name: role_name.to_owned(),
-            tokens: tokens.clone(),
-        };
-        self.assignments.insert(member_did.to_owned(), assignment);
-        self.member_capabilities
-            .insert(member_did.to_owned(), role_def.capabilities.clone());
-
-        // Same prune-suspensions-to-role-grants invariant as `assign_role` —
-        // system-level reassignment must also clean up stale suspensions so a
-        // consequence-engine-triggered demotion cannot leave dangling entries for
-        // capabilities the demoted role no longer grants.
-        self.prune_suspensions_to_role_grants(member_did, &role_def.capabilities);
-
-        Ok(tokens)
+        self.class_c_parts()
+            .system_assign_role(member_did, role_name, clock)
     }
 
     /// Canonical teardown of ALL per-DID role state on member removal (spec §5.6.1
     /// clean-teardown). Drops the DID from `members`, `assignments`,
-    /// `member_capabilities`, AND the downward-auth `suspended_capabilities`. Returns
-    /// `true` if the DID was present in `members` (mirrors `HashSet::remove`), so a
-    /// caller can fold this into a not-found guard; the other three drops are no-ops
-    /// when the DID is absent.
+    /// `signer_grants`, AND the downward-auth `suspended_capabilities`. Returns
+    /// `true` if the DID was present in `members`.
     ///
     /// Per-DID state owned OUTSIDE this struct — the runtime
     /// `read_exclusion_list`, the access-key store, MLS sequence counters, and
@@ -2034,34 +2220,18 @@ impl ContextRoleState {
     ///
     /// # §9 caller obligation (ADR-049 §9 — downward-auth)
     ///
-    /// This writes the `pub(crate)` downward-auth `suspended_capabilities` directly.
-    /// A member removal is ITSELF a downward-authorization transition (the DID holds
-    /// no role afterward), so dropping its suspension can never re-grant authority —
-    /// a suspension only ever DENIES, and is meaningless once the DID holds no
-    /// capabilities. The removal as a whole is nonetheless a state mutation a
-    /// coalesce-window rollback could re-admit, so callers MUST invoke this inside
-    /// their fail-closed-persisting (ADR-049 §9 `commit_class_s_keep`) combinator,
-    /// exactly as they already do for the membership/`member_capabilities` strip this
-    /// replaces.
+    /// A member removal is a downward-authorization transition, so callers MUST
+    /// invoke this inside their fail-closed-persisting combinator.
     pub fn remove_member(&mut self, member_did: &str) -> bool {
         let was_member = self.members.remove(member_did);
         self.assignments.remove(member_did);
-        self.member_capabilities.remove(member_did);
+        self.signer_grants.remove(member_did);
         self.suspended_capabilities.remove(member_did);
         was_member
     }
 
     /// Destructure `self` into DISJOINT field references for the cross-crate
-    /// field-granular role views (ADR-049 §9). The downward-auth `ceiling` is
-    /// handed out SHARED `&` (read-only); the suspended-capability map is handed
-    /// out `&mut` ONLY so the holder can run the SHRINK-only prune (the GROW
-    /// methods live on the consequence-only view that owns a fail-closed persist).
-    /// `context_id` / `creator_did` are stable structural identity, shared `&`.
-    ///
-    /// This single destructure is what lets `scp-runtime` build the field-granular
-    /// `RoleStateClassCMut` / consequence role view WITHOUT naming the private
-    /// fields from outside this crate — the seam that admits the privatization of
-    /// `ceiling` / `suspended_capabilities`.
+    /// field-granular role views (ADR-049 §9). See [`ContextRoleClassCParts`].
     pub fn class_c_parts(&mut self) -> ContextRoleClassCParts<'_> {
         let Self {
             context_id,
@@ -2070,7 +2240,7 @@ impl ContextRoleState {
             role_definitions,
             assignments,
             members,
-            member_capabilities,
+            signer_grants,
             suspended_capabilities,
         } = self;
         ContextRoleClassCParts {
@@ -2080,7 +2250,7 @@ impl ContextRoleState {
             role_definitions,
             assignments,
             members,
-            member_capabilities,
+            signer_grants,
             suspended_capabilities,
         }
     }
@@ -2090,106 +2260,153 @@ impl ContextRoleState {
 /// for `scp-runtime`'s field-granular Class-C / consequence role views
 /// (ADR-049 §9).
 ///
-/// Produced by [`ContextRoleState::class_c_parts`]. The downward-authorization
-/// `ceiling` is exposed SHARED `&` (read-only); the structural Class-C fields are
-/// `&mut`; the per-member suspension map is `&mut` so the consumer can run the
-/// SHRINK-only prune or (on the consequence-only view) a GROW. Because the
-/// individual references are disjoint, the consumer can hold a read of `ceiling`
-/// while writing the structural fields in one borrow.
+/// Produced by [`ContextRoleState::class_c_parts`]. `context_id`,
+/// `creator_did` and `ceiling` are shared `&`. `members` is a `pub` `&mut`,
+/// because [`ContextRoleState::member_has_capability`] does not read it.
+/// `suspended_capabilities` is a `pub` `&mut` under ADR-049 §9's GROW
+/// discipline: the consuming view decides whether it exposes a GROW, and a
+/// suspension only denies, so the reference cannot grant past the ceiling.
 ///
-/// # Seam contract — confinement is the CONSUMING VIEW's responsibility
+/// `role_definitions` is a private shared `&`, and `assignments` and
+/// `signer_grants` are private `&mut`, so a holder writes a right only through
+/// [`Self::system_assign_role`] and [`Self::grant_signer_capabilities`], which
+/// apply this type's checks. A crate outside `scp-protocol` cannot name them:
 ///
-/// This struct is intentionally NOT self-protecting: its fields are RAW `&mut`
-/// (including the downward-auth `suspended_capabilities`, and `member_capabilities`
-/// which is an authorization input). It does NOT itself enforce the §9
-/// shrink/GROW-only narrowing — it is the disjoint-borrow PRIMITIVE, and the
-/// confinement (no GROW accessor, SHRINK-only prune, fail-closed persist) is built
-/// by the CONSUMING `scp-runtime` view that wraps it
-/// (`RoleStateClassCMut` for best-effort, `ConsequenceRoleStateMut` for the
-/// fail-closed consequence path). Today the SOLE consumers are those two runtime
-/// views (plus this struct's own `system_assign_role` / SHRINK-only prune helpers).
-/// A FUTURE second consumer MUST NOT assume the seam narrows anything for it: it has
-/// to apply the same §9 discipline (expose no unpersisted downward-auth GROW; route
-/// any `suspended_capabilities` / `member_capabilities` shrink through a fail-closed
-/// persist). A full structural seal of this parts struct is deliberately out of
-/// scope (single consumer set; sealing it would fight the disjoint-borrow ergonomics
-/// it exists to provide).
+/// ```compile_fail,E0616
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// let parts = state.class_c_parts();
+/// parts.signer_grants.clear();
+/// ```
 ///
-/// ACCEPTED RESIDUAL (ADR-049 §9): both [`ContextRoleState::class_c_parts`] and
-/// these `pub` raw `&mut` fields are `pub` (NOT `pub(crate)`) because `scp-runtime`
-/// constructs the views CROSS-CRATE and must name them. That `pub` surface is
-/// §9-safe NOT by access modifier but by REACHABILITY: producing a
-/// `ContextRoleClassCParts` requires a `&mut ContextRoleState`, and in the actor
-/// the only `&mut ContextRoleState` is reached through `ClassSCell` — which has NO
-/// `DerefMut` and holds the role state behind PRIVATE fields, so no caller outside
-/// the runtime's fail-closed view layer can obtain the `&mut` needed to call
-/// `class_c_parts` in the first place. Tightening `class_c_parts` to `pub(crate)`
-/// is therefore both impossible (cross-crate consumer) AND unnecessary (the cell's
-/// `!DerefMut` + private fields already block the reach). The residual a maintainer
-/// would have to introduce — a NEW production `&mut ContextRoleState` source outside
-/// a fail-closed combinator — is an in-file-insider action, a code-review
-/// responsibility.
+/// ```compile_fail,E0616
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// let parts = state.class_c_parts();
+/// parts.assignments.clear();
+/// ```
+///
+/// ```compile_fail,E0616
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// let parts = state.class_c_parts();
+/// let _ = parts.role_definitions.len();
+/// ```
+///
+/// The control compiles:
+///
+/// ```
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// let parts = state.class_c_parts();
+/// parts.members.clear();
+/// assert!(parts.assignment("did:dht:alice").is_none());
+/// ```
 pub struct ContextRoleClassCParts<'a> {
     /// Shared `&` to the context identifier (structural identity, stable).
     pub context_id: &'a str,
     /// Shared `&` to the creator DID (structural identity, stable).
     pub creator_did: &'a str,
-    /// Shared `&` to the immutable capability ceiling — DOWNWARD-AUTH Class-S,
+    /// Shared `&` to the capability ceiling in effect — DOWNWARD-AUTH Class-S,
     /// read-only (ceiling modifications are fail-closed governance, §5.3.2).
     pub ceiling: &'a CapabilityCeiling,
-    /// `&mut` to all role definitions (Class-C / structural).
-    pub role_definitions: &'a mut HashMap<String, RoleDefinition>,
-    /// `&mut` to the current role assignments (Class-C / structural).
-    pub assignments: &'a mut HashMap<String, RoleAssignment>,
+    /// Shared `&` to every role definition; no holder writes a definition.
+    role_definitions: &'a HashMap<String, RoleDefinition>,
+    /// `&mut` to the role assignments, written only by
+    /// [`Self::system_assign_role`].
+    assignments: &'a mut HashMap<String, RoleAssignment>,
     /// `&mut` to the member DID set (Class-C / structural).
     pub members: &'a mut HashSet<String>,
-    /// `&mut` to the per-member GRANTED capability sets. An authorization input
-    /// (`member_has_capability` reads it), so a downward SHRINK is itself a §9
-    /// hazard — the consuming view restricts how this is written (the runtime's
-    /// best-effort role view exposes it READ-ONLY + a `system_assign_role` replace;
-    /// a DEMOTION goes through the fail-closed consequence view).
-    pub member_capabilities: &'a mut HashMap<String, HashSet<Capability>>,
-    /// `&mut` to the per-member suspension map. DOWNWARD-AUTH Class-S. This RAW
-    /// `&mut` does not itself confine anything: the consuming runtime view decides
-    /// the surface — the general-purpose `RoleStateClassCMut` exposes only the
-    /// SHRINK-only prune + a read (no GROW accessor), while the consequence-only
-    /// `ConsequenceRoleStateMut` exposes the GROW (persisted fail-closed by its
-    /// caller). The inherent `pub` `ContextRoleState::suspend_*` GROW is also
-    /// reachable through a whole `&mut` ("path B"), persisted fail-closed by its
-    /// combinator. Confinement is the consuming view's responsibility (see the type
-    /// doc's seam contract).
+    /// `&mut` to the signer grants, written only by
+    /// [`Self::grant_signer_capabilities`].
+    signer_grants: &'a mut HashMap<String, HashSet<Capability>>,
+    /// `&mut` to the per-member suspension map. DOWNWARD-AUTH Class-S. The
+    /// consuming runtime view decides the surface: the general-purpose
+    /// `RoleStateClassCMut` exposes a read only, and the consequence-only
+    /// `ConsequenceRoleStateMut` exposes the GROW, persisted fail-closed by its
+    /// caller.
     pub suspended_capabilities: &'a mut HashMap<String, HashSet<Capability>>,
 }
 
 impl ContextRoleClassCParts<'_> {
-    /// SHRINK-only prune of a member's suspensions to the capabilities the
-    /// `new_role_capabilities` set still grants (ADR-049 §9). Operates over the
-    /// disjoint `suspended_capabilities` ref; can only REMOVE entries.
-    pub fn prune_suspensions_to_role_grants(
-        &mut self,
-        member_did: &str,
-        new_role_capabilities: &HashSet<Capability>,
-    ) {
+    const fn held(&self) -> HeldCapabilities<'_> {
+        HeldCapabilities {
+            ceiling: self.ceiling,
+            role_definitions: self.role_definitions,
+            assignments: &*self.assignments,
+            signer_grants: &*self.signer_grants,
+            suspended: &*self.suspended_capabilities,
+        }
+    }
+
+    /// Reborrows every reference for a shorter lifetime.
+    pub const fn reborrow(&mut self) -> ContextRoleClassCParts<'_> {
+        ContextRoleClassCParts {
+            context_id: self.context_id,
+            creator_did: self.creator_did,
+            ceiling: self.ceiling,
+            role_definitions: self.role_definitions,
+            assignments: &mut *self.assignments,
+            members: &mut *self.members,
+            signer_grants: &mut *self.signer_grants,
+            suspended_capabilities: &mut *self.suspended_capabilities,
+        }
+    }
+
+    /// See [`ContextRoleState::member_has_capability`].
+    #[must_use]
+    pub fn member_has_capability(&self, member_did: &str, capability: &Capability) -> bool {
+        self.held().holds(member_did, capability)
+    }
+
+    /// See [`ContextRoleState::effective_capabilities`].
+    #[must_use]
+    pub fn effective_capabilities(&self, member_did: &str) -> HashSet<Capability> {
+        self.held().effective(member_did)
+    }
+
+    /// Every capability `member_did`'s role and signer grant give, with no
+    /// ceiling or suspension applied: the set a full block suspends.
+    #[must_use]
+    pub fn granted_capabilities(&self, member_did: &str) -> HashSet<Capability> {
+        self.held().granted_set(member_did)
+    }
+
+    /// See [`ContextRoleState::assignment`].
+    #[must_use]
+    pub fn assignment(&self, member_did: &str) -> Option<&RoleAssignment> {
+        self.assignments.get(member_did)
+    }
+
+    /// See [`ContextRoleState::role_definition`].
+    #[must_use]
+    pub fn role_definition(&self, name: &str) -> Option<&RoleDefinition> {
+        self.role_definitions.get(name)
+    }
+
+    /// Drops every suspension of `member_did` that neither its role nor its
+    /// signer grant gives any longer. SHRINK-only: it never adds a suspension.
+    fn prune_suspensions_to_grants(&mut self, member_did: &str) {
+        let granted = self.held().granted_set(member_did);
         if let Some(suspended) = self.suspended_capabilities.get_mut(member_did) {
-            suspended.retain(|cap| new_role_capabilities.contains(cap));
+            suspended.retain(|cap| granted.contains(cap));
             if suspended.is_empty() {
                 self.suspended_capabilities.remove(member_did);
             }
         }
     }
 
-    /// Mint + structurally apply a system-level role assignment over the disjoint
-    /// field references (ADR-049 §9). The token-minting logic stays inside
-    /// `scp-protocol` (it needs the private `mint_role_tokens`); the runtime
-    /// field-granular role views delegate here so they need no whole
-    /// `&mut ContextRoleState`. Reads `context_id` / `creator_did` /
-    /// `role_definitions` shared; writes `assignments` / `member_capabilities`;
-    /// runs the SHRINK-only suspension prune.
+    /// Mint and apply a system-level role assignment (ADR-049 §9). Bypasses the
+    /// `RoleAssign` check, for the governance consequence engine and the
+    /// membership paths.
+    ///
+    /// The role stays assignable when its genesis definition exceeds the ceiling
+    /// in effect: the assignee holds only what the ceiling contains, and a token
+    /// is minted only for each capability the ceiling contains
+    /// (`07-trust-validation-and-capabilities.md` §7.2.1, §7.3.1.1 step 2). The
+    /// member's signer grant is kept (ADR-031 §6 amendment), and suspensions
+    /// that neither the new role nor the signer grant gives are dropped.
     ///
     /// # Errors
     ///
     /// [`RoleError::MemberNotInContext`] if the member is absent;
-    /// [`RoleError::RoleNotFound`] if the role is undefined.
+    /// [`RoleError::RoleNotFound`] if the role is undefined. Neither mutates.
     pub fn system_assign_role(
         &mut self,
         member_did: &str,
@@ -2202,17 +2419,16 @@ impl ContextRoleClassCParts<'_> {
         let role_def = self
             .role_definitions
             .get(role_name)
-            .ok_or_else(|| RoleError::RoleNotFound(role_name.to_owned()))?
-            .clone();
-        // Mint-time ceiling enforcement (spec §7.2.1 step 8): every capability in
-        // the role definition must be within the immutable ceiling before any
-        // token is minted, even on this field-granular system path.
-        validate_role_definition(&role_def, self.ceiling)?;
+            .ok_or_else(|| RoleError::RoleNotFound(role_name.to_owned()))?;
+        let ceiling = self.ceiling;
         let tokens = mint_role_tokens(
             self.context_id,
             self.creator_did,
             member_did,
-            &role_def,
+            role_def
+                .capabilities
+                .iter()
+                .filter(|cap| ceiling.contains(cap)),
             clock,
         );
         self.assignments.insert(
@@ -2223,12 +2439,80 @@ impl ContextRoleClassCParts<'_> {
                 tokens: tokens.clone(),
             },
         );
-        self.member_capabilities
-            .insert(member_did.to_owned(), role_def.capabilities.clone());
-        self.prune_suspensions_to_role_grants(member_did, &role_def.capabilities);
+        self.prune_suspensions_to_grants(member_did);
         Ok(tokens)
     }
+
+    /// Gives `member_did` its signer grant (ADR-031 §6 amendment):
+    /// `GovernanceVote`, and `GovernancePropose` when the ceiling in effect
+    /// contains it. Returns one token per capability granted.
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::Context`] carrying
+    /// [`ContextError::CeilingExcludesSignerCapability`] when the ceiling lacks
+    /// `GovernanceVote`, since a signer that cannot vote holds a dead grant;
+    /// [`RoleError::MemberNotInContext`] when the member is absent. Neither
+    /// writes. [`RoleError::into_signer_grant_error`] maps both.
+    pub fn grant_signer(
+        &mut self,
+        member_did: &str,
+        clock: &dyn Clock,
+    ) -> Result<Vec<UcanToken>, RoleError> {
+        if !self.ceiling.contains(&Capability::GovernanceVote) {
+            return Err(ContextError::CeilingExcludesSignerCapability.into());
+        }
+        let grant: Vec<Capability> = SIGNER_CAPABILITIES
+            .iter()
+            .filter(|cap| self.ceiling.contains(cap))
+            .cloned()
+            .collect();
+        self.grant_signer_capabilities(member_did, &grant, clock)
+    }
+
+    /// See [`ContextRoleState::grant_signer_capabilities`].
+    ///
+    /// # Errors
+    ///
+    /// [`RoleError::MemberNotInContext`] or
+    /// [`RoleError::CapabilityOutsideCeiling`]; nothing is written.
+    pub fn grant_signer_capabilities(
+        &mut self,
+        member_did: &str,
+        capabilities: &[Capability],
+        clock: &dyn Clock,
+    ) -> Result<Vec<UcanToken>, RoleError> {
+        if !self.members.contains(member_did) {
+            return Err(RoleError::MemberNotInContext(member_did.to_owned()));
+        }
+        if let Some(outside) = capabilities.iter().find(|cap| !self.ceiling.contains(cap)) {
+            return Err(RoleError::CapabilityOutsideCeiling {
+                role: SIGNER_GRANT.to_owned(),
+                capability: outside.clone(),
+            });
+        }
+        self.signer_grants
+            .entry(member_did.to_owned())
+            .or_default()
+            .extend(capabilities.iter().cloned());
+        Ok(mint_role_tokens(
+            self.context_id,
+            self.creator_did,
+            member_did,
+            capabilities.iter(),
+            clock,
+        ))
+    }
 }
+
+/// The name [`RoleError::CapabilityOutsideCeiling`] reports for a signer grant,
+/// which belongs to no role.
+pub const SIGNER_GRANT: &str = "signer grant";
+
+/// The capabilities a signer grant can hold (ADR-031 §6): `GovernanceVote`,
+/// always, and `GovernancePropose`, when the ceiling in effect contains it.
+pub const SIGNER_CAPABILITIES: [Capability; 2] =
+    [Capability::GovernancePropose, Capability::GovernanceVote];
 
 // ---------------------------------------------------------------------------
 // assign_role
@@ -2236,15 +2520,11 @@ impl ContextRoleClassCParts<'_> {
 
 /// Assigns a role to a member within a context.
 ///
-/// This is a free function that takes all needed state as parameters, per
-/// the design instruction. It validates that:
-/// 1. The assigner has the `RoleAssign` capability.
-/// 2. The member is in the context's member set.
-/// 3. The role exists in the context's role definitions.
-///
-/// On success, it updates the context role state in place and returns the
-/// minted UCAN tokens. Integration points (MLS distribution, event log
-/// append) are handled by the caller.
+/// Validates that the assigner holds `RoleAssign` (ceiling-masked, as every
+/// capability check is), then applies
+/// [`ContextRoleClassCParts::system_assign_role`]: the member must be in the
+/// context and the role must exist, and a role whose definition exceeds the
+/// ceiling in effect is assigned with its capabilities masked.
 ///
 /// See ADR-009 acceptance criterion 3.
 ///
@@ -2260,78 +2540,21 @@ pub fn assign_role(
     assigner_did: &str,
     clock: &dyn Clock,
 ) -> Result<Vec<UcanToken>, RoleError> {
-    // 1. Verify assigner has RoleAssign capability.
     if !state.member_has_capability(assigner_did, &Capability::RoleAssign) {
         return Err(RoleError::AssignerNotAuthorized(assigner_did.to_owned()));
     }
-
-    // 2. Verify member is in the context.
-    if !state.members.contains(member_did) {
-        return Err(RoleError::MemberNotInContext(member_did.to_owned()));
-    }
-
-    // 3. Look up the role definition.
-    let role_def = state
-        .role_definitions
-        .get(role_name)
-        .ok_or_else(|| RoleError::RoleNotFound(role_name.to_owned()))?
-        .clone();
-
-    // 3a. Mint-time ceiling enforcement (spec §7.2.1 step 8 — "the same
-    // all-attestations rule applies at mint time"). EVERY capability in the
-    // role definition must be within the context's immutable ceiling before any
-    // token is minted. Role definitions are ceiling-validated when they are
-    // built (RoleDefinition::new / ContextRoleState::new /
-    // validate_role_definition); this is the gate-local layer at mint time —
-    // the producer-side counterpart to UCAN validation step 8 on the consumer
-    // side — closing any path by which a role definition carrying an
-    // out-of-ceiling capability (e.g. one built via new_unchecked) could reach
-    // mint and emit out-of-ceiling attestations.
-    validate_role_definition(&role_def, &state.ceiling)?;
-
-    // 4. Mint UCAN tokens for each capability in the role.
-    let tokens = mint_role_tokens(
-        &state.context_id,
-        &state.creator_did,
-        member_did,
-        &role_def,
-        clock,
-    );
-
-    // 5. Update state: replace any previous assignment.
-    let assignment = RoleAssignment {
-        member_did: member_did.to_owned(),
-        role_name: role_name.to_owned(),
-        tokens: tokens.clone(),
-    };
-    state.assignments.insert(member_did.to_owned(), assignment);
-    state
-        .member_capabilities
-        .insert(member_did.to_owned(), role_def.capabilities.clone());
-
-    // Prune suspensions outside the new role's grant set. Otherwise
-    // `suspended_capabilities` would retain entries for capabilities
-    // the member no longer holds, which could accidentally re-engage
-    // if the member cycles back to a granting role later.
-    state.prune_suspensions_to_role_grants(member_did, &role_def.capabilities);
-
-    Ok(tokens)
+    state.system_assign_role(member_did, role_name, clock)
 }
 
 /// System-level role assignment that bypasses the `RoleAssign` capability check.
 ///
-/// Used by the governance consequence engine when demoting a member. The system
-/// must be able to enforce role demotions regardless of which member (if any)
-/// currently holds `RoleAssign`. All other checks (member existence, role
-/// existence) still apply.
+/// Used by the governance consequence engine when demoting a member. All other
+/// checks (member existence, role existence) still apply.
 ///
 /// # Errors
 ///
 /// Returns [`RoleError::MemberNotInContext`] if the member is not in the
 /// context, or [`RoleError::RoleNotFound`] if the role doesn't exist.
-// SAFETY: Called only by governance consequence engine. Do not use for direct role assignment.
-// This must remain `pub` (not `pub(crate)`) because scp-runtime calls it
-// from enforce_assign_role(). Hidden from public API docs.
 #[doc(hidden)]
 pub fn system_assign_role(
     state: &mut ContextRoleState,
@@ -2339,12 +2562,6 @@ pub fn system_assign_role(
     role_name: &str,
     clock: &dyn Clock,
 ) -> Result<Vec<UcanToken>, RoleError> {
-    // Thin forwarder to the inherent method (ADR-049 §9): the body lives on
-    // `ContextRoleState::system_assign_role` so a field-granular role view can
-    // mint a role over its own disjoint fields without a whole `&mut`. Retained
-    // `pub` (not removed) because `scp-runtime` and tests still call the free form.
-    // Mint-time ceiling enforcement (spec §7.2.1 step 8) now lives inside that
-    // inherent method, so the forwarder inherits it.
     state.system_assign_role(member_did, role_name, clock)
 }
 
@@ -2463,35 +2680,25 @@ pub fn validate_role_definition(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Mints UCAN tokens for all capabilities in a role.
+/// Mints one UCAN token per capability in `capabilities`.
 ///
-/// Creates one [`UcanToken`] per capability in the role definition, following
-/// the ADR-009 token format: `iss` = creator DID, `aud` = member DID,
-/// `att` = capability attestation, `nnc` = unique nonce.
+/// Each token follows the ADR-009 format: `iss` = creator DID, `aud` = member
+/// DID, `att` = capability attestation, `nnc` = unique nonce. These tokens
+/// intentionally carry no per-token signature — see the [`UcanToken`] type docs.
 ///
-/// These role tokens intentionally carry no per-token signature — this is a
-/// complete design decision, not a stub. See the [`UcanToken`] type docs for
-/// the full rationale (authority is grounded in the signed governance action,
-/// the tokens never cross a trust boundary, and they cannot enter the Tier-1
-/// JWT validation pipeline). Callers MUST NOT add an Ed25519 signature here.
-///
-/// Every capability in `role` is guaranteed to be within the context ceiling at
-/// every call site: the assignment paths ([`assign_role`],
-/// [`system_assign_role`]) run [`validate_role_definition`] against the ceiling
-/// immediately before minting, and the construction path
-/// ([`ContextRoleState::new`]) mints only the `admin` role, whose definition is
-/// already within the ceiling — a custom `admin` override is ceiling-validated
-/// at construction, and the built-in fallback ([`builtin_admin`]) derives its
-/// capabilities directly from the ceiling.
-fn mint_role_tokens(
+/// Every caller passes only capabilities the ceiling in effect contains:
+/// [`ContextRoleClassCParts::system_assign_role`] filters a role's definition
+/// by the ceiling, and [`ContextRoleClassCParts::grant_signer_capabilities`]
+/// refuses a capability outside it before minting.
+fn mint_role_tokens<'c>(
     context_id: &str,
     creator_did: &str,
     member_did: &str,
-    role: &RoleDefinition,
+    capabilities: impl IntoIterator<Item = &'c Capability>,
     clock: &dyn Clock,
 ) -> Vec<UcanToken> {
-    role.capabilities
-        .iter()
+    capabilities
+        .into_iter()
         .map(|cap| {
             let (resource, action) = cap.ucan_resource_action();
             let att = UcanAttestation {
@@ -3149,16 +3356,14 @@ mod tests {
     }
 
     #[test]
-    fn assign_role_rejects_role_definition_outside_ceiling() {
-        // Mint-time ceiling enforcement (spec §7.2.1 step 8): even if a role
-        // definition with an out-of-ceiling capability is introduced into
-        // `role_definitions` by any path, `assign_role` must reject it before
-        // minting and must NOT mutate the member's capabilities.
+    fn assign_role_masks_role_definition_outside_ceiling() {
+        // Spec §7.3.1.1 step 2 and §7.2.1: a role whose definition exceeds the
+        // ceiling in effect stays assignable; its assignee holds only what the
+        // ceiling contains, and no token attests a capability outside it.
         //
         // Use `test_ceiling` (which includes RoleAssign) so the creator-admin
-        // passes the step-1 authorization check; the smuggled role then carries
-        // a Custom capability that is NOT in the ceiling, isolating the
-        // mint-time ceiling gate.
+        // passes the step-1 authorization check; the role then carries a Custom
+        // capability that is NOT in the ceiling.
         let ceiling = test_ceiling();
         let mut state = ContextRoleState::new(
             "ctx-1",
@@ -3183,33 +3388,35 @@ mod tests {
             .role_definitions
             .insert("smuggled".to_owned(), smuggled);
 
-        let result = assign_role(
+        let tokens = assign_role(
             &mut state,
             "did:dht:alice",
             "smuggled",
             "did:dht:creator",
             &scp_clock::SystemClock,
-        );
-        assert!(
-            matches!(
-                result,
-                Err(RoleError::CapabilityOutsideCeiling { ref role, ref capability })
-                    if role == "smuggled" && *capability == out_of_ceiling
-            ),
-            "assign_role must reject an out-of-ceiling role definition at mint time: {result:?}"
-        );
+        )
+        .expect("a role above the ceiling stays assignable");
 
-        // No tokens minted, no capabilities granted, no assignment recorded.
-        assert!(!state.member_has_capability("did:dht:alice", &Capability::RoleAssign));
-        assert!(!state.member_capabilities.contains_key("did:dht:alice"));
-        assert!(!state.assignments.contains_key("did:dht:alice"));
+        assert!(state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
+        assert!(!state.member_has_capability("did:dht:alice", &out_of_ceiling));
+        assert_eq!(
+            tokens.len(),
+            1,
+            "one token, for the in-ceiling capability only"
+        );
+        assert!(tokens[0].att[0].with.ends_with("messages:write"));
+        assert_eq!(
+            state
+                .assignment("did:dht:alice")
+                .map(|a| a.role_name.as_str()),
+            Some("smuggled")
+        );
     }
 
     #[test]
-    fn system_assign_role_rejects_role_definition_outside_ceiling() {
-        // Same mint-time ceiling enforcement on the system (governance) path,
-        // which bypasses the RoleAssign authorization check but must NOT bypass
-        // the ceiling.
+    fn system_assign_role_masks_role_definition_outside_ceiling() {
+        // The system (governance) path bypasses the RoleAssign check but never
+        // the ceiling: the out-of-ceiling capability is neither held nor minted.
         let ceiling = minimal_ceiling();
         let mut state = ContextRoleState::new(
             "ctx-1",
@@ -3232,24 +3439,22 @@ mod tests {
             .role_definitions
             .insert("smuggled".to_owned(), smuggled);
 
-        let result = system_assign_role(
+        let tokens = system_assign_role(
             &mut state,
             "did:dht:alice",
             "smuggled",
             &scp_clock::SystemClock,
-        );
-        assert!(
-            matches!(
-                result,
-                Err(RoleError::CapabilityOutsideCeiling { ref role, ref capability })
-                    if role == "smuggled" && *capability == Capability::ContextClose
-            ),
-            "system_assign_role must reject an out-of-ceiling role definition at mint time: {result:?}"
-        );
+        )
+        .expect("a role above the ceiling stays assignable");
 
         assert!(!state.member_has_capability("did:dht:alice", &Capability::ContextClose));
-        assert!(!state.member_capabilities.contains_key("did:dht:alice"));
-        assert!(!state.assignments.contains_key("did:dht:alice"));
+        assert!(state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
+        assert!(
+            tokens
+                .iter()
+                .all(|t| !t.att[0].with.ends_with("context:close")),
+            "no token attests the out-of-ceiling capability"
+        );
     }
 
     #[test]
@@ -3729,11 +3934,14 @@ mod tests {
         // capabilities via the standard role flow but the fold must
         // handle them correctly if someone does).
         let custom = Capability::Custom("outlet:call:calculator".to_owned());
+        state.ceiling.capabilities.insert(custom.clone());
         state
-            .member_capabilities
-            .get_mut("did:dht:alice")
-            .unwrap()
-            .insert(custom.clone());
+            .grant_signer_capabilities(
+                "did:dht:alice",
+                std::slice::from_ref(&custom),
+                &scp_clock::SystemClock,
+            )
+            .unwrap();
         assert!(state.member_has_capability("did:dht:alice", &custom));
 
         // Suspend the custom capability.
@@ -3770,11 +3978,14 @@ mod tests {
         )
         .unwrap();
         let custom = Capability::Custom("payments:approve".to_owned());
+        state.ceiling.capabilities.insert(custom.clone());
         state
-            .member_capabilities
-            .get_mut("did:dht:alice")
-            .unwrap()
-            .insert(custom.clone());
+            .grant_signer_capabilities(
+                "did:dht:alice",
+                std::slice::from_ref(&custom),
+                &scp_clock::SystemClock,
+            )
+            .unwrap();
 
         state.suspend_capabilities(
             "did:dht:alice",
@@ -4965,11 +5176,11 @@ mod tests {
             &clock,
         )
         .unwrap();
-        // Inject a malformed entry into the backing set via the test mutator,
-        // simulating a corrupt/non-conformant serialized snapshot.
+        // Inject a malformed entry into the backing set (this test module can
+        // name the private field), simulating a corrupt serialized snapshot.
         state
-            .ceiling_mut()
-            .capabilities_mut()
+            .ceiling
+            .capabilities
             .insert(Capability::Custom("payments".to_owned()));
         let json = serde_json::to_string(&state).unwrap();
         let result: Result<ContextRoleState, _> = serde_json::from_str(&json);
@@ -5372,8 +5583,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// `suspend_all` MUST NOT remove the member from
-    /// `ContextRoleState.members` or clear their granted
-    /// `member_capabilities`. The suspension is an overlay in
+    /// `ContextRoleState.members` or clear their role assignment. The suspension is an overlay in
     /// `suspended_capabilities`; the underlying role state is intact and
     /// can be reversed by `restore_capabilities`. This is the protocol-
     /// level analogue of "MLS membership preserved" at the spec layer
@@ -5406,11 +5616,8 @@ mod tests {
         // Sanity — alice is a member and has role-granted caps before suspension.
         assert!(state.members.contains("did:dht:alice"));
         assert!(state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
-        let pre_caps = state
-            .member_capabilities
-            .get("did:dht:alice")
-            .cloned()
-            .expect("alice has role-granted capability set");
+        let pre_caps = state.effective_capabilities("did:dht:alice");
+        assert!(!pre_caps.is_empty(), "alice has role-granted capabilities");
 
         // Apply the consequence.
         state.suspend_all("did:dht:alice");
@@ -5428,10 +5635,12 @@ mod tests {
         // underlying capability set survives and `restore_capabilities`
         // can reverse it.
         assert_eq!(
-            state.member_capabilities.get("did:dht:alice"),
-            Some(&pre_caps),
-            "consequence SuspendAll must not purge the member's role-granted \
-             capabilities — it overlays suspensions, not mutates roles"
+            state
+                .assignment("did:dht:alice")
+                .map(|a| a.role_name.as_str()),
+            Some("member"),
+            "consequence SuspendAll must not purge the member's role — it \
+             overlays suspensions, not mutates roles"
         );
 
         // Every capability alice was granted via her role is now gated by
@@ -5507,7 +5716,7 @@ mod tests {
     #[test]
     fn remove_member_clears_all_per_did_role_state() {
         // Spec §5.6.1: removing a member drops members, assignments,
-        // member_capabilities, AND suspended_capabilities for that DID.
+        // signer_grants, AND suspended_capabilities for that DID.
         let ceiling = test_ceiling();
         let mut state = ContextRoleState::new(
             "ctx-1",
@@ -5525,11 +5734,18 @@ mod tests {
         // Suspend a capability the role grants, so a dangling suspension is
         // possible if removal does not clear it.
         state.suspend_capabilities("did:dht:alice", [Capability::MessagesWrite]);
+        state
+            .grant_signer_capabilities(
+                "did:dht:alice",
+                &[Capability::GovernanceVote],
+                &scp_clock::SystemClock,
+            )
+            .unwrap();
 
         // Preconditions: present in all four maps.
         assert!(state.members.contains("did:dht:alice"));
         assert!(state.assignments.contains_key("did:dht:alice"));
-        assert!(state.member_capabilities.contains_key("did:dht:alice"));
+        assert!(state.signer_grants.contains_key("did:dht:alice"));
         assert!(state.suspended_for("did:dht:alice").is_some());
 
         let was_member = state.remove_member("did:dht:alice");
@@ -5542,7 +5758,7 @@ mod tests {
         // pub(crate) suspended_capabilities (the dangling-suspension fix).
         assert!(!state.members.contains("did:dht:alice"));
         assert!(!state.assignments.contains_key("did:dht:alice"));
-        assert!(!state.member_capabilities.contains_key("did:dht:alice"));
+        assert!(!state.signer_grants.contains_key("did:dht:alice"));
         assert!(
             state.suspended_for("did:dht:alice").is_none(),
             "remove_member MUST clear the suspended_capabilities entry (spec §5.6.1)"
@@ -5900,6 +6116,640 @@ mod tests {
                 "role {:?} must grant OutletCallAll",
                 role.name
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Ceiling bounds every held capability (spec 05 §5.3.2 step 8, 07 §7.2.2)
+    // -----------------------------------------------------------------------
+
+    /// A state whose creator is admin and `did:dht:alice` holds the `member`
+    /// role, under `test_ceiling`.
+    fn state_with_member() -> ContextRoleState {
+        let mut state = ContextRoleState::new(
+            "ctx-ceiling",
+            "did:dht:creator",
+            test_ceiling(),
+            vec![],
+            &scp_clock::SystemClock,
+        )
+        .unwrap();
+        state.members.insert("did:dht:alice".to_owned());
+        state
+            .system_assign_role("did:dht:alice", "member", &scp_clock::SystemClock)
+            .unwrap();
+        state
+    }
+
+    fn ceiling_without(state: &ContextRoleState, removed: &[Capability]) -> CapabilityCeiling {
+        CapabilityCeiling::new(
+            state
+                .ceiling()
+                .iter()
+                .filter(|cap| !removed.contains(cap))
+                .cloned(),
+        )
+    }
+
+    #[test]
+    fn lowered_ceiling_denies_held_capability() {
+        let mut state = state_with_member();
+        state
+            .grant_signer("did:dht:alice", &scp_clock::SystemClock)
+            .unwrap();
+        assert!(state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
+        assert!(state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
+        assert!(state.member_has_capability("did:dht:creator", &Capability::ContextClose));
+
+        let lowered = ceiling_without(
+            &state,
+            &[
+                Capability::MessagesWrite,
+                Capability::GovernanceVote,
+                Capability::ContextClose,
+            ],
+        );
+        state.set_ceiling(lowered).unwrap();
+
+        // A role grant, a signer grant, and an admin's role grant are each
+        // denied the moment the ceiling drops them.
+        assert!(!state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
+        assert!(!state.member_has_capability("did:dht:alice", &Capability::GovernanceVote));
+        assert!(!state.member_has_capability("did:dht:creator", &Capability::ContextClose));
+        assert!(
+            !state
+                .effective_capabilities("did:dht:alice")
+                .contains(&Capability::MessagesWrite)
+        );
+        // A capability the ceiling still contains stays held.
+        assert!(state.member_has_capability("did:dht:alice", &Capability::MessagesRead));
+        assert!(state.member_has_capability("did:dht:alice", &Capability::GovernancePropose));
+    }
+
+    #[test]
+    fn widened_ceiling_restores_role_capability() {
+        let mut state = state_with_member();
+        state
+            .grant_signer("did:dht:alice", &scp_clock::SystemClock)
+            .unwrap();
+        let full = state.ceiling().clone();
+        state
+            .set_ceiling(ceiling_without(
+                &state,
+                &[Capability::MessagesWrite, Capability::GovernanceVote],
+            ))
+            .unwrap();
+        assert!(!state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
+
+        state.set_ceiling(full).unwrap();
+        assert!(
+            state.member_has_capability("did:dht:alice", &Capability::MessagesWrite),
+            "a raise restores what the role gives: set_ceiling rewrote no role"
+        );
+        assert!(
+            state.member_has_capability("did:dht:alice", &Capability::GovernanceVote),
+            "a raise restores what the signer grant gives"
+        );
+    }
+
+    /// A role above a lowered ceiling stays assignable through both paths; the
+    /// assignee holds only what the ceiling contains and no token attests more.
+    #[test]
+    fn role_above_lowered_ceiling_stays_assignable_on_both_paths() {
+        for checked in [true, false] {
+            let mut state = state_with_member();
+            state.members.insert("did:dht:bob".to_owned());
+            state
+                .set_ceiling(ceiling_without(&state, &[Capability::MessagesWrite]))
+                .unwrap();
+            let tokens = if checked {
+                assign_role(
+                    &mut state,
+                    "did:dht:bob",
+                    "member",
+                    "did:dht:creator",
+                    &scp_clock::SystemClock,
+                )
+            } else {
+                system_assign_role(&mut state, "did:dht:bob", "member", &scp_clock::SystemClock)
+            }
+            .expect("a role above the ceiling stays assignable");
+            assert!(!state.member_has_capability("did:dht:bob", &Capability::MessagesWrite));
+            assert!(state.member_has_capability("did:dht:bob", &Capability::MessagesRead));
+            assert!(
+                tokens
+                    .iter()
+                    .all(|t| !t.att[0].with.ends_with("messages:write")),
+                "checked={checked}: no token attests a capability outside the ceiling"
+            );
+        }
+    }
+
+    #[test]
+    fn grant_signer_requires_governance_vote_in_ceiling() {
+        let mut state = state_with_member();
+        state
+            .set_ceiling(ceiling_without(&state, &[Capability::GovernanceVote]))
+            .unwrap();
+        let err = state
+            .grant_signer("did:dht:alice", &scp_clock::SystemClock)
+            .unwrap_err();
+        assert!(matches!(
+            err.into_signer_grant_error(),
+            ContextError::CeilingExcludesSignerCapability
+        ));
+        assert!(
+            state.signer_grant("did:dht:alice").is_none(),
+            "no write on refusal"
+        );
+    }
+
+    #[test]
+    fn grant_signer_grants_propose_only_when_ceiling_contains_it() {
+        let mut both = state_with_member();
+        let tokens = both
+            .grant_signer("did:dht:alice", &scp_clock::SystemClock)
+            .unwrap();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(
+            both.signer_grant("did:dht:alice"),
+            Some(&HashSet::from([
+                Capability::GovernancePropose,
+                Capability::GovernanceVote
+            ]))
+        );
+
+        let mut vote_only = state_with_member();
+        vote_only
+            .set_ceiling(ceiling_without(
+                &vote_only,
+                &[Capability::GovernancePropose],
+            ))
+            .unwrap();
+        let tokens = vote_only
+            .grant_signer("did:dht:alice", &scp_clock::SystemClock)
+            .unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(
+            vote_only.signer_grant("did:dht:alice"),
+            Some(&HashSet::from([Capability::GovernanceVote]))
+        );
+    }
+
+    #[test]
+    fn grant_signer_capabilities_refuses_non_member_and_out_of_ceiling() {
+        let mut state = state_with_member();
+        assert!(matches!(
+            state.grant_signer_capabilities(
+                "did:dht:stranger",
+                &[Capability::MessagesRead],
+                &scp_clock::SystemClock
+            ),
+            Err(RoleError::MemberNotInContext(_))
+        ));
+        assert!(matches!(
+            state.grant_signer_capabilities(
+                "did:dht:alice",
+                &[Capability::MessagesRead, Capability::MediaVoice],
+                &scp_clock::SystemClock
+            ),
+            Err(RoleError::CapabilityOutsideCeiling { .. })
+        ));
+        assert!(
+            state.signer_grant("did:dht:alice").is_none(),
+            "all or nothing: the in-ceiling capability was not written either"
+        );
+    }
+
+    #[test]
+    fn role_change_keeps_signer_grant_and_revoke_keeps_role_capabilities() {
+        let mut state = state_with_member();
+        state
+            .grant_signer("did:dht:alice", &scp_clock::SystemClock)
+            .unwrap();
+        state
+            .system_assign_role("did:dht:alice", "observer", &scp_clock::SystemClock)
+            .unwrap();
+        assert!(
+            state.member_has_capability("did:dht:alice", &Capability::GovernanceVote),
+            "a role change keeps the signer grant"
+        );
+
+        // The admin role gives GovernanceVote; revoking the signer grant keeps it.
+        state
+            .system_assign_role("did:dht:alice", "admin", &scp_clock::SystemClock)
+            .unwrap();
+        state.revoke_signer_capabilities("did:dht:alice", &SIGNER_CAPABILITIES);
+        assert!(state.signer_grant("did:dht:alice").is_none());
+        assert!(
+            state.member_has_capability("did:dht:alice", &Capability::GovernanceVote),
+            "revoking the signer grant keeps what the role gives"
+        );
+    }
+
+    /// A suspension of a capability the ceiling then drops keeps it denied, and
+    /// in-ceiling capabilities the role gives stay held.
+    #[test]
+    fn suspended_out_of_ceiling_stays_denied() {
+        let mut state = state_with_member();
+        state.suspend_capabilities("did:dht:alice", [Capability::MessagesWrite]);
+        assert!(!state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
+        state
+            .set_ceiling(ceiling_without(&state, &[Capability::MessagesWrite]))
+            .unwrap();
+        assert!(!state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
+        assert!(state.member_has_capability("did:dht:alice", &Capability::MessagesRead));
+    }
+
+    /// A concrete `OutletCall(id)` held under an `OutletCallAll` ceiling is
+    /// denied once the ceiling drops `OutletCallAll`.
+    #[test]
+    fn outlet_call_wildcard_under_lowered_ceiling() {
+        let mut state = state_with_member();
+        let calc = Capability::OutletCall("calc".to_owned());
+        state
+            .grant_signer_capabilities(
+                "did:dht:alice",
+                std::slice::from_ref(&calc),
+                &scp_clock::SystemClock,
+            )
+            .unwrap();
+        assert!(state.member_has_capability("did:dht:alice", &calc));
+        state
+            .set_ceiling(ceiling_without(&state, &[Capability::OutletCallAll]))
+            .unwrap();
+        assert!(!state.ceiling().contains(&calc));
+        assert!(!state.member_has_capability("did:dht:alice", &calc));
+        assert!(
+            !state
+                .effective_capabilities("did:dht:alice")
+                .contains(&calc)
+        );
+    }
+
+    /// `suspend_all` copies role and signer grants with no ceiling applied, so
+    /// a later raise of the ceiling does not lift the block.
+    #[test]
+    fn suspend_all_survives_a_ceiling_raise() {
+        let mut state = state_with_member();
+        let full = state.ceiling().clone();
+        state
+            .set_ceiling(ceiling_without(&state, &[Capability::MessagesWrite]))
+            .unwrap();
+        state.suspend_all("did:dht:alice");
+        state.set_ceiling(full).unwrap();
+        assert!(!state.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
+        assert!(state.effective_capabilities("did:dht:alice").is_empty());
+    }
+
+    /// Serializes `state`, applies `corrupt` to the JSON value, and decodes it.
+    fn decode_corrupted(
+        state: &ContextRoleState,
+        corrupt: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<ContextRoleState, serde_json::Error> {
+        let mut value = serde_json::to_value(state).unwrap();
+        corrupt(&mut value);
+        serde_json::from_value(value)
+    }
+
+    #[test]
+    fn deserialize_rejects_assignment_naming_undefined_role() {
+        let state = state_with_member();
+        let err = decode_corrupted(&state, |v| {
+            v["assignments"]["did:dht:alice"]["role_name"] = "ghost".into();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("undefined role ghost"), "{err}");
+        // Control: the uncorrupted state decodes to itself.
+        assert_eq!(decode_corrupted(&state, |_| {}).unwrap(), state);
+    }
+
+    #[test]
+    fn deserialize_rejects_assignment_key_mismatch() {
+        let state = state_with_member();
+        let err = decode_corrupted(&state, |v| {
+            v["assignments"]["did:dht:alice"]["member_did"] = "did:dht:mallory".into();
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("names member did:dht:mallory"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn deserialize_rejects_role_definition_key_mismatch() {
+        let state = state_with_member();
+        let err = decode_corrupted(&state, |v| {
+            v["role_definitions"]["member"]["name"] = "admin".into();
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("role definition keyed member"),
+            "{err}"
+        );
+    }
+
+    /// A snapshot whose role definition exceeds its ceiling still decodes, and
+    /// every read masks the excess (mask-on-read, no load-time rewrite).
+    #[test]
+    fn decoded_role_above_ceiling_is_masked() {
+        let state = state_with_member();
+        let decoded = decode_corrupted(&state, |v| {
+            let caps = v["ceiling"]["capabilities"].as_array_mut().unwrap();
+            let before = caps.len();
+            caps.retain(|c| c != "MessagesWrite");
+            assert_eq!(caps.len() + 1, before, "the corruption removed one entry");
+        })
+        .unwrap();
+        assert!(
+            decoded
+                .role_definition("member")
+                .unwrap()
+                .capabilities
+                .contains(&Capability::MessagesWrite)
+        );
+        assert!(!decoded.member_has_capability("did:dht:alice", &Capability::MessagesWrite));
+    }
+
+    // --- Property test: the invariant after every public operation ----------
+
+    const DIDS: [&str; 3] = ["did:dht:creator", "did:dht:alice", "did:dht:bob"];
+    const ROLES: [&str; 5] = ["admin", "member", "observer", "custom", "ghost"];
+
+    fn universe() -> Vec<Capability> {
+        vec![
+            Capability::MessagesRead,
+            Capability::MessagesWrite,
+            Capability::RoleAssign,
+            Capability::GovernanceVote,
+            Capability::GovernancePropose,
+            Capability::ContextClose,
+            Capability::OutletCallAll,
+            Capability::OutletCall("calc".to_owned()),
+            Capability::Custom("app:x".to_owned()),
+        ]
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Admit(usize),
+        SystemAssign(usize, usize),
+        Assign(usize, usize, usize),
+        Grant(usize, Vec<usize>),
+        Revoke(usize, Vec<usize>),
+        SetCeiling(Vec<usize>),
+        Suspend(usize, Vec<usize>),
+        SuspendAll(usize),
+        Restore(usize, Vec<usize>),
+        Remove(usize),
+        RoundTripJson,
+        RoundTripRmp,
+    }
+
+    fn op() -> impl proptest::strategy::Strategy<Value = Op> {
+        use proptest::prelude::*;
+        let did = 0..DIDS.len();
+        let role = 0..ROLES.len();
+        let caps = proptest::collection::vec(0..universe().len(), 0..4);
+        prop_oneof![
+            did.clone().prop_map(Op::Admit),
+            (did.clone(), role.clone()).prop_map(|(m, r)| Op::SystemAssign(m, r)),
+            (did.clone(), did.clone(), role).prop_map(|(a, m, r)| Op::Assign(a, m, r)),
+            (did.clone(), caps.clone()).prop_map(|(m, c)| Op::Grant(m, c)),
+            (did.clone(), caps.clone()).prop_map(|(m, c)| Op::Revoke(m, c)),
+            caps.clone().prop_map(Op::SetCeiling),
+            (did.clone(), caps.clone()).prop_map(|(m, c)| Op::Suspend(m, c)),
+            did.clone().prop_map(Op::SuspendAll),
+            (did.clone(), caps).prop_map(|(m, c)| Op::Restore(m, c)),
+            did.prop_map(Op::Remove),
+            Just(Op::RoundTripJson),
+            Just(Op::RoundTripRmp),
+        ]
+    }
+
+    /// Reference model of spec 05 §5.3.2 step 8, written apart from the type.
+    #[derive(Default)]
+    struct Model {
+        ceiling: HashSet<Capability>,
+        roles: HashMap<String, HashSet<Capability>>,
+        members: HashSet<String>,
+        assignment: HashMap<String, String>,
+        grants: HashMap<String, HashSet<Capability>>,
+        suspended: HashMap<String, HashSet<Capability>>,
+    }
+
+    impl Model {
+        fn ceiling_has(&self, cap: &Capability) -> bool {
+            self.ceiling.contains(cap)
+                || matches!(cap, Capability::OutletCall(_))
+                    && self.ceiling.contains(&Capability::OutletCallAll)
+                || matches!(cap, Capability::OutletQuery(_))
+                    && self.ceiling.contains(&Capability::OutletQueryAll)
+        }
+
+        fn granted(&self, m: &str) -> HashSet<Capability> {
+            let mut caps = self
+                .assignment
+                .get(m)
+                .and_then(|r| self.roles.get(r))
+                .cloned()
+                .unwrap_or_default();
+            caps.extend(self.grants.get(m).into_iter().flatten().cloned());
+            caps
+        }
+
+        fn has(&self, m: &str, cap: &Capability) -> bool {
+            self.ceiling_has(cap)
+                && !self.suspended.get(m).is_some_and(|s| s.contains(cap))
+                && self.granted(m).contains(cap)
+        }
+
+        fn assign(&mut self, m: &str, role: &str) -> bool {
+            if !self.members.contains(m) || !self.roles.contains_key(role) {
+                return false;
+            }
+            self.assignment.insert(m.to_owned(), role.to_owned());
+            let granted = self.granted(m);
+            if let Some(s) = self.suspended.get_mut(m) {
+                s.retain(|c| granted.contains(c));
+                if s.is_empty() {
+                    self.suspended.remove(m);
+                }
+            }
+            true
+        }
+    }
+
+    fn pick(idx: &[usize]) -> Vec<Capability> {
+        let u = universe();
+        idx.iter().map(|i| u[*i].clone()).collect()
+    }
+
+    fn apply(state: &mut ContextRoleState, model: &mut Model, op: &Op) {
+        let clock = scp_clock::SystemClock;
+        match op {
+            Op::Admit(m) => {
+                state.members.insert(DIDS[*m].to_owned());
+                model.members.insert(DIDS[*m].to_owned());
+            }
+            Op::SystemAssign(m, r) => {
+                let ok = state
+                    .system_assign_role(DIDS[*m], ROLES[*r], &clock)
+                    .is_ok();
+                assert_eq!(ok, model.assign(DIDS[*m], ROLES[*r]), "{op:?}");
+            }
+            Op::Assign(a, m, r) => {
+                let authorized = model.has(DIDS[*a], &Capability::RoleAssign);
+                let ok = assign_role(state, DIDS[*m], ROLES[*r], DIDS[*a], &clock).is_ok();
+                let expected = authorized && model.assign(DIDS[*m], ROLES[*r]);
+                assert_eq!(ok, expected, "{op:?}");
+            }
+            Op::Grant(m, caps) => {
+                let caps = pick(caps);
+                let ok = state
+                    .grant_signer_capabilities(DIDS[*m], &caps, &clock)
+                    .is_ok();
+                let expected =
+                    model.members.contains(DIDS[*m]) && caps.iter().all(|c| model.ceiling_has(c));
+                assert_eq!(ok, expected, "{op:?}");
+                if expected {
+                    model
+                        .grants
+                        .entry(DIDS[*m].to_owned())
+                        .or_default()
+                        .extend(caps);
+                }
+            }
+            Op::Revoke(m, caps) => {
+                let caps = pick(caps);
+                state.revoke_signer_capabilities(DIDS[*m], &caps);
+                if let Some(g) = model.grants.get_mut(DIDS[*m]) {
+                    g.retain(|c| !caps.contains(c));
+                    if g.is_empty() {
+                        model.grants.remove(DIDS[*m]);
+                    }
+                }
+            }
+            Op::SetCeiling(caps) => {
+                let caps = pick(caps);
+                state
+                    .set_ceiling(CapabilityCeiling::new(caps.iter().cloned()))
+                    .unwrap();
+                model.ceiling = caps.into_iter().collect();
+            }
+            Op::Suspend(m, caps) => {
+                let caps = pick(caps);
+                state.suspend_capabilities(DIDS[*m], caps.iter().cloned());
+                model
+                    .suspended
+                    .entry(DIDS[*m].to_owned())
+                    .or_default()
+                    .extend(caps);
+            }
+            Op::SuspendAll(m) => {
+                state.suspend_all(DIDS[*m]);
+                let granted = model.granted(DIDS[*m]);
+                if !granted.is_empty() {
+                    model.suspended.insert(DIDS[*m].to_owned(), granted);
+                }
+            }
+            Op::Restore(m, caps) => {
+                let caps = pick(caps);
+                state.restore_capabilities(DIDS[*m], &caps);
+                if let Some(s) = model.suspended.get_mut(DIDS[*m]) {
+                    s.retain(|c| !caps.contains(c));
+                    if s.is_empty() {
+                        model.suspended.remove(DIDS[*m]);
+                    }
+                }
+            }
+            Op::Remove(m) => {
+                state.remove_member(DIDS[*m]);
+                model.members.remove(DIDS[*m]);
+                model.assignment.remove(DIDS[*m]);
+                model.grants.remove(DIDS[*m]);
+                model.suspended.remove(DIDS[*m]);
+            }
+            Op::RoundTripJson => {
+                let json = serde_json::to_string(&*state).unwrap();
+                *state = serde_json::from_str(&json).unwrap();
+            }
+            Op::RoundTripRmp => {
+                let bytes = rmp_serde::to_vec_named(&*state).unwrap();
+                *state = rmp_serde::from_slice(&bytes).unwrap();
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// After every operation, in any order, `member_has_capability`
+        /// equals the reference model for every member and capability, the
+        /// field-granular seam agrees, and no role definition has changed.
+        #[test]
+        fn ceiling_bounds_every_effective_capability(
+            ops in proptest::collection::vec(op(), 1..40)
+        ) {
+            let custom = RoleDefinition::new(
+                "custom",
+                HashSet::from([
+                    Capability::MessagesWrite,
+                    Capability::OutletCall("calc".to_owned()),
+                    Capability::Custom("app:x".to_owned()),
+                ]),
+                &CapabilityCeiling::new(universe()),
+            )
+            .unwrap();
+            let mut state = ContextRoleState::new(
+                "ctx-prop",
+                DIDS[0],
+                CapabilityCeiling::new(universe()),
+                vec![custom],
+                &scp_clock::SystemClock,
+            )
+            .unwrap();
+            let mut model = Model {
+                ceiling: universe().into_iter().collect(),
+                roles: state
+                    .role_definitions()
+                    .map(|r| (r.name.clone(), r.capabilities.clone()))
+                    .collect(),
+                members: HashSet::from([DIDS[0].to_owned()]),
+                assignment: HashMap::from([(DIDS[0].to_owned(), "admin".to_owned())]),
+                ..Model::default()
+            };
+            let roles_at_start = model.roles.clone();
+            for op in &ops {
+                apply(&mut state, &mut model, op);
+                for m in DIDS {
+                    for cap in universe() {
+                        let expected = model.has(m, &cap);
+                        proptest::prop_assert_eq!(
+                            state.member_has_capability(m, &cap),
+                            expected,
+                            "after {:?}: {} {}",
+                            op,
+                            m,
+                            cap
+                        );
+                        proptest::prop_assert_eq!(
+                            state.class_c_parts().member_has_capability(m, &cap),
+                            expected
+                        );
+                        proptest::prop_assert_eq!(
+                            state.effective_capabilities(m).contains(&cap),
+                            expected
+                        );
+                    }
+                }
+                let roles_now: HashMap<String, HashSet<Capability>> = state
+                    .role_definitions()
+                    .map(|r| (r.name.clone(), r.capabilities.clone()))
+                    .collect();
+                proptest::prop_assert_eq!(&roles_now, &roles_at_start);
+            }
         }
     }
 }

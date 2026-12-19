@@ -1017,8 +1017,8 @@ mod tests {
         assert!(!state.membership.contains(PEER));
         assert!(!state.members.contains(&scp_did::DID::from(PEER)));
         assert!(!state.role_state.members.contains(PEER));
-        assert!(!state.role_state.assignments.contains_key(PEER));
-        assert!(!state.role_state.member_capabilities.contains_key(PEER));
+        assert!(state.role_state.assignment(PEER).is_none());
+        assert!(state.role_state.signer_grant(PEER).is_none());
         assert!(state.access.access_key_store.get(CTX, PEER).is_none());
     }
 
@@ -1071,10 +1071,13 @@ mod tests {
             .add_member(scp_did::DID::from(did), "member".to_owned(), Vec::new());
         state.members.insert(scp_did::DID::from(did));
         state.role_state.members.insert(did.to_owned());
-        state.role_state.member_capabilities.insert(
-            did.to_owned(),
-            std::iter::once(scp_protocol::context::roles::Capability::MessagesWrite).collect(),
-        );
+        state
+            .role_state
+            .grant_for_test(
+                did,
+                &[scp_protocol::context::roles::Capability::MessagesWrite],
+            )
+            .unwrap();
         let key = scp_protocol::crypto::access_keys::generate_access_key(CTX, did);
         state.access.access_key_store.set(CTX, did, key);
         state

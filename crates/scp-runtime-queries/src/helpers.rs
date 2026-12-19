@@ -240,7 +240,7 @@ pub fn member_dids(state: &PerContextState) -> Vec<String> {
 /// Returns the role assignment for a specific member.
 #[must_use]
 pub fn member_role(state: &PerContextState, did: &str) -> Option<RoleAssignment> {
-    state.role_state.assignments.get(did).cloned()
+    state.role_state.assignment(did).cloned()
 }
 
 /// Returns a clone of the context's creation parameters.

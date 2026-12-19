@@ -462,8 +462,8 @@ mod tests {
                 .into_iter()
                 .collect();
         state
-            .member_capabilities
-            .insert(member_did.to_owned(), member_caps);
+            .grant_for_test(member_did, &member_caps.iter().cloned().collect::<Vec<_>>())
+            .unwrap();
         state
     }
 
@@ -1215,10 +1215,9 @@ mod tests {
 
         // Member holds ONLY the Action-class OutletCall grant → DENIED, because
         // the outlet is registered as Query and the two stems are independent.
-        role_state.member_capabilities.insert(
-            member.to_owned(),
-            std::iter::once(Capability::OutletCall("calculator".to_owned())).collect(),
-        );
+        role_state
+            .grant_for_test(member, &[Capability::OutletCall("calculator".to_owned())])
+            .unwrap();
         let denied = invoke_session(
             &mut store,
             &registry,
@@ -1241,10 +1240,8 @@ mod tests {
 
         // Grant the Query-class capability → ALLOWED.
         role_state
-            .member_capabilities
-            .get_mut(member)
-            .unwrap()
-            .insert(Capability::OutletQuery("calculator".to_owned()));
+            .grant_for_test(member, &[Capability::OutletQuery("calculator".to_owned())])
+            .unwrap();
         let allowed = invoke_session(
             &mut store,
             &registry,

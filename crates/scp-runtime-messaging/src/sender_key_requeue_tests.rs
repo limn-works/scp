@@ -343,10 +343,10 @@ fn activate(state: &mut PerContextState) {
             .add_member(DID::from(did), "member".to_owned(), Vec::new());
         state.members.insert(DID::from(did));
         state.role_state.members.insert(did.to_owned());
-        state.role_state.member_capabilities.insert(
-            did.to_owned(),
-            std::collections::HashSet::from([Capability::MessagesWrite]),
-        );
+        state
+            .role_state
+            .grant_for_test(did, &[Capability::MessagesWrite])
+            .unwrap();
     }
 }
 

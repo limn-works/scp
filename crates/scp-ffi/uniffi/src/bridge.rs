@@ -5908,8 +5908,7 @@ impl scp_mcp::server::ContextProvider for McpUniFfiBridgeProvider {
         Ok(
             Self::role_state_of(&bi, context_id)?.and_then(|role_state| {
                 role_state
-                    .assignments
-                    .get(&self.agent_did)
+                    .assignment(&self.agent_did)
                     .map(|assignment| assignment.role_name.clone())
             }),
         )
@@ -6015,8 +6014,7 @@ impl scp_mcp::server::ContextProvider for McpUniFfiBridgeProvider {
             .map(|did| scp_mcp::server::MemberInfo {
                 did: did.clone(),
                 role: role_state
-                    .assignments
-                    .get(did)
+                    .assignment(did)
                     .map_or_else(|| "member".to_owned(), |a| a.role_name.clone()),
             })
             .collect())

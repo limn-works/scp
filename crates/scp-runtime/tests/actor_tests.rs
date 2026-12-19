@@ -291,7 +291,6 @@ async fn new_test_deps_with_persistence(
 /// and the handle is `Active` (so `require_active` passes).
 fn writable_encrypted_state(ctx_byte: u8, member: &str) -> state::PerContextState {
     use scp_protocol::context::roles::Capability;
-    use std::collections::HashSet;
 
     let st = state::PerContextState::new_for_test_encrypted(
         [ctx_byte; 32],
@@ -310,11 +309,18 @@ fn writable_encrypted_state(ctx_byte: u8, member: &str) -> state::PerContextStat
     );
     st.members.insert(scp_did::DID(member.to_owned()));
     st.role_state.members.insert(member.to_owned());
-    let mut caps = HashSet::new();
-    caps.insert(Capability::MessagesWrite);
     st.role_state
-        .member_capabilities
-        .insert(member.to_owned(), caps);
+        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
+            Capability::MessagesWrite,
+        ]))
+        .expect("well-formed ceiling");
+    st.role_state
+        .grant_signer_capabilities(
+            member,
+            &[Capability::MessagesWrite],
+            &scp_clock::SystemClock,
+        )
+        .expect("the capability is in the ceiling");
     st
 }
 
@@ -897,8 +903,8 @@ async fn coalesced_test_insert_member_is_durable_across_coalesce_tick() {
     for role in builtin_roles(&ceiling) {
         state
             .role_state
-            .role_definitions
-            .insert(role.name.clone(), role);
+            .define_role_for_test(role)
+            .expect("a built-in role stays within its ceiling");
     }
 
     let (tx, rx) = mpsc::channel::<ContextCommand>(4);

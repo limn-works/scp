@@ -2707,8 +2707,8 @@ mod tests {
         }
         for agent in [reader, suspended] {
             role_state
-                .member_capabilities
-                .insert(agent.to_owned(), HashSet::from([Capability::MessagesRead]));
+                .grant_for_test(agent, &[Capability::MessagesRead])
+                .unwrap();
         }
         role_state.suspend_capabilities(suspended, [Capability::MessagesRead]);
 

@@ -577,7 +577,7 @@ fn ingest_pseudonym_announcement(
 ///
 /// Arms `obligation` (the caller's `&mut Option<ClassSCommitToken>` sink) iff
 /// consequence enforcement performed a downward-authorization mutation (a
-/// `suspended_capabilities` GROW or an `AssignRole` `member_capabilities`
+/// `suspended_capabilities` GROW or an `AssignRole` role-assignment
 /// replacement) — the GROW methods do the arming, so it cannot be forgotten
 /// (ADR-049 §9, RED-CS3, GAP-A). The cell holder discharges the populated sink
 /// fail-closed after the borrowing view drops; evaluation otherwise stays
@@ -2167,7 +2167,7 @@ pub async fn finalize_send(
         {
             let mut split = view.consequence_split();
             // ADR-049 §9 (RED-CS3): a downward-auth mutation (a
-            // `suspended_capabilities` GROW or an `AssignRole` `member_capabilities`
+            // `suspended_capabilities` GROW or an `AssignRole` role-assignment
             // replacement) ARMS `downward_auth_sink` via the GROW method itself.
             // When armed, the final persist below is upgraded to fail-closed so the
             // mutation is durable before this send acks.
@@ -2330,7 +2330,7 @@ async fn create_and_broadcast_checkpoint_if_due(
 /// `downward_auth_obligation` (ADR-049 §9, RED-CS3): a fail-closed-persist token
 /// minted ONLY on the FREE-send branch when this send's consequence enforcement
 /// performed a downward-authorization mutation (a `suspended_capabilities` GROW or
-/// an `AssignRole` `member_capabilities` replacement). On the PAID branch the
+/// an `AssignRole` role-assignment replacement). On the PAID branch the
 /// downward-auth mutation rides the nonce `token`'s own fail-closed `commit` (one
 /// persist covers all in-memory state), so `finalize_send` mints no separate
 /// obligation there and this is `None`. The free path commits this token to upgrade
@@ -4419,8 +4419,8 @@ mod pseudonym_routing_tests {
         caps.insert(Capability::MessagesWrite);
         state
             .role_state
-            .member_capabilities
-            .insert(ALICE.to_owned(), caps);
+            .grant_for_test(ALICE, &caps.iter().cloned().collect::<Vec<_>>())
+            .unwrap();
 
         // A MessageVelocity rule that trips on the first message. Received
         // application messages project to `EventType::MessageSent` for
@@ -4592,8 +4592,8 @@ mod pseudonym_routing_tests {
         caps.insert(Capability::MessagesWrite);
         state
             .role_state
-            .member_capabilities
-            .insert(ALICE.to_owned(), caps);
+            .grant_for_test(ALICE, &caps.iter().cloned().collect::<Vec<_>>())
+            .unwrap();
 
         let saw_any_append = Arc::new(AtomicBool::new(false));
         let event_log: Box<dyn scp_runtime_core::context::builder::ContextEventLogProvider> =

@@ -319,7 +319,7 @@ impl ContextExport {
     /// `ContextSnapshot` fields `executed_proposals`, `read_exclusion_list`,
     /// and `approved_proposals` (hex-keyed so its `[u8; 32]` keys are valid
     /// JSON object keys), plus the `ContextRoleState` fields `members`,
-    /// `member_capabilities`, and `suspended_capabilities`, plus
+    /// `signer_grants`, and `suspended_capabilities`, plus
     /// `CapabilityCeiling::capabilities` and `RoleDefinition::capabilities`
     /// (reached via `role_state` and `context_params.roles`). See
     /// [`scp_protocol::serde_util`].
@@ -705,7 +705,7 @@ fn strip_snapshot_for_public(snapshot: &ContextSnapshot) -> Result<ContextSnapsh
     // signing key.
     let ceiling = default_ceiling();
     // Fail closed: if a minimal public role state cannot be constructed, return
-    // the error rather than cloning the FULL role state (member_capabilities,
+    // the error rather than cloning the FULL role state (signer grants,
     // suspended, assignments) into a "public" export and leaking sensitive
     // membership/governance data to pre-join observers.
     let role_state = ContextRoleState::new(
@@ -1334,6 +1334,66 @@ mod tests {
                 "key-not-found must keep its kind, got {failure:?}"
             ),
             other => panic!("expected ContextError::Custody, got {other:?}"),
+        }
+    }
+
+    /// Re-encodes `bytes` after `edit` rewrites one field inside
+    /// `data.snapshot.role_state`, keeping every other byte of the export.
+    fn edit_role_state(bytes: &[u8], path: &[&str], value: &str) -> Vec<u8> {
+        fn field<'v>(map: &'v mut rmpv::Value, key: &str) -> &'v mut rmpv::Value {
+            let rmpv::Value::Map(entries) = map else {
+                panic!("expected a map at {key}");
+            };
+            &mut entries
+                .iter_mut()
+                .find(|(k, _)| k.as_str() == Some(key))
+                .unwrap_or_else(|| panic!("missing field {key}"))
+                .1
+        }
+        let mut root: rmpv::Value = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+        let mut at = field(field(field(&mut root, "data"), "snapshot"), "role_state");
+        for key in path {
+            at = field(at, key);
+        }
+        *at = rmpv::Value::from(value);
+        let mut out = Vec::new();
+        rmpv::encode::write_value(&mut out, &root).unwrap();
+        out
+    }
+
+    /// Spec 05 §5.3.2 step 8: an export whose role state is structurally
+    /// inconsistent fails to decode with a typed error, so no import or
+    /// restore receives it. Each case changes one field; the unedited export,
+    /// re-encoded through the same path, decodes.
+    #[test]
+    fn deserialize_export_refuses_inconsistent_role_state() {
+        let export = create_export(
+            test_snapshot("ctx-role-state-refusal"),
+            Vec::new(),
+            DID::from(TEST_CREATOR_DID),
+            ExportScope::Full,
+            &scp_clock::SystemClock,
+            sign_with_test_key,
+        )
+        .unwrap();
+        let bytes = serialize_export(&export).unwrap();
+        let control = edit_role_state(&bytes, &["context_id"], "ctx-role-state-refusal");
+        assert!(deserialize_export(&control).is_ok(), "control decodes");
+
+        for (path, value) in [
+            (vec!["assignments", TEST_CREATOR_DID, "role_name"], "ghost"),
+            (
+                vec!["assignments", TEST_CREATOR_DID, "member_did"],
+                "did:key:someone-else",
+            ),
+            (vec!["role_definitions", "admin", "name"], "member"),
+        ] {
+            let edited = edit_role_state(&bytes, &path, value);
+            let err = deserialize_export(&edited).expect_err("inconsistent role state");
+            assert!(
+                matches!(err, ContextError::EventLogFailed(ref m) if m.contains("deserialization")),
+                "{path:?}: {err:?}"
+            );
         }
     }
 
@@ -2571,12 +2631,20 @@ mod tests {
                 .contains(&Capability::MediaVoice),
             "precondition: MediaVoice must not already be in the default ceiling"
         );
+        let raised = scp_protocol::context::roles::CapabilityCeiling::new(
+            export
+                .snapshot
+                .role_state
+                .ceiling()
+                .iter()
+                .cloned()
+                .chain([Capability::MediaVoice]),
+        );
         export
             .snapshot
             .role_state
-            .ceiling_mut()
-            .capabilities_mut()
-            .insert(Capability::MediaVoice);
+            .set_ceiling(raised)
+            .expect("well-formed ceiling");
 
         let err = validate_export_for_import(&export, &test_verifying_key())
             .expect_err("tampered role ceiling must be rejected");
@@ -2627,14 +2695,16 @@ mod tests {
         }
         // MediaVoice / MediaVideo are NOT in default_ceiling, so these are
         // genuine additions exercising the ceiling set serializer.
+        let widened = scp_protocol::context::roles::CapabilityCeiling::new(
+            base.role_state
+                .ceiling()
+                .iter()
+                .cloned()
+                .chain([Capability::MediaVoice, Capability::MediaVideo]),
+        );
         base.role_state
-            .ceiling_mut()
-            .capabilities_mut()
-            .insert(Capability::MediaVoice);
-        base.role_state
-            .ceiling_mut()
-            .capabilities_mut()
-            .insert(Capability::MediaVideo);
+            .set_ceiling(widened)
+            .expect("well-formed ceiling");
         base.role_state.members.insert("did:key:m-a".to_owned());
         base.role_state.members.insert("did:key:m-b".to_owned());
 
@@ -2643,7 +2713,15 @@ mod tests {
         let mut shuffled = base.clone();
         reinsert_reversed(&mut shuffled.read_exclusion_list);
         reinsert_reversed(&mut shuffled.executed_proposals);
-        reinsert_reversed(shuffled.role_state.ceiling_mut().capabilities_mut());
+        let mut ceiling_items: Vec<Capability> =
+            shuffled.role_state.ceiling().iter().cloned().collect();
+        ceiling_items.reverse();
+        shuffled
+            .role_state
+            .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(
+                ceiling_items,
+            ))
+            .expect("well-formed ceiling");
         reinsert_reversed(&mut shuffled.role_state.members);
 
         let sign = sign_with_test_key;
@@ -2808,11 +2886,18 @@ mod tests {
             .insert(DID::from("did:key:rx-2"));
         snapshot.executed_proposals.insert([7u8; 32]);
         snapshot.executed_proposals.insert([8u8; 32]);
+        let widened = scp_protocol::context::roles::CapabilityCeiling::new(
+            snapshot
+                .role_state
+                .ceiling()
+                .iter()
+                .cloned()
+                .chain([Capability::MemberInvite]),
+        );
         snapshot
             .role_state
-            .ceiling_mut()
-            .capabilities_mut()
-            .insert(Capability::MemberInvite);
+            .set_ceiling(widened)
+            .expect("well-formed ceiling");
         snapshot.role_state.members.insert("did:key:m1".to_owned());
         snapshot.role_state.members.insert("did:key:m2".to_owned());
         // Cross-context anti-replay nonce-dedup cache (Class-S, FIX 4): an
