@@ -27,7 +27,7 @@ Build order: ADR-008 + ADR-011 (parallel, both depend on Phase 1) --> ADR-009 --
 
 ## ADR-008: Context Lifecycle State Machine
 
-**Status:** Accepted. **Amended 2026-12-19 by ADR-071, a running context is its context's authority:** the lifecycle state machine and the coordinator this record calls the Context Manager (since ADR-049, a context's actor and its Supervisor) run in a context's running context in a node's context host, never in a member's SDK, which runs a member client (`05-contexts.md` §5.16.1, §5.16.2, §5.16.7). Item 7's TTL expiry closes a context by a TTL-close Commit that its context leaf authors; Until `00-open-questions.md` "Leaves of a Commit that a context leaf authors" is settled, no running context authors a TTL-close Commit (`05-contexts.md` §5.10, §5.16.3), so items 7 and 9 do not run.
+**Status:** Accepted. **Amended 2026-12-19 by ADR-071, a running context is its context's authority:** the lifecycle state machine and the coordinator this record calls the Context Manager (since ADR-049, a context's actor and its Supervisor) run in a context's running context in a node's context host, never in a member's SDK, which runs a member client (`05-contexts.md` §5.16.1, §5.16.2, §5.16.7). Item 7's TTL expiry closes a context by a TTL-close Commit that its context leaf authors, which carries one `ContextExpired` leaf. **Amendment (2026-12-19):** items 7 and 9 run in a running context. Once its own clock reads `ttl_deadline`, it appends that Commit, after the Replacement `05-contexts.md` §5.16.3 requires first when a host-change or move record lies after its last Commit; every member accepts the Commit at its chain position and reads no clock for that verdict, and each member client applies its memory scope as §5.10 "Past the deadline" and "After a closing Commit" state (`05-contexts.md` §5.10, "When TTL expires"). Item 7's "Sends expiry notification" is that Commit, and each member destroys its own keys.
 
 ### Context
 
@@ -200,6 +200,11 @@ pub struct ContextParams {
     pub governance: GovernanceModel,     // Single-admin for Phase 2
     pub template_id: Option<TemplateId>, // Well-known template ID if created from template (§5.12)
 }
+```
+
+**Amendment (2026-12-19 — the closed field set of `ContextParams`).** `05-contexts.md` §5.12.3.5 gives `ContextParams` exactly 38 fields, as one RFC 8785 object `c` that a member keeps as received and whose SHA-256 is the genesis record's `params_hash`; a reader rejects a `c` that lacks a field of its protocol version or names a field it does not know. The struct above lists the fields this ADR started with, and §5.12.3.5 is the field set. Three of its fields take the forms §5.12.3.5 gives: `outlets` is each genesis outlet's `OutletRegistrationHeader` bytes (§5.4.1), `roles` lists the creator's custom roles only, never a §5.5.1 built-in role, and `ttl` is whole seconds.
+
+```rust
 
 /// Ceiling mutability policy. Declared at creation, immutable thereafter.
 /// Determines whether the capability ceiling can be modified after context creation.
@@ -1042,16 +1047,16 @@ pub enum EventType {
    > §7.3.7, "Where consequences run"). A consequence whose trigger reads only
    > governance state executes as a Commit that its context leaf authors, which
    > every member checks under `05-contexts.md` §5.16.7 check 5; no member
-   > derives, proposes or appends a consequence of its own. What `actor_did`,
-   > `signing_key_id` and signature the leaves of such a Commit carry is open
-   > (`00-open-questions.md`, "Leaves of a Commit that a context leaf authors"),
-   > and until it is settled no member accepts a Commit that a context leaf
-   > authors and that carries a leaf (`07-trust-validation-and-capabilities.md`
-   > §7.3.1.1 step 5). A rate trigger reads a measurement that no member holds:
-   > how a member verifies a rate-triggered consequence is open
-   > (`00-open-questions.md`, "Rate-triggered consequences"), and until it is
-   > settled no running context executes one and a declared rate rule has no
-   > effect. This paragraph had every honest member derive and append the
+   > derives, proposes or appends a consequence of its own. Every leaf of such a
+   > Commit names `signing_key_id` `"#ctx"` and carries no signature
+   > (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6). A rate
+   > trigger reads a measurement that no member holds, and no trigger on main
+   > has both a governance-state condition and a state change that ends it, so
+   > `00-open-questions.md` "Rate-triggered consequences" and "Consequence
+   > triggers over governance state" hold every trigger: no running context
+   > executes a consequence, and context creation rejects every consequence rule
+   > (§7.3.7; amended 2026-12-19, replacing a hold on "Leaves of a Commit that a
+   > context leaf authors", which is resolved). This paragraph had every honest member derive and append the
    > identical consequence leaf, every member throttle its own intake as local
    > flow control, and a member that observed sustained throttling propose the
    > suspension (ADR-051 §6). ADR-071 withdrew all three; do not build them.
@@ -1784,7 +1789,7 @@ Key design choices:
 
 ## ADR-042: Broadcast Content Delivery
 
-**Status:** Accepted. **Amended 2026-12-19 by ADR-071, a running context is its context's authority:** a node holds no key of a context and reads none of its data (`05-contexts.md` §5.16.1), so how a node projects a context's content is open (`00-open-questions.md`, "How a node projects a context's content"). Until it is settled, no node holds a broadcast key or opens a stored blob, `enable_broadcast_projection` is not in force (`18-addressability-and-deployment.md` §18.11), and no node decrypts a context's content (`10-infrastructure-and-self-hosting.md` §10.12.11, §10.17). Every passage below in which an `ApplicationNode` holds broadcast keys, decrypts broadcast content, or serves it over HTTP describes that held design and shipped code; do not build on it until the entry is settled.
+**Status:** Accepted. **Amended 2026-12-19 by ADR-071, a running context is its context's authority:** a node holds no key of a context and reads none of its data (`05-contexts.md` §5.16.1), so how a node projects a context's content is open (`00-open-questions.md`, "How a node projects a context's content"). Until it is settled, no node holds a broadcast key or opens a stored blob, `enable_broadcast_projection` is not in force (`18-addressability-and-deployment.md` §18.11), and no node decrypts a context's content (`10-infrastructure-and-self-hosting.md` §10.12.11, §10.17). Every passage below in which an `ApplicationNode` holds broadcast keys, decrypts broadcast content, or serves it over HTTP describes that held design and shipped code; do not build on it until the entry is settled. **Amendment (2026-12-19):** no Commit changes a context's `ProjectionPolicy` while `00-open-questions.md` "Governance actions for capability requirements, metadata visibility and projection policy" is open, so the policy this record calls governance-governed is fixed at genesis until then (`18-addressability-and-deployment.md` §18.11.2.1; `05-contexts.md` §5.12.3.5).
 
 ### Context
 
