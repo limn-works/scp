@@ -27,7 +27,7 @@ Build order: ADR-008 + ADR-011 (parallel, both depend on Phase 1) --> ADR-009 --
 
 ## ADR-008: Context Lifecycle State Machine
 
-**Status:** Accepted
+**Status:** Accepted. **Amended 2026-12-19 by ADR-071, a running context is its context's authority:** the lifecycle state machine and the coordinator this record calls the Context Manager (since ADR-049, a context's actor and its Supervisor) run in a context's running context in a node's context host, never in a member's SDK, which runs a member client (`05-contexts.md` §5.16.1, §5.16.2, §5.16.7). Item 7's TTL expiry closes a context by a TTL-close Commit that its context leaf authors; Until `00-open-questions.md` "Leaves of a Commit that a context leaf authors" is settled, no running context authors a TTL-close Commit (`05-contexts.md` §5.10, §5.16.3), so items 7 and 9 do not run.
 
 ### Context
 
@@ -172,9 +172,11 @@ Invalid transitions (must return error):
    - Assigns SCP sequence number (per-sender monotonic, spec section 9.8.5).
    - Encrypts with sender key (ADR-007), wraps in inner envelope (ADR-002), encrypts with MLS (ADR-001), wraps in outer envelope.
    - Sends via transport.
-   - Emits a `MessageSent` `ContextEvent`. Per-author application activity is a
-     local signal, not a canonical Merkle leaf, until ADR-051's causal-DAG
-     ordering — see the ADR-011 amendment, exclusion taxonomy §2.
+   - Emits a `MessageSent` `ContextEvent`. An application message is a local
+     signal, never a canonical Merkle leaf, and its order is its running
+     context's chain order (`09-security-model.md` §9.8.3; amended 2026-12-19
+     by ADR-071, replacing "until ADR-051's causal-DAG ordering") — see the
+     ADR-011 amendment, exclusion taxonomy §2.
 
 9. **`TTL timer management`**
    - On context creation with TTL: spawn a tokio timer task.
@@ -691,7 +693,7 @@ pub struct OutletSession {
 
 ## ADR-011: Verifiable Event Log (Merkle Tree)
 
-**Status:** Accepted. **Amended:** 2026-09-10 (the P-256 curve ruling).
+**Status:** Accepted. **Amended:** 2026-09-10 (the P-256 curve ruling); 2026-12-19 (ADR-071, a running context is its context's authority: the amendment's convergence requirement, exclusion taxonomy item 2, consequence emission, and `outlet_invocation_count`).
 
 **Amended 2026-09-10.** ADR-063, inception-derived self-certifying identity over a key-event log, left one operational role, and a verifier resolves an actor's key by replaying that actor's key-event log (`03-identity.md` §3.10.4, `09-security-model.md` §9.1 invariant 1).
 
@@ -705,7 +707,7 @@ The event log is the foundation for participation validation (spec Layer 2), par
 
 ### Decision
 
-Implement an append-only Merkle tree per context in `scp-core/event_log/`. The tree uses SHA-256 hashing following the Certificate Transparency (RFC 6962) structure: leaf nodes are SHA-256 hashes of events, and interior nodes are SHA-256 hashes of their children's concatenated hashes. The log supports four core operations: append, prove inclusion, prove absence, and verify. Consistency checkpoints (spec section 9.9.3) are computed at regular intervals and exchanged between members to detect relay equivocation.
+Implement an append-only Merkle tree per context in `scp-core/event_log/`. The tree uses SHA-256 hashing following the Certificate Transparency (RFC 6962) structure: leaf nodes are SHA-256 hashes of events, and interior nodes are SHA-256 hashes of their children's concatenated hashes. The log supports four core operations: append, prove inclusion, prove absence, and verify. Consistency checkpoints (spec section 9.9.3) are computed at regular intervals and exchanged between members to detect an operator's equivocation (amended 2026-12-19 by ADR-071, replacing "relay equivocation"; `09-security-model.md` §9.9.3).
 
 ### Rationale
 
@@ -806,10 +808,10 @@ pub enum EventType {
     MemberLeft,
     RoleAssigned,
     TokenRevoked,
-    MessageSent,                  // per-author application activity; convergent canonical leaf in the ADR-051 end state, local ContextEvent until then
+    MessageSent,                  // application activity; a local ContextEvent, never a log leaf (spec 09 §9.8.3; ADR-071)
     OutletRegistered,
     OutletUpdated,
-    OutletInvoked,                  // per-author application activity; see MessageSent (ADR-051 causal-DAG ordering)
+    OutletInvoked,                  // application activity; see MessageSent
     OutletVerified,
     OutletInterfaceEstablished,
     GovernanceAction,
@@ -957,10 +959,11 @@ pub enum EventType {
    > binding (§23.16.8) are the RFC 6962 `tree::root`, NOT the hash-chain head.
    >
    > **Convergence requirement (the §9.9.3 basis).** The canonical Merkle log is
-   > the substrate for relay-equivocation detection (§9.9.3): two honest members
-   > at the same log position MUST derive the same `tree::root` (equal event count
-   > for the totally-ordered commit prefix; equal causally-stable cut / frontier for
-   > DAG-ordered application leaves, per ADR-051 §5). The log therefore
+   > the substrate for the divergence resolution of §9.9.3: two honest members
+   > at one event count MUST derive the same `tree::root`. (Amended 2026-12-19 by
+   > ADR-071, replacing "relay-equivocation detection" and a second rule, an equal
+   > causally-stable cut for DAG-ordered application leaves per ADR-051 §5:
+   > ADR-071 superseded ADR-051, and no application event is a log leaf.) The log therefore
    > MUST contain **only convergent events** — those every honest member appends
    > identically and in the same order, i.e. the MLS-commit-ordered stream
    > (governance, membership, lifecycle, role, access, provenance,
@@ -990,19 +993,18 @@ pub enum EventType {
    >    reads them). The `scp-runtime` provider previously appended all three; the
    >    unification removes those append sites.
    >
-   > 2. **Per-author application activity (interim — canonical in the ADR-051 end
-   >    state).** `MessageSent`, `OutletInvoked`, and the payment receipts
+   > 2. **Per-author application activity (permanent; amended 2026-12-19 by
+   >    ADR-071).** `MessageSent`, `OutletInvoked`, and the payment receipts
    >    `PaymentReceived` / `PaymentCaptureFailed` (appended by the payee on
    >    `adapter.capture()`) are appended only by their author/payee, keyed by a
-   >    *per-author* sequence, with no global order: each member's log holds only
-   >    its own author's events, so honest members diverge at equal count. They are
-   >    therefore excluded from the canonical log now and surfaced as local
-   >    `ContextEvent`s. **ADR-051 (causal-DAG application-event ordering)** gives
-   >    them a convergent canonical order — each event references the
-   >    DAG heads its author had observed (validated: must-resolve + must-include-
-   >    frontier), and every member linearizes the same DAG identically — at which
-   >    point they re-enter the canonical log as convergent leaves. Until ADR-051
-   >    lands they are local. (The §25 KAT vectors already carry no `MessageSent` /
+   >    *per-author* sequence: each member's log would hold only its own author's
+   >    events, so honest members would diverge at equal count. They are excluded
+   >    from the canonical log and surfaced as local `ContextEvent`s, and their
+   >    order is their running context's chain order (`09-security-model.md`
+   >    §9.8.3, and §9.9.3 "Convergent-log requirement"). This item called the
+   >    exclusion interim and had ADR-051's causal DAG return these events to the
+   >    canonical log as convergent leaves; ADR-071 superseded ADR-051, and no
+   >    record returns them. (The §25 KAT vectors carry no `MessageSent` /
    >    `OutletInvoked` / `PaymentReceived` leaf, consistent with this.)
    >
    >    *Scope:* this covers the **intra-context, per-author** `OutletInvoked`
@@ -1021,11 +1023,10 @@ pub enum EventType {
    >    events — a receiver that processes the resulting commit holds no record of
    >    the sender's transport retries — so a committer appends them while
    >    receivers append nothing, and the two diverge at equal `event_count`: the
-   >    exact §9.9.3 false-positive equivocation this exclusion removes. Unlike the
-   >    category-2 per-author application activity, these have **no convergent order
-   >    even under ADR-051** (a transport-send outcome is not a causal-DAG
-   >    application event; it has no cross-member referent to linearize), so they
-   >    are excluded **permanently**, not interim. They remain in the closed
+   >    exact §9.9.3 false-positive equivocation this exclusion removes. A
+   >    transport-send outcome has no cross-member referent at all, so they are
+   >    excluded **permanently**. (Amended 2026-12-19 by ADR-071, replacing a
+   >    comparison with ADR-051's causal DAG.) They remain in the closed
    >    `EventType` set but are NEVER passed to
    >    `append_context_event`; the three retry-sweep lifecycle states
    >    (`CommitBroadcastSucceeded` / `CommitBroadcastPending` /
@@ -1034,32 +1035,33 @@ pub enum EventType {
    >    is not surfaced at all — a successful send is the unremarkable default). No
    >    durable consumer (checkpoint, export, or proof) reads them.
    >
-   > **Consequence emission (auto-derived, never consensus).** The `Consequence*`
-   > variants remain in the taxonomy, but a consequence leaf is emitted by
-   > **deterministic auto-derivation from the convergent log**: every honest
-   > member, processing the same convergent event, evaluates the same rules over
-   > the same convergent state and appends the identical consequence leaf at the
-   > identical position — no per-receiver evaluation, no local receive-buffer or
-   > estimated-timestamp input, no proposer or vote. This preserves §7.3.7's
-   > "automatic, not governance-discretion" property *and* §9.9.3 convergence. By
-   > the convergence rule above, convergent-triggered rules (governance
-   > warning-counts, role / lifecycle) are durable and convergent now;
-   > **velocity / rate-triggered rules are NOT convergent records.** A *rate*
-   > (count ÷ time) would need a convergent clock, which the protocol neither has
-   > (no operator / transport-independent / offline ⇒ no trustless wall clock) nor
-   > needs. Rate-limiting is **local flow control** — each member throttles its own
-   > intake on its own clock (the live spam defense, §23.16.8) — not a recorded
-   > consequence. A durable **suspension** is a **governance consequence** (ADR-031)
-   > whose commit *is* both its execution and its record: there is no split between
-   > executing a consequence and recording it (that split was a phantom — flow
-   > control isn't a record, and a suspension's execution and record are one commit).
-   > A member observing sustained local throttling auto-proposes the suspension; it
-   > commits per the context's *declared* governance model (mechanical, not an ad-hoc
-   > vote — §7.3.7's "automatic, not governance-discretion" preserved). See ADR-051 §6.
+   > **Consequence emission (amended 2026-12-19 by ADR-071).** The `Consequence*`
+   > variants remain in the taxonomy. A context's running context evaluates every
+   > consequence rule and every periodic consequence of its context
+   > (`05-contexts.md` §5.16.2 item 5; `07-trust-validation-and-capabilities.md`
+   > §7.3.7, "Where consequences run"). A consequence whose trigger reads only
+   > governance state executes as a Commit that its context leaf authors, which
+   > every member checks under `05-contexts.md` §5.16.7 check 5; no member
+   > derives, proposes or appends a consequence of its own. What `actor_did`,
+   > `signing_key_id` and signature the leaves of such a Commit carry is open
+   > (`00-open-questions.md`, "Leaves of a Commit that a context leaf authors"),
+   > and until it is settled no member accepts a Commit that a context leaf
+   > authors and that carries a leaf (`07-trust-validation-and-capabilities.md`
+   > §7.3.1.1 step 5). A rate trigger reads a measurement that no member holds:
+   > how a member verifies a rate-triggered consequence is open
+   > (`00-open-questions.md`, "Rate-triggered consequences"), and until it is
+   > settled no running context executes one and a declared rate rule has no
+   > effect. This paragraph had every honest member derive and append the
+   > identical consequence leaf, every member throttle its own intake as local
+   > flow control, and a member that observed sustained throttling propose the
+   > suspension (ADR-051 §6). ADR-071 withdrew all three; do not build them.
    >
-   > **Other derived per-author facts.** `outlet_invocation_count` (§7.3.2) is a
-   > convergent *count* over the causal DAG (ADR-051) — no clock; interim-local
-   > (`anchored=false`) until that DAG lands. Economic `SenderVelocity` /
+   > **Other derived per-author facts.** `outlet_invocation_count` (§7.3.2) is
+   > derived from local `ContextEvent`s, not the Merkle log, so
+   > `outlet_invocation_count_anchored` is `false`
+   > (`07-trust-validation-and-capabilities.md` §7.3.2; amended 2026-12-19 by
+   > ADR-071, replacing a count over ADR-051's causal DAG that was to become
+   > anchored). Economic `SenderVelocity` /
    > `ContextMessageRate` pricing (§19.7) is enforced at `authorize()` by the payer's
    > own SDK against a local spending ledger — local and self-metered, no convergent
    > clock. Neither needs (nor gets) a convergent velocity clock.
@@ -1209,7 +1211,7 @@ pub struct ConsistencyCheckpoint {
 
 ## ADR-012: Multi-Transport Routing
 
-**Status:** Accepted
+**Status:** Accepted. **Amended 2026-12-19 by ADR-071, a running context is its context's authority:** a context's traffic travels over one context link between a member client and its running context (`05-contexts.md` §5.16.7, "Context link"), which a node carries as ciphertext (`10-infrastructure-and-self-hosting.md` §10.4), and a context has one running context on one host node, so it has no node set (`10-infrastructure-and-self-hosting.md` §10.13.3 item 2). The per-context relay set assignment, relay set partitioning, multi-relay publishing (3+ relays per context) and per-relay reliability scoring that this record decides for a context's traffic are withdrawn; do not build them. ADR-012 still governs what merged spec 10 carries for the transport layer: the transport abstraction that bindings implement, the encrypted envelope format, the native node protocol and the reference node (§10.5, "What SCP specifies for transport"); transport adapter conformance and TLS on node connections (§10.5); the adapter tiers (§10.5.1); the transport profiles (§10.13.1); connection pooling, with `TransportManager` keeping at most one connection per node URL and processes sharing a pool keyed by `(node_url, transport_type)` (§10.13.2); and the connection budget (§10.13.3). No merged spec governs these, and this record does not decide them: which node frame carries a context link's frames (§10.4.1 lists no such frame), whether `TransportManager` carries context links, and how §10.13.1's "Min nodes" column and its suppression trade-off paragraph, which still count nodes per context, apply now that a context has one host node.
 
 **Amended 2026-09-10.** ADR-063, inception-derived self-certifying identity over a key-event log, moved transport metadata into a separately signed service record (`03-identity.md` §3.10.13).
 
@@ -1450,7 +1452,7 @@ Implement a complete addressability and deployment layer as specified in §18:
 
 > **Note:** ADR-035 is numbered non-sequentially (same pattern as ADR-032). Both features are `ApplicationNode`-scope extensions that depend on Phase 2 ADRs and live in the `scp-node` crate. They are application-layer conveniences, not protocol changes.
 
-**Status:** Accepted
+**Status:** Accepted. **Amended 2026-12-19 by ADR-071, a running context is its context's authority:** a node holds no key of a context and reads none of its data (`05-contexts.md` §5.16.1), so how a node projects a context's content is open (`00-open-questions.md`, "How a node projects a context's content"). Until it is settled, no node holds a broadcast key or opens a stored blob, `enable_broadcast_projection` is not in force (`18-addressability-and-deployment.md` §18.11), and no node decrypts a context's content (`10-infrastructure-and-self-hosting.md` §10.12.11, §10.17). Every passage below in which an `ApplicationNode` holds broadcast keys, decrypts broadcast content, or serves it over HTTP describes that held design and shipped code; do not build on it until the entry is settled. The local HTTP control API of §1 is not affected.
 
 **Amended 2026-09-10.** ADR-063, inception-derived self-certifying identity over a key-event log, replaced the record this endpoint returns, and `03-identity.md` §3.10.13 defines the service record it returns instead.
 
@@ -1782,7 +1784,7 @@ Key design choices:
 
 ## ADR-042: Broadcast Content Delivery
 
-**Status:** Accepted
+**Status:** Accepted. **Amended 2026-12-19 by ADR-071, a running context is its context's authority:** a node holds no key of a context and reads none of its data (`05-contexts.md` §5.16.1), so how a node projects a context's content is open (`00-open-questions.md`, "How a node projects a context's content"). Until it is settled, no node holds a broadcast key or opens a stored blob, `enable_broadcast_projection` is not in force (`18-addressability-and-deployment.md` §18.11), and no node decrypts a context's content (`10-infrastructure-and-self-hosting.md` §10.12.11, §10.17). Every passage below in which an `ApplicationNode` holds broadcast keys, decrypts broadcast content, or serves it over HTTP describes that held design and shipped code; do not build on it until the entry is settled.
 
 ### Context
 
@@ -1946,7 +1948,7 @@ The two guarantees the typestate markers previously enforced collapse into **req
 3. **`NodeConfig`** replaces `ApplicationNodeBuilder`: required fields `reach: Reach`, `identity: IdentitySource`, and a required storage slot (no whole-struct `Default`); enum fields `tls`, `dht`; defaulted optionals for the remainder. The Rust-core `NodeConfig` stays generic over the storage type `S` (the `<K, D, S>` generics survive, carried by the config and its selectors) and carries the injected provider as a typed core slot — it does **not** carry the FFI `StorageConfig` enum (scp-core does not depend on scp-ffi). Each FFI bridge mirrors `NodeConfig` as its own per-bridge config, lowering the storage slot to that bridge's `StorageConfig` enum. Entry: `Node::start(NodeConfig)` (production, `where S: EncryptedStorage`) and `Node::start_for_testing(NodeConfig)` (feature-gated, any `Storage`). The `Dom`/`Id` typestate markers are deleted.
 4. **`RelayConfig`** replaces `supports_bridge: bool` with a `BridgeRole` enum (`Default = Disabled`, the fail-safe). `BridgeRole::Enabled` is **payload-free**: brokering authenticates each `BRIDGE_REGISTER` by a P-256 signature over the identifier-to-routing-id mapping (SCP-247, §10.12.4), so enabling the broker role needs no shared secret. The relay's `bridge_secret: Option<[u8;32]>` is a **separate, orthogonal** field — the internal-relay WebSocket connection-admission secret (`Authorization: Bearer`), set independently of the broker role (a Node sets `bridge_secret` on a relay that brokers nothing) — and is therefore **not** folded into `BridgeRole` and not part of the construction-pattern surface. `BridgeRole::default() == Disabled` makes the bridge field fail-safe, so it does not fire M4; `RelayConfig`'s `relay_url` does, because the relay's public URL fixes its reserved push routing ID (§10.7.1 step 2) and has no safe default, so `RelayConfig` has no whole-struct `Default` and is built with `RelayConfig::defaults(relay_url)`. Entry: `Relay::start(RelayConfig, storage)` (the SDK-facing entry, which wraps the internal low-level `RelayServer::new(config, storage)` — `RelayServer::new` is not the public pattern surface; see the entry-verb rule in construction.md).
 5. **`HostSiteConfig`** folds `HostSiteOptions`: `reach: Reach` (required), `tls: TlsMode` (the same enum as `NodeConfig.tls`; folds the `plaintext` bool), `dht: DhtMode`, plus deployment fields. The host config takes the name `HostSiteConfig`, **not** the bare `SiteConfig`, because `crates/scp-node/src/projection.rs` already exports an FFI-surfaced `SiteConfig` (virtual-host deploy limits) that the three bridges and the SDK capability matrix track — renaming it is an out-of-scope bridge-parity hazard, so the construction host config takes the distinct name (a compiler-level constraint, the one legitimate naming deviation). `host_site` (today `host_site(opts: HostSiteOptions)`) remains the fail-safe sugar tier, constructing a full `HostSiteConfig` and delegating. `Reach` is a new enum (built in P1) that folds the existing `PublicSurface`, `ReachabilityTier`, and `skip_nat`/`no_domain` machinery in `crates/scp-node/src`; `DhtMode` (currently in `crates/scp-node/src/self_host.rs`) is promoted to a shared location so Node and Site share one definition.
-6. **`ContextConfig { creation: ContextCreation }`** with `<manager>.create(ContextConfig)` replaces the Rust `create_context().template().build()` builder, where `ContextCreation = Template { template, peer } | Explicit { ceiling, roles, governance, memory_scope }`. This eliminates the `sdk-common.md` Rust/options-object divergence — all five languages now use the same options-object shape. **Receiver:** the verb is `create`, but unlike `Identity::create` (a manager-free top-level constructor) a context is created **within an existing manager runtime** — the Rust-core `Supervisor` (which absorbed the former `ContextManager`, ADR-049) that owns the MLS group creation, actor spawn, and event-log init a context create performs, and that the FFI bridges already drive via `create_context`. The entry is therefore the verb-`create` method on the live manager (`<manager>.create(ContextConfig)`), surfaced by the language SDKs as a method on their SDK handle (`sdk.create_context` / `sdk.createContext`); see the Context receiver carve-out in construction.md. **Bilateral peer:** `Template`'s optional `peer` is for the invitation step; invitation/Welcome-delivery is a higher SDK layer, so until it is wired the core `create` entry rejects a supplied `peer` with a loud typed `ContextCreationError::BilateralPeerNotSupported` rather than silently dropping it (AGENTS.md "no silent" tenet). `peer: None` is the supported form at this layer.
+6. **`ContextConfig { creation: ContextCreation }`** with `<manager>.create(ContextConfig)` replaces the Rust `create_context().template().build()` builder, where `ContextCreation = Template { template, peer } | Explicit { ceiling, roles, governance, memory_scope }`. This eliminates the `sdk-common.md` Rust/options-object divergence — all five languages now use the same options-object shape. **Receiver:** the verb is `create`, but unlike `Identity::create` (a manager-free top-level constructor) a context is created **within an existing manager runtime** — the Rust-core `Supervisor` (which absorbed the former `ContextManager`, ADR-049) that owns the MLS group creation, actor spawn, and event-log init a context create performs, and that the FFI bridges already drive via `create_context`. The entry is therefore the verb-`create` method on the live manager (`<manager>.create(ContextConfig)`), surfaced by the language SDKs as a method on their SDK handle (`sdk.create_context` / `sdk.createContext`); see the Context receiver carve-out in construction.md. **Bilateral peer:** `Template`'s optional `peer` is for the invitation step; invitation/Welcome-delivery is a higher SDK layer, so until it is wired the core `create` entry rejects a supplied `peer` with a loud typed `ContextCreationError::BilateralPeerNotSupported` rather than silently dropping it (AGENTS.md "no silent" tenet). `peer: None` is the supported form at this layer. **Amended 2026-12-19 by ADR-071, a running context is its context's authority.** Creating a context is starting its running context in `Found` mode in a node on a computer, after its operators sign its genesis record; that running context founds the MLS group with its own context leaf (`05-contexts.md` §5.16.2 "Start", §5.16.3, §5.16.6). The manager that owns group creation, actor spawn and event-log init is therefore the Supervisor of a node's context host, never a member's SDK instance, and a phone or browser SDK handle creates no MLS group (`05-contexts.md` §5.16.1). The flat-config pattern and M1 to M5 still govern that entry. `ContextCreation` carries no operators, no `operator_threshold` and no `leaf_operator`, while every operator signs a context's genesis record before its running context starts, every operator's host assignment is checked at start, and `epoch_retention` is a required genesis parameter (`05-contexts.md` §5.16.2 "Start", §5.16.6). Decision 6's config therefore gains the operator set as a required field, and a multi-operator genesis is a separate signing step before `Found`. ADR-071 does not decide that API's shape, its type or its verb; it is open (`00-open-questions.md`, "Creation API for a multi-operator genesis"), and until it is settled no `create_context` call founds a context whose genesis record names more than one operator, because the exchange that gathers their signatures is undefined (`05-contexts.md` §5.12.3, §5.16.6). Whether that entry spawns a running runtime, and so takes `start` under the entry-verb rule above, is part of the open question.
 7. **`IdentityConfig { custody, next_set_custody, persistence, profile }`** with `Identity::create(IdentityConfig, SignerPlan)`; every field is required. `persistence: S` is bound to `EncryptedStorage` on the production `Identity::create` path exactly as `Node::start` binds its storage, so identity key material persists only to an encrypted store. A Node's persisted identity is the same model sourced differently: it reuses the Node's own `NodeConfig.storage` slot rather than a separate identity slot. *(Amended 2026-10-25: the original decision named `IdentityConfig { method, custody, persistence }` with `persistence: None` as an ephemeral fail-safe default; the amendment above states why each field changed.)*
 8. **Five-language equivalence:** each config object and its enums map identically across Rust, Python, TypeScript, Swift, and Kotlin, per the canonical five-language equivalence table in `.docs/standards/construction.md` (the existing per-bridge `StorageConfig` mirror is the worked precedent). The Rust-core-only `Custom(concrete)` advanced-injection variant and its FFI-named/`parse_custody` asymmetry are likewise stated canonically in construction.md (§Five-language equivalence) — a Rust trait object cannot cross the FFI boundary, so the bridge mirror enums omit it. This Rust-core-only/FFI-named split is correct, not a coverage gap.
 9. **Enforcement (additive):** a structural check (`scripts/check-construction-pattern.py`) bans `*Builder` types and typestate markers in construction modules and bans bools where M1 requires enums; the `EncryptedStorage` structural test proves the unencrypted-storage path is unreachable from the production identity-persisting constructors (`Node::start` and `Identity::create`). Three clauses are **not** mechanically checkable and are enforced by human review: (a) whether a surviving `bool` is "genuinely binary state with no behavioral fork" (the M1 carve-out), (b) whether a named `Template` resolves only to fail-safe parameters (a property of template data, not config shape — M2 Context), and (c) whether each entry point's M2 default *direction* points at the fail-safe value (per entry point: Node/Site DHT no-publish, Relay `BridgeRole::Disabled`; Identity has no defaulted security-critical field since the 2026-10-25 amendment) — the check sees a default exists but cannot judge whether it is the safe one. The structural check guards config *shape*; these three are out of its reach by construction.
@@ -1964,18 +1966,20 @@ The two guarantees the typestate markers previously enforced collapse into **req
 
 > **Note:** ADR-053 is numbered sequentially after ADR-052 but, like ADR-032/035/042/052, lives in the Phase 2 document by *subject*, not by number: it governs `scp-node` (Phase 2, Context + Transport) and the self-host binary the SHB PRD ships. Its scope is cross-cutting — it constrains every construction site where a participant is created relative to a node.
 
-**Status:** Accepted
+**Status:** Accepted. **Amended:** 2026-12-19 (ADR-071, a running context is its context's authority).
+
+**Amended 2026-12-19 by ADR-071.** A node is a host of running contexts and a public-record store (§10.4), an identity service, and an HTTP projection surface, and it never participates in a context as itself (`10-infrastructure-and-self-hosting.md` §10.17). The one participant engine is a member client (`05-contexts.md` §5.16.7): a participant's member client reaches each context over a context link, and a context runs only as its running context in a node's context host, never as a `Supervisor` or `ContextManager` that a participant runs. In the BUNDLED shape the co-located participant's member client reaches each context its node hosts over a context link, as a remote member does, and reads no hosted context's state directly; it reaches no context over the node's loopback relay. Wherever the rationale and rejected alternatives below name the `Supervisor` as the participant engine, they are read as the member client. The real-resolver requirement and the two deployment shapes stand.
 
 ### Context
 
-A `scp-node` (`crates/scp-node`) is pure infrastructure: a relay (store-and-forward of opaque encrypted blobs, §10.4), an identity service (identity resolution and key-event-log publication), and an HTTP projection surface (§10.12.11). The specs already imply that a node never *participates* in a context as itself:
+A `scp-node` (`crates/scp-node`) is pure infrastructure: a host of running contexts and a public-record store (§10.4; amended 2026-12-19 by ADR-071, replacing "a relay (store-and-forward of opaque encrypted blobs)"), an identity service (identity resolution and key-event-log publication), and an HTTP projection surface (§10.12.11). The specs already imply that a node never *participates* in a context as itself:
 
-- **§10.2 (Device-as-Node):** the device *is* a node, but the protocol's guarantee is "no server *owns* you" — identity and context state live with the identity, not the node.
-- **§10.4 (Relay Architecture):** relays are protocol-unaware — they "store and forward encrypted blobs," and "cannot read content, inspect membership, or understand context semantics."
+- **§10.2 (Devices and Self-Hosted Nodes):** a computer the user owns can run a node that hosts contexts, and the protocol's guarantee is "no server *owns* you" — identity lives with the identity, and each context's state lives in its running context under its operators, not with the node (amended 2026-12-19 by ADR-071, replacing the section name "Device-as-Node" and "the device *is* a node").
+- **§10.4 (Node Architecture):** nodes are protocol-unaware for content — a node "stores encrypted blobs and carries context links without interpreting them," and nodes "cannot read content, inspect membership, or understand context semantics" (amended 2026-12-19 by ADR-071, replacing the section name "Relay Architecture").
 - **§10.5 (SDK Transport Architecture):** "The SCP SDK owns all protocol logic — contexts, agents, trust, capabilities, governance." Transport (the node's job) "is not the product."
 - **§10.12.6 (Transport Security):** the relay authenticates nothing at the transport level; MLS is the confidentiality boundary; the relay is a dumb pipe by construction.
 
-All *participation* — joining a context, creating an MLS group, publishing `BroadcastContent`, signing governance votes — is performed by an **SDK participant client** (a `Supervisor`/`ContextManager`, ADR-049) **bound to an identity**, which brings its own custody and runs the full protocol pipeline. There is exactly **one participant engine** in the codebase (the `Supervisor`); a node is never a second, special kind of participant.
+All *participation* — joining a context, creating an MLS group, publishing `BroadcastContent`, signing governance votes — is performed by an **SDK participant client** (a member client, `05-contexts.md` §5.16.7; amended 2026-12-19 by ADR-071, replacing "a `Supervisor`/`ContextManager`, ADR-049") **bound to an identity**, which brings its own custody and runs the full protocol pipeline. There is exactly **one participant engine** in the codebase (the member client); a node is never a second, special kind of participant.
 
 "Self-host website publishing" (the SHB PRD) reads at first glance like "the node participates." It is not. It is a **co-located SDK participant client running inside the node process**, sharing the node's custody, publishing the site as `BroadcastContent` over the node's own loopback relay (§10.12.11, ADR-042). The participant and the node are distinct roles that happen to share a process.
 
@@ -1983,13 +1987,13 @@ The current implementation **violates** this boundary. `crates/scp-node/src/self
 
 ### Decision
 
-**A node is pure infrastructure and NEVER participates in a context as itself.** A node is: a relay (§10.4), an identity service, and an HTTP projection surface (§10.12.11). It holds custody and resolves identifiers, but it does not join contexts, create MLS groups, or sign protocol messages in its own right.
+**A node is pure infrastructure and NEVER participates in a context as itself.** A node is: a host of running contexts and a public-record store (§10.4), an identity service, and an HTTP projection surface (§10.12.11). It holds custody and resolves identifiers, but it does not join contexts, create MLS groups, or sign protocol messages in its own right.
 
-**All participation is performed by an SDK participant client (a `Supervisor`/`ContextManager`) bound to an identity.** There is one participant engine. A participant brings custody, an identity, and the full protocol pipeline — including the **real, log-derived `KeyResolver`** that extracts a voter's signing key from their resolved key state, keyed by the requested `SigningKeyId` (`03-identity.md` §3.10.4). A participant constructed with a `|_, _| None` resolver is incomplete by the completeness baseline (AGENTS.md) and is forbidden.
+**All participation is performed by an SDK participant client (a member client, `05-contexts.md` §5.16.7) bound to an identity.** There is one participant engine. A participant brings custody, an identity, and the full protocol pipeline — including the **real, log-derived `KeyResolver`** that extracts a voter's signing key from their resolved key state, keyed by the requested `SigningKeyId` (`03-identity.md` §3.10.4). A participant constructed with a `|_, _| None` resolver is incomplete by the completeness baseline (AGENTS.md) and is forbidden.
 
 There are **two deployment shapes** for a participant relative to a node:
 
-- **BUNDLED (co-located).** The participant client runs **inside the node process**. Custody/keys never cross a process boundary; it is a single binary. The participant reaches the node's relay over the in-process loopback socket (`ws://127.0.0.1:<relay_port>/scp/v1`, `RelayUrlSource::DhtResolved`), authenticating with the node's bridge bearer token. **This is the self-host website binary** (`scp-node --self-host`): the co-located `Supervisor` in `self_host.rs` publishes `BroadcastContent`; the node projects it over HTTP. The participant is not the node — it is a participant that the node hosts.
+- **BUNDLED (co-located).** The participant client runs **inside the node process**. Custody/keys never cross a process boundary; it is a single binary. The participant's member client reaches each context the node hosts over a context link, as a remote member does, and reads no hosted context's state directly (`10-infrastructure-and-self-hosting.md` §10.17; amended 2026-12-19 by ADR-071, replacing a co-located `Supervisor` that reached the node's relay over the in-process loopback socket). **This is the self-host website binary** (`scp-node --self-host`): the co-located participant publishes `BroadcastContent`; the node projects it over HTTP. The participant is not the node — it is a participant that the node hosts.
 
 - **EXTERNAL (separate process).** The participant client runs in **its own process**, connecting to a node's relay over the socket — loopback when same-box, `wss://` when off-host (§10.12.5/§10.12.6 transport rules apply). It **brings its own custody**. Its access to context content is enforced **cryptographically** (MLS group membership + UCAN capabilities — encryption-as-access-control), exactly as for any participant; the relay remains a protocol-unaware dumb pipe. External participants reach `/scp/v1` over the node's existing TLS-terminated **Full** public surface — there is no dedicated listener mode, admission token, or pre-shared secret. Relays are anonymous, DHT-auto-discovered dumb pipes that participants do not hand-pick, so reachability is governed entirely by the public-surface selection (§10.12.11), the bind address, and the TLS mode (§10.12.6), exactly as for any client of the relay. Abuse prevention for an open `wss://` relay (a spam/DoS/storage-abuse vector) is the relay's **existing** rate limiting and abuse controls (§10.4) together with relay economics (§19.8), which satisfy §10.4's "rate limiting and abuse prevention" requirement without an allowlist that is at odds with the anonymous-relay model.
 
@@ -2012,7 +2016,7 @@ The relay's `/scp/v1` route is served on the node's existing TLS-terminated **Fu
 ### Dependencies
 
 - **Spec §10.17 (Node vs. Participant):** the normative prose this ADR enacts. (Cross-references: §10.2, §10.4, §10.5, §10.12.6, §10.12.11.)
-- **ADR-049 (actor-per-context / `Supervisor`):** the one participant engine. The co-located and external clients are both `Supervisor` instances.
+- **ADR-049 (actor-per-context / `Supervisor`):** *Amended 2026-12-19 by ADR-071:* the actor and its Supervisor run a context only as its running context in a node's context host; the co-located and external participants are both member clients (`05-contexts.md` §5.16.7).
 - **ADR-042 (Broadcast Content Delivery):** the publish path the BUNDLED participant drives.
 - **ADR-052 (Unified Construction Pattern):** the participant and node are both constructed via flat config; a node config never carries "participate as self" — participation is always a separate `Supervisor` construction.
 
