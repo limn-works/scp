@@ -134,7 +134,10 @@ The **protocol boundary** encompasses everything that touches the network — co
      - Child is a full context (messages, outlets, roles)
      - Child ceiling ≤ intersection of parent ceilings
      - Members from different parents interact as peers
-     - Lifecycle coupled to parents (no orphans)
+     - Lifecycle coupled to parents (no orphans once the open question
+       "Changes a parent forces on a child context" is settled; until then
+       an orphaned child ends by its own TTL, bounded by its parents' TTLs,
+       or by its own CloseContext; 05-contexts.md §5.13.5)
 
   Both are controlled crossings, not breaches of isolation.
   Agent isolation remains absolute: no agent instance spans contexts.

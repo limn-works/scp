@@ -1932,6 +1932,8 @@ ParentGovernanceConfig {
 
 A child's running context would make the `.evict_unique_members` and `.cascade_close` outcomes by a Commit its context leaf authors, which no member of the child can check without the parent's state. Until `00-open-questions.md` "Changes a parent forces on a child context" is settled, no running context makes either, and context creation rejects a parent link whose `on_sever` is other than `.preserve_membership`.
 
+The four powers above the `on_sever` field fall under the same entry: a parent's close of the child (`can_close_child`), its eviction of members (`can_evict_members`) and its ceiling restriction (`can_restrict_ceiling`) would each be a Commit the child's context leaf authors on the parent's state, and `requires_approval_for` would make a child Commit wait on a parent's approval that no member of the child holds. Until that entry is settled, no running context exercises any of the four, and context creation rejects a parent link whose `can_close_child`, `can_evict_members` or `can_restrict_ceiling` is true, or whose `requires_approval_for` is non-empty.
+
 **Both parents agree on EACH OTHER'S configuration at creation time.** This is mutual consent — A sees what governance authority B will have over the child, and vice versa. The configuration is visible in the child's metadata (§5.7) so members can evaluate the governance structure before joining.
 
 **Examples of common configurations:**
@@ -1974,16 +1976,16 @@ Parent A config: { can_close: true, can_evict: true, can_restrict: true,
 // Full parental authority. The child is a room within A.
 ```
 
-Until that entry is settled, context creation rejects each example above that declares `.evict_unique_members` or `.cascade_close`.
+Until that entry is settled, context creation rejects each example above that declares `.evict_unique_members` or `.cascade_close`, a power flag that is true, or a non-empty `requires_approval_for`.
 
 **The parent governance configuration is immutable after creation.** Changing it would require creating a new child with different configuration. This prevents governance bait-and-switch — members join the child knowing exactly what authority each parent has, and that doesn't change.
 
 ### 5.13.5 Lifecycle Coupling
 
-**Children cannot outlive all parents. No orphans.**
+**Children cannot outlive all parents. No orphans, once `00-open-questions.md` "Changes a parent forces on a child context" is settled.**
 
 - When a parent context closes (manually or via TTL expiry), the parent-child relationship severs. The `on_sever` action configured for that parent executes. A child's running context would make the `.evict_unique_members` and `.cascade_close` outcomes by a Commit its context leaf authors, which no member of the child can check without the parent's state. Until `00-open-questions.md` "Changes a parent forces on a child context" is settled, no running context makes either, and context creation rejects a parent link whose `on_sever` is other than `.preserve_membership` (§5.13.4).
-- If the last parent closes, the child closes regardless of `on_sever` configuration. A child with no parents has no trust anchors and no structural governance authority. It closes. Even `.preserve_membership` cannot prevent this — the option preserves membership through individual parent severances, not through the loss of all parents.
+- If the last parent closes, the child closes regardless of `on_sever` configuration. A child with no parents has no trust anchors and no structural governance authority. It closes. Even `.preserve_membership` cannot prevent this — the option preserves membership through individual parent severances, not through the loss of all parents. That close would be a Commit the child's context leaf authors on a parent's state, which no member of the child holds. Until `00-open-questions.md` "Changes a parent forces on a child context" is settled, a child whose last parent closes stays open, under its own governance, until its own TTL or a `CloseContext` of its own, and no Commit derives `ClosedByOrphan` or `ChildClosed` with reason `.orphaned`. TTL inheritance (below) bounds that gap: a child of a parent with a TTL closes by its own TTL no later than that parent's deadline. A child whose parents have no TTL closes only by its members' `CloseContext`.
 - Children can close independently without affecting any parent. A child closing is logged in every parent's event log.
 
 **TTL inheritance.** A child's TTL cannot exceed the minimum TTL of its parents (among parents that have TTLs). If parent A has TTL = 1 hour and parent B has no TTL, the child's TTL is bounded by 1 hour. If neither parent has a TTL, the child's TTL is unconstrained.
@@ -2537,7 +2539,7 @@ A running context founds its context's MLS group with a leaf of its own, its con
   - an Update of its own leaf alone, on an event "Replacement" names, never directly after another such Update unless a move or host-change record lies between them (§5.13.3, "Context update run");
   - a re-seat Commit on a recovered identity's signed request (§5.16.7, "Re-seat").
 
-  A running context delivers each Welcome as an invitation (§5.12.3.3). Four kinds are held, and every member rejects each: an operator change's executing Commit (§5.16.4; `00-open-questions.md` "Operator-change action"); a migration's tombstoning (§5.11A.5; "Governed changes that take effect when a clock period ends"); a response to member equivocation (`09-security-model.md` §9.9.3; "Response to member equivocation"); and a change a parent forces on a child (§5.13.1, §5.13.4; "Changes a parent forces on a child context").
+  A running context delivers each Welcome as an invitation (§5.12.3.3). Four kinds are held, and every member rejects each: an operator change's executing Commit (§5.16.4; `00-open-questions.md` "Operator-change action"); a migration's tombstoning (§5.11A.5; "Governed changes that take effect when a clock period ends"); a response to member equivocation (`09-security-model.md` §9.9.3; "Response to member equivocation"); and a change a parent forces on a child, which includes each of the four `ParentGovernanceConfig` powers and the close of a child whose last parent closed (§5.13.1, §5.13.4, §5.13.5; "Changes a parent forces on a child context").
 
   It also authors context records that its running context appends to its chain, a saga's phase records among them. A context record (kind 0x11) is `BE8(record_type) ‖ body`:
   - 0x01 start: `BE32(m) ‖ m × assignment`, one assignment per operator, ascending by operator;
