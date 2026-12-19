@@ -550,9 +550,15 @@ jobs:
 
       # Fails when the library loads a libcrypto or libssl, or leaves an OpenSSL symbol
       # for the loading machine to supply, and prints its dependency list either way.
+      # The static archives hold LLVM bitcode from rustc's LLVM, which Xcode's older
+      # LLVM rejects, so `NM` names the llvm-nm of the pinned Rust toolchain's
+      # `llvm-tools` component, the same LLVM that wrote them.
       - name: Check the XCFramework libraries carry no dynamic OpenSSL
         shell: bash
         run: |
+          rustup component add llvm-tools
+          NM="$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-nm"
+          export NM
           bash scripts/assert-no-dynamic-libcrypto.sh \
             target/aarch64-apple-darwin/release/libscp_ffi_uniffi.dylib \
             target/universal-macos/release/libscp_ffi_uniffi.a \
