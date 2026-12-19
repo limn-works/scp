@@ -9,8 +9,11 @@ Minimal standalone SCP relay server using `scp-transport`'s `RelayServer`. Accep
 
 ## Build and Run
 
+The scaffold commits no `Cargo.lock`, so copy the repository's lockfile in first; the build then uses the dependency versions the workspace pins, as CI does. A copy outside the repository resolves its own dependency versions.
+
 ```bash
 cd scaffolds/relay
+cp ../../Cargo.lock .
 SCP_RELAY_URL=ws://127.0.0.1:9000/scp/v1 cargo run
 ```
 

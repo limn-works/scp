@@ -385,49 +385,75 @@ global Mainline DHT, a location disclosure, even under `SCP_NODE_DOMAIN=localhos
 
 ### Programmatic usage (Rust SDK)
 
+`Node::start` takes one flat `NodeConfig`. `NodeConfig::defaults` fills every optional
+field, and a struct update sets the ones a deployment changes. The production wiring
+below is the one `templates/personal-relay/src/main.rs` runs:
+
 ```rust
 use std::sync::Arc;
-use scp_node::ApplicationNodeBuilder;
-use scp_platform::testing::{InMemoryKeyCustody, InMemoryStorage};
 
-let custody = Arc::new(InMemoryKeyCustody::new());
-let did_method = Arc::new(InMemoryDidDht::new());
+use scp_identity::{DidCache, SequenceStore};
+use scp_node::self_host::{
+    build_production_did_method, open_sqlite, resolve_storage_key, validate_storage_path,
+    StorageSequenceStore,
+};
+use scp_node::{DhtMode, IdentitySource, Node, NodeConfig, Reach, TlsMode};
+use scp_platform::sqlite::SqliteKeyCustody;
+use scp_transport::native::storage::BlobStorageBackend;
 
-let node = ApplicationNodeBuilder::new()
-    .storage(InMemoryStorage::new())
-    .domain("localhost")
-    .generate_identity_with(custody, did_method)
-    .bind_addr("127.0.0.1:0".parse().unwrap())
-    .http_bind_addr("0.0.0.0:9000".parse().unwrap())
-    .build()
-    .await?;
+let dir = std::path::Path::new("/var/lib/scp-node");
+validate_storage_path(dir).await?;
+let key = resolve_storage_key(dir).await?; // SCP_STORAGE_KEY, else {dir}/.key
+let storage = Arc::new(open_sqlite(dir, &key).await?);
+let custody = Arc::new(SqliteKeyCustody::new(open_sqlite(&dir.join("custody"), &key).await?).await?);
+let sequences: Arc<dyn SequenceStore> = Arc::new(StorageSequenceStore::new(Arc::clone(&storage)));
+let did_method = build_production_did_method(Arc::clone(&custody), Arc::new(DidCache::new()), sequences, &[])?;
+
+let node = Node::start(NodeConfig {
+    tls: TlsMode::Acme { email: None },
+    dht: DhtMode::Production,
+    http_bind_addr: Some("0.0.0.0:443".parse()?),
+    ..NodeConfig::defaults(
+        Reach::Domain { domain: "relay.example.com".to_owned() },
+        IdentitySource::Persisted { custody, did_method },
+        storage,
+        BlobStorageBackend::sqlite(&dir.join("blobs.db")).await?,
+    )
+})
+.await?;
 
 println!("DID: {}", node.identity().did());
 println!("Relay URL: {}", node.relay_url());
-println!("Relay addr: {}", node.relay().bound_addr());
 
 // Serve HTTP and wait for shutdown
 node.serve(axum::Router::new(), shutdown_signal()).await?;
 ```
 
-### ApplicationNodeBuilder methods
+On a build without `testing`, `Node::start` with `IdentitySource::Persisted` reloads a
+stored identity and refuses to create one: a first start fails with `SCP-IDENT-1100`, as
+the full-node section above states.
 
-| Method | Description |
-|--------|-------------|
-| `storage(s)` | Set the platform storage backend |
-| `domain(d)` | Set the domain for TLS and DID document |
-| `no_domain()` | Zero-config mode (spec SS10.12.8) |
-| `generate_identity_with(custody, did_method)` | Generate a new identity on build |
-| `explicit_identity(identity, document, did_method)` | Use a pre-existing identity |
-| `identity_with_storage(custody, did_method)` | Persist/reload identity via storage |
-| `bind_addr(addr)` | Internal relay bind address |
-| `http_bind_addr(addr)` | Public HTTP server bind address |
-| `tls_provider(provider)` | Custom TLS certificate provider |
-| `relay_config(config)` | Override RelayConfig |
-| `local_api()` | Enable the dev API with a generated bearer token |
-| `projection_rate_limit(n)` | Per-IP rate limit for projection endpoints |
-| `nat_strategy(strategy)` | Override NAT traversal strategy |
-| `build()` | Build and start the node (async) |
+### NodeConfig fields
+
+| Field | Description |
+|-------|-------------|
+| `reach` | `Reach::Domain { domain }`, `Reach::NatTraversal`, `Reach::Tunnel { public_url }` or `Reach::Local` (spec §10.12.8) |
+| `identity` | `IdentitySource::Generate`, `IdentitySource::Persisted` (reload, persist into `storage`) or a pre-existing identity and document |
+| `storage` | The platform storage backend |
+| `tls` | `TlsMode::Acme { email }`, `TlsMode::SelfSigned`, `TlsMode::Custom(provider)` or `TlsMode::Plaintext`; TLS is provisioned only on `Reach::Domain` |
+| `dht` | `DhtMode`, which must agree with the DID method's DHT client |
+| `bind_addr` | Internal relay bind address (`None` = `127.0.0.1:0`) |
+| `http_bind_addr` | Public HTTP server bind address |
+| `local_api` | Bind address of the dev API (`None` = disabled) |
+| `cors_origins` | CORS allowed origins for public endpoints |
+| `dht_gateways` | DHT HTTP gateway URLs |
+| `projection_rate_limit` | Per-IP rate limit for projection endpoints |
+| `dns_provider` | DNS provider for zero-config TLS via a DNS subdomain |
+| `nat` | NAT traversal strategy |
+| `network_detector` | Network change detector for tier re-evaluation (§10.12.1) |
+| `blob_storage` | The relay's blob store |
+| `push` | Whether the relay offers push (§10.7.1) |
+| `public_records` | The operator's terms for the public-record store (§9.10.12) |
 
 ---
 
@@ -549,7 +575,7 @@ SCP_RELAY_LOG_LEVEL=warn scp-relay
 
 ### Dev API (scp-node only)
 
-When enabled via `ApplicationNodeBuilder::local_api()`, the dev API provides endpoints for inspection and testing:
+When enabled by setting `NodeConfig::local_api` to a bind address, the dev API provides endpoints for inspection and testing:
 
 ```bash
 # The dev token is printed at startup
