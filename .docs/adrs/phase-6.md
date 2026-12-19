@@ -2742,7 +2742,7 @@ pub struct GovernanceContext {
 
 #### 2. Governance Model Configuration
 
-The governance model is declared at context creation via `ContextParams.governance` and is immutable. Changing the governance model requires creating a new context. This prevents governance bait-and-switch — members join knowing exactly how decisions are made.
+The governance model is declared at context creation via `ContextParams.governance` and is immutable. **Amendment (2026-12-19):** what is immutable is the `GovernanceModelConfig` variant, with `voting_window_secs` and `min_participation_bps`; `TransferAdmin` sets `admin_did`, `AddSigner`, `RemoveSigner` and a `ReconfigureGovernance`'s `RemoveInactiveSigner` change `signers`, and `ModifyThreshold` and a `ReconfigureGovernance`'s `ReduceThreshold` set `threshold`, as the 2026-10-18 amendment below states (`05-contexts.md` §5.13.3 "Governance policy", §5.12.3.5 row `governance`, §5.11A). Changing the governance model requires creating a new context. This prevents governance bait-and-switch — members join knowing exactly how decisions are made.
 
 ```rust
 /// Governance model selection. The variant is set at context creation and never

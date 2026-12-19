@@ -2520,7 +2520,7 @@ Every hash in this section is SHA-256 and every integer is big-endian. `BE32(len
 
 A running context is its context's one authority. It holds its context's state, its MLS group secrets included, and it acts under its operators (§5.16.4). A running context does each of these:
 
-1. **Orders Commits.** It totally orders submitted Commits, and it appends exactly one Commit per MLS epoch. It picks that Commit by class first, a Remove before a re-join and a re-join before an arrival, and by arrival order within a class. It refuses every other Commit submitted for that epoch. A Commit's proposals decide its class (§5.16.5, "Submission"):
+1. **Orders Commits.** It totally orders submitted Commits, and it appends exactly one Commit per MLS epoch. It picks that Commit by class first, a Remove before a re-join and a re-join before an arrival, and by arrival order within a class, except at the epoch in force at a host-change or move record: that epoch's Commit is its context leaf's Replacement, and it refuses every member Commit for that epoch with reason 1 (§5.16.3, "Replacement"). It refuses every other Commit submitted for that epoch. A Commit's proposals decide its class (§5.16.5, "Submission"):
    - a Commit that carries a Remove proposal is a Remove, unless that proposal removes a lost leaf in a re-seat (§5.16.7);
    - a re-seat, or an Add that re-admits a member of a re-founded predecessor context into its successor, is a re-join; such an Add is the Add of an executing `AddMember` Commit whose `side` carries its joiner's inclusion proof (§5.16.5, "Submission");
    - every other Commit is an arrival.
