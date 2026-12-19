@@ -711,6 +711,21 @@ The following requirements bind every opener and every owner of a `SqliteStorage
 
 ADR-049, the actor-per-context concurrency model, Decision 16 records how the runtime makes every writer in a Supervisor's hierarchy exit before shutdown returns.
 
+### Connections at Process Exit
+
+SQLCipher frees its crypto provider, private heap, and mutexes when the process exits, through an exit handler it registers when SQLite starts and through a static finalizer. On the OpenSSL provider, libcrypto frees its state through an exit handler it registers on first use. A thread that runs SQLCipher code after that teardown begins, including a statement, a close, or an open, reads freed memory.
+
+- Once SQLCipher's or libcrypto's exit teardown begins, no thread MUST run SQLCipher code on a connection an SDK instance, a node, or a relay opened. A connection left open and untouched at exit is permitted.
+- When the process begins to exit, every later open through an SDK instance, node, or relay, and every later operation on a connection one of them opened, MUST fail with the typed closed-store error without running SQLCipher code.
+- An operation already running when exit begins MAY finish. The implementation waits a bounded time for it, then interrupts it, and when it is still running at the bound, ends the process without running later exit handlers.
+- An executable MUST NOT end the process through the C library's `exit` while a store it opened can still run SQLCipher code; it fences its connections, then returns from `main`.
+
+Limits:
+- A connection-pool object constructed after SQLCipher's teardown began opens its probe connection unfenced and reads freed memory.
+- On Apple platforms, `exit` takes no lock against a second thread calling `exit`, so a second `exit` can run SQLCipher's handler while the first is still waiting for an operation to finish.
+- On Apple platforms, the host application and the Swift SDK's `AppleStorage` open their own connections on the same SQLCipher copy, and nothing fences those connections.
+- A process ended without exit handlers (`_exit`, `abort`, a fatal signal, an operating-system kill) runs no teardown, so no thread reads freed memory; the database stays consistent through SQLite's atomic commit and the transaction in progress is lost.
+
 ### Browser Clients Run Storage In-Process
 
 Per ADR-057 (which supersedes ADR-055's browser-deployment conclusion), a browser SCP client runs the participant protocol in-tab with keys on-device — it is not a custodial remote thin client. Its persistence is therefore its own concern, held in a browser-local key/value store (`IndexedDB`, or a wa-sqlite/OPFS backend), never a server's.
