@@ -3789,6 +3789,7 @@ def position_element(
     staged_by: str | None = None,
     displaced: tuple[int, int] | None = None,
     recovered_at: tuple[int, int, bytes] | None = None,
+    reseat: tuple[int, int, bool] | None = None,
 ) -> list:
     """`05-contexts.md` §5.13.3 "Key positions": one element of `positions`.
     No fixture position records a `confirmed` pair, so it is null throughout."""
@@ -3812,6 +3813,7 @@ def position_element(
         None
         if recovered_at is None
         else [recovered_at[0], recovered_at[1], recovered_at[2].hex()],
+        None if reseat is None else list(reseat),
     ]
 
 
@@ -3835,9 +3837,7 @@ def key_position_recorded_payload(element: list) -> bytes:
             [mp_array([mp_uint(seq), mp_bin(bytes.fromhex(d))]) for seq, d in items]
         )
 
-    identifier, heads, contested, presented, pending, confirmed, staged, at, top, _ = (
-        element
-    )
+    identifier, heads, contested, presented, pending, confirmed, staged, at, top = element[:9]
     assert confirmed is None
     return mp_array(
         [
@@ -4184,6 +4184,279 @@ def emit_device_attestation() -> None:
     emit_hex("vector_88.root_sha256", sha256(root_der))
 
 
+# ---------------------------------------------------------------------------
+# §25.37 Vectors 101-110: the Commits a context leaf authors
+# (`05-contexts.md` §5.13.3, §5.16.4 to §5.16.7; `07-trust-validation-and-
+# capabilities.md` §7.3.1.1; `09-security-model.md` §9.5.2, §9.9.3).
+#
+# Every identifier is a §25.9 fixture identifier and every other 32-byte input
+# is a `fixture_digest`, except where a value is computed from another vector.
+# A leaf a context leaf's Commit carries is the 9-element `rmp_serde(Event)` of
+# §7.3.1.1 "The leaf bound", with `signing_key_id` "#ctx", 64 zero bytes as
+# `signature` and 32 zero bytes as `key_state_head`.
+# ---------------------------------------------------------------------------
+
+CTX_ADMIN = fixture_identifier("genesis operator admin")
+CTX_MEMBER = fixture_identifier("genesis operator member")
+CTX_CLAIMANT = fixture_identifier("operator claimant")
+
+
+def identifier_bytes(text: str) -> bytes:
+    raw = text.removeprefix("scp:").upper()
+    return base64.b32decode(raw + "=" * (-len(raw) % 8))
+
+
+def ctx_event_bytes(
+    variant: str, actor_did: str, timestamp: int, sequence: int, payload: bytes, prev: bytes
+) -> bytes:
+    return mp_array(
+        [
+            mp_str(variant),
+            mp_str(actor_did),
+            mp_uint(timestamp),
+            mp_uint(sequence),
+            mp_array([mp_bin(payload)]),
+            mp_byte_array(prev),
+            mp_bin(bytes(64)),
+            mp_str("#ctx"),
+            mp_bin(bytes(32)),
+        ]
+    )
+
+
+def record_sig(record_digest: bytes, operator: bytes, host: KeyPair, head: bytes) -> bytes:
+    signer_digest = sha256(
+        b"SCP-CONTEXT-RECORD-SIG-V1:", record_digest, operator, host.compressed, head
+    )
+    signature = ecdsa_sign(host.d, signer_digest)
+    assert ecdsa_verify(host.point, signer_digest, signature)
+    out = operator + host.compressed + head + signature
+    assert len(out) == 161
+    return out
+
+
+def governance_epoch_run(actors: list[str | None]) -> list[tuple[int, str | None]]:
+    """`05-contexts.md` §5.13.3 "Governance epoch": a Commit whose acting
+    identity differs from `governance_actor` adds one and records it; a Commit
+    with no acting identity (None) changes neither field."""
+    epoch, actor, out = 0, None, []
+    for acting in actors:
+        if acting is not None and acting != actor:
+            epoch, actor = epoch + 1, acting
+        out.append((epoch, actor))
+    return out
+
+
+def context_update_run(items: list[str]) -> list[tuple[str, str, int]]:
+    """`05-contexts.md` §5.13.3 "Context update run": "K5" is an Update of the
+    context leaf alone, "move" a move record, "commit" any other Commit."""
+    run, record_since, out = 0, False, []
+    for item in items:
+        if item == "move":
+            record_since = True
+            out.append((item, "appended", run))
+            continue
+        if item == "K5":
+            if run == 1 and not record_since:
+                out.append((item, "rejected", run))
+                continue
+            run, record_since = 1, False
+        else:
+            run, record_since = 0, False
+        out.append((item, "accepted", run))
+    return out
+
+
+def emit_context_leaf_commits() -> None:
+    section("§25.37 Vectors 101-110 Commits a context leaf authors")
+    admin_key, member_key = REF_KEY_1, REF_KEY_2
+    ops = {
+        identifier_bytes(CTX_ADMIN): ("admin", admin_key, fixture_digest("admin genesis head"), 3),
+        identifier_bytes(CTX_MEMBER): ("member", member_key, fixture_digest("member genesis head"), 0),
+    }
+    order = sorted(ops)
+    admin = identifier_bytes(CTX_ADMIN)
+
+    # --- Vector 101: a genesis record under genesis_body with roles and creator.
+    params_hash = fixture_digest("genesis params")
+    nonce = fixture_digest("genesis nonce")
+    created_at = 1_700_000_000
+    body = b"SCP-CONTEXT-GENESIS-V2:" + params_hash + u32(2) + u32(2)
+    for op in order:
+        role = ops[op][0].encode()
+        body += op + ops[op][2] + u8(len(role)) + role
+    body += admin + admin + bytes(32) + u8(0) + u64(created_at) + nonce
+    genesis_hash = sha256(body)
+    context_id = "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", genesis_hash).hex()
+    sigs = b""
+    for op in order:
+        key = ops[op][1]
+        signature = ecdsa_sign(key.d, genesis_hash)
+        assert ecdsa_verify(key.point, genesis_hash, signature)
+        sigs += signature
+    emit("vector_101.operator_order", ",".join(ops[op][0] for op in order))
+    emit("vector_101.genesis_body_len", len(body))
+    emit_hex("vector_101.genesis_body", body)
+    emit_hex("vector_101.genesis_hash", genesis_hash)
+    emit("vector_101.context_id", context_id)
+    emit("vector_101.genesis_record_len", len(body) + len(sigs))
+    emit_hex("vector_101.genesis_record_sha256", sha256(body + sigs))
+
+    # --- Vector 102: the founding key positions at position 2.
+    positions = [
+        position_element(scp_text_form(op), [(ops[op][3], ops[op][2])]) for op in order
+    ]
+    for op, element in zip(order, positions):
+        emit(f"vector_102.position_{ops[op][0]}", jcs(element).decode())
+    emit_hex("vector_102.key_positions_hash", key_positions_hash(0, positions))
+
+    # --- Vector 103: the admin operator's founding confirmation.
+    entry_digest_2 = fixture_digest("founding entry digest 2")
+    head = ops[admin][2]
+    founding_digest = sha256(
+        b"SCP-CONTEXT-FOUNDING-OK-V1:", genesis_hash, admin, head, entry_digest_2
+    )
+    signature = ecdsa_sign(admin_key.d, founding_digest)
+    assert ecdsa_verify(admin_key.point, founding_digest, signature)
+    confirmation = admin + head + entry_digest_2 + signature
+    assert len(confirmation) == 160
+    emit_hex("vector_103.founding_digest", founding_digest)
+    emit_hex("vector_103.founding_confirmation", confirmation)
+
+    # --- Vector 104: a proposal ID with expires_epoch and a vote that approves it.
+    action_bytes = json.dumps(
+        {"AddMember": {"did": ID_NEW_MEMBER, "role": "member"}}, separators=(",", ":")
+    ).encode()
+    proposal_preimage = canonical_preimage(
+        "SCP-PROPOSAL-V2:",
+        var_field(context_id),
+        var_field(ID_PROPOSER),
+        var_field(action_bytes),
+        u64(4),
+        u64(7),
+    )
+    proposal_id = sha256(proposal_preimage)
+    emit("vector_104.proposal_preimage_len", len(proposal_preimage))
+    emit_hex("vector_104.proposal_preimage", proposal_preimage)
+    emit_hex("vector_104.proposal_id", proposal_id)
+    leaf_key_hash = sha256(REF_KEY_2.uncompressed)
+    vote_preimage = canonical_preimage(
+        "SCP-VOTE-V2:",
+        var_field(context_id),
+        fixed_field(proposal_id),
+        u8(0),
+        var_field(ID_VOTER),
+        fixed_field(leaf_key_hash),
+        u64(7),
+    )
+    vote_digest = sha256(vote_preimage)
+    vote_signature = ecdsa_sign(REF_KEY_2.d, vote_digest)
+    assert ecdsa_verify(REF_KEY_2.point, vote_digest, vote_signature)
+    emit_hex("vector_104.vote_leaf_key_hash", leaf_key_hash)
+    emit("vector_104.vote_preimage_len", len(vote_preimage))
+    emit_hex("vector_104.vote_preimage", vote_preimage)
+    emit_hex("vector_104.vote_canonical_hash", vote_digest)
+    emit_hex("vector_104.vote_signature", vote_signature)
+
+    # --- Vector 105: governance_epoch over Commits acting as A, A, B, K5, A.
+    run = governance_epoch_run([ID_ALICE, ID_ALICE, ID_BOB, None, ID_ALICE])
+    assert [e for e, _ in run] == [1, 1, 2, 2, 3]
+    for i, (epoch, actor) in enumerate(run):
+        emit(f"vector_105.after_{i + 1}", f"{epoch} {actor}")
+
+    # --- Vector 106: an executing Commit's two leaves, actor_did the proposer.
+    prev = fixture_digest("executing commit prev leaf")
+    timestamp = 1_700_000_100
+    joined_payload = mp_array([mp_str(ID_NEW_MEMBER), mp_str("member")])
+    joined = ctx_event_bytes("MemberJoined", ID_PROPOSER, timestamp, 5, joined_payload, prev)
+    joined_hash = leaf_hash(joined)
+    executed_payload = mp_array(
+        [mp_str(ID_NEW_MEMBER), mp_str("AddMember"), mp_bin(proposal_id), mp_bin(action_bytes)]
+    )
+    executed = ctx_event_bytes(
+        "GovernanceActionExecuted", ID_PROPOSER, timestamp, 6, executed_payload, joined_hash
+    )
+    emit("vector_106.member_joined_len", len(joined))
+    emit_hex("vector_106.member_joined", joined)
+    emit_hex("vector_106.member_joined_leaf_hash", joined_hash)
+    emit("vector_106.action_executed_len", len(executed))
+    emit_hex("vector_106.action_executed", executed)
+    emit_hex("vector_106.action_executed_leaf_hash", leaf_hash(executed))
+
+    # --- Vector 107: a ContextExpired leaf whose ttl_deadline needs 9 bytes.
+    deadline = 4_300_000_000
+    expired = ctx_event_bytes(
+        "ContextExpired",
+        context_id,
+        deadline,
+        12,
+        mp_array([mp_uint(deadline)]),
+        fixture_digest("ttl close prev leaf"),
+    )
+    assert len(expired) <= 289
+    emit("vector_107.context_expired_len", len(expired))
+    emit_hex("vector_107.context_expired", expired)
+    emit_hex("vector_107.context_expired_leaf_hash", leaf_hash(expired))
+
+    # --- Vector 108: an operator claim that names its role.
+    claimant = identifier_bytes(CTX_CLAIMANT)
+    new_set = sorted([admin, identifier_bytes(CTX_MEMBER), claimant])
+    set_digest = sha256(
+        b"SCP-CONTEXT-OPERATOR-SET-V1:", u32(2), u32(3), *new_set, admin
+    )
+    claimant_head = fixture_digest("claimant head")
+    role_name = b"member"
+    claim_digest = sha256(
+        b"SCP-CONTEXT-OPERATOR-CLAIM-V1:",
+        genesis_hash,
+        claimant,
+        claimant_head,
+        u64(9),
+        fixture_digest("claim head entry digest"),
+        set_digest,
+        u8(len(role_name)),
+        role_name,
+    )
+    claim_signature = ecdsa_sign(REF_KEY_3.d, claim_digest)
+    assert ecdsa_verify(REF_KEY_3.point, claim_digest, claim_signature)
+    emit_hex("vector_108.set_digest", set_digest)
+    emit_hex("vector_108.claim_digest", claim_digest)
+    emit_hex("vector_108.claim_signature", claim_signature)
+
+    # --- Vector 109: an equivocation proof whose entries carry full signature sets.
+    hosts = {
+        op: keypair_from_seed(REF_SEED_3, f"SCP test vector host key {ops[op][0]}".encode(), "host")
+        for op in order
+    }
+    position = 7
+    previous = fixture_digest("equivocation previous entry")
+    entries = []
+    for label in ("a", "b"):
+        item_hash = fixture_digest(f"equivocation item {label}")
+        digest = sha256(
+            b"SCP-CONTEXT-CHAIN-V2:", genesis_hash, u64(position), item_hash, previous
+        )
+        signed = b"".join(record_sig(digest, op, hosts[op], ops[op][2]) for op in order)
+        entry = genesis_hash + u64(position) + item_hash + previous + u32(len(order)) + signed
+        entries.append((digest, entry))
+    entries.sort()
+    for op in order:
+        emit_hex(f"vector_109.host_key_{ops[op][0]}", hosts[op].compressed)
+    for i, (digest, entry) in enumerate(entries, 1):
+        emit_hex(f"vector_109.entry_digest_{i}", digest)
+        emit(f"vector_109.chain_entry_{i}_len", len(entry))
+        emit_hex(f"vector_109.chain_entry_{i}_sha256", sha256(entry))
+    evidence = b"\x01" + b"".join(u32(len(e)) + e for _, e in entries)
+    emit("vector_109.evidence_len", len(evidence))
+    emit_hex("vector_109.evidence_sha256", sha256(evidence))
+    emit_hex("vector_109.evidence_hash", sha256(b"SCP-CONTEXT-EVIDENCE-V1:", evidence))
+
+    # --- Vector 110: context_update_run.
+    for name, items in (("with_move", ["K5", "move", "K5"]), ("without", ["K5", "K5"])):
+        steps = context_update_run(items)
+        emit(f"vector_110.{name}", "; ".join(f"{i} {v} run={r}" for i, v, r in steps))
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -4221,6 +4494,7 @@ def main() -> int:
     emit_key_positions()
     emit_custody_probe()
     emit_device_attestation()
+    emit_context_leaf_commits()
     print("\n".join(_LINES))
     return 0
 
