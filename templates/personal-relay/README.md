@@ -56,6 +56,13 @@ On first run, the relay:
 
 On subsequent runs with the same storage path, the same DID is reused.
 
+A build without the `testing` feature cannot run step 1 today. Pre-rotation needs a
+custody on a substrate independent of the operational keys (`09-security-model.md`
+§9.7.4.1 item 3a), this repository ships no such custody, and so `Node::start` refuses
+to create the identity: the relay logs `identity creation error: no substrate satisfies
+the independent-residence requirement` (`SCP-IDENT-1100`, `03-identity.md` §3.10.10)
+and exits 1 before it opens a listener.
+
 ## TLS options
 
 ### Automatic (Let's Encrypt) -- recommended
@@ -102,6 +109,13 @@ SCP_RELAY_BIND_ADDR=0.0.0.0:9000 \
   ./target/release/scp-personal-relay
 ```
 
+This mode serves the HTTP and WebSocket listener without TLS: `scp-node` provisions a
+certificate only for a domain reach, so no name exists for a certificate to cover. MLS
+still encrypts every context payload the relay carries. The three TLS variables
+therefore need `SCP_RELAY_DOMAIN`: set `SCP_RELAY_TLS_CERT`, `SCP_RELAY_TLS_KEY` or
+`SCP_RELAY_TLS_SELF_SIGNED` without it, and the relay logs the variable it cannot honour
+and exits 1 before it opens storage, instead of serving plaintext while reporting TLS.
+
 ## Discovery
 
 Once running, your relay is discoverable via its DID. The DID is published to the
@@ -122,9 +136,9 @@ The `/.well-known/scp` endpoint also serves relay metadata as JSON.
 | `SCP_RELAY_DOMAIN` | *(none)* | Domain name. Enables TLS and `wss://` relay URL. |
 | `SCP_RELAY_ACME_EMAIL` | *(none)* | Contact email for Let's Encrypt. |
 | `SCP_RELAY_BIND_ADDR` | `0.0.0.0:443` (domain) / `0.0.0.0:9000` (no domain) | HTTP/HTTPS bind address. |
-| `SCP_RELAY_TLS_SELF_SIGNED` | `false` | Set `1` for self-signed cert (dev only). |
-| `SCP_RELAY_TLS_CERT` | *(none)* | Path to PEM certificate chain (manual TLS). |
-| `SCP_RELAY_TLS_KEY` | *(none)* | Path to PEM private key (manual TLS). |
+| `SCP_RELAY_TLS_SELF_SIGNED` | `false` | Set `1` for self-signed cert (dev only). Requires `SCP_RELAY_DOMAIN`. |
+| `SCP_RELAY_TLS_CERT` | *(none)* | Path to PEM certificate chain (manual TLS). Requires `SCP_RELAY_TLS_KEY` and `SCP_RELAY_DOMAIN`. |
+| `SCP_RELAY_TLS_KEY` | *(none)* | Path to PEM private key (manual TLS). Requires `SCP_RELAY_TLS_CERT` and `SCP_RELAY_DOMAIN`. |
 | `SCP_RELAY_STORAGE_PATH` | `$XDG_DATA_HOME/scp/personal-relay` | SQLite database directory. |
 | `SCP_RELAY_STORAGE_KEY` | *(auto-generated)* | Hex-encoded 32-byte SQLCipher key. |
 | `SCP_RELAY_DHT_GATEWAYS` | *(built-in)* | Comma-separated DHT HTTP gateway URLs. |
