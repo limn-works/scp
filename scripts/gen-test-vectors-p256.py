@@ -4334,6 +4334,136 @@ def context_update_run(items: list[str]) -> list[tuple[str, str, int]]:
     return out
 
 
+def genesis_outlet_header() -> bytes:
+    """The genesis outlet's `OutletRegistrationHeader` bytes (`05-contexts.md`
+    §5.4.1), which the genesis `ContextParams` list in `outlets`."""
+    admin_key = REF_KEY_1
+    admin_text = scp_text_form(identifier_bytes(CTX_ADMIN))
+    created_at = 1_700_000_000
+    outlet_id, name = "kat-outlet", "KAT outlet"
+    empty_array_hash = sha256(b"\x90")
+    v3_digest = sha256(
+        b"SCP-OUTLET-REGISTRATION-V3:",
+        var_field(outlet_id),
+        b"\x00",
+        b"\x01",
+        empty_array_hash,
+        var_field(name),
+        sha256(b"KAT outlet description"),
+        var_field(admin_text),
+        fixture_digest("outlet schema"),
+        fixture_digest("outlet implementation"),
+        empty_array_hash,
+        sha256(b"\x00"),
+        empty_array_hash,
+        u64(created_at),
+        fixture_digest("admin genesis head"),
+    )
+    signature = ecdsa_sign(admin_key.d, v3_digest)
+    return mp_array(
+        [
+            mp_str(outlet_id),
+            mp_uint(0),
+            mp_uint(1),
+            mp_array([]),
+            mp_str(name),
+            mp_bin(sha256(b"KAT outlet description")),
+            mp_str(admin_text),
+            mp_bin(fixture_digest("outlet schema")),
+            mp_bin(fixture_digest("outlet implementation")),
+            mp_bin(empty_array_hash),
+            mp_none(),
+            mp_bin(empty_array_hash),
+            mp_uint(created_at),
+            mp_bin(fixture_digest("admin genesis head")),
+            mp_bin(signature),
+        ]
+    )
+
+
+def genesis_params() -> dict:
+    """The 38 fields of the Vector 101 and 111 context's genesis `ContextParams`
+    (`05-contexts.md` §5.12.3.5). `roles` lists no built-in role (§5.5.1)."""
+    ceiling = sorted(
+        [
+            "governance:propose",
+            "governance:vote",
+            "member:invite",
+            "member:remove",
+            "messages:read",
+            "messages:write",
+            "metadata:edit",
+            "outlet:call:*",
+            "outlet:query:*",
+            "role:assign",
+        ],
+        key=str.encode,
+    )
+    admin_text = scp_text_form(identifier_bytes(CTX_ADMIN))
+    return {
+        "mode": "Encrypted",
+        "ceiling": ceiling,
+        "ceiling_policy": "Immutable",
+        "promotion_policy": "NoPromotion",
+        "roles": [],
+        "outlets": [genesis_outlet_header().hex()],
+        "outlet_registration_policy": {"rules": []},
+        "ttl": 3600,
+        "memory_scope": "Full",
+        "governance": {"SingleAdmin": {"admin_did": admin_text}},
+        "template_id": None,
+        "economic_policy": None,
+        "metadata_visibility": {
+            k: "PreJoin"
+            for k in [
+                "member_count",
+                "context_age",
+                "creator_identity",
+                "name",
+                "description",
+                "economic_policy",
+                "outlet_interface_count",
+                "child_context_info",
+            ]
+        },
+        "projection_policy": None,
+        "counterparty_policy": "Redacted",
+        "participation_requirements": [],
+        "capability_requirements": [],
+        "consequence_rules": [],
+        "allow_automatic_access_revocation": False,
+        "min_protocol_version": None,
+        "extensions": [],
+        "pseudonym_rotation": None,
+        "max_chain_depth": None,
+        "max_nesting_depth": None,
+        "session_cap": None,
+        "stream_window_default": 32,
+        "stream_credit_stall_secs": 30,
+        "stream_cancel_ack_secs": 5,
+        "stream_ucan_recheck_secs": 10,
+        "max_concurrent_inbound_streams_per_invoker": 8,
+        "max_concurrent_inbound_streams_per_origin_invoker": 16,
+        "max_concurrent_inbound_streams_per_outlet": 128,
+        "stream_seal_idle_secs": 45,
+        "stream_max_duration_secs": 900,
+        "epoch_retention": 8,
+        "context_metadata_key": fixture_digest("context metadata key").hex(),
+        "predecessor_root": None,
+        "parents": [],
+    }
+
+
+def context_params_c() -> bytes:
+    """`c`, the RFC 8785 form of `genesis_params()`; `params_hash` is
+    SHA-256(`c`) (`05-contexts.md` §5.12.3.5, §5.16.6)."""
+    params = genesis_params()
+    assert len(params) == 38
+    c = jcs(params)
+    assert jcs(json.loads(c)) == c
+    return c
+
+
 def emit_context_leaf_commits() -> None:
     section("§25.37 Vectors 101-110 Commits a context leaf authors")
     admin_key, member_key = REF_KEY_1, REF_KEY_2
@@ -4345,7 +4475,7 @@ def emit_context_leaf_commits() -> None:
     admin = identifier_bytes(CTX_ADMIN)
 
     # --- Vector 101: a genesis record under genesis_body with roles and creator.
-    params_hash = fixture_digest("genesis params")
+    params_hash = sha256(context_params_c())
     nonce = fixture_digest("genesis nonce")
     created_at = 1_700_000_000
     body = b"SCP-CONTEXT-GENESIS-V2:" + params_hash + u32(2) + u32(2)
@@ -4539,11 +4669,12 @@ def mls_opaque(data: bytes) -> bytes:
 
 
 def emit_founding_region_and_close() -> None:
-    """Vector 111, the founding region of Vector 101's context, and Vector 112,
-    a close notice for that context's TTL close at position 3
+    """Vector 111, the founding region of Vector 101's context; Vector 112,
+    a close notice for that context's TTL close at position 3; and Vector 113,
+    founding evidence over an off-shape position-2 baseline
     (`05-contexts.md` §5.16.5 to §5.16.7; `07-trust-validation-and-
     capabilities.md` §7.3.1.1)."""
-    section("§25.37 Vectors 111-112 founding region and close notice")
+    section("§25.37 Vectors 111-113 founding region, close notice and founding evidence")
     admin_key, member_key = REF_KEY_1, REF_KEY_2
     admin, member = identifier_bytes(CTX_ADMIN), identifier_bytes(CTX_MEMBER)
     ops = {
@@ -4552,7 +4683,8 @@ def emit_founding_region_and_close() -> None:
     }
     order = sorted(ops)
     created_at = 1_700_000_000
-    body = b"SCP-CONTEXT-GENESIS-V2:" + fixture_digest("genesis params") + u32(2) + u32(2)
+    c = context_params_c()
+    body = b"SCP-CONTEXT-GENESIS-V2:" + sha256(c) + u32(2) + u32(2)
     for op in order:
         role = ops[op][0].encode()
         body += op + ops[op][2] + u8(len(role)) + role
@@ -4657,6 +4789,10 @@ def emit_founding_region_and_close() -> None:
             mp_bin(outlet_signature),
         ]
     )
+    assert json.loads(c)["outlets"] == [header.hex()]
+    emit("vector_111.context_params_len", len(c))
+    emit("vector_111.context_params", c.decode())
+    emit_hex("vector_111.params_hash", sha256(c))
     emit_hex("vector_111.outlet_v3_digest", v3_digest)
     emit_hex("vector_111.outlet_signature", outlet_signature)
 
@@ -4701,16 +4837,17 @@ def emit_founding_region_and_close() -> None:
         ],
         key=str.encode,
     )
-    member_rights = sorted(
-        ["messages:read", "messages:write", "outlet:call:*", "outlet:query:*"],
-        key=str.encode,
-    )
     governance_state = {
         "members": sorted(
             [[admin_text, "admin"], [member_text, "member"]], key=lambda m: m[0].encode()
         ),
+        "memory_scope": genesis_params()["memory_scope"],
         "outlet_policy": {"rules": []},
-        "roles": [["admin", ceiling], ["member", member_rights]],
+        "outlets": [header.hex()],
+        "pseudonym_rotation": genesis_params()["pseudonym_rotation"],
+        "roles": [],
+        "ttl_deadline": created_at + genesis_params()["ttl"],
+        "ucan_revocations": [],
         "voters": [admin_text],
     }
     governance_policy = {"SingleAdmin": {"admin_did": admin_text}}
@@ -4730,24 +4867,27 @@ def emit_founding_region_and_close() -> None:
         "context_leaf_key": hosts[admin].compressed.hex(),
         "join_key_hash": sha256(b"SCP-CONTEXT-JOIN-KEY-V1:", join_key).hex(),
         "operator_set_hash": sha256(
-            b"SCP-CONTEXT-OPERATOR-SET-V1:", operator_set
+            b"SCP-CONTEXT-OPERATOR-SET-V2:",
+            operator_set,
+            u32(len(order)),
+            *(assignments[op][0] for op in order),
         ).hex(),
         "creator_did": admin_text,
         "creation_timestamp_secs": created_at,
         "ttl_secs": ttl,
         "promotion_policy": 0,
         "context_mode": 0,
-        "governance_policy_hash": list(sha256(jcs(governance_policy))),
+        "governance_policy_hash": sha256(jcs(governance_policy)).hex(),
         "ceiling_policy": 0,
-        "ceiling_hash": list(sha256(jcs(ceiling))),
-        "economic_policy_hash": list(sha256(b"null")),
-        "governance_state_hash": list(sha256(jcs(governance_state))),
-        "log_head_hash": list(log_head_hash),
+        "ceiling_hash": sha256(jcs(ceiling)).hex(),
+        "economic_policy_hash": sha256(b"null").hex(),
+        "governance_state_hash": sha256(jcs(governance_state)).hex(),
+        "log_head_hash": log_head_hash.hex(),
         "binding_epoch": 0,
         "governance_epoch": 0,
         "governance_actor": None,
         "context_update_run": 0,
-        "key_positions_hash": list(sha256(jcs(key_positions))),
+        "key_positions_hash": sha256(jcs(key_positions)).hex(),
         "parent_context_ids": [],
         "parent_governance_hash": None,
     }
@@ -4767,11 +4907,8 @@ def emit_founding_region_and_close() -> None:
         jcs(governance_policy),
         jcs(ceiling),
         b"null",
-        jcs(ttl_deadline),
         jcs(key_positions),
         b"[]",
-        b"[]",
-        b"[0]",
         u32(2) + all_assignments,
         operator_set,
     ]
@@ -4782,10 +4919,10 @@ def emit_founding_region_and_close() -> None:
             genesis_hash,
             u64(2),
             entry_digest_2,
-            u32(12),
+            u32(len(values)),
             *[sha256(v) for v in values],
         )
-        body = u64(2) + entry_digest_2 + u32(12)
+        body = u64(2) + entry_digest_2 + u32(len(values))
         body += b"".join(u32(len(v)) + v for v in values)
         return digest, body + u32(2) + signatures(digest)
 
@@ -4793,6 +4930,48 @@ def emit_founding_region_and_close() -> None:
     emit_hex("vector_111.baseline_digest", honest_digest)
     emit("vector_111.baseline_frame_len", len(honest_frame))
     emit_hex("vector_111.baseline_frame_sha256", sha256(honest_frame))
+    emit("vector_111.baseline_field_count", len(fields))
+
+    # --- Vector 113: founding evidence, tag 0x04, over a position-2 baseline
+    # whose capability_ceiling adds media:voice (`09-security-model.md` §9.9.3
+    # step 1). `bh` is the baseline's hash form; `v` reveals no field, because
+    # the first condition compares hashes only.
+    si = b"\x01" + u32(2) + all_assignments
+    item_hash_1 = sha256(b"SCP-CONTEXT-ITEM-V1:", b"\x11", si)
+    entry_digest_0 = sha256(
+        b"SCP-CONTEXT-CHAIN-V2:", genesis_hash, u64(0), genesis_hash, sha256(b"\x00")
+    )
+    entry_digest_1 = sha256(
+        b"SCP-CONTEXT-CHAIN-V2:", genesis_hash, u64(1), item_hash_1, entry_digest_0
+    )
+    se = genesis_hash + u64(1) + item_hash_1 + entry_digest_0 + u32(2)
+    se += signatures(entry_digest_1)
+    off = list(fields)
+    off[3] = jcs(sorted(ceiling + ["media:voice"], key=str.encode))
+    off_digest, _ = baseline(off)
+    assert off_digest != honest_digest
+
+    def hash_form(values: list[bytes], digest: bytes) -> bytes:
+        return (
+            u64(2)
+            + entry_digest_2
+            + u32(len(values))
+            + b"".join(sha256(v) for v in values)
+            + u32(2)
+            + signatures(digest)
+        )
+
+    for label, values, digest in (
+        ("vector_113.evidence", off, off_digest),
+        ("vector_113.honest", fields, honest_digest),
+    ):
+        parts = (genesis_record, c, si, se, hash_form(values, digest), u32(0))
+        evidence = b"\x04" + b"".join(u32(len(x)) + x for x in parts)
+        emit(label + "_len", len(evidence))
+        emit_hex(label + "_hash", sha256(b"SCP-CONTEXT-EVIDENCE-V1:", evidence))
+    emit_hex("vector_113.off_baseline_digest", off_digest)
+    emit_hex("vector_113.start_entry_digest_1", entry_digest_1)
+    emit_hex("vector_113.start_se_sha256", sha256(se))
 
     # --- Vector 112: the TTL close at position 3, epoch 1, context leaf index 0.
     expired = ctx_event_bytes(
@@ -4808,7 +4987,12 @@ def emit_founding_region_and_close() -> None:
     )
     plaintext = u32(len(block_body)) + block_body
     plaintext += bytes(32768 - len(plaintext))
-    group_id = fixture_digest("mls group id")
+    group_id = sha256(
+        b"SCP-MLS-GROUP-ID-V1:",
+        genesis_hash,
+        bytes.fromhex(genesis_params()["context_metadata_key"]),
+    )
+    emit_hex("vector_112.group_id", group_id)
     epoch, sender_leaf_index = 1, 0
     block_aad = b"SCPG\x01" + u32(32) + group_id + u64(epoch) + u32(sender_leaf_index)
     leaf_key = sha256(b"SCP test vector governance leaf key")[:16]
