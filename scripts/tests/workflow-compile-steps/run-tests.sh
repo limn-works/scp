@@ -31,7 +31,12 @@
 #     reading `target/release`, and it joins backslash-continued lines before reading a command.
 #     For `scripts/uniffi-bindgen.sh generate` it fails a `--library` under the debug
 #     directory when the job's `for` loop builds release libraries only, and a
-#     `--library` whose build runs in a later step. It passes a `--library` under a
+#     `--library` whose build runs in a later step or after it on the same line, a
+#     `--library` under the debug directory when a one-word quoted `for` list puts
+#     `--release --target` on the build, a `--library` under the release directory
+#     when the build's `--release` sits in a comment, and a `--library` after a build
+#     through a `--manifest-path` outside the root workspace or under a
+#     CARGO_BUILD_TARGET in the step's env. It passes a `--library` under a
 #     directory an earlier step's `for` loop builds, one under a `--target-dir`, and one
 #     an earlier line of the same step builds.
 #   * Check 3 (group coverage) fails a reader that compiles a feature the writer does
@@ -112,6 +117,10 @@ FIXTURES=(
     "bad-cache-writer-main-or-failure"
     "bad-bindgen-script-wrong-profile"
     "bad-bindgen-script-before-build"
+    "bad-bindgen-script-for-quoted-list"
+    "bad-bindgen-script-comment-flag"
+    "bad-bindgen-script-manifest-path"
+    "bad-bindgen-script-env-target"
 )
 EXPECTED_EXITS=(
     "0"
@@ -141,6 +150,10 @@ EXPECTED_EXITS=(
     "1"
     "1"
     "0"
+    "1"
+    "1"
+    "1"
+    "1"
     "1"
     "1"
     "1"
@@ -192,6 +205,10 @@ EXPECTED_SUBSTRINGS=(
     "does not name refs/heads/main"
     "reads the \`--library\` target/x86_64-linux-android/debug/libscp_ffi_uniffi.so, and no earlier \`cargo build\` in this job writes its directory (they write: target/aarch64-linux-android/release/, target/x86_64-linux-android/release/)"
     "reads the \`--library\` target/x86_64-linux-android/debug/libscp_ffi_uniffi.so, and no earlier \`cargo build\` in this job writes its directory (they write: nothing)"
+    "reads the \`--library\` target/debug/libscp_ffi_uniffi.so, and no earlier \`cargo build\` in this job writes its directory (they write: target/x86_64-linux-android/release/)"
+    "reads the \`--library\` target/release/libscp_ffi_uniffi.so, and no earlier \`cargo build\` in this job writes its directory (they write: target/debug/)"
+    "\`--manifest-path other/Cargo.toml\` names a manifest outside the root workspace"
+    "\`cargo build -p scp-ffi-uniffi\` runs under CARGO_BUILD_TARGET"
 )
 
 passed=0
@@ -245,6 +262,19 @@ if [[ "$good_output" == *"OK: 9 uniffi-bindgen step(s)"* ]]; then
     passed=$((passed + 1))
 else
     echo "FAIL [good-groups-and-bindgen counts nine bindgen steps]: $good_output" >&2
+    failed=$((failed + 1))
+fi
+# bad-bindgen-script-before-build holds a second job whose build follows the bindings
+# command on the same line; the substring above matches the separate-step job, so hold
+# the same-line job's own failure here.
+set +e
+before_output="$("$PYTHON" "$CHECK" --workflows-dir "$FIXTURES_DIR/bad-bindgen-script-before-build" 2>&1)"
+set -e
+if [[ "$before_output" == *"job same-line, step 1: \`scripts/uniffi-bindgen.sh generate\` reads the \`--library\` target/debug/libx.so, and no earlier \`cargo build\` in this job writes its directory (they write: nothing)"* ]]; then
+    echo "PASS [bad-bindgen-script-before-build fails the build after the bindings command on one line]"
+    passed=$((passed + 1))
+else
+    echo "FAIL [bad-bindgen-script-before-build fails the build after the bindings command on one line]: $before_output" >&2
     failed=$((failed + 1))
 fi
 # Check 3 compares four readers there: job doc in both groups and the two fuzz legs

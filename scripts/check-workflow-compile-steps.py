@@ -46,9 +46,14 @@ build of its own writes.
   `scripts/uniffi-bindgen.sh generate … --library <path>`, which builds only the tool
   and reads a library some other command built, the directory one `cargo build`,
   `cargo b` or `cargo rustc` writes, by the same rule, is a prefix of `<path>`, where
-  that command runs earlier in the same job, in an earlier step or on an earlier line of
-  the same step, with a `for <var> in <words>; do` list expanded into one command per
-  word.
+  that command runs earlier in the same job: in an earlier step, on an earlier line of
+  the same step, or before it on the same line, with a `for <var> in <words>; do` list
+  expanded into one command per word. Each line is read as the shell reads it: quoted
+  words stay whole and a `#` word starts a comment. A build whose directory this rule
+  cannot name fails every `scripts/uniffi-bindgen.sh generate` after it in the job: one
+  with a `--manifest-path` other than the root workspace's (`Cargo.toml`, or a member
+  manifest under `crates/`), or one under a `CARGO_BUILD_TARGET` or `CARGO_TARGET_DIR`
+  set in the workflow's, the job's or the step's `env`, or on the command line.
 
   Why: cargo shares no artifact between two target directories. When the `--library`
   path sits in a directory the `cargo run` does not write, one of two things is true:
@@ -161,17 +166,6 @@ PROFILE_FLAG = re.compile(r"(?:^|\s)--profile[=\s]+(?P<name>\S+)")
 RELEASE_FLAG = re.compile(r"(?:^|\s)--release(?:\s|$)")
 LIBRARY_FLAG = re.compile(r"(?:^|\s)--library[=\s]+(?P<path>\S+)")
 TARGET_DIR_FLAG = re.compile(r"(?:^|\s)--target-dir[=\s]+(?P<dir>\S+)")
-# `scripts/uniffi-bindgen.sh generate` under any path prefix (`./`, `"$GITHUB_WORKSPACE/`)
-# and through any runner, then the rest of the command.
-BINDGEN_SCRIPT = re.compile(
-    r"scripts/uniffi-bindgen\.sh[\"']?\s+generate\b(?P<rest>[^;&|\n]*)"
-)
-# A cargo command that writes a library: `build`, `b` or `rustc`, then its flags.
-CARGO_BUILD = re.compile(
-    r"\bcargo(?:\s+\+\S+)?\s+(?:build|b|rustc)\b(?P<flags>[^;&|\n]*)"
-)
-FOR_LIST = re.compile(r"\bfor\s+(?P<var>[A-Za-z_]\w*)\s+in\s+(?P<words>[^;\n]*?)\s*;\s*do\b")
-DONE = re.compile(r"(?:^|[\s;])done\b")
 
 
 def profile_directory(flags: str) -> str:
@@ -194,17 +188,6 @@ def written_directory(flags: str) -> str:
     if target is None:
         return f"{base}/{profile}/"
     return f"{base}/{target.group('triple').strip(chr(34) + chr(39))}/{profile}/"
-
-
-def substitute_loop_variables(flags: str, loops: list[tuple[str, list[str]]]) -> list[str]:
-    """`flags` once per combination of the enclosing `for` lists' words."""
-    expanded = [flags]
-    for var, words in loops:
-        pattern = re.compile(r'"?\$(?:\{' + var + r"\}|" + var + r'\b)"?')
-        expanded = [
-            pattern.sub(lambda _m, w=word: w, item) for item in expanded for word in words
-        ]
-    return expanded
 
 
 def join_continuations(script: str) -> str:
@@ -315,6 +298,13 @@ def load_jobs(path: Path) -> dict:
     return jobs if isinstance(jobs, dict) else {}
 
 
+def load_env(path: Path) -> dict:
+    with path.open(encoding="utf-8") as handle:
+        document = yaml.safe_load(handle)
+    env = document.get("env") if isinstance(document, dict) else None
+    return env if isinstance(env, dict) else {}
+
+
 def check_workflows(workflows_dir: Path) -> list[str]:
     failures: list[str] = []
     producers: dict[str, list[str]] = defaultdict(list)
@@ -325,13 +315,15 @@ def check_workflows(workflows_dir: Path) -> list[str]:
         workflows_dir.glob("*.yaml")
     ):
         rel = path.name
+        workflow_env = load_env(path)
         for job_id, job in load_jobs(path).items():
             if not isinstance(job, dict):
                 continue
             steps = job.get("steps")
             if not isinstance(steps, list):
                 continue
-            written: list[str] = []
+            job_env = job.get("env") if isinstance(job.get("env"), dict) else {}
+            builds = JobBuilds({**workflow_env, **job_env})
             for index, step in enumerate(steps):
                 if not isinstance(step, dict):
                     continue
@@ -345,7 +337,10 @@ def check_workflows(workflows_dir: Path) -> list[str]:
                     found, step_failures = check_bindgen_run(where, run)
                     bindgen_steps += found
                     failures.extend(step_failures)
-                    found, step_failures = check_bindgen_script(where, run, written)
+                    step_env = step.get("env") if isinstance(step.get("env"), dict) else {}
+                    found, step_failures = check_bindgen_script(
+                        where, run, step_env, builds
+                    )
                     bindgen_steps += found
                     failures.extend(step_failures)
 
@@ -495,47 +490,203 @@ def check_bindgen_run(where: str, script: str) -> tuple[int, list[str]]:
     return found, failures
 
 
+class JobBuilds:
+    """What CHECK 2 has read of one job's `cargo build` commands so far."""
+
+    def __init__(self, env: dict[str, object]) -> None:
+        # The workflow's and the job's `env`, which every step of the job inherits.
+        self.env = env
+        self.written: list[str] = []
+        self.unreadable: list[str] = []
+
+
+# A build under one of these, from any `env` or the command line, writes a directory the
+# flags do not name.
+UNREADABLE_BUILD_ENV = ("CARGO_BUILD_TARGET", "CARGO_TARGET_DIR")
+BUILD_SUBCOMMANDS = frozenset({"build", "b", "rustc"})
+ROOT_MANIFESTS = re.compile(r"(?:\./)?(?:Cargo\.toml|crates/[^/]+/Cargo\.toml)")
+
+
+def build_directory(args: list[str]) -> tuple[str | None, str | None]:
+    """The directory `cargo build <args>` writes, or None and why it cannot be named."""
+    release = False
+    profile: str | None = None
+    triple: str | None = None
+    base = "target"
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            break
+        name, equals, value = word.partition("=")
+        if name in ("--profile", "--target", "--target-dir", "--manifest-path"):
+            if not equals:
+                index += 1
+                value = args[index] if index < len(args) else ""
+            if name == "--profile":
+                profile = value
+            elif name == "--target":
+                triple = value
+            elif name == "--target-dir":
+                base = value.rstrip("/") or "."
+            elif not ROOT_MANIFESTS.fullmatch(value):
+                return None, (
+                    f"`--manifest-path {value}` names a manifest outside the root "
+                    f"workspace, whose own target directory this check does not read"
+                )
+        elif word in ("--release", "-r"):
+            release = True
+        index += 1
+    if release:
+        directory = "release"
+    elif profile is None:
+        directory = "debug"
+    else:
+        directory = {"dev": "debug", "test": "debug", "bench": "release"}.get(
+            profile, profile
+        )
+    if triple is None:
+        return f"{base}/{directory}/", None
+    return f"{base}/{triple}/{directory}/", None
+
+
+def expand_loop_words(words: list[str], loops: list[tuple[str, list[str]]]) -> list[list[str]]:
+    """`words` once per combination of the enclosing `for` lists' items. A word that is
+    exactly a loop variable splits on whitespace, as an unquoted expansion does."""
+    expanded = [words]
+    for var, items in loops:
+        exact = {f"${var}", "${" + var + "}"}
+        pattern = re.compile(r"\$(?:\{" + var + r"\}|" + var + r"\b)")
+        expanded = [
+            [
+                piece
+                for word in item_words
+                for piece in (
+                    item.split()
+                    if word in exact
+                    else [pattern.sub(lambda _m, i=item: i, word)]
+                )
+            ]
+            for item_words in expanded
+            for item in items
+        ]
+    return expanded
+
+
+def command_words(segment: list[str]) -> tuple[list[str], dict[str, str]]:
+    """The segment's command words after the shell keywords and `NAME=value` assignments
+    that can open it, and those assignments."""
+    assigned: dict[str, str] = {}
+    index = 0
+    while index < len(segment):
+        word = segment[index]
+        assignment = ASSIGNMENT.match(word)
+        if word in SHELL_PREFIX_WORDS:
+            index += 1
+        elif assignment:
+            assigned[assignment.group(1)] = assignment.group(2)
+            index += 1
+        else:
+            break
+    return segment[index:], assigned
+
+
 def check_bindgen_script(
-    where: str, script: str, written: list[str]
+    where: str, script: str, step_env: dict[str, object], builds: JobBuilds
 ) -> tuple[int, list[str]]:
-    """CHECK 2 for `scripts/uniffi-bindgen.sh generate`. `written` holds the directories
-    the job's earlier `cargo build` commands write, and gains this step's own."""
+    """CHECK 2 for `scripts/uniffi-bindgen.sh generate`. `builds` holds what the job's
+    earlier `cargo build` commands write, and gains this step's own, in the order the
+    shell runs them: line by line, and on one line in order of position."""
     failures: list[str] = []
     found = 0
     loops: list[tuple[str, list[str]]] = []
+    env_names = sorted(
+        name for name in UNREADABLE_BUILD_ENV if name in builds.env or name in step_env
+    )
     for line in join_continuations(script).splitlines():
-        if line.lstrip().startswith("#"):
+        segments = split_segments(line)
+        if segments is None:
+            if "uniffi-bindgen.sh" in line or COMPILER_MENTION.search(line):
+                builds.unreadable.append(
+                    f"{where}: the line {line.strip()!r} does not split into shell words"
+                )
             continue
-        for loop in FOR_LIST.finditer(line):
-            loops.append((loop.group("var"), loop.group("words").split()))
-        for build in CARGO_BUILD.finditer(line):
-            for flags in substitute_loop_variables(build.group("flags"), loops):
-                directory = written_directory(flags)
-                # A directory still holding `$` (a variable no `for` list sets, a
-                # matrix expression) prefixes no literal `--library`, so it matches
-                # nothing and the failure below names it.
-                if directory not in written:
-                    written.append(directory)
-        for call in BINDGEN_SCRIPT.finditer(line):
+        for segment in segments:
+            if segment[0] == "for" and len(segment) >= 3 and segment[2] == "in":
+                loops.append((segment[1], segment[3:]))
+                continue
+            if segment[0] == "done":
+                if loops:
+                    loops.pop()
+                continue
+            words, assigned = command_words(segment)
+            if len(words) >= 2 and words[0] == "cargo":
+                rest = words[1:]
+                if rest and rest[0].startswith("+"):
+                    rest = rest[1:]
+                if not rest or rest[0] not in BUILD_SUBCOMMANDS:
+                    continue
+                names = sorted(set(env_names) | (set(assigned) & set(UNREADABLE_BUILD_ENV)))
+                if names:
+                    builds.unreadable.append(
+                        f"{where}: `{' '.join(words)}` runs under {', '.join(names)}, "
+                        f"which moves the directory cargo writes away from what its "
+                        f"flags name"
+                    )
+                    continue
+                for args in expand_loop_words(rest[1:], loops):
+                    directory, reason = build_directory(args)
+                    if directory is None:
+                        builds.unreadable.append(f"{where}: `{' '.join(words)}`: {reason}")
+                    # A directory still holding `$` (a variable no `for` list sets, a
+                    # matrix expression) prefixes no literal `--library`, so it matches
+                    # nothing and the failure below names it.
+                    elif directory not in builds.written:
+                        builds.written.append(directory)
+                continue
+            script_index = next(
+                (
+                    i
+                    for i, word in enumerate(words)
+                    if word.endswith("scripts/uniffi-bindgen.sh")
+                ),
+                None,
+            )
+            if script_index is None or words[script_index + 1 : script_index + 2] != [
+                "generate"
+            ]:
+                continue
             found += 1
-            library = LIBRARY_FLAG.search(call.group("rest"))
-            if library is None:
+            arguments = words[script_index + 2 :]
+            path: str | None = None
+            for index, word in enumerate(arguments):
+                if word == "--library" and index + 1 < len(arguments):
+                    path = arguments[index + 1]
+                elif word.startswith("--library="):
+                    path = word.partition("=")[2]
+            if path is None:
                 failures.append(
                     f"{where}: `scripts/uniffi-bindgen.sh generate` passes no "
                     f"`--library`, so this check cannot tell which directory it reads"
                 )
                 continue
-            path = library.group("path").strip("\"'")
-            if not any(path.startswith(directory) for directory in written):
+            if builds.unreadable:
+                failures.append(
+                    f"{where}: `scripts/uniffi-bindgen.sh generate` reads the `--library` "
+                    f"{path}, and this check cannot name the directory an earlier build "
+                    f"in this job writes ({'; '.join(builds.unreadable)}); name the "
+                    f"directory with `--release`/`--target`/`--target-dir` flags on a "
+                    f"root-workspace build"
+                )
+                continue
+            if not any(path.startswith(directory) for directory in builds.written):
                 failures.append(
                     f"{where}: `scripts/uniffi-bindgen.sh generate` reads the `--library` "
                     f"{path}, and no earlier `cargo build` in this job writes its "
-                    f"directory (they write: {', '.join(written) or 'nothing'}); pass "
-                    f"the path the build's `--release`/`--target` flags name, or the "
-                    f"path does not exist"
+                    f"directory (they write: {', '.join(builds.written) or 'nothing'}); "
+                    f"pass the path the build's `--release`/`--target` flags name, or "
+                    f"the path does not exist"
                 )
-        if DONE.search(line) and loops:
-            loops.pop()
     return found, failures
 
 

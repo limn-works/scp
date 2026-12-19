@@ -1,0 +1,11 @@
+# The build's `--release` sits in a comment, so the build writes target/debug/, not
+# the release directory the bindings step reads.
+name: Bad
+on: pull_request
+jobs:
+  instrumented:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          cargo build -p scp-ffi-uniffi  # was --release
+          ./scripts/uniffi-bindgen.sh generate --library target/release/libscp_ffi_uniffi.so --language kotlin --out-dir out
