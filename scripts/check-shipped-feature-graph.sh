@@ -433,10 +433,10 @@ EOF
 # build — the Dockerfile
 # `cargo build --release -p scp-relay -p scp-node`, a
 # `.github/workflows/release.yml` `cargo publish` step, `maturin`'s
-# `working-directory: bindings/python` wheel build, and a
-# `.github/workflows/build-matrix.yml` "Build shipped bridge artifacts" step,
-# which builds one package per invocation into `target-shipped` so its uploaded
-# cdylibs resolve those same per-package sets these entries name. Three
+# `working-directory: bindings/python` wheel build, and the
+# `.github/workflows/build-matrix.yml` bridge builds, each of which builds one
+# package per invocation so its uploaded library resolves the per-package set an
+# entry names. Three
 # mechanisms keep that lockstep rather than a reader's diligence: a
 # `default-members` check in `run_gate` resolves a bare `cargo build` at this
 # root, so a member that unifies a nullifier into its siblings fails whether or
@@ -467,16 +467,15 @@ EOF
 # tool, not a shipped runtime artifact, and its dependencies are already covered
 # transitively by the `scp-ffi-uniffi` package entry above.
 #
-# The four DEFAULT-feature entries below mirror the "Build shipped bridge
-# artifacts (one package per invocation)" step of
-# `.github/workflows/build-matrix.yml`, which runs
-# `for pkg in scp-core scp-ffi scp-ffi-napi scp-ffi-uniffi; do cargo build
-# --release --target <triple> -p "$pkg" --target-dir target-shipped; done` and
-# uploads what it produces, and `.github/workflows/release.yml` signs those
-# uploads. That loop passes no `--features` argument, so it resolves each
-# package's DEFAULT feature set — a different resolution from the
-# `--no-default-features --features server` one the three bridge entries above
-# gate, and one nothing gated until these entries existed.
+# The four DEFAULT-feature entries below gate each package's DEFAULT feature set,
+# a different resolution from the `--no-default-features --features server` one
+# the three bridge entries above gate. A shipping step of
+# `.github/workflows/build-matrix.yml` once built and uploaded these four
+# configurations; job rust now builds the two Windows DLLs release.yml signs with
+# `--features vendored-openssl`, the entries further down, and no shipping file
+# builds a default-feature bridge. The entries stay, so a default feature set that
+# reaches a nullifier still fails this gate, and `scripts/check-vendored-openssl-scope.sh`
+# still holds each of them free of openssl-src.
 ARTIFACTS=(
   "scp-ffi|--no-default-features --features server"
   "scp-ffi-napi|--no-default-features --features server"
@@ -496,7 +495,8 @@ ARTIFACTS=(
   # The client artifacts `.github/workflows/build-matrix.yml` builds with
   # `--features vendored-openssl`: the npm addon (job typescript-napi), and the
   # Android AAR's `.so` files, the XCFramework and the C ABI library (jobs
-  # kotlin-aar, swift-xcframework, cbindgen). Half 2 of
+  # kotlin-aar, swift-xcframework, cbindgen), and the two Windows DLLs job rust
+  # uploads for release.yml to sign. Half 2 of
   # assert_shipping_invocations_are_gated accepts a shipping line that selects
   # features only when shipping_line_artifact_entry derives one of these strings
   # from it, so a line that changes its feature selection fails this gate until

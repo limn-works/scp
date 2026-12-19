@@ -44,8 +44,13 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
+          # A native arm64 runner, not a cross-compile from x86_64: `scp-node` and
+          # `scp-relay` link SQLCipher against the host's libcrypto, and an x86_64
+          # runner has no arm64 OpenSSL headers or library, so the cross-compile
+          # failed on `openssl/opensslconf.h`. On this runner the leg also runs the
+          # tests, which a cross-compile could not.
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-latest
+            runner: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
             runner: macos-latest
           - target: aarch64-apple-darwin
@@ -76,16 +81,89 @@ jobs:
         shell: bash
         run: echo "PYO3_PYTHON=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
 
-      - name: Install cross-compilation tools (aarch64-linux)
+      - name: Install the host OpenSSL headers (aarch64-linux)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
+          sudo apt-get install -y libssl-dev pkg-config
 
-      # Compile coverage for this target across `default-members`. Its outputs
-      # are not uploaded: a later `cargo test` step rewrites them.
+      # Job sign-windows of `.github/workflows/release.yml` downloads artifact
+      # `rust-x86_64-pc-windows-msvc` and Authenticode-signs every DLL in it; no
+      # workflow names the `rust-<target>` artifact of any other target, so only the
+      # Windows leg builds and uploads one. The two DLLs are the npm addon and the
+      # uniffi library, each built in the configuration its client artifact ships
+      # (jobs typescript-napi and cbindgen), so each carries an OpenSSL compiled from
+      # source and loads no libcrypto from the user's machine.
+      #
+      # These steps run before any other cargo step, and the upload follows them, so
+      # the DLLs uploaded are the ones these two invocations wrote: no later build or
+      # test step can overwrite them before the upload reads them. One package per
+      # invocation, because resolver 2 unifies features across the packages of one
+      # invocation, and `scripts/check-shipped-feature-graph.sh` gates each package's
+      # own set.
+      #
+      # pwsh, not bash: Git Bash puts its MSYS perl first on PATH, and openssl-src's
+      # Configure exits 2 under that perl. Under pwsh, `perl` is the runner image's
+      # Strawberry Perl, as jobs typescript-napi and cbindgen rely on.
+      - name: Setup NASM (Windows)
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/pinned-tool
+        with:
+          tool: nasm
+
+      - name: Build the npm addon DLL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo build -p scp-ffi-napi --release --target ${{ matrix.target }} --features vendored-openssl
+
+      - name: Build the uniffi DLL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo build --release --target ${{ matrix.target }} -p scp-ffi-uniffi --features vendored-openssl
+
+      # Fails when a DLL loads a libcrypto or libssl, or leaves an OpenSSL symbol for
+      # the loading machine to supply, and prints its dependency list either way.
+      - name: Check the Windows DLLs carry their own OpenSSL
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          bash scripts/assert-no-dynamic-libcrypto.sh \
+            target/${{ matrix.target }}/release/scp_ffi_napi.dll \
+            target/${{ matrix.target }}/release/scp_ffi_uniffi.dll
+
+      - name: Upload Rust artifacts (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rust-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/scp_ffi_napi.dll
+            target/${{ matrix.target }}/release/scp_ffi_uniffi.dll
+          if-no-files-found: error
+          retention-days: 7
+
+      # The steps below compile and test `default-members`, which include `scp-node`
+      # and `scp-relay`. Those link SQLCipher against the host's libcrypto, as they do in
+      # the runtime image (`scripts/check-vendored-openssl-scope.sh` holds that), and a
+      # Windows runner has no OpenSSL that libsqlite3-sys's build script finds: it
+      # panics unless OPENSSL_DIR names one. vcpkg, which the Windows image ships,
+      # builds OpenSSL from a source archive whose SHA-512 its port pins. The test
+      # binaries load `libcrypto-3-x64.dll` from its `bin` directory, so that directory
+      # goes on PATH. Nothing built from here on is uploaded.
+      - name: Install OpenSSL for the server crates (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(cygpath -u "${VCPKG_INSTALLATION_ROOT:?the Windows image sets VCPKG_INSTALLATION_ROOT}")"
+          "$root/vcpkg" install openssl:x64-windows-release
+          dir="$(cygpath -w "$root/installed/x64-windows-release")"
+          ls "$root/installed/x64-windows-release/lib" "$root/installed/x64-windows-release/bin"
+          echo "OPENSSL_DIR=$dir" >> "$GITHUB_ENV"
+          echo "$dir\\bin" >> "$GITHUB_PATH"
+
+      # Compile coverage for this target across `default-members`.
       - name: Build all crates
         shell: bash
         run: cargo build --release --target ${{ matrix.target }}
@@ -97,49 +175,9 @@ jobs:
       # pull request and then fail `dead_code` here, at tag time. Check
       # `release-test-features` in scripts/tests/ci-gate/ci_gate_selftest.py fails
       # when the two lists differ.
-      - name: Run tests (native targets only)
-        if: >-
-          matrix.target != 'aarch64-unknown-linux-gnu'
+      - name: Run tests
         shell: bash
         run: cargo test --workspace --release --target ${{ matrix.target }} --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
-
-      # Builds every uploaded binary, one package per invocation, into a target
-      # directory no other step writes.
-      #
-      # Two hazards make both properties load-bearing. Resolver 2 unifies
-      # normal-dependency features per invocation, so building several packages
-      # at once resolves a union rather than each package's own set — and
-      # `scripts/check-shipped-feature-graph.sh` gates each package's own set.
-      # A `cargo test` step rebuilds these same cdylib targets under its test
-      # feature flags and overwrites them in `target/`, so an upload reading
-      # `target/` would ship whatever ran last rather than a release build.
-      # `.github/workflows/release.yml` Authenticode-signs every DLL in this
-      # artifact, so a signature would otherwise cover a test-featured binary.
-      #
-      # `shell: bash` is load-bearing on runner windows-latest, where GitHub
-      # runs a `run:` script under PowerShell unless a step names a shell.
-      # PowerShell parses neither `for pkg in …; do` nor `done`, so this step
-      # failed before its first `cargo build`, job rust for target
-      # x86_64-pc-windows-msvc uploaded no artifact, and job sign-windows in
-      # .github/workflows/release.yml found no DLL to Authenticode-sign.
-      - name: Build shipped bridge artifacts (one package per invocation)
-        shell: bash
-        run: |
-          for pkg in scp-core scp-ffi scp-ffi-napi scp-ffi-uniffi; do
-            cargo build --release --target ${{ matrix.target }} \
-              -p "$pkg" --target-dir target-shipped
-          done
-
-      - name: Upload Rust artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: rust-${{ matrix.target }}
-          path: |
-            target-shipped/${{ matrix.target }}/release/libscp_core*
-            target-shipped/${{ matrix.target }}/release/scp_core*
-            target-shipped/${{ matrix.target }}/release/libscp_ffi*
-            target-shipped/${{ matrix.target }}/release/scp_ffi*
-          retention-days: 7
 
   # ---------------------------------------------------------------------------
   # Python wheels — maturin-built manylinux_2_28 / macOS / Windows wheels
