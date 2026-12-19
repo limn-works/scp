@@ -307,7 +307,7 @@ This interoperability layer means GNS can gradually coexist with DNS rather than
 | **Zone enumeration** | Prevented by construction (ZKDF) | Trivial: a key-event log is public |
 | **DHT** | R5N (censorship-resistant routing) | None; the SCP relay network carries identity (`03-identity.md` §3.10) |
 | **Revocation** | Argon2id proof-of-work (~4 days) | A root-asserted key condition in the log (`09-security-model.md` §9.7.1) |
-| **Multi-key architecture** | No (one keypair per zone) | Yes: a threshold root set, one operational role `#active`, and a pre-rotation commitment (`09-security-model.md` §9.7.4.2 definitions) |
+| **Multi-key architecture** | No (one keypair per zone) | Yes: a threshold root set, one operational role `#active` beside host keys for its contexts, and a pre-rotation commitment (`09-security-model.md` §9.7.4.2 definitions) |
 | **Capability delegation** | No | Yes (UCAN chains) |
 | **Attestation chains** | No | Yes (identity attestations to human accountability) |
 | **DNS interop** | Yes (GNS2DNS, DNS2GNS) | No |
@@ -317,7 +317,7 @@ This interoperability layer means GNS can gradually coexist with DNS rather than
 
 **What GNS solves that SCP's identity layer does not:** Memorable naming through petnames and hierarchical delegation. Record encryption preventing observers from reading identity metadata. Zone enumeration prevention — no equivalent of enumerating every key-event log the relay network carries. DNS interoperability for gradual adoption. These are real gaps in SCP's identity model, accepted as trade-offs for global uniqueness and the multi-key architecture.
 
-**What SCP's identity layer solves that GNS does not:** A root set with a signing threshold, one operational role, and a pre-rotation commitment consumed by a reveal, each key in its own custody (`09-security-model.md` §9.7.4.2 definitions). UCAN capability delegation chains. Identity attestation linking agents to humans. Context-scoped pseudonyms preventing cross-context correlation. Resolution by log replay over the SCP relay network, where a verifier checks every event itself and depends on no relay for correctness (`03-identity.md` §3.10.2). These reflect SCP's accountability-first design vs GNS's privacy-first design.
+**What SCP's identity layer solves that GNS does not:** A root set with a signing threshold, one operational role beside host keys for its contexts, and a pre-rotation commitment consumed by a reveal, each key in its own custody (`09-security-model.md` §9.7.4.2 definitions). UCAN capability delegation chains. Identity attestation linking agents to humans. Context-scoped pseudonyms preventing cross-context correlation. Resolution by log replay over the SCP relay network, where a verifier checks every event itself and depends on no relay for correctness (`03-identity.md` §3.10.2). These reflect SCP's accountability-first design vs GNS's privacy-first design.
 
 ### 11.3.6 Protocol Translation (VPN/PT)
 
