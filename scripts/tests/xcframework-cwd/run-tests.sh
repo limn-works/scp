@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Cases for the working directory of every cargo command in bindings/swift/build-xcframework.sh.
+# Cases for the working directory of every cargo command in bindings/swift/build-xcframework.sh
+# and scripts/generate-uniffi-kotlin.sh, the two scripts that build the UniFFI library.
 #
-# THE CRITERION: every cargo command the script runs has the repository root as its working
-# directory, whatever directory the script was started from. Cargo reads `.cargo/config.toml`
-# by searching upward from its working directory, and that file's `[env]` table supplies
-# `LIBSQLITE3_FLAGS=-DSQLITE_ENABLE_MEMORY_MANAGEMENT` (spec 17 §17.6), so a cargo command
-# run from outside the checkout builds the bundled SQLCipher without the option.
+# THE CRITERION: every cargo command each script runs has the repository root as its working
+# directory, whatever directory the script was started from. rustup picks the toolchain from
+# the `rust-toolchain.toml` it finds by searching upward from the working directory, and cargo
+# finds `.cargo/config.toml` the same way, so a cargo command run from outside the checkout
+# builds with the toolchain and configuration of the directory it started in.
 #
-# Each case copies the real script into `<tmp>/repo/bindings/swift/` and runs it from
+# Each case copies the real script to its own path under `<tmp>/repo/` and runs it from
 # `<tmp>/elsewhere`, a directory outside that tree. `cargo`, `rustup`, `xcodebuild`, `lipo`
 # and `uname` are stubs on PATH. The cargo stub records its subcommand and `pwd -P`, and
 # writes the files the script expects each subcommand to produce. Each case then compares
@@ -16,7 +17,6 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../../.." && pwd)"
-SCRIPT="$REPO_ROOT/bindings/swift/build-xcframework.sh"
 PASSED=0
 FAILED=0
 
@@ -37,16 +37,20 @@ case "\$1" in
     printf '{"packages":[],"target_directory":"%s","version":1}\n' "$TARGET"
     ;;
   build)
-    target=""; profile=release
+    target=""; profile=debug
     while [ "\$#" -gt 0 ]; do
       case "\$1" in
         --target) target="\$2"; shift ;;
         --profile) profile="\$2"; shift ;;
+        --release) profile=release ;;
       esac
       shift
     done
-    mkdir -p "$TARGET/\$target/\$profile"
-    touch "$TARGET/\$target/\$profile/libscp_ffi_uniffi.a" "$TARGET/\$target/\$profile/libscp_ffi_uniffi.dylib"
+    dir="$TARGET/\$target/\$profile"
+    mkdir -p "\$dir"
+    touch "\$dir/libscp_ffi_uniffi.a" "\$dir/libscp_ffi_uniffi.dylib"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "\$dir/uniffi-bindgen"
+    chmod +x "\$dir/uniffi-bindgen"
     ;;
   run)
     out=""
@@ -93,17 +97,18 @@ STUB
 chmod +x "$STUBS"/*
 export PATH="$STUBS:$PATH"
 
+# run_case <name> <script path relative to the repository root> [script arguments...]
 run_case() {
-    local name="$1"
-    shift
+    local name="$1" script="$2"
+    shift 2
     local repo="$WORK/repo"
     rm -rf "$repo" "$WORK/elsewhere" "$TARGET"
-    mkdir -p "$repo/bindings/swift" "$repo/crates/scp-ffi/uniffi" "$WORK/elsewhere"
-    cp "$SCRIPT" "$repo/bindings/swift/build-xcframework.sh"
+    mkdir -p "$repo/$(dirname "$script")" "$repo/crates/scp-ffi/uniffi" "$WORK/elsewhere"
+    cp "$REPO_ROOT/$script" "$repo/$script"
     : > "$LOG"
 
     local out
-    if ! out="$(cd "$WORK/elsewhere" && bash "$repo/bindings/swift/build-xcframework.sh" "$@" 2>&1)"; then
+    if ! out="$(cd "$WORK/elsewhere" && bash "$repo/$script" "$@" 2>&1)"; then
         echo "FAIL $name: the script exited non-zero"
         awk '{ print "    " $0 }' <<< "$out"
         FAILED=$((FAILED + 1))
@@ -126,8 +131,12 @@ run_case() {
     fi
 }
 
-run_case "dev build started outside the checkout" --dev
-run_case "full build started outside the checkout"
+XCFRAMEWORK=bindings/swift/build-xcframework.sh
+KOTLIN=scripts/generate-uniffi-kotlin.sh
+run_case "xcframework dev build started outside the checkout" "$XCFRAMEWORK" --dev
+run_case "xcframework full build started outside the checkout" "$XCFRAMEWORK"
+run_case "kotlin bindings debug build started outside the checkout" "$KOTLIN"
+run_case "kotlin bindings release build started outside the checkout" "$KOTLIN" --release
 
 echo "$PASSED passed, $FAILED failed"
 [ "$FAILED" -eq 0 ]

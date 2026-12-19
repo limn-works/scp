@@ -1150,9 +1150,10 @@ jobs:
       # rule requires.
       - name: Run pre-commit clippy scope cases
         run: bash scripts/tests/pre-commit-clippy-scope/run-tests.sh
-      # bindings/swift/build-xcframework.sh started from outside the checkout, with
-      # `cargo` stubbed: every cargo command must run from the repository root, where
-      # cargo reads `.cargo/config.toml` and its LIBSQLITE3_FLAGS (spec 17 §17.6).
+      # bindings/swift/build-xcframework.sh and scripts/generate-uniffi-kotlin.sh started
+      # from outside the checkout, with `cargo` stubbed: every cargo command must run from
+      # the repository root, where rustup finds `rust-toolchain.toml` and cargo finds
+      # `.cargo/config.toml`.
       - name: Run xcframework working-directory cases
         run: bash scripts/tests/xcframework-cwd/run-tests.sh
       # The compile-steps check reads every workflow file with PyYAML, which
