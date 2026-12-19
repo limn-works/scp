@@ -193,8 +193,8 @@ mod tests {
     }
 
     /// 32 bytes that are not a valid compressed Edwards point, so
-    /// `ed25519_dalek::VerifyingKey::from_bytes` (which decompresses eagerly in
-    /// dalek 2.x) rejects them. Y-coordinate = 2 with sign bit 0 is not a
+    /// `ed25519_dalek::VerifyingKey::from_bytes` (which decompresses the point
+    /// eagerly) rejects them. Y-coordinate = 2 with sign bit 0 is not a
     /// square residue, so decompression fails — verified empirically.
     fn non_canonical_key_bytes() -> [u8; 32] {
         let mut bytes = [0u8; 32];
