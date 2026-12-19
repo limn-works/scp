@@ -434,6 +434,16 @@ nothing:
                runs android-sdk's install.py main over a planted SDK root, fails a
                job in which a step before android-sdk writes under the SDK root,
                and runs guard.py against a planted tool cache.
+  test-prebuild
+               The typescript-wasm suite built its `--features testing` wasm
+               from a bun `beforeAll` hook whose limit was 120 s. Bun kills a
+               hook's child process when the limit expires, so on a slow runner
+               (57 s of cargo, then wasm-opt still running at the limit) job
+               typescript-wasm-check failed before a test ran, and the files
+               after it loaded the unoptimized wasm the killed build left
+               behind. The check fails unless each job TEST_PREBUILDS names
+               runs the build command in its own step, before the first step
+               that runs the suite.
   group-partition
                CI runs `--group docs` on every pull request and `--group rest`
                only under the `code` output, so a check missing from GROUPS
@@ -16193,6 +16203,99 @@ def run_release_test_features(inputs: Inputs) -> None:
     )
 
 
+# CRITERION for test-prebuild: no test's verdict depends on how long a build takes. A
+# suite that loads a built artifact runs after a step of its own that builds it, so the
+# build is bounded by the job's timeout alone and a failed build fails that step. A
+# build run from inside the suite runs under the test runner's hook or test time limit.
+# Each entry: job -> (working directory, build command, the test command's first words).
+TEST_PREBUILDS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    # tests/support/load-wasm.ts loads tests/.wasm-test, which `build:wasm:test` writes.
+    "typescript-wasm-check": ("bindings/typescript-wasm", "bun run build:wasm:test", ("bun", "test")),
+}
+
+
+def test_prebuild_gaps(jobs: dict) -> list[str]:
+    """Each TEST_PREBUILDS job that does not build its test artifact in a step before its tests."""
+    gaps = []
+    for job_id, (directory, build, test_words) in TEST_PREBUILDS.items():
+        job = jobs.get(job_id)
+        if not isinstance(job, dict):
+            gaps.append(f"{job_id}: no such job")
+            continue
+        build_steps, test_steps, mixed_steps = [], [], []
+        for index, step in enumerate(job.get("steps") or []):
+            if not isinstance(step, dict) or step.get("working-directory") != directory:
+                continue
+            lines = logical_lines(str(step.get("run") or ""))
+            builds = any(line == build for line in lines)
+            tests = any(tuple(split_command(line)[: len(test_words)]) == test_words for line in lines)
+            if builds and tests:
+                mixed_steps.append(index)
+            elif builds:
+                build_steps.append(index)
+            elif tests:
+                test_steps.append(index)
+        gaps += [f"{job_id}: step {i} runs `{build}` and the tests in one step" for i in mixed_steps]
+        if not test_steps and not mixed_steps:
+            gaps.append(f"{job_id}: no step in {directory} runs `{' '.join(test_words)}`")
+            continue
+        first_test = min(test_steps + mixed_steps)
+        if not any(i < first_test for i in build_steps):
+            gaps.append(f"{job_id}: no step before step {first_test} runs `{build}` in {directory}")
+    return gaps
+
+
+def run_test_prebuild(inputs: Inputs) -> None:
+    print("test-prebuild — a suite's test artifact is built in a step before the suite runs")
+    gaps = test_prebuild_gaps(inputs.jobs)
+    check("every TEST_PREBUILDS job builds its test artifact in a step before its tests", not gaps, "; ".join(gaps))
+
+    # Controls: the build step removed, moved after the tests, or folded into the test
+    # step each report.
+    job_id = "typescript-wasm-check"
+    directory, build, _ = TEST_PREBUILDS[job_id]
+
+    def is_build_step(step: object) -> bool:
+        return (
+            isinstance(step, dict)
+            and step.get("working-directory") == directory
+            and logical_lines(str(step.get("run") or "")) == [build]
+        )
+
+    def mutated(change: Callable[[list], list]) -> dict:
+        jobs = copy.deepcopy(inputs.jobs)
+        jobs[job_id]["steps"] = change(jobs[job_id]["steps"])
+        return jobs
+
+    def removed(steps: list) -> list:
+        return [s for s in steps if not is_build_step(s)]
+
+    def moved_last(steps: list) -> list:
+        return removed(steps) + [s for s in steps if is_build_step(s)]
+
+    def folded(steps: list) -> list:
+        kept = removed(steps)
+        last = kept[-1]
+        last["run"] = f"{build}\n{last.get('run') or ''}"
+        return kept
+
+    check(
+        "the control job carries exactly one build step",
+        sum(is_build_step(s) for s in inputs.jobs[job_id]["steps"]) == 1,
+    )
+    for label, change, expected in (
+        ("removed", removed, "no step before step"),
+        ("moved after the tests", moved_last, "no step before step"),
+        ("folded into the test step", folded, "in one step"),
+    ):
+        found = test_prebuild_gaps(mutated(change))
+        check(
+            f"a {job_id} whose test-wasm build step is {label} is reported",
+            any(g.startswith(f"{job_id}:") and expected in g for g in found),
+            f"{found}",
+        )
+
+
 CHECKS: dict[str, Callable[[Inputs], None]] = {
     "timeout": run_timeout,
     "action-ref": run_action_ref,
@@ -16237,6 +16340,7 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
     "push-skips": run_push_skips,
     "filter-key": run_filter_key,
     "verified-download": run_verified_download,
+    "test-prebuild": run_test_prebuild,
 }
 
 # CRITERION for GROUPS: a check belongs to `docs` when a file outside the `code`
@@ -16297,6 +16401,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "push-skips",
         "filter-key",
         "verified-download",
+        "test-prebuild",
     ),
 }
 
