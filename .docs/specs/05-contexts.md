@@ -1982,7 +1982,7 @@ Until that entry is settled, context creation rejects each example above that de
 
 **Children cannot outlive all parents. No orphans.**
 
-- When a parent context closes (manually or via TTL expiry), the parent-child relationship severs. The `on_sever` action configured for that parent executes.
+- When a parent context closes (manually or via TTL expiry), the parent-child relationship severs. The `on_sever` action configured for that parent executes. A child's running context would make the `.evict_unique_members` and `.cascade_close` outcomes by a Commit its context leaf authors, which no member of the child can check without the parent's state. Until `00-open-questions.md` "Changes a parent forces on a child context" is settled, no running context makes either, and context creation rejects a parent link whose `on_sever` is other than `.preserve_membership` (§5.13.4).
 - If the last parent closes, the child closes regardless of `on_sever` configuration. A child with no parents has no trust anchors and no structural governance authority. It closes. Even `.preserve_membership` cannot prevent this — the option preserves membership through individual parent severances, not through the loss of all parents.
 - Children can close independently without affecting any parent. A child closing is logged in every parent's event log.
 
