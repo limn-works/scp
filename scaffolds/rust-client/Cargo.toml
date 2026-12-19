@@ -14,13 +14,14 @@ scp-identity = { path = "../../crates/scp-identity" }
 scp-node = { path = "../../crates/scp-node" }
 scp-platform = { path = "../../crates/scp-platform", features = ["sqlite"] }
 scp-transport = { path = "../../crates/scp-transport" }
-bs58 = "0.5"
 hex = "0.4"
 rand = "0.8"
-serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
+# The session test creates its identity through the test-only pre-rotation custody
+# of `testing`; the standalone-crate gate checks the graph without dev-dependencies.
+scp-platform = { path = "../../crates/scp-platform", features = ["sqlite", "testing"] }
 tempfile = "3"
 
 [workspace]
