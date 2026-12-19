@@ -552,11 +552,13 @@ Request bodies are limited to **64 KiB**. Requests exceeding this limit are reje
 
 ## 18.11 HTTP Broadcast Projection
 
+Until `00-open-questions.md` "How a node projects a context's content" is settled, no node holds a broadcast key or opens a stored blob (`05-contexts.md` §5.16.1), and `enable_broadcast_projection` is not in force.
+
 Broadcast contexts (§5.14) distribute content to unlimited audiences using per-author AES-256 keys instead of MLS group encryption. The content is encrypted on the wire but intended for broad consumption — subscribers decrypt using the author's broadcast key. HTTP broadcast projection decrypts and re-serves this content over standard HTTP, enabling CDN distribution, web readers, RSS aggregation, search engine crawling, and monitoring dashboards.
 
 ### 18.11.1 Design Rationale
 
-Projection is **author-side only**. The relay cannot decrypt broadcast content (§9.9.1 — relays are untrusted dumb pipes that see only encrypted blobs). The author's `ApplicationNode` holds the broadcast keys and is the only entity that can decrypt its own broadcast content for HTTP serving.
+Projection is **author-side only**. The relay cannot decrypt broadcast content (§9.9.1 — relays are untrusted dumb pipes that see only encrypted blobs). The design this section describes, held above, gives the author's `ApplicationNode` the broadcast keys and makes it the only entity that can decrypt its own broadcast content for HTTP serving.
 
 Use cases:
 
@@ -726,7 +728,7 @@ This differs from normal key rotation (where old keys are retained for the TTL w
 
 ### 18.11.6 Security Properties
 
-- **Author's own keys only.** The node holds the broadcast keys it created. It cannot project contexts it merely subscribes to.
+- **Author's own keys only.** In the design held above, a node would hold only the broadcast keys it created, so it could not project contexts it merely subscribes to.
 - **Read-only.** Projection endpoints serve content; they do not accept writes. The write path remains the SCP protocol (MLS or broadcast envelope).
 - **Context-governed authentication.** Projection endpoints enforce authentication consistent with the context's `BroadcastAdmission` mode (§5.14.4):
   - **Open contexts** (`BroadcastAdmission::Open`): content served without authentication. Broadcast content was intended for broad distribution — the projection makes already-public content accessible via HTTP.

@@ -16,7 +16,7 @@ Offline durations are classified into three tiers, each with a progressively str
 | **Tier 2 (Extended)** | 4 hours -- 7 days | State snapshot comparison + delta sync with selective epoch reconstruction | May lose access to messages encrypted in skipped epochs (forward secrecy preserved). Covers overnight offline, travel, hardware issues. |
 | **Tier 3 (Long)** | > 7 days | Forced re-join via MLS group state reset | Loses access to messages in the gap. Identity, role, and event log history are preserved. Last resort for extended disconnection. |
 
-Tier classification uses `saturating_sub` for the duration calculation -- SCP does not require synchronized clocks (section 9.8.3). If the reconnection timestamp precedes the last relay contact (clock skew), the duration is treated as zero (Tier 1).
+Tier classification uses `saturating_sub` for the duration calculation -- SCP does not require synchronized clocks (section 9.8.3). If the reconnection timestamp precedes `last_relay_contact` (clock skew), the duration is treated as zero (Tier 1).
 
 ```
 classify_offline_duration(last_relay_contact, now) -> OfflineTier:
@@ -26,7 +26,7 @@ classify_offline_duration(last_relay_contact, now) -> OfflineTier:
     else:                             return Long       // > 7 days
 ```
 
-`last_relay_contact` is the member's last successful relay interaction for the context. Creating a context, joining it by Welcome, and importing it record the current time as the first value; restoring a context from local storage records nothing, because the value measures how long the member was offline. A reconnection fails a context with no recorded value instead of classifying it, and reconnects the other contexts.
+`last_relay_contact` is the time of a member client's last successful contact with its context's running context; its name is a stored key and stays. Creating a context, joining it by Welcome, and importing it record the current time as the first value; restoring a context from local storage records nothing, because the value measures how long the member was offline. A reconnection fails a context with no recorded value instead of classifying it, and reconnects the other contexts.
 
 All tiers use the Merkle event log (ADR-011) as the state reconciliation mechanism and running-context catch-up over a context link (§23.4.1 source 1) as the primary message recovery path.
 
@@ -38,7 +38,7 @@ When a member client cannot reach its running context, it queues its outbound me
 
 - Messages are serialized to their inner envelope form (signed, padded) and stored in `ProtocolRepository` under `queue/{context_id}/{seq:020d}`. The inner envelope is fully constructed (including signature and padding) but NOT MLS-encrypted -- MLS encryption requires the current epoch's key schedule, which may advance while offline. MLS encryption is applied at drain time using the then-current epoch. A message held by the sender hold of `09-security-model.md` §9.7.1 ("A rotated device holds its in-group sends") is stored unsigned and is signed at release under the new leaf's key; these bounds and `QueueOverflow` apply to it.
 - The queue is bounded at **1,000 messages per context** and **10,000 messages total** across all contexts. When full, the oldest messages are dropped with a `QueueOverflow` event emitted to the application layer.
-- Queue entries include a `queued_at` timestamp. On reconnection, entries older than the context's `blob_ttl` (or 7 days if no TTL) are discarded -- they would expire on relays before delivery anyway.
+- Queue entries include a `queued_at` timestamp. On reconnection, entries older than the context's `blob_ttl` (or 7 days if no TTL) are discarded.
 - The queue drains automatically on reconnection, after MLS epoch catch-up completes. Messages are MLS-encrypted with the current epoch's key schedule and sent in queue order.
 
 **Why deferred encryption:** The MLS epoch may advance while the member is offline. Encrypting at queue time would bind the message to a stale epoch, making it undecryptable by members who have advanced. Deferring MLS encryption to drain time ensures queued messages are encrypted with the current (post-catch-up) epoch.
@@ -116,7 +116,7 @@ When a member has been offline for more than 7 days, or when the epoch catch-up 
 
 Any one of the following triggers a group state reset:
 
-1. Offline duration exceeds 7 days (measured from last successful relay interaction timestamp, persisted in `ProtocolRepository`).
+1. Offline duration exceeds 7 days (measured from `last_relay_contact`, §23.1, persisted in `ProtocolRepository`).
 2. Epoch catch-up fails: running-context catch-up, peer request, and Welcome-based fast-forward all failed.
 3. The context's governance model explicitly requests reset (governance action).
 
@@ -131,7 +131,7 @@ Any one of the following triggers a group state reset:
    - **(c) Nonce uniqueness.** Maintain a deduplication cache of `(member_did, nonce)` pairs with a 60-second TTL. Reject any request whose nonce has been seen within the TTL window. The 60-second TTL is 2x the freshness window to prevent replay after nonce eviction at the window boundary. Cache capacity: bounded at 10,000 entries with oldest-first eviction.
 
 2. An online member that holds both `MemberRemove` and `MemberInvite` (typically an admin) processes the reset in one Commit: (a) removes the offline member's stale leaf node via MLS `remove_member()`, (b) re-adds the member using a fresh KeyPackage whose `0xFF03` attestation is newer than the stale leaf's, via MLS `add_member()`, (c) carries the member's `ResetRequest` in the Commit's governance block, where every receiver verifies its signature under the `active_key` of the member's re-added leaf (`09-security-model.md` §9.7.1, 'The attested key is group state') and accepts it only when its `reset_counter` is above the member's reset counter floor, its `member_since` is the member's join point, and its `last_known_epoch` is at most the Commit's sending epoch, so the request executes once (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.7), and (d) carries the Commit's Welcome in its submission's `side` (`05-contexts.md` §5.16.5, "Submission"), and its running context delivers that Welcome in a join bundle after it finalizes the Commit (`05-contexts.md` §5.16.2 item 3). It submits the reset Commit to its running context with the class its proposals give, a Remove (`05-contexts.md` §5.16.2 item 1), and when its running context refuses it because another Commit took that epoch, it re-checks the request against the new state and submits a new reset Commit (§23.4.1). The checks in step 1 protect the plaintext path; the block check binds the reset to the member's own request for every member, and no member resets another without that request or an executed `ResetMember` governance action. A member that does not receive the Welcome of its executed reset signs a new request with a higher `reset_counter` and publishes it: the executed request's counter became its floor, so the new request is accepted and the old one is not.
-3. The reconnecting member processes the Welcome, running the installer check of `09-security-model.md` §9.7.1 ("a member that installs a tree it did not build"), which fetches each held key position's chain from relays by its recorded digests, joining the group at the current epoch. They request sender keys for all current members via the pull-based protocol (ADR-007).
+3. The reconnecting member processes the Welcome, running the installer check of `09-security-model.md` §9.7.1 ("a member that installs a tree it did not build"), which fetches each held key position's chain from nodes by its recorded digests, joining the group at the current epoch. They request sender keys for all current members via the pull-based protocol (ADR-007).
 4. The reconnecting member's outbound queue is drained using the new epoch's key schedule.
 5. A `MemberReset` event (distinct from `MemberLeft` + `MemberJoined`) is appended to the event log, recording the reset member and the request's `last_known_epoch`, `reset_counter`, and `reason`; its `actor_did` is the member that processed it, and the Commit that carries it fixes the new epoch, so the leaf holds no value the request did not sign (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6). It changes no role, join point, or conflict key (`07-trust-validation-and-capabilities.md` §7.3.1.1).
 
@@ -174,11 +174,11 @@ Concurrent offline operations create conflicts when two or more members make inc
 
 **Concurrent sender key rotations.** If a sender rotates their key while a peer is offline, the peer requests the new key on reconnection (Phase 4 of the reconnection protocol). Only the current key is needed -- intermediate keys are irrelevant.
 
-**Context closure during offline.** If a context was closed or expired while the member was offline, the reconnecting member discovers this during relay catch-up. The member processes the closure locally, destroys key material per the context's memory scope, and discards any queued messages for that context.
+**Context closure during offline.** If a context was closed or expired while the member was offline, the reconnecting member discovers this during running-context catch-up (§23.3 Phase 1). The member processes the closure locally, destroys key material per the context's memory scope, and discards any queued messages for that context.
 
 ## 23.7 Event Log Reconciliation
 
-The Merkle event log (ADR-011) is the authoritative state record. After relay catch-up and epoch reconciliation, the SDK verifies event log consistency:
+The Merkle event log (ADR-011) is the authoritative state record. After running-context catch-up and epoch reconciliation, the SDK verifies event log consistency:
 
 1. **Exchange checkpoints.** The reconnecting member generates a `ConsistencyCheckpoint` from their local log state and sends it to the context. Online members compare and respond with their own checkpoints.
 2. **Compare Merkle roots.** If roots match at the same event count, the logs are consistent -- no further action.
@@ -232,7 +232,7 @@ If the transaction fails, neither the MLS group state nor the grace window entri
 
 1. Discard all grace window entries.
 2. Destroy any old epoch key material and every retained epoch's leaf map.
-3. Mark the context as requiring reconnection (`needs_reconnect = true`). The reconnection protocol (section 23.3) requires network I/O that is not available during context restore at startup. When message processing begins for the affected context (i.e., at least one relay WebSocket connection is re-established), the SDK MUST detect the `needs_reconnect` flag and initiate the reconnection protocol before processing any new messages. The flag is cleared once the reconnection protocol completes successfully.
+3. Mark the context as requiring reconnection (`needs_reconnect = true`). The reconnection protocol (section 23.3) requires network I/O that is not available during context restore at startup. When message processing begins for the affected context (i.e., its member client reaches its running context again (§23.3)), the SDK MUST detect the `needs_reconnect` flag and initiate the reconnection protocol before processing any new messages. The flag is cleared once the reconnection protocol completes successfully.
 4. Log an `EpochGraceStoreInconsistency` warning to the application layer.
 
 This fallback is conservative -- it prioritizes forward secrecy (destroy keys) over message recovery (retain keys). Messages encrypted under the lost epoch keys are unrecoverable, which is the same outcome as a grace window expiring normally.
@@ -297,7 +297,7 @@ During event log reconciliation (section 23.7, Phase 3 of the reconnection proto
 
 Sync errors are categorized by the reconnection phase in which they occur:
 
-- **RelayCatchUpFailed** -- Phase 1 relay catch-up failed.
+- **RelayCatchUpFailed** -- Phase 1 running-context catch-up failed.
 - **EpochCatchUpFailed** -- Phase 2 MLS epoch catch-up failed.
 - **EventLogSyncFailed** -- Phase 3 event log sync failed.
 - **SenderKeyTimeout** -- Phase 4 sender key re-acquisition timed out.
@@ -440,7 +440,7 @@ The computed difference between two `ContextSnapshot` values, for the efficient 
 
 ### 23.16.6 EquivocationAlert
 
-Raised when a member detects relay equivocation (§9.9.3, §23.7), and recordable in the event log.
+Raised when a member verifies a proof of an operator's equivocation (§9.9.3, §23.7 step 4), and recordable in the event log.
 
 | Field | Type | Description |
 |-------|------|-------------|

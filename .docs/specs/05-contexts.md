@@ -29,7 +29,7 @@ Context creation is a multi-step operation that can fail at any point. The proto
 | Step | Operation | Failure rollback |
 |------|-----------|-----------------|
 | 1 | Governance validation (ceiling policy, roles, template conformance) | No state created. Return an error to the creating operator. |
-| 2 | Genesis record: every operator signs it, and `context_id` derives from its `genesis_hash` (§5.16.6) | Discard the genesis body and every signature collected for it. Return an error. |
+| 2 | Genesis record: every operator signs it, and `context_id` derives from its `genesis_hash` (§5.16.6). Until `00-open-questions.md` "Creation API for a multi-operator genesis" is settled, no `create_context` call founds a context whose genesis record names more than one operator, because the exchange that gathers their signatures is undefined. | Discard the genesis body and every signature collected for it. Return an error. |
 | 3 | Start checks, then the MLS group founded with the context leaf, the join-time key, and the storage key (§5.16.2, "Start") | Destroy the MLS group state, the context leaf's keys, the join-time key, and the storage key. Return an error. |
 | 4 | Chain positions 0 to 2 (genesis record, start record, operator Adds), the `ContextCreated` event-log leaf, and the operators' role capabilities | Destroy the chain, the event log, the role capabilities, and everything step 3 created. Return an error. |
 | 5 | Address record publication (§5.16.5), after which the running context accepts connections and delivers each operator's Welcome | Destroy all running-context state. Return an error. |
@@ -1034,7 +1034,7 @@ Contexts gain an optional time-to-live — a declared lifespan after which the c
 
 When TTL expires:
 
-- Context is closed. No new actions are accepted.
+- Context is closed. No new actions are accepted. Whether a TTL-close Commit carries a leaf, and what lets a member accept one, is open (`00-open-questions.md`, "Leaves of a Commit that a context leaf authors"). Until this is settled, no running context authors a TTL-close Commit.
 - Encryption keys can be destroyed per the context's memory scope (§5.11), making content physically unreadable.
 - **Durable data persists.** The context's existence, its metadata, its participants, and participation record contributions survive. Context is durable data — the interaction inside may be ephemeral, but the fact of the interaction is permanent.
 
@@ -1342,7 +1342,7 @@ Example policy: "Auto-accept `bilateral-ephemeral` contexts from any identity on
 
 ### 5.12.3 SDK Convenience Surface
 
-The SDK provides template-based creation as the primary context creation path, with explicit `ContextParams` as the advanced path. Template-based creation is a single call that builds a genesis record, collects its operators' signatures, and starts its running context in a node on a computer (§5.16.2, "Start").
+The SDK provides template-based creation as the primary context creation path, with explicit `ContextParams` as the advanced path. For a genesis record that names one operator and needs no other party's consent, template-based creation is a single call that builds that record, has that operator sign it, and starts its running context in a node on a computer (§5.16.2, "Start"). A standing pair that `id_hi` builds also needs `id_lo`'s consent before it starts (§5.15.8), and how that consent travels is undefined (`00-open-questions.md`, "Creation API for a multi-operator genesis"). How creation collects signatures for a genesis record that names more than one operator is open (`00-open-questions.md`, "Creation API for a multi-operator genesis"); until it is settled, no `create_context` call founds a context whose genesis record names more than one operator, because the exchange that gathers their signatures is undefined.
 
 ```
 // Primary path: template-based creation
@@ -2333,22 +2333,22 @@ The security invariant governing which operations belong in the sync-persisted t
 
 ### 5.15.4 Cross-Context Operations Use Sagas
 
-Operations spanning **2+ distinct** contexts — currently just cross-context outlet invocation (§6.2.4) — execute as coordinated sagas driven by a supervisor that never allows contexts to await each other directly. (Standing-pair creation, §5.15.8, is **not** a saga: a standing pair is one context with two members and one running context, so it has no cross-context atomicity to coordinate.) Phase states and the predicates that select among their outgoing transitions:
+Operations spanning **2+ distinct** contexts — currently just cross-context outlet invocation (§6.2.4) — execute as sagas whose two sides run in their own contexts' running contexts. A's running context opens a peer link to B's running context, and the two exchange the saga's phase records in SagaPhase frames; each running context appends each phase record to its own chain before it sends it and journals each phase durably before it acts on the next (`06-cross-context-communication.md` §6.2.4, "Transport leg"). B takes `caller_context_id` from the operators whose record signatures authenticated that peer link, and `caller_did` from A's Prepare phase record (§6.2.4, "Caller authentication"). How a member learns a saga's terminal state is open (`00-open-questions.md`, "How a member learns a saga's terminal state"). (Standing-pair creation, §5.15.8, is **not** a saga: a standing pair is one context with two members and one running context, so it has no cross-context atomicity to coordinate.) Phase states and the predicates that select among their outgoing transitions:
 
 ```
-Initiated --[supervisor begins Prepare]--> PreparingA
+Initiated --[A begins Prepare]--> PreparingA
 PreparingA --[A returns Prepared]--> PreparingB
 PreparingA --[A returns Rejected | Prepare timeout]--> Aborting
 PreparingB --[B returns Prepared]--> Committing
 PreparingB --[B returns Rejected | Prepare timeout]--> Aborting
-Committing --[both actors return Committed]--> Committed (terminal)
+Committing --[B returns Committed and A applies Commit-A]--> Committed (terminal)
 Committing --[retry budget exhausted]--> NeedsRepair (terminal)
-Aborting   --[all participants ack Abort]--> Aborted (terminal)
+Aborting --[its side appends and sends an Abort phase record, or receives one]--> Aborted (terminal)
 ```
 
-Each phase transition is synchronously persisted to a durable journal (§17.16) before any outbound effect of that phase — including the phase message dispatched to the next participating actor — is visible. Journal durability is the gate; the subsequent phase message and any other observer channel (§5.15.3) follow after the journal's durable acknowledgment. On process restart the supervisor replays unresolved journal entries.
+Each phase transition is synchronously persisted to a durable journal (§17.16) before any outbound effect of that phase — including the phase record sent to the other side — is visible. Journal durability is the gate; the subsequent phase message and any other observer channel (§5.15.3) follow after the journal's durable acknowledgment. How each running context recovers its side of a saga after a restart, when the other side runs in another node, is open (`00-open-questions.md`, "Saga crash recovery across running contexts"). §17.16.4's restore-then-replay pass assumes every participant resident in one process.
 
-Concurrent sagas are serialized at the granularity of their **participant context set**, not supervisor-wide. A saga reserves the set of contexts it spans (one `saga_pending` slot per context-actor); a second saga whose participant set is disjoint proceeds concurrently, while a second saga whose participant set **overlaps** — shares **at least one** context with — an in-flight saga is rejected with a typed **saga-busy** error (the contended context's slot is already held; surfaced consistently across bindings). Overlap is non-empty participant-set intersection: sharing a single context is sufficient to conflict, so two sagas that share only one common context (e.g. two cross-context outlet invocations that share a common target context) serialize at that shared context and never run concurrently. A `NeedsRepair` outcome **releases** the concurrency reservation: an operator action still resolves the divergence, but a stuck saga MUST NOT wedge unrelated sagas. (`NeedsRepair` is **FSM-terminal** — the automatic retry machine stops there, per the FSM above — but is **not a *resolved* state**: §17.16.1's unresolved-saga scan still loads it for crash-recovery and it is cleared only by operator repair or on the next process start (§17.16). An outlet-invoke divergence (§6.2.4) can therefore stay unresolved until then — which is exactly why the concurrency reservation is released the moment the saga reaches `NeedsRepair`, rather than held until resolution.)
+Concurrent sagas are serialized at the granularity of their **participant context set**, not supervisor-wide. A saga reserves the set of contexts it spans (each participating context's running context reserves its own `saga_pending` slot when it Prepares, and answers a Prepare with saga-busy while it holds one); a second saga whose participant set is disjoint proceeds concurrently, while a second saga whose participant set **overlaps** — shares **at least one** context with — an in-flight saga is rejected with a typed **saga-busy** error (the contended context's slot is already held; surfaced consistently across bindings). Overlap is non-empty participant-set intersection: sharing a single context is sufficient to conflict, so two sagas that share only one common context (e.g. two cross-context outlet invocations that share a common target context) serialize at that shared context and never run concurrently. A `NeedsRepair` outcome **releases** the concurrency reservation: an operator action still resolves the divergence, but a stuck saga MUST NOT wedge unrelated sagas. (`NeedsRepair` is **FSM-terminal** — the automatic retry machine stops there, per the FSM above — but is **not a *resolved* state**: §17.16.1's unresolved-saga scan still loads it for crash-recovery and it is cleared only by operator repair or on the next process start (§17.16). An outlet-invoke divergence (§6.2.4) can therefore stay unresolved until then — which is exactly why the concurrency reservation is released the moment the saga reaches `NeedsRepair`, rather than held until resolution.)
 
 Commit retry budget: three retries (500 ms / 1 s / 2 s delays), then terminal `NeedsRepair` requiring operator action or process restart. No indefinite retry loop.
 
@@ -2512,11 +2512,11 @@ A running context founds its context's MLS group with a leaf of its own, its con
 - **No member's act.** A signature under a context leaf counts as no member's act: no vote, no proposal, no application message attributed to an identity, and no own-device Commit.
 - **What it authors.** A context leaf authors only these Commits, each of which its running context executes:
   - executed governance actions;
-  - TTL close (§5.10);
+  - TTL close (§5.10). Whether a TTL-close Commit carries a leaf, and what lets a member accept one, is open (`00-open-questions.md`, "Leaves of a Commit that a context leaf authors"). Until this is settled, no running context authors a TTL-close Commit.
   - operator changes (§5.16.4);
   - its own Updates, and its replacement after a move;
   - re-seats on a recovered identity's signed request (§5.16.7);
-  - a Commit that admits operators: at founding, one Commit at position 2 that Adds one leaf for each genesis operator, from a KeyPackage that operator signs and delivers with its first host assignment, each passing `09-security-model.md` §9.7.1 checks; and, in an operator change's executing Commit, an Add for each added operator that holds no leaf, from a KeyPackage that change carries. A running context delivers each Welcome as an invitation (§5.12.3.3).
+  - a Commit that admits operators: at founding, one Commit at position 2 that Adds one leaf for each genesis operator, from a KeyPackage that operator signs and delivers with its first host assignment, each passing `09-security-model.md` §9.7.1 checks (Until `00-open-questions.md` "Leaves of a Commit that a context leaf authors" is settled, no member accepts a founding Commit, so no context admits its operators.); and, in an operator change's executing Commit, an Add for each added operator that holds no leaf, from a KeyPackage that change carries. A running context delivers each Welcome as an invitation (§5.12.3.3).
 
   It also authors context records that its running context appends to its chain, a saga's phase records among them. A context record (kind 0x11) is `BE8(record_type) ‖ body`:
   - 0x01 start: `BE32(m) ‖ m × assignment`, one assignment per operator, ascending by operator;
@@ -2720,7 +2720,7 @@ genesis_record = genesis_body ‖ n × signature (64) ‖ [key_state_head (32) �
 | `signature` | One per operator, in operator order: a signature over `genesis_hash` by that operator's `#active` key at its `key_state_head`. |
 | `key_state_head`, `consent` | Present only for a standing pair whose operators do not include `id_lo` (below). |
 
-- **Who signs.** Every operator a genesis record lists signs it, because naming an identity as an operator needs that identity's act. A verifier checks each signature as log-anchored evidence (`09-security-model.md` §9.7.1): under a key that operator's key-event log lists `Current` in an `#active` role at a position its `key_state_head` names.
+- **Who signs.** Every operator a genesis record lists signs it, because naming an identity as an operator needs that identity's act. Until `00-open-questions.md` "Creation API for a multi-operator genesis" is settled, no `create_context` call founds a context whose genesis record names more than one operator, because the exchange that gathers their signatures is undefined. A verifier checks each signature as log-anchored evidence (`09-security-model.md` §9.7.1): under a key that operator's key-event log lists `Current` in an `#active` role at a position its `key_state_head` names.
 - **Strict parsing.** A reader rejects a `has_predecessor` other than 0 or 1, and rejects bytes after a genesis record's last signature or, when present, its consent.
 - **No host key.** A genesis record names no host key, because a host key carries no per-context scope (§5.16.5).
 - **Context identifier.** A genesis hash determines a context's identifier, so two genesis records never share an identifier.
@@ -2806,7 +2806,7 @@ A link survives neither a host-key rotation nor a move: a member reconnects and 
 2. its record signatures pass acceptance (§5.16.5);
 3. its item hash matches an item it received;
 4. its item is valid at p: a member item's `ad` names a head at or below p − 1 on its chain; its `sender` and `leaf_index` match its MLS sender leaf; its sender is admitted and its `sender_seq` is that leaf's next; its outside fields equal its `ad`; a Commit's class equals its proposals' class; a Commit meets per-epoch and class rules and `09-security-model.md` §9.7.1; only a context leaf's Commit changes a reserved field (§5.16.3); an application message's epoch lies in a segment current at p (§5.16.2 item 11);
-5. every state change its item makes follows from governance state at p − 1 (§5.9), and each Commit that a context leaf authors corresponds to an action executed at p − 1 or earlier, carries in its `side` a re-seat request that "Re-seat" admits, or is an Update of its own leaf alone (§5.16.3, "Replacement").
+5. every state change its item makes follows from governance state at p − 1 (§5.9), and each Commit that a context leaf authors corresponds to an action executed at p − 1 or earlier, carries in its `side` a re-seat request that "Re-seat" admits, is an Update of its own leaf alone (§5.16.3, "Replacement"), or is the Commit at position 2 that Adds one leaf for each genesis operator from a KeyPackage that operator signed (§5.16.3, "What it authors").
 
 On a failure of check 1, 2, or 3, a member client requests that entry again. A failure of check 4 or 5 on an entry that passed check 2 is its own observation of an invalid item.
 
