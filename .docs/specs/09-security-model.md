@@ -779,6 +779,8 @@ Note: The actor's identity key in the role `signing_key_id` names signs, and the
 
 Note: the preimage binds `key_state_head`, which is what makes this structure the log-anchored evidence class of §9.7.1 rather than the attestation class. A verifier that read an unsigned `key_state_head` would take the anchoring position from the signer, so the field is inside the signed preimage. §9.15 states the structure's field semantics and the limit the class carries for a key the state lists retired with a compromise position.
 
+**Ruling (2026-08-25): Alec cut the custody-violation record and `CounterAttestation` from the protocol.** `27-attestations.md` §27.1.3 states the ruling and lists every artifact that still specifies either record. The two preimage tables below, the `violation_reference` derivation between them, and the two domain-separator rows §9.18.2 registers describe what the `scp-protocol` crate still carries. A new implementation builds neither record, and the removal that carries out the ruling deletes these tables (`25-test-vectors.md` §25.25).
+
 **ScpCustodyViolationAttestation** — domain: `"SCP-CUSTODY-VIOLATION-V1:"`
 
 ADR-039, the shared human-agent identity model ADR-063 supersedes, defines a custody violation at enforcement-stack layer 4 as a permanent record that one verifier writes about a subject who never consented to it. A reader must be able to establish which verifier wrote a given record, and must be able to detect a record that any other party altered after that verifier signed it. Fields 1 through 7 below feed one P-256 ECDSA signature that carries both properties.

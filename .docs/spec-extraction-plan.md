@@ -134,7 +134,7 @@ Every section of every current spec file, classified as:
 - Key-state structure showing `#0` and `#active` and their roles
 - Wire format for key rotation messages
 - **`ScpKeyCustodyAttestation` service entry format** — the service-record entry declaring the key custody model
-- **`ScpCustodyViolationAttestation` format** — permanent violation logging for Category A violations
+- **`ScpCustodyViolationAttestation` format** — permanent violation logging for Category A violations — **withdrawn: Alec cut the record on 2026-08-25, and `.docs/specs/27-attestations.md` §27.1.3 states the ruling**
 - **Permission category definitions** — Category A (`#0` only), Category B (user-configurable), Category C (context-configurable)
 
 This is a P0 gap for the Identity document — the multi-key architecture is a novel contribution and must be specified precisely enough for independent implementation.
@@ -690,7 +690,7 @@ JSON files, one per category, structured as:
    - **`signing_key_id` field** in InnerEnvelope, ScpCredential, SenderKeyEpochAdvance — how it's serialized and validated
    - **Inner signature preimage** updated to include `signing_key_id` — must match between spec §9.8.1 and ADR-039
    - **`ScpKeyCustodyAttestation`** service-record entry format
-   - **`ScpCustodyViolationAttestation`** format for permanent violation logging
+   - **`ScpCustodyViolationAttestation`** format for permanent violation logging — **withdrawn: Alec cut the record on 2026-08-25, and `.docs/specs/27-attestations.md` §27.1.3 states the ruling**
    - **Permission category definitions:** Category A (`#0` only), Category B (user-configurable), Category C (context-configurable)
    - **`MintSpendingParams` refactoring:** `{ did, key_scope }` replaces `{ issuer_did, agent_did }` — wire format change in §19
 
@@ -789,7 +789,7 @@ Processing order (dependencies first):
     - `signing_key_id` field in InnerEnvelope, ScpCredential, SenderKeyEpochAdvance
     - Inner signature preimage with `signing_key_id` (per ADR-039)
     - `ScpKeyCustodyAttestation` service-record entry
-    - `ScpCustodyViolationAttestation` format
+    - `ScpCustodyViolationAttestation` format — **withdrawn: Alec cut the record on 2026-08-25, and `.docs/specs/27-attestations.md` §27.1.3 states the ruling**
     - `MintSpendingParams` updated format (`{ did, key_scope }` replacing `{ issuer_did, agent_did }`)
     - Key rotation authorization message
     - Service-record entry types (SCPRelay, IdentityPrivateState, etc.)
