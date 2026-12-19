@@ -285,7 +285,8 @@
         "SCP-231",
         "SCP-302",
         "SCP-303",
-        "SCP-304"
+        "SCP-304",
+        "SCP-381"
       ]
     },
     {
@@ -12605,7 +12606,7 @@
         "`reset_ttl_timer` and the `context_reset_ttl_timer` operation have zero occurrences in `crates/` and `bindings/`, through the runtime command, the actor handler, every FFI bridge export, and every SDK wrapper; no code path appends a `TtlExtended` leaf except the leaf derivation of an `ExtendTtl` Commit, and the removal of the operation's entries from `scripts/bridge-aliases.json` and any other enforcement file carries Alec's approval as AGENTS.md requires",
         "No code path appends a `TtlExtensionRejected` leaf: `execute_extend_ttl` in `governance_helpers.rs` no longer appends or credits one, an `ExtendTtl` that lacks an approval sends no Commit and leaves the TTL and the event log unchanged, and the tests in `actor/handlers/broadcast.rs` and `supervisor/supervisor.rs` that assert the rejection leaf or the bilateral reset are rewritten to assert its absence",
         "In a `Majority` context with a TTL whose members include one without `GovernanceVote`, the executor does not send an `ExtendTtl` or `PromoteContext` Commit until it holds that member's approval, and then sends one carrying an approval from every member; an `AddMember` that would make the context's 97th member is refused with `GovernanceError::LimitExceeded` and sends no Commit",
-        "The committer builds exactly the GroupContextExtensions proposal `05-contexts.md` §5.13.3 rule 11 requires, one test per case. A Commit that executes `TransferAdmin`, `AddSigner`, `RemoveSigner`, `ModifyThreshold`, `ReconfigureGovernance` with a `RemoveInactiveSigner`, or `ReconfigureGovernance` with a `ReduceThreshold` carries one proposal whose `0xFF02` extension equals the pre-Commit one except that `governance_policy_hash` is the SHA-256 of the RFC 8785 form of the resulting `GovernanceModelConfig`, `signers` sorted (§5.13.3 'Governance policy'). A Commit that executes a `ChangeRole` granting `GovernanceVote` in a `Majority` context, the same in a `Threshold` context, an `AddMember`, or a `RemoveMember` of a `Threshold` signer carries one proposal whose `0xFF02` extension equals the pre-Commit one except that `governance_state_hash` is the SHA-256 of the RFC 8785 form of the resulting members, roles, and voters, both arrays sorted (§5.13.3 'Governance state', ADR-066 decision 25). A Commit that executes an `ExtendTtl`, and one whose only derived leaves are `MemberReset` leaves, carry one proposal whose `0xFF02` extension equals the pre-Commit one except for `log_head_hash`, and a Commit with an empty block carries one whose extensions equal the pre-Commit ones in every field (ADR-066 decision 32). A Commit that executes a `ModifyCeiling` in a `governed` context carries one proposal whose `0xFF02` extension equals the pre-Commit one except that `ceiling_hash` is `SHA-256(JCS(new ceiling))` (§5.3.2 step 3), and the committer's own next authorization check after that Commit reads the new ceiling. A Commit that executes a `SetEconomicPolicy` carries one proposal whose `0xFF02` extension equals the pre-Commit one except that `economic_policy_hash` is the SHA-256 of the RFC 8785 form of the action's `policy` (§5.13.3 'Economic policy'), and a Commit that records a `ModifyCeiling` or a `SetEconomicPolicy` carries one whose `0xFF02` extension changes only `log_head_hash`; every proposal this criterion names also sets `log_head_hash` as the log-head criterion states",
+        "The committer builds exactly the GroupContextExtensions proposal `05-contexts.md` §5.13.3 rule 11 requires, one test per case. A Commit that executes `TransferAdmin`, `AddSigner`, `RemoveSigner`, `ModifyThreshold`, `ReconfigureGovernance` with a `RemoveInactiveSigner`, or `ReconfigureGovernance` with a `ReduceThreshold` carries one proposal whose `0xFF02` extension equals the pre-Commit one except that `governance_policy_hash` is the SHA-256 of the RFC 8785 form of the resulting `GovernanceModelConfig`, `signers` sorted (§5.13.3 'Governance policy'). A Commit that executes a `ChangeRole` granting `GovernanceVote` in a `Majority` context, the same in a `Threshold` context, an `AddMember`, or a `RemoveMember` of a `Threshold` signer carries one proposal whose `0xFF02` extension equals the pre-Commit one except that `governance_state_hash` is the SHA-256 of the RFC 8785 form of the resulting members, roles, and voters, both arrays sorted (§5.13.3 'Governance state', ADR-066 decision 25). A Commit that executes an `ExtendTtl`, and one whose only derived leaves are `MemberReset` leaves, carry one proposal whose `0xFF02` extension equals the pre-Commit one except for `log_head_hash`, and a Commit with an empty block carries one whose extensions equal the pre-Commit ones in every field (ADR-066 decision 32). A Commit that executes a `ModifyCeiling` in a `governed` context carries one proposal whose `0xFF02` extension equals the pre-Commit one except that `ceiling_hash` is `SHA-256(JCS(new ceiling))` (§5.3.2 step 3) and, when the new ceiling adds or removes `GovernanceVote`, `governance_state_hash` is recomputed with `voters` derived through `ContextRoleState::member_has_capability(member, GovernanceVote)` against the new ceiling (`05-contexts.md` §5.13.3 'Governance state', `07-trust-validation-and-capabilities.md` §7.2.2), and the committer's own next authorization check after that Commit reads the new ceiling. Every computation of `voters` for `governance_state_hash`, at creation, at every Commit, and at join, import and restore, calls `member_has_capability` and reads no role definition directly: a test lowers a ceiling to drop `GovernanceVote` and sees `voters` empty and the hash changed. A Commit that executes a `SetEconomicPolicy` carries one proposal whose `0xFF02` extension equals the pre-Commit one except that `economic_policy_hash` is the SHA-256 of the RFC 8785 form of the action's `policy` (§5.13.3 'Economic policy'), and a Commit that records a `ModifyCeiling` or a `SetEconomicPolicy` carries one whose `0xFF02` extension changes only `log_head_hash`; every proposal this criterion names also sets `log_head_hash` as the log-head criterion states",
         "The 72-hour ceiling timer is deleted (§5.3.2 as ADR-066 decision 18 amends it): `PendingCeilingModification`, `CEILING_CHANGE_NOTIFICATION_PERIOD_SECS`, the `pending_ceiling_modification` governance field and its Class-S accessor, `GovernanceCommand::ApplyPendingCeilingModification` and its actor handler, `governance_helpers::apply_pending_ceiling_modification`, the `ContextEvent::CeilingChangeNotification` variant with its FFI event conversion and its MCP server arm, and the `apply_pending_ceiling_modification` operation have zero occurrences in `crates/` and `bindings/`, through every FFI bridge export and every SDK wrapper; `execute_modify_ceiling` reads no clock and appends no `CeilingModified` leaf, and only a recording Commit carries a `GovernanceProposalRecorded` leaf (criterion on the two Commits below); a test records and then executes a `ModifyCeiling` and finds the new ceiling in effect at every member after the executing Commit merges, with no further call; and the removal of the operation's entries from `scripts/bridge-aliases.json`, `scripts/check-sdk-coverage.py`, and `.docs/standards/sdk-capability-matrix.json` carries Alec's approval as AGENTS.md requires",
         "The 24-hour economic policy timer is deleted (§19.3 as ADR-066 decision 19 amends it): `ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS`, `PendingEconomicPolicyChange`, the `pending_economic_policy_change` governance field with its export and import snapshot field, its persistence and store defaults, and its Class-S accessor, `GovernanceCommand::ApplyPendingEconomicPolicyChange` and its actor handler and supervisor arm, `governance_helpers::apply_pending_economic_policy_change`, and the `ContextEvent::EconomicPolicyChangeNotification` variant with its FFI event conversion and its MCP server arm have zero occurrences in `crates/` and `bindings/`; `execute_set_economic_policy` reads no clock, holds no pending change, and appends no `EconomicPolicyChanged` or `EconomicPolicyApplied` leaf; the §19.4 formula grace period goes with it (§19.4 as decision 19 amends it): `FormulaChange`, `FormulaChangeStatus`, `FormulaChange::is_effective`, `FormulaChange::effective_at`, and the tests that exercise them in `crates/scp-protocol/src/economy/pricing.rs` have zero occurrences in `crates/` and `bindings/`, and no other code reads a formula proposal time or grace period; and a test records and then executes a `SetEconomicPolicy` and finds the new policy in effect at every member after the executing Commit merges, with no further call",
         "A `ModifyCeiling` and a `SetEconomicPolicy` each take two Commits (`05-contexts.md` §5.3.2 and §5.9 invariant 5, `19-economic-governance.md` §19.3, as ADR-066 decisions 20 and 21 amend them), one test per case and per action: in a `SingleAdmin` context, `governed` for the ceiling, creating the proposal sends a recording Commit whose committer is the proposer and whose decoded block carries the block proposal record, no votes, no Add or Remove proposal, one GroupContextExtensions proposal that changes only `log_head_hash`, and one `GovernanceProposalRecorded` leaf byte-identical to the leaf §7.3.1.1 step 1.6 derives, `[proposer_did, anchor_seq, proposal_id, action_bytes]`, and the ceiling or economic policy at every member is unchanged after it merges; the SDK sends no recording Commit for a proposal another member made; executing a proposal that no merged Commit recorded returns `GovernanceError::ProposalNotRecorded` and sends no Commit; after the recording Commit merges, the next Commit executes the proposal and the new ceiling or policy is in effect at every member; a second proposal of the same action by the same proposer replaces its entry of that action in the committer's `recorded_proposals`, and a proposal of the other action leaves it; executing one `ModifyCeiling` removes every `ModifyCeiling` entry and no `SetEconomicPolicy` entry; and executing one `SetEconomicPolicy` removes only its own entry",
@@ -14680,6 +14681,82 @@
         {
           "file": ".docs/specs/22-human-readable-addressing.md",
           "section": "### 22.11.4 Push Notifications"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-381",
+      "title": "Hold every held capability to its context's ceiling by construction",
+      "gate": "gate-audit",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "in-progress",
+      "files": [
+        "crates/scp-protocol/src/context/roles.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-runtime-core/src/context/actor/class_s.rs",
+        "crates/scp-runtime-core/src/context/params_validation.rs",
+        "crates/scp-runtime-core/src/context/state.rs",
+        "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
+        "crates/scp-runtime-core/src/context/export_import.rs",
+        "crates/scp-runtime-governance/src/helpers.rs",
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-runtime-messaging/src/handler.rs",
+        "crates/scp-ffi/common/src/context_error_class.rs",
+        "crates/scp-ffi/common/src/error_codes.rs",
+        "crates/scp-ffi/common/src/reconnect.rs"
+      ],
+      "description": "Per `05-contexts.md` §5.3.2 step 8 and `07-trust-validation-and-capabilities.md` §7.2.2, a member holds a capability only when its assigned role's genesis definition or its signer grant gives it, its context's ceiling in effect contains it, and no suspension denies it. Before this story, `ContextRoleState` kept a `member_capabilities` cache that mixed role and signer grants, `set_ceiling` changed nothing a member held, `member_has_capability` never read the ceiling, `AddSigner` granted governance capabilities outside the ceiling, a role change erased a signer's grant, `RemoveSigner` stripped role-granted governance capabilities, and every role map was `pub`. This story deletes the cache, stores signer grants apart from roles, masks every read with the ceiling, privatizes the maps, and applies ADR-031 §6's signer rules as its 2026-12-19 amendment states. SCP-329 (commit every executed governance action) moves the ceiling change into its executing Commit and computes `voters` through `member_has_capability`; this story does neither.",
+      "acceptanceCriteria": [
+        "`ContextRoleState::member_has_capability(m, c)` returns true exactly when `ceiling().contains(c)`, `m`'s assigned role's definition or `m`'s signer grant contains `c`, and `m`'s suspensions do not contain `c`: a property test drives `new`, `assign_role`, `system_assign_role`, `grant_signer_capabilities`, `revoke_signer_capabilities`, `set_ceiling`, `suspend_capabilities`, `suspend_all`, `restore_capabilities`, `remove_member`, and an rmp and JSON round trip in arbitrary order and, after every step, compares every member and every capability of a fixed universe that includes `OutletCall(id)` and a `Custom` capability against a reference model",
+        "Lowering a ceiling with `set_ceiling` makes `member_has_capability` false for every removed capability a role or signer grant gives (test `lowered_ceiling_denies_held_capability`, which fails before this story), and a runtime `apply_pending_ceiling_modification` that lowers a ceiling denies the removed capability through the actor (test `apply_pending_ceiling_modification_denies_out_of_ceiling_capability`)",
+        "Raising a ceiling again restores every capability a role or signer grant gives, because `set_ceiling` rewrites no role definition and no grant (test `widened_ceiling_restores_role_capability`)",
+        "A role whose genesis definition exceeds a lowered ceiling stays assignable through `assign_role` and `system_assign_role`; its assignee holds only the capabilities the ceiling contains, and the minted tokens attest only those (test per path)",
+        "`execute_add_signer` returns `ContextError::CeilingExcludesSignerCapability` and changes no state when the ceiling in effect lacks `GovernanceVote` (test `add_signer_rejected_when_ceiling_lacks_governance_vote`, which fails before this story), grants `GovernanceVote` and `GovernancePropose` when the ceiling holds both (test `add_signer_in_ceiling_grants_both`), and grants only `GovernanceVote` when the ceiling lacks `GovernancePropose`",
+        "`execute_add_signer` and `execute_remove_signer` return `ContextError::SignerActionRequiresThreshold` under `SingleAdmin`, `Majority` and `Unanimity` and change no state (test under `SingleAdmin`)",
+        "A `ChangeRole` keeps a signer's grant (test `change_role_keeps_signer_governance_grant`, which fails before this story), and a `RemoveSigner` keeps every governance capability the member's role gives (test `remove_signer_keeps_role_governance_capabilities`, which fails before this story)",
+        "Creating a `Threshold` context grants the creator its signer grant when genesis `signers` names it, admitting a member that `signers` names grants that member its signer grant, and creating a `Threshold` context whose ceiling lacks `GovernanceVote` fails with `ContextError::CeilingExcludesSignerCapability` (test per case)",
+        "`member_capabilities`, `ContextRoleState::ceiling_mut` and `CapabilityCeiling::capabilities_mut` have zero occurrences in `crates/`; `role_definitions`, `assignments` and `signer_grants` are private fields of `ContextRoleState` and of `ContextRoleClassCParts`, and `compile_fail` doctests pinned to error E0616 show code outside `scp-protocol` cannot name them, each paired with a compiling control",
+        "Deserializing a `ContextRoleState` whose assignment names an undefined role, whose assignment key differs from its `member_did`, or whose role-definition key differs from its role's name fails, so `deserialize_export` refuses an export that carries such a snapshot with a typed `ContextError` and no import receives it (test); an imported snapshot whose role definition exceeds its lowered ceiling denies the out-of-ceiling capability (test `imported_snapshot_with_out_of_ceiling_grant_is_denied`)",
+        "A receiver rejects an inbound application message whose sender's role gives `MessagesWrite` after the ceiling lowers to drop `MessagesWrite` (test `receiver_rejects_message_write_after_ceiling_lowered`)",
+        "The `outlet-capability-test-grant` seam grants through `grant_signer_capabilities` and returns an error for a capability the ceiling lacks (test)",
+        "`ContextError::CeilingExcludesSignerCapability` maps to `SCP-CTX-2143` and `ContextError::SignerActionRequiresThreshold` to `SCP-CTX-2144` in `classify_context_error`, and `scripts/check-error-codes.sh` passes",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Replace `member_capabilities` with `signer_grants` and derive role capabilities from the assignment and its genesis role definition.",
+        "Mask `member_has_capability` and `effective_capabilities` with the ceiling in effect.",
+        "Make `role_definitions`, `assignments` and `signer_grants` private and add read and checked write methods.",
+        "Move the runtime role views onto `ContextRoleClassCParts` methods.",
+        "Apply ADR-031 §6's signer rules in `execute_add_signer`, `execute_remove_signer`, `execute_change_role`, `execute_transfer_admin`, context creation and member admission.",
+        "Delete `ceiling_mut` and `capabilities_mut`, and route the test grant seam through `grant_signer_capabilities`."
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.3.2 Governed Ceiling Change Protocol"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.6.1 Member Removal Is a Clean Teardown"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "### 7.2.2 Tier 2: Capability Cache Check"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
+        },
+        {
+          "file": ".docs/adrs/phase-6.md",
+          "section": "#### 6. UCAN Delegation in Multi-Admin Contexts"
+        },
+        {
+          "file": ".docs/adrs/ADR-049-actor-per-context.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
