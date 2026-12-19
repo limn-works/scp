@@ -669,13 +669,19 @@ jobs:
         working-directory: bindings/swift
         run: swift package --allow-writing-to-directory docs generate-documentation --target SCP --output-path docs
 
+      # DocC names a page after the symbol it documents, so operator pages carry a
+      # colon (`!=(_:_:).json`), and upload-artifact rejects any path holding one. The
+      # archive carries the tree with its names intact.
+      - name: Archive Swift docs
+        run: tar -czf swift-docs.tar.gz -C bindings/swift/docs .
+
       - name: Upload Swift docs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: docs-swift
-          path: bindings/swift/docs/
+          path: swift-docs.tar.gz
           retention-days: 7
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   # ---------------------------------------------------------------------------
   # Kotlin — Android AAR with bundled .so (UniFFI)
