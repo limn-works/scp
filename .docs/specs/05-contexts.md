@@ -2882,7 +2882,7 @@ k      = HKDF(salt = salt, ikm = join_key, info = label, 32)
 sealed = salt ‖ AES-256-GCM(k, nonce = 0^96, aad = genesis_hash, plaintext)
 ```
 
-`label` is `SCP-CONTEXT-HEAD-SEAL-V1` for a head record, `SCP-CONTEXT-RESUBMIT-SEAL-V1` for a resubmission, `SCP-CONTEXT-EVIDENCE-SEAL-V1` for a context misconduct attestation (`09-security-model.md` §9.9.3 step 1), `SCP-CONTEXT-FOUNDING-SEAL-V1` for a founding confirmation ("Founding confirmation"), and `SCP-CONTEXT-CLOSE-SEAL-V1` for a close notice ("Close notice"). Members post sealed records at `head_route = SHA-256("SCP-CONTEXT-HEADS-V1:" ‖ join_key ‖ genesis_hash)` on nodes other than their running context's host node.
+`label` is `SCP-CONTEXT-HEAD-SEAL-V1` for a head record, `SCP-CONTEXT-RESUBMIT-SEAL-V1` for a resubmission, `SCP-CONTEXT-EVIDENCE-SEAL-V1` for a context misconduct attestation (`09-security-model.md` §9.9.3 step 1), `SCP-CONTEXT-FOUNDING-SEAL-V1` for a founding confirmation ("Founding confirmation"), and `SCP-CONTEXT-CLOSE-SEAL-V1` for a close notice ("Close notice"). Members post sealed records at `head_route = SHA-256("SCP-CONTEXT-HEADS-V1:" ‖ join_key ‖ genesis_hash)` on nodes other than their running context's host node: on the node of every non-void entry of the node list (`09-security-model.md` §9.6.3) other than the node that its context's address record names (§5.16.5, "Address record"). A reader subscribes to `head_route` on those nodes, and queries each of them for `head_route` on every reconnect.
 
 **Heads.** A member client binds its head and sequence into every submission (§5.16.5). It also publishes a head record after every reconnect and periodically, as its context's sync policy sets:
 
