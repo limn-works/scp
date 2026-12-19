@@ -836,11 +836,11 @@ pub async fn assert_no_suppression_detected(
 ```rust
 /// scp-testing/src/assertions/ordering.rs
 
-/// Verify that messages were delivered to the application layer in correct
-/// (epoch, generation, timestamp) order per §9.8.3.
-/// Checks that the reorder buffer (§9.8.5) produced the correct sequence.
+/// Verify that messages were delivered to the application layer in chain
+/// position order per §9.8.3.
+/// Checks that the reorder buffer (§23.9) produced the correct sequence.
 ///
-/// Maps to: §9.8.3 Message Ordering, §9.8.5 Reorder Buffer.
+/// Maps to: §9.8.3 Message Ordering, §23.9 Reorder Buffering.
 pub async fn assert_correct_ordering(
     sim: &NetworkSimulator,
     context_id: &ContextId,
@@ -980,7 +980,7 @@ pub async fn blocking_scenario(seed: u64) -> NetworkSimulator;
 
 /// Two identities, one relay with Delayed behavior (100-500ms jitter),
 /// one context.
-/// Tests: reorder buffer (§9.8.5), correct ordering after reorder.
+/// Tests: reorder buffer (§23.9), correct ordering after reorder.
 pub async fn reorder_scenario(seed: u64) -> NetworkSimulator;
 ```
 
@@ -1652,7 +1652,7 @@ The assertion functions (§16.10) are trusted by all protocol tests — a bug in
 | `suppression_assertion_passes_on_detected` | `assert_suppression_detected` passes when identity has a suppression alert for the relay |
 | `suppression_assertion_fails_on_undetected` | `assert_suppression_detected` returns `SuppressionNotDetected` when no alert exists |
 | `no_suppression_assertion_fails_on_unexpected` | `assert_no_suppression_detected` returns `UnexpectedSuppression` when an alert exists |
-| `ordering_assertion_passes_on_correct` | `assert_correct_ordering` passes when messages are in (epoch, generation, timestamp) order |
+| `ordering_assertion_passes_on_correct` | `assert_correct_ordering` passes when messages are in chain position order |
 | `ordering_assertion_fails_on_reorder` | `assert_correct_ordering` returns `OrderingViolation` when messages are misordered |
 | `pseudonym_assertion_passes_on_unlinkable` | `assert_pseudonym_unlinkability` passes when routing IDs are derived independently |
 | `pseudonym_assertion_fails_on_linkable` | `assert_pseudonym_unlinkability` returns `PseudonymLinkable` when routing IDs share a derivable relationship |
@@ -1682,7 +1682,7 @@ Every simulation component maps to a specific protocol mechanism or threat:
 | `BehaviorMode::Normal` | §9.9.1 honest relay | Baseline correctness |
 | `BehaviorMode::Suppressing` | §9.9.1 "Drop messages" | §9.8.5 gap timeout, §9.9.2 suppression detection |
 | `BehaviorMode::Equivocating` | §9.9.1 "Show different histories" | §9.9.3 Relay Consistency Protocol |
-| `BehaviorMode::Delayed` | §9.9.1 "Delay messages" | §9.8.5 reorder buffer, §9.8.3 ordering |
+| `BehaviorMode::Delayed` | §9.9.1 "Delay messages" | §23.9 reorder buffer, §9.8.3 ordering |
 | `BehaviorMode::Replaying` | §9.9.1 "Replay messages" | §9.8.2 three-layer replay prevention |
 | `BehaviorMode::CommitSuppressing` | §9.9.4 selective Commit suppression | Epoch divergence detection |
 | `BehaviorMode::DeletionNonCompliant` | ADR-004 DELETE best-effort | Relay non-compliance handling |
@@ -1691,7 +1691,7 @@ Every simulation component maps to a specific protocol mechanism or threat:
 | `assert_consistent_merkle_roots` | §9.9.3 checkpoint comparison | Event log integrity |
 | `assert_complete_delivery` | §9.9.2 multi-relay cross-check | Suppression recovery |
 | `assert_suppression_detected` | §9.8.5 + §9.9.2 | Suppression alerting |
-| `assert_correct_ordering` | §9.8.3 + §9.8.5 | Reorder buffer correctness |
+| `assert_correct_ordering` | §9.8.3 + §23.9 | Reorder buffer correctness |
 | `assert_pseudonym_unlinkability` | §9.10.4 + ADR-002 | Metadata privacy |
 | `assert_block_enforced` | ADR-007 + §9.16 | Sender key rotation |
 | `assert_epoch_consistency` | §9.9.3 + §9.9.4 | MLS epoch synchronization |

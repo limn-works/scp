@@ -16,12 +16,7 @@ A key's custody type names the substrate that holds its private half, and `09-se
 
 The identifier does not depend on custody, because it is the inception event's digest and encodes no key (`09-security-model.md` §9.7.4.2 R13). A controller therefore moves its operational signing capability from one substrate to another under the key custody migration protocol (§3.2.1), and every relying party keeps resolving the same identifier.
 
-**A context key is held through the existing `KeyCustody` API, with no new method.** The node that runs a context signs its chain entries, its receipts and its node addresses under that context's `context_key`, the P-256 key the operator's `ContextOperatorBinding` binds (`09-security-model.md` §9.5.2). The key custody of the operator's device whose SCP instance runs the node holds `context_key` through three methods of `KeyCustody` (`crates/scp-platform/src/traits.rs`):
-- `generate_keypair(KeyType::P256Signing)` mints `context_key` when the node instantiates the context. The public half is the 33-byte compressed SEC1 point the binding carries.
-- `sign` signs the 32-byte `SHA-256` digests of the `SCP-CONTEXT-CHAIN-V1:`, `SCP-CONTEXT-RECEIPT-V1:` and `SCP-CONTEXT-NODE-ADDRESS-V1:` preimages, as prehash signing, and returns the 64-byte low-`s` `r ‖ s`. The node's signer builds each digest from the preimage's fields and signs no digest a caller hands it (`09-security-model.md` §9.5.2 **Custody**).
-- `destroy_key` destroys `context_key` when the context closes and when the context is re-founded on another node, after the node has durably stored the last chain entry it signed under that key.
-
-Every `KeyCustody` backend MUST support `KeyType::P256Signing` in those three methods, and a software backend holds the private scalar in `Zeroizing` memory. `KeyType::P256KeyEvent` cannot hold `context_key`, because `sign` refuses that type: it signs only key-event digests and custody probes through the key-event signer (`09-security-model.md` §9.7.4.2 R10).
+**Host keys are held in a host computer's key custody.** A running context signs its records with host keys of its operators (`05-contexts.md` §5.16.5), and its leaf operator's host key signs its context leaf's `0xFF03` attestation (`05-contexts.md` §5.16.3). A host computer's key custody holds each host key as a P-256 signing key and each host wrapping key as a DHKEM(P-256) key. A running context uses a host key only to sign the digests `05-contexts.md` §5.16 names, as prehash signing that returns a 64-byte low-`s` `r ‖ s`, and uses a host wrapping key only through that custody's Diffie-Hellman operation, to open the HPKE Auth wraps `05-contexts.md` §5.16.2 names. A node holds no key of a context (`05-contexts.md` §5.16.1).
 
 ### 3.2.1 Key Custody Migration Protocol
 
@@ -346,7 +341,8 @@ Identity
 ├── Public State
 │   ├── Key-event log (`09-security-model.md` §9.7.4.2 definitions)
 │   │   ├── the root set — up to MAX_ROOT_SET_SIZE P-256 keys with a threshold
-│   │   ├── #active — the one operational role (P-256)
+│   │   ├── #active — the one role that signs content and attestations (P-256)
+│   │   ├── host keys — any number, each with its host wrapping key (P-256)
 │   │   └── the designation of the key that signs the service record
 │   ├── Service record (§3.10.13) — SCPNode entries, private-state nodes,
 │   │   broadcast advertisements, self-asserted capability URIs, pointers
@@ -363,7 +359,7 @@ Identity
     └── (extensible — any identity-level private data)
 ```
 
-**The human identity's key state names one operational role, `#active`** (`09-security-model.md` §9.7.4.2 definitions). An agent is a separate identity with its own key-event log, which the human's log anchors by cooperative delegation, so no key of an agent's appears in a human's identity. ADR-063, the inception-derived key-event-log identity substrate, supersedes ADR-039, the shared-DID human-agent identity model, and ADR-064, cooperative delegation, is the artifact that writes the replacing model. That model is unspecified as of 2026-09-10 (`00-open-questions.md`), and `09-security-model.md` §9.1 invariant 1 states it.
+**The human identity's key state names one operational role that signs content and attestations, `#active`, and any number of host keys in the `Host` role** (`09-security-model.md` §9.7.4.2 definitions). An agent is a separate identity with its own key-event log, which the human's log anchors by cooperative delegation, so no key of an agent's appears in a human's identity. ADR-063, the inception-derived key-event-log identity substrate, supersedes ADR-039, the shared-DID human-agent identity model, and ADR-064, cooperative delegation, is the artifact that writes the replacing model. That model is unspecified as of 2026-09-10 (`00-open-questions.md`), and `09-security-model.md` §9.1 invariant 1 states it.
 
 **Encryption model.** Private state is encrypted with a dedicated symmetric **Private State Key (PSK)** — an AES-256 key used exclusively for identity private state encryption. The PSK is not derived from any signing key. An SCP signing key is an ECDSA key (`09-security-model.md` §9.5) and signs only — it never encrypts. The PSK is generated independently and distributed to the identity owner's devices via HPKE (§3.7.2).
 
@@ -698,7 +694,7 @@ Resolution is the trust root for the whole protocol: where an attacker can subst
 
 ### 3.8.1 The Identifier in a Deterministic Derivation
 
-**A derivation that two independent parties must reproduce byte for byte consumes the identifier's 32 raw digest bytes** (`09-security-model.md` §9.7.4.2 R13). The `derived_context_id` of §5.15.8 is one such derivation. A fixed-length digest admits exactly one encoding, so two honest parties cannot split onto divergent values, and the length-prefix discipline of `09-security-model.md` §9.5.1 keeps the field boundaries unambiguous whatever the neighbouring fields carry. **A string that is not the canonical form of an inception-derived identifier is rejected at a fail-loud admission gate, with `IdentityError::NonCanonicalIdentifier` (§3.10.10), and never silently coerced**, at every gate that takes an identifier from outside the SDK: without that gate three conforming implementations hash, hex-decode, or left-pad the same bad input, each derives a different value, and the cross-party check fires at the peer while the party holding the bad input believes its identifier valid.
+**A derivation that two independent parties must reproduce byte for byte consumes the identifier's 32 raw digest bytes** (`09-security-model.md` §9.7.4.2 R13). A standing pair's `pair_digest` (`05-contexts.md` §5.16.6) is one such derivation. A fixed-length digest admits exactly one encoding, so two honest parties cannot split onto divergent values, and the length-prefix discipline of `09-security-model.md` §9.5.1 keeps the field boundaries unambiguous whatever the neighbouring fields carry. **A string that is not the canonical form of an inception-derived identifier is rejected at a fail-loud admission gate, with `IdentityError::NonCanonicalIdentifier` (§3.10.10), and never silently coerced**, at every gate that takes an identifier from outside the SDK: without that gate three conforming implementations hash, hex-decode, or left-pad the same bad input, each derives a different value, and the cross-party check fires at the peer while the party holding the bad input believes its identifier valid.
 
 **A preimage that takes the identifier as UTF-8 bytes takes its text form** (§3.1), and `09-security-model.md` §9.5.2 enumerates those preimages.
 
@@ -2131,7 +2127,7 @@ pub async fn scpid_sign(
     custody: &impl KeyCustody,
     signing_key: &KeyHandle,
     identifier: &Identifier,
-    signing_key_id: SigningKeyId,  // Active — the identity's one operational role
+    signing_key_id: SigningKeyId,  // Active — the identity's `#active` role
     challenge: &ScpIdChallenge,
 ) -> Result<ScpIdResponse, ScpIdError>;
 ```

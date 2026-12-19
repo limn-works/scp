@@ -36,7 +36,7 @@ Each test specifies:
 | **Spec Sections** | §3.1, §3.2, `09-security-model.md` §9.7.4.2 R2, R13, definitions |
 | **Preconditions** | None. |
 | **Steps** | 1. Generate the root set's P-256 keypairs and the pre-rotation keypairs. 2. Compose the inception event under the preimage field order `09-security-model.md` §9.7.4.2's definitions fix, carrying the root set and its threshold, the first commitment list and next threshold, and the initial key state. 3. Sign it with a root signature verifying against the set it installs. 4. Compute the identifier as `SHA-256("SCP-KEL-ID-V1:" \|\| inception_signed_preimage)`. 5. Publish the key-event record frame at `SHA-256("scp:did:" \|\| identifier_bytes)`. |
-| **Expected Outcome** | The identifier recomputes from the served inception event under R2. The derived key state names one operational role `#active` and names no agent key. The identity resolves the moment its inception event is published, with no witness cosignature. |
+| **Expected Outcome** | The identifier recomputes from the served inception event under R2. The derived key state names one `#active` key, no `Host` key, and no agent key. The identity resolves the moment its inception event is published, with no witness cosignature. |
 
 ### CONF-002: Key-State Resolution and Self-Certification
 

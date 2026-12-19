@@ -1041,7 +1041,7 @@ To verify an implementation against these test vectors:
 
 §25.1 names the generator, states how to run it, states which values it produces, and states which published known-answer tests it checks itself against. A value printed above that the generator does not reproduce is a defect in this section.
 
-**Two shipped artifacts still carry the superseded signature algorithm.** `tests/conformance/vectors/outlet_streaming_saga_vectors.json` and `tests/conformance/vectors/outlet_registration_v2.json` carry the values these vectors printed before 2026-09-10, under the algorithm §9.5 of the security-model spec superseded on that date. The artifact flow puts the spec first, so this section is the authority for every byte above until each artifact is regenerated on P-256, and an implementer comparing against one of them today reproduces the superseded values.
+**Two shipped artifacts still carry the superseded signature algorithm.** `tests/conformance/vectors/outlet_streaming_saga_vectors.json` and `tests/conformance/vectors/outlet_registration_v2.json` carry the values these vectors printed before 2026-09-10, under the algorithm §9.5 of the security-model spec superseded on that date. The artifact flow puts the spec first, so this section is the authority for every byte above until each artifact is regenerated on P-256, and an implementer comparing against one of them today reproduces the superseded values. `outlet_streaming_saga_vectors.json` also pins, as `expected_signature_hex`, one 64-byte signature over a streaming receipt's digest, a form `06-cross-context-communication.md` §6.2.4 and §6.2.5 no longer define: a target context's operators sign that digest with record signatures, `BE32(k) ‖ k × record_sig`. §25.22 and that spec are authoritative for a streaming receipt until that artifact is regenerated.
 
 Independent implementations SHOULD run the generator, compare its output against the values printed above, and then embed those outputs in their own test suites.
 
@@ -1357,13 +1357,13 @@ Because the PyO3/NAPI/UniFFI handler-registration seam produces a single aggrega
 
 The **transactional-streaming** corner of the outlet taxonomy (ADR-061 *streaming saga*; §6.2.4 cross-context outlet invocation saga; §6.2.5 outlet invocation modes) is exercised by a set of **6 scenario vectors** that pin the observable artifacts of a cross-context stream: the sealed RFC-6962 `stream_manifest_hash` (§5.4.5 chunk manifest; a fixed 32 bytes regardless of stream length, ADR-061), the self-verifying `SCP-XCTX-STREAM-RECEIPT-V1` receipt over that root (`crates/scp-protocol/src/context/outlets/cross_context_saga.rs`), the atomic dual event-log join, the receive-side gap terminal, and the aggregate-schema terminal. This complements the same-context §25.21 set (`§5.4.5` progressive output), which does not exercise the saga's seal/receipt/dual-log artifacts.
 
-The canonical vector file is `tests/conformance/vectors/outlet_streaming_saga_vectors.json` (top-level `{version, vectors:[6]}`, each entry a `{name, spec}` envelope). Every chunk signature and every `caveats_binding` is **recomputed** at replay time under the §25.2 reference operator key (the P-256 key derived from seed `0x9d61…7f60`); the receipt round-trip KAT signs under that same §25.2 seed so its preimage and signature are byte-exact and checked in. That fixture is one of the unported artifacts §25.18 names.
+The canonical vector file is `tests/conformance/vectors/outlet_streaming_saga_vectors.json` (top-level `{version, vectors:[6]}`, each entry a `{name, spec}` envelope). Every chunk signature and every `caveats_binding` is **recomputed** at replay time under the §25.2 reference operator key (the P-256 key derived from seed `0x9d61…7f60`); the receipt round-trip KAT pins its 32-byte digest byte-exact. A streaming receipt carries its target context's operators' record signatures, `BE32(k) ‖ k × record_sig` over its `SCP-XCTX-STREAM-RECEIPT-V1` digest (§6.2.5; `05-contexts.md` §5.16.5, host keys, host assignments, records, and record signatures), and `BE32(len(peer_set)) ‖ peer_set` (§6.2.4; `05-contexts.md` §5.16.7, member client). This section prints no signature bytes for a streaming receipt. That fixture is one of the unported artifacts §25.18 names.
 
 ### Scenario matrix
 
 | Vector | Scenario | Pinned artifact | Terminal / code |
 |--------|----------|-----------------|-----------------|
-| `stream_receipt_kat` | Fixed 9-field `SCP-XCTX-STREAM-RECEIPT-V1` input → byte-exact preimage + deterministic signature; `verify()` accepts, every single-field mutation rejects | `expected_preimage_hex` (32 B), `expected_signature_hex` (64 B) | — |
+| `stream_receipt_kat` | Fixed 9-field `SCP-XCTX-STREAM-RECEIPT-V1` input → byte-exact 32-byte digest, which a receipt's target context's operators sign as `BE32(k) ‖ k × record_sig` (§6.2.5); a receipt carries those record signatures and `BE32(len(peer_set)) ‖ peer_set` (§6.2.4); every single-field mutation changes that digest | `expected_preimage_hex` (32 B) | — |
 | `seal_phase` | A sealed chunk sequence reaches Committed at seal-close with a non-zero manifest root and a verifiable receipt (§6.2.5) | `expected_stream_manifest_hash` | `Ok` |
 | `xctx_10_chunk` | A 10-chunk A→B stream; the target `OutletInvoked` and caller `CrossContextOutletInvoked` dual-log leaves carry the IDENTICAL root (§6.2.4 dual event-log) | `expected_stream_manifest_hash` + `dual_log_identity` | `Ok` |
 | `truncated_close` | A mid-stream crash after chunk 5 of 10 seals the durable PREFIX; the receipt is over the truncated (prefix) root, distinct from the full-stream root; escrow settles at the prefix `billed_count`; the outlet exec fn is invoked exactly once (§17.16.4 recovery) | `expected_prefix_manifest_hash` (≠ `expected_full_manifest_hash`), `billed_count`, `exec_invocations` | `Ok` (truncated) |
@@ -1376,12 +1376,12 @@ The checked-in vectors + the `scp-testing` harness VERIFY the declared cryptogra
 
 | Scenario | Verified in-vector (harness, public primitives) | Live substance proven runtime-side |
 |----------|--------------------------------------------------|------------------------------------|
-| `stream_receipt_kat` | `outlet_streaming_saga_conformance.rs` `stream_receipt_kat_is_byte_exact_and_tamper_evident` — byte-exact preimage + signature, `verify()` accept, 9 single-field mutation rejects | fully covered in-vector (pure known-answer) |
+| `stream_receipt_kat` | `outlet_streaming_saga_conformance.rs` `stream_receipt_kat_is_byte_exact_and_tamper_evident` — byte-exact 32-byte digest; this test also checks one 64-byte signature, a form `06-cross-context-communication.md` §6.2.4, cross-context outlet invocation saga, no longer defines (§25.18), and rejects 9 single-field mutations under that signature | digest covered in-vector (pure known-answer); no vector covers a streaming receipt's record signatures or `peer_set` |
 | `receive_side_drain_lossy` | `receive_side_drain_lossy_fires_stream_gap_6131` — per-chunk-signed gapped transcript → `ReceiverSequenceTracker` fires `SCP-OUTLET-6131` | fully covered in-vector (the SDK-drain receiver rule is the permanent invariant, §25.21) |
 | `aggregate_schema_violation` | `aggregate_schema_violation_maps_to_6140` — `validate_value_against_schema` Err → `CODE_OUTPUT_VIOLATION` (a conforming aggregate passes) | fully covered in-vector (pure validator) |
-| `seal_phase` | `seal_phase_manifest_root_and_receipt_verify` — `compute_chunk_manifest_root` == pinned non-zero hash; reconstructed receipt `verify()`s | the drive to `Committed` at seal-close: `xctx_streaming_saga_paid_drive_ac1_ac3_ac5_ac6` (`crates/scp-runtime/src/context/supervisor/supervisor.rs`) |
-| `xctx_10_chunk` | `xctx_10_chunk_dual_log_carries_identical_root` — root == pinned hash; receipt `verify()`s; both dual-log leaf payloads byte-identical | the live 10-chunk drive recording BOTH event logs over the same root: `xctx_streaming_saga_paid_drive_ac1_ac3_ac5_ac6` |
-| `truncated_close` | `truncated_close_prefix_root_and_receipt_verify` — prefix root == pinned non-zero hash (≠ full root); prefix `billed_count` == prefix Data count; receipt over the prefix root `verify()`s | the escrow settlement at the prefix `billed_count` + exactly-once outlet-exec (no re-invoke on replayed close): `xctx_streaming_saga_truncated_close_ac7`. (The live drive's `billed_count` may fall in a small range around the pinned prefix count depending on which durable `StreamCaptureAppend` landed before the crash window; the vector pins the deterministic prefix.) |
+| `seal_phase` | `seal_phase_manifest_root_and_receipt_verify` — `compute_chunk_manifest_root` == pinned non-zero hash; reconstructed receipt `verify()`s under one 64-byte signature, a form `06-cross-context-communication.md` §6.2.4, cross-context outlet invocation saga, no longer defines (§25.18) | the drive to `Committed` at seal-close: `xctx_streaming_saga_paid_drive_ac1_ac3_ac5_ac6` (`crates/scp-runtime/src/context/supervisor/supervisor.rs`) |
+| `xctx_10_chunk` | `xctx_10_chunk_dual_log_carries_identical_root` — root == pinned hash; receipt `verify()`s under one 64-byte signature, a form `06-cross-context-communication.md` §6.2.4, cross-context outlet invocation saga, no longer defines (§25.18); both dual-log leaf payloads byte-identical | the live 10-chunk drive recording BOTH event logs over the same root: `xctx_streaming_saga_paid_drive_ac1_ac3_ac5_ac6` |
+| `truncated_close` | `truncated_close_prefix_root_and_receipt_verify` — prefix root == pinned non-zero hash (≠ full root); prefix `billed_count` == prefix Data count; receipt over the prefix root `verify()`s under one 64-byte signature, a form `06-cross-context-communication.md` §6.2.4, cross-context outlet invocation saga, no longer defines (§25.18) | the escrow settlement at the prefix `billed_count` + exactly-once outlet-exec (no re-invoke on replayed close): `xctx_streaming_saga_truncated_close_ac7`. (The live drive's `billed_count` may fall in a small range around the pinned prefix count depending on which durable `StreamCaptureAppend` landed before the crash window; the vector pins the deterministic prefix.) |
 
 All rows cite §6.2.4 / §6.2.5 / ADR-061. The harness reuses the SCP-OUT-039 shared oracle (`crates/scp-testing/tests/integration/outlet_stream_vectors_common.rs`) for the §25.2 key, chunk signing, `compute_caveats_binding`, and the `ReceiverSequenceTracker`, so the two streaming vector sets stay byte-consistent.
 
@@ -1508,72 +1508,6 @@ resolved:  ["scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq",[[1,"95c0
 key_positions_hash with the resolved position in place of the contested one:
   0xfea7bb39f87590a3bad2a6711c540ad4b62ee24971dc268d31b3aa31872790fb
 ```
-
-### Vector 81: the `ReseatGroupInfo` answer and its seal (§5.12.3.4, §9.7.1, §9.18)
-
-Fixture: carol (`publisher_did`, §25.1) answers Vector 82's request for epoch 7 of `context-alpha`, with recipient Vector 80's identity. `group_info` is 300 fixed bytes and `wrap_key` 16 fixed bytes, each the leading bytes of SHA-256("SCP test vector " || label || " " || counter) blocks. `key_material` and `context_params` are bins holding these RFC 8785 forms:
-
-```
-key_material:   {"context_metadata_key":"b4b7bf6e0f36c5639bb30720427c522a9f5f26db0eef479a7d868223f070cc60","sender_key_seed":null}
-context_params: {"governance":"SingleAdmin","mode":"Encrypted","ttl":null}
-group_info:     0xd383e910f15bf87e232c2489e07705faf4489ebbdd127aaf5d35ae7e9872dd32f9669081e74663937c45146b08280fb60f4ba3b5fbc899c0f8f43ab1a1779fe426e176ac2774d89a3aeca507bd2720c29b4a9b5262a9f4093ebc2e6af3370fd2482dac42c141679e34289c5a3489895eff76e4a2c685482d513e0351242ba880109c1934a20f0fb3cc92cbaa96c66c4cdb47b234a0bd0178fcf1b657c6d3c26f92d519d252862a3d253aad3b9a507a1c67df5683f16171ea87c1959b580bc4d99bf695da08d4ed17f29410f7676438a5e2146b0c0ffb906b14ff9ec5be32290e60b582773ac4d892696431673ae04a2b647e1df586fcca257eba7bf8468426af70030a30ab676c133b9a7552bb3492caa93b06e7b32f48190a3ab5d3fdc91afbf9e50968f51b9eb4855cf129
-wrap_key:       0x67d8345a7b14a7621dfe1f4f47b462cc
-
-Signature preimage, 329 bytes:
-  "SCP-RESEAT-GROUPINFO-V1:" || BE32(13) || "context-alpha" || BE64(7) || request_digest
-  || BE32(56) || recipient || SHA-256(group_info) || SHA-256(wrap_key)
-  || SHA-256(key_material) || SHA-256(context_params) || BE32(56) || publisher_did
-  0x5343502d5245534541542d47524f5550494e464f2d56313a0000000d636f6e746578742d616c7068610000000000000007db620ebad828cc2cad51ab5168053bb1a66dcf83cd7bd5f55521708d23d59183000000387363703a3277773369343661636b62357a67743670326d7979686a72666d35646b6f77706a627234637037687033376461737774726f7a7180e13f471e14b27be01ec88f74e5420ac33f23980d22e2538cf2480a001c46ca7dde0f76af497a1c01df97c005ef887fe9e15c6074f021c1156fe1576fb65f51c9646c5ac83f54e73c0925fc633f039a614e960780e015ed684b2f0f4e0b44c2300c02ffdc6d8a419d258aa9bbb6d991e1b5e52b4f97fa8dd571323d2dbf6c47000000387363703a6d75336c656572706f70776c71693464613567363577677076356370346c6d7678667065626f746d6e7975677665647333377161
-canonical hash: 0x36c304491318635fd6cef85e6d5b194f9178d2f8a7d09debf2dabb95b3e1ac5e
-signature (reference key, RFC 6979): 0xf2a33f4cbfb8bebbd2a3eb3b7bddd7d90630985e025e21f9ba8450d0c67ca7d25097c0011a330f88a84f31e03be992678f0c19edf407432ee3ac1ac41dba4d01
-
-Answer: a nine-item MessagePack array (0x99), 671 bytes, with SHA-256
-  0x1d58becfe2cc3b24d9e6d47f65df4355d5c216dca94b09360b69823515400750
-item headers in order: ad 07 c420 c5012c c410 c472 c43a d938 c440
-```
-
-A `context_params` bin whose JSON reorders a member, `{"mode":"Encrypted","governance":"SingleAdmin","ttl":null}`, is not the RFC 8785 form, and a receiver rejects the answer that carries it.
-
-**The seal.** The answer is sealed in RFC 9180 base mode under the suite of §5.12.3.1, to Vector 37's `wrapping_key`, with the §25.2 tertiary key as the fixed ephemeral key. `info` and `aad` are the label, BE32(13) || "context-alpha", and Vector 82's `request_digest`. The shared secret is `e3aca73e38b32533c7038dc86fedc10238bd9adbe67be8f21606d4427043bd3c`.
-
-| Seal | `info` label / `aad` label | key | base_nonce | ciphertext length, SHA-256 |
-|---|---|---|---|---|
-| `ReseatGroupInfo` | `scp-reseat-groupinfo-v1` / `scp-reseat-groupinfo-aad-v1` | `e0a54b675ca9b35d64cda901af309572` | `33d84d011ca57c55997b7e8d` | 687, `352cf0f6ecc8044a9cbc79ac85a0505409622cfa55eb40d082a1c96a0a7343ac` |
-
-```
-groupinfo info: 0x7363702d7265736561742d67726f7570696e666f2d76310000000d636f6e746578742d616c706861db620ebad828cc2cad51ab5168053bb1a66dcf83cd7bd5f55521708d23d59183
-groupinfo aad:  0x7363702d7265736561742d67726f7570696e666f2d6161642d76310000000d636f6e746578742d616c706861db620ebad828cc2cad51ab5168053bb1a66dcf83cd7bd5f55521708d23d59183
-```
-
-An opener that builds `info` or `aad` from an epoch in place of `request_digest` fails to open the seal.
-
-### Vector 82: the `ReseatRequest` (§5.12.3.5)
-
-Fixture: Vector 80's identity asks to re-seat in `context-alpha`, anchored at `anchor_seq` 11 and `head_seq` 12, and signs with its `#active` key, here the §25.2 secondary key. `request_nonce` is the first 16 bytes of SHA-256("SCP test vector re-seat request nonce"), `anchor_digest` and `head_digest` are fixture digests, and `key_package` is 96 fixed bytes.
-
-```
-request_nonce:    0x460274c83c92609d6b356df85b83dbb3
-anchor_digest:    0x74ff9f54b7b99ddbc29745c40c6eaca6cc75659a325d37b55ba523ba66725979
-head_digest:      0x1382871cfc050623d2916fba718d10135746317081cf0b906a6732621c282046
-key_package:      0xdaa699473283557a492a3d1049475e3fcc6b5bec87ad51778f4de5ad26e30beb79132cc94a6d740149f02b3a692d29701365fe0b66073a1e3eec2d00447a2d32a73712b299a1ef2897545a92e5fb9d2ebe60507c3fb087fc6ab971847e9efe1c
-key_package_hash: 0x4a22a09bcd4b1e3921f1117eeaf93ef9c1ad1d5e68001db83ad2e225a6cca584
-
-Signature preimage, 227 bytes:
-  "SCP-RESEAT-REQUEST-V1:" || BE32(13) || "context-alpha" || BE32(56) || identifier
-  || request_nonce || BE64(11) || anchor_digest || BE64(12) || head_digest || key_package_hash
-  0x5343502d5245534541542d524551554553542d56313a0000000d636f6e746578742d616c706861000000387363703a3277773369343661636b62357a67743670326d7979686a72666d35646b6f77706a627234637037687033376461737774726f7a71460274c83c92609d6b356df85b83dbb3000000000000000b74ff9f54b7b99ddbc29745c40c6eaca6cc75659a325d37b55ba523ba66725979000000000000000c1382871cfc050623d2916fba718d10135746317081cf0b906a6732621c2820464a22a09bcd4b1e3921f1117eeaf93ef9c1ad1d5e68001db83ad2e225a6cca584
-request_digest = SHA-256(preimage): 0xdb620ebad828cc2cad51ab5168053bb1a66dcf83cd7bd5f55521708d23d59183
-signature (secondary key, RFC 6979): 0x58024f886402a146757699ebbcaaa6dbfdb07d9786202274baf232fa175181ed12f807c18ed5262770b8660bb7f56175787707f890e2286717b86d5cbc18aaf8
-
-Request: a nine-item MessagePack array (0x99), 325 bytes
-item headers in order: ad d938 c410 0b c420 0c c420 c460 c440
-  0x99ad636f6e746578742d616c706861d9387363703a3277773369343661636b62357a67743670326d7979686a72666d35646b6f77706a627234637037687033376461737774726f7a71c410460274c83c92609d6b356df85b83dbb30bc42074ff9f54b7b99ddbc29745c40c6eaca6cc75659a325d37b55ba523ba667259790cc4201382871cfc050623d2916fba718d10135746317081cf0b906a6732621c282046c460daa699473283557a492a3d1049475e3fcc6b5bec87ad51778f4de5ad26e30beb79132cc94a6d740149f02b3a692d29701365fe0b66073a1e3eec2d00447a2d32a73712b299a1ef2897545a92e5fb9d2ebe60507c3fb087fc6ab971847e9efe1cc44058024f886402a146757699ebbcaaa6dbfdb07d9786202274baf232fa175181ed12f807c18ed5262770b8660bb7f56175787707f890e2286717b86d5cbc18aaf8
-
-HPKE info: 0x7363702d7265736561742d726571756573742d76310000000d636f6e746578742d616c706861
-HPKE aad:  0x7363702d7265736561742d726571756573742d6161642d76310000000d636f6e746578742d616c706861
-```
-
-Two encodings are rejected. A ten-item array (0x9a) with `epoch` 41 appended, 326 bytes, fails to decode; its last 67 bytes are `c44058024f886402a146757699ebbcaaa6dbfdb07d9786202274baf232fa175181ed12f807c18ed5262770b8660bb7f56175787707f890e2286717b86d5cbc18aaf829`. A request whose `signature` item is the 65-byte bin `c44158024f886402a146757699ebbcaaa6dbfdb07d9786202274baf232fa175181ed12f807c18ed5262770b8660bb7f56175787707f890e2286717b86d5cbc18aaf800` is rejected.
 
 ## 25.24 Outlet Registration V2 Vectors (§5.4.1)
 
@@ -1829,7 +1763,7 @@ indexed signature (raw form, 64):  0a596e82f96824f07c0189c11f6967d158eb5dadb7175
 
 ### Vector 51: a `KeyState` whose key entries carry every registered `CustodyType` value
 
-Every other one-byte discriminator of the key-event preimage is registered with its value, and `CustodyType`'s nine are too (`09-security-model.md` §9.7.4.2 definitions). The byte rides in every 45-byte key entry of the key-state snapshot, so it sits inside the inception preimage the identifier digests: two bindings numbering the nine differently derive two identifiers for one identity, and R2 then makes each binding reject every identity the other created. **This fixture identity carries a 1-of-8 root and one `#active` key, so its snapshot's nine key entries carry the nine registered values, one each, and pin every byte.** Vector 41's identity carries a 1-of-1 root and pins one value, `Passkey` `0x01`.
+Every other one-byte discriminator of the key-event preimage is registered with its value, and `CustodyType`'s nine are too (`09-security-model.md` §9.7.4.2 definitions). The byte rides at offset 43 of every key entry of the key-state snapshot, so it sits inside the inception preimage the identifier digests: two bindings numbering the nine differently derive two identifiers for one identity, and R2 then makes each binding reject every identity the other created. **This fixture identity carries a 1-of-8 root and one `#active` key, so its snapshot's nine key entries carry the nine registered values, one each, and pin every byte.** Vector 41's identity carries a 1-of-1 root and pins one value, `Passkey` `0x01`.
 
 Its private scalars are a fixture's, derived from the seeds `SHA-256("scp-25-custody-root-" ‖ index)` for the eight root members, the index being one byte, `0x00` through `0x07`, and never an ASCII digit, `SHA-256("scp-25-custody-active")` for the `#active` key, and `SHA-256("scp-25-custody-prerotation")` for the pre-rotation key, each run through the §25.2 seed-to-scalar rule.
 
@@ -1930,7 +1864,7 @@ preimage_digest:                   4c41e671344680f1bbc389346617366f56d67c3c3a446
 indexed signature (raw form, 64):  e06a292f1bb82840708833e72107fee5e97c7344feb53fd37e0a963351c87e9d7de07af8245b601ad02ef7543bb55769cb281609cc4d63270c7570535c1bb747
 ```
 
-**Conformance procedure.** Rebuild the snapshot from the key-entry order §9.7.4.2's definitions state, read byte 43 of each 45-byte entry, and compare the nine values against the table above. An implementation that numbers `CustodyType` from `0x00`, or that orders the nine variants differently, produces a different snapshot, a different preimage, a different digest, and a different identifier.
+**Conformance procedure.** Rebuild the snapshot from the key-entry order §9.7.4.2's definitions state, read byte 43 of each key entry, and compare the nine values against the table above. An implementation that numbers `CustodyType` from `0x00`, or that orders the nine variants differently, produces a different snapshot, a different preimage, a different digest, and a different identifier.
 
 ### Vector 52: the context-export signature preimage, with its length-prefixed JCS field
 
@@ -3185,157 +3119,6 @@ A reader that recomputes the preimage with `subject` set to its own identifier, 
      1cb9823ba28ba6ad2d33a006941de2ae4f513ef1d4e831b9f7e0fa7b6242c932
 ```
 
-## 25.36 Context Operator Vectors (`09-security-model.md` §9.5.2)
+## 25.36 Context Operator Vectors — deleted 2026-12-19
 
-These vectors pin the four structures §9.5.2 of the security spec defines for a context that a node runs: the `ContextOperatorBinding`, the `ContextNodeAddress` with and without a bridge, a context chain entry and a context receipt. The context id is the lowercase hexadecimal of `SHA-256("scp-25-context-operator-context")`, a 64-character string. The operator is Vector 41's identity and its `key_state_head` is Vector 41's inception digest, so a reader reads the operator's `#active` from Vector 41's log at that position: §25.2's secondary key. `context_key` is §25.2's tertiary key, which signs every address, entry and receipt below and is not the operator's `#active`. `scripts/gen-test-vectors-p256.py` builds every preimage from §9.5.2's byte layout with its own SHA-256 and ECDSA code and shares no code with the Rust reader.
-
-### Vector 92: the context operator binding
-
-`context_id` is the one variable-length field and carries its 4-byte length. `operator`, `context_key` and `key_state_head` are fixed width and carry none.
-
-```
-context_id:     6252cf4679eeb43e5d4f2456725ed5385ed95250d44e74e6c5adaead499d1343
-operator = Vector 41's identifier:
-  d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3
-context_key = §25.2's tertiary key, compressed:
-  026fc6523b7b1e22ff3fbce8740cfbb7cbc816501864bf40f683db69c860d1a6
-  70
-key_state_head = Vector 41's inception digest:
-  fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
-
-preimage (189 bytes = 24-byte separator + 4-byte length + 64-byte context_id
-  + 32 + 33 + 32):
-  5343502d434f4e544558542d4f50455241544f522d56313a0000004036323532
-  6366343637396565623433653564346632343536373235656435333835656439
-  35323530643434653734653663356164616561643439396431333433d5adb473
-  c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3026fc652
-  3b7b1e22ff3fbce8740cfbb7cbc816501864bf40f683db69c860d1a670fcd421
-  18a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
-binding_hash:
-  3e557b07e2fbeb0f814eeb206e1b68cd27d647c41887afc61a99208f6fc44bc9
-signature, secondary key (the operator's #active at key_state_head):
-  109548c3518205997cb3bc6468ee9a0206d1e88eb12ea698f5b5bfb75074e57f
-  77d210f3517d2f5d37b1b92006cf88e16a5f939ad06728fdb06db63db606a1c9
-binding bytes (229 bytes = the four fields + signature):
-  0000004036323532636634363739656562343365356434663234353637323565
-  6435333835656439353235306434346537346536633561646165616434393964
-  31333433d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe30
-  4ad38bb3026fc6523b7b1e22ff3fbce8740cfbb7cbc816501864bf40f683db69
-  c860d1a670fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c7
-  5dead5a763109548c3518205997cb3bc6468ee9a0206d1e88eb12ea698f5b5bf
-  b75074e57f77d210f3517d2f5d37b1b92006cf88e16a5f939ad06728fdb06db6
-  3db606a1c9
-```
-
-A conforming implementation accepts the binding against Vector 41's log, under the `#active` that log holds at `key_state_head`, with `binding_hash` as the hash it holds. It refuses the binding after any one of the five fields changes, against another identity's log, signed by any other key, against any other held `binding_hash`, and with the signature's `s` replaced by `n − s`.
-
-### Vector 93: the context node address
-
-Both addresses carry Vector 92's `binding_hash` and are signed by `context_key`. 93a names a node at its own URL, so its `bridge` body is `SHA-256(0x00)`. 93b names a node behind a bridge: `via` is Vector 90's `NodeId`, `bridge_target` is Vector 48's bridge target (the identity routing ID over Vector 41's identifier), and `wrapping_key` is Vector 48's wrapping key.
-
-```
-93a — sequence 1, no bridge
-      url:            wss://context-node.example.com/scp/v1
-      node (77 bytes = 4 + 37-byte url + 4 + 32-byte SHA-256(0x00)):
-      000000257773733a2f2f636f6e746578742d6e6f64652e6578616d706c652e63
-      6f6d2f7363702f7631000000206e340b9cffb37a989ca544e6bb780a2c78901d
-      3fb33738768511a30617afa01d
-      preimage (145 bytes = 28-byte separator + 32 + 8 + node):
-      5343502d434f4e544558542d4e4f44452d414444524553532d56313a3e557b07
-      e2fbeb0f814eeb206e1b68cd27d647c41887afc61a99208f6fc44bc900000000
-      00000001000000257773733a2f2f636f6e746578742d6e6f64652e6578616d70
-      6c652e636f6d2f7363702f7631000000206e340b9cffb37a989ca544e6bb780a
-      2c78901d3fb33738768511a30617afa01d
-      digest:
-      8eb373fec13ec613108bb88be54b523e3ea602c040129dd1a57503bf37bf09b6
-      signature, tertiary key (context_key):
-      890a93f4fca4f113c6a4ced4b04a16eb19072be1b408f5403f3118e248ced92e
-      6683d6c7051f0663cf8916a169ab9008c5d42704588e1671b1a466b2b410ee8d
-      address bytes (181 bytes = binding_hash + BE64(sequence) + node + signature):
-      3e557b07e2fbeb0f814eeb206e1b68cd27d647c41887afc61a99208f6fc44bc9
-      0000000000000001000000257773733a2f2f636f6e746578742d6e6f64652e65
-      78616d706c652e636f6d2f7363702f7631000000206e340b9cffb37a989ca544
-      e6bb780a2c78901d3fb33738768511a30617afa01d890a93f4fca4f113c6a4ce
-      d4b04a16eb19072be1b408f5403f3118e248ced92e6683d6c7051f0663cf8916
-      a169ab9008c5d42704588e1671b1a466b2b410ee8d
-
-93b — sequence 2, through a bridge
-      url:            wss://bridge.example.com/scp/v1
-      via = Vector 90's NodeId:
-      e77d53354271e4c1c3c319cf7b5cfcc23be431c2ec795d5b6ecf549355f15610
-      bridge_target:
-      4102ed70d1c4b106466149a7d129630c11a20554683ae012fdffa56341d1c323
-      wrapping_key:
-      0205de7df5512de2c640fb2dce84659ae7bbae26e7add7fb557d02b00a809ce0
-      ae
-      node (136 bytes = 4 + 31-byte url + 4 + 97-byte bridge):
-      0000001f7773733a2f2f6272696467652e6578616d706c652e636f6d2f736370
-      2f763100000061e77d53354271e4c1c3c319cf7b5cfcc23be431c2ec795d5b6e
-      cf549355f156104102ed70d1c4b106466149a7d129630c11a20554683ae012fd
-      ffa56341d1c3230205de7df5512de2c640fb2dce84659ae7bbae26e7add7fb55
-      7d02b00a809ce0ae
-      preimage (204 bytes):
-      5343502d434f4e544558542d4e4f44452d414444524553532d56313a3e557b07
-      e2fbeb0f814eeb206e1b68cd27d647c41887afc61a99208f6fc44bc900000000
-      000000020000001f7773733a2f2f6272696467652e6578616d706c652e636f6d
-      2f7363702f763100000061e77d53354271e4c1c3c319cf7b5cfcc23be431c2ec
-      795d5b6ecf549355f156104102ed70d1c4b106466149a7d129630c11a2055468
-      3ae012fdffa56341d1c3230205de7df5512de2c640fb2dce84659ae7bbae26e7
-      add7fb557d02b00a809ce0ae
-      digest:
-      454a44bd6bcfa2dcb51b7dff549e94ff8d8e9b1b930644e9619bde7b680a5981
-      signature, tertiary key (context_key):
-      8f67d5b094954062fecb3df36973a9445e56409bbe46f207cc75e84bd958f302
-      4b3021c5eaada057724a68185c79d9c6c46ddd834a271609793f62d868c2de3d
-      address bytes (240 bytes):
-      3e557b07e2fbeb0f814eeb206e1b68cd27d647c41887afc61a99208f6fc44bc9
-      00000000000000020000001f7773733a2f2f6272696467652e6578616d706c65
-      2e636f6d2f7363702f763100000061e77d53354271e4c1c3c319cf7b5cfcc23b
-      e431c2ec795d5b6ecf549355f156104102ed70d1c4b106466149a7d129630c11
-      a20554683ae012fdffa56341d1c3230205de7df5512de2c640fb2dce84659ae7
-      bbae26e7add7fb557d02b00a809ce0ae8f67d5b094954062fecb3df36973a944
-      5e56409bbe46f207cc75e84bd958f3024b3021c5eaada057724a68185c79d9c6
-      c46ddd834a271609793f62d868c2de3d
-```
-
-A conforming implementation decodes both address bytes and accepts each under Vector 92's binding. Holding 93a, it adopts 93b; holding 93b, it refuses 93a. It refuses either address under any key other than `context_key`, after any one byte of its bytes changes, and with the signature's `s` replaced by `n − s`.
-
-### Vector 94: a context chain entry
-
-The entry at position 7 of Vector 92's context. `item_hash` is `SHA-256` of the 25 ASCII bytes `scp-25-context-submission`, standing in for the submission bytes as the node received them, and `previous_hash` is `SHA-256("scp-25-context-chain-entry-6")`, standing in for the digest of the entry at position 6. Every field is fixed width.
-
-```
-position:       7
-item_hash = SHA-256("scp-25-context-submission"):
-  15ced3699799818d385b605e1ef4d0db4b3d316b212b707bba4fddc642b1daf3
-previous_hash = SHA-256("scp-25-context-chain-entry-6"):
-  256e09d2a7df03b2dc686d806fe1c7933b4fd1b1c9aae033e764c35917e9b4fa
-preimage (125 bytes = 21-byte separator + 32 + 8 + 32 + 32):
-  5343502d434f4e544558542d434841494e2d56313a3e557b07e2fbeb0f814eeb
-  206e1b68cd27d647c41887afc61a99208f6fc44bc9000000000000000715ced3
-  699799818d385b605e1ef4d0db4b3d316b212b707bba4fddc642b1daf3256e09
-  d2a7df03b2dc686d806fe1c7933b4fd1b1c9aae033e764c35917e9b4fa
-digest:
-  180ee7f6339f466dbc2d645c0334ddc493e6c834cc9dce868c210a71fce80589
-signature, tertiary key (context_key):
-  1e0bca03fafee8fa0271cb214fbb09fdceffb5bc46b8670abd6bd48d9be8d241
-  25915ca94bdcf8fca33950bcd1fdf8b6cb25d417a3be855d05b0281089974886
-```
-
-### Vector 95: a context receipt
-
-The receipt for Vector 94's submission at position 7. `submission_hash` hashes the same bytes as Vector 94's `item_hash`, so the two are equal, as an honest node's receipt and chain entry for one submission are.
-
-```
-preimage (95 bytes = 23-byte separator + 32 + 8 + 32):
-  5343502d434f4e544558542d524543454950542d56313a3e557b07e2fbeb0f81
-  4eeb206e1b68cd27d647c41887afc61a99208f6fc44bc9000000000000000715
-  ced3699799818d385b605e1ef4d0db4b3d316b212b707bba4fddc642b1daf3
-digest:
-  7a6e026d8dadbc8e662cf37857053e226d9a433770e514e5aa0c24b3a7f1fbea
-signature, tertiary key (context_key):
-  a524e283d0cad9ee2f6c2a25b9a2e36d81b3c48066e1baf5e68854301c2f8d10
-  13ab0fe20c08a327a9ddf2a911b730afc5f568221a137f1255ba32afa3b4bdf1
-```
-
-A conforming implementation accepts Vectors 94 and 95 under Vector 92's binding. It refuses each under the operator's `#active` in place of `context_key`, after any one field changes, and with the signature's `s` replaced by `n − s`. It refuses Vector 94 with `previous_hash` replaced by `SHA-256(0x00)`, which only the entry at position 0 carries.
+**These vectors are gone and this heading records why.** `05-contexts.md` §5.16 has a context's running context sign its chain entries, receipts, and address records with its operators' host keys, so the `ContextOperatorBinding`, the per-context `context_key`, the `ContextNodeAddress`, and the `SCP-CONTEXT-CHAIN-V1:` and `SCP-CONTEXT-RECEIPT-V1:` preimages these vectors pinned no longer exist. Vectors 81 and 82, which pinned the `ReseatGroupInfo` and the old re-seat request, are gone for the same reason: §5.16.7 replaced the external re-seat with a re-seat Commit.
