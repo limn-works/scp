@@ -2511,7 +2511,7 @@ A verifier checks either proof from its bytes and its signers' key-event logs al
 
 **Re-founding.** Any member may re-found. A re-founding member becomes an operator of a new context, and needs a node on a computer that it or a co-operator runs. The operators its evidence names are not operators of the new context.
 
-1. **Evidence.** It builds its evidence and a context misconduct attestation that carries it (`07-trust-validation-and-capabilities.md` §7.4.2), and posts that attestation sealed under the old context's join-time key with label `SCP-CONTEXT-EVIDENCE-SEAL-V1` at the old context's head route, as `05-contexts.md` §5.16.7 "Records larger than one blob" states (`05-contexts.md` §5.16.7, "Join-time key", "Heads"), so every old member can read it. Its evidence is one of:
+1. **Evidence.** It builds its evidence and a context misconduct attestation that carries it (`07-trust-validation-and-capabilities.md` §7.4.2), and posts that attestation sealed under the old context's join-time key with label `SCP-CONTEXT-EVIDENCE-SEAL-V1` at the old context's head route, as `05-contexts.md` §5.16.7 "Records larger than one blob" states (`05-contexts.md` §5.16.7, "Join-time key", "Heads"), so every old member can read it. It posts the attestation with a `blob_ttl` of `MAX_BLOB_TTL` (§9.10.2), founding evidence included. Its evidence is one of:
 
    ```text
    evidence = 0x01 ‖ BE32(len(e1)) ‖ e1 ‖ BE32(len(e2)) ‖ e2                                   // equivocation
