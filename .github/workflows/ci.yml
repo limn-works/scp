@@ -5535,10 +5535,12 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/cargo-fetch
       # pwsh for the reason native-c-windows states: under Git Bash, MSYS perl comes
-      # first on PATH and openssl-src's Configure exits 2.
+      # first on PATH and openssl-src's Configure exits 2. SQLCipher links the
+      # OpenSSL built from source, as the Windows wheel's `vendored-openssl` does,
+      # because a Windows runner has no OpenSSL for libsqlite3-sys to find.
       - name: Test the executable exit fence
         shell: pwsh
-        run: cargo test -p scp-sqlite-pools --test exit_windows
+        run: cargo test -p scp-sqlite-pools --features rusqlite/bundled-sqlcipher-vendored-openssl --test exit_windows
       - name: Create virtualenv and install dependencies
         shell: pwsh
         run: |

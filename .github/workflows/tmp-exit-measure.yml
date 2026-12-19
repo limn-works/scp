@@ -39,7 +39,7 @@ jobs:
       # first on PATH and openssl-src's Configure exits 2.
       - name: Test the executable exit fence
         shell: pwsh
-        run: cargo test -p scp-sqlite-pools --test exit_windows
+        run: cargo test -p scp-sqlite-pools --features rusqlite/bundled-sqlcipher-vendored-openssl --test exit_windows
       - name: Create virtualenv and install dependencies
         shell: pwsh
         run: |
