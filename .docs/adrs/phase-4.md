@@ -246,7 +246,7 @@ pub struct TrustInput {
 
 ## ADR-018: Context TTL and Memory Scope Enforcement
 
-**Status:** Accepted
+**Status:** Accepted. **Amended 2026-12-19 by ADR-071, a running context is its context's authority:** the `RelayDeletionRequest` of acceptance criteria 1 and 5 and the deletion tracking of criterion 8 do not run. Whether nodes delete a closed context's stored content, and how, is open (`00-open-questions.md`, "Deleting a closed context's stored content"), and until it is settled no node deletes blobs on an `EphemeralDeletionRequest` and no SDK sends one (`05-contexts.md` §5.11). A context's TTL close is a Commit that its context leaf authors (`05-contexts.md` §5.16.3), and TTL extension and promotion are governance actions its running context executes, which wait on `00-open-questions.md` "Leaves of a Commit that a context leaf authors".
 
 ### Context
 

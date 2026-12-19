@@ -27,7 +27,7 @@ Build order: ADR-008 + ADR-011 (parallel, both depend on Phase 1) --> ADR-009 --
 
 ## ADR-008: Context Lifecycle State Machine
 
-**Status:** Accepted
+**Status:** Accepted. **Amended 2026-12-19 by ADR-071, a running context is its context's authority:** the lifecycle state machine and the coordinator this record calls the Context Manager (since ADR-049, a context's actor and its Supervisor) run in a context's running context in a node's context host, never in a member's SDK, which runs a member client (`05-contexts.md` §5.16.1, §5.16.2, §5.16.7).
 
 ### Context
 
@@ -707,7 +707,7 @@ The event log is the foundation for participation validation (spec Layer 2), par
 
 ### Decision
 
-Implement an append-only Merkle tree per context in `scp-core/event_log/`. The tree uses SHA-256 hashing following the Certificate Transparency (RFC 6962) structure: leaf nodes are SHA-256 hashes of events, and interior nodes are SHA-256 hashes of their children's concatenated hashes. The log supports four core operations: append, prove inclusion, prove absence, and verify. Consistency checkpoints (spec section 9.9.3) are computed at regular intervals and exchanged between members to detect relay equivocation.
+Implement an append-only Merkle tree per context in `scp-core/event_log/`. The tree uses SHA-256 hashing following the Certificate Transparency (RFC 6962) structure: leaf nodes are SHA-256 hashes of events, and interior nodes are SHA-256 hashes of their children's concatenated hashes. The log supports four core operations: append, prove inclusion, prove absence, and verify. Consistency checkpoints (spec section 9.9.3) are computed at regular intervals and exchanged between members to detect an operator's equivocation (amended 2026-12-19 by ADR-071, replacing "relay equivocation"; `09-security-model.md` §9.9.3).
 
 ### Rationale
 
