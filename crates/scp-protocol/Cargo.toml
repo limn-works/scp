@@ -51,6 +51,10 @@ default = []
 # Makes InMemoryNonceTracker public for cross-crate test use.
 # Forwards to scp-did/testing and scp-event-log/testing for did:key: support.
 testing = ["scp-did/testing", "scp-event-log/testing"]
+# Compiles `ContextRoleState::assign_fixture_capabilities`, the ceiling-checked
+# fixture writer, for the runtime's `outlet-capability-test-grant` seam. Not
+# implied by `testing`; enabled only through that runtime feature.
+outlet-capability-test-grant = []
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

@@ -17750,7 +17750,7 @@ impl Supervisor {
         local_pseudonym: [u8; 32],
         joined_epoch: u64,
     ) -> Result<crate::context::actor::state::PerContextState, ContextError> {
-        use scp_protocol::context::roles::{CapabilityCeiling, ContextRoleState};
+        use scp_protocol::context::roles::ContextRoleState;
         use std::collections::{HashMap, HashSet, VecDeque};
 
         let WelcomeBundleFacts {
@@ -17778,47 +17778,21 @@ impl Supervisor {
         )
         .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
 
-        // Role state: creator is the admin/creator; the joiner is added as a
-        // "member". `system_assign_role` requires the member to be present in
-        // the role state's member set first.
-        let ceiling = CapabilityCeiling::new(params.ceiling.iter().cloned());
-        let mut role_state = ContextRoleState::new(
-            context_id,
-            creator_did.as_ref(),
-            ceiling,
-            vec![],
-            &*deps.clock,
-        )
-        .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
+        // Role state: the genesis role state of `params` (its ceiling, custom
+        // roles and `Threshold` signer set, ADR-031 §6), the creator as admin
+        // and the joiner as "member". `system_assign_role` requires the member
+        // to be present in the role state's member set first.
+        let mut role_state =
+            ContextRoleState::from_genesis(context_id, creator_did.as_ref(), params, &*deps.clock)
+                .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
         role_state.members.insert(joiner_did.as_ref().to_owned());
-        let mut joiner_tokens = role_state
+        let joiner_tokens = role_state
             .system_assign_role(joiner_did.as_ref(), "member", &*deps.clock)
             .map_err(|e| ContextError::MembershipFailed(e.to_string()))?;
-        let mut creator_tokens = role_state
+        let creator_tokens = role_state
             .assignment(creator_did.as_ref())
             .map(|a| a.tokens.clone())
             .unwrap_or_default();
-        // ADR-031 §6 amendment: each member that a `Threshold` model's genesis
-        // `signers` names holds its signer grant, so the joiner derives the same
-        // grants for the creator and itself as the creator recorded.
-        if let scp_protocol::context::params::GovernanceModel::Threshold { signers, .. } =
-            &params.governance
-        {
-            for (did, tokens) in [
-                (creator_did, &mut creator_tokens),
-                (joiner_did, &mut joiner_tokens),
-            ] {
-                if signers.contains(did) {
-                    tokens.extend(
-                        role_state
-                            .grant_signer(did.as_ref(), &*deps.clock)
-                            .map_err(
-                                scp_protocol::context::roles::RoleError::into_signer_grant_error,
-                            )?,
-                    );
-                }
-            }
-        }
 
         // Membership tracking: the admin (creator) and this member (joiner).
         let mut membership = scp_protocol::context::membership::MembershipState::new();

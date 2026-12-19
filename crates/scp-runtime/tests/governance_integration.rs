@@ -1538,7 +1538,7 @@ async fn execute_remove_member_clears_suspension() {
     );
     assert!(!rs.members.contains(bob().as_ref()));
     assert!(rs.assignment(bob().as_ref()).is_none());
-    assert!(rs.signer_grant(bob().as_ref()).is_none());
+    assert!(rs.effective_capabilities(bob().as_ref()).is_empty());
 }
 
 #[tokio::test]
@@ -1741,7 +1741,7 @@ async fn leave_context_clears_suspension() {
     );
     assert!(!rs.members.contains(bob().as_ref()));
     assert!(rs.assignment(bob().as_ref()).is_none());
-    assert!(rs.signer_grant(bob().as_ref()).is_none());
+    assert!(rs.effective_capabilities(bob().as_ref()).is_empty());
 }
 
 #[tokio::test]
@@ -1874,25 +1874,23 @@ async fn ac10_add_signer_action() {
         .unwrap();
     assert_eq!(status, ProposalStatus::Approved);
 
-    // ADR-031 §6: Dave was admitted as a plain member (no signer grant) and
-    // AddSigner gave him both signer capabilities, which the ceiling contains.
+    // ADR-031 §6: Dave was admitted as a plain member and AddSigner put him
+    // in the signer set, so he holds both signer capabilities, which the
+    // ceiling contains.
     let rs = manager.get_role_state(ctx_id).await.unwrap();
     let vote = Capability::new("governance:vote").expect("known capability");
     let propose = Capability::new("governance:propose").expect("known capability");
+    assert!(rs.is_signer(dave().as_ref()));
     assert!(rs.member_has_capability(dave().as_ref(), &vote));
     assert!(rs.member_has_capability(dave().as_ref(), &propose));
-    assert_eq!(
-        rs.signer_grant(dave().as_ref()),
-        Some(&std::collections::HashSet::from([vote, propose]))
-    );
 }
 
-/// ADR-031 §6: a genesis Threshold signer holds the signer grant from
-/// creation; a creator not named as a signer holds none.
+/// ADR-031 §6: creation seeds the signer set from the genesis Threshold
+/// model, so a creator it names is a signer from creation and a creator it
+/// does not name is not.
 #[tokio::test]
-async fn threshold_creator_named_as_signer_holds_signer_grant_at_creation() {
-    let vote = Capability::new("governance:vote").expect("known capability");
-    for (ctx_id, signers, expect_grant) in [
+async fn threshold_creator_named_as_signer_is_in_signer_set_at_creation() {
+    for (ctx_id, signers, expect_signer) in [
         ("ctx-creator-signer", vec![alice(), bob()], true),
         ("ctx-creator-not-signer", vec![bob(), carol()], false),
     ] {
@@ -1910,19 +1908,65 @@ async fn threshold_creator_named_as_signer_holds_signer_grant_at_creation() {
             .await
             .unwrap();
         let rs = manager.get_role_state(ctx_id).await.unwrap();
-        assert_eq!(
-            rs.signer_grant(alice().as_ref())
-                .is_some_and(|g| g.contains(&vote)),
-            expect_grant,
-            "{ctx_id}"
+        assert_eq!(rs.is_signer(alice().as_ref()), expect_signer, "{ctx_id}");
+        assert!(
+            rs.is_signer(bob().as_ref()),
+            "{ctx_id}: bob is a genesis signer"
         );
     }
 }
 
-/// ADR-031 §6: a genesis Threshold signer who joins after creation through
-/// `AddMember` holds the signer grant from admission; a plain member does not.
+/// Spec 05 §5.3.2 step 8: creation builds the role state from the genesis
+/// params, so a custom role the params define is defined in the created
+/// context with exactly its capabilities, the signer set is the genesis
+/// signer list, and the persisted record restores against the same params.
 #[tokio::test]
-async fn threshold_signer_admitted_by_add_member_holds_signer_grant() {
+async fn created_context_holds_genesis_custom_roles() {
+    use scp_protocol::context::roles::{CapabilityCeiling, ContextRoleState, RoleDefinition};
+
+    let manager = new_manager();
+    let ctx_id = "ctx-genesis-custom-roles";
+    let ceiling = governance_ceiling();
+    let reviewer = RoleDefinition::new(
+        "reviewer",
+        [Capability::MessagesRead].into(),
+        &CapabilityCeiling::new(ceiling.iter().cloned()),
+    )
+    .expect("the reviewer role is inside the ceiling");
+    let params = ContextParams {
+        ceiling,
+        roles: vec![reviewer],
+        governance: GovernanceModel::Threshold {
+            threshold: 1,
+            signers: vec![alice(), bob()],
+        },
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params.clone(), alice(), None, Vec::new())
+        .await
+        .unwrap();
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    assert_eq!(
+        rs.role_definition("reviewer").map(|r| &r.capabilities),
+        Some(&[Capability::MessagesRead].into()),
+        "the genesis custom role is defined with exactly its capabilities"
+    );
+    assert_eq!(
+        rs.signers().cloned().collect::<Vec<_>>(),
+        vec![alice().0, bob().0],
+        "the signer set is the genesis signer list"
+    );
+    let restored = ContextRoleState::from_record(rs.to_record(), &params)
+        .expect("the created role state restores against its genesis params");
+    assert!(restored.role_definition("reviewer").is_some());
+}
+
+/// ADR-031 §6: a genesis Threshold signer who joins after creation through
+/// `AddMember` holds the signer capabilities from admission; a plain member
+/// does not.
+#[tokio::test]
+async fn threshold_signer_admitted_by_add_member_holds_signer_capabilities() {
     let manager = new_manager();
     let ctx_id = "ctx-admit-signer";
     let params = ContextParams {
@@ -1957,10 +2001,10 @@ async fn threshold_signer_admitted_by_add_member_holds_signer_grant() {
     let vote = Capability::new("governance:vote").expect("known capability");
     assert!(
         rs.member_has_capability(bob().as_ref(), &vote),
-        "the observer role gives no vote; bob's signer grant does"
+        "the observer role gives no vote; bob's place in the signer set does"
     );
     assert!(!rs.member_has_capability(carol().as_ref(), &vote));
-    assert!(rs.signer_grant(carol().as_ref()).is_none());
+    assert!(!rs.is_signer(carol().as_ref()));
 }
 
 /// Spec 05 §5.3.2 step 8: a Threshold model whose ceiling lacks
@@ -4640,25 +4684,17 @@ async fn a_migration_alongside_a_create_finishes_without_waiting_on_its_own_turn
 }
 
 /// Spec 07 §7.2.2: the test-only capability seam writes through the
-/// ceiling-checked writer, so it refuses a capability the ceiling in effect
-/// does not contain and a non-member, and grants an in-ceiling capability.
+/// ceiling-checked fixture writer, so it refuses a capability the ceiling in
+/// effect does not contain and a non-member, and grants an in-ceiling
+/// capability.
 #[cfg(feature = "outlet-capability-test-grant")]
 #[tokio::test]
 async fn test_grant_seam_refuses_capability_outside_ceiling() {
-    let manager = new_manager();
     let ctx_id = "ctx-seam-ceiling";
-    let params = ContextParams {
-        ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
-    };
-    manager
-        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
-        .await
-        .unwrap();
+    let manager = ctx_with_alice_admin_bob_member_on(new_manager(), ctx_id).await;
 
     let outside = manager
-        .test_grant_member_capability(ctx_id, alice(), "outlet_call:*")
+        .test_grant_member_capability(ctx_id, bob(), "outlet_call:*")
         .await;
     assert!(
         matches!(outside, Err(ContextError::PermissionDenied(_))),
@@ -4672,16 +4708,144 @@ async fn test_grant_seam_refuses_capability_outside_ceiling() {
         "{stranger:?}"
     );
     let rs = manager.get_role_state(ctx_id).await.unwrap();
-    assert!(!rs.member_has_capability(alice().as_ref(), &Capability::OutletCallAll));
-    assert!(rs.signer_grant(alice().as_ref()).is_none());
+    assert!(!rs.member_has_capability(bob().as_ref(), &Capability::OutletCallAll));
+    assert!(!rs.member_has_capability(bob().as_ref(), &Capability::ContextClose));
+    assert!(!rs.members.contains(dave().as_ref()));
 
     manager
-        .test_grant_member_capability(ctx_id, alice(), "context:close")
+        .test_grant_member_capability(ctx_id, bob(), "context:close")
         .await
         .expect("an in-ceiling capability is granted");
     let rs = manager.get_role_state(ctx_id).await.unwrap();
+    assert!(rs.member_has_capability(bob().as_ref(), &Capability::ContextClose));
     assert!(
-        rs.signer_grant(alice().as_ref())
-            .is_some_and(|g| g.contains(&Capability::ContextClose))
+        rs.member_has_capability(bob().as_ref(), &Capability::MessagesWrite),
+        "bob keeps what his role gave"
+    );
+}
+
+/// ADR-031 §6: one table names the models each governance action is valid
+/// under, checked before the action runs. Under `SingleAdmin`, the four
+/// signer-set and threshold actions are refused with the typed model error and
+/// change no state.
+#[tokio::test]
+async fn model_table_refuses_threshold_actions_outside_threshold() {
+    use scp_protocol::context::governance::{DeadlockJustification, GovernanceReconfigAction};
+
+    let ctx_id = "ctx-model-table";
+    let manager = ctx_with_alice_admin_bob_member_on(new_manager(), ctx_id).await;
+    let sk_alice = signing_key_for_did(&alice());
+    let vote = Capability::new("governance:vote").expect("known capability");
+    for action in [
+        GovernanceAction::ModifyThreshold { new_threshold: 1 },
+        GovernanceAction::AddSigner { did: bob() },
+        GovernanceAction::RemoveSigner { did: alice() },
+        GovernanceAction::ReconfigureGovernance {
+            changes: vec![GovernanceReconfigAction::ReduceThreshold { new_threshold: 1 }],
+            justification: DeadlockJustification {
+                unavailable_dids: vec![bob()],
+                missed_windows: vec![(bob(), 3)],
+                detected_at: 1_700_000_000,
+            },
+        },
+    ] {
+        let name = action.variant_name();
+        let result = manager
+            .propose_governance_action(
+                ctx_id,
+                &alice(),
+                action,
+                &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(ContextError::GovernanceModelForbidsAction {
+                    action,
+                    model: "SingleAdmin",
+                }) if action == name
+            ),
+            "{name}: {result:?}"
+        );
+        let rs = manager.get_role_state(ctx_id).await.unwrap();
+        assert_eq!(rs.signers().len(), 0, "{name} wrote no signer");
+        assert!(!rs.member_has_capability(bob().as_ref(), &vote), "{name}");
+    }
+}
+
+/// Spec 07 §7.2.2: `SuspendAccess` blocks the member, and the block is checked
+/// first, so a later `AddSigner` and a promotion to `admin` give it nothing;
+/// a `RestoreAccess` lifts the block for exactly the capabilities it names.
+#[tokio::test]
+async fn suspend_access_then_add_signer_and_promotion_stay_denied() {
+    let manager = new_manager();
+    let ctx_id = "ctx-block-later-rights";
+    let params = ContextParams {
+        ceiling: governance_ceiling(),
+        governance: GovernanceModel::Threshold {
+            threshold: 1,
+            signers: vec![alice()],
+        },
+        ..ContextParams::default()
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+    let sk_alice = signing_key_for_did(&alice());
+    for action in [
+        GovernanceAction::AddMember {
+            did: bob(),
+            role: "member".into(),
+        },
+        GovernanceAction::SuspendAccess { did: bob() },
+        GovernanceAction::AddSigner { did: bob() },
+        GovernanceAction::ChangeRole {
+            did: bob(),
+            new_role: "admin".into(),
+        },
+    ] {
+        let name = action.variant_name();
+        let (proposal, _, _) = manager
+            .propose_governance_action(
+                ctx_id,
+                &alice(),
+                action,
+                &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(proposal.status, ProposalStatus::Approved, "{name}");
+    }
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    assert!(rs.is_signer(bob().as_ref()));
+    assert_eq!(
+        rs.assignment(bob().as_ref()).map(|a| a.role_name.as_str()),
+        Some("admin")
+    );
+    assert!(
+        rs.effective_capabilities(bob().as_ref()).is_empty(),
+        "neither the signer set nor the admin role escapes the block"
+    );
+
+    let read = Capability::new("messages:read").expect("known capability");
+    let (proposal, _, _) = manager
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            GovernanceAction::RestoreAccess {
+                did: bob(),
+                capabilities: vec![read.clone()],
+            },
+            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proposal.status, ProposalStatus::Approved);
+    let rs = manager.get_role_state(ctx_id).await.unwrap();
+    assert_eq!(
+        rs.effective_capabilities(bob().as_ref()),
+        std::collections::HashSet::from([read])
     );
 }

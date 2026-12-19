@@ -218,7 +218,20 @@ fn writable_encrypted_state(ctx_byte: u8, member: &str) -> state::PerContextStat
     let mut caps = HashSet::new();
     caps.insert(Capability::MessagesWrite);
     st.role_state
-        .grant_for_test(member, &caps.iter().cloned().collect::<Vec<_>>())
+        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(
+            st.role_state
+                .ceiling()
+                .iter()
+                .cloned()
+                .chain(caps.iter().cloned()),
+        ))
+        .expect("well-formed ceiling");
+    st.role_state
+        .assign_fixture_capabilities(
+            member,
+            &caps.iter().cloned().collect::<Vec<_>>(),
+            &scp_clock::SystemClock,
+        )
         .unwrap();
     st
 }
@@ -493,7 +506,18 @@ async fn a_processed_removal_admits_the_rejoiners_lower_epoch_announcement() {
     state.role_state.members.insert(LOCAL.to_owned());
     state
         .role_state
-        .grant_for_test(LOCAL, &[Capability::MessagesWrite])
+        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(
+            state
+                .role_state
+                .ceiling()
+                .iter()
+                .cloned()
+                .chain([Capability::MessagesWrite]),
+        ))
+        .expect("well-formed ceiling");
+    state
+        .role_state
+        .assign_fixture_capabilities(LOCAL, &[Capability::MessagesWrite], &scp_clock::SystemClock)
         .unwrap();
 
     assert!(
@@ -549,7 +573,7 @@ async fn a_processed_removal_admits_the_rejoiners_lower_epoch_announcement() {
 
 /// Spec 05 §5.3.2 step 8 on the receive path: once the ceiling in effect drops
 /// `messages:write`, the receiver refuses a content message from a member
-/// whose grant still lists it. The same message delivers before the lowering.
+/// whose role still lists it. The same message delivers before the lowering.
 #[tokio::test]
 async fn receiver_rejects_message_write_after_ceiling_lowered() {
     use scp_protocol::context::roles::{Capability, CapabilityCeiling};
@@ -589,9 +613,10 @@ async fn receiver_rejects_message_write_after_ceiling_lowered() {
     assert!(
         state
             .role_state
-            .signer_grant(DIRECT_ALICE)
-            .is_some_and(|g| g.contains(&Capability::MessagesWrite)),
-        "the stored grant still lists messages:write"
+            .assignment(DIRECT_ALICE)
+            .and_then(|a| state.role_state.role_definition(&a.role_name))
+            .is_some_and(|role| role.capabilities.contains(&Capability::MessagesWrite)),
+        "the member's role still lists messages:write"
     );
 
     let refused = crate::helpers::deliver_message_and_drain_buffered(

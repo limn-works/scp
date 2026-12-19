@@ -4260,7 +4260,7 @@ mod tests {
             ]))
             .expect("well-formed built-in ceiling");
         st.role_state
-            .grant_signer_capabilities(
+            .assign_fixture_capabilities(
                 member,
                 &[Capability::OutletInterface, Capability::OutletCallAll],
                 &scp_clock::SystemClock,
@@ -4409,10 +4409,13 @@ mod tests {
         let issuer = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         let mut st = target_state(0x11, OTHER, CALLER).await;
         st.role_state.creator_did = CALLER.to_owned();
-        // Strip the OutletInterface capability.
-        st.role_state.revoke_signer_capabilities(
-            CALLER,
-            &[Capability::OutletInterface, Capability::OutletCallAll],
+        // Strip the OutletInterface capability: the caller leaves and is
+        // re-admitted with no role assignment, so no role gives it anything.
+        st.role_state.remove_member(CALLER);
+        st.role_state.members.insert(CALLER.to_owned());
+        assert!(
+            !st.role_state
+                .member_has_capability(CALLER, &Capability::OutletInterface)
         );
         let deps = build_deps(
             CALLER.to_owned(),

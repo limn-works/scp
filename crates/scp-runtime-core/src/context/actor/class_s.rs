@@ -201,8 +201,7 @@
 //!   field-granular [`RoleStateClassCMut`] (via [`ClassCMut::role_state_class_c_mut`]
 //!   and [`ClassCSplit::role_state`]), which exposes `ceiling` READ-ONLY, the
 //!   suspension map through a SHARED read, the member set `&mut`, and the
-//!   protocol seam's checked `system_assign_role` and `grant_signer` — **NO**
-//!   downward-auth
+//!   protocol seam's checked `system_assign_role` — **NO** downward-auth
 //!   GROW accessor (`suspend_capabilities` / `suspend_all`). So a caller holding a
 //!   `RoleStateClassCMut` (or a [`ClassCSplit`]) cannot perform a downward-auth
 //!   GROW — the GROW method does not exist on THAT type. The load-bearing barrier
@@ -247,11 +246,12 @@
 //!
 //! The structural-field surface is closed too (ADR-049 §9 amendment of
 //! 2026-12-19): `ContextRoleState.role_definitions`, `assignments` and
-//! `signer_grants` are private to `scp-protocol`'s `roles` module, in
+//! `signers` are private to `scp-protocol`'s `roles` module, in
 //! `ContextRoleState` and in `ContextRoleClassCParts`, and every capability
 //! answer is derived from them and masked by the ceiling in effect
-//! (`07-trust-validation-and-capabilities.md` §7.2.2). `members` stays `pub`,
-//! because `member_has_capability` does not read it.
+//! (`07-trust-validation-and-capabilities.md` §7.2.2). `members` stays `pub`:
+//! the answer reads it only to withhold signer capabilities from a
+//! non-member, so writing it can only narrow an answer.
 //!
 //! # Final enforcement model
 //!
@@ -376,7 +376,7 @@ impl<'a> ClassSMut<'a> {
     }
 
     /// `&mut` access to the governance Class-S sub-struct ([`GovernanceClassS`]):
-    /// `executed_proposals`, `threshold_signers`, `threshold_value`, and the
+    /// `executed_proposals`, `threshold_value`, and the
     /// `spending_nonce_tracker` (ADR-049 §9). Reached through the `governance`
     /// field; the owning combinator persists fail-closed.
     pub const fn governance_class_s_mut(&mut self) -> &mut GovernanceClassS {
@@ -1293,12 +1293,12 @@ impl<'a> GovernanceClassCMut<'a> {
 ///
 /// # What the type system enforces
 ///
-/// The seam keeps role definitions behind a shared `&` and assignments and
-/// signer grants private to `scp-protocol`'s `roles` module, so this view
-/// writes a right only through [`Self::system_assign_role`] and
-/// [`Self::grant_signer`], and every capability answer is masked by the
-/// ceiling in effect (`07-trust-validation-and-capabilities.md` §7.2.2). The
-/// view exposes no GROW of the suspension map (`suspend_capabilities` /
+/// The seam keeps role definitions and the signer set behind a shared `&` and
+/// assignments private to `scp-protocol`'s `roles` module, so this view writes
+/// a right only through [`Self::system_assign_role`], and every capability
+/// answer is masked by the ceiling in effect
+/// (`07-trust-validation-and-capabilities.md` §7.2.2). The view exposes no
+/// GROW of the suspension or block maps (`suspend_capabilities` /
 /// `suspend_all` do not exist on it).
 ///
 /// SCOPE: a GROW exists elsewhere. The consequence-only
@@ -1313,9 +1313,9 @@ impl<'a> GovernanceClassCMut<'a> {
 /// method that writes the seam's `pub` `suspended_capabilities` — is an
 /// in-file-insider action, a code-review responsibility.
 pub struct RoleStateClassCMut<'a> {
-    /// The protocol seam's disjoint references. Role definitions arrive shared,
-    /// and assignments and signer grants arrive behind the seam's checked
-    /// writers, so this view cannot write a right past the ceiling.
+    /// The protocol seam's disjoint references. Role definitions and the
+    /// signer set arrive shared, and assignments arrive behind the seam's
+    /// checked writer, so this view cannot write a right past the ceiling.
     parts: ContextRoleClassCParts<'a>,
 }
 
@@ -1358,7 +1358,8 @@ impl<'a> RoleStateClassCMut<'a> {
     /// `&mut` access to the member DID set (Class-C / structural). NOT a
     /// downward-auth witness: a coalesce-window rollback of a structural member
     /// add re-derives from the durable membership flow, and
-    /// [`Self::member_has_capability`] does not read this set.
+    /// [`Self::member_has_capability`] reads this set only to withhold signer
+    /// capabilities from a non-member.
     pub const fn members_mut(&mut self) -> &mut HashSet<String> {
         self.parts.members
     }
@@ -1390,23 +1391,6 @@ impl<'a> RoleStateClassCMut<'a> {
         clock: &dyn scp_clock::Clock,
     ) -> Result<Vec<UcanToken>, RoleError> {
         self.parts.system_assign_role(member_did, role_name, clock)
-    }
-
-    /// Give `member_did` its signer grant through the protocol seam's
-    /// ceiling-checked writer (ADR-031 §6); see
-    /// [`ContextRoleClassCParts::grant_signer`]. A grant is an upward
-    /// transition, so a best-effort write is §9-safe: a coalesce-window
-    /// rollback can only lose the grant.
-    ///
-    /// # Errors
-    ///
-    /// As [`ContextRoleClassCParts::grant_signer`]; nothing is written.
-    pub fn grant_signer(
-        &mut self,
-        member_did: &str,
-        clock: &dyn scp_clock::Clock,
-    ) -> Result<Vec<UcanToken>, RoleError> {
-        self.parts.grant_signer(member_did, clock)
     }
 
     /// Whether `member_did` holds `capability`; see
@@ -1476,9 +1460,10 @@ impl<'a> ConsequenceRoleStateMut<'a> {
         ClassSCommitToken::note_downward_auth(obligation, did_grow, context_id);
     }
 
-    /// DOWNWARD-AUTH GROW: suspend every capability the member's role and signer
-    /// grant give, with no ceiling applied, so a later raise of the ceiling does
-    /// not lift the block (the H10 `SuspendAll` escalation / `SuspendAccess`).
+    /// DOWNWARD-AUTH GROW: block the member (the H10 `SuspendAll` escalation /
+    /// `SuspendAccess`), a deny-all marker the capability answer checks first,
+    /// so no later role change, signer-set change or ceiling raise lifts it
+    /// (`07-trust-validation-and-capabilities.md` §7.2.2).
     ///
     /// Always arms the fail-closed obligation, matching the dispatch's
     /// `downward_auth: true` contract for `SuspendAccess` (over-persisting is the
@@ -1489,12 +1474,7 @@ impl<'a> ConsequenceRoleStateMut<'a> {
         obligation: &mut Option<ClassSCommitToken>,
         context_id: &str,
     ) {
-        let all_caps = self.parts.granted_capabilities(member_did);
-        if !all_caps.is_empty() {
-            self.parts
-                .suspended_capabilities
-                .insert(member_did.to_owned(), all_caps);
-        }
+        self.parts.block(member_did);
         ClassSCommitToken::note_downward_auth(obligation, true, context_id);
     }
 
@@ -2709,6 +2689,10 @@ impl ClassSCell {
     ) -> Result<T, ContextError> {
         let class_s_snap = self.state.class_s.snapshot();
         let gov_snap = self.state.governance.class_s.snapshot();
+        // The signer set lives in the role state (ADR-031 §6), so the
+        // threshold actions this combinator serves restore it with the
+        // governance sub-struct.
+        let signers_snap = self.state.role_state.snapshot_signers();
         let value = f(ClassSMut::new(&mut self.state))?;
         match persist_state_fail_closed(&self.state, deps, context_id).await {
             Ok(()) => {
@@ -2719,6 +2703,7 @@ impl ClassSCell {
             }
             Err(persist_err) => {
                 self.restore_class_s(class_s_snap, gov_snap, deps);
+                self.state.role_state.restore_signers(signers_snap);
                 Err(persist_err)
             }
         }

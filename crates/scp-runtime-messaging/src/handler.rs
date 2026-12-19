@@ -649,10 +649,12 @@ fn handle_test_insert_member(
 /// Handle [`MessagingCommand::TestGrantMemberCapability`] (actor-shape,
 /// test-only).
 ///
-/// Adds `capability` to the member's grant through
-/// [`ContextRoleState::grant_signer_capabilities`](scp_protocol::context::roles::ContextRoleState::grant_signer_capabilities),
-/// the ceiling-checked writer, so the seam cannot grant a capability the
-/// context's ceiling in effect does not contain (spec 07 §7.2.2). The grant
+/// Gives the member `capability` on top of its role through
+/// [`ContextRoleState::assign_fixture_capabilities`](scp_protocol::context::roles::ContextRoleState::assign_fixture_capabilities),
+/// the ceiling-checked fixture writer, so the seam cannot grant a capability
+/// the context's ceiling in effect does not contain (spec 07 §7.2.2). The
+/// writer assigns a role that is not a genesis role, so a context the seam
+/// touched does not restore (`ContextError::RoleStateRejected`). The grant
 /// rides the whole-state
 /// [`commit_class_s_keep`](scp_runtime_core::context::actor::class_s::ClassSCell::commit_class_s_keep)
 /// combinator (fail-closed persist; the grant is KEPT in memory even if the
@@ -690,7 +692,7 @@ async fn handle_test_grant_member_capability(
     let commit = cell.commit_class_s_keep(deps, context_id, move |mut view| {
         view.rest_mut()
             .role_state
-            .grant_signer_capabilities(&member, std::slice::from_ref(&cap), &*clock)
+            .assign_fixture_capabilities(&member, std::slice::from_ref(&cap), &*clock)
             .map(|_| ())
             .map_err(|e| match e {
                 scp_protocol::context::roles::RoleError::MemberNotInContext(m) => {

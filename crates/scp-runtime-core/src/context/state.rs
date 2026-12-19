@@ -38,7 +38,7 @@ use scp_protocol::context::membership::{
 use scp_protocol::context::outlets::interface::OutletInterface;
 use scp_protocol::context::params::GovernanceModel;
 use scp_protocol::context::params::OutletRegistration;
-use scp_protocol::context::roles::{Capability, ContextRoleState};
+use scp_protocol::context::roles::Capability;
 use scp_protocol::context::{ContextError, ContextParams, ContextState};
 use scp_protocol::economy::budget::MemberBudgetTracker;
 use scp_protocol::economy::types::EconomicPolicy;
@@ -55,8 +55,33 @@ pub const MAX_REGISTERED_OUTLETS: usize = 256;
 /// Maximum number of cross-context outlet interfaces per context.
 pub const MAX_OUTLET_INTERFACES: usize = 256;
 
-/// Maximum number of governance threshold signers per context.
-pub const MAX_THRESHOLD_SIGNERS: usize = 64;
+impl ContextSnapshot {
+    /// Rebuilds the role state this snapshot carries, for import and restore
+    /// alike.
+    ///
+    /// Role definitions are derived from the snapshot's genesis
+    /// `context_params`, and a record or a stored `threshold_value` that
+    /// breaks a rule of those params or their governance model is refused
+    /// before any state is built from it (`05-contexts.md` §5.3.2 step 8).
+    ///
+    /// # Errors
+    ///
+    /// [`ContextError::RoleStateRejected`] carrying the rule the snapshot
+    /// breaks.
+    pub fn rebuild_role_state(
+        &self,
+    ) -> Result<scp_protocol::context::roles::ContextRoleState, ContextError> {
+        let state = scp_protocol::context::roles::ContextRoleState::from_record(
+            self.role_state.clone(),
+            &self.context_params,
+        )
+        .map_err(ContextError::RoleStateRejected)?;
+        state
+            .check_threshold(self.threshold_value, &self.context_params.governance)
+            .map_err(ContextError::RoleStateRejected)?;
+        Ok(state)
+    }
+}
 
 /// Default ceiling change notification period in seconds (M7, §5.3.2).
 ///
@@ -658,8 +683,12 @@ pub struct ContextSnapshot {
     pub context_params: ContextParams,
     /// The membership state (members, roles, sequence numbers).
     pub membership: MembershipState,
-    /// The role state (ceiling, definitions, assignments, capabilities).
-    pub role_state: ContextRoleState,
+    /// The stored role state: ceiling, assignments, members, signer set,
+    /// suspensions and blocks. Role definitions are not stored; import and
+    /// restore derive them from `context_params` through
+    /// [`ContextRoleState::from_record`], which refuses a record that breaks a
+    /// rule of the genesis params or the governance model.
+    pub role_state: scp_protocol::context::roles::RoleStateRecord,
     /// Merkle root of the exported event log, bound into the **signed**
     /// snapshot (§23.16.4, §23.16.8).
     ///
@@ -743,12 +772,9 @@ pub struct ContextSnapshot {
     /// Established cross-context outlet interfaces (§6.2).
     #[serde(default)]
     pub outlet_interfaces: Vec<OutletInterface>,
-    /// Governance threshold signers (for `ThresholdApproval` model). No
-    /// default: a snapshot without it fails to decode, so restore never
-    /// reads an absent signer set as an empty one.
-    pub threshold_signers: Vec<DID>,
-    /// Governance threshold value (quorum requirement). No default, for the
-    /// same reason.
+    /// Governance threshold value (quorum requirement). No default: a
+    /// snapshot without it fails to decode, so restore never reads an absent
+    /// threshold as zero. The signer set it counts is `role_state.signers`.
     pub threshold_value: u32,
     /// The live capability requirements (spec 07 §7.3.4.4), seeded from
     /// `context_params` by the creator, held as awaiting by a Welcome
@@ -1522,9 +1548,8 @@ pub struct GovernanceClassS {
     /// approved governance proposals (defense-in-depth). Entries older than
     /// [`EXECUTED_PROPOSALS_TTL_SECS`] are evicted on each insert.
     pub executed_proposals: HashMap<ProposalId, u64>,
-    /// Governance threshold signers (for `ThresholdApproval` model).
-    pub threshold_signers: Vec<DID>,
-    /// Governance threshold value (quorum requirement).
+    /// Governance threshold value (quorum requirement). The signer set it
+    /// counts is the role state's (ADR-031 §6), the one stored copy.
     pub threshold_value: u32,
     /// Per-context nonce tracker for spending UCAN replay prevention (ADR-016 §6).
     /// Validates that each spending UCAN nonce is used at most once, preventing
@@ -1555,8 +1580,6 @@ pub struct GovernanceClassS {
 pub(crate) struct GovernanceClassSSnapshot {
     /// Mirror of [`GovernanceClassS::executed_proposals`].
     pub(crate) executed_proposals: HashMap<ProposalId, u64>,
-    /// Mirror of [`GovernanceClassS::threshold_signers`].
-    pub(crate) threshold_signers: Vec<DID>,
     /// Mirror of [`GovernanceClassS::threshold_value`].
     pub(crate) threshold_value: u32,
     /// Context id of the `spending_nonce_tracker`, needed to rebuild it on
@@ -1580,7 +1603,6 @@ impl GovernanceClassS {
     pub(crate) fn snapshot(&self) -> GovernanceClassSSnapshot {
         GovernanceClassSSnapshot {
             executed_proposals: self.executed_proposals.clone(),
-            threshold_signers: self.threshold_signers.clone(),
             threshold_value: self.threshold_value,
             spending_nonce_tracker_context_id: self.spending_nonce_tracker.context_id().to_owned(),
             spending_nonce_tracker_entries: self.spending_nonce_tracker.snapshot_entries(),
@@ -1600,7 +1622,6 @@ impl GovernanceClassS {
         // `restore_context` struct-literal rehydration path already does.
         let GovernanceClassSSnapshot {
             executed_proposals,
-            threshold_signers,
             threshold_value,
             spending_nonce_tracker_context_id,
             spending_nonce_tracker_entries,
@@ -1608,7 +1629,6 @@ impl GovernanceClassS {
         } = snap;
         *self = Self {
             executed_proposals,
-            threshold_signers,
             threshold_value,
             spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
                 spending_nonce_tracker_context_id,
@@ -1792,7 +1812,6 @@ impl GovernanceState {
             proposal_timestamps: HashMap::new(),
             class_s: GovernanceClassS {
                 executed_proposals: HashMap::new(),
-                threshold_signers: Vec::new(),
                 threshold_value: 0,
                 spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
                     context_id.to_owned(),
@@ -2224,9 +2243,9 @@ pub(crate) fn validate_genesis_outlets(
 /// paths are deliberately NOT routed through this helper — they populate the
 /// bucket from a persisted snapshot, not from fresh defaults.
 ///
-/// The threshold signer set + quorum value are derived from
-/// `params.governance` here (empty / zero for non-`Threshold` models), matching
-/// what both call sites computed inline before.
+/// The quorum value is derived from `params.governance` here (zero for
+/// non-`Threshold` models); the signer set is the role state's, which
+/// [`ContextRoleState::from_genesis`] seeds.
 pub fn fresh_governance_state(
     engine: Box<dyn GovernanceEngine>,
     params: &ContextParams,
@@ -2235,9 +2254,9 @@ pub fn fresh_governance_state(
     clock: Arc<dyn Clock>,
     outlet_seed: OutletRegistrySeed,
 ) -> GovernanceState {
-    let (threshold_signers, threshold_value) = match &params.governance {
-        GovernanceModel::Threshold { threshold, signers } => (signers.clone(), *threshold),
-        _ => (Vec::new(), 0),
+    let threshold_value = match &params.governance {
+        GovernanceModel::Threshold { threshold, .. } => *threshold,
+        _ => 0,
     };
     GovernanceState {
         engine,
@@ -2275,7 +2294,6 @@ pub fn fresh_governance_state(
         proposal_timestamps: HashMap::new(),
         class_s: GovernanceClassS {
             executed_proposals: HashMap::new(),
-            threshold_signers,
             threshold_value,
             spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
                 context_id.to_owned(),

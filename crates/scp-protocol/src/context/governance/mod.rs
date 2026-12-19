@@ -55,9 +55,12 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::ContextError;
 use super::outlets::OutletId;
 use super::outlets::interface::OutletInterface;
-use super::params::{Capability, ContextParams, OutletRegistration, PseudonymRotationPolicy};
+use super::params::{
+    Capability, ContextParams, GovernanceModel, OutletRegistration, PseudonymRotationPolicy,
+};
 use crate::economy::antispam::HardRateLimitConfig;
 use crate::economy::types::{Amount, EconomicPolicy};
 use scp_did::{DID, SigningKeyId};
@@ -937,6 +940,69 @@ pub enum GovernanceAction {
 }
 
 impl GovernanceAction {
+    /// The model table (ADR-031 §6 amendment): refuses this action when the
+    /// context's governance `model` is not one the action is valid under.
+    /// `AddSigner`, `RemoveSigner`, `ModifyThreshold` and
+    /// `ReconfigureGovernance` change the signer set or the threshold, which
+    /// only a `Threshold` model keeps; every other action is valid under every
+    /// model. The `match` has no wildcard arm, so a new variant does not
+    /// compile until it is given a row.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextError::GovernanceModelForbidsAction`] naming the action and
+    /// the model.
+    pub const fn check_model(&self, model: &GovernanceModel) -> Result<(), ContextError> {
+        let threshold_only = match self {
+            Self::AddSigner { .. }
+            | Self::RemoveSigner { .. }
+            | Self::ModifyThreshold { .. }
+            | Self::ReconfigureGovernance { .. } => true,
+            Self::AddMember { .. }
+            | Self::RemoveMember { .. }
+            | Self::ChangeRole { .. }
+            | Self::RegisterOutlet { .. }
+            | Self::RemoveOutlet { .. }
+            | Self::ModifyCeiling { .. }
+            | Self::CloseContext { .. }
+            | Self::ExtendTtl { .. }
+            | Self::TransferAdmin { .. }
+            | Self::CreateChildContext { .. }
+            | Self::SuspendCapability { .. }
+            | Self::SuspendAccess { .. }
+            | Self::RevokeAccess { .. }
+            | Self::RestoreAccess { .. }
+            | Self::ModifyPruningPolicy { .. }
+            | Self::EstablishOutletInterface { .. }
+            | Self::ResetMember { .. }
+            | Self::ResolveConflict { .. }
+            | Self::PromoteContext
+            | Self::RotateContentKeys { .. }
+            | Self::SetEconomicPolicy { .. }
+            | Self::ApproveSpend { .. }
+            | Self::LockEconomicPolicy
+            | Self::ProposeContextMigration { .. }
+            | Self::CancelContextMigration
+            | Self::ModifyHardRateLimit { .. }
+            | Self::ModifyCapabilityRequirements { .. }
+            | Self::ModifyPseudonymRotationPolicy { .. } => false,
+        };
+        let model_name = match model {
+            GovernanceModel::Threshold { .. } => return Ok(()),
+            GovernanceModel::SingleAdmin => "SingleAdmin",
+            GovernanceModel::Majority { .. } => "Majority",
+            GovernanceModel::Unanimity { .. } => "Unanimity",
+        };
+        if threshold_only {
+            Err(ContextError::GovernanceModelForbidsAction {
+                action: self.variant_name(),
+                model: model_name,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
     /// Returns the variant name as a static string for logging and event summaries.
     #[must_use]
     pub const fn variant_name(&self) -> &'static str {

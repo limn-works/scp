@@ -254,11 +254,20 @@ const fn membership_policy() -> PseudonymRotationPolicy {
     }
 }
 
-/// Makes `state` active under the membership-only policy, with `members` as
-/// members holding `messages:write`.
+/// Makes `state` active under the membership-only policy, with a genesis
+/// ceiling holding `messages:read` and `messages:write`, and `members` as
+/// members whose `member` role gives `messages:write`.
 fn activate(state: &mut PerContextState, members: &[&str]) {
     let mut params = state.handle.params().clone();
     params.pseudonym_rotation = Some(membership_policy());
+    params.ceiling = vec![Capability::MessagesRead, Capability::MessagesWrite];
+    state.role_state = scp_protocol::context::roles::ContextRoleState::from_genesis(
+        state.handle.context_id(),
+        state.role_state.creator_did.clone(),
+        &params,
+        &scp_clock::SystemClock,
+    )
+    .expect("genesis role state");
     state.handle = ContextHandle::new(state.handle.context_id().to_owned(), params);
     state
         .handle
@@ -277,7 +286,7 @@ fn seed_member(state: &mut PerContextState, did: &str) {
     state.role_state.members.insert((*did).to_owned());
     state
         .role_state
-        .grant_for_test(did, &[Capability::MessagesWrite])
+        .system_assign_role(did, "member", &scp_clock::SystemClock)
         .unwrap();
 }
 
@@ -555,18 +564,16 @@ async fn a_received_remove_commit_changes_only_the_trigger_and_the_registry_reco
     );
     assert!(after.membership.contains(CAROL), "membership kept");
     assert!(after.role_state.members.contains(CAROL), "role member kept");
+    let after_roles = after
+        .rebuild_role_state()
+        .expect("the persisted role state restores");
     assert_eq!(
-        after
-            .role_state
-            .assignment(CAROL)
-            .map(|a| a.role_name.as_str()),
+        after_roles.assignment(CAROL).map(|a| a.role_name.as_str()),
         Some("member"),
         "role assignment kept"
     );
     assert!(
-        after
-            .role_state
-            .member_has_capability(CAROL, &Capability::MessagesWrite),
+        after_roles.member_has_capability(CAROL, &Capability::MessagesWrite),
         "capability kept"
     );
     assert!(

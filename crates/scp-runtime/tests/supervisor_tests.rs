@@ -2638,6 +2638,7 @@ async fn actor_owned_ttl_arm_fires_and_despawns_self() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     // Arm a convergent TTL deadline `TTL_SECS` ahead of the actor's own
     // clock. `reconcile_timers` derives the one-shot sleep from this.
     state.ttl_mut().timer.deadline_unix_secs = Some(deps.clock.now_secs() + TTL_SECS);
@@ -2917,6 +2918,7 @@ async fn restore_rearms_ttl_from_convergent_deadline() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + TTL_SECS);
     state
         .handle
@@ -3030,6 +3032,7 @@ async fn restore_active_with_no_ttl_remaining() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     // No recorded deadline: model an Active snapshot persisted before the
     // TTL arm was recorded.
     state.ttl_mut().timer.deadline_unix_secs = None;
@@ -3135,6 +3138,7 @@ async fn restore_promoted_context_does_not_re_expire() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + STALE_TTL);
     state
         .handle
@@ -3219,6 +3223,7 @@ async fn restore_created_full_scope_with_ttl_re_arms() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + TTL_SECS);
     state
         .handle
@@ -3316,6 +3321,7 @@ async fn restore_preserves_extended_ttl_deadline() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     // A prior unanimous extension pushed the deadline out past creation+ttl.
     state.ttl_mut().timer.deadline_unix_secs = Some(EXTENDED_DEADLINE);
     state
@@ -3486,10 +3492,7 @@ async fn stale_ttl_arm_does_not_fire_on_closed_or_tombstoned() {
 
     let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin.clone());
     // SingleAdmin close gate: the initiator must hold ContextClose.
-    state
-        .role_state
-        .grant_for_test(&admin.0, &[Capability::ContextClose])
-        .expect("well-formed test capability");
+    grant_through_genesis(&mut state, &[], &admin.0, &[Capability::ContextClose]);
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + STALE_TTL);
     state
         .handle
@@ -3572,6 +3575,7 @@ async fn bilateral_reset_uses_convergent_deadline() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(OLD_DEADLINE);
     let mut cell = ClassSCell::new_for_test(state);
 
@@ -3668,6 +3672,7 @@ async fn a_reset_whose_append_fails_keeps_the_tally_and_the_deadline() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(OLD_DEADLINE);
     let mut ext = scp_runtime_core::context::ttl::TtlExtension::new(
         std::time::Duration::from_secs(ADDITIONAL),
@@ -3802,6 +3807,7 @@ async fn reset_ttl_timer_emits_ttl_extended_leaf() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(OLD_DEADLINE);
     // Record a member's consent so the leaf's `consenting_members` is
     // populated (the propose→reset activation flow).
@@ -3905,6 +3911,7 @@ async fn two_members_reset_leaves_are_byte_identical() {
                 ..Default::default()
             },
         );
+        align_role_state_with_genesis(&mut state);
         state.ttl_mut().timer.deadline_unix_secs = Some(OLD_DEADLINE);
         let mut ext = scp_runtime_core::context::ttl::TtlExtension::new(
             std::time::Duration::from_secs(ADDITIONAL),
@@ -4014,6 +4021,7 @@ async fn ttl_expiry_aborts_when_convergent_deadline_is_none() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     // A STALE non-`None` recorded deadline (params.ttl == None ⇒ derive None).
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + STALE_TTL);
     state
@@ -4117,6 +4125,7 @@ async fn finalize_close_explicit_stamps_actual_close_time() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     // finalize_close requires the context to be in `Closing`.
     state
         .handle
@@ -4305,6 +4314,7 @@ async fn a_checkpoint_whose_prune_fails_returns_the_error() {
         ctx_id.clone(),
         scp_protocol::context::params::ContextParams::default(),
     );
+    align_role_state_with_genesis(&mut state);
     state
         .handle
         .transition_to(&scp_protocol::context::ContextState::Active)
@@ -4423,6 +4433,7 @@ async fn retry_stamps_convergent_leaf_timestamp() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(CONVERGENT_DEADLINE);
     state
         .handle
@@ -4565,6 +4576,7 @@ async fn retry_stamps_reset_extended_convergent_deadline() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(EXTENDED_DEADLINE);
     state
         .handle
@@ -4655,6 +4667,7 @@ async fn an_unreadable_log_at_expiry_stamps_no_shortened_deadline() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(EXTENDED_DEADLINE);
     state
         .handle
@@ -4740,6 +4753,7 @@ async fn reconcile_timers_idempotent_no_rearm_when_deadline_unchanged() {
             ..Default::default()
         },
     );
+    align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + TTL_SECS);
     state
         .handle
@@ -5641,26 +5655,27 @@ fn import_test_snapshot(
     use scp_protocol::context::ContextState;
     use scp_protocol::context::membership::MembershipState;
     use scp_protocol::context::params::ContextParams;
-    use scp_protocol::context::roles::{ContextRoleState, default_ceiling};
+    use scp_protocol::context::roles::ContextRoleState;
 
-    let role_state = ContextRoleState::new(
+    // A non-empty ceiling: import runs the params validator, which refuses an empty one.
+    let context_params = ContextParams {
+        ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+        ..ContextParams::default()
+    };
+    let role_state = ContextRoleState::from_genesis(
         context_id,
         creator,
-        default_ceiling(),
-        vec![],
+        &context_params,
         &scp_clock::SystemClock,
     )
-    .unwrap();
+    .unwrap()
+    .to_record();
 
     scp_runtime_core::context::state::ContextSnapshot {
         context_id: context_id.to_owned(),
         creation_timestamp_secs: 1_700_000_000,
         state: ContextState::Active,
-        // A non-empty ceiling: import runs the params validator, which refuses an empty one.
-        context_params: ContextParams {
-            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..ContextParams::default()
-        },
+        context_params,
         membership: MembershipState::new(),
         role_state,
         event_log_merkle_root: [0u8; 32],
@@ -5668,7 +5683,6 @@ fn import_test_snapshot(
         ttl_deadline_secs: None,
         registered_outlets: Vec::new(),
         outlet_interfaces: Vec::new(),
-        threshold_signers: Vec::new(),
         threshold_value: 0,
         capability_requirements: scp_runtime_core::context::state::Replicated::Live(
             scp_protocol::trust::CapabilityRequirements::default(),
@@ -6180,7 +6194,8 @@ async fn import_after_shutdown_keeps_supervisor_shut_down() {
 #[tokio::test]
 async fn imported_snapshot_with_out_of_ceiling_grant_is_denied() {
     use ed25519_dalek::{Signer, SigningKey};
-    use scp_protocol::context::roles::{Capability, CapabilityCeiling};
+    use scp_protocol::context::params::{CeilingPolicy, ContextParams};
+    use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
 
     let supervisor = supervisor_with_clock_persistence_and_merkle_log(
         Arc::new(scp_clock::SystemClock),
@@ -6190,28 +6205,29 @@ async fn imported_snapshot_with_out_of_ceiling_grant_is_denied() {
     let member = "did:key:t3-out-of-ceiling-member";
     let context_id = "t3-out-of-ceiling-ctx";
     let mut snapshot = import_test_snapshot(context_id, creator);
-    snapshot.role_state.members.insert(member.to_owned());
-    snapshot
-        .role_state
+    // A governed ceiling that held messages:write at genesis and was lowered
+    // after the member's role was assigned.
+    snapshot.context_params = ContextParams {
+        ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
+        ceiling_policy: CeilingPolicy::Governed,
+        ..ContextParams::default()
+    };
+    let mut role_state = ContextRoleState::from_genesis(
+        context_id,
+        creator,
+        &snapshot.context_params,
+        &scp_clock::SystemClock,
+    )
+    .expect("genesis role state");
+    role_state.members.insert(member.to_owned());
+    role_state
         .system_assign_role(member, "member", &scp_clock::SystemClock)
         .expect("member role");
-    assert!(
-        snapshot
-            .role_state
-            .member_has_capability(member, &Capability::MessagesWrite)
-    );
-    let lowered = CapabilityCeiling::new(
-        snapshot
-            .role_state
-            .ceiling()
-            .iter()
-            .filter(|c| **c != Capability::MessagesWrite)
-            .cloned(),
-    );
-    snapshot
-        .role_state
-        .set_ceiling(lowered)
+    assert!(role_state.member_has_capability(member, &Capability::MessagesWrite));
+    role_state
+        .set_ceiling(CapabilityCeiling::new([Capability::MessagesRead]))
         .expect("well-formed");
+    snapshot.role_state = role_state.to_record();
     let event_log_data = create_event_log_data(
         &scp_runtime_core::context::state::context_id_to_bytes(context_id),
         &[scp_event_log::EventType::ContextCreated],
@@ -6246,6 +6262,337 @@ async fn imported_snapshot_with_out_of_ceiling_grant_is_denied() {
         "the importer masks the role by the ceiling in effect"
     );
     assert!(rs.member_has_capability(member, &Capability::MessagesRead));
+}
+
+/// A member, other than the creator, that each role-state refusal case admits.
+const REFUSAL_MEMBER: &str = "did:example:role-state-member";
+
+/// Rewrites `snapshot` into a context whose genesis params ceiling holds
+/// `messages:read`, `messages:write` and `governance:vote` under an immutable
+/// policy, with the
+/// creator and [`REFUSAL_MEMBER`] admitted, and then lets `edit` break one
+/// role-state rule. `threshold` selects a one-signer `Threshold` model naming
+/// the creator; otherwise the model is `SingleAdmin`. `edit` is `None` for the
+/// consistent control.
+fn role_state_case(
+    snapshot: &mut scp_runtime_core::context::state::ContextSnapshot,
+    creator: &str,
+    threshold: bool,
+    edit: Option<&dyn Fn(&mut scp_runtime_core::context::state::ContextSnapshot)>,
+) {
+    use scp_protocol::context::params::{CeilingPolicy, GovernanceModel};
+    use scp_protocol::context::roles::{Capability, ContextRoleState};
+
+    snapshot.context_params.ceiling = vec![
+        Capability::MessagesRead,
+        Capability::MessagesWrite,
+        Capability::GovernanceVote,
+    ];
+    snapshot.context_params.ceiling_policy = CeilingPolicy::Immutable;
+    snapshot.context_params.roles = Vec::new();
+    snapshot.context_params.governance = if threshold {
+        GovernanceModel::Threshold {
+            threshold: 1,
+            signers: vec![DID(creator.to_owned())],
+        }
+    } else {
+        GovernanceModel::SingleAdmin
+    };
+    snapshot.threshold_value = u32::from(threshold);
+    let mut roles = ContextRoleState::from_genesis(
+        snapshot.context_id.clone(),
+        creator,
+        &snapshot.context_params,
+        &scp_clock::SystemClock,
+    )
+    .expect("genesis role state");
+    roles.members.insert(REFUSAL_MEMBER.to_owned());
+    roles
+        .system_assign_role(REFUSAL_MEMBER, "member", &scp_clock::SystemClock)
+        .expect("the member role is built in");
+    snapshot.role_state = roles.to_record();
+    if let Some(edit) = edit {
+        edit(snapshot);
+    }
+}
+
+/// One role-state rule `05-contexts.md` §5.3.2 step 8 states, broken.
+struct RoleStateRefusal {
+    /// The rule, for the failure message.
+    name: &'static str,
+    /// Whether the case runs under the one-signer `Threshold` model.
+    threshold: bool,
+    /// The edit that breaks the rule.
+    edit: Box<dyn Fn(&mut scp_runtime_core::context::state::ContextSnapshot)>,
+    /// The refusal the rule produces.
+    want: scp_protocol::context::roles::RoleStateError,
+}
+
+/// One case per rule `05-contexts.md` §5.3.2 step 8 states for a stored role
+/// state.
+fn role_state_refusal_cases() -> Vec<RoleStateRefusal> {
+    let mut cases = entry_refusals();
+    cases.extend(model_refusals());
+    cases
+}
+
+/// The cases that break a rule on an assignment, a suspension or a block.
+fn entry_refusals() -> Vec<RoleStateRefusal> {
+    use scp_protocol::context::roles::{Capability, RoleStateError};
+    const OUTSIDER: &str = "did:example:role-state-outsider";
+    vec![
+        RoleStateRefusal {
+            name: "assignment names a role the genesis params do not define",
+            threshold: false,
+            edit: Box::new(|s| {
+                "ghost".clone_into(
+                    &mut s
+                        .role_state
+                        .assignments
+                        .get_mut(REFUSAL_MEMBER)
+                        .unwrap()
+                        .role_name,
+                );
+            }),
+            want: RoleStateError::AssignmentRoleUndefined {
+                member_did: REFUSAL_MEMBER.to_owned(),
+                role_name: "ghost".to_owned(),
+            },
+        },
+        RoleStateRefusal {
+            name: "assignment names a non-member",
+            threshold: false,
+            edit: Box::new(|s| {
+                s.role_state.members.remove(REFUSAL_MEMBER);
+            }),
+            want: RoleStateError::EntryForNonMember {
+                entry: "assignment",
+                member_did: REFUSAL_MEMBER.to_owned(),
+            },
+        },
+        RoleStateRefusal {
+            name: "suspension names a non-member",
+            threshold: false,
+            edit: Box::new(|s| {
+                s.role_state
+                    .suspended_capabilities
+                    .insert(OUTSIDER.to_owned(), [Capability::MessagesWrite].into());
+            }),
+            want: RoleStateError::EntryForNonMember {
+                entry: "suspension",
+                member_did: OUTSIDER.to_owned(),
+            },
+        },
+        RoleStateRefusal {
+            name: "block names a non-member",
+            threshold: false,
+            edit: Box::new(|s| {
+                s.role_state
+                    .blocked
+                    .insert(OUTSIDER.to_owned(), [Capability::MessagesWrite].into());
+            }),
+            want: RoleStateError::EntryForNonMember {
+                entry: "block",
+                member_did: OUTSIDER.to_owned(),
+            },
+        },
+    ]
+}
+
+/// The cases that break a rule the governance model or the ceiling policy
+/// sets.
+fn model_refusals() -> Vec<RoleStateRefusal> {
+    use scp_protocol::context::roles::{Capability, CapabilityCeiling, RoleStateError};
+    vec![
+        RoleStateRefusal {
+            name: "signer set is non-empty outside Threshold",
+            threshold: false,
+            edit: Box::new(|s| {
+                let creator = s.role_state.creator_did.clone();
+                s.role_state.signers.insert(creator);
+            }),
+            want: RoleStateError::SignersOutsideModel { count: 1 },
+        },
+        RoleStateRefusal {
+            name: "signer set exceeds its cap",
+            threshold: true,
+            edit: Box::new(|s| {
+                for i in 0..scp_protocol::context::roles::MAX_SIGNERS {
+                    s.role_state
+                        .signers
+                        .insert(format!("did:example:signer-{i}"));
+                }
+            }),
+            want: RoleStateError::SignerCountOutOfRange {
+                count: scp_protocol::context::roles::MAX_SIGNERS + 1,
+            },
+        },
+        RoleStateRefusal {
+            name: "threshold is zero under Threshold",
+            threshold: true,
+            edit: Box::new(|s| s.threshold_value = 0),
+            want: RoleStateError::ThresholdOutOfRange {
+                threshold: 0,
+                signers: 1,
+            },
+        },
+        RoleStateRefusal {
+            name: "threshold exceeds the signer count",
+            threshold: true,
+            edit: Box::new(|s| s.threshold_value = 2),
+            want: RoleStateError::ThresholdOutOfRange {
+                threshold: 2,
+                signers: 1,
+            },
+        },
+        RoleStateRefusal {
+            name: "ceiling differs from the immutable genesis ceiling",
+            threshold: false,
+            edit: Box::new(|s| {
+                s.role_state.ceiling = CapabilityCeiling::new([Capability::MessagesRead]);
+            }),
+            want: RoleStateError::CeilingDiffersFromGenesis,
+        },
+    ]
+}
+
+/// Spec 05 §5.3.2 step 8 on the import path: a validly-signed export whose
+/// role state breaks one rule is refused with `RoleStateRejected` naming that
+/// rule, and no context is registered. The consistent control, under each
+/// governance model the cases use, imports.
+#[tokio::test]
+async fn import_refuses_inconsistent_role_state() {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let creator = "did:key:role-state-import-creator";
+    let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+    let controls = [
+        ("control (SingleAdmin)", false),
+        ("control (Threshold)", true),
+    ];
+    let cases = role_state_refusal_cases();
+    let runs = controls
+        .iter()
+        .map(|(name, threshold)| (*name, *threshold, None, None))
+        .chain(
+            cases
+                .iter()
+                .map(|c| (c.name, c.threshold, Some(&c.edit), Some(c.want.clone()))),
+        );
+    for (i, (name, threshold, edit, want)) in runs.enumerate() {
+        let supervisor = supervisor_with_clock_persistence_and_merkle_log(
+            Arc::new(scp_clock::SystemClock),
+            Box::new(MapPersistence::default()),
+        );
+        let context_id = format!("role-state-import-{i}");
+        let mut snapshot = import_test_snapshot(&context_id, creator);
+        role_state_case(
+            &mut snapshot,
+            creator,
+            threshold,
+            edit.map(|e| &**e as &dyn Fn(&mut scp_runtime_core::context::state::ContextSnapshot)),
+        );
+        let event_log_data = create_event_log_data(
+            &scp_runtime_core::context::state::context_id_to_bytes(&context_id),
+            &[scp_event_log::EventType::ContextCreated],
+        )
+        .await;
+        let export = scp_runtime_core::context::export_import::create_export(
+            snapshot,
+            event_log_data,
+            DID(creator.to_owned()),
+            scp_runtime_core::context::export_import::ExportScope::Full,
+            &scp_clock::SystemClock,
+            |hash: &[u8; 32]| {
+                Ok::<_, scp_crypto::CustodyFailure>(signing_key.sign(hash).to_bytes())
+            },
+        )
+        .expect("build a valid signed export");
+        let result = supervisor
+            .import_context(export, &signing_key.verifying_key(), None)
+            .await;
+        match want {
+            None => {
+                result.unwrap_or_else(|e| panic!("{name}: the consistent export imports: {e:?}"));
+            }
+            Some(want) => {
+                assert!(
+                    matches!(&result, Err(ContextError::RoleStateRejected(got)) if *got == want),
+                    "{name}: expected RoleStateRejected({want:?}), got {result:?}"
+                );
+                assert!(
+                    supervisor.get_role_state(&context_id).await.is_none(),
+                    "{name}: a refused import registers no context"
+                );
+            }
+        }
+    }
+}
+
+/// Spec 05 §5.3.2 step 8 on the restore path: a persisted snapshot whose role
+/// state breaks one rule is refused with `RoleStateRejected` naming that rule,
+/// and no actor is resident. The consistent control, under each governance
+/// model the cases use, restores.
+#[tokio::test]
+async fn restore_refuses_inconsistent_role_state() {
+    let admin = DID("did:example:role-state-restore-admin".to_owned());
+    let controls = [
+        ("control (SingleAdmin)", false),
+        ("control (Threshold)", true),
+    ];
+    let cases = role_state_refusal_cases();
+    let runs = controls
+        .iter()
+        .map(|(name, threshold)| (*name, *threshold, None, None))
+        .chain(
+            cases
+                .iter()
+                .map(|c| (c.name, c.threshold, Some(&c.edit), Some(c.want.clone()))),
+        );
+    for (i, (name, threshold, edit, want)) in runs.enumerate() {
+        let persistence = MapPersistence::default();
+        let sup = supervisor_with_clock_and_persistence(
+            Arc::new(TestClock::new(1_700_000_000)),
+            Box::new(persistence.clone()),
+        );
+        let ctx_id_bytes = [u8::try_from(0x40 + i).expect("few cases"); 32];
+        let ctx_key = hex::encode(ctx_id_bytes);
+        let state =
+            PerContextState::new_for_test_encrypted(ctx_id_bytes, 1_700_000_000, admin.clone());
+        state
+            .handle
+            .transition_to(&scp_protocol::context::ContextState::Active)
+            .unwrap();
+        let mut snap = scp_runtime_core::context::manager_methods::snapshot_context(&state);
+        role_state_case(
+            &mut snap,
+            &admin.0,
+            threshold,
+            edit.map(|e| &**e as &dyn Fn(&mut scp_runtime_core::context::state::ContextSnapshot)),
+        );
+        persistence.persist_context(&ctx_key, &snap).await.unwrap();
+        sup.load_wrapping_key_for_test(&admin)
+            .await
+            .expect("an entry point loads the owner's wrapping key");
+        let result = sup.respawn_from_snapshot_for_test(&ctx_key, &admin).await;
+        match want {
+            None => {
+                result
+                    .unwrap_or_else(|e| panic!("{name}: the consistent snapshot restores: {e:?}"));
+                assert!(sup.lookup_for_test(&ctx_key).is_some(), "{name}: resident");
+            }
+            Some(want) => {
+                assert!(
+                    matches!(&result, Err(ContextError::RoleStateRejected(got)) if *got == want),
+                    "{name}: expected RoleStateRejected({want:?}), got {result:?}"
+                );
+                assert!(
+                    sup.lookup_for_test(&ctx_key).is_none(),
+                    "{name}: a refused restore leaves no resident actor"
+                );
+            }
+        }
+    }
 }
 
 // -----------------------------------------------------------------
@@ -13022,13 +13369,12 @@ impl DeliverFixture {
             // The receive path delivers only a sender holding
             // `messages:write`, so each member gets it.
             bob_state.role_state.members.insert(did.to_owned());
-            bob_state
-                .role_state
-                .grant_for_test(
-                    did,
-                    &[scp_protocol::context::roles::Capability::MessagesWrite],
-                )
-                .expect("well-formed test capability");
+            grant_through_genesis(
+                &mut bob_state,
+                &[],
+                did,
+                &[scp_protocol::context::roles::Capability::MessagesWrite],
+            );
         }
         let bob_access_key =
             scp_protocol::crypto::access_keys::generate_access_key(ctx_str, Self::BOB);
@@ -13487,10 +13833,7 @@ fn send_heartbeat_handler_reports_mutated() {
         .add_member(DID::from(ALICE), "member".to_owned(), Vec::new());
     alice_state.members.insert(DID::from(ALICE));
     alice_state.role_state.members.insert(ALICE.to_owned());
-    alice_state
-        .role_state
-        .grant_for_test(ALICE, &[Capability::MessagesWrite])
-        .expect("well-formed test capability");
+    grant_through_genesis(&mut alice_state, &[], ALICE, &[Capability::MessagesWrite]);
     let mut cell = ClassSCell::new_for_test(alice_state);
 
     rt.block_on(async {
@@ -13585,10 +13928,7 @@ fn stalled_custody_fails_signing_handler_with_custody_timeout() {
         .add_member(DID::from(ALICE), "member".to_owned(), Vec::new());
     alice_state.members.insert(DID::from(ALICE));
     alice_state.role_state.members.insert(ALICE.to_owned());
-    alice_state
-        .role_state
-        .grant_for_test(ALICE, &[Capability::MessagesWrite])
-        .expect("well-formed test capability");
+    grant_through_genesis(&mut alice_state, &[], ALICE, &[Capability::MessagesWrite]);
     let mut cell = ClassSCell::new_for_test(alice_state);
     let public_key = scp_runtime_core::crypto::mls::two_party_test_support::alice_signing_key()
         .verifying_key()
@@ -15322,19 +15662,12 @@ async fn capability_revocation_survives_crash_before_coalesce() {
     state
         .membership
         .add_member(target.clone(), "member".to_owned(), Vec::new());
-    state
-        .role_state
-        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
-            Capability::MemberBan,
-        ]))
-        .expect("well-formed built-in ceiling");
-    state
-        .role_state
-        .grant_for_test(
-            &target.0,
-            &[Capability::MessagesWrite, Capability::MessagesRead],
-        )
-        .expect("well-formed test capabilities");
+    grant_through_genesis(
+        &mut state,
+        &[Capability::MemberBan],
+        &target.0,
+        &[Capability::MessagesWrite, Capability::MessagesRead],
+    );
     state
         .handle
         .transition_to(&scp_protocol::context::ContextState::Active)
@@ -15379,7 +15712,8 @@ async fn capability_revocation_survives_crash_before_coalesce() {
     assert!(
         persisted
             .role_state
-            .suspended_for(target.as_ref())
+            .suspended_capabilities
+            .get(target.as_ref())
             .is_some_and(|c| c.contains(&Capability::MessagesWrite)),
         "sync-persisted snapshot must show MessagesWrite suspended"
     );
@@ -15414,7 +15748,8 @@ async fn capability_revocation_survives_crash_before_coalesce() {
     assert!(
         after
             .role_state
-            .suspended_for(target.as_ref())
+            .suspended_capabilities
+            .get(target.as_ref())
             .is_some_and(|c| {
                 c.contains(&Capability::MessagesWrite) && c.contains(&Capability::MessagesRead)
             }),
@@ -16314,16 +16649,12 @@ fn ban_ready_broadcast_state(
     state
         .membership
         .add_member(banned.clone(), "subscriber".to_owned(), Vec::new());
-    state
-        .role_state
-        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
-            Capability::MemberBan,
-        ]))
-        .expect("well-formed built-in ceiling");
-    state
-        .role_state
-        .grant_for_test(&banned.0, &[Capability::MessagesRead])
-        .expect("well-formed test capabilities");
+    grant_through_genesis(
+        &mut state,
+        &[Capability::MemberBan],
+        &banned.0,
+        &[Capability::MessagesRead],
+    );
     state
 }
 
@@ -16948,10 +17279,7 @@ async fn close_to_closing_is_sync_persisted_no_resurrection() {
     let mut state =
         PerContextState::new_for_test_encrypted(ctx_id_bytes, 1_700_000_000, admin.clone());
     // The initiator must hold ContextClose for the close role gate.
-    state
-        .role_state
-        .grant_for_test(&admin.0, &[Capability::ContextClose])
-        .expect("well-formed test capability");
+    grant_through_genesis(&mut state, &[], &admin.0, &[Capability::ContextClose]);
     state
         .handle
         .transition_to(&scp_protocol::context::ContextState::Active)
@@ -17032,13 +17360,12 @@ async fn suspend_all_survives_crash_before_coalesce() {
     state
         .membership
         .add_member(target.clone(), "member".to_owned(), Vec::new());
-    state
-        .role_state
-        .grant_for_test(
-            &target.0,
-            &[Capability::MessagesWrite, Capability::MessagesRead],
-        )
-        .expect("well-formed test capabilities");
+    grant_through_genesis(
+        &mut state,
+        &[],
+        &target.0,
+        &[Capability::MessagesWrite, Capability::MessagesRead],
+    );
     state
         .handle
         .transition_to(&scp_protocol::context::ContextState::Active)
@@ -17078,13 +17405,13 @@ async fn suspend_all_survives_crash_before_coalesce() {
         .await
         .expect("load")
         .expect("snapshot present after respawn");
-    let suspended = snap
+    let restored = snap
         .role_state
-        .suspended_for(target.as_ref())
-        .expect("the banned member's suspension must survive the crash");
+        .blocked
+        .get(target.as_ref())
+        .expect("the banned member's block must survive the crash");
     assert!(
-        suspended.contains(&Capability::MessagesWrite)
-            && suspended.contains(&Capability::MessagesRead),
+        restored.is_empty(),
         "crash+respawn must NOT re-grant the SuspendAccess-banned member's capabilities"
     );
 }
@@ -17476,18 +17803,12 @@ fn xctx_caller_state(caller_did: &str, creator_did: &str) -> PerContextState {
     st.membership
         .add_member(DID(caller_did.to_owned()), "member".to_owned(), Vec::new());
     st.role_state.members.insert(caller_did.to_owned());
-    st.role_state
-        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
-            Capability::OutletInterface,
-            Capability::OutletCallAll,
-        ]))
-        .expect("well-formed built-in ceiling");
-    st.role_state
-        .grant_for_test(
-            caller_did,
-            &[Capability::OutletInterface, Capability::OutletCallAll],
-        )
-        .expect("well-formed test capabilities");
+    grant_through_genesis(
+        &mut st,
+        &[Capability::OutletInterface, Capability::OutletCallAll],
+        caller_did,
+        &[Capability::OutletInterface, Capability::OutletCallAll],
+    );
     // Established (both-approved) outbound interface caller→target for
     // XCTX_OUTLET, so the target-axis authorize-before-reserve gate (gate 2)
     // passes. Source/target ids are the hex id-form §6.2.4 stores.
@@ -17526,18 +17847,12 @@ fn xctx_target_state(caller_did: &str, creator_did: &str) -> PerContextState {
     st.membership
         .add_member(DID(caller_did.to_owned()), "member".to_owned(), Vec::new());
     st.role_state.members.insert(caller_did.to_owned());
-    st.role_state
-        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
-            Capability::OutletInterface,
-            Capability::OutletCallAll,
-        ]))
-        .expect("well-formed built-in ceiling");
-    st.role_state
-        .grant_for_test(
-            caller_did,
-            &[Capability::OutletInterface, Capability::OutletCallAll],
-        )
-        .expect("well-formed test capabilities");
+    grant_through_genesis(
+        &mut st,
+        &[Capability::OutletInterface, Capability::OutletCallAll],
+        caller_did,
+        &[Capability::OutletInterface, Capability::OutletCallAll],
+    );
     st.governance_mut()
         .registered_outlets
         .push(OutletRegistration {
@@ -23070,4 +23385,61 @@ mod shutdown_sweep_tests {
             "the shutdown dropped the floor entry after the drain"
         );
     }
+}
+
+/// Rebuilds `state.role_state` on the genesis params its handle carries: the
+/// stored ceiling becomes the genesis ceiling and the role definitions are
+/// derived again, as restore derives them (`05-contexts.md` §5.3.2 step 8).
+/// A fixture that changes the handle's params calls it so the persisted role
+/// state restores against those params.
+fn align_role_state_with_genesis(state: &mut PerContextState) {
+    let params = state.handle.params().clone();
+    let mut record = state.role_state.to_record();
+    record.ceiling =
+        scp_protocol::context::roles::CapabilityCeiling::new(params.ceiling.iter().cloned());
+    state.role_state = scp_protocol::context::roles::ContextRoleState::from_record(record, &params)
+        .expect("the fixture role state is consistent with its genesis params");
+}
+
+/// Gives `member` the capabilities `caps` the way a created context does:
+/// the genesis params gain `ceiling` and `caps` in their ceiling and a role
+/// holding `caps`, and `member` is admitted with that role. The handle keeps
+/// its lifecycle state. The persisted role state then restores, which a
+/// fixture-only grant does not (its role is not in the genesis params).
+fn grant_through_genesis(
+    state: &mut PerContextState,
+    ceiling: &[scp_protocol::context::roles::Capability],
+    member: &str,
+    caps: &[scp_protocol::context::roles::Capability],
+) {
+    let lifecycle = state.handle.state();
+    let mut params = state.handle.params().clone();
+    for cap in ceiling.iter().chain(caps) {
+        if !params.ceiling.contains(cap) {
+            params.ceiling.push(cap.clone());
+        }
+    }
+    let role = format!("granted-{}", params.roles.len());
+    params.roles.push(
+        scp_protocol::context::roles::RoleDefinition::new(
+            role.clone(),
+            caps.iter().cloned().collect(),
+            &scp_protocol::context::roles::CapabilityCeiling::new(params.ceiling.iter().cloned()),
+        )
+        .expect("the granted role is inside the genesis ceiling"),
+    );
+    state.handle =
+        scp_runtime_core::context::ContextHandle::new(state.handle.context_id().to_owned(), params);
+    if lifecycle != scp_protocol::context::ContextState::Creating {
+        state
+            .handle
+            .transition_to(&lifecycle)
+            .expect("the handle returns to its lifecycle state");
+    }
+    align_role_state_with_genesis(state);
+    state.role_state.members.insert(member.to_owned());
+    state
+        .role_state
+        .system_assign_role(member, &role, &scp_clock::SystemClock)
+        .expect("the granted role is defined at genesis");
 }

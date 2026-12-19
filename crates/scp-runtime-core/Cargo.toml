@@ -49,7 +49,7 @@ saga-witness-test-mint = []
 # `required-features` / explicit `--features` of the outlet-stream live-flow test
 # that needs to authorize a member invoker, so no production or FFI build can
 # reach it. Follows the `saga-witness-test-mint` precedent above.
-outlet-capability-test-grant = []
+outlet-capability-test-grant = ["scp-protocol/outlet-capability-test-grant"]
 
 [dependencies]
 scp-runtime-types = { workspace = true }

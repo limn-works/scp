@@ -36,26 +36,27 @@ fn import_test_snapshot(
     use scp_protocol::context::ContextState;
     use scp_protocol::context::membership::MembershipState;
     use scp_protocol::context::params::ContextParams;
-    use scp_protocol::context::roles::{ContextRoleState, default_ceiling};
+    use scp_protocol::context::roles::ContextRoleState;
 
-    let role_state = ContextRoleState::new(
+    // A non-empty ceiling: import runs the params validator, which refuses an empty one.
+    let context_params = ContextParams {
+        ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+        ..ContextParams::default()
+    };
+    let role_state = ContextRoleState::from_genesis(
         context_id,
         creator,
-        default_ceiling(),
-        vec![],
+        &context_params,
         &scp_clock::SystemClock,
     )
-    .unwrap();
+    .unwrap()
+    .to_record();
 
     scp_runtime_core::context::state::ContextSnapshot {
         context_id: context_id.to_owned(),
         creation_timestamp_secs: 1_700_000_000,
         state: ContextState::Active,
-        // A non-empty ceiling: import runs the params validator, which refuses an empty one.
-        context_params: ContextParams {
-            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..ContextParams::default()
-        },
+        context_params,
         membership: MembershipState::new(),
         role_state,
         event_log_merkle_root: [0u8; 32],
@@ -63,7 +64,6 @@ fn import_test_snapshot(
         ttl_deadline_secs: None,
         registered_outlets: Vec::new(),
         outlet_interfaces: Vec::new(),
-        threshold_signers: Vec::new(),
         threshold_value: 0,
         capability_requirements: scp_runtime_core::context::state::Replicated::Live(
             scp_protocol::trust::CapabilityRequirements::default(),

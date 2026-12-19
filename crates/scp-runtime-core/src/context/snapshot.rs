@@ -286,13 +286,12 @@ pub fn build_snapshot_from_state(
         proposal_timestamps: _proposal_timestamps,
         // Class-S governance subset (ADR-049 §9): exhaustively destructured so a
         // NEW Class-S governance field forces a conscious persist decision here
-        // too. `executed_proposals` / `threshold_signers` / `threshold_value` /
+        // too. `executed_proposals` / `threshold_value` /
         // `spending_nonce_tracker` / `capability_requirements` are all persisted
         // into the snapshot below.
         class_s:
             crate::context::state::GovernanceClassS {
                 executed_proposals: _executed_proposals,
-                threshold_signers: _threshold_signers,
                 threshold_value: _threshold_value,
                 spending_nonce_tracker: _spending_nonce_tracker,
                 capability_requirements: _capability_requirements,
@@ -322,7 +321,7 @@ pub fn build_snapshot_from_state(
         state: context_state_value,
         context_params: state.handle.params().clone(),
         membership: state.membership.clone(),
-        role_state: state.role_state.clone(),
+        role_state: state.role_state.to_record(),
         event_log_merkle_root: [0u8; 32],
         executed_proposals: state
             .governance
@@ -335,7 +334,6 @@ pub fn build_snapshot_from_state(
         registered_outlets: state.governance.registered_outlets.clone(),
         read_exclusion_list: state.access.read_exclusion_list.clone(),
         outlet_interfaces: state.governance.outlet_interfaces.clone(),
-        threshold_signers: state.governance.class_s.threshold_signers.clone(),
         threshold_value: state.governance.class_s.threshold_value,
         capability_requirements: state.governance.class_s.capability_requirements.clone(),
         pruning_policy: state.governance.pruning_policy.clone(),

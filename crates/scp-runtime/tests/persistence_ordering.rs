@@ -360,7 +360,10 @@ async fn class_s_mutation_commits_durably_before_acking_success() {
         .committed(ctx_id)
         .expect("create + insert must have committed a durable snapshot");
     assert!(
-        before.role_state.suspended_for(bob().as_ref()).is_none(),
+        !before
+            .role_state
+            .suspended_capabilities
+            .contains_key(bob().as_ref()),
         "precondition: bob must not be suspended in the durable snapshot before the op"
     );
 
@@ -376,7 +379,8 @@ async fn class_s_mutation_commits_durably_before_acking_success() {
         .expect("a committed snapshot must exist after a successful Class-S mutation");
     let suspended = after
         .role_state
-        .suspended_for(bob().as_ref())
+        .suspended_capabilities
+        .get(bob().as_ref())
         .expect("the durable snapshot backing the ack must record bob's suspension");
     assert!(
         suspended.contains(&Capability::GovernanceVote),
@@ -403,10 +407,10 @@ async fn class_s_mutation_persist_failure_fails_closed_and_withholds_durable_com
         .committed(ctx_id)
         .expect("create + insert must have committed a durable snapshot");
     assert!(
-        durable_before
+        !durable_before
             .role_state
-            .suspended_for(bob().as_ref())
-            .is_none(),
+            .suspended_capabilities
+            .contains_key(bob().as_ref()),
         "precondition: bob must not be suspended in the durable snapshot before the op"
     );
     let attempts_before = persistence.attempts();
@@ -447,10 +451,10 @@ async fn class_s_mutation_persist_failure_fails_closed_and_withholds_durable_com
         .committed(ctx_id)
         .expect("the pre-op committed snapshot must still be the durable state");
     assert!(
-        durable_after
+        !durable_after
             .role_state
-            .suspended_for(bob().as_ref())
-            .is_none(),
+            .suspended_capabilities
+            .contains_key(bob().as_ref()),
         "the failed Class-S mutation must NOT be observable as durably committed: \
          no committed snapshot may record bob's suspension"
     );

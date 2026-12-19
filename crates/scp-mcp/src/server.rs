@@ -2705,9 +2705,18 @@ mod tests {
         for agent in [reader, member, suspended] {
             role_state.members.insert(agent.to_owned());
         }
+        role_state
+            .set_ceiling(scp_core::context::roles::CapabilityCeiling::new([
+                Capability::MessagesRead,
+            ]))
+            .expect("well-formed ceiling");
         for agent in [reader, suspended] {
             role_state
-                .grant_for_test(agent, &[Capability::MessagesRead])
+                .assign_fixture_capabilities(
+                    agent,
+                    &[Capability::MessagesRead],
+                    &scp_clock::SystemClock,
+                )
                 .unwrap();
         }
         role_state.suspend_capabilities(suspended, [Capability::MessagesRead]);

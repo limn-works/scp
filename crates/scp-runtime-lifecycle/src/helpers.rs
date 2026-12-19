@@ -84,8 +84,7 @@ use scp_protocol::context::builder::ContextCreationError;
 use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::mls_integration::EpochCoordinator;
 use scp_protocol::context::membership::{ContextEvent, KeyPackage, MembershipState, ReceiveBuffer};
-use scp_protocol::context::params::GovernanceModel;
-use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
+use scp_protocol::context::roles::{Capability, ContextRoleState};
 use scp_protocol::context::{ContextError, ContextParams, ContextState};
 
 use scp_runtime_core::context::ContextHandle;
@@ -1730,13 +1729,15 @@ pub async fn create_context(
             creation_timestamp_secs,
         )
         .await?;
-    let ceiling = CapabilityCeiling::new(params.ceiling.iter().cloned());
-    // `ContextRoleState::new` enforces the ceiling-entry grammar (spec §5.3.1.1):
-    // a malformed entry fails here with `InvalidCeilingCategory`, preserved as a
-    // typed error so the bridges surface the protocol error verbatim rather than
-    // a flattened string.
+    // The genesis role state of `params`: its ceiling, custom roles and
+    // `Threshold` signer set (spec 05 §5.3.2 step 8, ADR-031 §6), the same
+    // state a Welcome joiner builds and a restore derives its role definitions
+    // from. `ContextRoleState::new` under it enforces the ceiling-entry grammar
+    // (spec §5.3.1.1): a malformed entry fails here with
+    // `InvalidCeilingCategory`, preserved as a typed error so the bridges
+    // surface the protocol error verbatim rather than a flattened string.
     let role_state =
-        ContextRoleState::new(&context_id, &*creator_did, ceiling, vec![], &*deps.clock).map_err(
+        ContextRoleState::from_genesis(&context_id, &*creator_did, &params, &*deps.clock).map_err(
             |e| match e {
                 scp_protocol::context::roles::RoleError::InvalidCeilingCategory(inner) => {
                     ContextCreationError::InvalidCeilingCategory(inner)
@@ -1744,24 +1745,10 @@ pub async fn create_context(
                 other => ContextCreationError::CreationFailed(other.to_string()),
             },
         )?;
-    let mut role_state = role_state;
-    let mut creator_tokens = role_state
+    let creator_tokens = role_state
         .assignment(creator_did.as_ref())
         .map(|a| a.tokens.clone())
         .unwrap_or_default();
-    // ADR-031 §6 amendment: a creator that a `Threshold` model's `signers` names
-    // receives its signer grant at creation. `validate_params` already refused a
-    // `Threshold` model whose ceiling lacks `GovernanceVote`, so a refusal here
-    // is a broken invariant and fails the create with its typed error.
-    if let GovernanceModel::Threshold { signers, .. } = &params.governance
-        && signers.contains(&creator_did)
-    {
-        creator_tokens.extend(
-            role_state
-                .grant_signer(creator_did.as_ref(), &*deps.clock)
-                .map_err(|e| ContextCreationError::StateTransition(e.into_signer_grant_error()))?,
-        );
-    }
     let mut membership = MembershipState::new();
     membership.add_member(creator_did.clone(), "admin".into(), creator_tokens);
     let broadcast_context =
@@ -2135,11 +2122,17 @@ pub async fn import_context(
     export
         .snapshot
         .role_state
-        .ceiling()
+        .ceiling
         .validate_entries()
         .map_err(|e| ContextError::ImportRejected {
             reason: format!("imported context ceiling has a malformed entry (spec §5.3.1.1): {e}"),
         })?;
+    // The role state is rebuilt from the record and the snapshot's genesis
+    // params, which refuses an assignment, suspension or block of a
+    // non-member, a role the genesis params do not define, a signer set or
+    // threshold the model does not allow, and a changed immutable ceiling
+    // (spec 05 §5.3.2 step 8), before any state is built from the import.
+    let imported_role_state = export.snapshot.rebuild_role_state()?;
 
     // Outlet-registry validation on the IMPORTED registrations (§5.4.2, §6.2,
     // §9.2.1, and the §5.9 per-context cap). `import_context` moves
@@ -2508,7 +2501,7 @@ pub async fn import_context(
         handle: handle.clone(),
         membership: export.snapshot.membership,
         members: actor_members,
-        role_state: export.snapshot.role_state,
+        role_state: imported_role_state,
         broadcast_context: None,
         migration_state: None,
         governance: GovernanceState {
@@ -2562,7 +2555,6 @@ pub async fn import_context(
                         .map(|id| (id, now))
                         .collect()
                 },
-                threshold_signers: export.snapshot.threshold_signers,
                 threshold_value: export.snapshot.threshold_value,
                 capability_requirements: export.snapshot.capability_requirements,
                 // IMPORT path (not restore): start with a FRESH spending-
@@ -2969,7 +2961,7 @@ pub async fn restore_context(
     // silently rehydrating an actor with a poisoned authorization envelope.
     ctx_snapshot
         .role_state
-        .ceiling()
+        .ceiling
         .validate_entries()
         .map_err(|e| {
             ContextError::PersistenceFailed(format!(
@@ -3008,6 +3000,12 @@ pub async fn restore_context(
         &ctx_snapshot.mls_crypto_state,
         "restore",
     )?;
+
+    // The role state is rebuilt from the record and the snapshot's genesis
+    // params, refusing a record or threshold that breaks a rule of those params
+    // or their governance model (spec 05 §5.3.2 step 8), before the group
+    // binding check and before any state is built from the snapshot.
+    let restored_role_state = ctx_snapshot.rebuild_role_state()?;
 
     // §5.13.3 rule 1 (FFI-02, load-time binding). Verify the rehydrated group's
     // committed `scp_context_params` (`0xFF02`) extension binds the SAME
@@ -3285,7 +3283,6 @@ pub async fn restore_context(
                             .map(|id| (id, now))
                             .collect()
                     },
-                    threshold_signers: ctx_snapshot.threshold_signers,
                     threshold_value: ctx_snapshot.threshold_value,
                     capability_requirements: ctx_snapshot.capability_requirements,
                     spending_nonce_tracker:
@@ -3296,7 +3293,7 @@ pub async fn restore_context(
                         ),
                 },
             },
-            role_state: ctx_snapshot.role_state,
+            role_state: restored_role_state,
             broadcast_context: broadcast_ctx,
             migration_state: ctx_snapshot.migration_state,
             epoch: EpochState {
@@ -3880,6 +3877,100 @@ mod restore_reconcile_tests {
             .expect("build_actor_deps");
         let handle = ContextHandle::new(restore_ctx_id.to_owned(), ContextParams::default());
         helpers::restore_context(&deps, restore_ctx_id, &handle, None).await
+    }
+
+    /// ADR-031 §6: a self-service join writes nothing for a signer and cannot
+    /// fail on a signer rule. A joiner that genesis `signers` names, joining
+    /// under a ceiling in effect without either signer capability, is admitted
+    /// holding neither, and holds both once the ceiling contains them again.
+    #[tokio::test]
+    async fn self_service_join_admits_named_signer_under_voteless_ceiling() {
+        use scp_protocol::context::params::{CeilingPolicy, GovernanceModel};
+        use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
+
+        let supervisor = build_supervisor(Box::new(SharedCapture(Arc::new(
+            CapturingPersistence::default(),
+        ))));
+        let owner = DID("did:dht:z6MkJoinSignerOwner".to_owned());
+        let joiner = DID("did:dht:z6MkJoinNamedSigner".to_owned());
+        let deps = supervisor
+            .build_actor_deps_loaded(&owner)
+            .await
+            .expect("build_actor_deps");
+        let ctx_id = hex::encode([0x4Eu8; 32]);
+        let full = vec![
+            Capability::MessagesRead,
+            Capability::MessagesWrite,
+            Capability::GovernancePropose,
+            Capability::GovernanceVote,
+        ];
+        let params = ContextParams {
+            ceiling: full.clone(),
+            ceiling_policy: CeilingPolicy::Governed,
+            governance: GovernanceModel::Threshold {
+                threshold: 1,
+                signers: vec![owner.clone(), joiner.clone()],
+            },
+            ..ContextParams::default()
+        };
+        let mut state =
+            scp_runtime_core::context::actor::state::PerContextState::new_for_test_encrypted(
+                [0x4Eu8; 32],
+                1_700_000_000,
+                owner.clone(),
+            );
+        state.handle = ContextHandle::new(ctx_id.clone(), params.clone());
+        state
+            .handle
+            .transition_to(&scp_protocol::context::ContextState::Active)
+            .expect("activate");
+        state.role_state = ContextRoleState::from_genesis(
+            ctx_id.clone(),
+            owner.as_ref(),
+            &params,
+            &scp_clock::SystemClock,
+        )
+        .expect("genesis role state");
+        state
+            .role_state
+            .set_ceiling(CapabilityCeiling::new([
+                Capability::MessagesRead,
+                Capability::MessagesWrite,
+            ]))
+            .expect("well-formed ceiling");
+        let mut cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(state);
+
+        helpers::join_context_membership(
+            &mut cell.class_c_view(),
+            &deps,
+            &ctx_id,
+            &joiner,
+            scp_protocol::context::builder::AddMemberOutput::default(),
+        )
+        .expect("a named signer joins under a voteless ceiling");
+        assert!(cell.membership.contains(&joiner));
+        assert!(cell.role_state.is_signer(joiner.as_ref()));
+        for cap in [Capability::GovernanceVote, Capability::GovernancePropose] {
+            assert!(
+                !cell.role_state.member_has_capability(joiner.as_ref(), &cap),
+                "{cap}"
+            );
+        }
+
+        cell.commit_class_s_keep(&deps, &ctx_id, |mut view| {
+            view.rest_mut()
+                .role_state
+                .set_ceiling(CapabilityCeiling::new(full))
+                .map_err(|e| ContextError::PermissionDenied(e.to_string()))
+        })
+        .await
+        .expect("raise the ceiling");
+        for cap in [Capability::GovernanceVote, Capability::GovernancePropose] {
+            assert!(
+                cell.role_state.member_has_capability(joiner.as_ref(), &cap),
+                "the raise gives the signer {cap}; the member role does not"
+            );
+        }
     }
 
     /// A first-state writes future dropped before its first poll, as a task
@@ -5576,7 +5667,22 @@ mod restore_reconcile_tests {
         state.role_state.members.insert(admin.as_ref().to_owned());
         state
             .role_state
-            .grant_for_test(admin.as_ref(), &[Capability::ContextClose])
+            .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new(
+                state
+                    .role_state
+                    .ceiling()
+                    .iter()
+                    .cloned()
+                    .chain([Capability::ContextClose]),
+            ))
+            .expect("well-formed ceiling");
+        state
+            .role_state
+            .assign_fixture_capabilities(
+                admin.as_ref(),
+                &[Capability::ContextClose],
+                &scp_clock::SystemClock,
+            )
             .unwrap();
         // A non-default routing axis so the close teardown's collapse to
         // `Broadcast` is observable as a retained mutation.

@@ -315,7 +315,7 @@ fn writable_encrypted_state(ctx_byte: u8, member: &str) -> state::PerContextStat
         ]))
         .expect("well-formed ceiling");
     st.role_state
-        .grant_signer_capabilities(
+        .assign_fixture_capabilities(
             member,
             &[Capability::MessagesWrite],
             &scp_clock::SystemClock,
