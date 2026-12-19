@@ -39,6 +39,17 @@ pub enum ContextParamsError {
     /// reports the code [`admission_error_code`] gives it.
     #[error("invalid capability_requirements: {0}")]
     Requirement(#[from] AdmissionError),
+    /// A `threshold`, `majority` or `unanimity` governance request named no
+    /// signer or voter. Such a model would have no one to approve an action,
+    /// and the bridge never substitutes `single_admin` for it. The bridge
+    /// reports [`VALID_7000`].
+    #[error("governance model {model:?} needs at least one {roster}, and none was given")]
+    EmptyGovernanceRoster {
+        /// The requested governance model string.
+        model: String,
+        /// `"signer"` for `threshold`, `"voter"` for `majority` and `unanimity`.
+        roster: &'static str,
+    },
 }
 
 impl From<String> for ContextParamsError {
@@ -53,7 +64,7 @@ impl ContextParamsError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::Invalid(_) => VALID_7000,
+            Self::Invalid(_) | Self::EmptyGovernanceRoster { .. } => VALID_7000,
             Self::Requirement(e) => admission_error_code(e).0,
         }
     }
@@ -172,8 +183,10 @@ pub struct CommonContextParams {
 /// # Errors
 ///
 /// Returns [`ContextParamsError::Requirement`] for a capability requirement
-/// the validating type refuses, and [`ContextParamsError::Invalid`] on:
-/// - Unsupported governance model (only `"single_admin"` is currently valid)
+/// the validating type refuses, [`ContextParamsError::EmptyGovernanceRoster`]
+/// for a `threshold`, `majority` or `unanimity` model with no signer or voter,
+/// and [`ContextParamsError::Invalid`] on:
+/// - An unsupported governance model string
 /// - Invalid JSON in `economic_policy_json`, `capability_requirements_json`,
 ///   `consequence_rules_json`, or `consequence_config_json`
 /// - Consequence rule validation failure against the config
@@ -273,50 +286,42 @@ pub fn build_context_params(
 // ---------------------------------------------------------------------------
 
 /// Validates and parses the governance model string.
+///
+/// A model that needs signers or voters is refused with
+/// [`ContextParamsError::EmptyGovernanceRoster`] when none is given; it is
+/// never replaced by `single_admin`, which would hand every governance
+/// decision to the creator the caller asked to share it with.
 fn parse_governance(
     governance: &str,
     params: &CommonContextParams,
-) -> Result<GovernanceModel, String> {
+) -> Result<GovernanceModel, ContextParamsError> {
+    let roster = |list: &Option<Vec<String>>, roster: &'static str| {
+        let dids = list.clone().unwrap_or_default();
+        if dids.is_empty() {
+            Err(ContextParamsError::EmptyGovernanceRoster {
+                model: governance.to_owned(),
+                roster,
+            })
+        } else {
+            Ok(dids.into_iter().map(scp_did::DID::from).collect::<Vec<_>>())
+        }
+    };
     match governance {
         "single_admin" | "" => Ok(GovernanceModel::SingleAdmin),
-        "threshold" | "multisig" => {
-            let threshold = params.governance_threshold.unwrap_or(1);
-            let signers = params.governance_signers.clone().unwrap_or_default();
-            if signers.is_empty() {
-                // No signers provided — fall back to SingleAdmin.
-                // This preserves backward compatibility for UniFFI callers
-                // using the legacy Multisig variant without signer parameters.
-                return Ok(GovernanceModel::SingleAdmin);
-            }
-            Ok(GovernanceModel::Threshold {
-                threshold,
-                signers: signers.into_iter().map(scp_did::DID::from).collect(),
-            })
-        }
-        "majority" | "token_voting" => {
-            let voters = params.governance_voters.clone().unwrap_or_default();
-            if voters.is_empty() {
-                // No voters provided — fall back to SingleAdmin.
-                // Preserves backward compat for UniFFI TokenVoting without voters.
-                return Ok(GovernanceModel::SingleAdmin);
-            }
-            Ok(GovernanceModel::Majority {
-                eligible_voters: voters.into_iter().map(scp_did::DID::from).collect(),
-            })
-        }
-        "unanimity" => {
-            let voters = params.governance_voters.clone().unwrap_or_default();
-            if voters.is_empty() {
-                return Ok(GovernanceModel::SingleAdmin);
-            }
-            Ok(GovernanceModel::Unanimity {
-                eligible_voters: voters.into_iter().map(scp_did::DID::from).collect(),
-            })
-        }
-        other => Err(format!(
+        "threshold" | "multisig" => Ok(GovernanceModel::Threshold {
+            threshold: params.governance_threshold.unwrap_or(1),
+            signers: roster(&params.governance_signers, "signer")?,
+        }),
+        "majority" | "token_voting" => Ok(GovernanceModel::Majority {
+            eligible_voters: roster(&params.governance_voters, "voter")?,
+        }),
+        "unanimity" => Ok(GovernanceModel::Unanimity {
+            eligible_voters: roster(&params.governance_voters, "voter")?,
+        }),
+        other => Err(ContextParamsError::Invalid(format!(
             "unsupported governance model: {other:?} — \
              expected \"single_admin\", \"threshold\", \"majority\", or \"unanimity\""
-        )),
+        ))),
     }
 }
 
@@ -766,6 +771,58 @@ mod tests {
             ..Default::default()
         });
         assert!(matches!(ctx.memory_scope, MemoryScope::Summary));
+    }
+
+    /// A model that needs signers or voters is refused when none is given,
+    /// with the typed error and the validation code, and never becomes
+    /// `SingleAdmin`; with a roster it builds the model it names.
+    #[test]
+    fn parse_governance_refuses_empty_signers_and_voters() {
+        for (model, roster) in [
+            ("threshold", "signer"),
+            ("multisig", "signer"),
+            ("majority", "voter"),
+            ("token_voting", "voter"),
+            ("unanimity", "voter"),
+        ] {
+            for empty in [None, Some(Vec::new())] {
+                let err = build_context_params(&CommonContextParams {
+                    governance: model.to_owned(),
+                    governance_signers: empty.clone(),
+                    governance_voters: empty,
+                    ..Default::default()
+                })
+                .unwrap_err();
+                assert!(
+                    matches!(
+                        &err,
+                        ContextParamsError::EmptyGovernanceRoster { model: m, roster: r }
+                            if m == model && *r == roster
+                    ),
+                    "{model}: {err:?}"
+                );
+                assert_eq!(err.code(), VALID_7000);
+            }
+        }
+        let alice = vec!["did:dht:alice".to_owned()];
+        let threshold = build_ok(&CommonContextParams {
+            governance: "threshold".to_owned(),
+            governance_signers: Some(alice.clone()),
+            ..Default::default()
+        });
+        assert!(matches!(
+            threshold.governance,
+            GovernanceModel::Threshold { .. }
+        ));
+        let unanimity = build_ok(&CommonContextParams {
+            governance: "unanimity".to_owned(),
+            governance_voters: Some(alice),
+            ..Default::default()
+        });
+        assert!(matches!(
+            unanimity.governance,
+            GovernanceModel::Unanimity { .. }
+        ));
     }
 
     #[test]

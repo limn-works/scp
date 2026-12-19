@@ -1256,6 +1256,9 @@ async fn multiple_identities_produce_distinct_dids() {
 // Context with different governance models
 // ---------------------------------------------------------------------------
 
+/// `SingleAdmin` creates a context. `Multisig` and `TokenVoting` carry no
+/// signer or voter list through this record, so the bridge refuses them with
+/// a validation error and never substitutes `SingleAdmin`.
 #[tokio::test]
 async fn context_create_with_all_governance_models() {
     let scp = Scp::new_in_memory_for_test();
@@ -1269,6 +1272,8 @@ async fn context_create_with_all_governance_models() {
         GovernanceModel::Multisig,
         GovernanceModel::TokenVoting,
     ] {
+        let single_admin = matches!(model, GovernanceModel::SingleAdmin);
+        let name = format!("{model:?}");
         let params = ContextParams {
             mode: ContextMode::Encrypted,
             ceiling: vec!["messages:read".to_owned()],
@@ -1287,8 +1292,16 @@ async fn context_create_with_all_governance_models() {
             capability_requirements_json: None,
             pseudonym_rotation: None,
         };
-        let handle = scp.context_create(identity.clone(), params).await.unwrap();
-        assert_eq!(handle.state().unwrap(), "active");
+        let created = scp.context_create(identity.clone(), params).await;
+        if single_admin {
+            assert_eq!(created.unwrap().state().unwrap(), "active");
+        } else {
+            match created {
+                Err(ScpError::Validation { code, .. }) => assert_eq!(code, "SCP-VALID-7000"),
+                Err(other) => panic!("{name}: expected a validation error, got {other:?}"),
+                Ok(_) => panic!("{name}: a model with no signers or voters was created"),
+            }
+        }
     }
 }
 
