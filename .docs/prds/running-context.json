@@ -39,6 +39,7 @@
         "RCTX-021",
         "RCTX-022",
         "RCTX-023",
+        "RCTX-024",
         "RCTX-025",
         "RCTX-026",
         "RCTX-027",
@@ -300,8 +301,8 @@
       "severity": "critical",
       "status": "pending",
       "files": [
-        "crates/scp-protocol/src/governance/action.rs",
-        "crates/scp-protocol/src/governance/proposal.rs",
+        "crates/scp-protocol/src/context/governance/action.rs",
+        "crates/scp-protocol/src/context/governance/proposal.rs",
         "crates/scp-runtime-governance/src/handler.rs",
         "crates/scp-runtime-governance/src/helpers.rs",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs"
@@ -1043,6 +1044,52 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.2 Running Context"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-024",
+      "title": "Author the TTL-close Commit",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-ttl-close/src/handler.rs",
+        "crates/scp-runtime-ttl-close/src/helpers.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.10 \"A running context's schedule\": \"Once its own clock reads `ttl_deadline`, it appends its TTL-close Commit as its next Commit, or, when a host-change or move record lies after its last Commit, as the Commit after the Replacement that §5.16.3 'Replacement' requires first.\" Its context leaf authors that Commit, which changes no membership and carries one `ContextExpired` leaf (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6, \"With a TTL close\"). The 300 seconds before `ttl_deadline` is only where extensions stop: past `ttl_deadline` minus 300 s it executes no `ExtendTtl` or `PromoteContext`, sends no saga Prepare, and answers each Prepare with Abort. After the close it refuses every submission but the items \"After a close\" admits with reason 14. Members apply \"Past the deadline\" and \"After a closing Commit\". Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Once the running context's own clock reads `ttl_deadline`, its context leaf authors the TTL-close Commit as its next Commit, with one `ContextExpired [ttl_deadline]` leaf whose `timestamp` is `ttl_deadline`, no other leaf, and no membership change; when a host-change or move record lies after its last Commit, the TTL-close Commit is the Commit after the Replacement §5.16.3 requires first (`ttl_close_executes_at_expiry`).",
+        "Once its own clock passes `ttl_deadline` minus 300 seconds, the running context executes no `ExtendTtl` or `PromoteContext`, sends no saga Prepare, and answers each Prepare with Abort, and it authors no TTL-close Commit before its clock reads `ttl_deadline`.",
+        "After the close at position c, it appends only the phase records and the Summary-scope application messages \"After a close\" admits, and refuses every other submission with reason 14.",
+        "A member's client whose clock lies more than 300 seconds past the `ttl_deadline` of its verified state and that sees no close applies \"Past the deadline\": it submits nothing, applies its memory scope when it holds no unexpired `ExtendTtl` or `PromoteContext` approval, and otherwise raises `TtlCloseWithheld`.",
+        "A member that merges a TTL close while its own clock reads earlier than `ttl_deadline` minus 300 seconds raises `EarlyTtlClose` and keeps its keys until then.",
+        "The 96-member cap of a TTL context holds, and `pipeline_wiring.rs` asserts the ttl-close domain's close step."
+      ],
+      "actionItems": [
+        "Author the TTL-close Commit in the ttl-close domain at `ttl_deadline`, after any required Replacement.",
+        "Stop extensions and saga Prepares at `ttl_deadline` minus 300 seconds.",
+        "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-021",
+        "RCTX-017"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "## 5.10 Context TTL (Time-to-Live)"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.3 Context Leaf"
         }
       ],
       "details": {}
