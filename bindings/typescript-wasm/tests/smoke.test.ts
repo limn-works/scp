@@ -13,7 +13,7 @@ function nullSocket(): JsSocket {
 
 beforeAll(async () => {
   await loadRealWasm();
-}, 120_000);
+});
 
 test("real wasm loads and reports a version", () => {
   expect(isScpInitialized()).toBe(true);

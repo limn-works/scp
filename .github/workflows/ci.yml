@@ -4397,6 +4397,15 @@ jobs:
         run: |
           bun run guard:release-only
           bun run guard:node-free
+      # The real-wasm suite loads tests/.wasm-test, a `--features testing` build. It
+      # is built here, bounded only by the job's timeout, and not from a test hook:
+      # bun kills a hook's child at the hook's time limit, and a build that ran
+      # 57 s of cargo plus more than 60 s of wasm-opt on a slow runner was killed at
+      # 120 s, failing the suite before a test ran. Check `test-prebuild` of
+      # scripts/tests/ci-gate/ci_gate_selftest.py holds this step before the test step.
+      - name: Build the test wasm (--features testing)
+        working-directory: bindings/typescript-wasm
+        run: bun run build:wasm:test
       - name: Check + lint + test (real wasm)
         working-directory: bindings/typescript-wasm
         run: |
