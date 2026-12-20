@@ -1045,7 +1045,7 @@ To verify an implementation against these test vectors:
 
 §25.1 names the generator, states how to run it, states which values it produces, and states which published known-answer tests it checks itself against. A value printed above that the generator does not reproduce is a defect in this section.
 
-**Two shipped artifacts still carry the superseded signature algorithm.** `tests/conformance/vectors/outlet_streaming_saga_vectors.json` and `tests/conformance/vectors/outlet_registration_v2.json` carry the values these vectors printed before 2026-09-10, under the algorithm §9.5 of the security-model spec superseded on that date. The artifact flow puts the spec first, so this section is the authority for every byte above until each artifact is regenerated on P-256, and an implementer comparing against one of them today reproduces the superseded values. `outlet_streaming_saga_vectors.json` also pins, as `expected_signature_hex`, one 64-byte signature over a streaming receipt's digest, a form `06-cross-context-communication.md` §6.2.4 and §6.2.5 no longer define: a target context's operators sign that digest with record signatures, `BE32(k) ‖ k × record_sig`. §25.22 and that spec are authoritative for a streaming receipt until that artifact is regenerated.
+**One shipped artifact still carries the superseded signature algorithm.** `tests/conformance/vectors/outlet_streaming_saga_vectors.json` carries the values these vectors printed before 2026-09-10, under the algorithm §9.5 of the security-model spec superseded on that date. The artifact flow puts the spec first, so this section is the authority for every byte above until that artifact is regenerated on P-256, and an implementer comparing against it today reproduces the superseded values. The outlet registration fixture of §25.24 is regenerated on P-256. `outlet_streaming_saga_vectors.json` also pins, as `expected_signature_hex`, one 64-byte signature over a streaming receipt's digest, a form `06-cross-context-communication.md` §6.2.4 and §6.2.5 no longer define: a target context's operators sign that digest with record signatures, `BE32(k) ‖ k × record_sig`. §25.22 and that spec are authoritative for a streaming receipt until that artifact is regenerated.
 
 Independent implementations SHOULD run the generator, compare its output against the values printed above, and then embed those outputs in their own test suites.
 
@@ -1503,82 +1503,110 @@ key_positions_hash with the resolved position in place of the contested one:
   0xe45360a74ee0a7266c96af846ce1bcf02754d6a940cdf76eb7455c8f5b6486a5
 ```
 
-## 25.24 Outlet Registration V2 Vectors (§5.4.1)
+## 25.24 Outlet Registration V3 Vectors (§5.4.1)
 
-Domain: `"SCP-OUTLET-REGISTRATION-V2:"` — supersedes the deleted pre-rename `"SCP-TOOL-REGISTRATION-V1:"` domain (ADR-049 §1, hard-break, no aliases).
-
-**Amendment (2026-10-20, ADR-066 decision 31).** §5.4.1 now signs under `"SCP-OUTLET-REGISTRATION-V3:"`, whose preimage adds `reads_context_byte` (a `ContextReadAreas` bit set by ADR-066 decision 35) and `capabilities_hash` after `kind_byte`, and the operator's `key_state_head` after `registered_at_be` (ADR-066 decisions 33 and 35). The fixture and the vectors this section describes are V2, and no V2 signature verifies under V3. SCP-OUT-040 regenerates them as `tests/conformance/vectors/outlet_registration_v3.json`, with each of the 12 cases signed under V3 and the V2 hashes moved into the rejection corpus beside the V1 ones; until then this section describes a fixture §5.4.1 no longer accepts.
+Domain: `"SCP-OUTLET-REGISTRATION-V3:"` (ADR-066 decisions 31, 33 and 35). It replaces `"SCP-OUTLET-REGISTRATION-V2:"`, which replaced the deleted pre-rename `"SCP-TOOL-REGISTRATION-V1:"` (ADR-049 §1, hard break, no aliases). The V3 preimage adds `reads_context_byte` and `capabilities_hash` after `kind_byte`, and the operator's `key_state_head` after `registered_at_be`, so no signature under the V1 or the V2 domain verifies under V3.
 
 The canonical conformance fixture lives at:
 
 ```
-tests/conformance/vectors/outlet_registration_v2.json
+tests/conformance/vectors/outlet_registration_v3.json
 ```
 
-The fixture documents **12 known-input / known-output vectors**, each signed under the §25.2 reference keypair. The checked-in fixture is one of the unported artifacts §25.18 names. Every entry carries:
+The fixture holds **18 known-input / known-output vectors**. Each is signed under the §25.2 reference key with RFC 6979 deterministic nonces and a low `s` (§25.1, §9.5). The operator is Vector 111's admin operator, whose `#active` key is the §25.2 reference key: every vector names it by its `scp:` text form (`09-security-model.md` §9.5.2) and carries its key-state head from Vector 111. Every entry carries:
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `name` | string | Stable case identifier (e.g., `minimal-query`, `with-100-test-vectors`). |
 | `notes` | string | Human-readable description and spec cross-reference. |
-| `input` | object | The `OutletRegistration` field set (excluding `signature`). |
-| `expected_preimage` | hex string | Raw byte sequence fed into SHA-256, beginning `"SCP-OUTLET-REGISTRATION-V2:"`. |
-| `expected_canonical_hash` | hex string | SHA-256 of `expected_preimage` (32 bytes / 64 hex). Equals the output of `compute_outlet_registration_canonical_bytes`. |
-| `expected_signature` | hex string | Signature over `expected_canonical_hash` (64 bytes / 128 hex). |
-| `operator_did` | string | The signing operator's DID (the same across all vectors for determinism). |
-| `operator_public_key` | hex string | The operator's verifying key. §9.5 fixes 33 bytes / 66 hex for a P-256 verification key, and **the checked-in fixture carries 32 bytes**, because the sentence above this table puts it among the unported artifacts. A harness reads the width from the fixture it loads until that fixture is regenerated on P-256. |
+| `input` | object | The registration's terms: every §5.4.1 field except `key_state_head` and `signature`. |
+| `key_state_head` | hex string | The operator's key-state head (32 bytes / 64 hex). |
+| `expected_preimage` | hex string | Raw byte sequence fed into SHA-256, beginning `"SCP-OUTLET-REGISTRATION-V3:"`. |
+| `expected_canonical_hash` | hex string | SHA-256 of `expected_preimage` (32 bytes / 64 hex), the V3 digest the operator signs. |
+| `expected_signature` | hex string | The operator's P-256 signature over `expected_canonical_hash` (64 bytes / 128 hex). |
+| `expected_header` | hex string | The vector's `OutletRegistrationHeader`, the 15-element positional array of §5.4.1. |
+| `operator_did` | string | The operator's `scp:` text form, the same in every vector. |
+| `operator_public_key` | hex string | The §25.2 reference public key, 33 bytes / 66 hex, SEC1 compressed. |
 
 ### 25.24.1 Vector index
 
 | # | Name | Shape |
 |---|------|-------|
-| 1 | `minimal-query` | Read-only outlet (`kind = query`), `cost = None`. |
+| 1 | `minimal-query` | Read-only outlet (`kind = query`), `cost = None`, `reads_context = 0x00`, empty `declared_capabilities`. |
 | 2 | `minimal-action` | Mutating outlet (`kind = action`), `cost = None`. |
 | 3 | `query-cost-none` | Query outlet, explicit `cost = None` (exercises the absent-cost preimage branch, `cost_hash = SHA-256(0x00)`). |
 | 4 | `query-cost-zero` | Query outlet with `OutletCost { amount: 0, currency, payee }` (cost-present-but-zero branch). |
-| 5 | `action-cost-positive` | Action outlet with `cost.amount > 0`, including `currency` + `payee` fields. |
-| 6 | `with-aggregate-schema` | `OutletSchema.aggregate_schema` is `Some(..)`, describing the terminal streamed-aggregate shape (§5.4.5); committed via `schema_hash`. |
+| 5 | `action-cost-positive` | Action outlet with `cost.amount > 0`, `currency` `"USD"` encoded as `bin 8` of length 4, a `payee`, and a two-entry `message_catalog`. |
+| 6 | `with-aggregate-schema` | `schema.aggregate` is present, describing the terminal streamed-aggregate shape (§5.4.5); committed via `schema_hash`. |
 | 7 | `max-size-schema` | Input schema approaches the §5.4.1 64 KiB serialized cap. |
 | 8 | `with-100-test-vectors` | Carries 100 registration test vectors (the §5.4.1 maximum). |
 | 9 | `llm-backed-impl-hash` | `implementation_hash = SHA-256(model_id \|\| ":" \|\| system_prompt_utf8)` per the LLM-backed §5.4.1 rule, with `cost.cost_formula` set for per-token pricing (§19.4). |
 | 10 | `remote-service-impl-hash` | `implementation_hash = SHA-256(canonical_jcs(openapi_spec))` per the remote-service §5.4.1 rule, with `cost.cost_formula` set for dynamic per-call pricing (§19.4). |
 | 11 | `multi-caveat-invocation-target` | Paid Action outlet whose registered shape is compatible with multi-caveat UCAN invocation (§7.3.8). |
 | 12 | `cross-context-invocation-target` | Action outlet exposed via cross-context interface (§6.2.0.1). |
+| 13 | `reads-messages` | `reads_context = 0x01` (`MESSAGES`). |
+| 14 | `reads-event-log` | `reads_context = 0x02` (`EVENT_LOG`). |
+| 15 | `reads-membership` | `reads_context = 0x04` (`MEMBERSHIP`). |
+| 16 | `reads-outlet-registry` | `reads_context = 0x08` (`OUTLET_REGISTRY`). |
+| 17 | `reads-all-four` | `reads_context = 0x0F`, every area. |
+| 18 | `two-declared-capabilities` | `declared_capabilities = ["messages:read", "outlet:call:*"]`, ascending by UTF-8 bytes. |
 
-The vectors are signed under the full §5.4.1 V2 preimage produced by `compute_outlet_registration_canonical_bytes`: the real `kind_byte` (`0x00` Query, `0x01` Action), the length-prefixed `outlet_id`/`name`/`operator_did`, and the dedicated 32-byte `description_hash`, `schema_hash`, `implementation_hash`, `test_vectors_hash`, `cost_hash`, and `catalog_hash` terms, closed by the BE64 `registered_at`. The `kind`, `aggregate_schema` (on `OutletSchema`), and `message_catalog` fields specified in §5.4.1 are wired on the current `OutletRegistration` (SCP-OUT-011 / SCP-OUT-013 / SCP-OUT-024 / SCP-OUT-015 have landed); these vectors were regenerated against that full preimage.
+Vectors 1 to 12 read no area and declare no capability. Every vector's `capabilities_hash` is `SHA-256(MessagePack(declared_capabilities))`, which is `SHA-256(0x90)` for an empty list, and every MessagePack term follows §5.4.1's "The MessagePack form of each hashed term".
 
-### 25.24.2 V1 rejection corpus
+### 25.24.2 V1 and V2 rejection corpus
 
-The fixture additionally carries 12 paired entries under `v1_rejection_corpus`. Each entry contains:
+The fixture also carries 18 entries under `rejection_corpus`, one for each vector and in the same order. Each entry contains:
 
 - `v1_preimage` — the byte sequence under the deleted `SCP-TOOL-REGISTRATION-V1:` domain for the same logical input;
 - `v1_canonical_hash` — `SHA-256(v1_preimage)`;
-- `v2_canonical_hash` — copy of the matching V2 entry's `expected_canonical_hash`.
+- `v2_preimage` — the byte sequence under the superseded `SCP-OUTLET-REGISTRATION-V2:` domain, the V3 preimage without `reads_context_byte`, `capabilities_hash` and `key_state_head`;
+- `v2_canonical_hash` — `SHA-256(v2_preimage)`;
+- `v3_canonical_hash` — a copy of the matching vector's `expected_canonical_hash`.
 
-Conformance test `CONF-045` enforces that for every entry `v1_canonical_hash != v2_canonical_hash` AND that `v2_canonical_hash` matches the live `compute_outlet_registration_canonical_bytes` output. Pre-migration signatures over the V1 preimage do not validate against any V2 code path — this is the ADR-049 §1 hard break, demonstrated mechanically.
+Conformance test `CONF-045` checks that for every entry `v1_canonical_hash` and `v2_canonical_hash` each differ from `v3_canonical_hash`, that `v3_canonical_hash` equals the V3 digest the Rust core computes, and that the vector's signature over the V2 digest fails verification under the reference key's V3 check. A signature over a V1 or V2 preimage verifies under no V3 code path.
 
 ### 25.24.3 Conformance procedure
 
-The conformance suite validates the vectors against the **Rust core only** — `scp_protocol::context::outlets::registry::compute_outlet_registration_canonical_bytes` + `verify_outlet_registration_signature` + direct signature verification. It does **not** exercise the FFI bridges: the live per-bridge registration-signature scheme is currently unwired — `register_outlet` (registry.rs) neither computes nor verifies a registration signature, and the PyO3 / NAPI / UniFFI bridges construct `OutletRegistration { signature: vec![] }`. Wiring the §5.4.1 registration signature through production `register_outlet` and each bridge (so a vector is sign-verifiable via each FFI bridge) is tracked in **#2229**; the WASM bridge is genuinely N/A per ADR-057. The suite:
+The conformance suite validates the vectors against the **Rust core only**: the V3 preimage builder, the signed registration's header encoder and decoder, and direct P-256 verification of each signature under `operator_public_key`. It does **not** exercise the FFI bridges: no bridge builds a signed registration until SCP-342 replaces each bridge's local registry with the Commit path, and SCP-OUT-009 criterion 4 owns verification through each bridge. The WASM bridge is N/A per ADR-057. The suite:
 
 ```bash
 cargo test -p scp-testing --test conformance \
-  conf_043_outlet_registration_v2_shape \
-  conf_044_outlet_registration_v2_sign_verify \
-  conf_045_outlet_registration_v1_rejected \
-  conf_046_outlet_registration_v2_matches_generator -- --nocapture
+  conf_043_outlet_registration_v3_shape \
+  conf_044_outlet_registration_v3_sign_verify \
+  conf_045_outlet_registration_v1_v2_rejected \
+  conf_046_outlet_registration_v3_matches_generator -- --nocapture
 ```
 
-Independent implementations SHOULD parse `outlet_registration_v2.json`, reconstruct each registration from `input`, recompute the V2 preimage byte-for-byte, verify SHA-256 matches `expected_canonical_hash`, and verify the signature against `operator_public_key`. Implementers MUST also confirm that `v1_preimage` for each rejection-corpus entry produces a hash distinct from the matching `v2_canonical_hash`.
+Independent implementations SHOULD parse `outlet_registration_v3.json`, reconstruct each registration from `input` and `key_state_head`, recompute the V3 preimage byte for byte, check that its SHA-256 equals `expected_canonical_hash`, verify the signature under `operator_public_key`, and decode and re-encode `expected_header` byte for byte. Implementers MUST also confirm that each rejection-corpus entry's V1 and V2 hashes differ from its `v3_canonical_hash`.
 
 ### 25.24.4 Regenerating the fixture
 
 ```bash
 cargo test -p scp-testing --test conformance \
-  conf_outlet_registration_v2_regen -- --ignored --nocapture
+  conf_outlet_registration_v3_regen -- --ignored --nocapture
 ```
 
-The regenerator is `#[ignore]` by default so the default `cargo test` run does not write to disk. Fixture drift (live code changes that should but do not invalidate the JSON) is caught by `CONF-046`, which compares the on-disk file byte-for-byte to the generator's current output.
+The regenerator is `#[ignore]` by default so the default `cargo test` run does not write to disk. `CONF-046` compares the on-disk file byte for byte with the generator's current output, so a code change that alters any vector's bytes fails until the fixture is regenerated.
+
+### 25.24.5 The catalog and schema hash fixture
+
+```
+tests/conformance/vectors/outlet_catalog_hash.json
+```
+
+This fixture pins `catalog_hash` and `schema_hash` for inputs that cross every bridge (SCP-OUT-040 criterion 10). `scripts/gen-outlet-catalog-hash-fixture.py` writes its bytes from §5.4.1's "The MessagePack form of each hashed term" with an encoder that shares no code with the bridges under test, and checks each number case against the bytes §5.4.1 lists. Each case carries `name`, `term` (`catalog` or `schema`), `input` (the JSON text a bridge receives), `messagepack` (the hex of the term's MessagePack form) and `hash` (the hex of its SHA-256). The cases:
+
+- three catalogs: empty, one entry, and two entries one of whose templates is 300 bytes, so its string takes `str 16`;
+- one schema with an object whose keys arrive out of byte order, a negative and a multi-byte integer, a fraction, a 40-byte string, `true`, `false`, `null`, an array, and an `aggregate`;
+- the nine number cases of §5.4.1, each as the schema `{"input":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"x":<literal>},"output":{"type":"object"}}` with no `aggregate`, so that registration accepts it: the schema names a `type`, and its input declares the two fields the schema specificity floor of `09-security-model.md` §9.2.1 requires: `1`, `1.0`, `1e2`, `-0`, `0.5`, `18446744073709551615`, `-9223372036854775808`, `18446744073709551616` and `9007199254740993.5`.
+
+Each of the PyO3, NAPI and UniFFI bridges registers every case through its `outlet_register` export and checks that the registered terms hash to the fixture's `hash`:
+
+```bash
+cargo test -p scp-ffi --features testing --test outlet_catalog_hash
+cargo test -p scp-ffi-napi --features testing outlet_catalog_hash
+cargo test -p scp-ffi-uniffi --features testing --test outlet_catalog_hash
+```
 
 ## 25.25 Custody Violation and Counter-Attestation Signing Vectors — deleted 2026-09-10
 
