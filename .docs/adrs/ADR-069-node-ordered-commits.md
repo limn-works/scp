@@ -17,7 +17,7 @@ A node that cannot decrypt a Commit cannot refuse an invalid one or execute gove
 This record's nine decisions, each with where it went:
 
 1. The node orders as Delivery Service, holding no group secret: replaced by a running context that orders and holds its secrets (ADR-071 decision 3).
-2. Priority classes outside the MLS message: survives with classes Remove, re-join and arrival, decided by a Commit's proposals (`05-contexts.md` §5.16.2 item 1).
+2. Priority classes outside the MLS message: survives with classes Remove, re-join and arrival, decided by a Commit's proposals (`05-contexts.md` §5.16.2 item 1). **Amendment (2026-12-19):** one Commit outranks every class: after a host-change or move record, the first Commit is the context leaf's Replacement, and a running context refuses a member Commit for that epoch with reason 1 (`05-contexts.md` §5.16.3, "Replacement").
 3. The first valid Commit per epoch merges: replaced; a running context appends one Commit per epoch and refuses every other.
 4. A committer merges its own Commit at its receipt's position: survives (`05-contexts.md` §5.16.7, "What it never finalizes").
 5. Conflicts are serial in chain order, with the `member:X` conflict key: survives (`07-trust-validation-and-capabilities.md` §7.3.1.1).

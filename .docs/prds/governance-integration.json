@@ -202,7 +202,11 @@
           "section": "## 5.10 Context TTL (Time-to-Live)"
         }
       ],
-      "details": {},
+      "details": {
+        "superseded_by": [
+          "RCTX-005"
+        ]
+      },
       "blockedByIssues": [
         320
       ]

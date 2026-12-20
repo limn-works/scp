@@ -636,7 +636,7 @@ pub struct ProjectionOverride {
 - `gated-broadcast`: `ProjectionPolicy { default_rule: Gated, overrides: vec![] }`
 - `paid-broadcast`: `ProjectionPolicy { default_rule: Gated, overrides: vec![] }`
 
-**Governance.** `ProjectionPolicy` is declared on `ContextParams` and follows the context's `CeilingPolicy` — immutable or governed. If governed, `ModifyCeiling` governance action can update the projection policy. Per-author overrides allow granular control: "everyone except Bob is gated — he's public" or "everyone gets to choose — except Dave, he's always public."
+**Governance.** `ProjectionPolicy` is declared on `ContextParams`. While `00-open-questions.md` "Governance actions for capability requirements, metadata visibility and projection policy" is open, no Commit changes it. Once that entry defines an action for it, it follows the context's `CeilingPolicy`, immutable or governed by that action. Per-author overrides allow granular control: "everyone except Bob is gated — he's public" or "everyone gets to choose — except Dave, he's always public."
 
 ### 18.11.3 Feed Endpoint
 

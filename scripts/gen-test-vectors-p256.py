@@ -3054,13 +3054,33 @@ def _aes128_expand(key: bytes) -> list[list[int]]:
     return [[b for w in words[r * 4 : r * 4 + 4] for b in w] for r in range(11)]
 
 
+def _aes256_expand(key: bytes) -> list[list[int]]:
+    """FIPS 197 §5.2 key expansion for Nk = 8: 15 round keys."""
+    assert len(key) == 32
+    words = [list(key[i : i + 4]) for i in range(0, 32, 4)]
+    rcon = 1
+    for i in range(8, 60):
+        t = list(words[i - 1])
+        if i % 8 == 0:
+            t = [_AES_SBOX[b] for b in t[1:] + t[:1]]
+            t[0] ^= rcon
+            rcon = _xtime(rcon)
+        elif i % 8 == 4:
+            t = [_AES_SBOX[b] for b in t]
+        words.append([a ^ b for a, b in zip(words[i - 8], t)])
+    return [[b for w in words[r * 4 : r * 4 + 4] for b in w] for r in range(15)]
+
+
 def aes128_encrypt_block(round_keys: list[list[int]], block: bytes) -> bytes:
+    """One AES block under an expanded schedule; 11 round keys run AES-128 and
+    15 run AES-256."""
+    rounds = len(round_keys) - 1
     s = [b ^ k for b, k in zip(block, round_keys[0])]
-    for rnd in range(1, 11):
+    for rnd in range(1, rounds + 1):
         s = [_AES_SBOX[b] for b in s]
         # ShiftRows on the column-major state.
         s = [s[(i + 4 * (i % 4)) % 16] for i in range(16)]
-        if rnd != 10:
+        if rnd != rounds:
             mixed = []
             for c in range(4):
                 a = s[4 * c : 4 * c + 4]
@@ -3083,37 +3103,73 @@ def _gf128_mul(x: int, y: int) -> int:
     return z
 
 
-def aes128_gcm_encrypt(
-    key: bytes, nonce: bytes, plaintext: bytes, aad: bytes = b""
-) -> bytes:
-    """AES-128-GCM, 96-bit nonce, optional associated data; returns C || tag."""
+def _aes_gcm_core(
+    key: bytes, nonce: bytes, data: bytes, aad: bytes, decrypt: bool
+) -> tuple[bytes, bytes]:
+    """GCM (NIST SP 800-38D) under AES-128 or AES-256, 96-bit nonce. Returns
+    the counter-mode output and the tag over the ciphertext."""
     assert len(nonce) == 12
-    rk = _aes128_expand(key)
+    rk = _aes128_expand(key) if len(key) == 16 else _aes256_expand(key)
     h = int.from_bytes(aes128_encrypt_block(rk, bytes(16)), "big")
     j0 = nonce + b"\x00\x00\x00\x01"
     out = bytearray()
-    for i in range(0, len(plaintext), 16):
+    for i in range(0, len(data), 16):
         counter = nonce + (2 + i // 16).to_bytes(4, "big")
         stream = aes128_encrypt_block(rk, counter)
-        out += bytes(a ^ b for a, b in zip(plaintext[i : i + 16], stream))
+        out += bytes(a ^ b for a, b in zip(data[i : i + 16], stream))
+    ciphertext = data if decrypt else bytes(out)
     ghash = 0
     padded = (
-        aad + bytes(-len(aad) % 16) + bytes(out) + bytes(-len(out) % 16)
+        aad
+        + bytes(-len(aad) % 16)
+        + ciphertext
+        + bytes(-len(ciphertext) % 16)
     )
     for i in range(0, len(padded), 16):
         ghash = _gf128_mul(ghash ^ int.from_bytes(padded[i : i + 16], "big"), h)
-    lengths = (8 * len(aad)).to_bytes(8, "big") + (8 * len(out)).to_bytes(8, "big")
+    lengths = (8 * len(aad)).to_bytes(8, "big") + (8 * len(ciphertext)).to_bytes(
+        8, "big"
+    )
     ghash = _gf128_mul(ghash ^ int.from_bytes(lengths, "big"), h)
     tag = bytes(
         a ^ b for a, b in zip(aes128_encrypt_block(rk, j0), ghash.to_bytes(16, "big"))
     )
+    return bytes(out), tag
+
+
+def aes_gcm_encrypt(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes) -> bytes:
+    """AES-128-GCM or AES-256-GCM by key length; returns C || tag."""
+    assert len(key) in (16, 32)
+    out, tag = _aes_gcm_core(key, nonce, plaintext, aad, decrypt=False)
     if _HAVE_CRYPTOGRAPHY:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-        assert AESGCM(key).encrypt(nonce, plaintext, aad or None) == bytes(out) + tag, (
+        assert AESGCM(key).encrypt(nonce, plaintext, aad or None) == out + tag, (
+            "the cryptography package computed a different AES-GCM output"
+        )
+    return out + tag
+
+
+def aes_gcm_decrypt(key: bytes, nonce: bytes, sealed: bytes, aad: bytes) -> bytes | None:
+    """AES-GCM open; None when the tag does not verify."""
+    assert len(key) in (16, 32) and len(sealed) >= 16
+    out, tag = _aes_gcm_core(key, nonce, sealed[:-16], aad, decrypt=True)
+    return out if hmac.compare_digest(tag, sealed[-16:]) else None
+
+
+def aes128_gcm_encrypt(
+    key: bytes, nonce: bytes, plaintext: bytes, aad: bytes = b""
+) -> bytes:
+    """AES-128-GCM, 96-bit nonce, optional associated data; returns C || tag."""
+    assert len(key) == 16
+    out, tag = _aes_gcm_core(key, nonce, plaintext, aad, decrypt=False)
+    if _HAVE_CRYPTOGRAPHY:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        assert AESGCM(key).encrypt(nonce, plaintext, aad or None) == out + tag, (
             "the cryptography package computed a different AES-128-GCM output"
         )
-    return bytes(out) + tag
+    return out + tag
 
 
 def b64url(raw: bytes) -> str:
@@ -3196,6 +3252,17 @@ def webpush_self_test() -> None:
     assert hexs(aes128_gcm_encrypt(bytes(16), bytes(12), bytes(16))) == (
         "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"
     ), "GCM test case 2 mismatch"
+    # FIPS 197 Appendix C.3 (AES-256), and GCM test case 14 (AES-256, zero key,
+    # zero IV, one zero block), with its open and a tampered open.
+    assert hexs(aes128_encrypt_block(_aes256_expand(bytes(range(32))), block)) == (
+        "8ea2b7ca516745bfeafc49904b496089"
+    ), "FIPS 197 C.3 mismatch"
+    case14 = aes_gcm_encrypt(bytes(32), bytes(12), bytes(16), b"")
+    assert hexs(case14) == (
+        "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"
+    ), "GCM test case 14 mismatch"
+    assert aes_gcm_decrypt(bytes(32), bytes(12), case14, b"") == bytes(16)
+    assert aes_gcm_decrypt(bytes(32), bytes(12), case14[:-1] + b"\x00", b"") is None
     # RFC 8291 Appendix A end to end.
     out = webpush_encrypt(
         RFC8291_PLAINTEXT,
@@ -3789,6 +3856,7 @@ def position_element(
     staged_by: str | None = None,
     displaced: tuple[int, int] | None = None,
     recovered_at: tuple[int, int, bytes] | None = None,
+    reseat: tuple[int, int, bool] | None = None,
 ) -> list:
     """`05-contexts.md` §5.13.3 "Key positions": one element of `positions`.
     No fixture position records a `confirmed` pair, so it is null throughout."""
@@ -3812,6 +3880,7 @@ def position_element(
         None
         if recovered_at is None
         else [recovered_at[0], recovered_at[1], recovered_at[2].hex()],
+        None if reseat is None else list(reseat),
     ]
 
 
@@ -3835,9 +3904,7 @@ def key_position_recorded_payload(element: list) -> bytes:
             [mp_array([mp_uint(seq), mp_bin(bytes.fromhex(d))]) for seq, d in items]
         )
 
-    identifier, heads, contested, presented, pending, confirmed, staged, at, top, _ = (
-        element
-    )
+    identifier, heads, contested, presented, pending, confirmed, staged, at, top = element[:9]
     assert confirmed is None
     return mp_array(
         [
@@ -4184,6 +4251,845 @@ def emit_device_attestation() -> None:
     emit_hex("vector_88.root_sha256", sha256(root_der))
 
 
+# ---------------------------------------------------------------------------
+# §25.37 Vectors 101-110: the Commits a context leaf authors
+# (`05-contexts.md` §5.13.3, §5.16.4 to §5.16.7; `07-trust-validation-and-
+# capabilities.md` §7.3.1.1; `09-security-model.md` §9.5.2, §9.9.3).
+#
+# Every identifier is a §25.9 fixture identifier and every other 32-byte input
+# is a `fixture_digest`, except where a value is computed from another vector.
+# A leaf a context leaf's Commit carries is the 9-element `rmp_serde(Event)` of
+# §7.3.1.1 "The leaf bound", with `signing_key_id` "#ctx", 64 zero bytes as
+# `signature` and 32 zero bytes as `key_state_head`.
+# ---------------------------------------------------------------------------
+
+CTX_ADMIN = fixture_identifier("genesis operator admin")
+CTX_MEMBER = fixture_identifier("genesis operator member")
+CTX_CLAIMANT = fixture_identifier("operator claimant")
+
+
+def identifier_bytes(text: str) -> bytes:
+    raw = text.removeprefix("scp:").upper()
+    return base64.b32decode(raw + "=" * (-len(raw) % 8))
+
+
+def ctx_event_bytes(
+    variant: str, actor_did: str, timestamp: int, sequence: int, payload: bytes, prev: bytes
+) -> bytes:
+    return mp_array(
+        [
+            mp_str(variant),
+            mp_str(actor_did),
+            mp_uint(timestamp),
+            mp_uint(sequence),
+            mp_array([mp_bin(payload)]),
+            mp_byte_array(prev),
+            mp_bin(bytes(64)),
+            mp_str("#ctx"),
+            mp_bin(bytes(32)),
+        ]
+    )
+
+
+def record_sig(record_digest: bytes, operator: bytes, host: KeyPair, head: bytes) -> bytes:
+    signer_digest = sha256(
+        b"SCP-CONTEXT-RECORD-SIG-V1:", record_digest, operator, host.compressed, head
+    )
+    signature = ecdsa_sign(host.d, signer_digest)
+    assert ecdsa_verify(host.point, signer_digest, signature)
+    out = operator + host.compressed + head + signature
+    assert len(out) == 161
+    return out
+
+
+def governance_epoch_run(actors: list[str | None]) -> list[tuple[int, str | None]]:
+    """`05-contexts.md` §5.13.3 "Governance epoch": a Commit whose acting
+    identity differs from `governance_actor` adds one and records it; a Commit
+    with no acting identity (None) changes neither field."""
+    epoch, actor, out = 0, None, []
+    for acting in actors:
+        if acting is not None and acting != actor:
+            epoch, actor = epoch + 1, acting
+        out.append((epoch, actor))
+    return out
+
+
+def context_update_run(items: list[str]) -> list[tuple[str, str, int]]:
+    """`05-contexts.md` §5.13.3 "Context update run": "K5" is an Update of the
+    context leaf alone, "move" a move record, "commit" any other Commit."""
+    run, record_since, out = 0, False, []
+    for item in items:
+        if item == "move":
+            record_since = True
+            out.append((item, "appended", run))
+            continue
+        if item == "K5":
+            if run == 1 and not record_since:
+                out.append((item, "rejected", run))
+                continue
+            run, record_since = 1, False
+        else:
+            run, record_since = 0, False
+        out.append((item, "accepted", run))
+    return out
+
+
+def genesis_outlet_header() -> bytes:
+    """The genesis outlet's `OutletRegistrationHeader` bytes (`05-contexts.md`
+    §5.4.1), which the genesis `ContextParams` list in `outlets`."""
+    admin_key = REF_KEY_1
+    admin_text = scp_text_form(identifier_bytes(CTX_ADMIN))
+    created_at = 1_700_000_000
+    outlet_id, name = "kat-outlet", "KAT outlet"
+    empty_array_hash = sha256(b"\x90")
+    v3_digest = sha256(
+        b"SCP-OUTLET-REGISTRATION-V3:",
+        var_field(outlet_id),
+        b"\x00",
+        b"\x01",
+        empty_array_hash,
+        var_field(name),
+        sha256(b"KAT outlet description"),
+        var_field(admin_text),
+        fixture_digest("outlet schema"),
+        fixture_digest("outlet implementation"),
+        empty_array_hash,
+        sha256(b"\x00"),
+        empty_array_hash,
+        u64(created_at),
+        fixture_digest("admin genesis head"),
+    )
+    signature = ecdsa_sign(admin_key.d, v3_digest)
+    return mp_array(
+        [
+            mp_str(outlet_id),
+            mp_uint(0),
+            mp_uint(1),
+            mp_array([]),
+            mp_str(name),
+            mp_bin(sha256(b"KAT outlet description")),
+            mp_str(admin_text),
+            mp_bin(fixture_digest("outlet schema")),
+            mp_bin(fixture_digest("outlet implementation")),
+            mp_bin(empty_array_hash),
+            mp_none(),
+            mp_bin(empty_array_hash),
+            mp_uint(created_at),
+            mp_bin(fixture_digest("admin genesis head")),
+            mp_bin(signature),
+        ]
+    )
+
+
+def genesis_params() -> dict:
+    """The 38 fields of the Vector 101 and 111 context's genesis `ContextParams`
+    (`05-contexts.md` §5.12.3.5). `roles` lists no built-in role (§5.5.1)."""
+    ceiling = sorted(
+        [
+            "governance:propose",
+            "governance:vote",
+            "member:invite",
+            "member:remove",
+            "messages:read",
+            "messages:write",
+            "metadata:edit",
+            "outlet:call:*",
+            "outlet:query:*",
+            "role:assign",
+        ],
+        key=str.encode,
+    )
+    admin_text = scp_text_form(identifier_bytes(CTX_ADMIN))
+    return {
+        "mode": "Encrypted",
+        "ceiling": ceiling,
+        "ceiling_policy": "Immutable",
+        "promotion_policy": "NoPromotion",
+        "roles": [],
+        "outlets": [genesis_outlet_header().hex()],
+        "outlet_registration_policy": {"rules": []},
+        "ttl": 3600,
+        "memory_scope": "Full",
+        "governance": {"SingleAdmin": {"admin_did": admin_text}},
+        "template_id": None,
+        "economic_policy": None,
+        "metadata_visibility": {
+            k: "PreJoin"
+            for k in [
+                "member_count",
+                "context_age",
+                "creator_identity",
+                "name",
+                "description",
+                "economic_policy",
+                "outlet_interface_count",
+                "child_context_info",
+            ]
+        },
+        "projection_policy": None,
+        "counterparty_policy": "Redacted",
+        "participation_requirements": [],
+        "capability_requirements": [],
+        "consequence_rules": [],
+        "allow_automatic_access_revocation": False,
+        "min_protocol_version": None,
+        "extensions": [],
+        "pseudonym_rotation": None,
+        "max_chain_depth": None,
+        "max_nesting_depth": None,
+        "session_cap": None,
+        "stream_window_default": 32,
+        "stream_credit_stall_secs": 30,
+        "stream_cancel_ack_secs": 5,
+        "stream_ucan_recheck_secs": 10,
+        "max_concurrent_inbound_streams_per_invoker": 8,
+        "max_concurrent_inbound_streams_per_origin_invoker": 16,
+        "max_concurrent_inbound_streams_per_outlet": 128,
+        "stream_seal_idle_secs": 45,
+        "stream_max_duration_secs": 900,
+        "epoch_retention": 8,
+        "context_metadata_key": fixture_digest("context metadata key").hex(),
+        "predecessor_root": None,
+        "parents": [],
+    }
+
+
+def context_params_c() -> bytes:
+    """`c`, the RFC 8785 form of `genesis_params()`; `params_hash` is
+    SHA-256(`c`) (`05-contexts.md` §5.12.3.5, §5.16.6)."""
+    params = genesis_params()
+    assert len(params) == 38
+    c = jcs(params)
+    assert jcs(json.loads(c)) == c
+    return c
+
+
+def emit_context_leaf_commits() -> None:
+    section("§25.37 Vectors 101-110 Commits a context leaf authors")
+    admin_key, member_key = REF_KEY_1, REF_KEY_2
+    ops = {
+        identifier_bytes(CTX_ADMIN): ("admin", admin_key, fixture_digest("admin genesis head"), 3),
+        identifier_bytes(CTX_MEMBER): ("member", member_key, fixture_digest("member genesis head"), 0),
+    }
+    order = sorted(ops)
+    admin = identifier_bytes(CTX_ADMIN)
+
+    # --- Vector 101: a genesis record under genesis_body with roles and creator.
+    params_hash = sha256(context_params_c())
+    nonce = fixture_digest("genesis nonce")
+    created_at = 1_700_000_000
+    body = b"SCP-CONTEXT-GENESIS-V2:" + params_hash + u32(2) + u32(2)
+    for op in order:
+        role = ops[op][0].encode()
+        body += op + ops[op][2] + u8(len(role)) + role
+    body += admin + admin + bytes(32) + u8(0) + u64(created_at) + nonce
+    genesis_hash = sha256(body)
+    context_id = "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", genesis_hash).hex()
+    sigs = b""
+    for op in order:
+        key = ops[op][1]
+        signature = ecdsa_sign(key.d, genesis_hash)
+        assert ecdsa_verify(key.point, genesis_hash, signature)
+        sigs += signature
+    emit("vector_101.operator_order", ",".join(ops[op][0] for op in order))
+    emit("vector_101.genesis_body_len", len(body))
+    emit_hex("vector_101.genesis_body", body)
+    emit_hex("vector_101.genesis_hash", genesis_hash)
+    emit("vector_101.context_id", context_id)
+    emit("vector_101.genesis_record_len", len(body) + len(sigs))
+    emit_hex("vector_101.genesis_record_sha256", sha256(body + sigs))
+
+    # --- Vector 102: the founding key positions at position 2.
+    positions = [
+        position_element(scp_text_form(op), [(ops[op][3], ops[op][2])]) for op in order
+    ]
+    for op, element in zip(order, positions):
+        emit(f"vector_102.position_{ops[op][0]}", jcs(element).decode())
+    emit_hex("vector_102.key_positions_hash", key_positions_hash(0, positions))
+
+    # --- Vector 103: the admin operator's founding confirmation.
+    entry_digest_2 = fixture_digest("founding entry digest 2")
+    head = ops[admin][2]
+    founding_digest = sha256(
+        b"SCP-CONTEXT-FOUNDING-OK-V1:", genesis_hash, admin, head, entry_digest_2
+    )
+    signature = ecdsa_sign(admin_key.d, founding_digest)
+    assert ecdsa_verify(admin_key.point, founding_digest, signature)
+    confirmation = admin + head + entry_digest_2 + signature
+    assert len(confirmation) == 160
+    emit_hex("vector_103.founding_digest", founding_digest)
+    emit_hex("vector_103.founding_confirmation", confirmation)
+
+    # --- Vector 104: a proposal ID with expires_epoch and a vote that approves it.
+    action_bytes = json.dumps(
+        {"AddMember": {"did": ID_NEW_MEMBER, "role": "member"}}, separators=(",", ":")
+    ).encode()
+    proposal_preimage = canonical_preimage(
+        "SCP-PROPOSAL-V2:",
+        var_field(context_id),
+        var_field(ID_PROPOSER),
+        var_field(action_bytes),
+        u64(4),
+        u64(7),
+    )
+    proposal_id = sha256(proposal_preimage)
+    emit("vector_104.proposal_preimage_len", len(proposal_preimage))
+    emit_hex("vector_104.proposal_preimage", proposal_preimage)
+    emit_hex("vector_104.proposal_id", proposal_id)
+    leaf_key_hash = sha256(REF_KEY_2.uncompressed)
+    vote_preimage = canonical_preimage(
+        "SCP-VOTE-V2:",
+        var_field(context_id),
+        fixed_field(proposal_id),
+        u8(0),
+        var_field(ID_VOTER),
+        fixed_field(leaf_key_hash),
+        u64(7),
+    )
+    vote_digest = sha256(vote_preimage)
+    vote_signature = ecdsa_sign(REF_KEY_2.d, vote_digest)
+    assert ecdsa_verify(REF_KEY_2.point, vote_digest, vote_signature)
+    emit_hex("vector_104.vote_leaf_key_hash", leaf_key_hash)
+    emit("vector_104.vote_preimage_len", len(vote_preimage))
+    emit_hex("vector_104.vote_preimage", vote_preimage)
+    emit_hex("vector_104.vote_canonical_hash", vote_digest)
+    emit_hex("vector_104.vote_signature", vote_signature)
+
+    # --- Vector 105: governance_epoch over Commits acting as A, A, B, K5, A.
+    run = governance_epoch_run([ID_ALICE, ID_ALICE, ID_BOB, None, ID_ALICE])
+    assert [e for e, _ in run] == [1, 1, 2, 2, 3]
+    for i, (epoch, actor) in enumerate(run):
+        emit(f"vector_105.after_{i + 1}", f"{epoch} {actor}")
+
+    # --- Vector 106: an executing Commit's two leaves, actor_did the proposer.
+    prev = fixture_digest("executing commit prev leaf")
+    timestamp = 1_700_000_100
+    joined_payload = mp_array([mp_str(ID_NEW_MEMBER), mp_str("member")])
+    joined = ctx_event_bytes("MemberJoined", ID_PROPOSER, timestamp, 5, joined_payload, prev)
+    joined_hash = leaf_hash(joined)
+    executed_payload = mp_array(
+        [mp_str(ID_NEW_MEMBER), mp_str("AddMember"), mp_bin(proposal_id), mp_bin(action_bytes)]
+    )
+    executed = ctx_event_bytes(
+        "GovernanceActionExecuted", ID_PROPOSER, timestamp, 6, executed_payload, joined_hash
+    )
+    emit("vector_106.member_joined_len", len(joined))
+    emit_hex("vector_106.member_joined", joined)
+    emit_hex("vector_106.member_joined_leaf_hash", joined_hash)
+    emit("vector_106.action_executed_len", len(executed))
+    emit_hex("vector_106.action_executed", executed)
+    emit_hex("vector_106.action_executed_leaf_hash", leaf_hash(executed))
+
+    # --- Vector 107: a ContextExpired leaf whose ttl_deadline needs 9 bytes.
+    deadline = 4_300_000_000
+    expired = ctx_event_bytes(
+        "ContextExpired",
+        context_id,
+        deadline,
+        12,
+        mp_array([mp_uint(deadline)]),
+        fixture_digest("ttl close prev leaf"),
+    )
+    assert len(expired) <= 289
+    emit("vector_107.context_expired_len", len(expired))
+    emit_hex("vector_107.context_expired", expired)
+    emit_hex("vector_107.context_expired_leaf_hash", leaf_hash(expired))
+
+    # --- Vector 108: an operator claim that names its role.
+    claimant = identifier_bytes(CTX_CLAIMANT)
+    new_set = sorted([admin, identifier_bytes(CTX_MEMBER), claimant])
+    set_digest = sha256(
+        b"SCP-CONTEXT-OPERATOR-SET-V1:", u32(2), u32(3), *new_set, admin
+    )
+    claimant_head = fixture_digest("claimant head")
+    role_name = b"member"
+    claim_digest = sha256(
+        b"SCP-CONTEXT-OPERATOR-CLAIM-V1:",
+        genesis_hash,
+        claimant,
+        claimant_head,
+        u64(9),
+        fixture_digest("claim head entry digest"),
+        set_digest,
+        u8(len(role_name)),
+        role_name,
+    )
+    claim_signature = ecdsa_sign(REF_KEY_3.d, claim_digest)
+    assert ecdsa_verify(REF_KEY_3.point, claim_digest, claim_signature)
+    emit_hex("vector_108.set_digest", set_digest)
+    emit_hex("vector_108.claim_digest", claim_digest)
+    emit_hex("vector_108.claim_signature", claim_signature)
+
+    # --- Vector 109: an equivocation proof whose entries carry full signature sets.
+    hosts = {
+        op: keypair_from_seed(REF_SEED_3, f"SCP test vector host key {ops[op][0]}".encode(), "host")
+        for op in order
+    }
+    position = 7
+    previous = fixture_digest("equivocation previous entry")
+    entries = []
+    for label in ("a", "b"):
+        item_hash = fixture_digest(f"equivocation item {label}")
+        digest = sha256(
+            b"SCP-CONTEXT-CHAIN-V2:", genesis_hash, u64(position), item_hash, previous
+        )
+        signed = b"".join(record_sig(digest, op, hosts[op], ops[op][2]) for op in order)
+        entry = genesis_hash + u64(position) + item_hash + previous + u32(len(order)) + signed
+        entries.append((digest, entry))
+    entries.sort()
+    for op in order:
+        emit_hex(f"vector_109.host_key_{ops[op][0]}", hosts[op].compressed)
+    for i, (digest, entry) in enumerate(entries, 1):
+        emit_hex(f"vector_109.entry_digest_{i}", digest)
+        emit(f"vector_109.chain_entry_{i}_len", len(entry))
+        emit_hex(f"vector_109.chain_entry_{i}_sha256", sha256(entry))
+    evidence = b"\x01" + b"".join(u32(len(e)) + e for _, e in entries)
+    emit("vector_109.evidence_len", len(evidence))
+    emit_hex("vector_109.evidence_sha256", sha256(evidence))
+    emit_hex("vector_109.evidence_hash", sha256(b"SCP-CONTEXT-EVIDENCE-V1:", evidence))
+
+    # --- Vector 110: context_update_run.
+    for name, items in (("with_move", ["K5", "move", "K5"]), ("without", ["K5", "K5"])):
+        steps = context_update_run(items)
+        emit(f"vector_110.{name}", "; ".join(f"{i} {v} run={r}" for i, v, r in steps))
+
+
+def mls_varint(n: int) -> bytes:
+    """RFC 9420 §2.1.2 variable-length size, minimal encoding."""
+    if n < 1 << 6:
+        return bytes([n])
+    if n < 1 << 14:
+        return (0x4000 | n).to_bytes(2, "big")
+    assert n < 1 << 30
+    return (0x80000000 | n).to_bytes(4, "big")
+
+
+def mls_opaque(data: bytes) -> bytes:
+    return mls_varint(len(data)) + data
+
+
+def emit_founding_region_and_close() -> None:
+    """Vector 111, the founding region of Vector 101's context; Vector 112,
+    a close notice for that context's TTL close at position 3; and Vector 113,
+    founding evidence over an off-shape position-2 baseline
+    (`05-contexts.md` §5.16.5 to §5.16.7; `07-trust-validation-and-
+    capabilities.md` §7.3.1.1)."""
+    section("§25.37 Vectors 111-113 founding region, close notice and founding evidence")
+    admin_key, member_key = REF_KEY_1, REF_KEY_2
+    admin, member = identifier_bytes(CTX_ADMIN), identifier_bytes(CTX_MEMBER)
+    ops = {
+        admin: ("admin", admin_key, fixture_digest("admin genesis head"), 3),
+        member: ("member", member_key, fixture_digest("member genesis head"), 0),
+    }
+    order = sorted(ops)
+    created_at = 1_700_000_000
+    c = context_params_c()
+    body = b"SCP-CONTEXT-GENESIS-V2:" + sha256(c) + u32(2) + u32(2)
+    for op in order:
+        role = ops[op][0].encode()
+        body += op + ops[op][2] + u8(len(role)) + role
+    body += admin + admin + bytes(32) + u8(0) + u64(created_at)
+    body += fixture_digest("genesis nonce")
+    genesis_hash = sha256(body)
+    context_id = "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", genesis_hash).hex()
+    admin_text, member_text = scp_text_form(admin), scp_text_form(member)
+    genesis_record = body + b"".join(
+        ecdsa_sign(ops[op][1].d, genesis_hash) for op in order
+    )
+
+    # Host keys as Vector 109 derives them; host wrapping keys by the same rule.
+    hosts = {
+        op: keypair_from_seed(
+            REF_SEED_3, f"SCP test vector host key {ops[op][0]}".encode(), "host"
+        )
+        for op in order
+    }
+    wraps = {
+        op: keypair_from_seed(
+            REF_SEED_3, f"SCP test vector host wrap key {ops[op][0]}".encode(), "wrap"
+        )
+        for op in order
+    }
+
+    # Start record at position 1: one host assignment per operator.
+    assignments = {}
+    for op in order:
+        digest = sha256(
+            b"SCP-CONTEXT-HOST-ASSIGN-V1:",
+            genesis_hash,
+            op,
+            u64(0),
+            hosts[op].compressed,
+            wraps[op].compressed,
+            ops[op][2],
+        )
+        signature = ecdsa_sign(ops[op][1].d, digest)
+        assert ecdsa_verify(ops[op][1].point, digest, signature)
+        assignment = (
+            op
+            + u64(0)
+            + hosts[op].compressed
+            + wraps[op].compressed
+            + ops[op][2]
+            + signature
+        )
+        assert len(assignment) == 202
+        assignments[op] = (digest, assignment)
+    all_assignments = b"".join(assignments[op][1] for op in order)
+
+    def signatures(digest: bytes) -> bytes:
+        return b"".join(record_sig(digest, op, hosts[op], ops[op][2]) for op in order)
+
+    for op in order:
+        emit_hex(f"vector_111.host_wrap_key_{ops[op][0]}", wraps[op].compressed)
+        emit_hex(f"vector_111.assignment_digest_{ops[op][0]}", assignments[op][0])
+        emit_hex(f"vector_111.assignment_{ops[op][0]}", assignments[op][1])
+
+    # The genesis outlet's registration header (§5.4.1).
+    outlet_id, name = "kat-outlet", "KAT outlet"
+    description_hash = sha256(b"KAT outlet description")
+    empty_array_hash = sha256(b"\x90")
+    schema_hash = fixture_digest("outlet schema")
+    implementation_hash = fixture_digest("outlet implementation")
+    v3_digest = sha256(
+        b"SCP-OUTLET-REGISTRATION-V3:",
+        var_field(outlet_id),
+        b"\x00",
+        b"\x01",
+        empty_array_hash,
+        var_field(name),
+        description_hash,
+        var_field(admin_text),
+        schema_hash,
+        implementation_hash,
+        empty_array_hash,
+        sha256(b"\x00"),
+        empty_array_hash,
+        u64(created_at),
+        ops[admin][2],
+    )
+    outlet_signature = ecdsa_sign(admin_key.d, v3_digest)
+    assert ecdsa_verify(admin_key.point, v3_digest, outlet_signature)
+    header = mp_array(
+        [
+            mp_str(outlet_id),
+            mp_uint(0),
+            mp_uint(1),
+            mp_array([]),
+            mp_str(name),
+            mp_bin(description_hash),
+            mp_str(admin_text),
+            mp_bin(schema_hash),
+            mp_bin(implementation_hash),
+            mp_bin(empty_array_hash),
+            mp_none(),
+            mp_bin(empty_array_hash),
+            mp_uint(created_at),
+            mp_bin(ops[admin][2]),
+            mp_bin(outlet_signature),
+        ]
+    )
+    assert json.loads(c)["outlets"] == [header.hex()]
+    emit("vector_111.context_params_len", len(c))
+    emit("vector_111.context_params", c.decode())
+    emit_hex("vector_111.params_hash", sha256(c))
+    emit_hex("vector_111.outlet_v3_digest", v3_digest)
+    emit_hex("vector_111.outlet_signature", outlet_signature)
+
+    # The F = 4 founding leaves.
+    leaves: list[bytes] = []
+    prev = bytes(32)
+
+    def add(variant: str, actor: str, payload: bytes) -> None:
+        nonlocal prev
+        leaf = ctx_event_bytes(variant, actor, created_at, len(leaves), payload, prev)
+        leaves.append(leaf)
+        prev = leaf_hash(leaf)
+
+    add("ContextCreated", admin_text, mp_array([mp_bin(genesis_hash)]))
+    add("OutletRegistered", admin_text, header)
+    for op in order:
+        text = scp_text_form(op)
+        add("MemberJoined", text, mp_array([mp_str(text), mp_str(ops[op][0])]))
+    hashes = [leaf_hash(leaf) for leaf in leaves]
+    for i, leaf in enumerate(leaves):
+        emit(f"vector_111.leaf_{i}_len", len(leaf))
+        emit_hex(f"vector_111.leaf_{i}", leaf)
+        emit_hex(f"vector_111.leaf_{i}_hash", hashes[i])
+    log_head_body = u64(len(leaves)) + merkle_root(hashes) + hashes[-1]
+    log_head_hash = sha256(log_head_body)
+    emit_hex("vector_111.log_head_body", log_head_body)
+    emit_hex("vector_111.log_head_hash", log_head_hash)
+
+    # Position-2 state and the epoch-1 0xFF02 extension.
+    ceiling = sorted(
+        [
+            "governance:propose",
+            "governance:vote",
+            "member:invite",
+            "member:remove",
+            "messages:read",
+            "messages:write",
+            "metadata:edit",
+            "outlet:call:*",
+            "outlet:query:*",
+            "role:assign",
+        ],
+        key=str.encode,
+    )
+    governance_state = {
+        "members": sorted(
+            [[admin_text, "admin"], [member_text, "member"]], key=lambda m: m[0].encode()
+        ),
+        "memory_scope": genesis_params()["memory_scope"],
+        "outlet_policy": {"rules": []},
+        "outlets": [header.hex()],
+        "pseudonym_rotation": genesis_params()["pseudonym_rotation"],
+        "roles": [],
+        "ttl_deadline": created_at + genesis_params()["ttl"],
+        "ucan_revocations": [],
+        "voters": [admin_text],
+    }
+    governance_policy = {"SingleAdmin": {"admin_did": admin_text}}
+    ttl = 3600
+    ttl_deadline = created_at + ttl
+    positions = [
+        position_element(scp_text_form(op), [(ops[op][3], ops[op][2])]) for op in order
+    ]
+    key_positions = [0, sorted(positions, key=lambda e: e[0].encode())]
+    assert key_positions_hash(0, positions) == sha256(jcs(key_positions))
+    operator_set = u32(2) + u32(2) + b"".join(order) + admin
+    join_key = fixture_digest("join key")
+    extension = {
+        "context_id": context_id,
+        "genesis_hash": genesis_hash.hex(),
+        "context_leaf_index": 0,
+        "context_leaf_key": hosts[admin].compressed.hex(),
+        "join_key_hash": sha256(b"SCP-CONTEXT-JOIN-KEY-V1:", join_key).hex(),
+        "operator_set_hash": sha256(
+            b"SCP-CONTEXT-OPERATOR-SET-V2:",
+            operator_set,
+            u32(len(order)),
+            *(assignments[op][0] for op in order),
+        ).hex(),
+        "creator_did": admin_text,
+        "creation_timestamp_secs": created_at,
+        "ttl_secs": ttl,
+        "promotion_policy": 0,
+        "context_mode": 0,
+        "governance_policy_hash": sha256(jcs(governance_policy)).hex(),
+        "ceiling_policy": 0,
+        "ceiling_hash": sha256(jcs(ceiling)).hex(),
+        "economic_policy_hash": sha256(b"null").hex(),
+        "governance_state_hash": sha256(jcs(governance_state)).hex(),
+        "log_head_hash": log_head_hash.hex(),
+        "binding_epoch": 0,
+        "governance_epoch": 0,
+        "governance_actor": None,
+        "context_update_run": 0,
+        "key_positions_hash": sha256(jcs(key_positions)).hex(),
+        "parent_context_ids": [],
+        "parent_governance_hash": None,
+    }
+    assert len(extension) == 24
+    extension_bytes = jcs(extension)
+    emit("vector_111.governance_state", jcs(governance_state).decode())
+    emit("vector_111.capability_ceiling", jcs(ceiling).decode())
+    emit("vector_111.extension_len", len(extension_bytes))
+    emit("vector_111.extension", extension_bytes.decode())
+    emit_hex("vector_111.extension_sha256", sha256(extension_bytes))
+
+    # The position-2 baseline.
+    entry_digest_2 = fixture_digest("founding entry digest 2")
+    fields = [
+        genesis_record,
+        jcs(governance_state),
+        jcs(governance_policy),
+        jcs(ceiling),
+        b"null",
+        jcs(key_positions),
+        b"[]",
+        u32(2) + all_assignments,
+        operator_set,
+    ]
+
+    def baseline(values: list[bytes]) -> tuple[bytes, bytes]:
+        digest = sha256(
+            b"SCP-CONTEXT-BASELINE-V2:",
+            genesis_hash,
+            u64(2),
+            entry_digest_2,
+            u32(len(values)),
+            *[sha256(v) for v in values],
+        )
+        body = u64(2) + entry_digest_2 + u32(len(values))
+        body += b"".join(u32(len(v)) + v for v in values)
+        return digest, body + u32(2) + signatures(digest)
+
+    honest_digest, honest_frame = baseline(fields)
+    emit_hex("vector_111.baseline_digest", honest_digest)
+    emit("vector_111.baseline_frame_len", len(honest_frame))
+    emit_hex("vector_111.baseline_frame_sha256", sha256(honest_frame))
+    emit("vector_111.baseline_field_count", len(fields))
+
+    # --- Vector 113: founding evidence, tag 0x04, over a position-2 baseline
+    # whose capability_ceiling adds media:voice (`09-security-model.md` §9.9.3
+    # step 1). `bh` is the baseline's hash form; `v` reveals no field, because
+    # the first condition compares hashes only.
+    si = b"\x01" + u32(2) + all_assignments
+    item_hash_1 = sha256(b"SCP-CONTEXT-ITEM-V1:", b"\x11", si)
+    entry_digest_0 = sha256(
+        b"SCP-CONTEXT-CHAIN-V2:", genesis_hash, u64(0), genesis_hash, sha256(b"\x00")
+    )
+    entry_digest_1 = sha256(
+        b"SCP-CONTEXT-CHAIN-V2:", genesis_hash, u64(1), item_hash_1, entry_digest_0
+    )
+    se = genesis_hash + u64(1) + item_hash_1 + entry_digest_0 + u32(2)
+    se += signatures(entry_digest_1)
+    off = list(fields)
+    off[3] = jcs(sorted(ceiling + ["media:voice"], key=str.encode))
+    off_digest, _ = baseline(off)
+    assert off_digest != honest_digest
+
+    def hash_form(values: list[bytes], digest: bytes) -> bytes:
+        return (
+            u64(2)
+            + entry_digest_2
+            + u32(len(values))
+            + b"".join(sha256(v) for v in values)
+            + u32(2)
+            + signatures(digest)
+        )
+
+    for label, values, digest in (
+        ("vector_113.evidence", off, off_digest),
+        ("vector_113.honest", fields, honest_digest),
+    ):
+        parts = (genesis_record, c, si, se, hash_form(values, digest), u32(0))
+        evidence = b"\x04" + b"".join(u32(len(x)) + x for x in parts)
+        emit(label + "_len", len(evidence))
+        emit_hex(label + "_hash", sha256(b"SCP-CONTEXT-EVIDENCE-V1:", evidence))
+    emit_hex("vector_113.off_baseline_digest", off_digest)
+    emit_hex("vector_113.start_entry_digest_1", entry_digest_1)
+    emit_hex("vector_113.start_se_sha256", sha256(se))
+
+    # --- Vector 112: the TTL close at position 3, epoch 1, context leaf index 0.
+    expired = ctx_event_bytes(
+        "ContextExpired",
+        context_id,
+        ttl_deadline,
+        len(leaves),
+        mp_array([mp_uint(ttl_deadline)]),
+        hashes[-1],
+    )
+    block_body = mp_array(
+        [mp_none(), mp_array([]), mp_array([mp_bin(expired)]), mp_array([])]
+    )
+    plaintext = u32(len(block_body)) + block_body
+    plaintext += bytes(32768 - len(plaintext))
+    group_id = sha256(
+        b"SCP-MLS-GROUP-ID-V1:",
+        genesis_hash,
+        bytes.fromhex(genesis_params()["context_metadata_key"]),
+    )
+    emit_hex("vector_112.group_id", group_id)
+    epoch, sender_leaf_index = 1, 0
+    block_aad = b"SCPG\x01" + u32(32) + group_id + u64(epoch) + u32(sender_leaf_index)
+    leaf_key = sha256(b"SCP test vector governance leaf key")[:16]
+    nonce = sha256(b"SCP test vector governance leaf nonce")[:12]
+    sealed_block = aes_gcm_encrypt(leaf_key, nonce, plaintext, block_aad)
+    assert len(sealed_block) == 32784
+    block = b"SCPG\x01" + nonce + u32(32784) + sealed_block
+    assert len(block) == 32805
+    mls = (
+        (1).to_bytes(2, "big")
+        + (2).to_bytes(2, "big")
+        + mls_opaque(group_id)
+        + u64(epoch)
+        + b"\x03"
+        + mls_opaque(block)
+        + mls_opaque(fixture_digest("encrypted sender data"))
+        + mls_opaque(sha256(b"SCP test vector private message ciphertext") * 2)
+    )
+    side = bytes(12)
+    item = b"\x03" + u32(len(side)) + side + u32(len(mls)) + mls
+    item_hash_3 = sha256(b"SCP-CONTEXT-ITEM-V1:", b"\x10", item)
+    entry_digest_3 = sha256(
+        b"SCP-CONTEXT-CHAIN-V2:", genesis_hash, u64(3), item_hash_3, entry_digest_2
+    )
+    entry = (
+        genesis_hash
+        + u64(3)
+        + item_hash_3
+        + entry_digest_2
+        + u32(2)
+        + signatures(entry_digest_3)
+    )
+    notice = (
+        u32(len(entry))
+        + entry
+        + u32(len(item))
+        + item
+        + leaf_key
+        + u32(sender_leaf_index)
+        + u32(2)
+        + all_assignments
+    )
+    salt = fixture_digest("close notice seal salt")
+    seal_key = hkdf(join_key, salt, b"SCP-CONTEXT-CLOSE-SEAL-V1", 32)
+    sealed = salt + aes_gcm_encrypt(seal_key, bytes(12), notice, genesis_hash)
+
+    # Check 11's replay: open the seal, parse the item, rebuild the block's
+    # additional data from the clear fields, open the block under the notice's
+    # key, check the zero padding and the canonical body, and find exactly one
+    # ContextExpired leaf. Any other 16-byte key fails the AEAD check.
+    opened = aes_gcm_decrypt(seal_key, bytes(12), sealed[32:], genesis_hash)
+    assert opened == notice
+    entry_len = int.from_bytes(opened[:4], "big")
+    assert opened[4 : 4 + entry_len] == entry
+    rest = opened[4 + entry_len :]
+    item_len = int.from_bytes(rest[:4], "big")
+    read_item = rest[4 : 4 + item_len]
+    read_key = rest[4 + item_len : 20 + item_len]
+    read_index = int.from_bytes(rest[20 + item_len : 24 + item_len], "big")
+    assert read_item[0] == 3 and read_item[1:5] == u32(12)
+    read_mls = read_item[21:]
+    assert read_mls[:4] == b"\x00\x01\x00\x02" and read_mls[4] == 32
+    read_group, read_epoch = read_mls[5:37], int.from_bytes(read_mls[37:45], "big")
+    assert read_mls[45] == 0x03
+    block_len = int.from_bytes(read_mls[46:50], "big") & 0x3FFFFFFF
+    read_block = read_mls[50 : 50 + block_len]
+    rebuilt_aad = (
+        b"SCPG\x01" + u32(32) + read_group + u64(read_epoch) + u32(read_index)
+    )
+    opened_block = aes_gcm_decrypt(read_key, read_block[5:17], read_block[21:], rebuilt_aad)
+    assert opened_block is not None
+    body_len = int.from_bytes(opened_block[:4], "big")
+    assert opened_block[4 + body_len :] == bytes(32764 - body_len)
+    assert opened_block[4 : 4 + body_len] == block_body
+    assert block_body[:2] == b"\x94\xc0" and block_body[-1] == 0x90
+    wrong_key = bytes(b ^ 0x01 for b in leaf_key)
+    assert (
+        aes_gcm_decrypt(wrong_key, read_block[5:17], read_block[21:], rebuilt_aad)
+        is None
+    )
+    emit("vector_112.context_expired_len", len(expired))
+    emit_hex("vector_112.context_expired", expired)
+    emit("vector_112.block_body_len", len(block_body))
+    emit_hex("vector_112.block_aad", block_aad)
+    emit_hex("vector_112.block_sha256", sha256(block))
+    emit("vector_112.mls_len", len(mls))
+    emit("vector_112.item_len", len(item))
+    emit_hex("vector_112.item_hash", item_hash_3)
+    emit_hex("vector_112.entry_digest_3", entry_digest_3)
+    emit_hex("vector_112.entry_sha256", sha256(entry))
+    emit("vector_112.notice_len", len(notice))
+    emit_hex("vector_112.notice_sha256", sha256(notice))
+    emit_hex("vector_112.seal_key", seal_key)
+    emit("vector_112.sealed_len", len(sealed))
+    emit_hex("vector_112.sealed_sha256", sha256(sealed))
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -4221,6 +5127,8 @@ def main() -> int:
     emit_key_positions()
     emit_custody_probe()
     emit_device_attestation()
+    emit_context_leaf_commits()
+    emit_founding_region_and_close()
     print("\n".join(_LINES))
     return 0
 

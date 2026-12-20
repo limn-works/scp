@@ -1,0 +1,2035 @@
+{
+  "project": "Running context (ADR-071)",
+  "description": "Builds ADR-071: a running context is its context's one authority. It runs in a node on a computer, holds its own context leaf, orders every Commit and application message, and executes governance; each member reaches it through a member client in `scp-client` (`05-contexts.md` §5.16). Step 5 of the context operation workstream wrote these stories. Each gate is one code step: 6 deletions, 7 the running context, 8 the member client, 9 node-held keys.",
+  "gates": [
+    {
+      "id": "gate-rctx-6",
+      "name": "Running context step 6: deletions",
+      "priority": "P0",
+      "status": "pending",
+      "stories": [
+        "RCTX-001",
+        "RCTX-002"
+      ]
+    },
+    {
+      "id": "gate-rctx-7",
+      "name": "Running context step 7: the running context",
+      "priority": "P0",
+      "status": "pending",
+      "stories": [
+        "RCTX-003",
+        "RCTX-004",
+        "RCTX-005",
+        "RCTX-006",
+        "RCTX-007",
+        "RCTX-008",
+        "RCTX-009",
+        "RCTX-010",
+        "RCTX-011",
+        "RCTX-012",
+        "RCTX-013",
+        "RCTX-014",
+        "RCTX-015",
+        "RCTX-016",
+        "RCTX-017",
+        "RCTX-018",
+        "RCTX-019",
+        "RCTX-020",
+        "RCTX-021",
+        "RCTX-022",
+        "RCTX-023",
+        "RCTX-024",
+        "RCTX-025",
+        "RCTX-026",
+        "RCTX-027",
+        "RCTX-028",
+        "RCTX-029"
+      ]
+    },
+    {
+      "id": "gate-rctx-8",
+      "name": "Running context step 8: the member client",
+      "priority": "P0",
+      "status": "pending",
+      "stories": [
+        "RCTX-030",
+        "RCTX-031",
+        "RCTX-032",
+        "RCTX-033",
+        "RCTX-034",
+        "RCTX-035",
+        "RCTX-036",
+        "RCTX-037",
+        "RCTX-039",
+        "RCTX-040",
+        "RCTX-041",
+        "RCTX-042",
+        "RCTX-043",
+        "RCTX-044",
+        "RCTX-045"
+      ]
+    },
+    {
+      "id": "gate-rctx-9",
+      "name": "Running context step 9: node-held keys",
+      "priority": "P0",
+      "status": "pending",
+      "stories": [
+        "RCTX-046"
+      ]
+    }
+  ],
+  "stories": [
+    {
+      "id": "RCTX-001",
+      "title": "Delete the context operator binding, the context node address, and `context_key`",
+      "gate": "gate-rctx-6",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/operator_binding.rs",
+        "crates/scp-protocol/src/context/node_address.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-protocol/src/crypto/anchored_key.rs",
+        "crates/scp-runtime-core/src/context/builder.rs",
+        "scripts/gen-test-vectors-p256.py",
+        "crates/scp-runtime/tests/test_vectors.rs"
+      ],
+      "description": "ADR-069's \"Do not build\" list and ADR-071's \"What not to build\" list forbid a `context_key`, a `ContextOperatorBinding` and a `ContextNodeAddress`: a running context holds its own context leaf (`05-contexts.md` §5.16.3), and its operators sign records with host keys (§5.16.5). Spec 25 §25.36 records that the vectors for these types were withdrawn. This story deletes the two types, every separator constant their modules define, `binding_hash`, the `context_key` identifier, their vector generator entries and their tests. `anchored_key.rs` keeps its key-event-log read; only its callers of the deleted types go. Done story SCP-365 built these types and records RCTX-001 in `details.superseded_by`. No bridge exports the types, so no FFI, SDK, pipeline or matrix item applies. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`ContextOperatorBinding`, `ContextNodeAddress`, `binding_hash` and every separator constant that the `operator_binding` and `node_address` modules define have zero occurrences in `crates/`, `bindings/` and `scripts/`.",
+        "`context_key` has zero occurrences as an identifier in `crates/scp-protocol/src/context/` and `crates/scp-runtime-core/src/context/builder.rs`.",
+        "`anchored_key.rs` keeps its key-event-log read, and its tests pass with no node-key caller.",
+        "Every test of the deleted types is deleted in the same change, and `python3.12 scripts/check-test-vectors-p256.py --self-test` and `cargo test -p scp-protocol --features testing` pass.",
+        "CI-feature `cargo clippy` over the touched crates passes."
+      ],
+      "actionItems": [
+        "Delete the `operator_binding` and `node_address` modules, their declarations and their callers.",
+        "Remove `context_key` from `scp-protocol` context code and from the runtime context builder.",
+        "Remove the deleted types' entries from the vector generator and from `crates/scp-runtime/tests/test_vectors.rs`.",
+        "Run the named tests and the CI-feature clippy over the touched crates."
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        },
+        {
+          "file": ".docs/adrs/ADR-069-node-ordered-commits.md",
+          "section": "## What this record decided, and why it no longer holds"
+        },
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/25-test-vectors.md",
+          "section": "## 25.36 Context Operator Vectors — deleted 2026-12-19"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-002",
+      "title": "Delete the TTL-extension consent path and the ceiling and economic-policy timers",
+      "gate": "gate-rctx-6",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-governance/src/handler.rs",
+        "crates/scp-runtime-governance/src/helpers.rs",
+        "crates/scp-runtime-ttl-close/src/handler.rs",
+        "crates/scp-runtime-ttl-close/src/helpers.rs",
+        "crates/scp-runtime-core/src/context/actor/commands.rs",
+        "crates/scp-runtime-core/src/context/actor/class_s.rs",
+        "crates/scp-runtime-core/src/context/state.rs",
+        "crates/scp-runtime-core/src/context/ttl.rs",
+        "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
+        "crates/scp-protocol/src/context/membership.rs",
+        "crates/scp-protocol/src/economy/pricing.rs",
+        "crates/scp-event-log/src/lib.rs",
+        "crates/scp-ffi/common/src/context_event.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "crates/scp-mcp/src/server.rs",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        "scripts/bridge-aliases.json",
+        "scripts/check-sdk-coverage.py",
+        ".docs/standards/sdk-capability-matrix.json",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "ADR-066 decisions 18 and 19 retire the 72-hour ceiling timer of §5.3.2 and the 24-hour economic-policy timer of `19-economic-governance.md` §19.3, and §5.10 retires the TTL-extension consent mode, `reset_ttl_timer` and the `TtlExtensionRejected` leaf: an extension executes only as an `ExtendTtl` Commit carrying every member's approval. SCP-329 held these deletions; they move here unchanged (its criteria 11, 12, 13, 16 and 17), because SCP-329 now builds governance execution in the running context. The deletions reach the actor handler and its `pipeline_wiring.rs` assertion, the `context_reset_ttl_timer` and `apply_pending_ceiling_modification` exports of every bridge, their SDK wrappers, and their capability-matrix rows. A removal from an enforcement file named in the root `AGENTS.md` carries Alec's approval, as each criterion states. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`ExtensionConsentMode`, `consent_mode_for_member_count`, and the consent-mode field of `TtlExtensionProposal` have zero occurrences in `crates/` and `bindings/`, and a TTL extension in a two-member context executes only as an `ExtendTtl` Commit carrying both members' approvals",
+        "`reset_ttl_timer` and the `context_reset_ttl_timer` operation have zero occurrences in `crates/` and `bindings/`, through the runtime command, the actor handler, every FFI bridge export, and every SDK wrapper; no code path appends a `TtlExtended` leaf except the leaf derivation of an `ExtendTtl` Commit, and the removal of the operation's entries from `scripts/bridge-aliases.json` and any other enforcement file carries Alec's approval as AGENTS.md requires",
+        "No code path appends a `TtlExtensionRejected` leaf: `execute_extend_ttl` in `governance_helpers.rs` no longer appends or credits one, an `ExtendTtl` that lacks an approval sends no Commit and leaves the TTL and the event log unchanged, and the tests in `actor/handlers/broadcast.rs` and `supervisor/supervisor.rs` that assert the rejection leaf or the bilateral reset are rewritten to assert its absence",
+        "The 72-hour ceiling timer is deleted (§5.3.2 as ADR-066 decision 18 amends it): `PendingCeilingModification`, `CEILING_CHANGE_NOTIFICATION_PERIOD_SECS`, the `pending_ceiling_modification` governance field and its Class-S accessor, `GovernanceCommand::ApplyPendingCeilingModification` and its actor handler, `governance_helpers::apply_pending_ceiling_modification`, the `ContextEvent::CeilingChangeNotification` variant with its FFI event conversion and its MCP server arm, and the `apply_pending_ceiling_modification` operation have zero occurrences in `crates/` and `bindings/`, through every FFI bridge export and every SDK wrapper; `execute_modify_ceiling` reads no clock and appends no `CeilingModified` leaf, and only a recording Commit carries a `GovernanceProposalRecorded` leaf (criterion on the two Commits below); a test records and then executes a `ModifyCeiling` and finds the new ceiling in effect at every member after the executing Commit merges, with no further call; and the removal of the operation's entries from `scripts/bridge-aliases.json`, `scripts/check-sdk-coverage.py`, and `.docs/standards/sdk-capability-matrix.json` carries Alec's approval as AGENTS.md requires",
+        "The 24-hour economic policy timer is deleted (§19.3 as ADR-066 decision 19 amends it): `ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS`, `PendingEconomicPolicyChange`, the `pending_economic_policy_change` governance field with its export and import snapshot field, its persistence and store defaults, and its Class-S accessor, `GovernanceCommand::ApplyPendingEconomicPolicyChange` and its actor handler and supervisor arm, `governance_helpers::apply_pending_economic_policy_change`, and the `ContextEvent::EconomicPolicyChangeNotification` variant with its FFI event conversion and its MCP server arm have zero occurrences in `crates/` and `bindings/`; `execute_set_economic_policy` reads no clock, holds no pending change, and appends no `EconomicPolicyChanged` or `EconomicPolicyApplied` leaf; the §19.4 formula grace period goes with it (§19.4 as decision 19 amends it): `FormulaChange`, `FormulaChangeStatus`, `FormulaChange::is_effective`, `FormulaChange::effective_at`, and the tests that exercise them in `crates/scp-protocol/src/economy/pricing.rs` have zero occurrences in `crates/` and `bindings/`, and no other code reads a formula proposal time or grace period; and a test records and then executes a `SetEconomicPolicy` and finds the new policy in effect at every member after the executing Commit merges, with no further call"
+      ],
+      "actionItems": [
+        "Delete the consent mode, `reset_ttl_timer`, `context_reset_ttl_timer` and the `TtlExtensionRejected` append, with the actor handler, every bridge export, every SDK wrapper and the matrix row.",
+        "Delete the ceiling timer and the economic-policy timer with their commands, handlers, events, FFI conversions and MCP arms, and the §19.4 formula grace period.",
+        "Remove the deleted operations' `pipeline_wiring.rs` assertions and enforcement-file entries, with Alec's approval.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "## 5.10 Context TTL (Time-to-Live)"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.3.2 Governed Ceiling Change Protocol"
+        },
+        {
+          "file": ".docs/adrs/phase-6.md",
+          "section": "## ADR-066: Governance Leaves Ride the MLS Commit"
+        },
+        {
+          "file": ".docs/specs/19-economic-governance.md",
+          "section": "## 19.3 Economic Policy"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-003",
+      "title": "Parse and accept `ContextParams` in its RFC 8785 wire form",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/params.rs",
+        "crates/scp-protocol/src/jcs.rs"
+      ],
+      "description": "`05-contexts.md` §5.12.3.5 fixes `ContextParams` as a closed set of members whose RFC 8785 form `c` the genesis record hashes (`params_hash` = SHA-256(`c`)). A member accepts `c` only under the §5.12.3.5 \"Acceptance\" checks, run in order: the `MAX_CONTEXT_PARAMS_BYTES` and `MAX_CONTEXT_PARAMS_DEPTH` bounds before any parse, no repeated member name, canonical form, exactly the listed members, each value of its row's form. A member keeps `c` as it received it and never re-encodes a parsed value in its place (\"Readers\"). Context creation rejects what no spec section lets a context hold: a sybil policy (`00-open-questions.md` \"Context sybil policy: wire form, challenge carrier and admission rule\"), every consequence rule (`consequence_rules` is `[]`, §7.3.7), and every `ParentGovernanceConfig` value other than the only ones §5.13.4 accepts. `roles` lists custom roles only. `capability_requirements`, `metadata_visibility` and `projection_policy` are fixed at genesis while their `00-open-questions.md` entry is open. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "A table test shows the parser accepts exactly the members §5.12.3.5 lists and rejects an unlisted member and a repeated member name; `discoverable`, `incomplete_verification_policy`, `consequence_config`, `migration_source` and `sybil_policy` are gone from the struct.",
+        "Input of 65,537 bytes and input nested past depth 8 are rejected before parsing; 65,536 bytes at depth 8 parse.",
+        "`InvitationBundle.context_params` and storage hold `c` as bytes, no path re-encodes a parsed value to recover `c`, and `params_hash` is SHA-256(`c`) (spec 25 Vector 111 fixes one value).",
+        "Creation rejects, one test each: a `ContextSybilPolicy`; any consequence rule; an `on_sever` other than `.preserve_membership`; `can_close_child`, `can_evict_members` or `can_restrict_ceiling` true; a non-empty `requires_approval_for`.",
+        "`roles` holds custom roles only, and a built-in role name in it is rejected.",
+        "No code path changes `capability_requirements`, `metadata_visibility` or `projection_policy` after creation: a test executes every `GovernanceAction` and compares the three fields before and after."
+      ],
+      "actionItems": [
+        "Replace the `ContextParams` codec with the §5.12.3.5 member table and acceptance checks, and remove the five members the table does not list.",
+        "Carry `c` as bytes through the invitation bundle and storage, and hash it for `params_hash`.",
+        "Add the creation rejections and the `roles` rule.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "#### 5.12.3.5 ContextParams Wire Form"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.12.3 SDK Convenience Surface"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "### 7.3.7 Consequence Mechanisms"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.4 Parent Governance Configuration"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-004",
+      "title": "Encode and verify the genesis record and derive the context identifier and MLS group ID",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/genesis.rs",
+        "crates/scp-protocol/src/context/mod.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.6 defines the genesis record that founds a context: the genesis body under `\"SCP-CONTEXT-GENESIS-V2:\"`, its operators with roles, `operator_threshold`, `leaf_operator` and `creator`, and one signature per operator. `context_id` derives from `genesis_hash`. §5.16.4 defines the operator set and its digests, and §5.16.2 \"Start\" derives the MLS group ID from `genesis_hash` and `context_metadata_key`. A standing-pair genesis carries the pair digest and `id_lo`'s consent after the operator signatures. This story builds the pure codec and checks in `scp-protocol`; RCTX-034 builds and signs a record, RCTX-015 starts a running context from one, and RCTX-035 checks one at join. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The genesis body and record encode as §5.16.6 lays out (`\"SCP-CONTEXT-GENESIS-V2:\"`), and a vector fixes `genesis_hash` and `context_id` = `\"ctx-\"` ‖ hex(SHA-256(`\"SCP-CONTEXT-ID-V1:\"` ‖ `genesis_hash`)).",
+        "Strict parsing rejects, one test each: `n` = 0 or 17, unsorted or repeated operators, `operator_threshold` 0 or above `n`, `leaf_operator` or `creator` absent from the operators, a role of 0 or 65 bytes, a role naming neither a built-in role nor a role of `c`, a `creator` whose role is not `admin`, and trailing bytes.",
+        "Every operator signature verifies as log-anchored evidence over `genesis_body`, and a signature by a key that the operator list does not name is rejected.",
+        "`set_digest` (V1) and `operator_set_hash` (`\"SCP-CONTEXT-OPERATOR-SET-V2:\"` over the operator set and assignment digests) match fixed vectors.",
+        "The group ID is SHA-256(`\"SCP-MLS-GROUP-ID-V1:\"` ‖ `genesis_hash` ‖ `context_metadata_key`), and two genesis records that differ only in `context_metadata_key` give different IDs.",
+        "A standing-pair genesis carries `pair_digest` (`\"SCP-STANDING-PAIR-V1:\"`) and `id_lo`'s consent (`\"SCP-STANDING-CONSENT-V1:\"`) after the operator signatures, and a record that fails the standing-pair validity rule is rejected."
+      ],
+      "actionItems": [
+        "Add the genesis body, record and strict parser.",
+        "Add the `context_id`, operator-set digest and MLS group ID derivations.",
+        "Add the standing-pair fields and their validity rule.",
+        "Add the vectors and tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-003"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.6 Genesis Record"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.4 Operators and Operator Set"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-005",
+      "title": "Carry `match_hash` in `CreateChildContext` and `child_params` in its proposal record",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/governance/action.rs",
+        "crates/scp-protocol/src/context/governance/proposal.rs",
+        "crates/scp-runtime-governance/src/handler.rs",
+        "crates/scp-runtime-governance/src/helpers.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.9.1 gives a `CreateChildContext` proposal record a seventh item, `child_params`, and §5.13.3 has the action carry only `match_hash` = SHA-256(`\"SCP-CHILD-MATCH-V1:\"` ‖ `child_params`), so the executing Commit carries the action once and no Commit carries `child_params`. A receiver rejects a `CreateChildContext` proposal without item 7 or with a mismatched hash. The proposal record bound for 16 operators, 64-byte roles and a 65,536-byte `c_child` is 67,453 bytes (§5.9.1). The parent's running context checks the child ceiling against `c_child` before it executes. Done story SCP-269 in `governance-integration.json` built the action with its earlier fields and records RCTX-005 in `details.superseded_by`. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`CreateChildContext` holds `match_hash` only.",
+        "The proposal record's seventh item `child_params` encodes as the §5.9.1 `child_params` grammar, and `match_hash` = SHA-256(`\"SCP-CHILD-MATCH-V1:\"` ‖ `child_params`).",
+        "The receive path rejects a `CreateChildContext` proposal without item 7, and one whose recomputed `match_hash` differs from the action's.",
+        "A record with 16 operators and a 65,536-byte `c_child` encodes in at most 67,453 bytes.",
+        "`ChildCreationProposal` carries `match_hash` and no `child_params`.",
+        "The parent's running context checks the child ceiling against `c_child` before it executes, through the governance domain handler, and `pipeline_wiring.rs` asserts that step."
+      ],
+      "actionItems": [
+        "Replace the action's child parameters with `match_hash`, and add item 7 to the proposal record codec.",
+        "Add the receive-path checks and the size bound test.",
+        "Check the child ceiling against `c_child` in the governance domain before execution, and add the `pipeline_wiring.rs` assertion."
+      ],
+      "blockedBy": [
+        "SCP-331"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.9.1 Governance Proposal and Vote Messages"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.3 Creation"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-006",
+      "title": "Encode, order and void host assignments",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/host_assignment.rs",
+        "crates/scp-protocol/src/context/mod.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.5 \"Host assignment\": each operator names, under its `#active` key, the host key and host wrapping key its running context uses. An assignment counts only when its `#active` signer is `Current` at acceptance. Assignments order by the signing key state's key-event-log position and then by `assign_seq`, and an assignment signed under a superseded key state is void, so a recovery outranks every assignment signed before it. An assignment names only a key that the operator's key-event log lists in a host role, which SCP-382 adds. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The encoding and `assignment_digest` under `\"SCP-CONTEXT-HOST-ASSIGN-V1:\"` match a vector.",
+        "An assignment is accepted only when its `#active` signer is `Current` at acceptance.",
+        "Assignments order by the signing key state's key-event-log position, then by `assign_seq`.",
+        "An assignment under a superseded key state is void, so a pre-recovery assignment with `assign_seq` = `u64::MAX` loses to a post-recovery assignment.",
+        "An assignment naming a host key that is not in a host role is rejected.",
+        "`cargo test -p scp-protocol --features testing` passes."
+      ],
+      "actionItems": [
+        "Add the host assignment codec, digest, ordering and void rule.",
+        "Add the vectors and tests the criteria name."
+      ],
+      "blockedBy": [
+        "SCP-382"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-007",
+      "title": "Encode and read the submission header and its kinds",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/submission.rs",
+        "crates/scp-protocol/src/context/mod.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.5 \"Submission\": every submission's `authenticated_data` begins with the 99-byte header `ad` under `\"SCP-SUBMIT-AD-V1:\"`, so a running context reads `kind` and `class` before it decrypts. Kinds 0x01 to 0x05, 0x10 and 0x11 each pair with one content type. A Commit's `side` is `welcome ‖ reseat_request ‖ rejoin_proofs`. A member Commit's `authenticated_data` is `ad` followed by its governance leaf block (32,904 bytes); a context-leaf Commit carries the block alone (32,805 bytes). A broadcast subscriber submits in its own envelope. SCP-328 places the block in the Commit; this story is the header codec. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`ad` is 99 bytes under `\"SCP-SUBMIT-AD-V1:\"`, and a vector fixes it.",
+        "Kinds 0x01, 0x02, 0x03, 0x04, 0x05, 0x10 and 0x11 decode, every other kind is rejected, and each kind pairs with its content type.",
+        "`side` = `welcome ‖ reseat_request ‖ rejoin_proofs`, its bound holds, and any other form is refused with reason 11.",
+        "A member Commit's `authenticated_data` is `ad ‖ block` (32,904 bytes) and a context-leaf Commit's is the block alone (32,805 bytes), and a reader rejects any other length.",
+        "The kind-0x04 header comparison and the `side_hash` comparison reject a mismatch.",
+        "The subscriber envelope (`\"SCP-SUBSCRIBER-SUBMIT-V1:\"`) round-trips."
+      ],
+      "actionItems": [
+        "Add the submission header codec, kinds, `side` and subscriber envelope.",
+        "Add the vectors and tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-004"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-008",
+      "title": "Encode chain entries and record signatures, built only by a host signer",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/chain.rs",
+        "crates/scp-protocol/src/context/mod.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.5 \"Chain entry\" and \"Record signature\": a running context's chain entry commits each position's item under `\"SCP-CONTEXT-CHAIN-V2:\"` and `\"SCP-CONTEXT-ITEM-V1:\"`, and each operator signs it with a 161-byte `record_sig` under `\"SCP-CONTEXT-RECORD-SIG-V1:\"`, made with a host key. Only a host signer builds a chain entry: `OperatorRecordSigner` is constructible only from a host key that a current assignment names and that is `Current` in a host role, and a verifier counts a signature only under a host key `Current` at its `key_state_head`. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The entry preimage `\"SCP-CONTEXT-CHAIN-V2:\"` and the item hash `\"SCP-CONTEXT-ITEM-V1:\"` match vectors.",
+        "`record_sig` is 161 bytes under `\"SCP-CONTEXT-RECORD-SIG-V1:\"`.",
+        "`OperatorRecordSigner` is constructible only from a host key that a current assignment names and that is `Current` in a host role, and a compile-fail test shows a chain entry has no signature constructor outside it.",
+        "The signer refuses a key that no assignment names and goes stale after a key-state update (tests `operator_record_signer_rejects_key_not_assigned` and `signer_stale_after_key_state_update`).",
+        "A verifier counts a signature only under a host key `Current` at its `key_state_head`."
+      ],
+      "actionItems": [
+        "Add the chain entry, item hash and record signature codecs.",
+        "Add `OperatorRecordSigner` and the verifier rule.",
+        "Add the vectors and tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-006"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-009",
+      "title": "Encode receipts, refusals and address records",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/mod.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.5 \"Receipt and refusal\" and \"Address record\": a running context answers each submission with a receipt (`\"SCP-CONTEXT-RECEIPT-V2:\"`) or a refusal (`\"SCP-CONTEXT-REFUSAL-V2:\"`) carrying a reason code, and publishes address records (`\"SCP-CONTEXT-ADDRESS-V3:\"`) that name its `NodeAddress` with an optional `bridge`. A reader selects among address records as §5.16.5 states, and rejects one without a valid host-assignment signature chain. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The receipt (`\"SCP-CONTEXT-RECEIPT-V2:\"`) and the refusal (`\"SCP-CONTEXT-REFUSAL-V2:\"`) match vectors.",
+        "Reason codes 1, 2 and 4 to 14 decode, and every other value is rejected.",
+        "The address record `\"SCP-CONTEXT-ADDRESS-V3:\"` encodes a `NodeAddress` with an optional `bridge`.",
+        "A reader selects among address records as §5.16.5 states.",
+        "An address record without a valid host-assignment signature chain is rejected."
+      ],
+      "actionItems": [
+        "Add the receipt, refusal, reason-code and address-record codecs and the selection rule.",
+        "Add the vectors and tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-008"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-010",
+      "title": "Encode context records, the baseline and the join bundle",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/mod.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.5 defines the kind-0x11 context records (0x01 start, 0x02 host-change, 0x03 move, 0x04 baseline, 0x05 saga phase), §5.16.6 \"Join bundle\" the baseline and the bundle a running context delivers to a joiner, and §5.12.3.1 the `InvitationBundle`, which carries the Welcome only in the Add item's `side`, so `welcome_message` goes. `StructuralMetadata` carries the operator set a member reads before it joins. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Kind-0x11 records 0x01 start, 0x02 host-change, 0x03 move (`\"SCP-CONTEXT-MOVE-RECORD-V1:\"`), 0x04 baseline and 0x05 saga phase (`\"SCP-SAGA-PHASE-V1:\"`) round-trip and match vectors.",
+        "The baseline holds nine fields in order, and `baseline_digest` (`\"SCP-CONTEXT-BASELINE-V2:\"`) matches a vector.",
+        "`governance_state` has nine members, and its hash matches a vector.",
+        "The join bundle encodes in §5.16.6 order, with founding confirmations sorted by operator.",
+        "`InvitationBundle` has no `welcome_message`.",
+        "`StructuralMetadata` carries the genesis operator set, `operator_threshold`, `leaf_operator` and the current operator set."
+      ],
+      "actionItems": [
+        "Add the context record, baseline and join bundle codecs.",
+        "Remove `welcome_message` and add the operator fields to `StructuralMetadata`.",
+        "Add the vectors and tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-009"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.6 Genesis Record"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "#### 5.12.3.1 InvitationBundle Wire Format"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-011",
+      "title": "Verify acceptance, head re-attestation and misconduct proofs",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/mod.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.5 \"Acceptance\", \"Head re-attestation\" and \"Attribution\", and `09-security-model.md` §9.9.3: a chain entry is accepted live or log-anchored under the §5.16.5 rules; a head is re-attested under `\"SCP-CONTEXT-HEAD-REATTEST-V1:\"`; an equivocation proof (two entries for one position, each with `operator_threshold` signers) and a drop proof (a receipt plus a different entry) verify from their bytes and the signers' key-event logs and name each operator that signed both. Founding evidence in hash form is verified by recomputing `baseline_digest`. The founding-evidence tag 0x04 vector waits on the `ContextParams` form (plan section 2.3); this story covers the form. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Live acceptance and log-anchored acceptance accept and reject as §5.16.5 states, one test per rule.",
+        "Head re-attestation (`\"SCP-CONTEXT-HEAD-REATTEST-V1:\"`) verifies.",
+        "An equivocation proof (two entries for one position, each with `operator_threshold` signers) and a drop proof (a receipt plus a different entry) verify from their bytes and the signers' key-event logs, and name each operator that signed both.",
+        "A proof with fewer than `operator_threshold` signatures on any record is rejected.",
+        "For founding evidence in hash form, the verifier recomputes `baseline_digest` from `bh` and checks each `v` field.",
+        "A proof still verifies after a later compromise mark of a signer."
+      ],
+      "actionItems": [
+        "Add the acceptance rules, head re-attestation and proof verifiers.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-010"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.3 Equivocation Detection — Context Chain Proofs"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-012",
+      "title": "Write and check the running-context fields of the `0xFF02` extension",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/group_context_extension.rs",
+        "crates/scp-mls/src/context_extension.rs"
+      ],
+      "description": "`05-contexts.md` §5.13.3 adds to the `0xFF02` extension the fields a running context owns: `genesis_hash`, `context_leaf_index`, `context_leaf_key`, `join_key_hash`, `operator_set_hash` in its V2 form over the assignments in force, `governance_epoch`, `governance_actor` and `context_update_run`, every 32-byte member as lowercase hex. Rule 11 derives each field after a Commit's leaves, and a member Commit that changes a field rule 11 does not derive is rejected. SCP-338 builds the extension's TTL and promotion-policy fields, which this story extends. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The extension carries `genesis_hash`, `context_leaf_index`, `context_leaf_key`, `join_key_hash`, `operator_set_hash`, `governance_epoch`, `governance_actor` and `context_update_run`, every 32-byte member as lowercase hex, and the bytes match spec 25 Vector 111.",
+        "Rule 11 derives each field after a Commit's leaves, one test per Commit kind.",
+        "A member Commit that changes a field that rule 11 does not derive is rejected.",
+        "`governance_epoch` and `context_update_run` advance as §5.13.3 states.",
+        "`operator_set_hash` takes the V2 form over the assignments in force."
+      ],
+      "actionItems": [
+        "Add the running-context fields and their hex form to the extension codec.",
+        "Add the rule 11 derivation and the member-Commit check.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-004",
+        "SCP-338"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.3 Creation"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-013",
+      "title": "Post and read records larger than one blob",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/mod.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"Records larger than one blob\": a record `R` that fits one blob is posted as `0x00 ‖ R`; a larger one as a `0x01` first blob holding a manifest (`\"SCP-RECORD-MANIFEST-V1:\"`) and sealed chunks (`\"SCP-RECORD-CHUNK-V1:\"`). A reader checks the form and the bounds before it fetches any chunk, runs the record kind's check on the head before fetching, hashes each sealed blob against the manifest before opening it, and fails unless the reassembled record equals `R`. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`0x00 ‖ R` and the `0x01` first blob with manifest (`\"SCP-RECORD-MANIFEST-V1:\"`) and chunks (`\"SCP-RECORD-CHUNK-V1:\"`) round-trip.",
+        "The reader checks the form and the bounds `MAX_RECORD_HEAD_BYTES`, `MAX_EVIDENCE_CHUNKS`, `MAX_BUNDLE_CHUNKS` and `MAX_RECORD_CHUNK_BYTES` before it fetches any chunk.",
+        "The reader runs the kind's check on `A`, and a bundle's consent check, before it fetches.",
+        "Each sealed blob is hashed against the manifest before it is opened.",
+        "`A` equals `R` after reassembly, or the read fails."
+      ],
+      "actionItems": [
+        "Add the chunked record carrier and its reader.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-014",
+      "title": "Encode the join-time key grant, seals, head route, head records, founding confirmations and close notices",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/mod.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"Join-time key\", \"Heads\", \"Founding confirmation\" and \"Close notice\": the join-time key, its hash and grant (`\"SCP-CONTEXT-JOIN-KEY-GRANT-V1:\"`), the seal labels HEAD, RESUBMIT, EVIDENCE, FOUNDING and CLOSE, each seal with a fresh 32-byte salt, `head_route` (`\"SCP-CONTEXT-HEADS-V1:\"`), head records (`\"SCP-CONTEXT-HEAD-V1:\"`), founding confirmations (`\"SCP-CONTEXT-FOUNDING-OK-V1:\"`), and close notices. This story is the pure codec that RCTX-036 and RCTX-037 use. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`join_key_hash`, the grant (`\"SCP-CONTEXT-JOIN-KEY-GRANT-V1:\"`) and each seal label (HEAD, RESUBMIT, EVIDENCE, FOUNDING, CLOSE) match vectors, and each seal uses a fresh 32-byte salt.",
+        "`head_route` (`\"SCP-CONTEXT-HEADS-V1:\"`) matches a vector.",
+        "A head record (`\"SCP-CONTEXT-HEAD-V1:\"`) round-trips.",
+        "A founding confirmation (`\"SCP-CONTEXT-FOUNDING-OK-V1:\"`) verifies as log-anchored evidence.",
+        "A close notice decodes and exposes its entry, item, assignment and key.",
+        "`resubmission_seal_salt_unique` passes."
+      ],
+      "actionItems": [
+        "Add the join-time key, grant, seal, head route, head record, founding confirmation and close notice codecs.",
+        "Add the vectors and tests the criteria name."
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-015",
+      "title": "Start, resume and stop a running context in a node's context host",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-node/src/host/mod.rs",
+        "crates/scp-node/src/host/start.rs",
+        "crates/scp-runtime-lifecycle/src/handler.rs",
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        ".docs/standards/sdk-capability-matrix.json",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.1 and §5.16.2 \"Start\": a running context runs in a node on a computer and starts in one of three modes, `Found`, `Resume` and `Import`. Before it accepts submissions it checks that every genesis signature verifies, that its leaf operator's key-event log, as it resolves it from at least three nodes, lists its leaf host key `Current` in a host role, and that each operator's host assignment verifies and names a host key its host custody holds. After start it publishes an address record and accepts connections. A host key that stops being `Current` or assigned stops submissions. The host operation dispatches inside `scp-node` into the lifecycle domain. Until SCP-382 lands, `context_start` returns a typed error naming the missing host role (honest absence). The host surface ships only on computer SDKs (RCTX-045). Done story SCP-019 built member-side creation and records RCTX-015 in `details.superseded_by`. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`Found`, `Resume` and `Import` modes exist, and a `Found` start on a fresh store founds the group (RCTX-017).",
+        "Start refuses with a typed error, one test each: a genesis signature that fails; a leaf host key that is not `Current` in a host role in the leaf operator's log as resolved from at least three nodes; an assignment that fails or names a key the host custody lacks (`start_refuses_host_key_not_current`, `start_refuses_unassigned_host_key`).",
+        "After start, the running context publishes an address record and accepts connections.",
+        "A host key that stops being `Current` or assigned stops submissions with a typed error to the host.",
+        "`scp_node::host::start_context` reaches the lifecycle domain helper, and `pipeline_wiring.rs` asserts that step.",
+        "`context_start`, `context_stop` and `host_key_generate` are exported on PyO3, napi and UniFFI (macOS), wrapped in Python, TypeScript-on-Node, Swift macOS and Kotlin JVM, and listed as three host rows in the capability matrix."
+      ],
+      "actionItems": [
+        "Add `scp_node::host::start_context` with the three start modes and the start checks.",
+        "Publish the address record after start and stop submissions on host-key loss.",
+        "Export the three host operations, wrap them, add the matrix rows and the `pipeline_wiring.rs` assertion.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-004",
+        "RCTX-006",
+        "RCTX-008",
+        "SCP-382"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.1 Where a Context Runs"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-016",
+      "title": "Seal a running context's state at rest and replace its storage key",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-core/src/context/store.rs",
+        "crates/scp-sqlite-pools"
+      ],
+      "description": "`05-contexts.md` §5.16.2 items 8 and 9: a running context seals every stored object under a key derived from a random 32-byte storage key, which it wraps with HPKE Auth to its leaf operator's host wrapping key, so a node stores no plaintext. On an operator change, a host-key rotation, a retirement or compromise mark, and a move it draws a new storage key, re-seals, then deletes old wraps and old ciphertext. Done story SCP-PERSIST-022 in `persistence.json` wired the earlier persistence and records RCTX-016 in `details.superseded_by`. This story is internal to `context_start` (RCTX-015), so no FFI, SDK, pipeline or matrix item applies. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`storage_key_wrap` is HPKE Auth with sender and recipient the leaf operator's host wrapping key and `info` `\"SCP-CONTEXT-STATE-WRAP-V1:\"` ‖ `genesis_hash` ‖ BE64(`state_key_seq`), and open refuses Base mode and any other `pk_s`.",
+        "`object_key` = HKDF-Expand(storage_key, `\"SCP-CONTEXT-STORE-V1:\"` ‖ kind ‖ id, 32), under AES-256-GCM with a random nonce and the §5.16.2 `aad`.",
+        "Node storage holds no plaintext (`node_sees_only_ciphertext` scans the store).",
+        "An operator change, a host-key rotation, a retirement or compromise mark, and a move each draw a new key, re-seal, then delete old wraps and ciphertext (`state_key_rotates_on_host_key_rotation`, `former_wrap_key_opens_no_later_epoch`).",
+        "A crash between re-seal and delete resumes at the highest `state_key_seq`.",
+        "A new leaf is never written under an old storage key."
+      ],
+      "actionItems": [
+        "Add the sealed store, the storage key wrap and the object keys.",
+        "Add storage-key replacement with crash recovery.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-015"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-017",
+      "title": "Found the group with the context leaf and append the founding region",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-lifecycle/src/handler.rs",
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs",
+        "crates/scp-runtime/tests/test_vectors.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.3 and §5.16.6 \"Founding region\": a `Found` start creates the MLS group under the derived group ID with the context leaf at index 0, attested under `\"#host\"`, and appends genesis, start record and founding Commit at positions 0, 1 and 2. The founding Commit Adds one leaf per genesis operator in ascending order and carries `MemberJoined` with the genesis roles; leaves 0 to F−1 carry `\"#ctx\"` author fields. The epoch-1 `0xFF02` extension takes the §5.16.6 value, and the join-time key is drawn and its hash committed. `09-security-model.md` §9.7.1 states the context-leaf attestation and spec 25 §25.37 the founding vectors, which this story generates from Rust. The founding step is internal to `context_start`, so no FFI, SDK or matrix item applies. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The group ID is the derived one, and the context leaf is at index 0 with a `0xFF03` attestation naming `signing_key_id` `\"#host\"` and its `init_key` field carrying `leaf_encryption_key`.",
+        "Positions 0, 1 and 2 hold the genesis record, the start record and the founding Commit, and leaves 0 to F−1 carry `\"#ctx\"`, a zero `key_state_head`, a zero signature and `created_at_secs`.",
+        "The founding Commit Adds one leaf per genesis operator in ascending order and carries `MemberJoined` with the genesis roles.",
+        "The epoch-1 extension equals the §5.16.6 value, and the join-time key is drawn and its hash committed.",
+        "Rust generates the MLS messages, Welcome and GroupInfo for spec 25 Vectors 111 and 112, the founding item at position 2 replaces Vector 103's fixture, and a TTL-close notice vector comes from a real context-leaf Commit.",
+        "`pipeline_wiring.rs` asserts that the lifecycle domain's `found` step runs on a `Found` start."
+      ],
+      "actionItems": [
+        "Add the lifecycle domain's `found` step: group creation, context leaf, founding region and founding Commit.",
+        "Generate the spec 25 vectors from Rust.",
+        "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-012",
+        "RCTX-014",
+        "RCTX-015"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.3 Context Leaf"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.6 Genesis Record"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.1 MLS-to-SCP Concept Mapping"
+        },
+        {
+          "file": ".docs/specs/25-test-vectors.md",
+          "section": "## 25.37 Commits a Context Leaf Authors (`05-contexts.md` §5.12.3.5, §5.13.3, §5.16.4 to §5.16.7; `07-trust-validation-and-capabilities.md` §7.3.1.1; `09-security-model.md` §9.5.2, §9.9.3)"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-018",
+      "title": "Move a running context to a new computer",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-lifecycle/src/handler.rs",
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        ".docs/standards/sdk-capability-matrix.json",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.2 \"Move\": on its old computer a running context stops accepting submissions, appends a move record that lists every operator's new host assignment, refuses later submissions with reason 9, and seals its full state as a move export under HPKE Auth. On the new computer it starts in `Import` mode, checks the export, rebuilds per item 10, draws a new storage key and replaces the context leaf before it accepts submissions. The old host deletes its state when shown a later entry signed by the new host. The host operations are named `context_move_export` and `context_move_import`, so no name is shared with the member operations `context_export` and `context_import` that stay until a later spec change (plan section 10, O9 option (a)). Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The old host stops accepting, appends the move record, and refuses later submissions with reason 9.",
+        "`move_export` is HPKE Auth under `\"SCP-CONTEXT-MOVE-V1:\"` with the §5.16.2 `aad`.",
+        "`Import` checks the sender wrapping key, every imported entry's `operator_threshold` signatures, the genesis signatures, that the last entry is the move record, and that the assignments name held keys (`move_import_rejects_base_mode_forgery`, `move_import_verifies_chain_from_genesis`).",
+        "The import rebuilds per §5.16.2 item 10, draws a new storage key and replaces the context leaf before it accepts submissions.",
+        "The old host deletes its state when shown a later entry signed by the new host, and `old_host_address_record_loses_after_move` passes.",
+        "`context_move_export` and `context_move_import` reach the lifecycle domain, `pipeline_wiring.rs` asserts both steps, and each is exported on the computer bridges, wrapped in the computer SDKs and listed in the capability matrix."
+      ],
+      "actionItems": [
+        "Add the move record, the move export and the `Import` checks in the lifecycle domain.",
+        "Add old-host deletion.",
+        "Export `context_move_export` and `context_move_import`, wrap them, add the matrix rows and the `pipeline_wiring.rs` assertions.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-016",
+        "RCTX-010"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-019",
+      "title": "Record a host change and replace the context leaf",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-lifecycle/src/handler.rs",
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.3 \"Replacement\" and §5.13.3 \"Context update run\": a host-change record carries a newer assignment, and the first Commit after a host-change or move record is the context leaf's Replacement; the running context refuses member Commits for that epoch with reason 1, and every member rejects any other Commit there. `context_update_run` follows §5.16.3's bound, and the storage key is replaced before the leaf in one step. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "A host-change record carries a newer assignment.",
+        "The first Commit after a host-change or move record is the context leaf's Replacement, and member Commits for that epoch are refused with reason 1.",
+        "Every member rejects any other Commit at that position.",
+        "`context_update_run` follows §5.16.3's bound.",
+        "The storage key is replaced before the leaf, in one step.",
+        "`pipeline_wiring.rs` asserts that the lifecycle domain's host-change step reaches the Replacement."
+      ],
+      "actionItems": [
+        "Add the host-change record and the Replacement in the lifecycle domain.",
+        "Add the member check and the `pipeline_wiring.rs` assertion.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-017"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.3 Context Leaf"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.3 Creation"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-020",
+      "title": "Accept context links at the running context",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-node/src/host/link.rs",
+        "crates/scp-runtime-core/src/context/actor/mod.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"Context link\": a node routes by the cleartext `route_id` and carries ciphertext; the running context runs the Hello, Accept and Prove handshake for modes 0x01 member, 0x02 re-seat, 0x03 subscriber and 0x04 peer, derives link keys under HKDF `\"SCP-CONTEXT-LINK-V1\"`, and decodes frames 0x01 to 0x06 and 0x0A to 0x0D. A re-seat link accepts only a re-seat request. A link closes on host-key rotation or move. Link dispatch goes into the actor; the link is internal to `context_start`, so no FFI, SDK or matrix item applies. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The node routes by cleartext `route_id` and carries ciphertext.",
+        "Hello, Accept and Prove follow §5.16.7 for modes 0x01 member, 0x02 re-seat, 0x03 subscriber and 0x04 peer, with labels `\"SCP-CONTEXT-CONN-V1:\"`, `\"SCP-CONTEXT-CONN-RESEAT-V1:\"`, `\"SCP-CONTEXT-CONN-SUBSCRIBER-V1:\"` and `\"SCP-CONTEXT-CONN-PEER-V1:\"` and HKDF `\"SCP-CONTEXT-LINK-V1\"`.",
+        "`handshake_rejects_wrong_host_key` and `handshake_rejects_superseded_assignment` pass.",
+        "A re-seat link accepts only a re-seat request (`reseat_link_accepts_only_reseat`).",
+        "Frames 0x01 to 0x06 and 0x0A to 0x0D decode, and any other frame closes the link.",
+        "A link closes on host-key rotation or move, and `pipeline_wiring.rs` asserts that link dispatch reaches the actor."
+      ],
+      "actionItems": [
+        "Add the context side of the link handshake and frames in the context host.",
+        "Dispatch link frames into the actor and add the `pipeline_wiring.rs` assertion.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-015"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-021",
+      "title": "Append one Commit per epoch by class",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-core/src/context/actor/order.rs",
+        "crates/scp-runtime-core/src/context/actor/mod.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.2 items 1 and 10 and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Commit order\": a running context appends exactly one Commit per MLS epoch, picked by class first (a Remove before a re-join before an arrival) and by arrival within a class. It refuses a submission whose class differs from its proposals' class with reason 11, a second Commit for an appended epoch, and a member Commit that removes the context leaf or changes context-owned `0xFF02` fields. It persists each entry before it signs, signs each position once, and on `Resume` and `Import` rebuilds from members' verified chain copies before signing. What ships without the held entry `00-open-questions.md` \"Running-context append timing and class order\": the running context appends at its next dispatch turn over the submissions its mailbox holds, and no code waits on purpose, so class order acts only among submissions already queued at that turn. No criterion asserts a wait, a window or a delay. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "When two or more submissions for one epoch are unappended at the moment the running context appends, it appends a Remove before a re-join before an arrival, then by arrival (§5.16.2 item 1); the test queues the submissions in the actor's mailbox before one dispatch turn.",
+        "A submitted class that differs from the proposals' class is refused with reason 11 (`arrival_labelled_remove_refused_malformed`).",
+        "A second Commit for an appended epoch is refused (`second_commit_in_epoch_refused`).",
+        "A member Commit that removes the context leaf or changes context-owned `0xFF02` fields is refused.",
+        "The running context persists each entry before signing, and signs no position at or below a member head it read without matching entries.",
+        "On `Resume` and `Import` it rebuilds from members' verified chain copies before signing, and `pipeline_wiring.rs` asserts the actor's ordering step."
+      ],
+      "actionItems": [
+        "Add the actor's ordering step: class order over queued submissions, one Commit per epoch, the refusals.",
+        "Persist before signing and rebuild on `Resume` and `Import`.",
+        "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-020",
+        "RCTX-007"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "##### Commit order"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-022",
+      "title": "Admit members and deliver join bundles",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-lifecycle/src/handler.rs",
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-runtime-messaging/src/handler.rs",
+        "crates/scp-runtime-messaging/src/helpers.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.2 item 3: a running context finalizes an Add only when governance and admission policy admit the joiner (`07-trust-validation-and-capabilities.md` §7.3.2.1), its KeyPackage passes `09-security-model.md` §9.7.1 checks with no consumed reference, and the joiner holds at most `MAX_LEAVES_PER_IDENTITY` leaves after the Add. Founding Adds pass those checks and the leaf cap, and no admission policy applies to them. After finalizing, it delivers the join bundle with the Welcome from the Add's `side`, and refuses every submission from a sender it has not admitted. The joiner's access key is generated at the Add (09 §9.17.2 item 1). The plan places the dispatch in the lifecycle or messaging domain; the files name both. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "An Add is finalized only when governance and admission admit the joiner, its KeyPackage passes the 09 §9.7.1 checks with no consumed reference, and the joiner holds at most `MAX_LEAVES_PER_IDENTITY` leaves.",
+        "Founding Adds skip admission policy.",
+        "After finalizing, the running context delivers the join bundle with one Welcome from the Add's `side`.",
+        "A submission from an unadmitted sender is refused.",
+        "The joiner's access key is generated at the Add (09 §9.17.2 item 1).",
+        "`pipeline_wiring.rs` asserts that the admission step reaches join-bundle delivery."
+      ],
+      "actionItems": [
+        "Add Add finalization with the admission, KeyPackage and leaf-cap checks.",
+        "Deliver the join bundle and generate the access key at the Add.",
+        "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-021",
+        "RCTX-010"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.2.1 Participation Admission Requirements"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.17.2 Access Key Lifecycle"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-023",
+      "title": "Order application messages and keep segment epochs",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-messaging/src/handler.rs",
+        "crates/scp-runtime-messaging/src/helpers.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.2 items 2 and 11: a running context appends application messages in arrival order. A segment is a run of chain positions that starts at position 0 or at a Commit carrying a Remove proposal; `ContextParams.epoch_retention` counts epochs that Commits other than context-leaf Updates create. The running context accepts messages under retained epochs of the current segment, refuses earlier-segment or out-of-count epochs with reason 1, and deletes a segment's epoch secrets at its next Remove. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Application messages append in arrival order.",
+        "A segment starts at position 0 or at a Remove Commit.",
+        "The running context accepts messages under retained epochs of the current segment and refuses earlier-segment or out-of-count epochs with reason 1 (`message_before_segment_refused`).",
+        "Context-leaf Updates start no segment and void no resubmission (`resubmission_survives_context_update`).",
+        "The epoch secrets of a segment are deleted at its next Remove.",
+        "`pipeline_wiring.rs` asserts the messaging domain's append step."
+      ],
+      "actionItems": [
+        "Add arrival-order append and segment tracking in the messaging domain.",
+        "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-021"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-024",
+      "title": "Author the TTL-close Commit",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-ttl-close/src/handler.rs",
+        "crates/scp-runtime-ttl-close/src/helpers.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.10 \"A running context's schedule\": \"Once its own clock reads `ttl_deadline`, it appends its TTL-close Commit as its next Commit, or, when a host-change or move record lies after its last Commit, as the Commit after the Replacement that §5.16.3 'Replacement' requires first.\" Its context leaf authors that Commit, which changes no membership and carries one `ContextExpired` leaf (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6, \"With a TTL close\"). The 300 seconds before `ttl_deadline` is only where extensions stop: past `ttl_deadline` minus 300 s it executes no `ExtendTtl` or `PromoteContext`, sends no saga Prepare, and answers each Prepare with Abort. After the close it refuses every submission but the items \"After a close\" admits with reason 14. Members apply \"Past the deadline\" and \"After a closing Commit\". Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Once the running context's own clock reads `ttl_deadline`, its context leaf authors the TTL-close Commit as its next Commit, with one `ContextExpired [ttl_deadline]` leaf whose `timestamp` is `ttl_deadline`, no other leaf, and no membership change; when a host-change or move record lies after its last Commit, the TTL-close Commit is the Commit after the Replacement §5.16.3 requires first (`ttl_close_executes_at_expiry`).",
+        "Once its own clock passes `ttl_deadline` minus 300 seconds, the running context executes no `ExtendTtl` or `PromoteContext`, sends no saga Prepare, and answers each Prepare with Abort, and it authors no TTL-close Commit before its clock reads `ttl_deadline`.",
+        "After the close at position c, it appends only the phase records and the Summary-scope application messages \"After a close\" admits, and refuses every other submission with reason 14.",
+        "A member's client whose clock lies more than 300 seconds past the `ttl_deadline` of its verified state and that sees no close applies \"Past the deadline\": it submits nothing, applies its memory scope when it holds no unexpired `ExtendTtl` or `PromoteContext` approval, and otherwise raises `TtlCloseWithheld`.",
+        "A member that merges a TTL close while its own clock reads earlier than `ttl_deadline` minus 300 seconds raises `EarlyTtlClose` and keeps its keys until then.",
+        "The 96-member cap of a TTL context holds, and `pipeline_wiring.rs` asserts the ttl-close domain's close step."
+      ],
+      "actionItems": [
+        "Author the TTL-close Commit in the ttl-close domain at `ttl_deadline`, after any required Replacement.",
+        "Stop extensions and saga Prepares at `ttl_deadline` minus 300 seconds.",
+        "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-021",
+        "RCTX-017"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "## 5.10 Context TTL (Time-to-Live)"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.3 Context Leaf"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-025",
+      "title": "Open the sender-key layer at the running context",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-messaging/src/handler.rs",
+        "crates/scp-runtime-messaging/src/helpers.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.2 item 7: a running context decrypts each application message's MLS layer and opens its sender-key layer with sender keys that members seal to its context leaf (§5.16.7 \"Sender keys\", RCTX-033). A context leaf is no identity a member can block, and a running context answers no sender-key request. After a Replacement it opens with keys resealed to the new leaf. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The running context decrypts the MLS layer and opens the sender-key layer with keys sealed to its context leaf.",
+        "It answers no `SenderKeyRequest`.",
+        "A context leaf is not a blockable identity.",
+        "After a Replacement it opens with keys resealed to the new leaf.",
+        "`pipeline_wiring.rs` asserts the messaging domain's open step."
+      ],
+      "actionItems": [
+        "Open the sender-key layer in the messaging domain with keys sealed to the context leaf.",
+        "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-021"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-026",
+      "title": "Take sealed block lists",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-messaging/src/handler.rs",
+        "crates/scp-runtime-messaging/src/helpers.rs",
+        "crates/scp-client/src/member.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        ".docs/standards/sdk-capability-matrix.json",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.2 item 12 and `09-security-model.md` §9.16.8: a member's client sends its block list record to its running context sealed under HPKE Base, never as a chain item. The running context accepts a list only under a `Current` `#active` key, a non-decreasing `key_state_head` and a larger `seq`, and keeps every block interval. The member client resends on change, after a move record and after a leaf-operator change. `member_block` and `member_unblock` reach the member client through every bridge and SDK. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`sealed_block_list` is HPKE Base under `\"SCP-CONTEXT-BLOCK-LIST-SEAL-V1:\"`, and `block_list_digest` under `\"SCP-CONTEXT-BLOCK-LIST-V1:\"` matches a vector.",
+        "The running context accepts a list only under a `Current` `#active` key, a non-decreasing `key_state_head` and a larger `seq`.",
+        "No list appears as a chain item.",
+        "The running context keeps every block interval.",
+        "The member client resends on change, after a move record and after a leaf-operator change (`block_list_record_submitted_on_change`).",
+        "`pipeline_wiring.rs` asserts the messaging domain's block-list step, and `member_block` and `member_unblock` are exported on every bridge, wrapped in every SDK and listed in the capability matrix."
+      ],
+      "actionItems": [
+        "Add the sealed block list codec and the running context's acceptance rule.",
+        "Add the member client's resend triggers.",
+        "Export, wrap and list `member_block` and `member_unblock`, and add the `pipeline_wiring.rs` assertion.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-021"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.16.8 Unblocking (Forward-Only Restoration)"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-027",
+      "title": "Re-seat a member",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-lifecycle/src/handler.rs",
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-client/src/member.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        ".docs/standards/sdk-capability-matrix.json",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.12.3.4 and §5.16.7 \"Re-seat\", `07-trust-validation-and-capabilities.md` §7.3.1.1 \"With a re-seat\" and \"The re-seat\", and `09-security-model.md` §9.7.1: a recovered device submits a re-seat request (kind 0x04) over a re-seat link; the context leaf authors a kind-0x10 re-seat Commit that carries the request in `side`, and the running context delivers a Welcome on that link. Checks 1 to 5 of \"Re-seat\" refuse with reason 8. 09 §9.7.1 \"No external Commit\": every running context refuses, and every member rejects, every MLS external Commit. A member that holds the group installs that Welcome only under the held-group Welcome rule. `context_reseat` reaches the member client through every bridge and SDK. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`reseat_digest` (`\"SCP-CONTEXT-RESEAT-V1:\"`) matches a vector.",
+        "A recovered device submits kind 0x04 over a re-seat link, and the context leaf authors a kind-0x10 re-seat Commit carrying the request in `side` and delivers a Welcome on that link; another member's re-seat Commit is accepted under the same checks.",
+        "Checks 1 to 5 of \"Re-seat\" refuse with reason 8, one test each.",
+        "Every MLS external Commit is refused.",
+        "A member holding the group installs that Welcome only under the held-group Welcome rule.",
+        "`pipeline_wiring.rs` asserts the lifecycle domain's re-seat step, and `context_reseat` is exported on every bridge, wrapped in every SDK and listed in the capability matrix."
+      ],
+      "actionItems": [
+        "Add the re-seat request intake and the context-leaf re-seat Commit in the lifecycle domain.",
+        "Refuse every external Commit.",
+        "Export, wrap and list `context_reseat`, and add the `pipeline_wiring.rs` assertion.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-020",
+        "RCTX-021"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "#### 5.12.3.4 Re-seat request"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.1 MLS-to-SCP Concept Mapping"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-028",
+      "title": "Take resubmissions",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-messaging/src/handler.rs",
+        "crates/scp-runtime-messaging/src/helpers.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"Resubmission\" and `09-security-model.md` §9.9.4: a member whose submission was refused posts its sealed bytes, and any member resubmits them as kind 0x05. The running context appends the inner submission once, refuses a resubmission already appended, and refuses a resubmitted message under a non-retained epoch with reason 1. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Kind 0x05 carries sealed bytes another member posted, and the running context appends the inner submission once.",
+        "A resubmission already appended is refused.",
+        "A resubmitted message under a non-retained epoch is refused with reason 1.",
+        "`pipeline_wiring.rs` asserts the messaging domain's resubmission step."
+      ],
+      "actionItems": [
+        "Add kind-0x05 intake in the messaging domain.",
+        "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.4 Refused Submissions and Resubmission"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-029",
+      "title": "Run sagas between running contexts over peer links",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-saga/src/handler.rs",
+        "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
+        "crates/scp-ffi/src/outlets.rs",
+        "crates/scp-ffi/src/outlet_stream.rs",
+        "crates/scp-ffi/napi/src/outlets.rs",
+        "crates/scp-ffi/napi/src/outlet_stream.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "bindings/python/scp_sdk/outlets.py",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/swift/Sources/SCP/Internal/ScpBindings.swift",
+        ".docs/standards/sdk-capability-matrix.json",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"Peer link\" and `06-cross-context-communication.md` §6.2.4: a saga runs between two running contexts over a peer link that opens only to a context an established outlet interface names. A SagaPhase frame is acted on only under the §5.16.7 checks, and the answering phase record is appended before it is sent. `saga_id` derives from the initiating chain position, so no supervisor mints a UUID `SagaId` (ADR-071 \"What not to build\"). ADR-071 Consequences removes the bridges' `outlet_invoke_cross_context_saga` export, which runs a saga from a member's SDK, with its streaming variants and matrix rows. Recovery arms that drive another running context are held by `00-open-questions.md` \"Saga crash recovery across running contexts\" and do not exist. Done stories SCP-OUT-046, SCP-OUT-047 and SCP-OUT-048 in `outlet.json` built the member-side saga and record RCTX-029 in `details.superseded_by`. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "A peer link opens only to a context that an established outlet interface names, and closes on a `set_digest` mismatch.",
+        "A SagaPhase frame is acted on only under the §5.16.7 checks, and the answering phase record is appended before it is sent (`saga_phase_record_rejected_without_interface_record`, `saga_phase_record_rejected_under_superseded_assignment`).",
+        "`saga_id` derives from the initiating chain position, and no supervisor mints a UUID `SagaId`.",
+        "`outlet_invoke_cross_context_saga` and its streaming variants have zero occurrences in `crates/scp-ffi*` and `bindings/`, and their matrix rows are removed.",
+        "No recovery arm drives another running context.",
+        "`pipeline_wiring.rs` asserts that a peer-link SagaPhase frame reaches the saga domain."
+      ],
+      "actionItems": [
+        "Add the peer link and SagaPhase handling in the saga domain, with chain-derived `saga_id`.",
+        "Delete the supervisor `SagaId` mint and the member saga exports, wrappers and matrix rows.",
+        "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-020"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/specs/06-cross-context-communication.md",
+          "section": "### 6.2.4 Cross-Context Outlet Invocation Saga"
+        },
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Consequences"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-030",
+      "title": "Build the member client and its ports in `scp-client`",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/lib.rs",
+        "crates/scp-client/src/member.rs",
+        "crates/scp-client/src/ports.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"What it keeps\" and ADR-071 decision 7: a member's SDK reaches its context through a member client that keeps its own leaf's MLS group state, a verified copy of its context's chain from its join onward, the operator set, its sender keys, its join-time key and its unfinalized submissions, and nothing of other members' state. `MemberClient::new` takes a flat config (ADR-052) whose ports are required fields. `scp-client` depends on no `scp-runtime*` crate and no `scp-node`. This is the root of every member path (AGENTS.md checklist item 1). Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`MemberClient::new(MemberClientConfig { … })` takes `MemberSigner`, `MemberStore`, `ContextLink`, `KeyStateSource` and `Clock` as required fields (ADR-052 flat config).",
+        "The member client keeps its own leaf state, its verified chain copy, the operator set, its sender keys, its join-time key and its unfinalized submissions, and nothing of other members' state.",
+        "`scp-client` depends on no `scp-runtime*` crate and no `scp-node`, asserted by a `cargo tree` test.",
+        "No constructor builds a port from a test-only type outside `testing`."
+      ],
+      "actionItems": [
+        "Add `MemberClient`, `MemberClientConfig` and the five port traits.",
+        "Add the dependency test and the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-007",
+        "RCTX-008"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Decision"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-031",
+      "title": "Connect, submit and queue offline in the member client",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        ".docs/standards/sdk-capability-matrix.json"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"Context link\", \"Offline\" and \"What it submits\": the member client runs the member side of the link handshake in modes 0x01 and 0x03 against its running context and sends every submission kind in its §5.16.5 form. Offline, submissions queue; on reconnect it catches up first, re-encrypts queued messages at the current epoch with a fresh head, and rebuilds queued Commits from intent. A refused Commit is discarded and rebuilt. `context_connect` reaches the member client through every bridge and SDK. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The member side of the handshake, modes 0x01 and 0x03, completes against the running context.",
+        "Every submission kind a member sends goes in its §5.16.5 form.",
+        "Offline, submissions queue; on reconnect the member client catches up first, re-encrypts queued messages at the current epoch with a fresh head, and rebuilds queued Commits from intent (`offline_queue_rebuilds_commit_after_reconnect`).",
+        "A refused Commit is discarded and rebuilt.",
+        "`context_connect` is exported on every bridge, wrapped in every SDK and listed in the capability matrix."
+      ],
+      "actionItems": [
+        "Add the member side of the link handshake and the submission encoders.",
+        "Add the offline queue and reconnect catch-up.",
+        "Export, wrap and list `context_connect`.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-030",
+        "RCTX-020"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-032",
+      "title": "Verify every chain entry in the member client",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"What it verifies\": the member client runs checks 1 to 4 on every chain entry, records an invalid item as its own misconduct observation, treats a reason-1 refusal inside the retained count as an invalid-item observation only for epochs at or after its Welcome's epoch, and ignores a removed member's head after its removal. Check 5, governance, is SCP-330. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Checks 1 to 4 run on every entry, with one rejection test each.",
+        "An invalid item is recorded as the member's own misconduct observation.",
+        "A reason-1 refusal inside the retained count is an invalid-item observation only for epochs at or after the member's Welcome's epoch.",
+        "A head of a removed member after its removal is ignored (`head_of_removed_member_after_removal_ignored`)."
+      ],
+      "actionItems": [
+        "Add chain-entry checks 1 to 4 and the misconduct observation to the member client.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-011",
+        "RCTX-030"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-033",
+      "title": "Seal sender keys to the context leaf",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"Sender keys\": a member's client seals each sender key it generates, unasked, to its context leaf as HPKE Base to the context leaf's `0xFF01` key, sent as an MLS application message addressed to the context leaf. It applies no block-list check to that message, and reseals after every context-leaf replacement. The running context opens with these keys (RCTX-025). Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Each new sender key goes, unasked, as HPKE Base to the context leaf's `0xFF01` key under `\"SCP-CONTEXT-SENDER-KEY-V1:\"` ‖ `genesis_hash` ‖ sender ‖ BE64(epoch) ‖ BE32(`context_leaf_index`).",
+        "No block-list check applies to that message.",
+        "After a context-leaf replacement, the client reseals."
+      ],
+      "actionItems": [
+        "Add the sender-key seal to the context leaf and the reseal on replacement.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-030"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-034",
+      "title": "Build and sign a genesis record, operator claims and host assignments",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        ".docs/standards/sdk-capability-matrix.json"
+      ],
+      "description": "`05-contexts.md` §5.12.3, §5.16.4 and §5.16.6 \"Who signs\": a member SDK builds a genesis record, has each operator sign it, signs operator claims (`\"SCP-CONTEXT-OPERATOR-CLAIM-V1:\"`) and host assignments under `#active`. For a genesis record that names one operator, `create_context` on a computer builds, signs and starts its running context in one call. How creation collects signatures for more than one operator is held by `00-open-questions.md` \"Creation API for a multi-operator genesis\", so that call returns a typed error. A phone or browser build has no host, so `create_context` returns a typed error naming it. Done story SCP-019 built member-side creation and records RCTX-034 in `details.superseded_by`. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`genesis_build` and `genesis_sign` produce a record that the RCTX-004 verifier accepts.",
+        "`operator_claim_sign` (`\"SCP-CONTEXT-OPERATOR-CLAIM-V1:\"`) and `host_assignment_sign` sign under `#active`.",
+        "`create_context` with one operator on a computer builds, signs and calls `context_start` in one call.",
+        "`create_context` naming more than one operator returns a typed error.",
+        "On a phone or browser build, `create_context` returns a typed error naming the missing host.",
+        "`genesis_build`, `genesis_sign`, `operator_claim_sign` and `host_assignment_sign` are exported on every bridge, wrapped in every SDK and listed in the capability matrix."
+      ],
+      "actionItems": [
+        "Add the genesis build and sign operations, operator claims and host-assignment signing.",
+        "Route single-operator `create_context` to `context_start` and add the typed errors.",
+        "Export, wrap and list the four operations.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-004",
+        "RCTX-006",
+        "RCTX-030"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.12.3 SDK Convenience Surface"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.4 Operators and Operator Set"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.6 Genesis Record"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-035",
+      "title": "Check a join bundle before installing (checks 1 to 8)",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.6 \"Checks before joining\": a joiner runs checks 1 to 8 on its join bundle before it installs anything, including check 2 that the Welcome's group ID is the derived one, and installs governance state, ceiling, policies, key positions and open proposals from the signed baseline. After catching up to the head it reruns its consent check and leaves when it fails. A held-group Welcome installs only under the rule after check 11. A joiner installs from the baseline; it rebuilds no state from a checkpoint (plan section 1.1, SCP-337). Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "A table test fails each of checks 1 to 8 and asserts that nothing is installed.",
+        "Check 2 rejects a Welcome whose group ID is not the derived one.",
+        "The joiner installs governance state, ceiling, policies, key positions and open proposals from the baseline (`baseline_hash_mismatch_rejected`, `joiner_rejects_genesis_not_matching_ff02`, `baseline_assignment_signature_checked`).",
+        "After catching up to the head, the joiner reruns its consent check and leaves when it fails.",
+        "A held-group Welcome installs only under the rule after check 11."
+      ],
+      "actionItems": [
+        "Add join checks 1 to 8 and install from the baseline.",
+        "Add the post-catch-up consent check and the held-group rule.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-010",
+        "RCTX-032"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.6 Genesis Record"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-036",
+      "title": "Check the founding region and close notices (checks 9 to 11)",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.6 \"Checks before joining\" and \"Founding region\", and §5.16.7 \"Founding confirmation\" and \"Close notice\": check 9 verifies the founding region for a genesis operator at `p_add` 2; a passing operator posts its founding confirmation and a failing one posts founding evidence (tag 0x04) at its head route. Check 10 verifies leaves 0 to F−1 by inclusion and counts confirmations from `operator_threshold` operators. Check 11 rejects a join below a valid close notice, and a close notice found after install stops submissions and raises `CloseNoticeAfterInstall` without deleting. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Check 9 passes for a genesis operator at `p_add` 2 and fails, one test each, on every condition it lists.",
+        "A passing genesis operator posts its founding confirmation, and a failing one posts founding evidence (tag 0x04) at its head route.",
+        "Check 10 verifies leaves 0 to F−1 by inclusion and counts confirmations from `operator_threshold` operators.",
+        "Check 11 rejects a join below a valid close notice.",
+        "A close notice found after install stops submissions and raises `CloseNoticeAfterInstall` without deleting."
+      ],
+      "actionItems": [
+        "Add join checks 9 to 11, founding confirmation and founding evidence posting.",
+        "Add the after-install close-notice rule.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-035",
+        "RCTX-013",
+        "RCTX-014"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.6 Genesis Record"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-037",
+      "title": "Publish heads and detect misconduct in the member client",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        ".docs/standards/sdk-capability-matrix.json"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"Heads\" and \"Resubmission\", and `09-security-model.md` §9.9.3 and §9.9.4: each member posts a signed head record sealed under the join-time key at `head_route`; \"It also publishes a head record after every reconnect and periodically, as its context's sync policy sets\". It reads other members' heads and builds equivocation and drop proofs. A refused submitter posts its sealed bytes, and any member resubmits them as kind 0x05 (RCTX-028). `context_head`, `context_publish_head` and `context_resubmit` reach the member client through every bridge and SDK. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Each member posts a signed head record sealed under the join-time key at `head_route` after every reconnect and periodically (`head_record_published_after_reconnect`).",
+        "The member client reads other heads and builds equivocation and drop proofs (`equivocation_proof_verifies_from_bytes`, `drop_proof_verifies_from_bytes`, `proof_survives_later_compromise_mark`).",
+        "A refused submitter posts sealed bytes, and any member resubmits them as kind 0x05.",
+        "`context_head`, `context_publish_head` and `context_resubmit` are exported on every bridge, wrapped in every SDK and listed in the capability matrix."
+      ],
+      "actionItems": [
+        "Add head publication, head reading and proof building to the member client.",
+        "Add resubmission posting.",
+        "Export, wrap and list the three operations.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-032",
+        "RCTX-014"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.3 Equivocation Detection — Context Chain Proofs"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.4 Refused Submissions and Resubmission"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-039",
+      "title": "Re-found a context",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        ".docs/standards/sdk-capability-matrix.json"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"Re-founding\" and `09-security-model.md` §9.9.3: a member SDK re-founds a context only on a verified proof or its own observation. The successor genesis carries `predecessor_root` over the predecessor's leaf holders and the 136-byte predecessor record. Class-2 Adds carry inclusion proofs and order as re-joins. Two re-foundings are reported and the member chooses, and the old context's keys are shredded after joining the successor. `context_refound`, `refounding_list` and `evidence_verify` reach the member client through every bridge and SDK. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "A member SDK re-founds only on a verified proof or its own observation (`proof_after_compromise_does_not_trigger`).",
+        "The successor genesis carries `predecessor_root` over the predecessor's leaf holders, and the predecessor record (136 bytes).",
+        "Class-2 Adds carry inclusion proofs and order as re-joins.",
+        "Two re-foundings are reported and the member chooses (`two_refoundings_reported_member_chooses`).",
+        "The old context's keys are shredded after joining the successor (`old_state_shredded_after_join`).",
+        "`context_refound`, `refounding_list` and `evidence_verify` are exported on every bridge, wrapped in every SDK and listed in the capability matrix."
+      ],
+      "actionItems": [
+        "Add re-founding to the member client.",
+        "Export, wrap and list the three operations.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-037",
+        "RCTX-034"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.3 Equivocation Detection — Context Chain Proofs"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-040",
+      "title": "Route member operations through the member client on the PyO3 bridge",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/src/server.rs",
+        "crates/scp-ffi/src/testing.rs",
+        "crates/scp-testing/tests/integration/ffi_conformance.rs"
+      ],
+      "description": "ADR-071 \"What not to build\": \"No `ContextActor` and no copy of a context's state in a member's SDK\"; ADR-071 Consequences names `wire_supervisor_to_node`. AGENTS.md checklist item 1 gives the member path as SDK call to the `scp-client` member client. On the PyO3 bridge, every member operation (tagged M or MI in the workstream design's operation table) calls the member client, the bridge spawns no `ContextActor` on create or Welcome, and `wire_supervisor_to_node` leaves its server module. The bridge's tests run member operations against a running context that `scp-node` starts in-process under `testing`. Enforcement files change only by added assertions. RCTX-043 adds the SDK wrappers and matrix rows; this story and RCTX-043 ship in the PR that waits on the later spec change that removes member export, import and restore (plan section 2.2c). Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Every member operation the workstream design tags M or MI calls the member client on the PyO3 bridge.",
+        "The PyO3 bridge spawns no `ContextActor` on create or Welcome, and `spawn_actor_from_welcome` has zero occurrences in that bridge.",
+        "`wire_supervisor_to_node` is gone from the PyO3 bridge's server module.",
+        "`ffi_conformance.rs`, `bridge-aliases.json`, `ffi-export-allowlist.json` and `check-bridge-symmetry.sh` pass with added assertions only.",
+        "The PyO3 bridge's tests run member operations against a running context started in-process by `scp-node` under `testing`."
+      ],
+      "actionItems": [
+        "Route each member operation of the PyO3 bridge to the member client.",
+        "Remove the bridge's `ContextActor` spawns and `wire_supervisor_to_node`.",
+        "Add the enforcement assertions and the in-process running-context tests."
+      ],
+      "blockedBy": [
+        "RCTX-031",
+        "RCTX-032",
+        "RCTX-033",
+        "RCTX-034",
+        "RCTX-035",
+        "RCTX-036",
+        "RCTX-037"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Consequences"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-041",
+      "title": "Route member operations through the member client on the napi bridge",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/napi/src/server.rs",
+        "crates/scp-ffi/napi/src/runtime.rs",
+        "crates/scp-ffi/napi/src/testing.rs",
+        "crates/scp-testing/tests/integration/ffi_conformance.rs"
+      ],
+      "description": "ADR-071 \"What not to build\": \"No `ContextActor` and no copy of a context's state in a member's SDK\"; ADR-071 Consequences names `wire_supervisor_to_node`. AGENTS.md checklist item 1 gives the member path as SDK call to the `scp-client` member client. On the napi bridge, every member operation (tagged M or MI in the workstream design's operation table) calls the member client, the bridge spawns no `ContextActor` on create or Welcome, and `wire_supervisor_to_node` leaves its server module. The bridge's tests run member operations against a running context that `scp-node` starts in-process under `testing`. Enforcement files change only by added assertions. RCTX-043 adds the SDK wrappers and matrix rows; this story and RCTX-043 ship in the PR that waits on the later spec change that removes member export, import and restore (plan section 2.2c). Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Every member operation the workstream design tags M or MI calls the member client on the napi bridge.",
+        "The napi bridge spawns no `ContextActor` on create or Welcome, and `spawn_actor_from_welcome` has zero occurrences in that bridge.",
+        "`wire_supervisor_to_node` is gone from the napi bridge's server module.",
+        "`ffi_conformance.rs`, `bridge-aliases.json`, `ffi-export-allowlist.json` and `check-bridge-symmetry.sh` pass with added assertions only.",
+        "The napi bridge's tests run member operations against a running context started in-process by `scp-node` under `testing`."
+      ],
+      "actionItems": [
+        "Route each member operation of the napi bridge to the member client.",
+        "Remove the bridge's `ContextActor` spawns and `wire_supervisor_to_node`.",
+        "Add the enforcement assertions and the in-process running-context tests."
+      ],
+      "blockedBy": [
+        "RCTX-031",
+        "RCTX-032",
+        "RCTX-033",
+        "RCTX-034",
+        "RCTX-035",
+        "RCTX-036",
+        "RCTX-037"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Consequences"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-042",
+      "title": "Route member operations through the member client on the UniFFI bridge",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "crates/scp-ffi/uniffi/src/server.rs",
+        "crates/scp-testing/tests/integration/ffi_conformance.rs"
+      ],
+      "description": "ADR-071 \"What not to build\": \"No `ContextActor` and no copy of a context's state in a member's SDK\"; ADR-071 Consequences names `wire_supervisor_to_node`. AGENTS.md checklist item 1 gives the member path as SDK call to the `scp-client` member client. On the UniFFI bridge, every member operation (tagged M or MI in the workstream design's operation table) calls the member client, the bridge spawns no `ContextActor` on create or Welcome, and `wire_supervisor_to_node` leaves its server module. The bridge's tests run member operations against a running context that `scp-node` starts in-process under `testing`. Enforcement files change only by added assertions. RCTX-043 adds the SDK wrappers and matrix rows; this story and RCTX-043 ship in the PR that waits on the later spec change that removes member export, import and restore (plan section 2.2c). Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Every member operation the workstream design tags M or MI calls the member client on the UniFFI bridge.",
+        "The UniFFI bridge spawns no `ContextActor` on create or Welcome, and `spawn_actor_from_welcome` has zero occurrences in that bridge.",
+        "`wire_supervisor_to_node` is gone from the UniFFI bridge's server module.",
+        "`ffi_conformance.rs`, `bridge-aliases.json`, `ffi-export-allowlist.json` and `check-bridge-symmetry.sh` pass with added assertions only.",
+        "The UniFFI bridge's tests run member operations against a running context started in-process by `scp-node` under `testing`."
+      ],
+      "actionItems": [
+        "Route each member operation of the UniFFI bridge to the member client.",
+        "Remove the bridge's `ContextActor` spawns and `wire_supervisor_to_node`.",
+        "Add the enforcement assertions and the in-process running-context tests."
+      ],
+      "blockedBy": [
+        "RCTX-031",
+        "RCTX-032",
+        "RCTX-033",
+        "RCTX-034",
+        "RCTX-035",
+        "RCTX-036",
+        "RCTX-037"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Consequences"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-043",
+      "title": "SDK wrappers, matrix rows, and the end of merge-before-order",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        ".docs/standards/sdk-capability-matrix.json",
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
+        "crates/scp-mls/src/group.rs",
+        "crates/scp-ffi/common/src/server.rs",
+        "crates/scp-ffi/common/src/bridge_instance.rs"
+      ],
+      "description": "ADR-071 \"What not to build\": \"No member that merges its own Commit before it verifies that Commit's chain entry\", and `05-contexts.md` §5.16.7 \"What it never finalizes\". This story gives each new member operation a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row, deletes `admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core`, and removes `wire_supervisor_to_node` from `crates/scp-ffi/common`. Criterion 2 waits on the later spec change that removes member export, import and restore (plan section 2.2c), because those three operations run on the member-side actor until then. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Each new member operation has a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row.",
+        "`admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core` are gone.",
+        "`wire_supervisor_to_node` has zero occurrences in `crates/scp-ffi/common`.",
+        "`python3.12 scripts/check-sdk-coverage.py` passes."
+      ],
+      "actionItems": [
+        "Add the SDK wrappers and matrix rows.",
+        "Delete `admit_and_merge_own_commit`, the member-side actor construction paths and `wire_supervisor_to_node`.",
+        "Run `check-sdk-coverage.py`."
+      ],
+      "blockedBy": [
+        "RCTX-040",
+        "RCTX-041",
+        "RCTX-042"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Consequences"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-044",
+      "title": "Run the member client in the browser",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client-wasm/src/lib.rs",
+        "crates/scp-client-wasm/Cargo.toml"
+      ],
+      "description": "`05-contexts.md` §5.16.1 and ADR-057: the in-browser client is a member client over browser ports, signing through `JsKeyCustody` with keys on the device. The browser participant operations call the member client, and the wasm build links no `scp-runtime*` crate and no `scp-node`, because a browser hosts no running context. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The wasm build constructs `MemberClient` over browser ports with `JsKeyCustody` signing (`wasm_signing_routes_through_js_custody`).",
+        "The browser participant operations of the workstream design's operation table call the member client.",
+        "The wasm build links no `scp-runtime*` crate and no `scp-node`."
+      ],
+      "actionItems": [
+        "Construct the member client over browser ports in `scp-client-wasm`.",
+        "Route the browser participant operations to it.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-043"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.1 Where a Context Runs"
+        },
+        {
+          "file": ".docs/adrs/ADR-057-in-browser-client-over-shared-mls.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/adrs/ADR-057-in-browser-client-over-shared-mls.md",
+          "section": "### Scope fence (mandatory)"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-045",
+      "title": "Expose the host surface only on computer SDKs",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        ".docs/standards/sdk-capability-matrix.json",
+        "scripts/check-host-targets.sh"
+      ],
+      "description": "`05-contexts.md` §5.16.1: a running context runs in a node on a computer. The Python, TypeScript-on-Node, Swift macOS and Kotlin JVM SDKs expose `context_start`, `context_stop` and `host_key_generate`; iOS and Android SDKs expose no host operation. A new gate, `scripts/check-host-targets.sh`, fails when `scp-node` or a `scp-runtime*` crate enters the iOS, Android or wasm dependency tree, and a fixture proves it fails. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Python, TypeScript-on-Node, Swift macOS and Kotlin JVM expose `context_start`, `context_stop` and `host_key_generate`.",
+        "`scripts/check-host-targets.sh` fails when `scp-node` or a `scp-runtime*` crate enters the iOS, Android or wasm dependency tree, proved by a fixture.",
+        "iOS and Android SDKs expose no host operation.",
+        "The capability matrix lists the three host operations for the computer SDKs only."
+      ],
+      "actionItems": [
+        "Expose the host operations on the computer SDKs only.",
+        "Add `scripts/check-host-targets.sh` with its failing fixture.",
+        "Update the capability matrix rows."
+      ],
+      "blockedBy": [
+        "RCTX-015",
+        "RCTX-043"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.1 Where a Context Runs"
+        },
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Decision"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-046",
+      "title": "Delete node-held broadcast keys and node decryption",
+      "gate": "gate-rctx-9",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-node/src/projection.rs",
+        "crates/scp-ffi/src/server.rs",
+        "crates/scp-ffi/napi/src/server.rs",
+        "crates/scp-ffi/uniffi/src/server.rs",
+        ".docs/standards/sdk-capability-matrix.json"
+      ],
+      "description": "ADR-071 \"What not to build\": \"No key a node holds for a context\", and \"Not in force\": no node holds a broadcast key or opens a stored blob (`05-contexts.md` §5.16.1). `18-addressability-and-deployment.md` §18.11 states the projection. This story deletes `BroadcastKey` from `ProjectedContext` and from `enable_site_projection`, every `scp-node` path that opens a stored blob, and the projection tests that decrypt. Product effect: a self-hosted site stops serving decrypted assets until `00-open-questions.md` \"How a node projects a context's content\" is settled. Done story SCP-246 in `http-features.json` built the node-held key and records RCTX-046 in `details.superseded_by`. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`ProjectedContext` holds no `BroadcastKey`, and `enable_site_projection` takes none.",
+        "No `scp-node` module opens a stored blob.",
+        "The projection tests that decrypt are deleted.",
+        "The `node_enable_site_projection` and `node_disable_site_projection` matrix rows are removed or marked absent with the open-question entry named."
+      ],
+      "actionItems": [
+        "Delete the node-held broadcast key and node decryption.",
+        "Delete the decrypting projection tests and update the matrix rows."
+      ],
+      "blockedBy": [
+        "RCTX-043"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.1 Where a Context Runs"
+        },
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/18-addressability-and-deployment.md",
+          "section": "## 18.11 HTTP Broadcast Projection"
+        }
+      ],
+      "details": {}
+    }
+  ]
+}

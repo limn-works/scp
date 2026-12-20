@@ -1485,14 +1485,14 @@ The confirmation is 2786 bytes, with SHA-256 `9019e84d1db0c49bfebd81c97cbe9bbdb0
 The four other identifiers are fixture identifiers (§25.1) of the labels "key position linear", "key position unheld" and "key position displaced". Each digest other than d1 and d2 is SHA-256("SCP test vector " || label).
 
 ```
-contested: ["scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq",[[1,"95c08ab437ecd8ec02999d65aa65accb3a021a13905ee74e1b3392556fe3b7f8"],[1,"def5c651f10869551388b2386814a85361211d296348171e3384f950daaa9c38"]],12,[],null,null,null,null,null,[5,1,"def5c651f10869551388b2386814a85361211d296348171e3384f950daaa9c38"]]
-linear:    ["scp:enj27ejbilkxpwnnr33gqabqefwajgjsoltnfgl464kdwnt67tha",[[2,"dfe2fcbda22289e6a431b91dc065ff2842235cefa3b69b6436ac18ff51246539"]],null,[],null,null,null,null,null,[9,1,"e917a900d4403397bc6eaa58d6e6f5e060dc8efb2936029c48cb07c1208ea423"]]
-unheld:    ["scp:xncveguwtk6mo346wk5u6zt7qa6q2cs7b2ckym2kfm3qdydl4oaa",[[4,"11c8d8b1f08012b935f36393ff0682eee6fecc096213d672ddb8c3323e6dcea0"]],null,[[6,"dc2505b691c7b68758895d6593ae40a535c8112aef683cb5cadc9b430a9ea492"],[7,"e6ce988be7bc8910621c96d1ebc01a4d418e65d9f6a7135dca00beec2fdd9f22"]],10,null,"scp:mu3leerpopwlqi4da5g65wgpv5cp4lmvxfpebotmnyugveds37qa",null,null,null]
-displaced: ["scp:srqv6kid3drptyipn3xmqbqhgzahlsjmregupzyhghxzrwbh5ydq",[[8,"7e7af8b38b56e420bf3ed0c8c907d24aac40971c5f67bb24c311a31330635963"]],null,[],null,null,null,3,7,null]
+contested: ["scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq",[[1,"95c08ab437ecd8ec02999d65aa65accb3a021a13905ee74e1b3392556fe3b7f8"],[1,"def5c651f10869551388b2386814a85361211d296348171e3384f950daaa9c38"]],12,[],null,null,null,null,null,[5,1,"def5c651f10869551388b2386814a85361211d296348171e3384f950daaa9c38"],null]
+linear:    ["scp:enj27ejbilkxpwnnr33gqabqefwajgjsoltnfgl464kdwnt67tha",[[2,"dfe2fcbda22289e6a431b91dc065ff2842235cefa3b69b6436ac18ff51246539"]],null,[],null,null,null,null,null,[9,1,"e917a900d4403397bc6eaa58d6e6f5e060dc8efb2936029c48cb07c1208ea423"],null]
+unheld:    ["scp:xncveguwtk6mo346wk5u6zt7qa6q2cs7b2ckym2kfm3qdydl4oaa",[[4,"11c8d8b1f08012b935f36393ff0682eee6fecc096213d672ddb8c3323e6dcea0"]],null,[[6,"dc2505b691c7b68758895d6593ae40a535c8112aef683cb5cadc9b430a9ea492"],[7,"e6ce988be7bc8910621c96d1ebc01a4d418e65d9f6a7135dca00beec2fdd9f22"]],10,null,"scp:mu3leerpopwlqi4da5g65wgpv5cp4lmvxfpebotmnyugveds37qa",null,null,null,null]
+displaced: ["scp:srqv6kid3drptyipn3xmqbqhgzahlsjmregupzyhghxzrwbh5ydq",[[8,"7e7af8b38b56e420bf3ed0c8c907d24aac40971c5f67bb24c311a31330635963"]],null,[],null,null,null,3,7,null,null]
 
 order by the UTF-8 bytes of the identifier: contested,linear,displaced,unheld
 key_positions_hash = SHA-256(JCS([3, positions])):
-  0x59c0ac391d1649a62d516120b02717a1d7cabcfd2f95fb301a1015b5f28ef57b
+  0xc6a3656dfc3b2ffda7a20f24148946788a4808be235d6fa2a9fb4e94eb9d5d2f
 ```
 
 **The `KeyPositionRecorded` payload of the unheld position.** The positional `rmp_serde` array of nine items, without `recovered_at`, with `presented` in ascending digest order and `staged_by` present, 232 bytes:
@@ -1504,9 +1504,9 @@ key_positions_hash = SHA-256(JCS([3, positions])):
 **A contest that resolves to a chain with no recovery.** A later advance extends the rollover branch and the position becomes Linear on it. That chain holds no `RootRecovery`, so `recovered_at` becomes `null`, and `contested_since` clears. An implementation that keeps the [5, 1, d2] the contest left gives a different hash.
 
 ```
-resolved:  ["scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq",[[1,"95c08ab437ecd8ec02999d65aa65accb3a021a13905ee74e1b3392556fe3b7f8"]],null,[],null,null,null,null,null,null]
+resolved:  ["scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq",[[1,"95c08ab437ecd8ec02999d65aa65accb3a021a13905ee74e1b3392556fe3b7f8"]],null,[],null,null,null,null,null,null,null]
 key_positions_hash with the resolved position in place of the contested one:
-  0xfea7bb39f87590a3bad2a6711c540ad4b62ee24971dc268d31b3aa31872790fb
+  0x70303c5b60b3c93b05435ec0f86b33742f0cd401f4fcf33b31ee5fb06c8126fc
 ```
 
 ## 25.24 Outlet Registration V2 Vectors (§5.4.1)
@@ -3122,3 +3122,363 @@ A reader that recomputes the preimage with `subject` set to its own identifier, 
 ## 25.36 Context Operator Vectors — deleted 2026-12-19
 
 **These vectors are gone and this heading records why.** `05-contexts.md` §5.16 has a context's running context sign its chain entries, receipts, and address records with its operators' host keys, so the `ContextOperatorBinding`, the per-context `context_key`, the `ContextNodeAddress`, and the `SCP-CONTEXT-CHAIN-V1:` and `SCP-CONTEXT-RECEIPT-V1:` preimages these vectors pinned no longer exist. Vectors 81 and 82, which pinned the `ReseatGroupInfo` and the old re-seat request, are gone for the same reason: §5.16.7 replaced the external re-seat with a re-seat Commit.
+
+## 25.37 Commits a Context Leaf Authors (`05-contexts.md` §5.12.3.5, §5.13.3, §5.16.4 to §5.16.7; `07-trust-validation-and-capabilities.md` §7.3.1.1; `09-security-model.md` §9.5.2, §9.9.3)
+
+Every identifier is a fixture identifier (§25.9 precedent), named by its label, and every other 32-byte input named "fixture" is SHA-256 of `"SCP test vector "` followed by the label in quotes. The genesis operators are "genesis operator admin", whose `#active` key is the §25.2 reference key, and "genesis operator member", whose `#active` key is the §25.2 secondary key. Their genesis key-state heads are the fixtures "admin genesis head" and "member genesis head".
+
+### Vector 101: a genesis record with roles and a creator
+
+Inputs: `params_hash` SHA-256(`c`), where `c` is the RFC 8785 form of the genesis `ContextParams` that Vector 111 prints (`05-contexts.md` §5.12.3.5); `operator_threshold` 2; the two genesis operators in ascending byte order of identifiers, member then admin, with roles `member` and `admin`; `leaf_operator` and `creator` the admin operator; `pair_digest` 32 zero bytes; `has_predecessor` 0; `created_at_secs` 1700000000; `nonce` the fixture "genesis nonce". Each operator signs `genesis_hash` with its `#active` key, in operator order.
+
+```
+genesis_body (341 bytes):
+  5343502d434f4e544558542d47454e455349532d56323ace53710517d10eaa650cfd6846329fe13d68cc7f15611d02c48c835612eda77d000000020000000214
+  2516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd407baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc0806
+  6d656d626572441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d23919ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d504
+  18c4012d6db10561646d696e441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391441ce1330047569fe7460b348820a07bdd40aadd
+  97f543c5a99b00e9f65d2391000000000000000000000000000000000000000000000000000000000000000000000000006553f100744a79e626ffe0718ca9b4
+  a2b2119e7afffd9f110dcb25625ac2af87860830cb
+genesis_hash:
+  0x1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7
+context_id:
+  ctx-c8f1d78906381578e81851791cd921bf0751992e4f19d34e52a96a725b8b78fc
+genesis_record: 469 bytes, SHA-256
+  0x48d54996f5e0a014d41b2117ce1787c5c71031669db72e82cb0d9bcc8993ca5a
+```
+
+### Vector 102: the founding key positions
+
+Each genesis operator's position at position 2 has its genesis `key_state_head` as its one head: the member operator's at `seq` 0 and the admin operator's at `seq` 3. Neither chain holds a `RootRecovery`, so `recovered_at` and `reseat` are `null`. `node_list_sequence` is 0.
+
+```
+member: ["scp:cqsrn5g3cgztf3ele3c4eqlsnztjsp46i42ytpgqx77qomkdzvaa",[[0,"7baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08"]],null,[],null,null,null,null,null,null,null]
+admin:  ["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq",[[3,"9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1"]],null,[],null,null,null,null,null,null,null]
+key_positions_hash = SHA-256(JCS([0, positions])):
+  0xc32ecfd905718ecb7701ecc865b99e5065173e87b72ea6b42b11dc93f16214d4
+```
+
+### Vector 103: a founding confirmation
+
+The admin operator confirms, with `entry_digest_2` the fixture "founding entry digest 2".
+
+```
+founding_digest:
+  0x730b965720c40a418c2ee381e99985559a699824a698c1522b4fe72de321c3f2
+founding_confirmation (160 bytes):
+  441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d23919ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1
+  e44033964f27d0246091c804c8a851cd71f911fa6b1ca4ee762f61297f66aac11e9b01a04d3413d91849ec5e7df0612b6f5059b2649822f6d259dee726aec891
+  10c023e9d676824789d097978cad094f23c422543f1fd095078e261fadf844c7
+```
+
+### Vector 104: a proposal ID with `expires_epoch`, and a vote that approves it
+
+The proposal is Vector 23's `AddMember` action by the fixture proposer, in Vector 101's context, with `anchor_seq` 4 and `expires_epoch` 7. The fixture voter approves it with `expires_epoch` 7 under a leaf whose `signature_key` is the §25.2 secondary key, which signs.
+
+```
+"SCP-PROPOSAL-V2:" preimage (264 bytes):
+  5343502d50524f504f53414c2d56323a000000446374782d63386631643738393036333831353738653831383531373931636439323162663037353139393265
+  346631396433346535326139366137323562386237386663000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68
+  326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c
+  6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d0000000000000004
+  0000000000000007
+proposal_id:
+  0x1ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5
+leaf_key_hash:
+  0x77a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d63
+"SCP-VOTE-V2:" preimage (217 bytes):
+  5343502d564f54452d56323a000000446374782d6338663164373839303633383135373865383138353137393163643932316266303735313939326534663139
+  64333465353261393661373235623862373866631ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a500000000387363703a626278
+  6b70796576786b636f366f647776646471676c7566337567326133716a336c61636e346f6c677874707368756b3461366177a8336abdcffcbd495ba0237415ca
+  d1eaad710505e61b3691c0227e2c158d630000000000000007
+canonical hash:
+  0x302a6dab8e2e96571784080d0c9daac91e1e9433599c0e1ed9e9888f066c505e
+signature:
+  0x64f2f7b9df6370e06cdf4958879c2a08f9451e44b8549d8520a1d66dc945c5fd68549ff372d24d251416ce2c1d8100cc0c14dc151c5c901f72d13e615e01904d
+```
+
+### Vector 105: `governance_epoch` over five Commits
+
+Commits acting as alice, alice, bob, none (an Update of the context leaf alone) and alice, from `governance_epoch` 0 and `governance_actor` `null`. After each Commit:
+
+```
+1: 1 scp:nog6fhpyfhhmerfnq7ggtjk4m7hme7rkfovqrce2jnecf7tdu54q
+2: 1 scp:nog6fhpyfhhmerfnq7ggtjk4m7hme7rkfovqrce2jnecf7tdu54q
+3: 2 scp:gnv52mckv7p7qq5zgbetmtpnglpjrtr5nurq66dxczjzqs3f2k2a
+4: 2 scp:gnv52mckv7p7qq5zgbetmtpnglpjrtr5nurq66dxczjzqs3f2k2a
+5: 3 scp:nog6fhpyfhhmerfnq7ggtjk4m7hme7rkfovqrce2jnecf7tdu54q
+```
+
+### Vector 106: an executing Commit's leaves
+
+Vector 104's proposal executes in a Commit its context leaf authors. Both leaves name the proposer as `actor_did`, carry the annotation `timestamp` 1700000100, `signing_key_id` `"#ctx"`, 64 zero bytes as `signature` and 32 zero bytes as `key_state_head`. The `MemberJoined` leaf is at sequence 5 with `prev_hash` the fixture "executing commit prev leaf"; the `GovernanceActionExecuted` leaf follows it at sequence 6.
+
+```
+MemberJoined (303 bytes):
+  99ac4d656d6265724a6f696e6564d9387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d723772617579
+  7670726579716661ce6553f1640591c44292d9387363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832
+  366c637a646e6335766d6a61a66d656d626572dc0020cce03b0e0727ccedccb4cce904cca9745cccd913ccf14156ccfcccb5ccc5ccc2cc865e5b597fcc89cceb
+  06cc8d26ccd1c4400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+  0000000000000000a423637478c4200000000000000000000000000000000000000000000000000000000000000000
+leaf hash:
+  0x3ab34f1e294fa585de46a761297f35cd99c85fa6398f803944a7f8c0ab8d3fe8
+GovernanceActionExecuted (451 bytes):
+  99b8476f7665726e616e6365416374696f6e4578656375746564d9387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68
+  326d6a37736d7237726175797670726579716661ce6553f1640691c4c994d9387363703a796b637a3378336479636e7463366c6b787a6265336e697876643777
+  356333377269616f776c6832366c637a646e6335766d6a61a94164644d656d626572c4201ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5
+  333ec5a5c4607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e6978766437773563333772
+  69616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7ddc00203accb34f1e294fcca5cc85ccde46cca761297f35cccdcc
+  99ccc85fcca639cc8fcc803944cca7ccf8ccc0ccabcc8d3fcce8c440000000000000000000000000000000000000000000000000000000000000000000000000
+  00000000000000000000000000000000000000000000000000000000a423637478c4200000000000000000000000000000000000000000000000000000000000
+  000000
+leaf hash:
+  0xdb843b438b20b9b5d028396dfcb0e1fcbbdfeb123fa43e81f0ecb013354dd82e
+```
+
+### Vector 107: a `ContextExpired` leaf
+
+Vector 101's context closes at `ttl_deadline` 4300000000, which takes 9 MessagePack bytes. The leaf names the `context_id` as `actor_did`, carries `ttl_deadline` as `timestamp`, and sits at sequence 12 with `prev_hash` the fixture "ttl close prev leaf". `07-trust-validation-and-capabilities.md` §7.3.1.1 bounds such a leaf at 289 bytes, which a sequence of 9 bytes and a `prev_hash` whose every byte is above 0x7f reach.
+
+```
+ContextExpired (266 bytes):
+  99ae436f6e7465787445787069726564d9446374782d633866316437383930363338313537386538313835313739316364393231626630373531393932653466
+  31396433346535326139366137323562386237386663cf00000001004ccb000c91c40a91cf00000001004ccb00dc002005cce3ccbf6b4bccb977ccab2571ccff
+  39cccd29782bcccd5dcc832acc9f5d31cc9eccdbccadcca15acccaccffccefccc6c4400000000000000000000000000000000000000000000000000000000000
+  0000000000000000000000000000000000000000000000000000000000000000000000a423637478c42000000000000000000000000000000000000000000000
+  00000000000000000000
+leaf hash:
+  0x11ad5eef12680504cbea4e3c9b127c18362000a125d9ef95f91920a3b5f720a4
+```
+
+### Vector 108: an operator claim that names its role
+
+The fixture "operator claimant" claims role `member` in Vector 101's context at `head_position` 9, `head_entry_digest` the fixture "claim head entry digest", and `key_state_head` the fixture "claimant head". The new operator set holds the two genesis operators and the claimant, with `operator_threshold` 2 and the admin operator as `leaf_operator`. The §25.2 tertiary key signs.
+
+```
+set_digest:
+  0xfc5008fdff3ec7883d9ad59005fe7b0d24236863e4ca07597b046f2522ab8afb
+claim_digest:
+  0x4b04b578c9d784b8ceb07b4e2172b38e5e74395ca2819ece66c8abe7eced4264
+signature:
+  0x9dd21a3e76dcd1746888276a16fa50e98cd84a8545eeb801459b15b2f0b8eb2d576dba80ddbaf27008fa69eaefd67ab2dac19d5467a5bf03d0d743897f3038f5
+```
+
+### Vector 109: an equivocation proof with full signature sets
+
+Two chain entries of Vector 101's context at position 7, with `previous_hash` the fixture "equivocation previous entry" and item hashes the fixtures "equivocation item a" and "equivocation item b". Each entry carries a record signature of both genesis operators, in ascending byte order of operators, each under a host key that HKDF derives from the §25.2 tertiary seed under the label `SCP test vector host key admin` or `... member`, with the operator's genesis key-state head. `e1` is the entry whose `entry_digest` sorts first.
+
+```
+host key, member: 0x03ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c9
+host key, admin:  0x03c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e
+entry_digest e1:
+  0x0eb22aeae2b7f2cfbef87a704950ca3009ff315c5051b1c404d373b2ba7c5bde
+chain_entry e1: 430 bytes, SHA-256
+  0x317c61acefea450987065155b3dae5343b600e1d2577924db3de6cfa4d27d684
+entry_digest e2:
+  0x7f0df16f39f50e2a02b2fb77790131a6d56fc0fe50575a177373ab882080cfa4
+chain_entry e2: 430 bytes, SHA-256
+  0x22fa2cc078d9d95ab69398e96aed62651a83a3abe54d69d00ff06b852ac4db30
+evidence (tag 0x01): 869 bytes, SHA-256
+  0xdb155d6374eefc5e9188477f5738664113f01cdcf82bf51c22f1771a301a3bf1
+evidence_hash:
+  0xc82d666030670d411e6086cf7888e2405a34e4e1f949b82fee2cc4d12225e1ab
+```
+
+The proof names both operators, because each signed both entries.
+
+### Vector 110: `context_update_run`
+
+```
+K5, move record, K5: K5 accepted run=1; move appended run=1; K5 accepted run=1
+K5, K5:              K5 accepted run=1; K5 rejected run=1
+```
+
+### Vector 111: the founding region
+
+Vector 101's context, founded with one genesis outlet. Its genesis `ContextParams` are the RFC 8785 form `c` below (2253 bytes), whose 38 members `05-contexts.md` §5.12.3.5 fixes, and `params_hash` is SHA-256(`c`), so this vector exercises `05-contexts.md` §5.16.6 check 1. The values the founding region reads from `c` are: `ttl` 3600, so `ttl_deadline` is 1700003600; `promotion_policy` 0, `context_mode` 0, `ceiling_policy` 0; no economic policy and no parent; the ceiling `governance:propose`, `governance:vote`, `member:invite`, `member:remove`, `messages:read`, `messages:write`, `metadata:edit`, `outlet:call:*`, `outlet:query:*`, `role:assign`; `roles` `[]`, so the context has the four built-in roles of §5.5.1 and no custom role; voters the admin operator, whose `admin` role holds `governance:vote`; `outlet_registration_policy` `{"rules":[]}`; `memory_scope` `"Full"`; `pseudonym_rotation` `null`; and one outlet, whose header `outlets` lists. `context_metadata_key` is the fixture "context metadata key", and every other field holds its §9.18.B default or its empty value.
+
+The outlet's `OutletRegistrationHeader` (§5.4.1) has `outlet_id` `kat-outlet`, kind Query (0), `reads_context` 0x01, no declared capabilities, `name` `KAT outlet`, `description_hash` SHA-256(`KAT outlet description`), `operator_did` the admin operator, `schema_hash` and `implementation_hash` the fixtures "outlet schema" and "outlet implementation", `test_vectors_hash` and `catalog_hash` SHA-256(0x90), no `cost`, `registered_at` 1700000000, and `key_state_head` the admin operator's genesis head. The §25.2 reference key signs its V3 digest.
+
+Each operator's host key is Vector 109's; its host wrapping key is HKDF-derived from the §25.2 tertiary seed under the label `SCP test vector host wrap key admin` or `... member`. Each operator's host assignment has `assign_seq` 0 and its genesis head, and the operator's `#active` key signs it. The start record at position 1 lists both assignments. `entry_digest_2` is Vector 103's fixture "founding entry digest 2", and the join-time key is the fixture "join key".
+
+```
+host wrap key, member: 0x026a67d189fe170b3b647b4102d77cddcafeacd1a3f56b8a24f6a3297c8966e55b
+host wrap key, admin:  0x03fdeba79445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d6
+assignment digest, member:
+  0xe8be6d8a8682a34ab390895674159218c26a7e4865f63f8cf919ddf8fe6f44fb
+assignment, member (202 bytes):
+  142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40000000000000000003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca607531
+  64151f72f2b449b5c9026a67d189fe170b3b647b4102d77cddcafeacd1a3f56b8a24f6a3297c8966e55b7baa60666438799244bdc285f830059f419b35a0918e
+  b77771e493217b2fbc08b8e657134bbf165f6a828b5afea1d6073345e062d066f39c5f2d579e9a7abd1c57842c2513d4dfd90e6d5ce43a3ef38ac2cc9bf24c40
+  e4bcbae50b7a70741cdc
+assignment digest, admin:
+  0xb6f7473ab35fbcd22537e24c0e78fdc7c4d9b0de98ba45094ef364d096cc6413
+assignment, admin (202 bytes):
+  441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391000000000000000003c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485c
+  e12908de822877d25e03fdeba79445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d69ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3b
+  b550d50418c4012d6db13413fd318ef08b204694085ee156c0bdd5ac88c4e0e8bf4f9ddf6dc646641cbf7b6dc988a0e2a41ce041bd6b1f8f160862f7e923d952
+  a66174938a1b83204738
+outlet V3 digest:
+  0x0458929bedca75605d9c109fcb459f2711c6e1459389d44e1f57fb5846f34bc2
+outlet signature:
+  0x46cc3ea557c64ea665cda5acd49383559c20dc946edd093fbb1b8027c6f3209e157eaa8b083a7f600743cde0e33c8a1caaedec21ee9883690431f95c52e6275c
+c (2253 bytes):
+  {"allow_automatic_access_revocation":false,"capability_requirements":[],"ceiling":["governance:propose","governance:vote","membe
+  r:invite","member:remove","messages:read","messages:write","metadata:edit","outlet:call:*","outlet:query:*","role:assign"],"ceil
+  ing_policy":"Immutable","consequence_rules":[],"context_metadata_key":"6163057314473af272271adf55d9ab3f7bc984bf470528282e7c1d200
+  ea8eacf","counterparty_policy":"Redacted","economic_policy":null,"epoch_retention":8,"extensions":[],"governance":{"SingleAdmin"
+  :{"admin_did":"scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"}},"max_chain_depth":null,"max_concurrent_inbound_stream
+  s_per_invoker":8,"max_concurrent_inbound_streams_per_origin_invoker":16,"max_concurrent_inbound_streams_per_outlet":128,"max_nes
+  ting_depth":null,"memory_scope":"Full","metadata_visibility":{"child_context_info":"PreJoin","context_age":"PreJoin","creator_id
+  entity":"PreJoin","description":"PreJoin","economic_policy":"PreJoin","member_count":"PreJoin","name":"PreJoin","outlet_interfac
+  e_count":"PreJoin"},"min_protocol_version":null,"mode":"Encrypted","outlet_registration_policy":{"rules":[]},"outlets":["9faa6b6
+  1742d6f75746c6574000190aa4b4154206f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248e5daef9b98eacd3165fd9a87d9387363703a697
+  16f6f636d796169356c6a377a3267626d32697169666170706f75626b77357337327568726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265
+  793ee6ef75072f37e95db0188f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076ceaf246b60
+  03d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6553f10
+  0c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1c44046cc3ea557c64ea665cda5acd49383559c20dc946edd093fbb1b802
+  7c6f3209e157eaa8b083a7f600743cde0e33c8a1caaedec21ee9883690431f95c52e6275c"],"parents":[],"participation_requirements":[],"predec
+  essor_root":null,"projection_policy":null,"promotion_policy":"NoPromotion","pseudonym_rotation":null,"roles":[],"session_cap":nu
+  ll,"stream_cancel_ack_secs":5,"stream_credit_stall_secs":30,"stream_max_duration_secs":900,"stream_seal_idle_secs":45,"stream_uc
+  an_recheck_secs":10,"stream_window_default":32,"template_id":null,"ttl":3600}
+params_hash = SHA-256(c):
+  0xce53710517d10eaa650cfd6846329fe13d68cc7f15611d02c48c835612eda77d
+```
+
+The four leaves, F = 1 + 1 + 2, each with `timestamp` 1700000000 and `sequence` its index: `ContextCreated [genesis_hash]` and `OutletRegistered [header]` by the admin operator as creator, then `MemberJoined [O, role]` for the member operator and the admin operator, in ascending byte order of identifiers.
+
+```
+leaf 0, ContextCreated (258 bytes):
+  99ae436f6e7465787443726561746564d9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75626b77357337327568726e6a746d
+  616f74357335656f6971ce6553f1000091c42391c4201d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7dc002000000000000000
+  00000000000000000000000000000000000000000000000000c44000000000000000000000000000000000000000000000000000000000000000000000000000
+  000000000000000000000000000000000000000000000000000000a423637478c420000000000000000000000000000000000000000000000000000000000000
+  0000
+leaf hash: 0xf080b61ada6cf2963a20e2c2d4a68fb93564a4f6e621cefcc55966e8c76e62d6
+leaf 1, OutletRegistered (607 bytes):
+  99b04f75746c657452656769737465726564d9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75626b77357337327568726e6a
+  746d616f74357335656f6971ce6553f1000191c501689faa6b61742d6f75746c6574000190aa4b4154206f75746c6574c420b65ee975384f57bf2b393f2a06d3
+  6b9b3255a248e5daef9b98eacd3165fd9a87d9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75626b77357337327568726e6a
+  746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e95db0188f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e276
+  7ce86e317b64b31cd91ca00259c988b8c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c26
+  80a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1c44046cc
+  3ea557c64ea665cda5acd49383559c20dc946edd093fbb1b8027c6f3209e157eaa8b083a7f600743cde0e33c8a1caaedec21ee9883690431f95c52e6275cdc00
+  20ccf0cc80ccb61accda6cccf2cc963a20cce2ccc2ccd4cca6cc8fccb93564cca4ccf6cce621ccceccfcccc55966cce8ccc76e62ccd6c4400000000000000000
+  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a423637478c42000
+  00000000000000000000000000000000000000000000000000000000000000
+leaf hash: 0x149b086e1582e277f9b5b146f365f0a7c7afc9fcded60b2a84a518cd8915d4d4
+leaf 2, MemberJoined member (308 bytes):
+  99ac4d656d6265724a6f696e6564d9387363703a637173726e35673363677a746633656c6533633465716c736e7a746a73703436693432797470677178373771
+  6f6d6b647a766161ce6553f1000291c44292d9387363703a637173726e35673363677a746633656c6533633465716c736e7a746a737034366934327974706771
+  783737716f6d6b647a766161a66d656d626572dc002014cc9b086e15cc82cce277ccf9ccb5ccb146ccf365ccf0cca7ccc7ccafccc9ccfcccdeccd60b2acc84cc
+  a518cccdcc8915ccd4ccd4c440000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+  00000000000000000000000000a423637478c4200000000000000000000000000000000000000000000000000000000000000000
+leaf hash: 0x2523a2bee3e909872be9bc52a804ecf2505aa451ced0567c5bc28d4d0a6d73df
+leaf 3, MemberJoined admin (302 bytes):
+  99ac4d656d6265724a6f696e6564d9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75626b77357337327568726e6a746d616f
+  74357335656f6971ce6553f1000391c44192d9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75626b77357337327568726e6a
+  746d616f74357335656f6971a561646d696edc00202523cca2ccbecce3cce909cc872bcce9ccbc52cca804ccecccf2505acca451ccceccd0567c5bccc2cc8d4d
+  0a6d73ccdfc440000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+  00000000000000a423637478c4200000000000000000000000000000000000000000000000000000000000000000
+leaf hash: 0x3cdfab96c3cae3cdf464d6fc30929898ee9eb70f3a6033563476fcb2aedcf4fa
+log head body (72 bytes):
+  0000000000000004162f32eb80ff9e83c3daa361a08fafc5e082edc80e1029b9da5780a39d3e25153cdfab96c3cae3cdf464d6fc30929898ee9eb70f3a603356
+  3476fcb2aedcf4fa
+log_head_hash:
+  0x1f09f51ee1813e8665062b0795f10a7677029e84cef406474557439ef7313f33
+```
+
+The position-2 governance state, with its nine members, and the ceiling, in their RFC 8785 forms:
+
+```
+governance_state:
+  {"members":[["scp:cqsrn5g3cgztf3ele3c4eqlsnztjsp46i42ytpgqx77qomkdzvaa","member"],["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnj
+  tmaot5s5eoiq","admin"]],"memory_scope":"Full","outlet_policy":{"rules":[]},"outlets":["9faa6b61742d6f75746c6574000190aa4b4154206
+  f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248e5daef9b98eacd3165fd9a87d9387363703a69716f6f636d796169356c6a377a3267626d3
+  2697169666170706f75626b77357337327568726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e95db0188f8b30b9ad
+  de7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5e
+  deebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e361
+  90d456fb0e4bd3bb550d50418c4012d6db1c44046cc3ea557c64ea665cda5acd49383559c20dc946edd093fbb1b8027c6f3209e157eaa8b083a7f600743cde0e
+  33c8a1caaedec21ee9883690431f95c52e6275c"],"pseudonym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_revocations":[],"
+  voters":["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"]}
+capability_ceiling:
+  ["governance:propose","governance:vote","member:invite","member:remove","messages:read","messages:write","metadata:edit","outlet
+  :call:*","outlet:query:*","role:assign"]
+```
+
+The epoch-1 `0xFF02` extension, with `context_leaf_key` the admin operator's host key, `key_positions_hash` Vector 102's value, every 32-byte hash as lowercase hexadecimal, and `operator_set_hash` the `SCP-CONTEXT-OPERATOR-SET-V2:` digest over the operator set and both assignment digests (`05-contexts.md` §5.16.4), in RFC 8785 form (1297 bytes):
+
+```
+  {"binding_epoch":0,"ceiling_hash":"2ddd60c2802b38ab8df9b4d931884a88014ac8dae4a4ee3b134577bda7dd3b79","ceiling_policy":0,"context
+  _id":"ctx-c8f1d78906381578e81851791cd921bf0751992e4f19d34e52a96a725b8b78fc","context_leaf_index":0,"context_leaf_key":"03c687784
+  28c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e","context_mode":0,"context_update_run":0,"creation_timestamp_secs":170
+  0000000,"creator_did":"scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq","economic_policy_hash":"74234e98afe7498fb5daf1f
+  36ac2d78acc339464f950703b8c019892f982b90b","genesis_hash":"1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7","go
+  vernance_actor":null,"governance_epoch":0,"governance_policy_hash":"c7c7eb6c74707da2fbac54a4aaed6cffa852e796d455ca7557bf427d2d53
+  feb5","governance_state_hash":"05792f3f1328a11fd33d7382a5ca58a599732baf07ae058c44c644bed44cdbef","join_key_hash":"4750d291653b40
+  8c99b4756f40259f135136235180855a9ddfa181252f734b0c","key_positions_hash":"c32ecfd905718ecb7701ecc865b99e5065173e87b72ea6b42b11dc
+  93f16214d4","log_head_hash":"1f09f51ee1813e8665062b0795f10a7677029e84cef406474557439ef7313f33","operator_set_hash":"c79b1ee3f51e
+  3aa0512c8e825e3a2727967d022d4c9f92e9d66e243c64db310a","parent_context_ids":[],"parent_governance_hash":null,"promotion_policy":0
+  ,"ttl_secs":3600}
+SHA-256: 0xda90439f2db0543966ea153f8cd7facc003353561391f6f8abaa90190c12e434
+```
+
+The position-2 baseline carries the 9 fields "Founding region" gives, with `economic_policy` `null` and `open_proposals` `[]`, under both operators' record signatures:
+
+```
+baseline_digest:
+  0x4f33cf5912ff2b2546b0619524a03250614e7894767e32d47905998c4db8133b
+Baseline frame body: 3101 bytes, SHA-256
+  0xeb40e39a1d79b9e44a6296f6320ae4f817de8f80d3a74ef65a5eb321018a329c
+```
+
+### Vector 112: a close notice
+
+Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key the first 16 bytes of SHA-256(`SCP test vector governance leaf key`) in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The seal's salt is the fixture "close notice seal salt".
+
+A vector built from the Rust implementation must cover what this one cannot: a TTL-close Commit of a group its context leaf founded, processed by a second member, with the governance-leaf key taken from that group's MLS exporter before the merge and the notice built from that member's state; and the founding Commit's item at position 2, whose `entry_digest_2` replaces Vector 103's fixture.
+
+```
+group_id:
+  0x790c1b078b3404ac66ee4ae3f496b15af8fa2742f42fe4672e52f2c2fe422c79
+ContextExpired, sequence 4 (263 bytes):
+  99ae436f6e7465787445787069726564d9446374782d633866316437383930363338313537386538313835313739316364393231626630373531393932653466
+  31396433346535326139366137323562386237386663ce6553ff100491c40691ce6553ff10dc00203cccdfccabcc96ccc3cccacce3cccdccf464ccd6ccfc30cc
+  92cc98cc98cceecc9eccb70f3a6033563476ccfcccb2ccaeccdcccf4ccfac4400000000000000000000000000000000000000000000000000000000000000000
+  0000000000000000000000000000000000000000000000000000000000000000a423637478c42000000000000000000000000000000000000000000000000000
+  00000000000000
+block body: 271 bytes; block additional data:
+  534350470100000020790c1b078b3404ac66ee4ae3f496b15af8fa2742f42fe4672e52f2c2fe422c79000000000000000100000000
+governance block: 32805 bytes, SHA-256
+  0x189f5d13ef9e51a7ef8399ed9c6ee310865213968f5138c01e8de2d25ff35330
+mls: 32954 bytes; item: 32975 bytes
+item_hash:
+  0x66932732901f097c702bec95bda4d51531320eae3782899d7bbe3c020d376fdc
+entry_digest_3:
+  0x771b3ada0c48e51362183080ccfec1f60fcc81960561aa0e8cde8a94c4b0a32d
+chain entry: 430 bytes, SHA-256
+  0x18edc6f54fa338e42e67b9191d06b501b71cb290068210ea3596cf35d3bf111c
+notice: 33841 bytes, SHA-256
+  0xfe7b00a6b5675c1d56e37571a2e7eda45b92af76d80917000d9f09f2d33989fc
+seal key:
+  0xc9647da5d8394e33a8a24f86346978596cba87393925ae47f11b14fb3c9eb195
+sealed notice: 33889 bytes, SHA-256
+  0xc56bbf1d6d136084c8d9654dc914bcdd1198250ed52f2a13028a13fcca7eeec7
+```
+
+### Vector 113: founding evidence over an off-shape baseline
+
+Founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) against Vector 111's context. `g` is Vector 101's genesis record and `c` Vector 111's. `si` is the start record item `0x01 ‖ BE32(2) ‖` both of Vector 111's host assignments, and `se` its chain entry at position 1: `genesis_hash`, position 1, the item hash of `si` under kind 0x11, the `entry_digest` of position 0, whose item hash is `genesis_hash` and whose previous-entry digest is SHA-256(0x00) (`05-contexts.md` §5.16.5), and both operators' record signatures. The off-shape baseline differs from Vector 111's only in `capability_ceiling`, which adds `media:voice`, and both operators sign it. `bh` is its hash form: `p_add` 2, `entry_digest_2`, `BE32(9)`, the nine field hashes, and both record signatures; `v` is `BE32(0)`, because the first condition compares hashes and reads no field. The evidence proves misconduct: `bh`'s `p_add` is 2, and its hash at index 3, `capability_ceiling`, differs from SHA-256 of `c`'s `ceiling` in the form `05-contexts.md` §5.13.3 rule 4 gives. It names both operators, because `bh` carries both record signatures. The honest negative takes Vector 111's baseline in the same hash form; every hash it holds equals the one "Founding region" gives, so it proves no misconduct. Both evidences have one length, because the hash form holds only fixed-width hashes.
+
+```
+entry_digest, position 1:
+  0x5648586cea5aa7eb551bd7bbe7489467ba7d341f4ad3c85da2a4e41b93afe254
+se: SHA-256
+  0x4c3427939faa023d548f589c02aafb5cad7daec69d0b88ccc99e64908e1fe0f6
+off-shape baseline_digest:
+  0x7c4fb17928c1f948628f0437156fe0c45dc8504e8d6de8524c613be285a58a4d
+evidence (off-shape, misconduct): 4248 bytes; evidence_hash
+  0x081e78baa0f360a31b1a15fee5512c3f7c604dce0884861c27f25a6c4c853857
+evidence (honest, no misconduct): 4248 bytes; evidence_hash
+  0x3144cbbd36102ab2bd6dd58bfc8d1017c8ad6b33eed0e7b706b1cdb0158c6824
+```

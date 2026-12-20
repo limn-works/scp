@@ -73,36 +73,31 @@
     },
     {
       "id": "SHB-002",
-      "title": "Run a co-located SDK participant client (bundled shape) on a loopback relay for the self-host publish path",
+      "title": "Run the bundled self-host participant as a member client of a running context the node hosts",
       "gate": "gate-self-host-1",
       "priority": "P0",
       "severity": "critical",
       "status": "pending",
       "files": [
         "crates/scp-node/src/main.rs",
-        "crates/scp-node/src/self_host.rs"
+        "crates/scp-node/src/self_host.rs",
+        "crates/scp-node/src/host/mod.rs"
       ],
-      "description": "Self-host mode publishes broadcast site assets and then projects them. Per ADR-053 and §10.17 (Node vs. Participant), the publishing actor is NOT the node participating in a context — it is a co-located SDK participant client (a Supervisor / ContextManager) running inside the node process (the BUNDLED deployment shape), sharing the node's custody. This story builds that bundled run path: construct an `ApplicationNode` via `ApplicationNodeBuilder::no_domain()` (per §10.12.8, §10.12.11) AND a co-located Supervisor connected to the node's own loopback relay (`ws://127.0.0.1:<relay_port>/scp/v1`, `RelayUrlSource::DhtResolved`, authenticated with the node's bridge bearer token; `connect_loopback_supervisor` in `crates/scp-node/src/self_host.rs`). The co-located participant MUST be constructed as a REAL participant: its `KeyResolver` MUST be the production resolver that extracts a voter's key from their resolved key state, keyed by the requested `SigningKeyId` (built via the hoisted `verifying_key_from_document` helper that SHB-008 places in `scp-identity` and that the FFI bridges' `document_vm_key_resolver` also consumes), NOT the `Arc::new(|_, _| None)` stub currently in `connect_loopback_supervisor`. The Supervisor publishes sealed `BroadcastContent` envelopes onto that relay's blob storage and `commit_deploy` scans the same relay's blob storage — communication is via the loopback relay, NOT a directly-shared `Arc` blob backend between Supervisor and node. This closes the publish -> commit_deploy loop. Asset publication and projection activation are SHB-003; this story is the runtime wiring (no_domain node + loopback-relay-connected real-resolver Supervisor) only.",
+      "description": "`10-infrastructure-and-self-hosting.md` §10.17 \"Bundled\": in self-host mode the publishing participant is a member client co-located with the node, not the node itself. `scp-node --self-host` starts the site's broadcast context in its own context host (RCTX-015), and the co-located member client reaches that running context over a context link on loopback (`05-contexts.md` §5.16.7 \"Context link\", RCTX-031), submits `BroadcastContent` through that link, and reads no hosted state directly. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "Self-host run path constructs the node via `ApplicationNodeBuilder::no_domain()`: `grep -q 'no_domain()' crates/scp-node/src/main.rs` returns true on the self-host code path",
-        "Self-host run path constructs an in-process Supervisor connected to the node's own loopback relay: test `self_host_uses_selfhost_surface_and_loopback_relay` asserts the self-host surface is selected and the Supervisor publishes via a `127.0.0.1` loopback relay URL",
-        "Behind a tunnel/proxy (`SCP_NODE_SELF_HOST_NO_NAT=1`), the loopback relay URL is used without running the STUN probe: test `skip_nat_probe_uses_loopback_relay_url_without_probing` asserts the loopback relay URL is bound and no NAT probe is performed",
-        "Self-host run path does NOT call `.domain()` or provision ACME TLS: test `self_host_no_domain_skips_acme` asserts no ACME/domain TLS provisioning is invoked on the self-host path",
-        "End-to-end publish -> commit -> serve through the loopback relay succeeds: test `self_host_shares_single_root_storage_handle_and_serves` publishes assets through the Supervisor over the loopback relay and asserts the node serves them (proving the publish->commit_deploy loop closes over one shared root storage handle)",
-        "The co-located participant uses the REAL document-derived KeyResolver, not the |_,_| None stub: CI command `grep -q 'verifying_key_from_document' crates/scp-node/src/self_host.rs` returns true",
-        "The forbidden stub is absent (reformat-robust): CI command `rg -U --multiline 'Arc::new\\(\\s*\\|[^|]*\\|\\s*\\{?\\s*None' crates/scp-node/src/self_host.rs` returns no match (catches inline, block-body, and multiline-arg reformattings of the constant-None KeyResolver in connect_loopback_supervisor; the load-bearing gate is the positive resolves-test below)",
-        "The resolver actually resolves: test `self_host_supervisor_keyresolver_resolves_active_key` registers a key state and asserts the co-located Supervisor's KeyResolver returns Some(verifying_key) for SigningKeyId::Active and None for an unknown identifier (proving it is not the constant-None stub)"
+        "`scp-node --self-host` starts the site's broadcast context in its own context host.",
+        "The co-located member client reaches that running context over a context link on loopback.",
+        "The publish path submits `BroadcastContent` through that link.",
+        "The member client reads no hosted state directly."
       ],
       "actionItems": [
-        "Add a `run_self_host` function in main.rs guarded by the self_host CliConfig field",
-        "Build the ApplicationNode with `ApplicationNodeBuilder::no_domain()`",
-        "Construct a co-located Supervisor/ContextManager connected to the node's loopback relay (bridge-bearer-authenticated) in `self_host.rs`",
-        "Replace the `Arc::new(|_, _| None)` KeyResolver in connect_loopback_supervisor with the real resolver built from the hoisted `verifying_key_from_document` helper (SHB-008) over the node's DID resolver",
-        "Add tests: self_host_uses_selfhost_surface_and_loopback_relay, skip_nat_probe_uses_loopback_relay_url_without_probing, self_host_no_domain_skips_acme, self_host_shares_single_root_storage_handle_and_serves, self_host_supervisor_keyresolver_resolves_active_key"
+        "Start the site's broadcast context in the node's context host in self-host mode.",
+        "Connect the co-located member client over a loopback context link and route the publish path through it.",
+        "Add the tests the criteria name."
       ],
       "blockedBy": [
-        "SHB-001",
-        "SHB-008"
+        "RCTX-015",
+        "RCTX-031"
       ],
       "sources": [
         {
@@ -110,24 +105,12 @@
           "section": "## 10.17 Node vs. Participant"
         },
         {
-          "file": ".docs/specs/10-infrastructure-and-self-hosting.md",
-          "section": "### 10.12.8 ApplicationNode Integration"
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
         },
         {
-          "file": ".docs/specs/10-infrastructure-and-self-hosting.md",
-          "section": "### 10.12.11 Self-Hosted Website Surface"
-        },
-        {
-          "file": ".docs/specs/18-addressability-and-deployment.md",
-          "section": "## 18.6 Application Node"
-        },
-        {
-          "file": ".docs/adrs/phase-2.md",
-          "section": "## ADR-053: Node Is Infrastructure; Participation Is an SDK Client"
-        },
-        {
-          "file": ".docs/adrs/phase-2.md",
-          "section": "## ADR-035: Local HTTP Control API and Broadcast Projection"
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.1 Where a Context Runs"
         }
       ],
       "details": {
