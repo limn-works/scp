@@ -115,6 +115,7 @@ Highest priority. Raw bytes + dictionary. Any of these panicking is a P0 securit
 | `fuzz_webpush_token` | B1 | Raw bytes | `webpush_token.dict` | 4 KiB |
 | `fuzz_sender_key_dist` | B2 | Raw bytes | `msgpack_sender_key.dict` | 64 KiB |
 | `fuzz_scp_credential` | B2 | Raw bytes | `msgpack_credential.dict` | 32 KiB |
+| `fuzz_context_submission` | B1 | Raw bytes | `fuzz_context_submission.dict` | 128 KiB |
 
 ### Tier 2 — Parsers & Content Trust Boundaries (5 min nightly)
 

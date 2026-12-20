@@ -89,6 +89,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_context_submission"
+path = "fuzz_targets/fuzz_context_submission.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_sender_key_dist"
 path = "fuzz_targets/fuzz_sender_key_dist.rs"
 test = false
