@@ -25,6 +25,9 @@ use super::wire::{GovernanceWireError, decode_action};
 use super::{
     AccessScope, GovernanceAction, GovernanceModelConfig, GovernanceReconfigAction, ProposalId,
 };
+use crate::context::leaf_owner::{
+    GovernanceLeaf, GovernanceStep, LeafOwner, StateChange, classify_leaf,
+};
 use crate::context::params::{MemoryScope, PseudonymRotationPolicy, PseudonymRotationPolicyError};
 use crate::context::roles::{
     Capability, CapabilityCeiling, ContextRoleState, HeldCapabilities, MemberRoster,
@@ -337,12 +340,6 @@ pub enum GovernanceStateError {
     /// run"), so no verified log holds that leaf either.
     #[error("{0:?} leaves are never derived by a Commit")]
     NotDerived(EventType),
-    /// A `KeyPositionRecorded` leaf records one identity's key position,
-    /// which the key positions of `09-security-model.md` §9.7.1 hold beside
-    /// this state with their own `key_positions_hash` (`05-contexts.md`
-    /// §5.13.3 rule 17), so this state never applies it.
-    #[error("a KeyPositionRecorded leaf applies to the key positions, not the governance state")]
-    KeyPositionLeaf,
     /// A role, ceiling or signer rule refused the change.
     #[error(transparent)]
     Role(#[from] RoleError),
@@ -642,127 +639,6 @@ fn signers_of(model: &GovernanceModelConfig) -> &[DID] {
 // GovernanceState
 // ---------------------------------------------------------------------------
 
-/// The step [`GovernanceState::apply_leaf`] runs for a leaf type that
-/// changes the state.
-#[derive(Debug, Clone, Copy)]
-enum LeafStep {
-    MemberJoined,
-    MemberLeft,
-    MemberReset,
-    TtlExtended,
-    ActionExecuted,
-    ContextExpired,
-}
-
-impl LeafStep {
-    /// The step for a leaf of `event_type`: `Some` for the six types that
-    /// change the state, `None` for a type that changes no state member, and
-    /// an error for a type the state refuses. The match names every variant
-    /// and has no catch-all arm, so a new event type does not compile until
-    /// it takes a side.
-    const fn of(event_type: EventType) -> Result<Option<Self>, GovernanceStateError> {
-        let step = match event_type {
-            EventType::MemberJoined => Self::MemberJoined,
-            EventType::MemberLeft => Self::MemberLeft,
-            EventType::MemberReset => Self::MemberReset,
-            EventType::TtlExtended => Self::TtlExtended,
-            EventType::GovernanceActionExecuted => Self::ActionExecuted,
-            EventType::ContextExpired => Self::ContextExpired,
-            // Stub — see RCTX-062
-            EventType::OutletRegistered
-            | EventType::OutletUpdated
-            | EventType::OutletRemoved
-            // Stub — see SCP-335
-            | EventType::TokenRevoked
-            | EventType::CeilingModificationPending
-            // Stub — see SCP-337
-            | EventType::Checkpoint => {
-                return Err(GovernanceStateError::Unapplied(event_type));
-            }
-            EventType::KeyPositionRecorded => {
-                return Err(GovernanceStateError::KeyPositionLeaf);
-            }
-            // Each records one governance action's execution, which the
-            // `GovernanceActionExecuted` leaf records, and no step of §7.3.1.1
-            // derives it ("Which leaves are governance leaves").
-            EventType::RoleAssigned
-            | EventType::AdminTransferred
-            | EventType::CeilingModified
-            | EventType::MemberSuspended
-            | EventType::MemberSuspendedAll
-            | EventType::MemberUnblocked
-            | EventType::AccessRestored
-            | EventType::AccessRevoked
-            | EventType::SignerAdded
-            | EventType::SignerRemoved
-            | EventType::ThresholdModified
-            | EventType::GovernanceReconfigured
-            | EventType::ContextPromoted
-            | EventType::EconomicPolicyLocked
-            | EventType::EconomicPolicyChanged
-            | EventType::EconomicPolicyApplied
-            | EventType::PseudonymRotationPolicyModified
-            | EventType::MemberBlocked
-            | EventType::ChildContextCreated
-            | EventType::GovernanceDeadlockRecovery
-            | EventType::PruningPolicyModified
-            | EventType::HardRateLimitModified
-            | EventType::ContentKeysRotated
-            | EventType::ContextMigrationStarted
-            | EventType::ContextMigrationCancelled
-            | EventType::SpendApproved
-            | EventType::OutletInterfaceEstablished
-            | EventType::ConsequenceEscalatedToSuspendAll
-            // Step 1.6 derives it only for a consequence rule, and creation
-            // rejects every consequence rule while the open-questions entries
-            // "Consequence triggers over governance state" and "Rate-triggered
-            // consequences" stand (§7.3.7, "Where consequences run").
-            | EventType::ConsequenceEnforced => {
-                return Err(GovernanceStateError::NotDerived(event_type));
-            }
-            EventType::ContextCreated
-            | EventType::ContextClosing
-            | EventType::ContextClosed
-            | EventType::MessageSent
-            | EventType::OutletInvoked
-            | EventType::OutletVerified
-            | EventType::GovernanceAction
-            | EventType::ConsistencyCheckpoint
-            | EventType::AbsenceProofRequested
-            | EventType::KeyEpochAdvance
-            | EventType::MediaSessionStarted
-            | EventType::MediaSessionEnded
-            | EventType::PaymentReceived
-            | EventType::SpendingUcanGranted
-            | EventType::SpendingUcanRevoked
-            | EventType::GovernanceProposalCreated
-            | EventType::GovernanceVoteCast
-            | EventType::GovernanceVoteWithdrawn
-            | EventType::GovernanceProposalResolved
-            | EventType::GovernanceConflictDetected
-            | EventType::GovernanceConflictResolved
-            | EventType::ProvenanceAttached
-            | EventType::ProvenanceReceived
-            | EventType::GovernanceFreezeExpired
-            | EventType::CommitBroadcasted
-            | EventType::CommitBroadcastPending
-            | EventType::ContextTombstoned
-            | EventType::TtlExtensionRejected
-            | EventType::PaymentCaptureFailed
-            | EventType::ConsequenceTriggered
-            | EventType::ConsequenceEnforcementFailed
-            | EventType::CommitBroadcastSucceeded
-            | EventType::CommitBroadcastFailed
-            | EventType::RecoveryEpochAdvanced
-            | EventType::AppBound
-            | EventType::AppUnbound
-            | EventType::CrossContextOutletInvoked
-            | EventType::CrossContextDivergenceMarker => return Ok(None),
-        };
-        Ok(Some(step))
-    }
-}
-
 /// The governance state of `07-trust-validation-and-capabilities.md`
 /// §7.3.1.1, "Governance state every member holds identically".
 ///
@@ -777,12 +653,12 @@ impl LeafStep {
 /// second pair start empty, as they do at creation, and stay private until a
 /// leaf fills them; [`Self::apply_leaf`] refuses the leaves that would.
 ///
-/// Spec 07's `key_positions` is held outside this type, because
-/// `05-contexts.md` §5.13.3 rule 17 commits key positions by their own
-/// `key_positions_hash` and not by `governance_state_hash`. Part 2 of SCP-401
-/// adds the type that holds it. [`Self::apply_leaf`] refuses the
-/// `KeyPositionRecorded` leaf that moves a position with
-/// [`GovernanceStateError::KeyPositionLeaf`].
+/// Spec 07's `key_positions` is not a field of this type: SCP-401 holds them
+/// in [`KeyPositions`](crate::context::key_positions::KeyPositions) beside
+/// this state, committed by their own `key_positions_hash` and not by
+/// `governance_state_hash` (`05-contexts.md` §5.13.3 rule 17).
+/// [`classify_leaf`] routes each `KeyPositionRecorded` leaf there, and
+/// [`Self::apply_leaf`] takes only the leaves it routes here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GovernanceState {
     /// Each member's identifier and the name of its role.
@@ -879,6 +755,10 @@ impl GovernanceState {
 
     /// The state the genesis values and `leaves`, applied in order, give.
     ///
+    /// Each leaf goes through [`classify_leaf`]: the state applies the leaves
+    /// it owns and passes over the `KeyPositionRecorded` leaves, which the key
+    /// positions fold, and the leaves no state folds.
+    ///
     /// # Errors
     ///
     /// An error of [`Self::genesis`];
@@ -897,12 +777,16 @@ impl GovernanceState {
                 return Err(GovernanceStateError::SequenceNotIncreasing { previous, sequence });
             }
             previous = Some(sequence);
-            state.apply_leaf(leaf)?;
+            match classify_leaf(leaf) {
+                LeafOwner::Governance(leaf) => state.apply_leaf(leaf)?,
+                LeafOwner::KeyPositions(_) | LeafOwner::Unfolded(_) => {}
+            }
         }
         Ok(state)
     }
 
-    /// Applies one commit-ordered leaf.
+    /// Applies one commit-ordered leaf of a type this state owns, as
+    /// [`classify_leaf`] routed it.
     ///
     /// The caller passes only a leaf it built for its own log, or one a
     /// verification that consumed the received leaf returned
@@ -913,12 +797,10 @@ impl GovernanceState {
     /// `MemberJoined`, `MemberLeft`, `MemberReset`, `TtlExtended`,
     /// `GovernanceActionExecuted` and `ContextExpired` leaves change the
     /// state. A leaf whose effect spec 07 §7.3.1.1 defines and this state does
-    /// not apply yet is refused with [`GovernanceStateError::Unapplied`], a
-    /// per-action leaf of ADR-011 that no Commit derives with
-    /// [`GovernanceStateError::NotDerived`], a `KeyPositionRecorded` leaf with
-    /// [`GovernanceStateError::KeyPositionLeaf`], and every other leaf leaves
-    /// the state unchanged. The state reads the leaf's `event_type`, `sequence`
-    /// and `payload`, and no other field.
+    /// not apply yet is refused with [`GovernanceStateError::Unapplied`], and
+    /// a per-action leaf of ADR-011 that no Commit derives with
+    /// [`GovernanceStateError::NotDerived`]. The state reads the leaf's
+    /// `event_type`, `sequence` and `payload`, and no other field.
     ///
     /// The rules this function checks are those the state's own fields
     /// decide. It leaves to the receiver's Commit check `anchor_seq ≤ N`,
@@ -931,23 +813,30 @@ impl GovernanceState {
     /// A [`GovernanceStateError`] naming the rule the leaf breaks. The state
     /// is then unchanged: the leaf is applied to a copy that replaces the
     /// state only when every step succeeds.
-    pub fn apply_leaf(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
-        let Some(step) = LeafStep::of(leaf.event_type())? else {
-            return Ok(());
+    pub fn apply_leaf(&mut self, leaf: GovernanceLeaf<'_>) -> Result<(), GovernanceStateError> {
+        let change = match leaf.step() {
+            GovernanceStep::Change(change) => change,
+            GovernanceStep::Unapplied => {
+                return Err(GovernanceStateError::Unapplied(leaf.leaf().event_type()));
+            }
+            GovernanceStep::NotDerived => {
+                return Err(GovernanceStateError::NotDerived(leaf.leaf().event_type()));
+            }
         };
         if let Some(closed_at) = self.closed_at {
             return Err(GovernanceStateError::AlreadyClosed { closed_at });
         }
+        let leaf = leaf.leaf();
         let sequence = leaf.sequence();
         let payload = leaf.payload();
         let mut next = self.clone();
-        match step {
-            LeafStep::MemberJoined => next.member_joined(sequence, payload)?,
-            LeafStep::MemberLeft => next.member_left(sequence, payload)?,
-            LeafStep::MemberReset => next.member_reset(payload)?,
-            LeafStep::TtlExtended => next.ttl_extended(payload)?,
-            LeafStep::ActionExecuted => next.action_executed(sequence, payload)?,
-            LeafStep::ContextExpired => next.expire(sequence, payload)?,
+        match change {
+            StateChange::MemberJoined => next.member_joined(sequence, payload)?,
+            StateChange::MemberLeft => next.member_left(sequence, payload)?,
+            StateChange::MemberReset => next.member_reset(payload)?,
+            StateChange::TtlExtended => next.ttl_extended(payload)?,
+            StateChange::ActionExecuted => next.action_executed(sequence, payload)?,
+            StateChange::ContextExpired => next.expire(sequence, payload)?,
         }
         *self = next;
         Ok(())
