@@ -280,7 +280,7 @@ fn receive_via_verify_and_unwrap(
         ctx_str,
         BOB_DID,
         bob_access_key,
-        false,
+        crate::helpers::ReceiveRoute::Application,
     )
 }
 

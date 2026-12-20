@@ -13552,6 +13552,23 @@ impl DeliverFixture {
         aad_sequence: u64,
         payload: &[u8],
     ) -> (scp_runtime_core::envelope::inner::InnerEnvelope, [u8; 32]) {
+        self.alice_inner_of_type(
+            ctx_str,
+            aad_sequence,
+            payload,
+            scp_protocol::envelope::inner::MessageType::Content,
+        )
+    }
+
+    /// Alice's correctly signed inner envelope of `message_type` for
+    /// `payload` at sender sequence `aad_sequence`, before sealing.
+    fn alice_inner_of_type(
+        &self,
+        ctx_str: &str,
+        aad_sequence: u64,
+        payload: &[u8],
+        message_type: scp_protocol::envelope::inner::MessageType,
+    ) -> (scp_runtime_core::envelope::inner::InnerEnvelope, [u8; 32]) {
         let clock: Arc<dyn scp_clock::Clock> = Arc::new(scp_clock::SystemClock);
         let recipients =
             std::collections::HashMap::from([(Self::BOB.to_owned(), self.bob_access_key.clone())]);
@@ -13569,7 +13586,7 @@ impl DeliverFixture {
                     &recipients,
                     aad_sequence,
                     None,
-                    scp_protocol::envelope::inner::MessageType::Content,
+                    message_type,
                 ),
             )
             .expect("alice builds the inner envelope")
@@ -13687,6 +13704,60 @@ fn deliver_incoming_rejects_inner_sender_other_than_mls_sender() {
         lookups.load(Ordering::SeqCst) - before,
         0,
         "no key may be resolved for a mismatched sender"
+    );
+}
+
+/// `05-contexts.md` §5.9.1 "Receive path": a member hands a
+/// `GovernanceProposal` (0x06) or `GovernanceVote` (0x07) message to its
+/// governance engine, never to the application. Until that intake exists the
+/// production receive path refuses both, correctly signed by a member, with
+/// a typed error; neither is delivered, and neither moves the recv floor.
+/// A `Content` envelope from the same sender at the same sequence is then
+/// delivered, so the refusal consumed nothing.
+#[cfg(feature = "testing")]
+#[test]
+fn deliver_incoming_refuses_governance_message_types() {
+    use scp_protocol::envelope::inner::MessageType;
+
+    let ctx_str = "deliver-incoming-governance-types";
+    let resolver = scp_runtime_core::crypto::mls::two_party_test_support::pair_resolver_for_test(
+        DeliverFixture::ALICE,
+        DeliverFixture::BOB,
+    );
+    let mut fx = DeliverFixture::new(ctx_str, resolver);
+
+    for (message_type, byte) in [
+        (MessageType::GovernanceProposal, "0x06"),
+        (MessageType::GovernanceVote, "0x07"),
+    ] {
+        let (inner, ctx_id) =
+            fx.alice_inner_of_type(ctx_str, 1, b"governance record", message_type);
+        let blob = fx.seal_inner_from_alice(&ctx_id, &inner, 1);
+        let result = fx.deliver(ctx_str, blob);
+        assert!(
+            matches!(&result, Err(ContextError::GovernanceFailed(m)) if m.ends_with(byte)),
+            "message type {byte} must be refused, got {result:?}"
+        );
+        assert!(
+            fx.bob_sup
+                .export_recv_sequence_floors_for_test(&fx.ctx_bytes)
+                .is_empty(),
+            "a refused {byte} envelope must not move the recv floor"
+        );
+    }
+
+    let (inner, ctx_id) = fx.alice_inner(ctx_str, 1, b"content after refusal");
+    let blob = fx.seal_inner_from_alice(&ctx_id, &inner, 1);
+    let delivered = fx
+        .deliver(ctx_str, blob)
+        .expect("the content envelope is delivered");
+    assert!(
+        matches!(
+            &delivered,
+            scp_runtime_core::context::actor::commands::DeliverOutcome::Application((pt, _))
+                if pt.as_slice() == b"content after refusal"
+        ),
+        "got {delivered:?}"
     );
 }
 
