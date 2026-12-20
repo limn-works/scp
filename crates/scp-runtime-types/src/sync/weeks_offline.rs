@@ -37,8 +37,12 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use scp_did::DID;
-use scp_protocol::crypto::canonical::{CanonicalField, canonical_hash};
+use std::str::FromStr;
+
+use scp_did::{DID, Identifier};
+use scp_protocol::context::governance::wire::{
+    Field, GovernanceWireError, ResetReason, ResetRequestPreimage,
+};
 use scp_protocol::sync::{ContextId, Ed25519Signature, SyncError, SyncOutcome};
 
 /// Safely compare a `u64` against a `usize` without truncation.
@@ -89,12 +93,6 @@ pub const RESET_WELCOME_TIMEOUT_SECS: u64 = 60;
 /// Prevents unbounded memory growth if the transition stalls.
 pub const MAX_INFLIGHT_QUEUE_SIZE: usize = 500;
 
-/// Domain separator for `ResetRequest` canonical hash (§23, ADR-029).
-///
-/// Used in `SHA-256(domain_separator || field_1 || ... || field_N)` to produce
-/// the bytes that are signed and verified.
-pub const RESET_REQUEST_DOMAIN_SEPARATOR: &str = "SCP-RESET-REQUEST-V1:";
-
 /// Maximum age of a `ResetRequest` before it is rejected as stale (seconds).
 ///
 /// A 30-second freshness window prevents replaying captured reset requests
@@ -122,97 +120,78 @@ pub const RESET_REQUEST_NONCE_TTL_SECS: u64 = 60;
 pub const MAX_NONCE_CACHE_ENTRIES: usize = 10_000;
 
 // ---------------------------------------------------------------------------
-// ResetReason
-// ---------------------------------------------------------------------------
-
-/// Why a group state reset was triggered.
-///
-/// Carried in the member's signed [`ResetRequest`]. The event log records a
-/// reset in a `MemberReset` leaf whose payload is
-/// `scp_event_log::payload::MemberResetPayload`, which holds a requested
-/// reset's reason as text in its `reason` field
-/// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6). See ADR-029
-/// section 4.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ResetReason {
-    /// Offline duration exceeded the 7-day threshold.
-    ExtendedOffline {
-        /// How long the member was offline, in seconds.
-        offline_duration_secs: u64,
-    },
-    /// Epoch catch-up failed after exhausting all recovery sources.
-    CatchUpFailed {
-        /// Recovery sources that were attempted before giving up.
-        attempted_sources: Vec<String>,
-    },
-    /// Governance-initiated reset (future: ADR-031 governance action).
-    GovernanceAction {
-        /// The governance proposal ID that triggered the reset.
-        proposal_id: String,
-    },
-}
-
-impl std::fmt::Display for ResetReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ExtendedOffline {
-                offline_duration_secs,
-            } => {
-                let days = offline_duration_secs / 86_400;
-                write!(f, "extended offline ({days} days)")
-            }
-            Self::CatchUpFailed { attempted_sources } => {
-                write!(
-                    f,
-                    "catch-up failed (tried: {})",
-                    attempted_sources.join(", ")
-                )
-            }
-            Self::GovernanceAction { proposal_id } => {
-                write!(f, "governance action (proposal: {proposal_id})")
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // ResetRequest
 // ---------------------------------------------------------------------------
 
-/// A request to reset a member's group state.
+/// A request to reset a member's group state (`09-security-model.md` §9.5.2
+/// `ResetRequest`, `23-sync-and-offline-strategy.md` §23.5.2).
 ///
-/// Published to the relay as a plaintext (not MLS-encrypted) message, since
-/// the member may not be able to encrypt at the current epoch. Signed by the
-/// member's Active Signing Key for authentication.
+/// Published as a plaintext (not MLS-encrypted) message, since the member may
+/// not be able to encrypt at the current epoch, and signed by the member's
+/// `#active` key over [`canonical_hash`](Self::canonical_hash), the
+/// `"SCP-RESET-REQUEST-V2:"` preimage.
 ///
 /// The `nonce` field provides anti-replay protection: each request carries a
-/// cryptographically random 16-byte nonce that is included in the canonical
-/// hash (at position 5) and checked for uniqueness by the processing admin.
+/// cryptographically random 16-byte nonce that the preimage covers and the
+/// processing member checks for uniqueness.
 ///
-/// See §23.5.2, ADR-029 section 4, step 1.
+/// The reason is a [`ResetReason`], so the request carries one of its two
+/// §9.5.2 text forms and nothing else. See ADR-029 section 4, step 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResetRequest {
     /// The context in which the member needs to be reset.
     pub context_id: ContextId,
-    /// The DID of the member requesting reset.
+    /// The requesting member's identifier in its 56-byte text form.
     pub member_did: DID,
     /// The member's last known MLS epoch before going offline.
     pub last_known_epoch: u64,
+    /// Greater than every counter the member signed before in this
+    /// membership (§9.5.2 field 4).
+    pub reset_counter: u64,
+    /// The member's join point (§9.5.2 field 5).
+    pub member_since: u64,
+    /// SHA-256 of the TLS-serialized MLS `KeyPackage` the reset re-adds.
+    pub key_package_hash: [u8; 32],
+    /// SHA-256 of the removed leaf's `signature_key`, or `SHA-256(0x00)` when
+    /// the member holds no leaf.
+    pub replaced_leaf_key_hash: [u8; 32],
     /// Why the reset is being requested.
     pub reason: ResetReason,
     /// Cryptographically random 16-byte nonce for anti-replay protection.
     ///
-    /// Included in the canonical hash at position 5. The processing admin
-    /// tracks seen nonces with a 60-second TTL to reject replays.
-    ///
-    /// See §23.5.2, ADR-029 section 4.
+    /// The processing member tracks seen nonces with a 60-second TTL to
+    /// reject replays. See §23.5.2, ADR-029 section 4.
     pub nonce: [u8; 16],
     /// Unix timestamp (seconds) when the request was created.
     pub timestamp: u64,
-    /// Ed25519 signature over the canonical hash of all fields (except
-    /// signature itself). Domain separator: `"SCP-RESET-REQUEST-V1:"`.
+    /// The member's raw `r ‖ s` signature over
+    /// [`canonical_hash`](Self::canonical_hash).
     #[serde(with = "serde_bytes")]
     pub signature: Ed25519Signature,
+}
+
+/// The fields a member chooses for a [`ResetRequest`]; [`ResetRequest::new`]
+/// adds the nonce and leaves the signature empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetRequestParams {
+    /// The context in which the member needs to be reset.
+    pub context_id: ContextId,
+    /// The requesting member's identifier in its 56-byte text form.
+    pub member_did: DID,
+    /// The member's last known MLS epoch.
+    pub last_known_epoch: u64,
+    /// The member's next reset counter.
+    pub reset_counter: u64,
+    /// The member's join point.
+    pub member_since: u64,
+    /// SHA-256 of the `KeyPackage` the reset re-adds.
+    pub key_package_hash: [u8; 32],
+    /// SHA-256 of the removed leaf's `signature_key`, or `SHA-256(0x00)`.
+    pub replaced_leaf_key_hash: [u8; 32],
+    /// Why the reset is being requested.
+    pub reason: ResetReason,
+    /// Unix seconds.
+    pub timestamp: u64,
 }
 
 impl ResetRequest {
@@ -222,60 +201,56 @@ impl ResetRequest {
     /// left empty — the caller must sign `self.canonical_hash()` and set
     /// `self.signature` before transmitting.
     #[must_use]
-    pub fn new(
-        context_id: ContextId,
-        member_did: DID,
-        last_known_epoch: u64,
-        reason: ResetReason,
-        timestamp: u64,
-    ) -> Self {
+    pub fn new(params: ResetRequestParams) -> Self {
         use rand::RngCore;
         let mut nonce = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         Self {
-            context_id,
-            member_did,
-            last_known_epoch,
-            reason,
+            context_id: params.context_id,
+            member_did: params.member_did,
+            last_known_epoch: params.last_known_epoch,
+            reset_counter: params.reset_counter,
+            member_since: params.member_since,
+            key_package_hash: params.key_package_hash,
+            replaced_leaf_key_hash: params.replaced_leaf_key_hash,
+            reason: params.reason,
             nonce,
-            timestamp,
+            timestamp: params.timestamp,
             signature: Vec::new(),
         }
     }
 
-    /// Computes the canonical hash for this `ResetRequest`.
-    ///
-    /// The hash covers all fields except `signature` using the domain separator
-    /// `"SCP-RESET-REQUEST-V1:"`. Field order per §23.5.2:
-    ///
-    /// 1. `context_id` (`VarBytes`)
-    /// 2. `member_did` (`VarBytes`)
-    /// 3. `last_known_epoch` (`U64`)
-    /// 4. `reason` (`VarBytes` — Display string)
-    /// 5. `nonce` (`RawBytes` — 16 bytes, no length prefix)
-    /// 6. `timestamp` (`U64`)
-    ///
-    /// The result is the message to be signed/verified.
+    /// The canonical hash the member signs: the `"SCP-RESET-REQUEST-V2:"`
+    /// preimage of `09-security-model.md` §9.5.2 over the request's ten
+    /// fields, computed by
+    /// [`ResetRequestPreimage::digest`].
     ///
     /// # Errors
     ///
-    /// Returns [`scp_protocol::crypto::canonical::CanonicalError`] if any
-    /// variable-length field exceeds `u32::MAX` bytes.
-    pub fn canonical_hash(
-        &self,
-    ) -> Result<[u8; 32], scp_protocol::crypto::canonical::CanonicalError> {
-        let reason_str = self.reason.to_string();
-        canonical_hash(
-            RESET_REQUEST_DOMAIN_SEPARATOR,
-            &[
-                CanonicalField::VarBytes(self.context_id.as_bytes()),
-                CanonicalField::VarBytes(self.member_did.as_bytes()),
-                CanonicalField::U64(self.last_known_epoch),
-                CanonicalField::VarBytes(reason_str.as_bytes()),
-                CanonicalField::RawBytes(&self.nonce),
-                CanonicalField::U64(self.timestamp),
-            ],
-        )
+    /// [`GovernanceWireError::InvalidIdentifier`] when `member_did` is not an
+    /// identifier in its 56-byte text form, and the errors of
+    /// [`ResetRequestPreimage::digest`].
+    pub fn canonical_hash(&self) -> Result<[u8; 32], GovernanceWireError> {
+        let member_did = Identifier::from_str(self.member_did.as_ref()).map_err(|source| {
+            GovernanceWireError::InvalidIdentifier {
+                field: Field::MemberDid,
+                source,
+            }
+        })?;
+        let reason = self.reason.to_string();
+        ResetRequestPreimage {
+            context_id: &self.context_id,
+            member_did: &member_did,
+            last_known_epoch: self.last_known_epoch,
+            reset_counter: self.reset_counter,
+            member_since: self.member_since,
+            key_package_hash: &self.key_package_hash,
+            replaced_leaf_key_hash: &self.replaced_leaf_key_hash,
+            reason: &reason,
+            nonce: &self.nonce,
+            timestamp: self.timestamp,
+        }
+        .digest()
     }
 }
 
@@ -478,9 +453,8 @@ impl Default for ResetRequestNonceTracker {
 /// is automatically rolled back.
 #[derive(Debug)]
 pub struct ValidatedResetRequest<'a> {
-    /// The canonical hash that was validated. Verify the Ed25519 signature
-    /// over this hash using the member's DID verification method
-    /// (`#active` or `#agent`).
+    /// The canonical hash that was validated. Verify the member's `#active`
+    /// signature over this hash.
     pub canonical_hash: [u8; 32],
     /// RAII guard for the tentatively recorded nonce. Call
     /// [`NonceGuard::commit`] after signature verification succeeds.
@@ -502,8 +476,7 @@ pub struct ValidatedResetRequest<'a> {
 ///
 /// On success, returns a [`ValidatedResetRequest`] containing both the
 /// canonical hash and a [`NonceGuard`]. The caller must:
-/// 1. Verify the Ed25519 signature over `canonical_hash` using the member's
-///    DID verification method (`#active` or `#agent`).
+/// 1. Verify the member's `#active` signature over `canonical_hash`.
 /// 2. Call [`NonceGuard::commit`] on `nonce_guard` if signature verification
 ///    succeeds.
 ///
@@ -1083,7 +1056,7 @@ pub fn create_rejoin_plan(params: &ReJoinPlanParams<'_>) -> ReJoinPlan {
         context_id: params.context_id.to_owned(),
         member_did: params.member_did.clone(),
         last_known_epoch: params.last_known_epoch,
-        reason: params.reason.clone(),
+        reason: params.reason,
         state_preservation: params.preservation.clone(),
         inflight_handling,
     }
@@ -1257,8 +1230,8 @@ impl<T: ResetTransport> RelayBackedReJoinExecutor<T> {
     /// Validates an inbound reset request for anti-replay before processing.
     ///
     /// Performs freshness check and nonce dedup via [`validate_reset_request`].
-    /// The caller must verify the Ed25519 signature on the returned canonical
-    /// hash and call [`NonceGuard::commit`] if signature verification succeeds.
+    /// The caller must verify the member's `#active` signature on the returned
+    /// canonical hash and call [`NonceGuard::commit`] if signature verification succeeds.
     ///
     /// # Errors
     ///
@@ -1323,7 +1296,12 @@ impl<T: ResetTransport> ReJoinExecutor for RelayBackedReJoinExecutor<T> {
 )]
 mod tests {
     use super::*;
+    use scp_protocol::context::governance::wire::{CatchUpSource, CatchUpSources};
     use scp_protocol::sync::SyncPolicy;
+
+    /// A member identifier in its 56-byte text form
+    /// (`25-test-vectors.md` §25.6, Vector 8).
+    const MEMBER: &str = "scp:ufveadjgygwpujfense3z6e6jwthxmug26owvhrjnvzdfjkjrq5q";
 
     // -----------------------------------------------------------------------
     // Constants
@@ -1504,9 +1482,7 @@ mod tests {
             context_id: "ctx-bilateral",
             member_did: &DID::from("did:dht:z6MkBob"),
             last_known_epoch: 50,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
+            reason: ResetReason::extended_offline(EIGHT_DAYS_SECS),
             role_name: "member",
             preservation: StatePreservation {
                 role_to_restore: "member".to_owned(),
@@ -1546,7 +1522,11 @@ mod tests {
             member_did: &DID::from("did:dht:z6MkBob"),
             last_known_epoch: 50,
             reason: ResetReason::CatchUpFailed {
-                attempted_sources: vec!["relay".to_owned(), "peer".to_owned()],
+                sources: CatchUpSources::new(&[
+                    CatchUpSource::RunningContextCatchUp,
+                    CatchUpSource::PeerRequest,
+                ])
+                .unwrap(),
             },
             role_name: "member",
             preservation: StatePreservation {
@@ -1579,9 +1559,7 @@ mod tests {
             context_id: "ctx-1",
             member_did: &DID::from("did:dht:z6MkBob"),
             last_known_epoch: 50,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: THIRTY_DAYS_SECS,
-            },
+            reason: ResetReason::extended_offline(THIRTY_DAYS_SECS),
             role_name: "admin",
             preservation: StatePreservation {
                 role_to_restore: "admin".to_owned(),
@@ -1749,38 +1727,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // ResetReason Display tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn reset_reason_display_extended_offline() {
-        let reason = ResetReason::ExtendedOffline {
-            offline_duration_secs: FOURTEEN_DAYS_SECS,
-        };
-        let display = reason.to_string();
-        assert!(display.contains("14 days"));
-        assert!(display.contains("extended offline"));
-    }
-
-    #[test]
-    fn reset_reason_display_catch_up_failed() {
-        let reason = ResetReason::CatchUpFailed {
-            attempted_sources: vec!["relay".to_owned(), "peer".to_owned(), "welcome".to_owned()],
-        };
-        let display = reason.to_string();
-        assert!(display.contains("catch-up failed"));
-        assert!(display.contains("relay, peer, welcome"));
-    }
-
-    #[test]
-    fn reset_reason_display_governance_action() {
-        let reason = ResetReason::GovernanceAction {
-            proposal_id: "prop-42".to_owned(),
-        };
-        assert!(reason.to_string().contains("prop-42"));
-    }
-
-    // -----------------------------------------------------------------------
     // ResetRequest serialization tests
     // -----------------------------------------------------------------------
 
@@ -1788,11 +1734,13 @@ mod tests {
     fn reset_request_serializable() {
         let request = ResetRequest {
             context_id: "ctx-1".to_owned(),
-            member_did: DID::from("did:dht:z6MkBob"),
+            member_did: DID::from(MEMBER),
             last_known_epoch: 42,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
+            reset_counter: 3,
+            member_since: 7,
+            key_package_hash: [0x55; 32],
+            replaced_leaf_key_hash: [0x66; 32],
+            reason: ResetReason::extended_offline(EIGHT_DAYS_SECS),
             nonce: [0xAB; 16],
             timestamp: BASE_TIMESTAMP,
             signature: vec![0u8; 64],
@@ -1983,9 +1931,7 @@ mod tests {
             context_id: "ctx-large-group",
             member_did: &DID::from("did:member-42"),
             last_known_epoch: 100,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: FOURTEEN_DAYS_SECS,
-            },
+            reason: ResetReason::extended_offline(FOURTEEN_DAYS_SECS),
             role_name: "member",
             preservation: StatePreservation {
                 role_to_restore: "member".to_owned(),
@@ -2046,11 +1992,13 @@ mod tests {
     fn canonical_hash_is_deterministic() {
         let request = ResetRequest {
             context_id: "ctx-1".to_owned(),
-            member_did: DID::from("did:dht:z6MkBob"),
+            member_did: DID::from(MEMBER),
             last_known_epoch: 42,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
+            reset_counter: 3,
+            member_since: 7,
+            key_package_hash: [0x55; 32],
+            replaced_leaf_key_hash: [0x66; 32],
+            reason: ResetReason::extended_offline(EIGHT_DAYS_SECS),
             nonce: [0xAB; 16],
             timestamp: BASE_TIMESTAMP,
             signature: vec![0u8; 64],
@@ -2064,11 +2012,13 @@ mod tests {
     fn canonical_hash_differs_with_different_nonce() {
         let mut request = ResetRequest {
             context_id: "ctx-1".to_owned(),
-            member_did: DID::from("did:dht:z6MkBob"),
+            member_did: DID::from(MEMBER),
             last_known_epoch: 42,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
+            reset_counter: 3,
+            member_since: 7,
+            key_package_hash: [0x55; 32],
+            replaced_leaf_key_hash: [0x66; 32],
+            reason: ResetReason::extended_offline(EIGHT_DAYS_SECS),
             nonce: [0xAA; 16],
             timestamp: BASE_TIMESTAMP,
             signature: vec![0u8; 64],
@@ -2079,37 +2029,51 @@ mod tests {
         assert_ne!(hash1, hash2);
     }
 
+    /// `25-test-vectors.md` §25.6 Vector 8: the request signs the
+    /// "SCP-RESET-REQUEST-V2:" hash of these fields.
     #[test]
-    fn canonical_hash_uses_correct_domain_separator() {
-        use scp_protocol::crypto::canonical::{CanonicalField as CF, canonical_hash as ch};
+    fn canonical_hash_is_the_v2_preimage_of_vector_8() {
+        use sha2::{Digest, Sha256};
 
         let request = ResetRequest {
-            context_id: "ctx-1".to_owned(),
-            member_did: DID::from("did:dht:z6MkBob"),
+            context_id: "sync-test-context".to_owned(),
+            member_did: DID::from(MEMBER),
             last_known_epoch: 42,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
-            nonce: [0xAB; 16],
-            timestamp: BASE_TIMESTAMP,
+            reset_counter: 3,
+            member_since: 7,
+            key_package_hash: Sha256::digest(b"SCP test vector reset key package").into(),
+            replaced_leaf_key_hash: Sha256::digest(b"SCP test vector reset replaced leaf key")
+                .into(),
+            reason: ResetReason::extended_offline(691_200),
+            nonce: [
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x10, 0x11, 0x12, 0x13, 0x14,
+                0x15, 0x16,
+            ],
+            timestamp: 1_700_000_000,
             signature: vec![],
         };
-        let hash = request.canonical_hash().unwrap();
-        // Verify by manual construction using the same canonical_hash utility.
-        let reason_str = request.reason.to_string();
-        let expected = ch(
-            "SCP-RESET-REQUEST-V1:",
-            &[
-                CF::VarBytes(b"ctx-1"),
-                CF::VarBytes(b"did:dht:z6MkBob"),
-                CF::U64(42),
-                CF::VarBytes(reason_str.as_bytes()),
-                CF::RawBytes(&[0xAB; 16]),
-                CF::U64(BASE_TIMESTAMP),
-            ],
-        )
-        .unwrap();
-        assert_eq!(hash, expected);
+        assert_eq!(
+            hex::encode(request.canonical_hash().unwrap()),
+            "297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e"
+        );
+    }
+
+    #[test]
+    fn canonical_hash_refuses_a_member_did_not_in_text_form() {
+        let mut request = make_test_request([0x01; 16], BASE_TIMESTAMP);
+        request.member_did = DID::from("did:dht:z6MkBob");
+        assert!(matches!(
+            request.canonical_hash(),
+            Err(GovernanceWireError::InvalidIdentifier {
+                field: Field::MemberDid,
+                ..
+            })
+        ));
+        let tracker = ResetRequestNonceTracker::with_default_ttl();
+        assert!(matches!(
+            validate_reset_request(&request, BASE_TIMESTAMP, &tracker),
+            Err(WeeksOfflineError::CanonicalizationFailed { .. })
+        ));
     }
 
     // -----------------------------------------------------------------------
@@ -2226,11 +2190,13 @@ mod tests {
     fn make_test_request(nonce: [u8; 16], timestamp: u64) -> ResetRequest {
         ResetRequest {
             context_id: "ctx-test".to_owned(),
-            member_did: DID::from("did:dht:z6MkBob"),
+            member_did: DID::from(MEMBER),
             last_known_epoch: 100,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
+            reset_counter: 3,
+            member_since: 7,
+            key_package_hash: [0x55; 32],
+            replaced_leaf_key_hash: [0x66; 32],
+            reason: ResetReason::extended_offline(EIGHT_DAYS_SECS),
             nonce,
             timestamp,
             signature: vec![0u8; 64],
@@ -2395,32 +2361,32 @@ mod tests {
 
     #[test]
     fn reset_request_new_generates_random_nonce() {
-        let r1 = ResetRequest::new(
-            "ctx-test".to_owned(),
-            DID::from("did:dht:z6MkBob"),
-            100,
-            ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
-            BASE_TIMESTAMP,
-        );
-        let r2 = ResetRequest::new(
-            "ctx-test".to_owned(),
-            DID::from("did:dht:z6MkBob"),
-            100,
-            ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
-            BASE_TIMESTAMP,
-        );
+        let params = ResetRequestParams {
+            context_id: "ctx-test".to_owned(),
+            member_did: DID::from(MEMBER),
+            last_known_epoch: 100,
+            reset_counter: 3,
+            member_since: 7,
+            key_package_hash: [0x55; 32],
+            replaced_leaf_key_hash: [0x66; 32],
+            reason: ResetReason::extended_offline(EIGHT_DAYS_SECS),
+            timestamp: BASE_TIMESTAMP,
+        };
+        let r1 = ResetRequest::new(params.clone());
+        let r2 = ResetRequest::new(params);
         // Nonces must differ (CSPRNG).
         assert_ne!(r1.nonce, r2.nonce);
         // Signature must be empty (caller signs after construction).
         assert!(r1.signature.is_empty());
         // Other fields match inputs.
         assert_eq!(r1.context_id, "ctx-test");
-        assert_eq!(r1.member_did.as_ref(), "did:dht:z6MkBob");
+        assert_eq!(r1.member_did.as_ref(), MEMBER);
         assert_eq!(r1.last_known_epoch, 100);
+        assert_eq!(r1.reset_counter, 3);
+        assert_eq!(r1.member_since, 7);
+        assert_eq!(r1.key_package_hash, [0x55; 32]);
+        assert_eq!(r1.replaced_leaf_key_hash, [0x66; 32]);
+        assert_eq!(r1.reason, ResetReason::extended_offline(EIGHT_DAYS_SECS));
         assert_eq!(r1.timestamp, BASE_TIMESTAMP);
     }
 
