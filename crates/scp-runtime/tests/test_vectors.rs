@@ -23,6 +23,7 @@
     clippy::cast_possible_truncation
 )]
 
+use std::str::FromStr;
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
@@ -38,9 +39,8 @@ use scp_kel::{
     OperatorProof, ResolutionInput, ResolutionVerdict, ResolvedState, SourceExhaustion, SourceRead,
     classify,
 };
-use scp_protocol::context::governance::{
-    GovernanceAction, VoteType, compute_proposal_id, vote_signing_digest,
-};
+use scp_protocol::context::governance::wire;
+use scp_protocol::context::governance::{GovernanceAction, VoteType, vote_signing_digest};
 use scp_protocol::context::outlets::interface::InterfaceOffer;
 use scp_protocol::crypto::anchored_key::AnchoredKeyError;
 use scp_protocol::crypto::canonical::{CanonicalField, canonical_hash_bytes};
@@ -111,6 +111,7 @@ const ID_SENDER: &str = "scp:hv6a3pfs4qcibthh3kaekzhfo2xxqlfnie7ups6hvcsqsmkipyl
 const ID_SYNC_MEMBER: &str = "scp:ufveadjgygwpujfense3z6e6jwthxmug26owvhrjnvzdfjkjrq5q";
 const ID_PROPOSER: &str = "scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa";
 const ID_NEW_MEMBER: &str = "scp:ykcz3x3dycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja";
+const ID_VOTER: &str = "scp:bbxkpyevxkco6odwvddqgluf3ug2a3qj3lacn4olgxtpshuk4a6a";
 const ID_HPKE_SENDER: &str = "scp:jx35aojrkpxu2pjy7k6v6blpsotz5iakm7yui2t3rc6lmthfcbpa";
 const ID_ISSUER: &str = "scp:mhe6nmpij74wrgb46ngrakeetnlycmnfmcgppkfqqufyl7kkl3ia";
 const ID_SUBJECT: &str = "scp:ktarg6aqtsju6mh2ws3hk7t5kmsvmckq7d5eqwsmaw5di3e3p4ta";
@@ -645,21 +646,113 @@ fn vector_23_governance_proposal_id() {
     );
     assert_eq!(action_bytes.len(), 96);
 
-    let proposal_id = compute_proposal_id(
+    let proposer = Identifier::from_str(ID_PROPOSER).unwrap();
+    let proposal_id = wire::proposal_id(
         "gov-proposal-context",
-        &DID::from(ID_PROPOSER),
-        &action_bytes,
-        1_700_000_000,
-    );
+        &proposer,
+        &wire::encode_action(&action).unwrap(),
+        4,
+        7,
+    )
+    .unwrap();
     assert_eq!(
         hex::encode(proposal_id),
-        "15ff55609885bc70e5c7828697ce978af7c09b8d12d058fee276822d1d34e7f6"
+        "2c837cf662a1f1c96736d6f5474d335156c85ff9cef56f458de7f54578873d1f"
     );
     assert_spec_preimage(
         "vector 23",
-        "5343502d50524f504f53414c2d56313a00000014676f762d70726f706f73616c2d636f6e74657874000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d000000006553f100",
-        208,
+        "5343502d50524f504f53414c2d56323a00000014676f762d70726f706f73616c2d636f6e74657874000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d00000000000000040000000000000007",
+        216,
         &proposal_id,
+    );
+}
+
+/// §25.2 reference key `index` (0, 1 or 2).
+fn reference_key_at(index: usize) -> P256SecretKey {
+    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &unhex32(REFERENCE_KEYS[index].0))
+}
+
+/// `25-test-vectors.md` Vector 104: the V2 proposal ID over `anchor_seq` and
+/// `expires_epoch`, the proposer's `"SCP-GOVERNANCE-PROPOSAL-V1:"` hash and
+/// signature, and the voter's `"SCP-VOTE-V2:"` hash and signature.
+#[test]
+fn vector_104_proposal_id_and_votes() {
+    const CONTEXT: &str = "ctx-c8f1d78906381578e81851791cd921bf0751992e4f19d34e52a96a725b8b78fc";
+    let action = GovernanceAction::AddMember {
+        did: DID::from(ID_NEW_MEMBER),
+        role: "member".to_owned(),
+    };
+    let proposer = Identifier::from_str(ID_PROPOSER).unwrap();
+    let proposal_id = wire::proposal_id(
+        CONTEXT,
+        &proposer,
+        &wire::encode_action(&action).unwrap(),
+        4,
+        7,
+    )
+    .unwrap();
+    assert_eq!(
+        hex::encode(proposal_id),
+        "1ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5"
+    );
+    assert_spec_preimage(
+        "vector 104 proposal",
+        "5343502d50524f504f53414c2d56323a000000446374782d63386631643738393036333831353738653831383531373931636439323162663037353139393265346631396433346535326139366137323562386237386663000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d00000000000000040000000000000007",
+        264,
+        &proposal_id,
+    );
+
+    let proposer_key = reference_key_at(2);
+    let proposer_leaf = wire::leaf_key_hash(&unhex(REFERENCE_KEYS[2].3).try_into().unwrap());
+    assert_eq!(
+        hex::encode(proposer_leaf),
+        "ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86"
+    );
+    let proposal_digest =
+        wire::governance_proposal_digest(CONTEXT, &proposal_id, &proposer_leaf).unwrap();
+    assert_spec_preimage(
+        "vector 104 governance proposal",
+        "5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d633866316437383930363338313537386538313835313739316364393231626630373531393932653466313964333465353261393661373235623862373866631ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86",
+        163,
+        &proposal_digest,
+    );
+    assert_eq!(
+        hex::encode(proposal_digest),
+        "6a69f393ae575c39325970247b6ea465736f75e29482ac14f779550e7b7cde1e"
+    );
+    assert_eq!(
+        hex::encode(sign_prehash_rfc6979(&proposer_key, &proposal_digest).unwrap()),
+        "a05b142daf80e030189ff181f1127779535e95c1561f9a676a03e9ce77c51ec466e7d924dfde7b28246a1efcdb37d5881ee7d2588535c3a7fdc4d66ac95d2f91"
+    );
+
+    let voter_key = reference_key_at(1);
+    let voter_leaf = wire::leaf_key_hash(&unhex(REFERENCE_KEYS[1].3).try_into().unwrap());
+    assert_eq!(
+        hex::encode(voter_leaf),
+        "77a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d63"
+    );
+    let vote_digest = wire::vote_digest(
+        CONTEXT,
+        &proposal_id,
+        wire::VoteChoice::Approve,
+        &Identifier::from_str(ID_VOTER).unwrap(),
+        &voter_leaf,
+        7,
+    )
+    .unwrap();
+    assert_spec_preimage(
+        "vector 104 vote",
+        "5343502d564f54452d56323a000000446374782d633866316437383930363338313537386538313835313739316364393231626630373531393932653466313964333465353261393661373235623862373866631ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a500000000387363703a6262786b70796576786b636f366f647776646471676c7566337567326133716a336c61636e346f6c677874707368756b3461366177a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d630000000000000007",
+        217,
+        &vote_digest,
+    );
+    assert_eq!(
+        hex::encode(vote_digest),
+        "302a6dab8e2e96571784080d0c9daac91e1e9433599c0e1ed9e9888f066c505e"
+    );
+    assert_eq!(
+        hex::encode(sign_prehash_rfc6979(&voter_key, &vote_digest).unwrap()),
+        "64f2f7b9df6370e06cdf4958879c2a08f9451e44b8549d8520a1d66dc945c5fd68549ff372d24d251416ce2c1d8100cc0c14dc151c5c901f72d13e615e01904d"
     );
 }
 
@@ -2014,6 +2107,9 @@ fn domain_separators_are_all_unique() {
         "SCP-INNER-ENVELOPE-V1:",
         "SCP-VOTE-V1:",
         "SCP-RESET-REQUEST-V2:",
+        "SCP-PROPOSAL-V2:",
+        "SCP-GOVERNANCE-PROPOSAL-V1:",
+        "SCP-VOTE-V2:",
         "SCP-KEY-CONTINUITY-V1:",
         "SCP-PROPOSAL-V1:",
         "SCP-ATTESTATION-V1:",
