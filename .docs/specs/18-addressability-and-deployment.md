@@ -71,7 +71,7 @@ When a peer resolves an identity, the `SCPNode` entries and the fallback set tog
 
 ### 18.2.3 Multiple Node Entries
 
-An identity names the nodes that hold its public records; the fallback set guarantees first contact without them (`03-identity.md` §3.10.5, `09-security-model.md` §9.7.4.2 definitions). An identity MAY therefore name no `SCPNode` entry, and a phone-only identity names none: every publish cycle still reaches every fallback-set entry, and a resolver still finds the identity's records there. Each `SCPNode` entry adds one node to the publication set, and two entries whose nodes one operator runs add one operator, not two (`09-security-model.md` §9.7.4.2 R11). Adding or removing an entry is a fresh service record under the designated key at an incremented sequence (`03-identity.md` §3.10.13): no key event is appended and no root key is warmed.
+An identity names the nodes that hold its public records; the fallback set guarantees first contact without them (`03-identity.md` §3.10.5, `09-security-model.md` §9.7.4.2 definitions). An identity MAY therefore name no `SCPNode` entry, and a phone-only identity names none: every publish cycle still reaches every fallback-set entry, and a resolver still finds the identity's records there. Each `SCPNode` entry adds one node to the publication set, and counts toward no first-contact floor unless the node list carries its URL (`09-security-model.md` §9.7.4.2 R11). Adding or removing an entry is a fresh service record under the designated key at an incremented sequence (`03-identity.md` §3.10.13): no key event is appended and no root key is warmed.
 
 ## 18.3 .well-known/scp
 
