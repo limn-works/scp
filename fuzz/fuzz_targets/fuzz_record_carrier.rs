@@ -13,7 +13,8 @@
 //! longer than `MAX_RECORD_CHUNK_BYTES`, and
 //! `k = ⌈len(R) / MAX_RECORD_CHUNK_BYTES⌉`; its fields, `len(R)` and `k`
 //! re-encode to every input byte before the `k` chunk hashes, which follow
-//! them to the input's end. Authorizing it names exactly `k` chunk routes.
+//! them to the input's end. Authorizing founding evidence names exactly `k`
+//! chunk routes, and authorizing an invitation bundle is refused before any.
 //!
 //! I2: an input whose first byte is 0xff picks a record length from its next
 //! four bytes, up to 2 × `MAX_RECORD_CHUNK_BYTES` + 1. Founding evidence of
@@ -26,7 +27,7 @@ use scp_protocol::context::evidence::{
 };
 use scp_protocol::context::record_carrier::testing::{PassingCheck, PlainSeal};
 use scp_protocol::context::record_carrier::{
-    CarrierKind, CarrierRead, CarrierRecord, ConsentCheck, HeadRefusal, MAX_RECORD_CHUNK_BYTES,
+    CarrierError, CarrierKind, CarrierRead, CarrierRecord, ConsentCheck, HeadRefusal, MAX_RECORD_CHUNK_BYTES,
     MAX_RECORD_HEAD_BYTES, PostedRecord, ReadPost,
 };
 
@@ -84,27 +85,40 @@ fn read_any(data: &[u8]) {
                 prefix.extend_from_slice(&u32::try_from(k).unwrap().to_be_bytes());
                 assert_eq!(&data[..prefix.len()], prefix.as_slice());
                 assert_eq!(data.len(), prefix.len() + 32 * k);
-                let head = first.authorize().unwrap();
-                assert_eq!(head.chunk_routes().len(), k);
+                match kind {
+                    CarrierKind::FoundingEvidence => {
+                        assert_eq!(first.authorize().unwrap().chunk_routes().len(), k);
+                    }
+                    CarrierKind::InvitationBundle => assert_eq!(
+                        first.authorize().err(),
+                        Some(CarrierError::InvitationBundleRefused)
+                    ),
+                }
             }
             Err(_) => {}
         }
     }
 }
 
-/// Founding evidence with every field empty but `g` is 29 bytes long.
-const EMPTY_EVIDENCE_LEN: usize = 29;
+/// Founding evidence of the second condition with every field empty: 53
+/// bytes of framing. The length the input picks goes into `operator_set`,
+/// so `A` stays empty and within `MAX_RECORD_HEAD_BYTES`.
+const EMPTY_EVIDENCE_LEN: usize = 53;
 
 fn round_trip(pick: [u8; 4]) {
     let span = 2 * MAX_RECORD_CHUNK_BYTES + 2 - EMPTY_EVIDENCE_LEN;
     let len = EMPTY_EVIDENCE_LEN + usize::try_from(u32::from_be_bytes(pick)).unwrap() % span;
     let evidence = FoundingEvidence::new(FoundingEvidenceFields {
-        g: vec![0x67; len - EMPTY_EVIDENCE_LEN],
+        g: vec![],
         c: vec![],
         si: vec![],
         se: vec![],
         bh: vec![],
-        condition: FoundingCondition::FoundingRegion,
+        condition: FoundingCondition::OperatorSet {
+            governance_state: vec![],
+            host_assignments: vec![],
+            operator_set: vec![0x6f; len - EMPTY_EVIDENCE_LEN],
+        },
     })
     .unwrap();
     let posted = CarrierRecord::FoundingEvidence {
