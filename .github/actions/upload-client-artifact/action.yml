@@ -56,6 +56,15 @@ runs:
           [[ "$matched" -eq 1 ]] || { echo "::error::no path matches $pattern"; exit 1; }
         done <<< "$UPLOAD_PATHS"
         [[ "${#files[@]}" -gt 0 ]] || { echo "::error::path names nothing to upload"; exit 1; }
+        # Only Apple targets ship static archives, and their members hold LLVM bitcode
+        # from rustc's LLVM, which the runner image's older Xcode nm rejects. On macOS
+        # the check therefore reads symbols with the llvm-nm of the pinned Rust
+        # toolchain's `llvm-tools` component, the LLVM that wrote them.
+        if [[ "$RUNNER_OS" == macOS ]]; then
+          rustup component add llvm-tools
+          NM="$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-nm"
+          export NM
+        fi
         bash scripts/assert-no-dynamic-libcrypto.sh --target "$UPLOAD_TARGET" "${files[@]}"
         delimiter="files_$RANDOM$RANDOM"
         {

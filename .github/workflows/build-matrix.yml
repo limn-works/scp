@@ -676,16 +676,6 @@ jobs:
           cp "$modulemap" bindings/swift/Headers/module.modulemap
           cat bindings/swift/Headers/module.modulemap
 
-      # The XCFramework's static archives hold LLVM bitcode from rustc's LLVM, which
-      # Xcode's older LLVM rejects, so `NM` names the llvm-nm of the pinned Rust
-      # toolchain's `llvm-tools` component, the same LLVM that wrote them, for the
-      # check the upload step below runs.
-      - name: Point NM at the Rust toolchain's llvm-nm
-        shell: bash
-        run: |
-          rustup component add llvm-tools
-          echo "NM=$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-nm" >> "$GITHUB_ENV"
-
       - name: Build XCFramework
         run: |
           rm -rf bindings/swift/ScpFFI.xcframework
