@@ -973,16 +973,6 @@
           "swift": true
         },
         {
-          "name": "propose_ttl_extension",
-          "python": true,
-          "typescript": true,
-          "kotlin": false,
-          "swift": true,
-          "exemptions": {
-            "kotlin": "no SDK convenience wrapper for TTL extension"
-          }
-        },
-        {
           "name": "handle_ttl_expiry",
           "python": true,
           "typescript": true,

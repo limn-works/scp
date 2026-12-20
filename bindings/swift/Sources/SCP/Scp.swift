@@ -577,16 +577,6 @@ public extension SCP {
         await inner.contextMemberRole(handle: handle, did: did)
     }
 
-    /// Forwards to ``Scp/contextProposeTtlExtension`` on ``inner``.
-    func contextProposeTtlExtension(handle: ContextHandle, memberDid: String, proposedSeconds: UInt64) async throws -> Bool {
-        try await inner.contextProposeTtlExtension(handle: handle, memberDid: memberDid, proposedSeconds: proposedSeconds)
-    }
-
-    /// Forwards to ``Scp/contextResetTtlTimer`` on ``inner``.
-    func contextResetTtlTimer(handle: ContextHandle, newSeconds: UInt64) async throws {
-        try await inner.contextResetTtlTimer(handle: handle, newSeconds: newSeconds)
-    }
-
     /// Forwards to ``Scp/contextSend`` on ``inner``.
     func contextSend(handle: ContextHandle, identity: Identity, payload: Data, spendingUcanJwt: String?) async throws {
         try await inner.contextSend(handle: handle, identity: identity, payload: payload, spendingUcanJwt: spendingUcanJwt)

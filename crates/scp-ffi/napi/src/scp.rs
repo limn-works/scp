@@ -2422,43 +2422,6 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::run_context_propose_ttl_extension`].
-    #[napi(js_name = "contextProposeTtlExtension")]
-    pub fn context_propose_ttl_extension<'env>(
-        &self,
-        env: &'env napi::Env,
-        handle: &NapiContextHandle,
-        proposer_did: String,
-        extension_secs: u32,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
-        let this = self.clone();
-        let handle = handle.clone();
-        env.spawn_future(async move {
-            crate::napi_check_handle!(&this.inner.core, &handle);
-
-            this.run_context_propose_ttl_extension(&handle, proposer_did, extension_secs)
-                .await
-        })
-    }
-
-    /// The JS entry point of [`Self::run_context_reset_ttl_timer`].
-    #[napi(js_name = "contextResetTtlTimer")]
-    pub fn context_reset_ttl_timer<'env>(
-        &self,
-        env: &'env napi::Env,
-        handle: &NapiContextHandle,
-        new_duration_secs: u32,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
-        let this = self.clone();
-        let handle = handle.clone();
-        env.spawn_future(async move {
-            crate::napi_check_handle!(&this.inner.core, &handle);
-
-            this.run_context_reset_ttl_timer(&handle, new_duration_secs)
-                .await
-        })
-    }
-
     /// The JS entry point of [`Self::run_context_export`].
     #[napi(js_name = "contextExport")]
     pub fn context_export<'env>(
@@ -5385,31 +5348,6 @@ impl Scp {
         handle: &NapiContextHandle,
     ) -> napi::Result<()> {
         crate::context::context_handle_ttl_expiry_on(&self.inner, handle).await
-    }
-
-    /// Per-instance equivalent of the free-function `context_propose_ttl_extension`.
-    pub async fn run_context_propose_ttl_extension(
-        &self,
-        handle: &NapiContextHandle,
-        proposer_did: String,
-        extension_secs: u32,
-    ) -> napi::Result<bool> {
-        crate::context::context_propose_ttl_extension_on(
-            &self.inner,
-            handle,
-            proposer_did,
-            extension_secs,
-        )
-        .await
-    }
-
-    /// Per-instance equivalent of the free-function `context_reset_ttl_timer`.
-    pub async fn run_context_reset_ttl_timer(
-        &self,
-        handle: &NapiContextHandle,
-        new_duration_secs: u32,
-    ) -> napi::Result<()> {
-        crate::context::context_reset_ttl_timer_on(&self.inner, handle, new_duration_secs).await
     }
 
     /// Per-instance equivalent of the free-function `context_export`.

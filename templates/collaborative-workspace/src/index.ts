@@ -119,6 +119,18 @@ export async function runWorkspace(
     log("context", `Context ID: ${ctx.contextId}`);
     log("context", `Initial members: ${await scp.contextMemberCount(ctx)}`);
 
+    // Extend the TTL by 12 hours with an ExtendTtl governance action. An
+    // extension needs an approval from every current member (spec 05
+    // section 5.10.1). The admin is still the only member, so the admin's
+    // proposal carries every member's approval, and single-admin governance
+    // executes it in the same call.
+    const extension = await scp.contextGovernancePropose(
+      ctx,
+      JSON.stringify({ ExtendTtl: { additional_secs: 43_200 } }),
+      admin.did,
+    );
+    log("context", `TTL extension: ${extension}`);
+
     // =======================================================================
     // 3. Register shared outlets
     // =======================================================================
@@ -282,10 +294,6 @@ export async function runWorkspace(
 
     const updatedRole = await scp.contextMemberRole(ctx, promoted.identity.did);
     log("governance", `Verified role: ${roleName(updatedRole)}`);
-
-    // Propose extending the TTL by 12 hours.
-    const extended = await scp.contextProposeTtlExtension(ctx, admin.did, 43_200);
-    log("governance", `TTL extension executed: ${extended}`);
 
     // List all proposals.
     const proposals = await scp.contextGovernanceListProposals(ctx);

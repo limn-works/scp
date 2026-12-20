@@ -2343,15 +2343,6 @@ public protocol ScpProtocol: AnyObject, Sendable {
     func contextMemberRole(handle: ContextHandle, did: String) async  -> String?
     
     /**
-     * Per-instance equivalent of the free-function
-     * `context_propose_ttl_extension`.
-     *
-     * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-     * `instance_id` does not match this `SCP`'s.
-     */
-    func contextProposeTtlExtension(handle: ContextHandle, memberDid: String, proposedSeconds: UInt64) async throws  -> Bool
-    
-    /**
      * Reconnects `identity`'s contexts after an offline period, running
      * the ADR-029 six-phase reconnection protocol for each of
      * `context_ids` flagged `needs_reconnect` (§23.11).
@@ -2368,34 +2359,6 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * `needs_reconnect` set; the other contexts reconnect.
      */
     func contextReconnect(identity: Identity, contextIds: [String]) async throws  -> ReconnectReport
-    
-    /**
-     * Resets the TTL timer after a successful unanimous extension.
-     *
-     * EXTENDS the existing convergent TTL deadline by `new_seconds`
-     * (`old_deadline + new_seconds`), NOT a local `now + new_seconds` — every
-     * member adds the same duration to the same recorded deadline, so the
-     * re-armed `ContextExpired`/`ContextClosed` leaf timestamp stays convergent
-     * across members (§7.3.1). It does NOT cancel/respawn a task: the TTL timer
-     * is an actor-owned arm and `reconcile_timers` re-derives the one-shot sleep
-     * from the new recorded deadline (ADR-049 finding A3).
-     *
-     * NO-OP on a context with no armed TTL (`deadline_unix_secs == None`): with
-     * no recorded deadline there is no TTL to extend, so the disarmed timer
-     * stays disarmed rather than arming a long-past deadline (H2).
-     *
-     * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-     * `instance_id` does not match this `SCP`'s.
-     *
-     * # Errors
-     *
-     * Returns the typed error of every step that can fail: a handle from
-     * another instance, a bridge with no supervisor, a dispatch the supervisor
-     * refuses (no actor for the context), a reply the actor dropped, and the
-     * reset itself, whose `TtlExtended` reset leaf fails closed when its
-     * event-log append fails (spec 17 §17.3).
-     */
-    func contextResetTtlTimer(handle: ContextHandle, newSeconds: UInt64) async throws 
     
     /**
      * Per-instance equivalent of the free-function `context_send`.
@@ -4990,30 +4953,6 @@ open func contextMemberRole(handle: ContextHandle, did: String)async  -> String?
 }
     
     /**
-     * Per-instance equivalent of the free-function
-     * `context_propose_ttl_extension`.
-     *
-     * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-     * `instance_id` does not match this `SCP`'s.
-     */
-open func contextProposeTtlExtension(handle: ContextHandle, memberDid: String, proposedSeconds: UInt64)async throws  -> Bool  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_scp_ffi_uniffi_fn_method_scp_context_propose_ttl_extension(
-                    self.uniffiClonePointer(),
-                    FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(memberDid),FfiConverterUInt64.lower(proposedSeconds)
-                )
-            },
-            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_i8,
-            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_i8,
-            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_i8,
-            liftFunc: FfiConverterBool.lift,
-            errorHandler: FfiConverterTypeScpError_lift
-        )
-}
-    
-    /**
      * Reconnects `identity`'s contexts after an offline period, running
      * the ADR-029 six-phase reconnection protocol for each of
      * `context_ids` flagged `needs_reconnect` (§23.11).
@@ -5042,49 +4981,6 @@ open func contextReconnect(identity: Identity, contextIds: [String])async throws
             completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeReconnectReport_lift,
-            errorHandler: FfiConverterTypeScpError_lift
-        )
-}
-    
-    /**
-     * Resets the TTL timer after a successful unanimous extension.
-     *
-     * EXTENDS the existing convergent TTL deadline by `new_seconds`
-     * (`old_deadline + new_seconds`), NOT a local `now + new_seconds` — every
-     * member adds the same duration to the same recorded deadline, so the
-     * re-armed `ContextExpired`/`ContextClosed` leaf timestamp stays convergent
-     * across members (§7.3.1). It does NOT cancel/respawn a task: the TTL timer
-     * is an actor-owned arm and `reconcile_timers` re-derives the one-shot sleep
-     * from the new recorded deadline (ADR-049 finding A3).
-     *
-     * NO-OP on a context with no armed TTL (`deadline_unix_secs == None`): with
-     * no recorded deadline there is no TTL to extend, so the disarmed timer
-     * stays disarmed rather than arming a long-past deadline (H2).
-     *
-     * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-     * `instance_id` does not match this `SCP`'s.
-     *
-     * # Errors
-     *
-     * Returns the typed error of every step that can fail: a handle from
-     * another instance, a bridge with no supervisor, a dispatch the supervisor
-     * refuses (no actor for the context), a reply the actor dropped, and the
-     * reset itself, whose `TtlExtended` reset leaf fails closed when its
-     * event-log append fails (spec 17 §17.3).
-     */
-open func contextResetTtlTimer(handle: ContextHandle, newSeconds: UInt64)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_scp_ffi_uniffi_fn_method_scp_context_reset_ttl_timer(
-                    self.uniffiClonePointer(),
-                    FfiConverterTypeContextHandle_lower(handle),FfiConverterUInt64.lower(newSeconds)
-                )
-            },
-            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_void,
-            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_void,
-            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_void,
-            liftFunc: { $0 },
             errorHandler: FfiConverterTypeScpError_lift
         )
 }
@@ -21837,13 +21733,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_member_role() != 16382) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_propose_ttl_extension() != 10308) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_reconnect() != 16281) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_reset_ttl_timer() != 12038) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_send() != 57249) {

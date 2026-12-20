@@ -3059,37 +3059,6 @@ export class SCP {
     }
   }
 
-  async contextProposeTtlExtension(
-    context: Context,
-    proposerDid: string,
-    extensionSecs: number,
-  ): Promise<boolean> {
-    const handle = contextHandle("contextProposeTtlExtension", "context", context);
-    try {
-      return await (
-        this.#native.contextProposeTtlExtension as (
-          h: unknown,
-          d: string,
-          s: number,
-        ) => Promise<boolean>
-      )(handle, proposerDid, extensionSecs);
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
-  async contextResetTtlTimer(context: Context, newDurationSecs: number): Promise<void> {
-    const handle = contextHandle("contextResetTtlTimer", "context", context);
-    try {
-      await (this.#native.contextResetTtlTimer as (h: unknown, s: number) => Promise<void>)(
-        handle,
-        newDurationSecs,
-      );
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
   /**
    * Reconnect `identityDid`'s contexts after an offline period.
    *
