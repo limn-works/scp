@@ -685,6 +685,15 @@ fn successor_key_list(
             return Err(ContentDefect::KeptRootMember { key: entry.key });
         }
         if segment == Segment::Added {
+            // "A `Host` entry the event installs whose key an earlier event on
+            // the chain listed, in any role" (R3 indicators): a host key's drop
+            // is final, false alarm included (§9.7.1). "Installs" reads as an
+            // entry `Current` here and not `Current` at the predecessor
+            // (`Segment::Added`). Every listed key was installed, so the
+            // installation map answers "listed".
+            if entry.role == KeyRole::Host && chain.installation(&entry.key).is_some() {
+                return Err(ContentDefect::HostKeyListedAgain { key: entry.key });
+            }
             if chain.installation(&entry.key).is_some() {
                 return Err(ContentDefect::KeyInstalledTwice { key: entry.key });
             }

@@ -661,3 +661,44 @@ fn the_active_key_listed_in_both_roles_at_once_is_rejected() -> TestResult {
         ContentDefect::KeyListedTwice { key: active.key },
     )
 }
+
+/// R3: "a `Host` entry the event installs whose key an earlier event on
+/// the chain listed, in any role". H1 is dropped, once `Retired` and once `Compromised`, and a later
+/// event lists H1 `Current` in the `Host` role again with its own wrapping
+/// key; both chains are discarded at that event. §9.7.1's false-alarm
+/// withdrawal does not reach a `Host` key.
+#[test]
+fn a_dropped_host_key_listed_current_again_is_rejected() -> TestResult {
+    let ring = Ring::new()?;
+    let (root, active) = v41_entries()?;
+    let (h1, w1) = host_pair(1);
+    let (h2, w2) = host_pair(2);
+    for dropped in [
+        host(h1, w1, KeyCondition::Retired),
+        KeyEntry {
+            compromised_from: 1,
+            ..host(h1, w1, KeyCondition::Compromised)
+        },
+    ] {
+        let after_drop = extended(
+            &ring,
+            &two_hosts(&ring)?,
+            vec![root, active, host(h2, w2, KeyCondition::Current), dropped],
+        )?;
+        rejects(
+            &ring,
+            "dropped-host-listed-again",
+            &after_drop,
+            |s| {
+                s.keys = vec![
+                    root,
+                    active,
+                    host(h2, w2, KeyCondition::Current),
+                    host(h1, w1, KeyCondition::Current),
+                ];
+            },
+            ContentDefect::HostKeyListedAgain { key: h1 },
+        )?;
+    }
+    Ok(())
+}

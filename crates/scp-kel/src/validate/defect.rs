@@ -296,7 +296,16 @@ pub enum ContentDefect {
         /// The host key.
         key: [u8; 33],
     },
-    /// A `Host` entry an event installs whose `host_wrap_key` an earlier
+    /// A `Host` entry the event installs whose key an earlier event on the
+    /// chain listed, in any role (§9.7.4.2 R3 indicators): a dropped host key
+    /// is never `Current` again, so a thief's signatures under it never count
+    /// again.
+    #[error("a host key an earlier event listed is listed Current again")]
+    HostKeyListedAgain {
+        /// The host key.
+        key: [u8; 33],
+    },
+    /// A `Host` entry the event installs whose `host_wrap_key` an earlier
     /// event on the chain listed (§9.7.4.2 R3 indicators): a wrapping key
     /// whose private half a dropped host key's custody held is never armed
     /// again.
