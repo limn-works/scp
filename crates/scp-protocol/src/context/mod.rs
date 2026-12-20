@@ -77,7 +77,7 @@ pub use roles::{
 };
 pub use state_machine::transition;
 pub use submission::{
-    AadForm, AadParts, CheckedHeader, CommitSide, Committer, ContextCommitItem,
+    AadForm, AadParts, AdKind, CheckedHeader, CommitClass, CommitSide, ContextCommitItem,
     GOVERNANCE_LEAF_BLOCK_LEN, HeaderField, ItemKind, MEMBER_COMMIT_AAD_LEN, MlsContentType,
     MlsHeaderError, MlsMessageHeader, MlsWireFormat, RejoinProof, ReseatRequest,
     SUBMISSION_VERSION, SUBMIT_AD_LEN, SUBMIT_AD_TAG, SUBSCRIBER_SUBMIT_TAG, SideError, SideField,
