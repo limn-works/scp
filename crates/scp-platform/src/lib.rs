@@ -86,7 +86,7 @@ pub mod sqlite;
 // the `StoredValue` format and `identity/{did}/document` key convention that
 // `scp-runtime`'s `ProtocolRepository` writes.
 // The store set a pending recovery handle lives in (09-security-model.md
-// §9.7.4.2 R10, 17-persistence-and-storage.md §17.8; SCP-311).
+// §9.7.4.2 R10, 17-persistence-and-storage.md §17.8; SCP-392 criterion 2).
 pub mod recovery_handle_store;
 pub mod signer;
 pub mod store_value;
@@ -101,7 +101,7 @@ pub use encrypted::EncryptedStorage;
 // custody implementor and its callers need no direct scp-kel dependency.
 pub use error::{PlatformError, PushFailureKind};
 pub use recovery_handle_store::{RecoveryLease, RecoveryLeases, SdkLocalMember};
-// The store set (09-security-model.md §9.7.4.2 R10; SCP-311) lives in the
+// The store set (09-security-model.md §9.7.4.2 R10; SCP-392 criterion 2) lives in the
 // wasm-safe scp-kel so a browser member implements the same traits; these
 // names, the §17.8 codecs included, are re-exported so a platform adapter
 // needs no direct scp-kel import.

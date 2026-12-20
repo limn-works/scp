@@ -1,7 +1,7 @@
 //! The two synced members of a credential's store set, over host callbacks.
 //!
 //! Sources: `09-security-model.md` §9.7.4.2 R10, `17-persistence-and-storage.md`
-//! §17.8, ADR-054 §Assertion-arm and store-set host interfaces, SCP-311.
+//! §17.8, ADR-054 §Assertion-arm and store-set host interfaces, SCP-392 criteria 2 and 4.
 //!
 //! - [`SyncedStoreMember`] is the platform-account member over a host's
 //!   synced key-value store (`SyncedStoreProvider` in the `UniFFI` bridge). It

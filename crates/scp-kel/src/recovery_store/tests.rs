@@ -1,5 +1,5 @@
 //! Tests for the store set (`09-security-model.md` §9.7.4.2 R10,
-//! `17-persistence-and-storage.md` §17.3 and §17.8; SCP-311).
+//! `17-persistence-and-storage.md` §17.3 and §17.8; SCP-392 criterion 2).
 //!
 //! Each test names the mutant it kills: a change to the code under test that
 //! turns it red. The doubles model what a real member does that a map does

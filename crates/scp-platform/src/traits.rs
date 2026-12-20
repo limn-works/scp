@@ -1240,6 +1240,29 @@ pub enum PreRotationCustodyError {
     CommitmentMismatch,
 }
 
+/// Defines an enum and its `ALL` constant, the variant list in declaration
+/// order, from one list, so a variant added to the type is in `ALL`.
+macro_rules! enum_with_all {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $( $(#[$vmeta:meta])* $variant:ident ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis enum $name {
+            $( $(#[$vmeta])* $variant ),+
+        }
+
+        impl $name {
+            /// Every variant, in declaration order. The list is the macro's
+            /// own variant list, so a variant added to the type is in it.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+        }
+    };
+}
+
+enum_with_all! {
 /// Discriminator for the six approved §9.7.4.1 §4 custody methods, plus the
 /// bridge-callback variant that routes to one of the six.
 ///
@@ -1293,13 +1316,20 @@ pub enum PreRotationCustodyKind {
     ///
     /// SCP ships no implementation of this kind. The host supplies one, and
     /// declaring this kind is the host's statement that its custody meets
-    /// §9.7.4.1 item 3a: "no secret, handle, or capability the custody
-    /// holding the `#active` key can reach, directly or transitively, may
-    /// suffice, alone or together with publicly stored artifacts, to recover
-    /// it". The SDK cannot verify that statement. The implementation must
-    /// pass `scp_testing::next_set_custody_conformance!` in the host's own
-    /// tests (`16-test-infrastructure.md` §16.12.3a).
+    /// `09-security-model.md` §9.7.4.1 item 3a, quoted verbatim: "It MUST
+    /// reside in a substrate whose compromise is independent of
+    /// operational-custody compromise: **no secret, handle, or capability the
+    /// custody holding the `#active` key can reach, directly or transitively,
+    /// may suffice**, alone or together with publicly stored artifacts, to
+    /// recover it. The same test binds the custody of every operational key
+    /// the identity lists or will list, each host key included (§9.7.4.2
+    /// definitions, "Operational keys"): no secret, handle or capability that
+    /// custody can reach may suffice to recover a next-set key." The SDK
+    /// cannot verify that statement. The implementation must pass
+    /// `scp_testing::next_set_custody_conformance!` in the host's own tests
+    /// (`16-test-infrastructure.md` §16.12.3a).
     IndependentPrincipalBackend,
+}
 }
 
 impl PreRotationCustodyKind {
@@ -1667,9 +1697,11 @@ pub enum RestorePurpose {
     /// The key signs a reveal-authorized event: the restored scalar lives
     /// until the caller destroys the handle or drops the custody.
     Rotation,
-    /// The key answers item 5(d)'s reachability probe: the custody wipes the
-    /// restored scalar as soon as the probe's signature returns, and the
-    /// handle refuses both signatures after that.
+    /// The key answers item 5(d)'s reachability probe. The handle refuses
+    /// `sign_change` with `KeyEventSignError::NotRestored` from the moment
+    /// `restore` returns, and answers exactly one `sign_probe`; the custody
+    /// wipes the restored scalar as soon as that probe's signature returns,
+    /// and the handle refuses both signatures after that.
     Probe,
 }
 
