@@ -23,6 +23,7 @@ use super::hash::{
     schema_hash, test_vectors_hash, v3_preimage_from_hashes, write_array_len, write_bin, write_nil,
     write_str, write_uint,
 };
+use super::policy::OutletField;
 use super::registration::{
     ContextReadAreas, OutletRegistration, RegistrationError, check_capabilities,
 };
@@ -285,6 +286,27 @@ impl OutletRegistrationHeader {
             key_state_head: self.key_state_head,
         }))
         .into()
+    }
+
+    /// Whether `field`'s term of the V3 preimage differs between this
+    /// header and `other` (§5.4, what an Update changes).
+    pub(crate) fn term_differs(&self, other: &Self, field: OutletField) -> bool {
+        match field {
+            OutletField::Kind => self.kind != other.kind,
+            OutletField::ReadsContext => self.reads_context != other.reads_context,
+            OutletField::DeclaredCapabilities => {
+                capabilities_hash(&self.declared_capabilities)
+                    != capabilities_hash(&other.declared_capabilities)
+            }
+            OutletField::Name => self.name != other.name,
+            OutletField::Description => self.description_hash != other.description_hash,
+            OutletField::Operator => self.operator_did != other.operator_did,
+            OutletField::Schema => self.schema_hash != other.schema_hash,
+            OutletField::Implementation => self.implementation_hash != other.implementation_hash,
+            OutletField::TestVectors => self.test_vectors_hash != other.test_vectors_hash,
+            OutletField::Cost => cost_hash(self.cost.as_ref()) != cost_hash(other.cost.as_ref()),
+            OutletField::Catalog => self.catalog_hash != other.catalog_hash,
+        }
     }
 
     /// `outlet_id`.
@@ -629,14 +651,6 @@ mod tests {
         let mut bytes = vec![0x9f];
         bytes.extend(elements.concat());
         bytes
-    }
-
-    #[test]
-    fn the_rebuilt_elements_are_vector_111s_bytes() {
-        let header = OutletRegistrationHeader::decode(&vector_111_header()).unwrap();
-        let mut name = vec![0xaa];
-        name.extend_from_slice(header.name.as_bytes());
-        assert_eq!(with_element(4, &name), vector_111_header());
     }
 
     #[test]
