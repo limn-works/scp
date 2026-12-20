@@ -552,3 +552,27 @@ fn current_assignment_takes_verified_assignments() -> TestResult {
     assert!(current_assignment(&[verified], &id.resolved()?).is_ok());
     Ok(())
 }
+
+/// RCTX-006: an operator's current host assignment is per context. Two
+/// assignments accepted under different `genesis_hash` values are refused
+/// together, and a current assignment names its context.
+///
+/// Mutant (run, then restored): the context comparison deleted.
+#[test]
+fn current_assignment_refuses_mixed_contexts() -> TestResult {
+    let id = operator()?;
+    let here = accept(&at_head(&id, 0, HOST_A)?, &id)?;
+    assert_eq!(here.genesis_hash(), &GENESIS);
+    let other_genesis = [0x6b; 32];
+    let mut elsewhere = at_head(&id, 1, HOST_A)?;
+    elsewhere.signature =
+        sign_prehash_rfc6979(&key(ACTIVE), &elsewhere.assignment_digest(&other_genesis))?;
+    let there =
+        elsewhere.accept_current(&HeldGenesis::for_testing(other_genesis), &id.resolved()?)?;
+    assert_eq!(
+        current(&[here, there], &id)?,
+        Err(NoCurrentAssignment::ContextMismatch)
+    );
+    assert_eq!(current(&[here], &id)??.genesis_hash(), &GENESIS);
+    Ok(())
+}
