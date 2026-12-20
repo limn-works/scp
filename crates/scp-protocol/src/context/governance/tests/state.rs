@@ -21,7 +21,9 @@ use super::*;
 use crate::context::governance::wire::encode_action;
 use crate::context::governance::{ConflictResolution, DeadlockJustification, PruningPolicy};
 use crate::context::outlets::interface::OutletInterface;
-use crate::context::outlets::{OutletKind, OutletRegistration, OutletSchema};
+use crate::context::outlets::{
+    ContextReadAreas, OutletKind, OutletRegistrationTerms, OutletSchema,
+};
 use crate::context::params::ContextParams;
 use crate::economy::antispam::HardRateLimitConfig;
 use crate::economy::types::{Amount, CostSchedule, CurrencyCode};
@@ -113,7 +115,7 @@ fn policy(per_message: u64) -> EconomicPolicy {
     EconomicPolicy {
         locked: false,
         cost_schedule: CostSchedule {
-            currency: CurrencyCode::from("USD"),
+            currency: USD,
             per_message: Some(Amount::new(per_message)),
             per_outlet_call: None,
             per_join: None,
@@ -831,24 +833,34 @@ enum Fixture {
     SingleAdmin,
 }
 
-fn outlet_registration() -> OutletRegistration {
-    OutletRegistration {
-        outlet_id: "search".to_owned(),
+const USD: CurrencyCode = match CurrencyCode::from_code("USD") {
+    Ok(code) => code,
+    Err(_) => unreachable!(),
+};
+
+const EUR: CurrencyCode = match CurrencyCode::from_code("EUR") {
+    Ok(code) => code,
+    Err(_) => unreachable!(),
+};
+
+fn outlet_registration() -> OutletRegistrationTerms {
+    OutletRegistrationTerms {
+        outlet_id: "search".into(),
         kind: OutletKind::Action,
+        reads_context: ContextReadAreas::NONE,
+        declared_capabilities: Vec::new(),
         name: "search".to_owned(),
         description: "Search outlet".to_owned(),
-        schema: OutletSchema {
-            input_schema: serde_json::json!({"type": "object"}),
-            output_schema: serde_json::json!({"type": "object"}),
-            aggregate_schema: None,
-        },
+        schema: OutletSchema::new(
+            serde_json::json!({"type": "object"}),
+            serde_json::json!({"type": "object"}),
+        ),
         implementation_hash: [0; 32],
         test_vectors: Vec::new(),
         message_catalog: Vec::new(),
         operator_did: did(A),
         cost: None,
         registered_at: 0,
-        signature: Vec::new(),
     }
 }
 
@@ -2150,14 +2162,14 @@ fn full_policy() -> EconomicPolicy {
     EconomicPolicy {
         locked: true,
         cost_schedule: CostSchedule {
-            currency: CurrencyCode::from("USD"),
+            currency: USD,
             per_message: Some(Amount::new(100)),
             per_outlet_call: Some(Amount::new(200)),
             per_join: Some(Amount::new(300)),
             per_period: Some(SubscriptionCost {
                 amount: Amount::new(500),
                 period: SubscriptionPeriod::Monthly,
-                currency: CurrencyCode::from("EUR"),
+                currency: EUR,
             }),
             per_byte_stored: Some(Amount::new(400)),
         },
@@ -2226,27 +2238,23 @@ fn an_executed_set_economic_policy_changes_the_hash() -> TestResult {
     Ok(())
 }
 
+/// General rule 3 gives a currency code a form only as 3 or 4 printable
+/// ASCII characters. `CurrencyCode` refuses every other value at
+/// construction, so a policy cannot hold a code without a form.
 #[test]
-fn a_currency_code_shorter_than_three_characters_has_no_form() {
-    let mut policy = full_policy();
-    policy.cost_schedule.currency = CurrencyCode::new(*b"US\0\0");
-    assert_eq!(
-        form_error(policy),
-        Some(EconomicPolicyFormError::CurrencyCode(*b"US\0\0"))
-    );
-}
-
-#[test]
-fn a_currency_code_with_a_character_after_its_padding_has_no_form() {
-    let mut policy = full_policy();
-    policy.cost_schedule.currency = CurrencyCode::new(*b"USD\0");
-    if let Some(cost) = policy.cost_schedule.per_period.as_mut() {
-        cost.currency = CurrencyCode::new(*b"EU\0R");
+fn a_currency_code_without_a_form_cannot_be_built() {
+    for bytes in [*b"US\0\0", *b"EU\0R", *b"U\x01D\0", *b"US D"] {
+        assert!(
+            CurrencyCode::from_padded(bytes).is_err(),
+            "{bytes:?} builds a CurrencyCode"
+        );
     }
-    assert_eq!(
-        form_error(policy),
-        Some(EconomicPolicyFormError::CurrencyCode(*b"EU\0R"))
-    );
+    for code in ["US", "U\u{1}D", "US D", "USDXY"] {
+        assert!(
+            CurrencyCode::from_code(code).is_err(),
+            "{code:?} builds a CurrencyCode"
+        );
+    }
 }
 
 #[test]
@@ -2969,26 +2977,6 @@ fn rule_one_reports_the_first_key_of_conflict_keys() -> TestResult {
     assert_eq!(state.change_seq(&member_key(B)), Some(1));
     assert_eq!(state.conflicts(&remove, 1), Some(changed(role_key(B), 3)));
     Ok(())
-}
-
-#[test]
-fn a_currency_code_with_a_control_byte_has_no_form() {
-    let mut policy = full_policy();
-    policy.cost_schedule.currency = CurrencyCode::new(*b"U\x01D\0");
-    assert_eq!(
-        form_error(policy),
-        Some(EconomicPolicyFormError::CurrencyCode(*b"U\x01D\0"))
-    );
-}
-
-#[test]
-fn a_currency_code_with_a_space_has_no_form() {
-    let mut policy = full_policy();
-    policy.cost_schedule.currency = CurrencyCode::new(*b"US D");
-    assert_eq!(
-        form_error(policy),
-        Some(EconomicPolicyFormError::CurrencyCode(*b"US D"))
-    );
 }
 
 #[test]
