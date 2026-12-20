@@ -152,13 +152,10 @@ fn any_key_entry() -> impl Strategy<Value = KeyEntry> {
 fn snapshot() -> impl Strategy<Value = KeyStateSnapshot> {
     (
         (1..=u32::MAX, point(), custody(), vec(key_entry(), 0..6)),
-        (vec(identifier(), 0..=4), any::<u32>(), role(), identifier()),
+        (role(), identifier()),
     )
         .prop_map(
-            |(
-                (root_threshold, root_key, root_custody, rest),
-                (witnesses, witnessing_interval, service_key_role, delegator),
-            )| {
+            |((root_threshold, root_key, root_custody, rest), (service_key_role, delegator))| {
                 let mut keys = vec![KeyEntry {
                     key: root_key,
                     role: EntryRole::RootMember,
@@ -171,8 +168,6 @@ fn snapshot() -> impl Strategy<Value = KeyStateSnapshot> {
                 KeyStateSnapshot {
                     root_threshold,
                     keys,
-                    witnesses,
-                    witnessing_interval,
                     service_key_role,
                     delegator,
                 }
@@ -350,22 +345,12 @@ fn signer_groups(
 fn arbitrary_snapshot() -> impl Strategy<Value = KeyStateSnapshot> {
     (
         (0..3u32, vec(any_key_entry(), 0..4)),
-        (
-            vec(identifier(), 0..=34),
-            any::<u32>(),
-            role(),
-            identifier(),
-        ),
+        (role(), identifier()),
     )
         .prop_map(
-            |(
-                (root_threshold, keys),
-                (witnesses, witnessing_interval, service_key_role, delegator),
-            )| KeyStateSnapshot {
+            |((root_threshold, keys), (service_key_role, delegator))| KeyStateSnapshot {
                 root_threshold,
                 keys,
-                witnesses,
-                witnessing_interval,
                 service_key_role,
                 delegator,
             },

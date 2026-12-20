@@ -2,7 +2,7 @@
 //! through step 8 against the chain it extends, or R2 for an inception
 //! (§9.7.4.2 R10).
 
-use scp_did::{Identifier, KeyEntry};
+use scp_did::KeyEntry;
 
 use super::check::Accepted;
 use crate::signature::KEY_EVENT_CHALLENGE_LEN;
@@ -51,10 +51,6 @@ pub struct ChangeEffect {
     pub root_before: Option<InstalledRootSet>,
     /// The root standing after the event.
     pub root_after: InstalledRootSet,
-    /// The witness set at the predecessor; `None` at the inception.
-    pub witnesses_before: Option<Vec<Identifier>>,
-    /// The witness set after the event.
-    pub witnesses_after: Vec<Identifier>,
 }
 
 /// An unsigned key-event candidate that passed R3's check order through

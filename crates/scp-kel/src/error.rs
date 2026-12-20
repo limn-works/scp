@@ -116,8 +116,6 @@ pub enum BodyList {
     InstalledRootSet,
     /// The key-state snapshot's key list (field 10).
     SnapshotKeys,
-    /// The key-state snapshot's witness set (field 10).
-    Witnesses,
     /// The key-event seals (field 11).
     Seals,
     /// The continuation's commitment list (field 12).
@@ -130,7 +128,6 @@ impl fmt::Display for BodyList {
             Self::RevealedKeys => "revealed keys",
             Self::InstalledRootSet => "installed root set",
             Self::SnapshotKeys => "snapshot key list",
-            Self::Witnesses => "witness set",
             Self::Seals => "key-event seals",
             Self::Commitments => "commitment list",
         })

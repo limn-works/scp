@@ -20,7 +20,6 @@ use scp_did::{
     CommitmentEntry, CustodyOffer, CustodyProfile, CustodyType, EntryRole, FixedCommitment,
     Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole,
 };
-use scp_kel::constants::DEFAULT_WITNESSING_INTERVAL;
 use scp_kel::{
     CheckStep, Continuation, CustodyProbe, EncodedPreimage, EventPreimage, InceptionFields,
     KeyStateSnapshot, SignatureForm, SignerGroup, SigningChange, derive_identifier,
@@ -38,7 +37,6 @@ use super::device_record::{DeviceRecord, EventRef, read_device_record, write_dev
 use super::error::{CleanupFailure, CreateError, UndestroyedKey};
 use super::slot::KeyCustodySlot;
 use super::unfinished::KeptComposition;
-use super::witness::{WitnessWarning, resolve_witnesses};
 use super::{Identity, IdentityConfig, IdentityError, ScpIdentity};
 
 /// The members that sign one group, each by root-set or next-set index and
@@ -98,9 +96,6 @@ pub struct Created<S: EncryptedStorage + Clone> {
     pub identity: Identity<S>,
     /// The inception, awaiting its signatures.
     pub outcome: EventOutcome,
-    /// `Some` where the installed witness set is empty or names an unlisted
-    /// operator (`09-security-model.md` §9.7.4.3).
-    pub witness_warning: Option<WitnessWarning>,
 }
 
 /// What the synchronous checks hand the spawned task.
@@ -111,8 +106,6 @@ pub(super) struct CheckedPlan {
     /// The method the next-set custody runs, as the commitment entry
     /// declares it.
     pub(super) next_custody_type: CustodyType,
-    /// The witness set the inception installs.
-    pub(super) witnesses: Vec<Identifier>,
 }
 
 impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
@@ -124,8 +117,7 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     /// Before any key exists, `create` refuses a next-set custody whose
     /// method the config's profile does not admit as the next set's one
     /// member (§9.7.4.1 item 4), then a plan other than one `installed_root`
-    /// member at root index 0, then a designated witness set R3 refuses. It
-    /// then generates the next-set member, confirms the member signs
+    /// member at root index 0. It then generates the next-set member, confirms the member signs
     /// (§9.7.4.1 item 5(d)), mints `#0` and `#active`, composes the
     /// inception, and writes the device record. A creation record names each
     /// key before the next is generated, and `create` deletes it once the
@@ -156,9 +148,8 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     /// - [`IdentityError::ThresholdAdmitsDisjointQuorums`] for an
     ///   `installed_root` group of more than one member, which the inception's
     ///   threshold of 1 cannot cover by a majority.
-    /// - [`IdentityError::IllegalKeyEvent`] where a designated witness set
-    ///   repeats an operator or exceeds `MAX_WITNESS_SET_SIZE`, or the
-    ///   composed inception fails R2 or R3's check order.
+    /// - [`IdentityError::IllegalKeyEvent`] where the composed inception
+    ///   fails R2 or R3's check order.
     /// - [`IdentityError::CustodySigningFailed`] where a custody fails to
     ///   generate, reveal or probe a key, or the probe signature does not
     ///   verify.
@@ -177,7 +168,7 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     ) -> impl Future<Output = Result<Created<S>, CreateError>> + Send {
         let checked = check_create(&config, signers);
         async move {
-            let (plan, witness_warning) = checked?;
+            let plan = checked?;
             let creation = CreationId::fresh()?;
             let shared = SharedMinted::default();
             let task = tokio::spawn(compose_inception(
@@ -189,11 +180,7 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
             match task.await {
                 Ok(Ok(mut result)) => {
                     let (identity, outcome) = result.take().ok_or(IdentityError::PersistFailed)?;
-                    Ok(Created {
-                        identity,
-                        outcome,
-                        witness_warning,
-                    })
+                    Ok(Created { identity, outcome })
                 }
                 Ok(Err(error)) => Err(error),
                 Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
@@ -223,24 +210,18 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
 }
 
 /// The refusals `create` runs before any key exists, in order: the
-/// method-by-profile check (§9.7.4.1 item 4), the plan's shape and the
-/// threshold rule (item 3), and the witness set (§9.7.4.3). Returns the
-/// checked plan and the witness warning.
+/// method-by-profile check (§9.7.4.1 item 4), then the plan's shape and the
+/// threshold rule (item 3). Returns the checked plan.
 pub(super) fn check_create<S: EncryptedStorage + Clone>(
     config: &IdentityConfig<S>,
     signers: SignerPlan,
-) -> Result<(CheckedPlan, Option<WitnessWarning>), IdentityError> {
+) -> Result<CheckedPlan, IdentityError> {
     let next_custody_type = check_offer(config.next_set_custody.custody_kind(), &config.profile)?;
     let root_form = check_plan(signers)?;
-    let (witnesses, warning) = resolve_witnesses(&config.witnesses)?;
-    Ok((
-        CheckedPlan {
-            root_form,
-            next_custody_type,
-            witnesses,
-        },
-        warning,
-    ))
+    Ok(CheckedPlan {
+        root_form,
+        next_custody_type,
+    })
 }
 
 /// An inception has one group, `installed_root`, and this SDK mints one root
@@ -503,8 +484,6 @@ async fn compose_preimage(
         ),
         root_form: plan.root_form,
         commitment: commitment.clone(),
-        witnesses: plan.witnesses,
-        witnessing_interval: DEFAULT_WITNESSING_INTERVAL,
     })?;
     Ok((encoded, commitment))
 }
@@ -627,8 +606,6 @@ pub(super) struct InceptionDraft {
     pub(super) active: KeyEntry,
     pub(super) root_form: SignatureForm,
     pub(super) commitment: FixedCommitment,
-    pub(super) witnesses: Vec<Identifier>,
-    pub(super) witnessing_interval: u32,
 }
 
 /// A `Current` key entry, which carries no compromise position. Inception
@@ -645,8 +622,7 @@ const fn current_entry(key: [u8; 33], role: EntryRole, custody_type: CustodyType
 }
 
 /// Encodes the inception the draft describes (§9.7.4.2): one root member
-/// at threshold 1, `#active`, the witness set, no delegator, and the
-/// commitment list.
+/// at threshold 1, `#active`, no delegator, and the commitment list.
 pub(super) fn inception_preimage(draft: &InceptionDraft) -> Result<EncodedPreimage, IdentityError> {
     let preimage = EventPreimage::inception(InceptionFields {
         root_group: SignerGroup {
@@ -656,8 +632,6 @@ pub(super) fn inception_preimage(draft: &InceptionDraft) -> Result<EncodedPreima
         key_state: KeyStateSnapshot {
             root_threshold: 1,
             keys: vec![draft.root, draft.active],
-            witnesses: draft.witnesses.clone(),
-            witnessing_interval: draft.witnessing_interval,
             service_key_role: KeyRole::Active,
             delegator: Identifier::ZERO,
         },

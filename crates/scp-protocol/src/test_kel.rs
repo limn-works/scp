@@ -11,8 +11,8 @@ use std::time::SystemTime;
 
 use scp_kel::{
     Continuation, EncodedPreimage, EntryVerdict, EventPreimage, InceptionFields, KeyStateFields,
-    KeyStateSnapshot, OperatorProof, ReplayedState, ResolutionInput, ResolutionVerdict,
-    ResolvedState, RetainedChain, RetainedLog, SignatureForm, SignerGroup, SourceExhaustion,
+    KeyStateSnapshot, ReplayedState, ResolutionInput, ResolutionVerdict, ResolvedState,
+    RetainedChain, RetainedLog, SignatureForm, SignerGroup, SourceExhaustion, SourceListing,
     SourceRead, ValidatedChain, classify, encode_preimage, prerotation_commitment, replay,
     validate_entry,
 };
@@ -84,8 +84,6 @@ pub fn incept(root_seed: u8, active_seed: u8, next_seed: u8) -> TestResult<Ident
             ),
             entry(point(active_seed), EntryRole::Active, KeyCondition::Current),
         ],
-        witnesses: vec![Identifier::from_bytes([0x77; 32])],
-        witnessing_interval: 3600,
         service_key_role: KeyRole::Active,
         delegator: Identifier::ZERO,
     };
@@ -140,25 +138,6 @@ impl Identity {
         self.append(snapshot)
     }
 
-    /// The log extended by a `KeyState` that keeps every `Current` entry and
-    /// installs one `Host` key per `(key_seed, wrap_seed)` pair, each `Current`
-    /// with `point(wrap_seed)` as its host wrapping key.
-    pub fn install_hosts(self, hosts: &[(u8, u8)]) -> TestResult<Self> {
-        let mut snapshot = self.snapshot.clone();
-        snapshot
-            .keys
-            .extend(hosts.iter().map(|&(key_seed, wrap_seed)| {
-                entry(
-                    point(key_seed),
-                    EntryRole::Host {
-                        wrap_key: point(wrap_seed),
-                    },
-                    KeyCondition::Current,
-                )
-            }));
-        self.append(snapshot)
-    }
-
     /// The log extended by a root-signed `KeyState` carrying `snapshot`.
     fn append(mut self, snapshot: KeyStateSnapshot) -> TestResult<Self> {
         let encoded = encode_preimage(&EventPreimage::key_state(KeyStateFields {
@@ -193,21 +172,19 @@ impl Identity {
 
     /// The key state a first-contact resolution of the log accepts, through
     /// the verdict classifier, the one constructor of a `ResolvedState`
-    /// (`03-identity.md` §3.10.10): two sources, read to the end under two
-    /// distinct proven operator keys, serve the log (§9.7.4.2 R11's floor).
+    /// (`03-identity.md` §3.10.10): three listed sources, each read to the
+    /// end, serve the log (§9.7.4.2 R11's floor).
     pub fn resolved(&self) -> TestResult<ResolvedState> {
-        let source = |name: &str, operator: u8| SourceRead {
+        let source = |name: &str| SourceRead {
             name: name.to_owned(),
             units: self.units.clone(),
             exhaustion: SourceExhaustion::Exhausted,
-            proof: OperatorProof::Verified {
-                operator_key: [operator; 33],
-            },
+            listing: SourceListing::Listed,
         };
         let classification = classify(ResolutionInput {
             identifier: self.identifier,
             held: None,
-            reads: &[source("relay-a", 0x02), source("relay-b", 0x03)],
+            reads: &[source("node-a"), source("node-b"), source("node-c")],
             now: SystemTime::now(),
         })?;
         match classification.verdict {

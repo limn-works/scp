@@ -1041,7 +1041,7 @@ pub(crate) fn tier3_fixture() -> Result<Tier3Fixture, Box<dyn std::error::Error>
     const BRIDGE_URL: &str = "wss://bridge.example.com/scp/v1";
     let mut target = [0u8; 32];
     hex::decode_to_slice(
-        "4102ed70d1c4b106466149a7d129630c11a20554683ae012fdffa56341d1c323",
+        "94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a",
         &mut target,
     )?;
     let target = scp_did::BridgeTarget::new(target)?;
@@ -1055,7 +1055,7 @@ pub(crate) fn tier3_fixture() -> Result<Tier3Fixture, Box<dyn std::error::Error>
     let entry_b = entry("wss://bridge-two.example.net/scp/v1")?;
     let bridge_own_id = PushReservation::new(BRIDGE_URL)?.push_routing_id();
     if hex::encode(entry_a.push_routing_id())
-        != "b01dcde6d4e3d24f807acbc4ddadf3dd2bb8103f24f8f099ec08e4c476e7d9ec"
+        != "c2dfbc3abb9778b00d92a9af594818575c37dc177f497877c955c3f0af3de703"
         || hex::encode(bridge_own_id)
             != "e47cce36c946ac50a2ee3dbc40f0416d7012bf82344c8f24a756c0f62242eea1"
     {

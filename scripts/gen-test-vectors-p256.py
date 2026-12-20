@@ -1613,23 +1613,10 @@ KEL_SEAL_SEPARATOR = b"SCP-KEL-SEAL-V1:"
 KEL_ID_SEPARATOR = b"SCP-KEL-ID-V1:"
 ZERO32 = bytes(32)
 
-NODE_ID_SEPARATOR = b"SCP-NODE-ID-V1:"
-
-def node_id(node_key: bytes) -> bytes:
-    """§9.7.4.2 definitions: SHA-256("SCP-NODE-ID-V1:" || node_key) over a
-    33-byte compressed point on P-256; an id derivation, raw key, no prefix."""
-    assert len(node_key) == 33 and node_key[0] in (2, 3), node_key.hex()
-    assert on_curve(decode_point(node_key))
-    return sha256(NODE_ID_SEPARATOR + node_key)
-
+CONDITION_SUPERSEDED = 0x02
 
 # The vector identity: a 1-of-1 root (§25.2's reference key), one #active key
-# (§25.2's secondary key), a 1-of-1 next set, one witness, and a one-hour
-# witnessing interval. A witness is a listed node named by its NodeId
-# (§9.7.4.3): this one is Vector 49's second node, whose node key is §25.2's
-# secondary key.
-VECTOR_WITNESS = node_id(REF_KEY_2.compressed)
-VECTOR_WITNESSING_INTERVAL = 3600
+# (§25.2's secondary key) and a 1-of-1 next set.
 VECTOR_PREROTATION_POINT = REF_KEY_3.compressed
 
 
@@ -1654,7 +1641,7 @@ def host_key_state_entry(point: bytes, wrap: bytes, condition: int) -> bytes:
     return entry
 
 
-def vector_key_state(witnessing_interval: int = VECTOR_WITNESSING_INTERVAL) -> bytes:
+def vector_key_state() -> bytes:
     """The key-state snapshot, in the order §9.7.4.2's definitions fix.
 
     The snapshot carries no next-set entry: each committed member's custody
@@ -1666,9 +1653,6 @@ def vector_key_state(witnessing_interval: int = VECTOR_WITNESSING_INTERVAL) -> b
         + u32(2)  # key count
         + key_state_entry(REF_KEY_1.compressed, ROLE_ROOT, CONDITION_CURRENT)
         + key_state_entry(REF_KEY_2.compressed, ROLE_ACTIVE, CONDITION_CURRENT)
-        + u32(1)  # witness-set count
-        + fixed_field(VECTOR_WITNESS)
-        + u32(witnessing_interval)
         + u8(ROLE_ACTIVE)  # service-key role discriminator
         + fixed_field(ZERO32)  # delegator: non-delegated
     )
@@ -1708,15 +1692,32 @@ def inception_preimage(form: int) -> bytes:
     )
 
 
-# The `KeyState` at sequence 1 of the same identity. It changes the witnessing
-# interval and nothing else, so R3's "a snapshot identical to its predecessor's"
-# defect does not fire. It is the vector that pins the two composite sentinels:
+# The `KeyState` at sequence 1 of the same identity. It rotates `#active` from
+# §25.2's secondary key to a fresh key and lists the secondary key
+# `Superseded`, so R3's "a snapshot identical to its predecessor's" defect does
+# not fire. It is the vector that pins the two composite sentinels:
 # field 9, the installed root set and its threshold, writes `BE32(0)` and no
 # trailing threshold, so its sentinel is four bytes and not eight; and field 12,
 # the continuation, writes `BE32(0)` and never the one-byte `0x00`, because
 # `0x00` is the registered live value declaring abandonment.
-KEY_STATE_WITNESSING_INTERVAL = 7200
+KEY_STATE_ACTIVE_KEY = keypair_from_seed(
+    sha256(b"scp-25-key-state-active"), TEST_VECTOR_KEY_LABEL, "Vector 50 #active"
+)
 SEALED_EVENT_DIGEST = sha256(b"scp-25-sealed-delegate-event")
+
+
+def rotated_key_state() -> bytes:
+    """Vector 50's snapshot: the kept root, the `#active` key the event
+    installs, then the dropped secondary key as `Superseded`."""
+    return (
+        u32(1)  # root threshold
+        + u32(3)  # key count
+        + key_state_entry(REF_KEY_1.compressed, ROLE_ROOT, CONDITION_CURRENT)
+        + key_state_entry(KEY_STATE_ACTIVE_KEY.compressed, ROLE_ACTIVE, CONDITION_CURRENT)
+        + key_state_entry(REF_KEY_2.compressed, ROLE_ACTIVE, CONDITION_SUPERSEDED)
+        + u8(ROLE_ACTIVE)  # service-key role discriminator
+        + fixed_field(ZERO32)  # delegator: non-delegated
+    )
 
 
 def key_state_preimage(
@@ -1724,10 +1725,10 @@ def key_state_preimage(
 ) -> bytes:
     """The `KeyState` event's signed preimage, in §9.7.4.2's field order.
 
-    `snapshot` defaults to Vector 50's: Vector 41's keys at interval 7200.
+    `snapshot` defaults to Vector 50's rotation of `#active`.
     """
     if snapshot is None:
-        snapshot = vector_key_state(KEY_STATE_WITNESSING_INTERVAL)
+        snapshot = rotated_key_state()
     return (
         KEL_EVENT_SEPARATOR
         + u8(KIND_KEY_STATE)  # 1. event_type
@@ -1808,17 +1809,13 @@ def emit_key_event_signatures() -> None:
         "vector_41.prerotation_commitment",
         sha256(PREROTATION_SEPARATOR + VECTOR_PREROTATION_POINT),
     )
-    emit_hex("vector_41.witness", VECTOR_WITNESS)
-    emit("vector_41.witnessing_interval", VECTOR_WITNESSING_INTERVAL)
     emit("vector_41.key_state_bytes", len(vector_key_state()))
     emit("vector_41.preimage_len", len(preimage_41))
     emit_hex("vector_41.preimage", preimage_41)
     emit_hex("vector_41.preimage_digest", digest_41)
     emit_hex("vector_41.identifier", identifier_41)
     emit_hex("vector_41.routing_id", sha256(b"scp:did:" + identifier_41))
-    # The other three routing derivations of §9.7.4.2 R13 over the same identifier.
-    emit_hex("vector_41.routing_id_wit", sha256(b"scp:wit:" + identifier_41))
-    emit_hex("vector_41.routing_id_wcf", sha256(b"scp:wcf:" + identifier_41))
+    # The other routing derivation of §9.7.4.2 R13 over the same identifier.
     emit_hex("vector_41.routing_id_svc", sha256(b"scp:svc:" + identifier_41))
     raw_sig = ecdsa_sign(REF_KEY_1.d, digest_41)
     assert ecdsa_verify(REF_KEY_1.point, digest_41, raw_sig)
@@ -1882,7 +1879,7 @@ def emit_key_event_signatures() -> None:
     emit("vector_50.sequence", 1)
     emit_hex("vector_50.identifier", identifier_41)
     emit_hex("vector_50.predecessor_digest", digest_41)
-    emit("vector_50.witnessing_interval", KEY_STATE_WITNESSING_INTERVAL)
+    emit_hex("vector_50.active_key_compressed", KEY_STATE_ACTIVE_KEY.compressed)
     emit_hex("vector_50.sealed_event_digest", SEALED_EVENT_DIGEST)
     emit_hex(
         "vector_50.key_event_seal",
@@ -1892,7 +1889,7 @@ def emit_key_event_signatures() -> None:
     emit("vector_50.field_12_sentinel", "00000000")
     emit(
         "vector_50.key_state_bytes",
-        len(vector_key_state(KEY_STATE_WITNESSING_INTERVAL)),
+        len(rotated_key_state()),
     )
     emit("vector_50.preimage_len", len(preimage_50))
     emit_hex("vector_50.preimage", preimage_50)
@@ -1949,15 +1946,12 @@ def emit_host_key_state(
             host_key_state_entry(key.compressed, wrap.compressed, CONDITION_CURRENT)
             for key, wrap in hosts
         )
-        + u32(1)  # witness-set count
-        + fixed_field(VECTOR_WITNESS)
-        + u32(KEY_STATE_WITNESSING_INTERVAL)
         + u8(ROLE_ACTIVE)  # service-key role discriminator
         + fixed_field(ZERO32)  # delegator: non-delegated
     )
-    assert len(snapshot) == len(vector_key_state(KEY_STATE_WITNESSING_INTERVAL)) + 2 * 78
+    assert len(snapshot) == len(vector_key_state()) + 2 * 78
     preimage = key_state_preimage(identifier, predecessor_digest, snapshot)
-    assert len(preimage) == len(preimage_50) + 2 * 78
+    assert len(preimage) == len(preimage_50) - 45 + 2 * 78
     digest = sha256(preimage)
     for (key, wrap), name in zip(hosts, ("admin", "member")):
         emit_hex(f"vector_114.host_key_{name}", key.compressed)
@@ -2016,15 +2010,29 @@ CUSTODY_PREROTATION_KEY = keypair_from_seed(
     TEST_VECTOR_KEY_LABEL,
     "custody-registry pre-rotation",
 )
-# The custody identity's one witness is Vector 49's first node, whose node
-# key is §25.2's reference key (§9.7.4.3: a witness is named by its NodeId).
-CUSTODY_WITNESS = node_id(REF_KEY_1.compressed)
-CUSTODY_INTERVAL_INCEPTION = 3600
-CUSTODY_INTERVAL_KEY_STATE = 7200
+# The `KeyState` rotates `#active` to this key, in the same `Software` custody,
+# and lists the inception's `#active` `Superseded` after it.
+CUSTODY_NEXT_ACTIVE_KEY = keypair_from_seed(
+    sha256(b"scp-25-custody-next-active"),
+    TEST_VECTOR_KEY_LABEL,
+    "custody-registry rotated #active",
+)
 
 
-def custody_key_state(witnessing_interval: int) -> bytes:
-    """The custody-registry identity's snapshot: nine entries, nine custody bytes."""
+def custody_active_entry(key: KeyPair, condition: int) -> bytes:
+    return (
+        fixed_field(key.compressed)
+        + u8(ROLE_ACTIVE)
+        + u8(condition)
+        + u64(0)
+        + u8(CUSTODY_VALUES[8][1])
+        + u8(KEY_ALGORITHM_ECDSA_P256_SHA256)
+    )
+
+
+def custody_key_state(rotated: bool) -> bytes:
+    """The custody-registry identity's snapshot: nine entries carrying the nine
+    custody bytes, then, in the rotating `KeyState`, the dropped `#active`."""
     entries = b""
     for index, key in enumerate(CUSTODY_ROOT_KEYS):
         entries += (
@@ -2035,22 +2043,17 @@ def custody_key_state(witnessing_interval: int) -> bytes:
             + u8(CUSTODY_VALUES[index][1])
             + u8(KEY_ALGORITHM_ECDSA_P256_SHA256)
         )
-    entries += (
-        fixed_field(CUSTODY_ACTIVE_KEY.compressed)
-        + u8(ROLE_ACTIVE)
-        + u8(CONDITION_CURRENT)
-        + u64(0)
-        + u8(CUSTODY_VALUES[8][1])
-        + u8(KEY_ALGORITHM_ECDSA_P256_SHA256)
-    )
-    assert len(entries) == 9 * 45, len(entries)
+    if rotated:
+        entries += custody_active_entry(CUSTODY_NEXT_ACTIVE_KEY, CONDITION_CURRENT)
+        entries += custody_active_entry(CUSTODY_ACTIVE_KEY, CONDITION_SUPERSEDED)
+    else:
+        entries += custody_active_entry(CUSTODY_ACTIVE_KEY, CONDITION_CURRENT)
+    count = 10 if rotated else 9
+    assert len(entries) == count * 45, len(entries)
     return (
         u32(1)  # root threshold: 1 of 8
-        + u32(9)  # key count
+        + u32(count)  # key count
         + entries
-        + u32(1)  # witness-set count
-        + fixed_field(CUSTODY_WITNESS)
-        + u32(witnessing_interval)
         + u8(ROLE_ACTIVE)  # service-key role discriminator
         + fixed_field(ZERO32)  # delegator: non-delegated
     )
@@ -2075,7 +2078,7 @@ def custody_inception_preimage() -> bytes:
         + u8(0x01)  # the raw form
         + u32(0)
         + installed_root
-        + custody_key_state(CUSTODY_INTERVAL_INCEPTION)
+        + custody_key_state(rotated=False)
         + u32(0)
         + u8(CONTINUATION_COMMITMENT)
         + u32(1)
@@ -2100,7 +2103,7 @@ def custody_key_state_preimage(identifier: bytes, predecessor_digest: bytes) -> 
         + u8(0x01)
         + u32(0)
         + u32(0)  # field 9: composite sentinel
-        + custody_key_state(CUSTODY_INTERVAL_KEY_STATE)
+        + custody_key_state(rotated=True)
         + u32(0)  # field 11: no seal
         + u32(0)  # field 12: composite sentinel
     )
@@ -2120,7 +2123,7 @@ def emit_custody_registry_key_state() -> None:
         emit(f"vector_51.custody.{name}", f"0x{value:02x}")
         emit_hex(f"vector_51.key.{name}", key.compressed)
     emit_hex("vector_51.prerotation_key_compressed", CUSTODY_PREROTATION_KEY.compressed)
-    emit_hex("vector_51.witness", CUSTODY_WITNESS)
+    emit_hex("vector_51.rotated_active_key", CUSTODY_NEXT_ACTIVE_KEY.compressed)
     emit("vector_51.inception_commitment_custody", f"0x{CUSTODY_PASSKEY:02x}")
     emit("vector_51.inception_commitment_key_algorithm", f"0x{KEY_ALGORITHM_ECDSA_P256_SHA256:02x}")
     emit("vector_51.inception_preimage_len", len(inception))
@@ -2140,13 +2143,13 @@ def emit_custody_registry_key_state() -> None:
     emit("vector_51.inception_indexed_signature_len", len(inception_sig))
     emit_hex("vector_51.inception_indexed_signature", inception_sig)
     emit(
-        "vector_51.key_state_bytes", len(custody_key_state(CUSTODY_INTERVAL_KEY_STATE))
+        "vector_51.key_state_bytes", len(custody_key_state(rotated=True))
     )
     emit("vector_51.preimage_len", len(preimage))
     emit_hex("vector_51.preimage", preimage)
     emit_hex("vector_51.preimage_digest", digest)
     # Every registered custody byte appears exactly once in the snapshot.
-    snapshot = custody_key_state(CUSTODY_INTERVAL_KEY_STATE)
+    snapshot = custody_key_state(rotated=True)
     for index, (_name, value) in enumerate(CUSTODY_VALUES):
         offset = 8 + index * 45 + 33 + 1 + 1 + 8
         assert snapshot[offset] == value, (index, snapshot[offset], value)
@@ -2167,342 +2170,6 @@ def jcs(value: object) -> bytes:
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
-
-
-# --- §25.27 the cosigned head and the node proof of control ---
-
-# The witness of Vectors 43, 45 and 46 is Vector 41's designated witness; its
-# node key, §25.2's secondary key, signs each object (§9.7.4.3).
-WITNESS_ID = VECTOR_WITNESS
-COSIGN_OBSERVED_AT = 1_700_000_000
-RESOLVER_NONCE = sha256(b"scp-25-resolver-nonce")
-SERVED_BLOB_A = b"scp-25-served-blob-a"
-SERVED_BLOB_B = b"scp-25-served-blob-bb"
-# §9.7.4.2 definitions: a 4-byte blob count, then each blob under §9.5.1's
-# variable-length rule, so one digest names one split of the bytes into blobs.
-SERVED_VALUE_DIGEST = sha256(
-    u32(2) + var_field(SERVED_BLOB_A) + var_field(SERVED_BLOB_B)
-)
-
-
-def emit_witness_and_node_objects() -> None:
-    section("§25.27 Witness objects, node identifier, binding, proof, node-list record")
-
-    subject = INCEPTION_IDENTIFIER
-    designating_digest = INCEPTION_DIGEST
-
-    def cosigned_head(
-        label,
-        sequence,
-        event_digest,
-        previous,
-        observed_at,
-        seed,
-        seed_event=designating_digest,
-        seed_observed_at=COSIGN_OBSERVED_AT,
-        key=REF_KEY_2,
-    ):
-        # §9.7.4.3: `seed` is 0x01 on the first head a witness cosigns for a
-        # subject after a designation or a store loss, and 0x00 on every later
-        # head. A head carrying 0x01 makes no fault proof, which is what
-        # separates a declared re-seed from an equivocation. `seed_event` is the
-        # preimage digest of the event the witness last seeded at, so two heads
-        # from two seed epochs carry two values.
-        assert seed in (0x00, 0x01), seed
-        fields = (
-            fixed_field(WITNESS_ID)
-            + fixed_field(subject)
-            + u64(sequence)
-            + fixed_field(event_digest)
-            + fixed_field(previous)
-            + fixed_field(seed_event)
-            + u64(seed_observed_at)
-            + bytes([seed])
-            + u64(observed_at)
-        )
-        assert len(fields) == 185, len(fields)
-        assert previous != bytes(32), "previous_cosigned_digest is never zero"
-        emit_hex(f"{label}.witness", WITNESS_ID)
-        emit_hex(f"{label}.subject", subject)
-        emit(f"{label}.sequence", sequence)
-        emit_hex(f"{label}.event_digest", event_digest)
-        emit_hex(f"{label}.previous_cosigned_digest", previous)
-        emit_hex(f"{label}.seed_event", seed_event)
-        emit(f"{label}.seed_observed_at", seed_observed_at)
-        emit(f"{label}.seed", seed)
-        emit(f"{label}.observed_at", observed_at)
-        emit(f"{label}.field_bytes", len(fields))
-        digest = sign_and_emit(
-            label, canonical_preimage("SCP-COSIGNED-HEAD-V1:", fields), key
-        )
-        emit(f"{label}.object_bytes", len(fields) + 64)
-        return digest
-
-    # Vector 43: a witness's first cosigned head after seeding at the event that
-    # designated it. previous_cosigned_digest names that event, never zero.
-    cosigned_head(
-        "vector_43",
-        0,
-        designating_digest,
-        designating_digest,
-        COSIGN_OBSERVED_AT,
-        seed=0x01,
-    )
-
-    # Vector 44: the node proof of control (§9.7.4.2 definitions). It names
-    # the serving node by the NodeId of its node key, §25.2's reference key,
-    # and carries no key-state position: a node key never rotates.
-    routing_id = sha256(b"scp:did:" + subject)
-    proof_node_id = node_id(REF_KEY_1.compressed)
-    proof_fields = (
-        fixed_field(proof_node_id)
-        + fixed_field(RESOLVER_NONCE)
-        + fixed_field(routing_id)
-        + fixed_field(SERVED_VALUE_DIGEST)
-        + u64(COSIGN_OBSERVED_AT)
-    )
-    assert len(proof_fields) == 136, len(proof_fields)
-    emit_hex("vector_44.node_id", proof_node_id)
-    emit_hex("vector_44.nonce", RESOLVER_NONCE)
-    emit_hex("vector_44.routing_id", routing_id)
-    emit_hex("vector_44.value_digest_input_blobs", SERVED_BLOB_A + SERVED_BLOB_B)
-    emit_hex("vector_44.value_digest", SERVED_VALUE_DIGEST)
-    emit("vector_44.observed_at", COSIGN_OBSERVED_AT)
-    emit("vector_44.field_bytes", len(proof_fields))
-    sign_and_emit(
-        "vector_44",
-        canonical_preimage(NODE_PROOF_SEPARATOR, proof_fields),
-        REF_KEY_1,
-    )
-    emit("vector_44.object_bytes", len(proof_fields) + 64)
-
-    # Vector 45: the conflict statement a witness emits when the one check fails.
-    held_digest = sha256(b"scp-25-conflict-held-event")
-    offered_digest = sha256(b"scp-25-conflict-offered-event")
-    conflict_fields = (
-        fixed_field(WITNESS_ID)
-        + fixed_field(subject)
-        + u64(7)
-        + fixed_field(held_digest)
-        + u64(7)
-        + fixed_field(offered_digest)
-        + u64(COSIGN_OBSERVED_AT)
-    )
-    assert len(conflict_fields) == 152, len(conflict_fields)
-    emit_hex("vector_45.witness", WITNESS_ID)
-    emit_hex("vector_45.subject", subject)
-    emit("vector_45.held_sequence", 7)
-    emit_hex("vector_45.held_digest", held_digest)
-    emit("vector_45.offered_sequence", 7)
-    emit_hex("vector_45.offered_digest", offered_digest)
-    emit("vector_45.field_bytes", len(conflict_fields))
-    sign_and_emit(
-        "vector_45",
-        canonical_preimage("SCP-WITNESS-CONFLICT-V1:", conflict_fields),
-        REF_KEY_2,
-    )
-    emit("vector_45.object_bytes", len(conflict_fields) + 64)
-
-    # Vector 46: the two-heads fault proof — one witness, one subject, one
-    # shared previous_cosigned_digest, two different event_digests, and `seed`
-    # clear on both heads, and one shared seed (`seed_event`, `seed_observed_at`). Those are the six
-    # conditions §9.7.4.3 states.
-    baseline = sha256(b"scp-25-fault-proof-baseline-head")
-    head_a = sha256(b"scp-25-fault-proof-successor-a")
-    head_b = sha256(b"scp-25-fault-proof-successor-b")
-    emit_hex("vector_46.shared_previous_cosigned_digest", baseline)
-    cosigned_head("vector_46a", 21, head_a, baseline, COSIGN_OBSERVED_AT, seed=0x00)
-    cosigned_head("vector_46b", 21, head_b, baseline, COSIGN_OBSERVED_AT + 1, seed=0x00)
-    assert head_a != head_b, "vector_46: the two heads must differ"
-
-    emit_node_id()
-    emit_node_binding()
-    emit_node_list()
-
-
-# --- §25.27 Vectors 90, 91 and 49: the node identifier, the node binding and
-# the node-list record (§9.6.3, §9.7.4.2 definitions, §9.18.2) ---
-
-NODE_BINDING_SEPARATOR = "SCP-NODE-BIND-V1:"
-NODE_LIST_SEPARATOR = "SCP-NODE-LIST-V1:"
-NODE_PROOF_SEPARATOR = "SCP-NODE-PROOF-V1:"
-NODE_LIST_ROUTING_PREFIX = b"scp:nls:"
-# The node-list context's identifier is a string (§9.6.4 NODE_LIST_POINTER);
-# the fixture is the lowercase hex of a stated label's digest.
-NODE_LIST_CONTEXT_ID = sha256(b"scp-25-node-list-context").hex()
-NODE_LIST_SEQUENCE = 1
-# Two listed nodes, both run by Vector 41's identity at its inception, so a
-# reader reads the operator's `#active` from Vector 41's log at
-# key_state_head (§9.6.3, §9.7.1 log-anchored class): §25.2's secondary key,
-# which signs each binding's operator_sig. The node keys are §25.2's
-# reference and tertiary keys, which sign each binding's possession_sig; no
-# node key is the operator's `#active`, so no entry's two signatures are the
-# same bytes.
-NODE_LIST_ENTRIES = [
-    (REF_KEY_1, "wss://node-a.example.com/scp/v1", True),
-    (REF_KEY_3, "wss://node-b.example.com/scp/v1", False),
-]
-NODE_OPERATOR_ACTIVE = REF_KEY_2
-
-
-def node_operator() -> tuple[bytes, bytes]:
-    """The listed nodes' operator and its key_state_head: Vector 41's
-    identifier and inception digest."""
-    assert len(INCEPTION_IDENTIFIER) == 32 and len(INCEPTION_DIGEST) == 32, "Vector 41 runs first"
-    assert all(key is not NODE_OPERATOR_ACTIVE for key, _, _ in NODE_LIST_ENTRIES)
-    return INCEPTION_IDENTIFIER, INCEPTION_DIGEST
-
-
-
-def node_binding_preimage(
-    operator: bytes, node_key: bytes, url_hash: bytes, key_state_head: bytes
-) -> bytes:
-    """§9.6.3: P's preimage, four fixed-width fields after the separator."""
-    fields = (
-        fixed_field(operator)
-        + fixed_field(node_key)
-        + fixed_field(url_hash)
-        + fixed_field(key_state_head)
-    )
-    assert len(fields) == 129, len(fields)
-    preimage = canonical_preimage(NODE_BINDING_SEPARATOR, fields)
-    assert len(preimage) == 146, len(preimage)
-    return preimage
-
-
-def node_binding(
-    operator: bytes, node_key: KeyPair, url: str, key_state_head: bytes, label: str
-) -> dict:
-    """§9.6.3: P signed by the operator's `#active` and by the node key.
-    Returns the binding's RFC 8785 member map, each byte field lowercase hex."""
-    url_hash = sha256(url.encode())
-    digest = sha256(
-        node_binding_preimage(operator, node_key.compressed, url_hash, key_state_head)
-    )
-    return {
-        "key_state_head": key_state_head.hex(),
-        "node_key": node_key.compressed.hex(),
-        "operator": operator.hex(),
-        "operator_sig": sign_group(
-            NODE_OPERATOR_ACTIVE, digest, f"{label}.operator_sig"
-        ).hex(),
-        "possession_sig": sign_group(node_key, digest, f"{label}.possession_sig").hex(),
-        "url_hash": url_hash.hex(),
-    }
-
-
-def node_list_entries() -> list[dict]:
-    operator, head = node_operator()
-    return [
-        {
-            "binding": node_binding(operator, key, url, head, f"node_list.entry_{index}"),
-            "free": free,
-            "url": url,
-        }
-        for index, (key, url, free) in enumerate(NODE_LIST_ENTRIES)
-    ]
-
-
-def node_list_record(
-    sequence: int, governor: bytes, signing_key_state_head: bytes, label: str
-) -> tuple[bytes, bytes, bytes, bytes]:
-    """§9.6.3: the record's preimage, digest, signature by the governor's
-    `#active` (§25.2's secondary key, Vector 41's `#active`), and RFC 8785
-    JSON. `sequence` prints as a decimal string, because an I-JSON number
-    cannot carry every u64."""
-    entries = node_list_entries()
-    entries_json = jcs(entries)
-    preimage = canonical_preimage(
-        NODE_LIST_SEPARATOR,
-        var_field(NODE_LIST_CONTEXT_ID)
-        + u64(sequence)
-        + fixed_field(governor)
-        + fixed_field(signing_key_state_head)
-        + fixed_field(sha256(entries_json)),
-    )
-    digest = sha256(preimage)
-    signature = sign_group(REF_KEY_2, digest, label)
-    record = jcs(
-        {
-            "context_id": NODE_LIST_CONTEXT_ID,
-            "entries": entries,
-            "governor": governor.hex(),
-            "sequence": str(sequence),
-            "signature": signature.hex(),
-            "signing_key_state_head": signing_key_state_head.hex(),
-        }
-    )
-    return preimage, digest, signature, record
-
-
-def emit_node_id() -> None:
-    # Vector 90: the NodeId of §25.2's reference key, and of its secondary key.
-    key = REF_KEY_1.compressed
-    emit_hex("vector_90.node_key", key)
-    emit("vector_90.preimage_len", len(NODE_ID_SEPARATOR + key))
-    emit_hex("vector_90.preimage", NODE_ID_SEPARATOR + key)
-    emit_hex("vector_90.node_id", node_id(key))
-    emit_hex("vector_90.node_id_secondary", node_id(REF_KEY_2.compressed))
-
-
-def emit_node_binding() -> None:
-    # Vector 91: the binding of the node list's entry 0.
-    operator, head = node_operator()
-    key, url, _ = NODE_LIST_ENTRIES[0]
-    binding = node_binding(operator, key, url, head, "vector_91")
-    url_hash = sha256(url.encode())
-    preimage = node_binding_preimage(operator, key.compressed, url_hash, head)
-    emit_hex("vector_91.operator", operator)
-    emit_hex("vector_91.node_key", key.compressed)
-    emit("vector_91.url", url)
-    emit_hex("vector_91.url_hash", url_hash)
-    emit_hex("vector_91.key_state_head", head)
-    emit("vector_91.preimage_len", len(preimage))
-    emit_hex("vector_91.preimage", preimage)
-    emit_hex("vector_91.canonical_hash", sha256(preimage))
-    emit_hex("vector_91.operator_sig", bytes.fromhex(binding["operator_sig"]))
-    emit_hex("vector_91.possession_sig", bytes.fromhex(binding["possession_sig"]))
-
-
-def emit_node_list() -> None:
-    # Vector 49: the node-list record at sequence 1. The governor is Vector
-    # 41's identity, whose `#active` is §25.2's secondary key at its inception
-    # event, so signing_key_state_head is Vector 41's preimage digest.
-    governor = INCEPTION_IDENTIFIER
-    assert len(governor) == 32, "the governor is Vector 41's 32-byte identifier"
-    entries = node_list_entries()
-    keys = [entry["binding"]["node_key"] for entry in entries]
-    assert len(set(keys)) == len(keys), "§9.6.3: a key carried twice voids both entries"
-    entries_json = jcs(entries)
-    emit("vector_49.context_id", NODE_LIST_CONTEXT_ID)
-    emit("vector_49.sequence", NODE_LIST_SEQUENCE)
-    emit_hex("vector_49.governor", governor)
-    emit_hex("vector_49.signing_key_state_head", INCEPTION_DIGEST)
-    emit("vector_49.entry_count", len(entries))
-    for index, entry in enumerate(entries):
-        binding = entry["binding"]
-        emit_hex(f"vector_49.entry_{index}.operator", bytes.fromhex(binding["operator"]))
-        emit_hex(f"vector_49.entry_{index}.key_state_head", bytes.fromhex(binding["key_state_head"]))
-        emit_hex(f"vector_49.entry_{index}.url_hash", bytes.fromhex(binding["url_hash"]))
-        emit_hex(f"vector_49.entry_{index}.operator_sig", bytes.fromhex(binding["operator_sig"]))
-        emit_hex(f"vector_49.entry_{index}.possession_sig", bytes.fromhex(binding["possession_sig"]))
-    emit("vector_49.entries_len", len(entries_json))
-    emit_hex("vector_49.entries_sha256", sha256(entries_json))
-    preimage, digest, signature, record = node_list_record(
-        NODE_LIST_SEQUENCE, governor, INCEPTION_DIGEST, "vector_49"
-    )
-    emit("vector_49.preimage_len", len(preimage))
-    emit_hex("vector_49.preimage", preimage)
-    emit_hex("vector_49.canonical_hash", digest)
-    emit_hex("vector_49.signature", signature)
-    emit("vector_49.record_len", len(record))
-    emit("vector_49.record", record.decode())
-    emit_hex("vector_49.record_sha256", sha256(record))
-    routing = sha256(NODE_LIST_ROUTING_PREFIX + NODE_LIST_CONTEXT_ID.encode())
-    emit_hex("vector_49.routing_id", routing)
-    frame = bytes([6]) + governor + record
-    emit("vector_49.frame_len", len(frame))
-    emit_hex("vector_49.frame_sha256", sha256(frame))
 
 
 # ---------------------------------------------------------------------------
@@ -2685,7 +2352,6 @@ KIND_COMMITMENT_ROLLOVER = 0x03
 KIND_ROOT_RECOVERY = 0x04
 STANDING_ROOT_COSIGNS = 0x01
 STANDING_ROOT_LOST = 0x02
-CONDITION_SUPERSEDED = 0x02
 FORM_RAW = 0x01
 
 ROLLOVER_NEXT_KEY = keypair_from_seed(
@@ -2792,9 +2458,6 @@ def compromised_key_state() -> bytes:
         + key_state_entry(REF_KEY_1.compressed, ROLE_ROOT, CONDITION_CURRENT)
         + key_state_entry(COMPROMISE_ACTIVE_KEY.compressed, ROLE_ACTIVE, CONDITION_CURRENT)
         + compromised
-        + u32(1)
-        + fixed_field(VECTOR_WITNESS)
-        + u32(VECTOR_WITNESSING_INTERVAL)
         + u8(ROLE_ACTIVE)
         + fixed_field(ZERO32)
     )
@@ -2829,9 +2492,6 @@ def recovery_key_state(root: KeyPair, active: KeyPair) -> bytes:
         + key_state_entry(active.compressed, ROLE_ACTIVE, CONDITION_CURRENT)
         + key_state_entry(REF_KEY_1.compressed, ROLE_ROOT, CONDITION_SUPERSEDED)
         + key_state_entry(REF_KEY_2.compressed, ROLE_ACTIVE, CONDITION_SUPERSEDED)
-        + u32(1)
-        + fixed_field(VECTOR_WITNESS)
-        + u32(VECTOR_WITNESSING_INTERVAL)
         + u8(ROLE_ACTIVE)
         + fixed_field(ZERO32)
     )
@@ -3855,7 +3515,7 @@ def emit_participation_seed() -> None:
 # ---------------------------------------------------------------------------
 
 KEY_EVENT_FRAME_VERSION = 0x02
-KEY_POSITION_NAMES = ("contested", "linear", "unheld", "displaced")
+KEY_POSITION_NAMES = ("contested", "linear", "unheld")
 
 
 def key_event_frame(identifier: bytes, events: list[tuple[int, bytes, bytes]]) -> bytes:
@@ -3872,15 +3532,11 @@ def key_event_frame(identifier: bytes, events: list[tuple[int, bytes, bytes]]) -
     return u8(KEY_EVENT_FRAME_VERSION) + identifier + value
 
 
-def key_history_advance(frame: bytes, confirmation: bytes) -> bytes:
-    """§9.7.1: two length-prefixed fields (§9.5.1), at least one non-empty."""
-    assert frame or confirmation
-    return var_field(frame) + var_field(confirmation)
-
-
-def repeated_field(items: list[bytes]) -> bytes:
-    """§9.5.1's repeated-field rule: BE32(count), then each element length-prefixed."""
-    return u32(len(items)) + b"".join(var_field(item) for item in items)
+def key_history_advance(frame: bytes) -> bytes:
+    """§9.7.1: one length-prefixed field (§9.5.1), `frame`, a non-empty
+    key-event frame."""
+    assert frame
+    return var_field(frame)
 
 
 def position_element(
@@ -3890,12 +3546,12 @@ def position_element(
     presented: tuple[tuple[int, bytes], ...] = (),
     pending_since: int | None = None,
     staged_by: str | None = None,
-    displaced: tuple[int, int] | None = None,
     recovered_at: tuple[int, int, bytes] | None = None,
     reseat: tuple[int, int, bool] | None = None,
 ) -> list:
-    """`05-contexts.md` §5.13.3 "Key positions": one element of `positions`.
-    No fixture position records a `confirmed` pair, so it is null throughout."""
+    """`05-contexts.md` §5.13.3 "Key positions": one element of `positions`,
+    `[identifier, heads, contested_since, presented, pending_since, staged_by,
+    recovered_at, reseat]`."""
     assert (len(heads) > 1) == (contested_since is not None)
     assert (pending_since is None) == (staged_by is None)
 
@@ -3909,10 +3565,7 @@ def position_element(
         contested_since,
         pairs(presented),
         pending_since,
-        None,
         staged_by,
-        None if displaced is None else displaced[0],
-        None if displaced is None else displaced[1],
         None
         if recovered_at is None
         else [recovered_at[0], recovered_at[1], recovered_at[2].hex()],
@@ -3920,9 +3573,11 @@ def position_element(
     ]
 
 
-def key_positions_hash(node_list_sequence: int, positions: list[list]) -> bytes:
+def key_positions_hash(positions: list[list]) -> bytes:
+    """`05-contexts.md` §5.13.3: SHA-256 of the RFC 8785 form of `positions`,
+    in ascending order of the identifier text form's UTF-8 bytes."""
     ordered = sorted(positions, key=lambda element: element[0].encode())
-    return sha256(jcs([node_list_sequence, ordered]))
+    return sha256(jcs(ordered))
 
 
 def mp_opt_uint(value: int | None) -> bytes:
@@ -3931,17 +3586,17 @@ def mp_opt_uint(value: int | None) -> bytes:
 
 def key_position_recorded_payload(element: list) -> bytes:
     """The leaf payload: the positional `rmp_serde` array of
-    `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6, nine items,
-    every identifier in text form, each `[seq, event_digest]` pair a two-item
-    array whose digest is a 32-byte bin."""
+    `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6, `[identifier,
+    heads, contested_since, presented, pending_since, staged_by]`, every
+    identifier in text form, each `[seq, event_digest]` pair a two-item array
+    whose digest is a 32-byte bin."""
 
     def pairs(items: list) -> bytes:
         return mp_array(
             [mp_array([mp_uint(seq), mp_bin(bytes.fromhex(d))]) for seq, d in items]
         )
 
-    identifier, heads, contested, presented, pending, confirmed, staged, at, top = element[:9]
-    assert confirmed is None
+    identifier, heads, contested, presented, pending, staged = element[:6]
     return mp_array(
         [
             mp_str(identifier),
@@ -3949,10 +3604,7 @@ def key_position_recorded_payload(element: list) -> bytes:
             mp_opt_uint(contested),
             pairs(presented),
             mp_opt_uint(pending),
-            mp_none(),
             mp_none() if staged is None else mp_str(staged),
-            mp_opt_uint(at),
-            mp_opt_uint(top),
         ]
     )
 
@@ -4004,58 +3656,15 @@ def emit_key_positions() -> None:
     emit("vector_80.frame_recovery_len", len(frame54))
     emit_hex("vector_80.frame_recovery", frame54)
 
-    # A KeyHistoryAdvance with a frame and an empty confirmation.
-    body_frame = key_history_advance(frame53, b"")
-    assert body_frame == u32(len(frame53)) + frame53 + u32(0)
-    emit("vector_80.advance_frame_only_len", len(body_frame))
-    emit_hex("vector_80.advance_frame_only_sha256", sha256(body_frame))
+    # A KeyHistoryAdvance: its one field, the frame.
+    body_frame = key_history_advance(frame53)
+    assert body_frame == u32(len(frame53)) + frame53
+    emit("vector_80.advance_len", len(body_frame))
+    emit_hex("vector_80.advance_sha256", sha256(body_frame))
 
-    # A KeyHistoryAdvance with an empty frame and a FallbackConfirmation. The
-    # record is Vector 49's at sequence 3, and the serving node is Vector 49's
-    # entry 0, whose node key is §25.2's reference key.
-    record_sequence = 3
-    _, record_digest, record_signature, list_record = node_list_record(
-        record_sequence, identifier, INCEPTION_DIGEST, "vector_80.list_record"
-    )
-    serving_node_id = node_id(REF_KEY_1.compressed)
-    assert NODE_LIST_ENTRIES[0][0] is REF_KEY_1
-    response = repeated_field([frame54])
-    proof_nonce = fixture_digest("confirmation proof nonce")
-    routing_id = sha256(b"scp:did:" + identifier)
-    proof_fields = (
-        fixed_field(serving_node_id)
-        + fixed_field(proof_nonce)
-        + fixed_field(routing_id)
-        + fixed_field(sha256(response))
-        + u64(COSIGN_OBSERVED_AT)
-    )
-    proof_digest = sha256(canonical_preimage(NODE_PROOF_SEPARATOR, proof_fields))
-    node_proof = proof_fields + sign_group(REF_KEY_1, proof_digest, "vector_80.proof")
-    assert len(node_proof) == 200
-    confirmation = (
-        var_field(list_record)
-        + fixed_field(serving_node_id)
-        + var_field(b"")
-        + response
-        + fixed_field(node_proof)
-    )
-    body_confirmation = key_history_advance(b"", confirmation)
-    emit("vector_80.list_record_sequence", record_sequence)
-    emit_hex("vector_80.list_record_canonical_hash", record_digest)
-    emit_hex("vector_80.list_record_signature", record_signature)
-    emit("vector_80.list_record_len", len(list_record))
-    emit_hex("vector_80.list_record_sha256", sha256(list_record))
-    emit_hex("vector_80.proof_nonce", proof_nonce)
-    emit_hex("vector_80.response_value_digest", sha256(response))
-    emit_hex("vector_80.node_proof", node_proof)
-    emit("vector_80.confirmation_len", len(confirmation))
-    emit_hex("vector_80.confirmation_sha256", sha256(confirmation))
-    emit("vector_80.advance_confirmation_only_len", len(body_confirmation))
-    emit_hex("vector_80.advance_confirmation_only_sha256", sha256(body_confirmation))
-
-    # key_positions_hash over four positions and node_list_sequence 3. The
-    # Contested position held the recovery's triple from epoch 5, when it was
-    # Linear; the contest recorded at epoch 12 left it unchanged.
+    # key_positions_hash over three positions. The Contested position held the
+    # recovery's triple from epoch 5, when it was Linear; the contest recorded
+    # at epoch 12 left it unchanged.
     contested = position_element(
         identifier_text,
         [(1, d53), (1, d54)],
@@ -4077,12 +3686,7 @@ def emit_key_positions() -> None:
         pending_since=10,
         staged_by=ID_CAROL,
     )
-    displaced = position_element(
-        fixture_identifier("key position displaced"),
-        [(8, fixture_digest("key position displaced head"))],
-        displaced=(3, 7),
-    )
-    positions = [contested, linear, unheld, displaced]
+    positions = [contested, linear, unheld]
     for name, element in zip(KEY_POSITION_NAMES, positions):
         emit(f"vector_80.position_{name}", jcs(element).decode())
     emit(
@@ -4094,7 +3698,7 @@ def emit_key_positions() -> None:
             )
         ),
     )
-    emit_hex("vector_80.key_positions_hash", key_positions_hash(3, positions))
+    emit_hex("vector_80.key_positions_hash", key_positions_hash(positions))
 
     leaf = key_position_recorded_payload(unheld)
     assert len(leaf) <= 903
@@ -4108,7 +3712,7 @@ def emit_key_positions() -> None:
     emit("vector_80.position_contested_resolved", jcs(resolved).decode())
     emit_hex(
         "vector_80.key_positions_hash_resolved",
-        key_positions_hash(3, [resolved, linear, unheld, displaced]),
+        key_positions_hash([resolved, linear, unheld]),
     )
 
 
@@ -4561,7 +4165,7 @@ def emit_context_leaf_commits() -> None:
     ]
     for op, element in zip(order, positions):
         emit(f"vector_102.position_{ops[op][0]}", jcs(element).decode())
-    emit_hex("vector_102.key_positions_hash", key_positions_hash(0, positions))
+    emit_hex("vector_102.key_positions_hash", key_positions_hash(positions))
 
     # --- Vector 103: the admin operator's founding confirmation.
     entry_digest_2 = fixture_digest("founding entry digest 2")
@@ -4927,8 +4531,8 @@ def emit_founding_region_and_close() -> None:
     positions = [
         position_element(scp_text_form(op), [(ops[op][3], ops[op][2])]) for op in order
     ]
-    key_positions = [0, sorted(positions, key=lambda e: e[0].encode())]
-    assert key_positions_hash(0, positions) == sha256(jcs(key_positions))
+    key_positions = sorted(positions, key=lambda e: e[0].encode())
+    assert key_positions_hash(positions) == sha256(jcs(key_positions))
     operator_set = u32(2) + u32(2) + b"".join(order) + admin
     join_key = fixture_digest("join key")
     extension = {
@@ -5384,7 +4988,6 @@ def main() -> int:
     emit_keypackage_attestation()
     emit_key_event_signatures()
     emit_custody_registry_key_state()
-    emit_witness_and_node_objects()
     emit_commitment_and_service_record()
     emit_reveal_ranking_and_text_form()
     emit_webpush()

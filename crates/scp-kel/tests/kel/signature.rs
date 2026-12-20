@@ -538,15 +538,15 @@ fn assertion_form_rejects_a_challenge_for_anything_else() -> TestResult {
 }
 
 /// A challenge carrying `=` padding, or a character outside the base64url
-/// alphabet, is rejected. Replacing `-` with `+` gives the standard
+/// alphabet, is rejected. Replacing `_` with `/` gives the standard
 /// alphabet's encoding of the same bytes, which a lenient decoder accepts.
 #[test]
 fn assertion_form_rejects_padding_and_characters_outside_base64url() -> TestResult {
     let padded = format!("{V42_CHALLENGE}=");
-    let standard = V42_CHALLENGE.replacen('-', "+", 1);
-    let slash = format!("/{}", V42_CHALLENGE.get(1..).ok_or("short")?);
+    let standard = V42_CHALLENGE.replacen('_', "/", 1);
+    let plus = format!("+{}", V42_CHALLENGE.get(1..).ok_or("short")?);
     assert_ne!(standard, V42_CHALLENGE);
-    for challenge in [padded, standard, slash] {
+    for challenge in [padded, standard, plus] {
         let signature = resigned(
             authenticator_data(0x05)?,
             client_data("webauthn.get", &challenge),
@@ -566,8 +566,10 @@ fn assertion_form_rejects_padding_and_characters_outside_base64url() -> TestResu
 #[test]
 fn assertion_form_rejects_a_non_canonical_challenge() -> TestResult {
     let mut challenge = V42_CHALLENGE.to_owned();
-    assert_eq!(challenge.pop(), Some('A'));
-    challenge.push('B');
+    // 49 bytes leave two bits in the last character, whose four canonical
+    // values are A, Q, g and w; the next character sets a trailing bit.
+    assert_eq!(challenge.pop(), Some('Q'));
+    challenge.push('R');
     let signature = resigned(
         authenticator_data(0x05)?,
         client_data("webauthn.get", &challenge),
@@ -585,7 +587,7 @@ fn assertion_form_rejects_a_non_canonical_challenge() -> TestResult {
 #[test]
 fn assertion_form_compares_the_decoded_challenge() -> TestResult {
     let escaped_challenge = format!(
-        r"\u0055{}\u0041",
+        r"\u0055{}\u0051",
         V42_CHALLENGE
             .get(1..V42_CHALLENGE.len() - 1)
             .ok_or("short")?

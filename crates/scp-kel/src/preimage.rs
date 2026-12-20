@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::constants::{
     KEL_EVENT_SEPARATOR, KEL_ID_SEPARATOR, KEL_SEAL_SEPARATOR, MAX_AUTHENTICATOR_DATA_BYTES,
     MAX_CLIENT_DATA_JSON_BYTES, MAX_EVENT_BYTES, MAX_NEXT_SET_SIZE, MAX_ROOT_SET_SIZE,
-    MAX_WITNESS_SET_SIZE, PREROTATION_SEPARATOR, RAW_SIGNATURE_BYTES,
+    PREROTATION_SEPARATOR, RAW_SIGNATURE_BYTES,
 };
 use crate::error::{
     BodyError, BodyField, BodyList, DecodeError, DeriveIdentifierError, DidDiscriminatorField,
@@ -76,11 +76,6 @@ const fn count_cap(list: ListField) -> Option<u32> {
         // §9.18.17 `MAX_ROOT_SET_SIZE`, read by "§9.7.4.2 R3's defect list;
         // the installed-root-set field of the key-event preimage".
         ListField::Body(BodyList::InstalledRootSet) => Some(MAX_ROOT_SET_SIZE),
-        // §9.18.17 `MAX_WITNESS_SET_SIZE`, read by "§9.7.4.2 R3's defect list
-        // and R9's retained-object bound", whose R3 clause is "a witness set
-        // over `MAX_WITNESS_SET_SIZE` entries", derived as "The witness set
-        // is a repeated field of the preimage the key entries sit in".
-        ListField::Body(BodyList::Witnesses) => Some(MAX_WITNESS_SET_SIZE),
         // No §9.18.17 row names these lists. The snapshot key list is bounded
         // by `MAX_EVENT_BYTES` (R3: "an event whose encoded length exceeds
         // `MAX_EVENT_BYTES`, which is what bounds the snapshot's key list").
@@ -500,11 +495,6 @@ fn write_snapshot(snapshot: &KeyStateSnapshot, out: &mut Vec<u8>) -> Result<(), 
             out.extend_from_slice(wrap_key);
         }
     }
-    put_count(out, BodyList::Witnesses.into(), snapshot.witnesses.len())?;
-    for witness in &snapshot.witnesses {
-        out.extend_from_slice(witness.as_bytes());
-    }
-    out.extend_from_slice(&snapshot.witnessing_interval.to_be_bytes());
     out.push(snapshot.service_key_role.to_byte());
     out.extend_from_slice(snapshot.delegator.as_bytes());
     Ok(())
@@ -809,20 +799,12 @@ fn read_snapshot(reader: &mut Reader<'_>) -> Result<Option<KeyStateSnapshot>, Bo
     for _ in 0..key_count {
         keys.push(read_key_entry(reader, keys.len())?);
     }
-    let witness_count = reader.count(field, BodyList::Witnesses, DIGEST_BYTES)?;
-    let mut witnesses = Vec::new();
-    for _ in 0..witness_count {
-        witnesses.push(Identifier::from_bytes(reader.array(field)?));
-    }
-    let witnessing_interval = u32::from_be_bytes(reader.array(field)?);
     let service_key_role =
         discriminator::<KeyRole>(reader, field, DidDiscriminatorField::ServiceKeyRole)?;
     let delegator = Identifier::from_bytes(reader.array(field)?);
     Ok(Some(KeyStateSnapshot {
         root_threshold,
         keys,
-        witnesses,
-        witnessing_interval,
         service_key_role,
         delegator,
     }))

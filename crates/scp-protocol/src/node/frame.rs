@@ -1,7 +1,7 @@
 //! The fixed prefix every node record frame of `09-security-model.md`
 //! §9.10.12 shares: `version ‖ 32-byte identifier ‖ value`.
 //!
-//! §9.10.12 states three decoder rules for all five frames: read and check
+//! §9.10.12 states three decoder rules for every record frame: read and check
 //! `version` before any later byte, reject a frame shorter than the 33-byte
 //! prefix, and reject a `value` longer than `Max blob size − 33`.
 //! [`split_frame`] runs the three in that order, so each frame's decoder

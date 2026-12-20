@@ -77,8 +77,6 @@ pub enum DistinctList {
     RootSet,
     /// The commitment list (field 12).
     Commitments,
-    /// The snapshot's witness set (field 10).
-    Witnesses,
 }
 
 /// A defect step 8 finds in fields 8 through 12, or in the inception's
@@ -238,15 +236,6 @@ pub enum ContentDefect {
     /// The service-key role resolves to no `Current` key.
     #[error("the service-key role resolves to no Current key")]
     ServiceRoleUnresolved,
-    /// A witnessing interval outside its bounds.
-    #[error("the witnessing interval {interval} is out of range")]
-    WitnessIntervalOutOfRange {
-        /// The interval.
-        interval: u32,
-    },
-    /// A witness set naming the subject identifier.
-    #[error("the witness set names the subject identifier")]
-    WitnessNamesSubject,
     /// A nonzero delegator.
     #[error("the delegator is not zero")]
     NonzeroDelegator,

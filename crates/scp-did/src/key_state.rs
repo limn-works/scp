@@ -282,11 +282,6 @@ pub struct KeyState {
     /// One entry per key the state names: every root member, the `#active`
     /// key, and every host key.
     pub keys: Vec<KeyEntry>,
-    /// The designated witnesses, each a community-relay-list operator
-    /// identifier.
-    pub witnesses: Vec<Identifier>,
-    /// The cadence in seconds at which each witness cosigns the head.
-    pub witnessing_interval: u32,
     /// The role whose `Current` key signs the service record.
     pub service_key_role: KeyRole,
     /// The delegating identity's identifier, [`Identifier::ZERO`] where the

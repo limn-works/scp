@@ -14,8 +14,9 @@ use scp_transport::native::public_records::PublicRecordRefusal;
 /// One of the four quota classes (§9.18.B).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuotaClass {
-    /// The five retained kinds: `scp:did:`, `scp:svc:`, `scp:wit:`,
-    /// `scp:wcf:` and `scp:nls:` records.
+    /// The retained kinds the store admits: `scp:did:` and `scp:svc:`
+    /// records. No type encodes a node-list record, so the store holds no
+    /// `scp:nls:` record.
     RetainedPublicRecords,
     /// `KeyPackage` sets (§9.7.4).
     KeyPackageSets,

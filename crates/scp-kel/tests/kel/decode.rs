@@ -6,12 +6,10 @@
 //! is a `DecodeError::Header` and a body failure a `DecodeError::Body`.
 
 use scp_did::{
-    CommitmentEntry, CustodyType, DiscriminatorKind, Identifier, KeyAlgorithm, KeyCondition,
-    UnknownDiscriminator,
+    CommitmentEntry, CustodyType, DiscriminatorKind, EntryRole, KeyAlgorithm, KeyCondition,
+    KeyEntry, UnknownDiscriminator,
 };
-use scp_kel::constants::{
-    MAX_EVENT_BYTES, MAX_NEXT_SET_SIZE, MAX_ROOT_SET_SIZE, MAX_WITNESS_SET_SIZE,
-};
+use scp_kel::constants::{MAX_EVENT_BYTES, MAX_NEXT_SET_SIZE, MAX_ROOT_SET_SIZE};
 use scp_kel::{
     BodyError, BodyField, BodyList, CommitmentRolloverFields, Continuation, DecodeError,
     DidDiscriminatorField, EncodeError, EventKind, EventPreimage, FormListLength,
@@ -25,7 +23,7 @@ use crate::fixtures::{
     bytes, fields, identifier, v41_inception, v41_snapshot, v50_key_state,
 };
 
-// Offsets into Vector 41's 347 field bytes (its 364 printed bytes after the
+// Offsets into Vector 41's 307 field bytes (its 324 printed bytes after the
 // 17-byte separator), from §9.7.4.2's field order. `vector_41_offsets_land_on_their_fields`
 // checks each against the byte it must hold.
 const KIND: usize = 0;
@@ -44,17 +42,17 @@ const CONDITION: usize = 34;
 const COMPROMISED_FROM: usize = 35;
 const CUSTODY: usize = 43;
 const ALGORITHM: usize = 44;
-const WITNESS_COUNT: usize = 227;
-const SERVICE_KEY_ROLE: usize = 267;
-const SEAL_COUNT: usize = 300;
-const CONTINUATION: usize = 304;
-const COMMITMENT_COUNT: usize = 305;
-const COMMITMENT_CUSTODY: usize = 341;
-const COMMITMENT_ALGORITHM: usize = 342;
-const V41_FIELD_LEN: usize = 347;
+/// The service-key role, directly after the last key entry (§9.7.4.2).
+const SERVICE_KEY_ROLE: usize = ENTRY_1 + 45;
+const SEAL_COUNT: usize = 260;
+const CONTINUATION: usize = 264;
+const COMMITMENT_COUNT: usize = 265;
+const COMMITMENT_CUSTODY: usize = 301;
+const COMMITMENT_ALGORITHM: usize = 302;
+const V41_FIELD_LEN: usize = 307;
 /// Vector 50's seal count, after its 4-byte field 9 sentinel and its
-/// 171-byte snapshot.
-const V50_SEAL_COUNT: usize = 263;
+/// 176-byte snapshot.
+const V50_SEAL_COUNT: usize = 268;
 
 fn v41_fields() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     fields(V41_PREIMAGE)
@@ -92,7 +90,6 @@ fn vector_41_offsets_land_on_their_fields() -> TestResult {
     );
     assert_eq!(bytes.get(ENTRY_0 + CUSTODY), Some(&0x01));
     assert_eq!(bytes.get(ENTRY_0 + ALGORITHM), Some(&0x01));
-    assert_eq!(count_at(&bytes, WITNESS_COUNT)?, 1);
     assert_eq!(bytes.get(SERVICE_KEY_ROLE), Some(&0x02));
     assert_eq!(count_at(&bytes, SEAL_COUNT)?, 0);
     assert_eq!(bytes.get(CONTINUATION), Some(&0x01));
@@ -221,7 +218,11 @@ fn assert_uncapped(
 }
 
 /// One past the largest registered list maximum.
-const PAST_EVERY_CAP: u32 = MAX_WITNESS_SET_SIZE + 1;
+const PAST_EVERY_CAP: u32 = if MAX_ROOT_SET_SIZE > MAX_NEXT_SET_SIZE {
+    MAX_ROOT_SET_SIZE + 1
+} else {
+    MAX_NEXT_SET_SIZE + 1
+};
 
 fn group() -> SignerGroup {
     SignerGroup {
@@ -264,7 +265,7 @@ fn root_recovery_fields() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         reveal_group: group(),
         replacement_root_group: group(),
         revealed_keys: vec![[2; 33]],
-        key_state: v41_snapshot(3600)?,
+        key_state: v41_snapshot()?,
         continuation: Continuation::Abandons,
     });
     let bytes = encode_preimage(&recovery)?.fields().to_vec();
@@ -299,16 +300,6 @@ fn installed_root_set_is_capped_at_max_root_set_size() -> TestResult {
         |count| splice_list(&bytes, ROOT_SET_COUNT, 1, &[3; 33], count),
         ListField::Body(BodyList::InstalledRootSet),
         MAX_ROOT_SET_SIZE,
-    )
-}
-
-#[test]
-fn witness_set_is_capped_at_max_witness_set_size() -> TestResult {
-    let bytes = v41_fields()?;
-    assert_capped(
-        |count| splice_list(&bytes, WITNESS_COUNT, 1, &[9; 32], count),
-        ListField::Body(BodyList::Witnesses),
-        MAX_WITNESS_SET_SIZE,
     )
 }
 
@@ -469,15 +460,6 @@ fn encoder_refuses_each_capped_list_over_its_maximum() -> TestResult {
         MAX_ROOT_SET_SIZE,
     )?;
 
-    let mut witnesses = v41_inception(SignatureForm::Raw)?;
-    witnesses.key_state.as_mut().ok_or("no snapshot")?.witnesses =
-        vec![Identifier::from_bytes([9; 32]); n(MAX_WITNESS_SET_SIZE)? + 1];
-    assert_encode_over_max(
-        &witnesses,
-        ListField::Body(BodyList::Witnesses),
-        MAX_WITNESS_SET_SIZE,
-    )?;
-
     let mut commitments = v41_inception(SignatureForm::Raw)?;
     let Some(Continuation::FixesCommitment(commitment)) = commitments.continuation.as_mut() else {
         return Err("Vector 41 fixes a commitment".into());
@@ -537,12 +519,26 @@ fn encoder_refuses_a_form_list_whose_length_differs_from_its_index_list() -> Tes
 
 #[test]
 fn encoder_refuses_an_encoded_length_over_max_event_bytes() -> TestResult {
-    // Vector 50's 303 field bytes carry one seal; each further seal adds 32.
-    // Its encoded length is the 17-byte separator, the field bytes and its
-    // one Raw index's 64-byte ceiling: 352 + 32 per seal. 2,037 seals reach
-    // MAX_EVENT_BYTES exactly; 2,038 reach 65,568.
+    // The encoded length is the 17-byte separator, the field bytes and the
+    // one Raw index's 64-byte ceiling, and each seal adds 32. Vector 50 over
+    // Vector 41's two keys and twelve 78-byte `Host` entries leaves a whole
+    // number of seals of room: the encoder accepts the event at
+    // MAX_EVENT_BYTES and refuses it one seal later, at 65,568.
     let mut preimage = v50_key_state()?;
-    preimage.seals = vec![[5; 32]; 2037];
+    let mut snapshot = v41_snapshot()?;
+    snapshot.keys.extend((0..12_u8).map(|n| KeyEntry {
+        key: [2; 33],
+        role: EntryRole::Host { wrap_key: [n; 33] },
+        condition: KeyCondition::Current,
+        compromised_from: 0,
+        custody_type: CustodyType::Passkey,
+        key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+    }));
+    preimage.key_state = Some(snapshot);
+    preimage.seals = Vec::new();
+    let room = n(MAX_EVENT_BYTES)? - (encode_preimage(&preimage)?.signed_preimage().len() + 64);
+    assert_eq!(room % 32, 0);
+    preimage.seals = vec![[5; 32]; room / 32];
     let encoded = encode_preimage(&preimage)?;
     assert_eq!(encoded.signed_preimage().len() + 64, n(MAX_EVENT_BYTES)?);
     assert_decodes_identically(encoded.fields())?;
@@ -636,16 +632,6 @@ fn snapshot_key_list_past_the_remaining_bytes_is_rejected() -> TestResult {
         KEY_COUNT,
         45,
         ListField::Body(BodyList::SnapshotKeys),
-    )
-}
-
-#[test]
-fn witness_set_past_the_remaining_bytes_is_rejected() -> TestResult {
-    assert_over_remaining(
-        &v41_fields()?,
-        WITNESS_COUNT,
-        32,
-        ListField::Body(BodyList::Witnesses),
     )
 }
 
@@ -771,17 +757,8 @@ truncation_test!(
 );
 // A cut inside a key entry fails the count bound first (CountOverRemaining,
 // `snapshot_key_list_past_the_remaining_bytes_is_rejected`), since entries
-// are fixed-size; the witness count after the entries is the next fixed field.
-truncation_test!(
-    truncated_in_witness_count,
-    WITNESS_COUNT + 2,
-    body_cut(BodyField::KeyState)
-);
-truncation_test!(
-    truncated_in_witnessing_interval,
-    SERVICE_KEY_ROLE - 2,
-    body_cut(BodyField::KeyState)
-);
+// are fixed-size; the service-key role after the entries is the next fixed
+// field.
 truncation_test!(
     truncated_in_service_key_role,
     SERVICE_KEY_ROLE,
@@ -949,6 +926,55 @@ fn unregistered_service_key_role_names_the_service_key_role_field() -> TestResul
         DidDiscriminatorField::ServiceKeyRole,
         DiscriminatorKind::KeyRole,
         0x04,
+    )
+}
+
+/// The §9.7.4.2 snapshot layout round-trips with nothing between the last
+/// key entry and the service-key role: the root threshold, the key count and
+/// its entries, then the service-key role and the 32-byte delegator, 131
+/// bytes for Vector 41, with field 11's seal count directly after the
+/// delegator.
+///
+/// Mutant (run, then restored): the encoder writes a zero 4-byte count
+/// before the service-key role, so the snapshot is 135 bytes.
+#[test]
+fn snapshot_round_trips_in_the_current_layout() -> TestResult {
+    let inception = v41_inception(SignatureForm::Raw)?;
+    let encoded = encode_preimage(&inception)?;
+    let bytes = encoded.fields();
+    let snapshot = bytes.get(KEY_COUNT - 4..SEAL_COUNT).ok_or("the snapshot")?;
+    assert_eq!(snapshot.len(), 131);
+    assert_eq!(count_at(snapshot, 0)?, 1);
+    assert_eq!(count_at(snapshot, 4)?, 2);
+    assert_eq!(snapshot.get(98), Some(&0x02));
+    assert_eq!(snapshot.get(99..), Some(&[0u8; 32][..]));
+    assert_eq!(count_at(bytes, SEAL_COUNT)?, 0);
+    assert_eq!(decode_preimage(bytes)?.preimage(), &inception);
+    Ok(())
+}
+
+/// The key-state snapshot carries nothing between the last key entry and
+/// the service-key role (`09-security-model.md` §9.7.4.2 definitions).
+/// Vector 41's field bytes with the removed layout's 4-byte identifier
+/// count, one 32-byte identifier and 4-byte interval spliced back in before
+/// the service-key role are refused there: the role byte now reads the
+/// count's leading `0x00`.
+///
+/// Mutant (run, then restored): the decoder skips a 4-byte count, the
+/// entries and a 4-byte interval before the role, so the old bytes decode.
+#[test]
+fn a_snapshot_carrying_the_removed_fields_is_refused() -> TestResult {
+    let bytes = v41_fields()?;
+    let mut old = bytes.get(..SERVICE_KEY_ROLE).ok_or("short")?.to_vec();
+    old.extend_from_slice(&1_u32.to_be_bytes());
+    old.extend_from_slice(&[9; 32]);
+    old.extend_from_slice(&3600_u32.to_be_bytes());
+    old.extend_from_slice(bytes.get(SERVICE_KEY_ROLE..).ok_or("short")?);
+    assert_unknown(
+        &old,
+        DidDiscriminatorField::ServiceKeyRole,
+        DiscriminatorKind::KeyRole,
+        0x00,
     )
 }
 

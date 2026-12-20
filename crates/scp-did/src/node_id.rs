@@ -1,31 +1,41 @@
-//! The node identifier (`09-security-model.md` §9.7.4.2 definitions, "A node
-//! key"; §9.18.2 `"SCP-NODE-ID-V1:"`).
+//! The node identifier (`09-security-model.md` §9.7.4.2 definitions, "A
+//! node"; §9.18.2 `"SCP-NODE-URL-ID-V1:"`; `03-identity.md` §3.10.10).
 //!
-//! A node is named by `NodeId = SHA-256("SCP-NODE-ID-V1:" ‖ node_key)` over
-//! its 33-byte compressed SEC1 P-256 key. This crate holds only the 32-byte
-//! newtype, because it carries no P-256 or SHA-256 dependency;
-//! `scp_kel::derive_node_id` checks the key and computes the digest.
+//! A node holds no key, so its identifier is derived from its canonical URL
+//! alone: `NodeId = SHA-256("SCP-NODE-URL-ID-V1:" ‖ canonical URL)`, the
+//! UTF-8 bytes of the URL [`NodeUrl`] holds. Every party derives it from the
+//! URL, so no field carries it beside the URL it derives from.
 //!
-//! A `NodeId` and an [`Identifier`](crate::Identifier) are both 32 bytes, and
-//! §9.7.4.2 forbids accepting one where the other is expected. They are two
-//! types with no conversion between them, so the compiler enforces that rule.
+//! A `NodeId` and an [`Identifier`](crate::Identifier) are both 32 bytes.
+//! They are two types with no conversion between them, so the compiler keeps
+//! one from standing in for the other.
 
 use std::fmt;
 
-/// The 32-byte identifier of one node key (`09-security-model.md` §9.7.4.2
-/// definitions). `Debug` and `Display` write lowercase hexadecimal, the form
-/// every byte field of the node list takes (§9.6.3).
+use sha2::{Digest, Sha256};
+
+use crate::NodeUrl;
+
+/// Prefixes a canonical node URL in its `NodeId` (§9.18.2). An
+/// id-derivation domain, not a §9.5.1 signature-preimage separator.
+const NODE_URL_ID_SEPARATOR: &[u8] = b"SCP-NODE-URL-ID-V1:";
+
+/// The 32-byte identifier of one node (`09-security-model.md` §9.7.4.2
+/// definitions). [`NodeId::of`] is its one constructor. `Debug` and
+/// `Display` write lowercase hexadecimal.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId([u8; 32]);
 
 impl NodeId {
-    /// Wraps 32 bytes read from a field that carries a `NodeId` (a node
-    /// proof's `node_id`, a witness set entry). It checks nothing, because a
-    /// `NodeId` is a digest and every 32-byte value is one; a caller compares
-    /// it with the `NodeId` it derived from a bound node key.
+    /// `SHA-256("SCP-NODE-URL-ID-V1:" ‖ url)` over the canonical URL's UTF-8
+    /// bytes. The URL follows the separator raw: it is the preimage's last
+    /// input, so its end is the preimage's end.
     #[must_use]
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+    pub fn of(url: &NodeUrl) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(NODE_URL_ID_SEPARATOR);
+        hasher.update(url.as_str().as_bytes());
+        Self(hasher.finalize().into())
     }
 
     /// The 32 raw bytes.
@@ -51,11 +61,33 @@ impl fmt::Debug for NodeId {
 mod tests {
     use super::*;
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// The known answer for one canonical URL, computed independently as
+    /// `SHA-256("SCP-NODE-URL-ID-V1:wss://node-a.example.com/scp/v1")`.
     #[test]
-    fn display_and_debug_write_lowercase_hex() {
-        let id = NodeId::from_bytes([0xAB; 32]);
-        assert_eq!(id.to_string(), "ab".repeat(32));
-        assert_eq!(format!("{id:?}"), format!("NodeId({})", "ab".repeat(32)));
-        assert_eq!(id.as_bytes(), &[0xAB; 32]);
+    fn node_id_from_url_known_answer() -> TestResult {
+        let url = NodeUrl::new("wss://node-a.example.com/scp/v1")?;
+        assert_eq!(
+            NodeId::of(&url).to_string(),
+            "109bc99a75a11e983b7697077004e7077f5f17755b1aa3921e23b0e20c361407"
+        );
+        Ok(())
+    }
+
+    /// Two spellings of one node's URL canonicalize to one URL and so name
+    /// one node; another URL names another.
+    #[test]
+    fn node_id_reads_the_canonical_url() -> TestResult {
+        let canonical = NodeId::of(&NodeUrl::new("wss://node-a.example.com/scp/v1")?);
+        let spelled = NodeId::of(&NodeUrl::new("WSS://Node-A.example.com:443/scp/v1/")?);
+        let other = NodeId::of(&NodeUrl::new("wss://node-b.example.com/scp/v1")?);
+        assert_eq!(canonical, spelled);
+        assert_ne!(canonical, other);
+        assert_eq!(
+            format!("{canonical:?}"),
+            format!("NodeId({})", hex::encode(canonical.as_bytes()))
+        );
+        Ok(())
     }
 }

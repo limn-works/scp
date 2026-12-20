@@ -86,7 +86,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-did/src/key_state.rs",
         "struct KeyState",
-        "42c9916ac584ec70f6f1afe85b124dec873d35f691cd7532f8bebbbe6bdc7524",
+        "fcfd6d8b68805111d06025ca51f3c62d06c60b0c64bbe01741c6cafd9764f43f",
         "the defining item",
     ),
     allow(
@@ -134,7 +134,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/event.rs",
         "impl KeyStateSnapshot",
-        "ad8fbcf70ae1aee640589b2ca52a01a86a50ff3545595f01c0df89c93272ea8e",
+        "a8b5fe7bf68b87de3bb6b2ca9002ad4f1300dbf6713885e9f6a44af0b1cdc4bb",
         "`into_key_state` is `pub(crate)` and returns a `KeyState`; only `replay` and `key_state_at` call it, each on a `ValidatedChain`",
     ),
     allow(
@@ -170,7 +170,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/preimage.rs",
         "fn read_snapshot",
-        "a435f895158819499868574e82192bc77f25b93c024e0b13d54799d778836488",
+        "a7e7212016603893fbd166c9d4f06be5a73fc14c94d926059deace58c055f7e5",
         "enum variant `EventKind::KeyState` / `BodyField::KeyState`, not the type",
     ),
     allow(

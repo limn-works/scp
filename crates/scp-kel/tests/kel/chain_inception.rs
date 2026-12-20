@@ -140,7 +140,7 @@ const fn row(name: &'static str, unit: Vec<u8>, expect: Expect) -> Row {
 /// Rows on the root group's indices and on distinctness in fields 9 and 12.
 fn signer_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let reference = array(V41_ROOT)?;
-    let mut one_named = f3_inception()?;
+    let mut one_named = f3_inception();
     one_named.signer_groups = vec![group(&[0])];
     let Some(Continuation::FixesCommitment(commitment)) = vector(V41_PREIMAGE)?.continuation else {
         return Err("Vector 41 fixes a commitment".into());
@@ -250,7 +250,7 @@ fn threshold_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
                     &[0, 1],
                     array(V41_ACTIVE)?,
                     fixes(&[next], 1),
-                )?,
+                ),
             )?,
             Expect::Content(ContentDefect::NextThresholdBelowRoot {
                 next_threshold: 1,
@@ -290,7 +290,7 @@ fn mismatch_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         &[0, 1],
         array(V41_ACTIVE)?,
         fixes(&[v41_next()?], 1),
-    )?;
+    );
     let mut rows = Vec::new();
     let cases = [
         ("A38-members", vector(V41_PREIMAGE)?, vec![k_two], 1),
@@ -308,7 +308,7 @@ fn mismatch_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     Ok(rows)
 }
 
-/// Rows on the snapshot's size, witnesses and interval, field 10.
+/// Rows on the snapshot's size and service role, field 10.
 fn snapshot_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let reference = array(V41_ROOT)?;
     let active = array(V41_ACTIVE)?;
@@ -319,7 +319,7 @@ fn snapshot_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
             {
                 let mut roots = vec![reference];
                 roots.extend((0..16).map(|n| point(&format!("pr3-root-{n:02}"))));
-                let mut preimage = inception(&roots, 1, &[0], active, fixes(&[v41_next()?], 1))?;
+                let mut preimage = inception(&roots, 1, &[0], active, fixes(&[v41_next()?], 1));
                 preimage.installed_root_set = Some(InstalledRootSet {
                     members: vec![reference],
                     threshold: 1,
@@ -337,45 +337,6 @@ fn snapshot_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
             "A21",
             v41_snapshot_edit(ring, |s| s.keys = vec![root_member(reference)])?,
             content(ContentDefect::ServiceRoleUnresolved),
-        ),
-        row(
-            "A22a",
-            v41_snapshot_edit(ring, |s| s.witnessing_interval = 299)?,
-            content(ContentDefect::WitnessIntervalOutOfRange { interval: 299 }),
-        ),
-        row(
-            "A22b",
-            v41_snapshot_edit(ring, |s| s.witnessing_interval = 604_801)?,
-            content(ContentDefect::WitnessIntervalOutOfRange { interval: 604_801 }),
-        ),
-        row(
-            "A23a",
-            v41_snapshot_edit(ring, |s| {
-                s.witnesses = (0..33_u8)
-                    .map(|n| Identifier::from_bytes([n; 32]))
-                    .collect();
-            })?,
-            Expect::Body(|e| {
-                matches!(
-                    e,
-                    BodyError::CountOverMax {
-                        list: BodyList::Witnesses,
-                        count: 33,
-                        max: 32
-                    }
-                )
-            }),
-        ),
-        row(
-            "A23b",
-            v41_snapshot_edit(ring, |s| {
-                if let Some(witness) = s.witnesses.first().copied() {
-                    s.witnesses.push(witness);
-                }
-            })?,
-            content(ContentDefect::NotDistinct {
-                list: DistinctList::Witnesses,
-            }),
         ),
     ])
 }
