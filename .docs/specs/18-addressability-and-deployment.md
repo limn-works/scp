@@ -263,7 +263,7 @@ Each entry of the record is a canonical node URL and nothing else. A party accep
 
 **Limn curates the list, outside the protocol, and nothing in the protocol detects a curation breach.** Curation is the only control on the single-party floor residual of `09-security-model.md` §9.7.4.2 R11.
 
-An air-gapped or eclipsed party reads whatever its reachable nodes serve. Every record it accepts verifies under its own signatures, so a party between it and the nodes can withhold or delay records and cannot forge one.
+An air-gapped or eclipsed party reads whatever its reachable nodes serve. Every record it accepts verifies under its own signatures, so a party between it and the nodes can withhold or delay records and cannot forge one. Because no node signs, one network position that answers for every URL the first-contact floor counts can serve a chain cut before a `Compromised` mark, and a first-contact reader then adopts a key state in which that key is still `Current` (`09-security-model.md` §9.7.4.3, "The residual").
 
 ### 18.5.2 Agent Deployment Case
 
