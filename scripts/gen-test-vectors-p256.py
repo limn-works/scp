@@ -3619,6 +3619,69 @@ def fixture_digest(label: str) -> bytes:
     return sha256(f"SCP test vector {label}".encode())
 
 
+# `09-security-model.md` §9.18.17 and `07-trust-validation-and-capabilities.md`
+# §7.3.1.1 "Body" item 3.
+MAX_RETAINED_SUFFIXES = 8
+MAX_KEY_ADVANCES_PER_COMMIT = 13
+MAX_GOVERNANCE_LEAF_BYTES = 15_616
+U64_MAX = 2**64 - 1
+
+
+def emit_largest_key_position_recorded(payloads: list[bytes]) -> None:
+    """The largest `KeyPositionRecorded` payload §9.7.1's six items allow, the
+    largest leaf that carries it, and the leaves arrays of 13 and 14 such
+    leaves, each measured from its bytes. Every item takes its widest form:
+    `MAX_RETAINED_SUFFIXES` heads and `presented` tips, each `seq` and each
+    optional integer a 9-byte `u64`, and `staged_by` present. The leaf is the
+    nine-element V2 leaf of `07-trust-validation-and-capabilities.md` §7.3.1.1
+    "The leaf bound" with its widest values: a committer identifier as
+    `actor_did`, 9-byte `timestamp` and `sequence`, a `prev_hash` whose 32
+    integers each take 2 bytes, and `signing_key_id` `"#active"`."""
+    pairs = [
+        (U64_MAX, fixture_digest(f"key position largest {kind} {index}"))
+        for kind in ("head", "tip")
+        for index in range(MAX_RETAINED_SUFFIXES)
+    ]
+    largest = position_element(
+        fixture_identifier("key position largest"),
+        pairs[:MAX_RETAINED_SUFFIXES],
+        contested_since=U64_MAX,
+        presented=tuple(pairs[MAX_RETAINED_SUFFIXES:]),
+        pending_since=U64_MAX,
+        staged_by=fixture_identifier("key position largest stager"),
+    )
+    payload = key_position_recorded_payload(largest)
+    assert all(len(other) < len(payload) for other in payloads)
+    leaf = mp_array(
+        [
+            mp_str("KeyPositionRecorded"),
+            mp_str(fixture_identifier("key position largest committer")),
+            mp_uint(U64_MAX),
+            mp_uint(U64_MAX),
+            mp_array([mp_bin(payload)]),
+            mp_byte_array(b"\xff" * 32),
+            mp_bin(bytes(64)),
+            mp_str("#active"),
+            mp_bin(bytes(32)),
+        ]
+    )
+
+    def leaves_array(count: int) -> bytes:
+        return mp_array([mp_bin(leaf)] * count)
+
+    fits = leaves_array(MAX_KEY_ADVANCES_PER_COMMIT)
+    over = leaves_array(MAX_KEY_ADVANCES_PER_COMMIT + 1)
+    # `MAX_KEY_ADVANCES_PER_COMMIT` is the largest count whose leaves array
+    # fits `MAX_GOVERNANCE_LEAF_BYTES` (§9.18.17).
+    assert len(fits) <= MAX_GOVERNANCE_LEAF_BYTES < len(over)
+    emit("vector_80.largest_payload_len", len(payload))
+    emit_hex("vector_80.largest_payload_sha256", sha256(payload))
+    emit("vector_80.largest_leaf_len", len(leaf))
+    emit_hex("vector_80.largest_leaf_sha256", sha256(leaf))
+    emit("vector_80.largest_leaves_13_len", len(fits))
+    emit("vector_80.largest_leaves_14_len", len(over))
+
+
 def emit_key_positions() -> None:
     section("§25.23 Vector 80 key positions, KeyHistoryAdvance bodies, KeyPositionRecorded")
     identifier = INCEPTION_IDENTIFIER
@@ -3707,9 +3770,31 @@ def emit_key_positions() -> None:
     emit_hex("vector_80.key_positions_hash", key_positions_hash(positions))
 
     leaf = key_position_recorded_payload(unheld)
-    assert len(leaf) <= 903
     emit("vector_80.leaf_unheld_len", len(leaf))
     emit_hex("vector_80.leaf_unheld", leaf)
+
+    # The payload of the Contested position: two heads at `seq` 1, d2 before
+    # d1 in ascending digest order, and `contested_since` 12.
+    contested_payload = key_position_recorded_payload(contested)
+    emit("vector_80.leaf_contested_len", len(contested_payload))
+    emit_hex("vector_80.leaf_contested", contested_payload)
+
+    # Two heads at different `seq` whose digest order is not their `seq`
+    # order, so an encoder that sorts `heads` by `seq` writes other bytes.
+    uneven_heads = [
+        (3, fixture_digest("key position uneven head a")),
+        (5, fixture_digest("key position uneven head b")),
+    ]
+    by_digest = sorted(uneven_heads, key=lambda pair: pair[1])
+    assert by_digest != sorted(uneven_heads, key=lambda pair: pair[0])
+    uneven = position_element(
+        fixture_identifier("key position uneven"), uneven_heads, contested_since=14
+    )
+    uneven_payload = key_position_recorded_payload(uneven)
+    emit("vector_80.leaf_uneven_len", len(uneven_payload))
+    emit_hex("vector_80.leaf_uneven", uneven_payload)
+
+    emit_largest_key_position_recorded([leaf, contested_payload, uneven_payload])
 
     # The contest resolves to the rollover branch, whose chain holds no
     # RootRecovery. The advance leaves the position Linear, so `recovered_at`
