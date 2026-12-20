@@ -560,10 +560,23 @@ pub mod auth {
         }
     }
 
-    /// Single-shot Auth-mode seal from `sender_pk` to `recipient_pk`.
+    /// The two public keys of an Auth-mode seal or open: `pkS` and `pkR`.
+    ///
+    /// Seal and open take the pair by name, so neither call can swap the two
+    /// keys by position.
+    #[derive(Clone, Copy, Debug)]
+    pub struct AuthParties<'a> {
+        /// `pkS`, the sender's public key.
+        pub sender: &'a P256Point,
+        /// `pkR`, the recipient's public key.
+        pub recipient: &'a P256Point,
+    }
+
+    /// Single-shot Auth-mode seal from `parties.sender` to
+    /// `parties.recipient`.
     ///
     /// `dh_static` is `DH(skS, pkR)`: the sender's private key, inside its
-    /// custody, agreed with `recipient_pk`. This function draws a fresh
+    /// custody, agreed with `parties.recipient`. This function draws a fresh
     /// ephemeral key as `DeriveKeyPair(random(Nsk))` and computes
     /// `DH(skE, pkR)` itself.
     ///
@@ -576,8 +589,7 @@ pub mod auth {
     /// unreachable with valid inputs).
     pub fn seal_with_external_dh(
         dh_static: &[u8; 32],
-        sender_pk: &P256Point,
-        recipient_pk: &P256Point,
+        parties: AuthParties<'_>,
         info: &[u8],
         aad: &[u8],
         pt: &[u8],
@@ -585,15 +597,7 @@ pub mod auth {
         let mut ikm = Zeroizing::new([0u8; PRIVATE_KEY_LEN]);
         OsRng.fill_bytes(ikm.as_mut());
         let ephemeral = derive_key_pair(ikm.as_ref())?;
-        seal_with_ephemeral(
-            &ephemeral,
-            dh_static,
-            sender_pk,
-            recipient_pk,
-            info,
-            aad,
-            pt,
-        )
+        seal_with_ephemeral(&ephemeral, dh_static, parties, info, aad, pt)
     }
 
     /// [`seal_with_external_dh`] with a caller-fixed ephemeral key, so the
@@ -606,17 +610,16 @@ pub mod auth {
     pub(crate) fn seal_with_external_dh_and_ephemeral(
         ephemeral: &P256SecretKey,
         dh_static: &[u8; 32],
-        sender_pk: &P256Point,
-        recipient_pk: &P256Point,
+        parties: AuthParties<'_>,
         info: &[u8],
         aad: &[u8],
         pt: &[u8],
     ) -> Result<(P256Point, Vec<u8>), HpkeError> {
-        seal_with_ephemeral(ephemeral, dh_static, sender_pk, recipient_pk, info, aad, pt)
+        seal_with_ephemeral(ephemeral, dh_static, parties, info, aad, pt)
     }
 
-    /// Single-shot Auth-mode open of `ct` sealed by `sender_pk` to
-    /// `recipient_pk`.
+    /// Single-shot Auth-mode open of `ct` sealed by `parties.sender` to
+    /// `parties.recipient`.
     ///
     /// # Caller contract
     ///
@@ -625,8 +628,8 @@ pub mod auth {
     /// 1. `enc` = `validate_enc(wire_enc)?`, so §9.5 point validation runs
     ///    before any key agreement.
     /// 2. `dh.ephemeral` = `KeyCustody::dh_agree(h, enc.as_bytes())`.
-    /// 3. `dh.sender` = `KeyCustody::dh_agree(h, sender_pk.as_bytes())`.
-    /// 4. `recipient_pk` = the public key of `h`.
+    /// 3. `dh.sender` = `KeyCustody::dh_agree(h, parties.sender.as_bytes())`.
+    /// 4. `parties.recipient` = the public key of `h`.
     ///
     /// The plaintext is returned in [`Zeroizing`], so it is wiped when
     /// dropped. A Base-mode ciphertext, a ciphertext from another sender, and
@@ -638,20 +641,13 @@ pub mod auth {
     /// [`HpkeError::OpenFailed`] if AEAD verification fails.
     pub fn open_with_external_dh(
         dh: AuthDh<'_>,
-        recipient_pk: &P256Point,
-        sender_pk: &P256Point,
+        parties: AuthParties<'_>,
         enc: &ValidatedEnc,
         info: &[u8],
         aad: &[u8],
         ct: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, HpkeError> {
-        let ks = auth_key_schedule(
-            dh,
-            enc.as_bytes(),
-            recipient_pk.as_bytes(),
-            sender_pk.as_bytes(),
-            info,
-        )?;
+        let ks = auth_key_schedule(dh, enc.as_bytes(), parties, info)?;
         aead_open(&ks, aad, ct).map(Zeroizing::new)
     }
 
@@ -660,14 +656,13 @@ pub mod auth {
     fn seal_with_ephemeral(
         ephemeral: &P256SecretKey,
         dh_static: &[u8; 32],
-        sender_pk: &P256Point,
-        recipient_pk: &P256Point,
+        parties: AuthParties<'_>,
         info: &[u8],
         aad: &[u8],
         pt: &[u8],
     ) -> Result<(P256Point, Vec<u8>), HpkeError> {
         let enc = P256Point::from(&ephemeral.public_key());
-        let recipient = ValidatedEnc::from(*recipient_pk);
+        let recipient = ValidatedEnc::from(*parties.recipient);
         let dh_ephemeral = ecdh_p256(ephemeral, recipient.point());
         let ks = auth_key_schedule(
             AuthDh {
@@ -675,8 +670,7 @@ pub mod auth {
                 sender: dh_static,
             },
             enc.as_bytes(),
-            recipient_pk.as_bytes(),
-            sender_pk.as_bytes(),
+            parties,
             info,
         )?;
         let ct = aead_seal(&ks, aad, pt)?;
@@ -689,8 +683,7 @@ pub mod auth {
     pub(super) fn auth_key_schedule(
         dh: AuthDh<'_>,
         enc: &[u8; ENC_LEN],
-        recipient_pk: &[u8; PUBLIC_KEY_LEN],
-        sender_pk: &[u8; PUBLIC_KEY_LEN],
+        parties: AuthParties<'_>,
         info: &[u8],
     ) -> Result<KeyScheduleOutput, HpkeError> {
         let mut dh_both = Zeroizing::new([0u8; 64]);
@@ -698,8 +691,9 @@ pub mod auth {
         dh_both[32..].copy_from_slice(dh.sender);
         let mut kem_context = [0u8; ENC_LEN + 2 * PUBLIC_KEY_LEN];
         kem_context[..ENC_LEN].copy_from_slice(enc);
-        kem_context[ENC_LEN..ENC_LEN + PUBLIC_KEY_LEN].copy_from_slice(recipient_pk);
-        kem_context[ENC_LEN + PUBLIC_KEY_LEN..].copy_from_slice(sender_pk);
+        kem_context[ENC_LEN..ENC_LEN + PUBLIC_KEY_LEN]
+            .copy_from_slice(parties.recipient.as_bytes());
+        kem_context[ENC_LEN + PUBLIC_KEY_LEN..].copy_from_slice(parties.sender.as_bytes());
         let shared_secret = dhkem_extract_and_expand(KEM_SUITE_ID, dh_both.as_ref(), &kem_context)?;
         key_schedule(HpkeMode::Auth, &HPKE_SUITE_ID, &shared_secret, info)
     }
@@ -1160,10 +1154,13 @@ mod tests {
             ephemeral: &dh_ephemeral,
             sender: &dh_sender,
         };
+        let parties = auth::AuthParties {
+            sender: &pk_s,
+            recipient: &pk_r,
+        };
 
         assert_a33_intermediates(&dh_ephemeral, &dh_sender, &pk_r, &pk_s, &info)?;
-        let ks =
-            auth::auth_key_schedule(dh, enc.as_bytes(), pk_r.as_bytes(), pk_s.as_bytes(), &info)?;
+        let ks = auth::auth_key_schedule(dh, enc.as_bytes(), parties, &info)?;
         assert_eq!(hex::encode(ks.key.as_ref()), A33_KEY, "key");
         assert_eq!(
             hex::encode(ks.base_nonce.as_ref()),
@@ -1176,23 +1173,15 @@ mod tests {
         let (sealed_enc, ct) = auth::seal_with_external_dh_and_ephemeral(
             &sk_e,
             &dh_static,
-            &pk_s,
-            &pk_r,
+            parties,
             &info,
             &unhex(aad0)?,
             &pt,
         )?;
         assert_eq!(hex::encode(sealed_enc.as_bytes()), A33_ENC, "enc");
         assert_eq!(hex::encode(&ct), ct0, "seq 0 ct");
-        let opened = auth::open_with_external_dh(
-            dh,
-            &pk_r,
-            &pk_s,
-            &enc,
-            &info,
-            &unhex(aad0)?,
-            &unhex(ct0)?,
-        )?;
+        let opened =
+            auth::open_with_external_dh(dh, parties, &enc, &info, &unhex(aad0)?, &unhex(ct0)?)?;
         assert_eq!(hex::encode(opened), A33_PT, "seq 0 open");
 
         let (seq1, aad1, nonce1, ct1) = A33_ENCRYPTIONS[1];

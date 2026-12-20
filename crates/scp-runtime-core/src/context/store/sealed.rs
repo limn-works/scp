@@ -23,7 +23,7 @@
 //! and `aad = genesis_hash ‖ BE64(state_key_seq) ‖ BE8(object_kind) ‖
 //! object_id`. A row's plaintext is `BE16(len(name)) ‖ name ‖ value`, so the
 //! disk holds no name. The storage key reaches the disk only as a wrap that
-//! this module stores and never opens: a [`WrapOpener`] opens it through the
+//! this module stores and never opens: the parent module opens it through the
 //! host custody that holds the host wrapping key.
 //!
 //! The meta object, kind `0x00`, under the id of the fixed name `"meta"`,
@@ -35,17 +35,14 @@
 //!
 //! Rotation re-seals every row under the next storage key and inserts that
 //! key's wrap in one transaction, deletes every row and the wrap of the old
-//! key in a second, and then truncates the write-ahead log. [`open`] opens
-//! only the highest wrap and deletes nothing until that wrap and every row
-//! under it open.
+//! key in a second, and then truncates the write-ahead log. The parent
+//! module's open opens only the highest wrap, and [`ContextSealedStorage::load`]
+//! deletes nothing until that wrap and every row under it open.
 //!
 //! What a reader of the file without the host wrapping key learns: the
 //! number of rows of each kind, their sizes, and when they change.
-//!
-//! [`open`]: ContextSealedStorage::open
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::path::Path;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -54,6 +51,8 @@ use hmac_zeroize::Mac;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use rusqlite::{Connection, OptionalExtension, params};
+use scp_protocol::context::ContextError;
+use scp_protocol::crypto::hpke::HpkeError;
 use zeroize::{Zeroize, Zeroizing};
 
 /// HMAC-SHA-256 whose inner and outer hash states and block buffer wipe on
@@ -77,10 +76,10 @@ const META_NAME: &[u8] = b"meta";
 pub const WRITE_BOUND: u64 = (1 << 32) - 1;
 
 /// Length of a storage key wrap's `enc`, bytes.
-pub const WRAP_ENC_LEN: usize = 65;
+const WRAP_ENC_LEN: usize = 65;
 
 /// Length of a storage key wrap's `ct`, bytes.
-pub const WRAP_CT_LEN: usize = 48;
+const WRAP_CT_LEN: usize = scp_protocol::context::state_wrap::WRAP_CT_LEN;
 
 /// AES-256-GCM nonce length, bytes.
 const NONCE_LEN: usize = 12;
@@ -104,36 +103,26 @@ const _: () = {
 
 /// A running context's 32-byte storage key.
 ///
-/// It implements no `Clone`, `Copy` or `Serialize`, its `Debug` prints
-/// `StorageKey(..)`, and its bytes are wiped when it drops.
-///
-/// ```compile_fail,E0599
-/// use scp_runtime_core::context::store::StorageKey;
-/// let key = StorageKey::from_bytes(zeroize::Zeroizing::new([7u8; 32]));
-/// let copy = key.clone();
-/// ```
-///
-/// Moving it compiles:
-///
-/// ```
-/// use scp_runtime_core::context::store::StorageKey;
-/// let key = StorageKey::from_bytes(zeroize::Zeroizing::new([7u8; 32]));
-/// let moved = key;
-/// assert_eq!(format!("{moved:?}"), "StorageKey(..)");
-/// ```
-pub struct StorageKey(Zeroizing<[u8; 32]>);
+/// It is private to the store module, implements no `Clone`, `Copy` or
+/// `Serialize`, its `Debug` prints `StorageKey(..)`, and its bytes are wiped
+/// when it drops.
+pub(super) struct StorageKey(Zeroizing<[u8; 32]>);
 
 impl StorageKey {
-    /// A storage key holding `bytes`: 32 bytes from the operating system's
-    /// random source for a new key, or the plaintext of an opened wrap.
-    #[must_use]
-    pub const fn from_bytes(bytes: Zeroizing<[u8; 32]>) -> Self {
+    /// A new storage key: 32 bytes from the operating system's random source.
+    pub(super) fn random() -> Self {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(bytes.as_mut());
+        Self(bytes)
+    }
+
+    /// The storage key an opened wrap holds.
+    pub(super) const fn from_bytes(bytes: Zeroizing<[u8; 32]>) -> Self {
         Self(bytes)
     }
 
     /// The key bytes, for the wrap seal and the key derivations.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8; 32] {
+    pub(super) fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 }
@@ -146,11 +135,11 @@ impl std::fmt::Debug for StorageKey {
 
 /// A storage key wrap as the store keeps it: the HPKE `enc` and `ct`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StoredWrap {
+pub(super) struct StoredWrap {
     /// The HPKE `enc`, a 65-byte uncompressed P-256 point.
-    pub enc: [u8; WRAP_ENC_LEN],
+    pub(super) enc: [u8; WRAP_ENC_LEN],
     /// The sealed storage key and its tag.
-    pub ct: [u8; WRAP_CT_LEN],
+    pub(super) ct: [u8; WRAP_CT_LEN],
 }
 
 /// The kind of a stored object, its one-byte `object_kind`.
@@ -203,84 +192,13 @@ impl ObjectKind {
     }
 }
 
-/// Opens a storage key wrap through the host custody that holds the host
-/// wrapping key (`05-contexts.md` §5.16.2 item 8).
-///
-/// [`ContextSealedStorage::open`] calls it once, on the wrap of the highest
-/// `state_key_seq`.
-pub trait WrapOpener {
-    /// Why the wrap did not open.
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    /// Opens `wrap`, the wrap of `state_key_seq`, and returns its storage
-    /// key.
-    ///
-    /// # Errors
-    ///
-    /// Any reason the wrap does not open: a custody refusal or timeout, or an
-    /// AEAD failure.
-    fn open_wrap(
-        &self,
-        state_key_seq: u64,
-        wrap: &StoredWrap,
-    ) -> impl Future<Output = Result<StorageKey, Self::Error>> + Send;
-}
-
-/// Where to create a store and what to seal it under.
-#[derive(Debug)]
-pub struct CreateStoreConfig<'a> {
-    /// The store file.
-    pub path: &'a Path,
-    /// The context's genesis hash, bound into every row's `aad`.
-    pub genesis_hash: [u8; 32],
-    /// The storage key of `state_key_seq` 0.
-    pub storage_key: StorageKey,
-    /// `storage_key`'s wrap, already opened through custody by its caller.
-    pub wrap: StoredWrap,
-}
-
-/// Which store to open.
-#[derive(Clone, Copy, Debug)]
-pub struct OpenStoreConfig<'a> {
-    /// The store file.
-    pub path: &'a Path,
-    /// The context's genesis hash, bound into every row's `aad`.
-    pub genesis_hash: [u8; 32],
-}
-
-/// The next storage key and its wrap, for [`ContextSealedStorage::rotate`].
-#[derive(Debug)]
-pub struct RotationInput {
-    /// The next storage key, 32 bytes from the operating system's random
-    /// source.
-    pub new_key: StorageKey,
-    /// The store's current `state_key_seq` plus one.
-    pub new_seq: u64,
-    /// `new_key`'s wrap to the host wrapping key, already opened through
-    /// custody by its caller.
-    pub new_wrap: StoredWrap,
-}
-
 /// Proof that a rotation re-sealed the store under a new storage key.
 ///
-/// It carries no key bytes, and only [`ContextSealedStorage::rotate`]
-/// constructs one, so a caller that writes a new context leaf's private keys
-/// after a rotation can require it (`05-contexts.md` §5.16.2 item 9).
-///
-/// ```compile_fail,E0451
-/// let fresh = scp_runtime_core::context::store::FreshStorageKey { state_key_seq: 1 };
-/// ```
-///
-/// The value a rotation returns compiles:
-///
-/// ```no_run
-/// # use scp_runtime_core::context::store::{ContextSealedStorage, FreshStorageKey, RotationInput};
-/// # fn f(store: &mut ContextSealedStorage, input: RotationInput) -> Result<(), Box<dyn std::error::Error>> {
-/// let fresh: FreshStorageKey = store.rotate(input)?;
-/// assert_eq!(fresh.state_key_seq(), store.state_key_seq());
-/// # Ok(())
-/// # }
-/// ```
+/// It carries no key bytes, and only a rotation constructs one, after it drew
+/// a new storage key from the operating system's random source, so a caller
+/// that writes a new context leaf's private keys after a rotation can require
+/// it (`05-contexts.md` §5.16.2 item 9). The module documentation holds the
+/// `compile_fail` doctest that refuses a struct literal.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FreshStorageKey {
     state_key_seq: u64,
@@ -316,26 +234,46 @@ pub enum ContextStoreError {
         source: rusqlite::Error,
     },
 
-    /// [`ContextSealedStorage::open`] found no wrap.
+    /// The store file holds no wrap.
     #[error("context store holds no storage key wrap")]
     NoStorageKeyWrap,
 
-    /// [`ContextSealedStorage::create`] found a wrap already stored.
+    /// A create found a wrap already stored.
     #[error("context store already holds the wrap of state_key_seq {state_key_seq}")]
     StoreExists {
         /// The highest stored `state_key_seq`.
         state_key_seq: u64,
     },
 
-    /// The wrap of the highest `state_key_seq` did not open. The store
-    /// deleted nothing and tried no lower `state_key_seq`.
-    #[error("storage key wrap of state_key_seq {state_key_seq} did not open: {source}")]
-    WrapOpenFailed {
-        /// The highest stored `state_key_seq`.
+    /// Host custody refused a call or did not answer within the custody
+    /// budget; a timeout is `ContextError::Custody` of kind `TimedOut`
+    /// (`SCP-CRYPTO-4062`), the same on create, open and rotate.
+    #[error("host custody: {0}")]
+    Custody(#[source] ContextError),
+
+    /// Host custody reported a public key that is not a valid P-256 point.
+    #[error("host custody reported an invalid host wrapping key")]
+    InvalidCustodyKey,
+
+    /// The HPKE seal of a new wrap failed.
+    #[error("storage key wrap for state_key_seq {state_key_seq} was not sealed: {source}")]
+    WrapSealFailed {
+        /// The `state_key_seq` the wrap was for.
         state_key_seq: u64,
-        /// The opener's reason.
+        /// The HPKE failure.
         #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
+        source: HpkeError,
+    },
+
+    /// A wrap did not open through custody in Auth mode with the host
+    /// wrapping key as sender: on open, the wrap of the highest
+    /// `state_key_seq`, after which the store deleted nothing and tried no
+    /// lower `state_key_seq`; on create or rotate, the new wrap, which the
+    /// store then did not keep.
+    #[error("storage key wrap of state_key_seq {state_key_seq} did not open")]
+    WrapOpenFailed {
+        /// The `state_key_seq` of the wrap.
+        state_key_seq: u64,
     },
 
     /// A row did not open under its object key.
@@ -411,16 +349,6 @@ pub enum ContextStoreError {
     WriteBoundReached {
         /// The current `state_key_seq`.
         state_key_seq: u64,
-    },
-
-    /// [`ContextSealedStorage::rotate`] got a `new_seq` other than the
-    /// current `state_key_seq` plus one.
-    #[error("rotation to state_key_seq {given} refused: current is {current}")]
-    RotationSeqNotNext {
-        /// The current `state_key_seq`.
-        current: u64,
-        /// The `new_seq` given.
-        given: u64,
     },
 
     /// AES-256-GCM refused to seal (unreachable with a 32-byte key and a
@@ -734,23 +662,30 @@ impl ContextSealedStorage {
             .map_err(sql("wal checkpoint"))
     }
 
-    /// Creates a store at `state_key_seq` 0 in a file that holds no wrap.
+    /// Creates a store at `state_key_seq` 0 in a file that holds no wrap,
+    /// under `storage_key`, whose wrap `wrap` the caller opened through
+    /// custody.
     ///
     /// # Errors
     ///
     /// [`ContextStoreError::StoreExists`] when the file already holds a wrap;
     /// [`ContextStoreError::Connection`] or [`ContextStoreError::Sqlite`] when
     /// the file does not open or a statement fails.
-    pub fn create(config: CreateStoreConfig<'_>) -> Result<Self, ContextStoreError> {
-        let conn = Self::connect(config.path)?;
+    pub(super) fn create(
+        path: &Path,
+        genesis_hash: [u8; 32],
+        storage_key: StorageKey,
+        wrap: StoredWrap,
+    ) -> Result<Self, ContextStoreError> {
+        let conn = Self::connect(path)?;
         if let Some((state_key_seq, _)) = Self::highest_wrap(&conn)? {
             return Err(ContextStoreError::StoreExists { state_key_seq });
         }
         let mut store = Self {
             conn,
-            genesis_hash: config.genesis_hash,
+            genesis_hash,
             state_key_seq: 0,
-            keys: Keys::new(config.storage_key),
+            keys: Keys::new(storage_key),
             write_count: 0,
             index: BTreeMap::new(),
         };
@@ -761,7 +696,7 @@ impl ContextSealedStorage {
             .map_err(sql("begin create"))?;
         tx.execute(
             "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (0, ?1, ?2)",
-            params![config.wrap.enc.as_slice(), config.wrap.ct.as_slice()],
+            params![wrap.enc.as_slice(), wrap.ct.as_slice()],
         )
         .map_err(sql("insert wrap"))?;
         Self::insert_row(&tx, 0, META_KIND, &meta_row)?;
@@ -770,45 +705,51 @@ impl ContextSealedStorage {
         Ok(store)
     }
 
-    /// Opens the store at `config.path`.
-    ///
-    /// It opens only the wrap of the highest `state_key_seq`, through
-    /// `opener`. When that wrap does not open, it refuses with
-    /// [`ContextStoreError::WrapOpenFailed`], deletes nothing and tries no
-    /// lower `state_key_seq`. It then opens every row of that
-    /// `state_key_seq`, and refuses on the first row that does not open,
-    /// whose name does not map to its `object_id`, or whose kind is not
-    /// registered. Only then does it delete the rows and wraps of every other
-    /// `state_key_seq`: the leftovers of a rotation that crashed before its
-    /// delete, or of one that crashed before its wrap committed.
+    /// Opens the file at `path` and reads its highest `state_key_seq` and
+    /// that seq's wrap, which the caller opens through custody before
+    /// [`Self::load`]. It deletes nothing.
     ///
     /// # Errors
     ///
-    /// [`ContextStoreError::NoStorageKeyWrap`],
-    /// [`ContextStoreError::WrapOpenFailed`],
+    /// [`ContextStoreError::NoStorageKeyWrap`] when the file holds no wrap,
+    /// [`ContextStoreError::MalformedObject`] when the wrap's columns have
+    /// the wrong length, and the connection and `SQLite` errors.
+    pub(super) fn open_file(path: &Path) -> Result<StoreFile, ContextStoreError> {
+        let conn = Self::connect(path)?;
+        let (state_key_seq, wrap) =
+            Self::highest_wrap(&conn)?.ok_or(ContextStoreError::NoStorageKeyWrap)?;
+        Ok(StoreFile {
+            conn,
+            state_key_seq,
+            wrap,
+        })
+    }
+
+    /// Loads `file` under `storage_key`, the key its highest wrap opened to.
+    ///
+    /// It opens every row of that `state_key_seq`, and refuses on the first
+    /// row that does not open, whose name does not map to its `object_id`, or
+    /// whose kind is not registered. Only then does it delete the rows and
+    /// wraps of every other `state_key_seq`: the leftovers of a rotation that
+    /// crashed before its delete, or of one that crashed before its wrap
+    /// committed.
+    ///
+    /// # Errors
+    ///
     /// [`ContextStoreError::ObjectOpenFailed`],
     /// [`ContextStoreError::ObjectIdMismatch`],
     /// [`ContextStoreError::UnregisteredObjectKind`],
     /// [`ContextStoreError::MalformedObject`],
-    /// [`ContextStoreError::MetaMissing`], and the connection and `SQLite`
-    /// errors.
-    pub async fn open<O: WrapOpener + Sync>(
-        config: OpenStoreConfig<'_>,
-        opener: &O,
+    /// [`ContextStoreError::MetaMissing`], and the `SQLite` errors.
+    pub(super) fn load(
+        file: StoreFile,
+        genesis_hash: [u8; 32],
+        storage_key: StorageKey,
     ) -> Result<Self, ContextStoreError> {
-        let conn = Self::connect(config.path)?;
-        let (state_key_seq, wrap) =
-            Self::highest_wrap(&conn)?.ok_or(ContextStoreError::NoStorageKeyWrap)?;
-        let storage_key = opener.open_wrap(state_key_seq, &wrap).await.map_err(|e| {
-            ContextStoreError::WrapOpenFailed {
-                state_key_seq,
-                source: Box::new(e),
-            }
-        })?;
         let mut store = Self {
-            conn,
-            genesis_hash: config.genesis_hash,
-            state_key_seq,
+            conn: file.conn,
+            genesis_hash,
+            state_key_seq: file.state_key_seq,
             keys: Keys::new(storage_key),
             write_count: 0,
             index: BTreeMap::new(),
@@ -1155,25 +1096,36 @@ impl ContextSealedStorage {
         Ok(doomed.len() as u64)
     }
 
-    /// Re-seals every object under `input.new_key` at `input.new_seq`,
-    /// commits `input.new_wrap` in the same transaction as the last re-sealed
-    /// row, then deletes every row and the wrap of the old `state_key_seq`,
-    /// truncates the write-ahead log, and drops the old storage key, which
-    /// wipes it.
+    /// The `state_key_seq` the next rotation moves to: the current one plus
+    /// one. A stored `state_key_seq` is an `SQLite` `INTEGER`, at most
+    /// 2^63 − 1, so the addition never saturates; 2^63 does not bind as an
+    /// `INTEGER`, so a rotation from 2^63 − 1 fails with
+    /// [`ContextStoreError::Sqlite`] and commits nothing.
+    pub(super) const fn next_seq(&self) -> u64 {
+        self.state_key_seq.saturating_add(1)
+    }
+
+    /// Re-seals every object under `new_key` at [`Self::next_seq`], commits
+    /// `new_wrap`, which the caller opened through custody, in the same
+    /// transaction as the last re-sealed row, then deletes every row and the
+    /// wrap of the old `state_key_seq`, truncates the write-ahead log, and
+    /// drops the old storage key, which wipes it.
     ///
     /// A crash before the first transaction commits leaves the store at the
-    /// old `state_key_seq`; a crash after it leaves two wraps, and
-    /// [`open`](Self::open) then opens the new one and deletes the old.
+    /// old `state_key_seq`; a crash after it leaves two wraps, and an open
+    /// then opens the new one and deletes the old.
     ///
     /// # Errors
     ///
-    /// [`ContextStoreError::RotationSeqNotNext`] when `input.new_seq` is not
-    /// the current `state_key_seq` plus one, the errors of opening a stored
-    /// row, and the `SQLite` errors. On an error the store stays at its
-    /// current `state_key_seq`.
-    pub fn rotate(&mut self, input: RotationInput) -> Result<FreshStorageKey, ContextStoreError> {
+    /// The errors of opening a stored row, and the `SQLite` errors. On an
+    /// error the store stays at its current `state_key_seq`.
+    pub(super) fn rotate(
+        &mut self,
+        new_key: StorageKey,
+        new_wrap: StoredWrap,
+    ) -> Result<FreshStorageKey, ContextStoreError> {
         let old_seq = self.state_key_seq;
-        let new_keys = self.reseal_under(input)?;
+        let new_keys = self.reseal_under(new_key, &new_wrap)?;
         self.delete_seq(old_seq)?;
         self.truncate_wal()?;
         self.adopt(new_keys);
@@ -1182,20 +1134,19 @@ impl ContextSealedStorage {
         })
     }
 
-    /// Rotation's first transaction: every row re-sealed at `new_seq`, the
-    /// new meta object, and the new wrap, inserted with a plain `INSERT` so
-    /// it never replaces a stored wrap. Returns the new keys, the new ids and
-    /// the new count, which [`Self::adopt`] installs.
-    fn reseal_under(&self, input: RotationInput) -> Result<Resealed, ContextStoreError> {
+    /// Rotation's first transaction: every row re-sealed at
+    /// [`Self::next_seq`], the new meta object, and the new wrap, inserted
+    /// with a plain `INSERT` so it never replaces a stored wrap. Returns the
+    /// new keys, the new ids and the new count, which [`Self::adopt`]
+    /// installs.
+    fn reseal_under(
+        &self,
+        new_key: StorageKey,
+        new_wrap: &StoredWrap,
+    ) -> Result<Resealed, ContextStoreError> {
         let current = self.state_key_seq;
-        if current.checked_add(1) != Some(input.new_seq) {
-            return Err(ContextStoreError::RotationSeqNotNext {
-                current,
-                given: input.new_seq,
-            });
-        }
-        let new_seq = input.new_seq;
-        let new_keys = Keys::new(input.new_key);
+        let new_seq = self.next_seq();
+        let new_keys = Keys::new(new_key);
         let count = (self.index.len() as u64).saturating_add(1);
         if count > WRITE_BOUND {
             return Err(ContextStoreError::WriteBoundReached {
@@ -1225,11 +1176,7 @@ impl ContextSealedStorage {
         Self::insert_row(&tx, new_seq, META_KIND, &meta_row)?;
         tx.execute(
             "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (?1, ?2, ?3)",
-            params![
-                new_seq,
-                input.new_wrap.enc.as_slice(),
-                input.new_wrap.ct.as_slice()
-            ],
+            params![new_seq, new_wrap.enc.as_slice(), new_wrap.ct.as_slice()],
         )
         .map_err(sql("insert wrap"))?;
         tx.commit().map_err(sql("commit re-seal"))?;
@@ -1292,6 +1239,15 @@ impl ContextSealedStorage {
         self.index = resealed.index;
         self.write_count = resealed.write_count;
     }
+}
+
+/// A store file opened and its highest wrap read, before that wrap opens.
+pub(super) struct StoreFile {
+    conn: Connection,
+    /// The highest stored `state_key_seq`.
+    pub(super) state_key_seq: u64,
+    /// That seq's wrap.
+    pub(super) wrap: StoredWrap,
 }
 
 /// What [`ContextSealedStorage::reseal_under`] committed.
