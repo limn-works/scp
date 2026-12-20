@@ -885,14 +885,17 @@ class SCP:
             unflushed context restores from its last persisted snapshot.
 
         A process that exits without a completed ``shutdown`` loses what the
-        instance had not persisted. At exit the instance's connection fence
-        refuses every later store operation, waits for an operation already
-        running (interrupting it after 1 s), and when one is still running
-        10 s after exit began ends the process with status 70; the
-        transaction that operation had in progress is lost. A thread that
-        holds a store and waits for the interpreter lock the exiting thread
-        holds reaches that bound (persistence spec section 17.6, Connections
-        at Process Exit).
+        instance had not persisted. On Linux, Android and Apple, at exit the
+        instance's connection fence refuses every later store operation,
+        waits for an operation already running (interrupting it after 1 s),
+        and when one is still running 10 s after exit began ends the process
+        with status 70; the transaction that operation had in progress is
+        lost. A thread that holds a store and waits for the interpreter lock
+        the exiting thread holds reaches that bound. On Windows the fence
+        registers no exit handler, so nothing refuses, waits or interrupts at
+        exit, and ``python.exe`` relies on process exit ending every other
+        thread before SQLCipher's teardown runs (persistence spec section
+        17.6, Connections at Process Exit, Limits).
         """
         millis = self._shutdown_millis(timeout)
         try:

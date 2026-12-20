@@ -1277,12 +1277,14 @@ export class SCP {
    *   context restores from its last persisted snapshot.
    *
    * A process that exits without a completed `shutdown` loses what the
-   * instance had not persisted. At exit the instance's connection fence
-   * refuses every later store operation, waits for an operation already
-   * running (interrupting it after 1 s), and when one is still running 10 s
-   * after exit began ends the process with status 70; the transaction that
-   * operation had in progress is lost (persistence spec §17.6, Connections at
-   * Process Exit, which also lists the hosts the fence does not cover).
+   * instance had not persisted. On Linux and Apple, at exit the instance's
+   * connection fence refuses every later store operation, waits for an
+   * operation already running (interrupting it after 1 s), and when one is
+   * still running 10 s after exit began ends the process with status 70; the
+   * transaction that operation had in progress is lost. On Windows the fence
+   * registers no exit handler, so nothing refuses, waits or interrupts at
+   * exit (persistence spec §17.6, Connections at Process Exit, which also
+   * lists the hosts the fence does not cover).
    */
   async shutdown(timeoutSecs: number = 5): Promise<void> {
     try {
