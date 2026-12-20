@@ -5,11 +5,26 @@ edition = "2021"
 publish = false
 
 [dependencies]
-scp-core = { path = "../../crates/scp-core", features = ["testing"] }
-scp-did = { path = "../../crates/scp-did" }
+scp-alloc = { path = "../../crates/scp-alloc" }
 scp-clock = { path = "../../crates/scp-clock" }
-tokio = { version = "1", features = ["full"] }
+scp-core = { path = "../../crates/scp-core" }
+scp-crypto = { path = "../../crates/scp-crypto" }
+scp-did = { path = "../../crates/scp-did" }
+scp-identity = { path = "../../crates/scp-identity" }
+scp-node = { path = "../../crates/scp-node" }
+scp-platform = { path = "../../crates/scp-platform", features = ["sqlite"] }
+scp-transport = { path = "../../crates/scp-transport" }
+hex = "0.4"
+rand = "0.8"
 serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+# The bridge test creates its operator through the test-only pre-rotation custody
+# of `testing`; the standalone-crate gate checks the graph without dev-dependencies.
+scp-platform = { path = "../../crates/scp-platform", features = ["sqlite", "testing"] }
+tempfile = "3"
 
 [workspace]
 
