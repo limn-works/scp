@@ -319,7 +319,7 @@ use scp_protocol::context::governance::{
 };
 use scp_protocol::context::membership::{MemberInfo, MembershipState, ReceiveBuffer};
 use scp_protocol::context::outlets::interface::OutletInterface;
-use scp_protocol::context::params::OutletRegistration;
+use scp_protocol::context::params::OutletRegistrationTerms;
 use scp_protocol::context::roles::{
     Capability, ContextRoleClassCParts, ContextRoleState, RoleError, UcanToken,
 };
@@ -937,7 +937,7 @@ pub struct GovernanceClassCMut<'a> {
     /// `&mut` to the pending economic policy change (§19.3).
     pending_economic_policy_change: &'a mut Option<PendingEconomicPolicyChange>,
     /// `&mut` to the dynamically registered outlets list (§5.9).
-    registered_outlets: &'a mut Vec<OutletRegistration>,
+    registered_outlets: &'a mut Vec<OutletRegistrationTerms>,
     /// `&mut` to the cross-context outlet interfaces list (§6.2).
     outlet_interfaces: &'a mut Vec<OutletInterface>,
     /// `&mut` to the pruning policy override (ADR-030 §6).
@@ -1126,7 +1126,7 @@ impl<'a> GovernanceClassCMut<'a> {
 
     /// `&mut` access to the dynamically registered outlets list (§5.9). Class-C
     /// structural governance configuration.
-    pub const fn registered_outlets_mut(&mut self) -> &mut Vec<OutletRegistration> {
+    pub const fn registered_outlets_mut(&mut self) -> &mut Vec<OutletRegistrationTerms> {
         self.registered_outlets
     }
 

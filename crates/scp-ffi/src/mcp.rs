@@ -2910,9 +2910,11 @@ mod tests {
             // `default_ceiling()`.
             let role_state = fixture_role_state(&ctx_id, creator_did);
             crate::runtime::with_context(bi, &ctx_id, |rt| {
-                let registration = scp_core::context::outlets::OutletRegistration {
+                let registration = scp_core::context::outlets::OutletRegistrationTerms {
                     outlet_id: "calculator".to_owned(),
                     kind: scp_core::context::outlets::OutletKind::default(),
+                    reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+                    declared_capabilities: Vec::new(),
                     name: "Calculator".to_owned(),
                     description: "A simple calculator".to_owned(),
                     schema: scp_core::context::outlets::OutletSchema {
@@ -2938,7 +2940,6 @@ mod tests {
                     cost: None,
                     message_catalog: Vec::new(),
                     registered_at: 0,
-                    signature: Vec::new(),
                 };
                 scp_core::context::outlets::register_outlet(
                     &mut rt.outlet_registry,
@@ -3146,9 +3147,11 @@ mod tests {
         let ctx_id = setup_supervised_context(bi, creator, false, &held);
         let role_state = crate::runtime::live_role_state(py, bi, &ctx_id).unwrap();
         crate::runtime::with_context(bi, &ctx_id, |rt| {
-            let registration = scp_core::context::outlets::OutletRegistration {
+            let registration = scp_core::context::outlets::OutletRegistrationTerms {
                 outlet_id: "lookup".to_owned(),
                 kind: scp_core::context::outlets::OutletKind::Query,
+                reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
                 name: "Lookup".to_owned(),
                 description: "A read-only lookup".to_owned(),
                 schema: scp_core::context::outlets::OutletSchema {
@@ -3173,7 +3176,6 @@ mod tests {
                 cost: None,
                 message_catalog: Vec::new(),
                 registered_at: 0,
-                signature: Vec::new(),
             };
             scp_core::context::outlets::register_outlet(
                 &mut rt.outlet_registry,

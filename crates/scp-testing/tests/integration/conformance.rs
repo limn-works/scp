@@ -1813,9 +1813,7 @@ fn conf_043_outlet_registration_v2_shape() {
 /// Layer: Context | Tier: Full | Spec: §5.4.1 | ADR-049 | Story: SCP-OUT-009
 #[test]
 fn conf_044_outlet_registration_v2_sign_verify() {
-    use scp_core::context::outlets::registry::{
-        compute_outlet_registration_canonical_bytes, verify_outlet_registration_signature,
-    };
+    use scp_core::context::outlets::compute_outlet_registration_canonical_bytes;
     use scp_testing::conformance::outlet_registration as orv;
 
     println!("=== CONF-044: Outlet Registration V2 Sign-Verify Round-Trip ===");
@@ -1834,9 +1832,8 @@ fn conf_044_outlet_registration_v2_sign_verify() {
         "Confirm the manual preimage matches compute_outlet_registration_canonical_bytes",
     );
     for vector in &file.vectors {
-        let registration =
-            orv::registration_from_json_input(&vector.input, &vector.expected_signature)
-                .unwrap_or_else(|e| panic!("vector '{}' input malformed: {e}", vector.name));
+        let registration = orv::registration_from_json_input(&vector.input)
+            .unwrap_or_else(|e| panic!("vector '{}' input malformed: {e}", vector.name));
 
         let manual_preimage = orv::compute_v2_preimage(&registration);
         let actual_preimage_hex = hex::encode(&manual_preimage);
@@ -1871,13 +1868,6 @@ fn conf_044_outlet_registration_v2_sign_verify() {
         let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&pub_bytes)
             .expect("operator_public_key must be a valid Ed25519 verifying key");
 
-        verify_outlet_registration_signature(&registration, &verifying_key).unwrap_or_else(|e| {
-            panic!(
-                "vector '{}' signature verification failed: {e:?}",
-                vector.name
-            )
-        });
-
         // Also verify directly using the Ed25519 verifier against the canonical hash bytes
         // (the message that Ed25519 actually signs).
         let sig_bytes_vec =
@@ -1905,7 +1895,7 @@ fn conf_044_outlet_registration_v2_sign_verify() {
 /// Layer: Context | Tier: Full | Spec: §5.4.1 hard-break | ADR-049 §1 | Story: SCP-OUT-009
 #[test]
 fn conf_045_outlet_registration_v1_rejected() {
-    use scp_core::context::outlets::registry::compute_outlet_registration_canonical_bytes;
+    use scp_core::context::outlets::compute_outlet_registration_canonical_bytes;
     use scp_testing::conformance::outlet_registration as orv;
 
     println!("=== CONF-045: V1 Domain Separator Rejection (Negative Corpus) ===");
@@ -1968,13 +1958,13 @@ fn conf_045_outlet_registration_v1_rejected() {
         );
         let live_v2 = compute_outlet_registration_canonical_bytes(registration);
         assert_eq!(
-            hex::encode(&live_v2),
+            hex::encode(live_v2),
             entry.v2_canonical_hash,
             "live code's V2 hash diverges from corpus expectation for '{}'",
             entry.name
         );
         assert_ne!(
-            hex::encode(&live_v2),
+            hex::encode(live_v2),
             entry.v1_canonical_hash,
             "live code's V2 hash must NEVER equal the V1 hash for '{}' — rename hard-break violated",
             entry.name

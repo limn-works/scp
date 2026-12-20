@@ -27,8 +27,8 @@ use std::time::Duration;
 
 use scp_did::DID;
 use scp_protocol::context::params::{
-    Capability, ContextParams, GovernanceModel, MemoryScope, OutletRegistration, RoleDefinition,
-    TemplateId,
+    Capability, ContextParams, GovernanceModel, MemoryScope, OutletRegistrationTerms,
+    RoleDefinition, TemplateId,
 };
 
 // ---------------------------------------------------------------------------
@@ -134,7 +134,7 @@ pub struct ContextConfig {
     /// Outlet registrations available within the context. For the template path,
     /// supplied outlets override the template's own outlets only when non-empty
     /// (see [`ContextConfig::into_params`]).
-    pub outlets: Vec<OutletRegistration>,
+    pub outlets: Vec<OutletRegistrationTerms>,
 }
 
 impl ContextConfig {
