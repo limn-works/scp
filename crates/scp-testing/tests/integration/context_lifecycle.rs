@@ -11,9 +11,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use scp_core::context::nesting::ParentRef;
-use scp_core::context::params::{
-    CeilingPolicy, ConsequenceConfig, GovernanceModel, MemoryScope, PromotionPolicy,
-};
+use scp_core::context::params::{CeilingPolicy, GovernanceModel, MemoryScope, PromotionPolicy};
 use scp_core::context::{
     Capability, CapabilityCeiling, ContextError, ContextHandle, ContextMode, ContextParams,
     ContextState, MembershipState, TemplateId, builtin_admin, builtin_author, builtin_member,
@@ -139,7 +137,7 @@ async fn context_params_defaults() {
     assert!(params.template_id.is_none());
     assert!(params.economic_policy.is_none());
     assert!(params.projection_policy.is_none());
-    assert!(!params.discoverable);
+    assert!(!params.allow_automatic_access_revocation);
     assert!(params.max_chain_depth.is_none());
     assert!(params.participation_requirements.is_empty());
 }
@@ -169,20 +167,15 @@ async fn context_params_all_fields() {
         economic_policy: None,
         metadata_visibility: scp_core::context::params::MetadataVisibilityPolicy::default(),
         projection_policy: None,
-        discoverable: true,
         max_chain_depth: Some(3),
         max_nesting_depth: None,
         session_cap: None,
         counterparty_policy: scp_core::provenance::CounterpartyPolicy::default(),
         participation_requirements: Vec::new(),
         capability_requirements: scp_core::trust::CapabilityRequirements::default(),
-        incomplete_verification_policy:
-            scp_core::context::params::IncompleteVerificationPolicy::default(),
         min_protocol_version: None,
-        migration_source: None,
         consequence_rules: Vec::new(),
-        consequence_config: ConsequenceConfig::default(),
-        sybil_policy: None,
+        allow_automatic_access_revocation: true,
         ..ContextParams::default()
     };
 
@@ -193,7 +186,7 @@ async fn context_params_all_fields() {
     assert_eq!(params.ttl, Some(Duration::from_hours(1)));
     assert_eq!(params.memory_scope, MemoryScope::Full);
     assert_eq!(params.template_id, Some(TemplateId::PublicBroadcast));
-    assert!(params.discoverable);
+    assert!(params.allow_automatic_access_revocation);
     assert_eq!(params.max_chain_depth, Some(3));
 }
 
@@ -221,7 +214,7 @@ async fn context_params_backward_compat() {
     assert_eq!(params.mode, ContextMode::Encrypted);
     assert!(params.economic_policy.is_none());
     assert!(params.projection_policy.is_none());
-    assert!(!params.discoverable);
+    assert!(!params.allow_automatic_access_revocation);
     assert!(params.max_chain_depth.is_none());
     assert!(params.participation_requirements.is_empty());
 }

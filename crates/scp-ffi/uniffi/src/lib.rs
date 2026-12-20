@@ -1322,7 +1322,7 @@ mod tests {
             session_cap: None,
             economic_policy: None,
             consequence_rules_json: None,
-            consequence_config_json: None,
+            allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
         };
@@ -1385,7 +1385,7 @@ mod tests {
             session_cap: None,
             economic_policy: None,
             consequence_rules_json: None,
-            consequence_config_json: None,
+            allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
         };

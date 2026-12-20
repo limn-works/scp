@@ -741,7 +741,7 @@ final class ChallengeTrustInputCallThroughTests: XCTestCase {
                 ttlSeconds: 3600,
                 promotable: false,
                 consequenceRules: nil,
-                consequenceConfig: nil,
+                allowAutomaticAccessRevocation: false,
                 capabilityRequirements: [.selfAttested(capability: messagesWriteUri)]
             )
         )

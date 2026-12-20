@@ -3,7 +3,6 @@
 //! directory in ADR-049 §15; the helpers in
 //! [`crate::helpers`] call into these primitives.
 
-use scp_runtime_core::context::shared::lifecycle::build_identity_assessment;
 use std::collections::HashMap;
 
 use scp_protocol::context::ContextError;
@@ -64,8 +63,8 @@ pub fn sanitize_cooldown_until(
 }
 
 /// Validates a snapshot's live `consequence_rules` against its params'
-/// `consequence_config` and returns [`ContextError::ImportRejected`] on
-/// failure.
+/// `allow_automatic_access_revocation` and returns
+/// [`ContextError::ImportRejected`] on failure.
 ///
 /// The live rule set is input beyond the params: governance replaces it after
 /// creation, so it lives on the snapshot, not in `ContextParams`, and
@@ -74,10 +73,10 @@ pub fn sanitize_cooldown_until(
 /// canonical `SCP-CTX-2092` code.
 pub fn validate_consequence_rules_for_import(
     rules: &[scp_protocol::trust::consequence::ConsequenceRule],
-    config: &scp_protocol::context::params::ConsequenceConfig,
+    params: &scp_protocol::context::ContextParams,
 ) -> Result<(), ContextError> {
     for (idx, rule) in rules.iter().enumerate() {
-        rule.validate_against_config(config)
+        rule.validate_against_params(params)
             .map_err(|e| ContextError::ImportRejected {
                 reason: format!("consequence_rules[{idx}] invalid: {e}"),
             })?;
@@ -97,8 +96,8 @@ pub fn validate_consequence_rules_for_import(
 /// # Errors
 ///
 /// [`ContextError::ImportRejected`] naming the refused field when `params`
-/// fails any check `validate_params` runs, for example a `sybil_policy` that
-/// breaks a §9.3.1 validity rule.
+/// fails any check `validate_params` runs, for example a `pseudonym_rotation`
+/// that breaks the §9.10.4.1 validity criterion.
 pub fn validate_context_params_for_import(
     params: &scp_protocol::context::ContextParams,
 ) -> Result<(), ContextError> {
@@ -112,47 +111,13 @@ pub fn validate_context_params_for_import(
 }
 
 // ADR-049 Phase 2A finalization keystone — type unification (ADR-049 §15):
-// the legacy `evaluate_sybil_resistance(&PerContextState, ...)` /
-// `post_join_bookkeeping(&mut PerContextState, ...)` /
+// the legacy `post_join_bookkeeping(&mut PerContextState, ...)` /
 // `enforce_join_economy(&mut PerContextState, ...)` wrappers were carried
 // alongside their field-disjoint counterparts only because the legacy
 // and actor struct types diverged. With the unified struct (single
 // `PerContextState`), each public entry point now takes the field
 // sub-borrows directly — callers build them from the unified struct at
 // the call site. The legacy `&PerContextState` wrappers are gone.
-
-/// Performs sybil resistance evaluation for a join candidate (#1530).
-///
-/// Reads the `sybil_policy` directly so callers may pass
-/// `state.handle.params().sybil_policy.as_ref()` from the unified
-/// [`PerContextState`](scp_runtime_core::context::actor::state::PerContextState) (ADR-049 §Decision 1). When `None`, passes
-/// unconditionally. When `Some`, constructs an
-/// [`IdentityDepthAssessment`](scp_protocol::trust::sybil::IdentityDepthAssessment) from the member's available trust signals
-/// and delegates to [`scp_protocol::trust::sybil::evaluate_sybil_resistance`].
-///
-/// # Errors
-///
-/// Returns [`ContextError::PermissionDenied`] if the sybil policy is
-/// configured and the assessment fails.
-pub fn evaluate_sybil_resistance(
-    sybil_policy: Option<&scp_protocol::trust::sybil::ContextSybilPolicy>,
-    governance: &scp_runtime_core::context::state::GovernanceState,
-    member_did: &DID,
-    now: u64,
-) -> Result<(), ContextError> {
-    let Some(policy) = sybil_policy else {
-        tracing::trace!(
-            member = %member_did,
-            "sybil resistance check: no policy configured, passing"
-        );
-        return Ok(());
-    };
-
-    let assessment = build_identity_assessment(member_did, governance, now);
-
-    scp_protocol::trust::sybil::evaluate_sybil_resistance(&assessment, policy, now, None)
-        .map_err(|e| ContextError::PermissionDenied(format!("sybil resistance check failed: {e}")))
-}
 
 /// Initializes the per-member participation record for a new member (#1530):
 /// computes a `ParticipationRecord` from the merged join event set and inserts it

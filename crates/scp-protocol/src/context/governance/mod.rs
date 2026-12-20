@@ -737,7 +737,7 @@ pub struct DeadlockJustification {
 /// The governance engine evaluates proposals containing these actions. This
 /// covers: membership, roles, settings, ceiling, content access, outlet
 /// interfaces, pruning, conflict resolution, and deadlock recovery.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GovernanceAction {
     /// Add a member to the context with a specified role.
     AddMember {

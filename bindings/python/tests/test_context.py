@@ -184,7 +184,7 @@ class TestScpContextCreate:
             "template_id": None,
             "economic_policy": None,
             "consequence_rules": None,
-            "consequence_config": None,
+            "allow_automatic_access_revocation": False,
         }
         await SCP.context_create(scp, "did:dht:z6MkAlice", params)
 
@@ -255,43 +255,21 @@ class TestScpContextCreate:
         )
         assert native.context_create.call_args[0][1]["economic_policy"] == ep_json
 
-    async def test_passes_consequence_config(self) -> None:
-        """C5: consequence_config must be JSON-serialized and forwarded (ADR-017, #1531).
-
-        In the collapsed surface, the caller is responsible for the JSON
-        serialization — the bridge method forwards the dict verbatim.
-        """
+    async def test_passes_allow_automatic_access_revocation(self) -> None:
+        """The revocation opt-in reaches the bridge as the boolean the caller wrote."""
         from scp_sdk.scp import SCP
 
         native = MagicMock()
         native.context_create.return_value = native_context_handle()
         scp = _make_scp(native)
 
-        config = {"allow_automatic_access_revocation": True}
         await SCP.context_create(
             scp,
             "did:dht:z6MkAlice",
-            {
-                "ceiling": [],
-                "consequence_config": json.dumps(config),
-            },
+            {"ceiling": [], "allow_automatic_access_revocation": True},
         )
         params = native.context_create.call_args[0][1]
-        assert params["consequence_config"] == json.dumps(config)
-
-    async def test_consequence_config_none_default(self) -> None:
-        from scp_sdk.scp import SCP
-
-        native = MagicMock()
-        native.context_create.return_value = native_context_handle()
-        scp = _make_scp(native)
-
-        await SCP.context_create(
-            scp,
-            "did:dht:z6MkAlice",
-            {"ceiling": [], "consequence_config": None},
-        )
-        assert native.context_create.call_args[0][1]["consequence_config"] is None
+        assert params["allow_automatic_access_revocation"] is True
 
     async def test_accepts_empty_consequence_rules(self) -> None:
         """H14 / M16: an explicit empty consequence_rules list must round-trip as `[]`."""

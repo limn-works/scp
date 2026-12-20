@@ -69,7 +69,7 @@ class GovernanceExtendTtlFfiTest {
                         ttlSeconds = 3600uL,
                         promotable = false,
                         consequenceRules = null,
-                        consequenceConfig = null,
+                        allowAutomaticAccessRevocation = false,
                         capabilityRequirements = emptyList(),
                     ),
                 )
