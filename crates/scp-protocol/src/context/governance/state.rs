@@ -29,8 +29,7 @@ use crate::context::params::{MemoryScope, PseudonymRotationPolicy, PseudonymRota
 use crate::context::roles::{
     Capability, CapabilityCeiling, ContextRoleState, HeldCapabilities, MemberRoster,
     RoleDefinition, RoleError, RoleStateError, block_member, check_signer_addition,
-    check_threshold_counts, genesis_role_definitions, prune_member_suspensions, restore_member,
-    suspend_member,
+    check_threshold_counts, genesis_role_definitions, restore_member, suspend_member,
 };
 use crate::economy::types::{
     CostSchedule, CurrencyCode, EconomicPolicy, PricingFormula, PricingVariable, SubscriptionCost,
@@ -52,27 +51,23 @@ pub enum GovernanceConflictKey {
     Role(String),
     /// `ceiling`, held by a `ModifyCeiling`.
     Ceiling,
-    /// `read:X`, held by an action that revokes or restores X's read access.
-    Read(String),
-    /// `write:X`, held by an action that revokes or restores X's write
-    /// access.
-    Write(String),
-    /// `member:X`, held by an `AddMember` for X, a device Add for X, a
-    /// `RemoveMember` for X and X's departure. The state keeps it after X
-    /// leaves.
+    /// `access:X`, held by a `SuspendCapability`, `SuspendAccess`,
+    /// `RevokeAccess` or `RestoreAccess` of X.
+    Access(String),
+    /// `member:X`, held by an `AddMember` for X, a `RemoveMember` for X and
+    /// X's departure. The state keeps it after X leaves.
     Member(String),
 }
 
 impl GovernanceConflictKey {
-    /// The identifier of the member the key names, or `None` for `ceiling`.
+    /// The member whose departure drops the key: X for `role:X` and
+    /// `access:X`, and `None` for `member:X`, which outlives X's departure,
+    /// and for `ceiling`.
     #[must_use]
-    pub fn member(&self) -> Option<&str> {
+    pub fn dropped_with(&self) -> Option<&str> {
         match self {
-            Self::Role(member)
-            | Self::Read(member)
-            | Self::Write(member)
-            | Self::Member(member) => Some(member),
-            Self::Ceiling => None,
+            Self::Role(member) | Self::Access(member) => Some(member),
+            Self::Member(_) | Self::Ceiling => None,
         }
     }
 }
@@ -80,44 +75,30 @@ impl GovernanceConflictKey {
 /// The conflict keys `action` holds under the conflict table of
 /// `07-trust-validation-and-capabilities.md` §7.3.1.1, "Conflicts".
 ///
-/// A `RevokeAccess` holds `read:X` for a `Read` scope, `write:X` for a
-/// `Write` scope, and both for `Both`. A `RestoreAccess` restores read access
-/// when its capabilities hold `messages:read` and write access when they hold
-/// `messages:write`, and holds the matching key for each. Every action the
-/// table does not name holds none. The match names every variant, so a new
-/// variant does not compile until it takes a side.
+/// A `SuspendCapability`, `SuspendAccess`, `RevokeAccess` or `RestoreAccess`
+/// of X holds `access:X` whatever capability or scope it names, and a
+/// `ChangeRole` for X holds only `role:X`. Every action the table does not
+/// name holds none. The match names every variant and has no catch-all arm,
+/// so a new variant does not compile until it takes a side.
 #[must_use]
 pub fn conflict_keys(action: &GovernanceAction) -> Vec<GovernanceConflictKey> {
-    use GovernanceConflictKey::{Ceiling, Member, Read, Role, Write};
+    use GovernanceConflictKey::{Access, Ceiling, Member, Role};
     let text = |did: &DID| did.as_ref().to_owned();
     match action {
         GovernanceAction::ChangeRole { did, .. } => vec![Role(text(did))],
         GovernanceAction::RemoveMember { did, .. } => vec![Role(text(did)), Member(text(did))],
         GovernanceAction::AddMember { did, .. } => vec![Member(text(did))],
         GovernanceAction::ModifyCeiling { .. } => vec![Ceiling],
-        GovernanceAction::RevokeAccess { did, access } => match access {
-            AccessScope::Read => vec![Read(text(did))],
-            AccessScope::Write => vec![Write(text(did))],
-            AccessScope::Both => vec![Read(text(did)), Write(text(did))],
-        },
-        GovernanceAction::RestoreAccess { did, capabilities } => {
-            let mut keys = Vec::new();
-            if capabilities.contains(&Capability::MessagesRead) {
-                keys.push(Read(text(did)));
-            }
-            if capabilities.contains(&Capability::MessagesWrite) {
-                keys.push(Write(text(did)));
-            }
-            keys
-        }
+        GovernanceAction::SuspendCapability { did, .. }
+        | GovernanceAction::SuspendAccess { did }
+        | GovernanceAction::RevokeAccess { did, .. }
+        | GovernanceAction::RestoreAccess { did, .. } => vec![Access(text(did))],
         GovernanceAction::RegisterOutlet { .. }
         | GovernanceAction::RemoveOutlet { .. }
         | GovernanceAction::CloseContext { .. }
         | GovernanceAction::ExtendTtl { .. }
         | GovernanceAction::TransferAdmin { .. }
         | GovernanceAction::CreateChildContext { .. }
-        | GovernanceAction::SuspendCapability { .. }
-        | GovernanceAction::SuspendAccess { .. }
         | GovernanceAction::ModifyPruningPolicy { .. }
         | GovernanceAction::AddSigner { .. }
         | GovernanceAction::RemoveSigner { .. }
@@ -136,36 +117,6 @@ pub fn conflict_keys(action: &GovernanceAction) -> Vec<GovernanceConflictKey> {
         | GovernanceAction::ModifyHardRateLimit { .. }
         | GovernanceAction::ModifyCapabilityRequirements { .. }
         | GovernanceAction::ModifyPseudonymRotationPolicy { .. } => Vec::new(),
-    }
-}
-
-/// A change the conflict rule of `07-trust-validation-and-capabilities.md`
-/// §7.3.1.1, "Conflicts", judges against the state.
-#[derive(Debug, Clone, Copy)]
-pub enum GovernanceChange<'a> {
-    /// A governance action a proposal carries.
-    Action(&'a GovernanceAction),
-    /// A device Add for the member this identifier names: it holds
-    /// `member:X` and names X as its subject.
-    DeviceAdd(&'a str),
-}
-
-impl<'a> GovernanceChange<'a> {
-    /// The conflict keys the change holds.
-    fn keys(self) -> Vec<GovernanceConflictKey> {
-        match self {
-            Self::Action(action) => conflict_keys(action),
-            Self::DeviceAdd(member) => vec![GovernanceConflictKey::Member(member.to_owned())],
-        }
-    }
-
-    /// The member the change names as its subject: an action's target, or
-    /// the device Add's member.
-    fn subject(self) -> Option<&'a str> {
-        match self {
-            Self::Action(action) => action.target_did().map(AsRef::as_ref),
-            Self::DeviceAdd(member) => Some(member),
-        }
     }
 }
 
@@ -307,15 +258,68 @@ pub enum GovernanceStateError {
     /// A signer action names an identifier outside the signer set.
     #[error("not a signer: {0}")]
     NotASigner(String),
-    /// The genesis `Threshold` model lists one signer twice.
-    #[error("genesis signer listed twice: {0}")]
-    DuplicateSigner(String),
-    /// A leaf closes a context the state already holds closed.
+    /// The genesis `Threshold` model lists a signer at or below the one
+    /// before it in ascending order of the text forms' UTF-8 bytes, so the
+    /// list repeats a signer or is out of order (`05-contexts.md` §5.13.3,
+    /// "Governance policy").
+    #[error("genesis signer {0} is not above the signer before it")]
+    SignerOrder(String),
+    /// A leaf that changes the state arrives after the leaf that closed the
+    /// context (`05-contexts.md` §5.10, "After a close").
     #[error("context already closed at sequence {closed_at}")]
     AlreadyClosed {
         /// The `sequence` of the leaf that closed it.
         closed_at: u64,
     },
+    /// A `ContextExpired` leaf, or the `GovernanceActionExecuted` leaf of a
+    /// `PromoteContext`, in a state that holds no TTL deadline.
+    #[error("{event_type:?} leaf in a context with no TTL deadline")]
+    NoTtlDeadline {
+        /// The leaf's event type.
+        event_type: EventType,
+    },
+    /// A `MemberReset` leaf carries a `reset_counter` at or below the
+    /// member's `reset_counter_floor`.
+    #[error("reset_counter {counter} of {member} is not above its floor {floor}")]
+    ResetCounterNotAboveFloor {
+        /// The member the leaf resets.
+        member: String,
+        /// The member's `reset_counter_floor`.
+        floor: u64,
+        /// The leaf's `reset_counter`.
+        counter: u64,
+    },
+    /// A leaf passed to [`GovernanceState::from_leaves`] has a `sequence` at
+    /// or below that of the leaf before it.
+    #[error("leaf sequence {sequence} is not above the previous leaf's {previous}")]
+    SequenceNotIncreasing {
+        /// The previous leaf's `sequence`.
+        previous: u64,
+        /// This leaf's `sequence`.
+        sequence: u64,
+    },
+    /// A `SetEconomicPolicy` executes while the economic policy in effect is
+    /// locked (`19-economic-governance.md` §19.3).
+    #[error("the economic policy in effect is locked")]
+    EconomicPolicyLocked,
+    /// A `SetEconomicPolicy` executes a policy that sets `locked`; only the
+    /// creator sets the lock, at creation (`19-economic-governance.md`
+    /// §19.3).
+    #[error("a SetEconomicPolicy may not set the lock")]
+    NewEconomicPolicyLocked,
+    /// A `LockEconomicPolicy` executes; no governance action sets the lock
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.3).
+    #[error("no governance action sets the economic policy lock")]
+    LockEconomicPolicy,
+    /// A leaf whose effect on a state member spec 07 §7.3.1.1 defines and
+    /// this state does not apply yet.
+    #[error("{0:?} leaves are not applied to the governance state yet")]
+    Unapplied(EventType),
+    /// A per-action leaf of ADR-011 that the leaf derivation of
+    /// `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 never
+    /// computes, so no verified log holds it.
+    #[error("{0:?} leaves are never derived by a Commit")]
+    NotDerived(EventType),
     /// A role, ceiling or signer rule refused the change.
     #[error(transparent)]
     Role(#[from] RoleError),
@@ -615,14 +619,129 @@ fn signers_of(model: &GovernanceModelConfig) -> &[DID] {
 // GovernanceState
 // ---------------------------------------------------------------------------
 
+/// The step [`GovernanceState::apply_leaf`] runs for a leaf type that
+/// changes the state.
+#[derive(Debug, Clone, Copy)]
+enum LeafStep {
+    MemberJoined,
+    MemberLeft,
+    MemberReset,
+    TtlExtended,
+    ActionExecuted,
+    ContextExpired,
+}
+
+impl LeafStep {
+    /// The step for a leaf of `event_type`: `Some` for the six types that
+    /// change the state, `None` for a type that changes no state member, and
+    /// an error for a type the state refuses. The match names every variant
+    /// and has no catch-all arm, so a new event type does not compile until
+    /// it takes a side.
+    const fn of(event_type: EventType) -> Result<Option<Self>, GovernanceStateError> {
+        let step = match event_type {
+            EventType::MemberJoined => Self::MemberJoined,
+            EventType::MemberLeft => Self::MemberLeft,
+            EventType::MemberReset => Self::MemberReset,
+            EventType::TtlExtended => Self::TtlExtended,
+            EventType::GovernanceActionExecuted => Self::ActionExecuted,
+            EventType::ContextExpired => Self::ContextExpired,
+            // Stub — see RCTX-062
+            EventType::OutletRegistered
+            | EventType::OutletUpdated
+            | EventType::OutletRemoved
+            // Stub — see SCP-335
+            | EventType::TokenRevoked
+            | EventType::CeilingModificationPending => {
+                return Err(GovernanceStateError::Unapplied(event_type));
+            }
+            EventType::RoleAssigned
+            | EventType::AdminTransferred
+            | EventType::CeilingModified
+            | EventType::MemberSuspended
+            | EventType::MemberSuspendedAll
+            | EventType::MemberUnblocked
+            | EventType::AccessRestored
+            | EventType::AccessRevoked
+            | EventType::SignerAdded
+            | EventType::SignerRemoved
+            | EventType::ThresholdModified
+            | EventType::GovernanceReconfigured
+            | EventType::ContextPromoted
+            | EventType::EconomicPolicyLocked
+            | EventType::EconomicPolicyChanged
+            | EventType::EconomicPolicyApplied
+            | EventType::PseudonymRotationPolicyModified
+            | EventType::MemberBlocked
+            | EventType::ConsequenceEnforced
+            | EventType::ConsequenceEscalatedToSuspendAll => {
+                return Err(GovernanceStateError::NotDerived(event_type));
+            }
+            EventType::ContextCreated
+            | EventType::ContextClosing
+            | EventType::ContextClosed
+            | EventType::MessageSent
+            | EventType::OutletInvoked
+            | EventType::OutletVerified
+            | EventType::OutletInterfaceEstablished
+            | EventType::GovernanceAction
+            | EventType::ConsistencyCheckpoint
+            | EventType::AbsenceProofRequested
+            | EventType::KeyEpochAdvance
+            | EventType::MediaSessionStarted
+            | EventType::MediaSessionEnded
+            | EventType::PaymentReceived
+            | EventType::SpendingUcanGranted
+            | EventType::SpendingUcanRevoked
+            | EventType::GovernanceProposalCreated
+            | EventType::GovernanceVoteCast
+            | EventType::GovernanceVoteWithdrawn
+            | EventType::GovernanceProposalResolved
+            | EventType::GovernanceConflictDetected
+            | EventType::GovernanceConflictResolved
+            | EventType::GovernanceDeadlockRecovery
+            | EventType::ProvenanceAttached
+            | EventType::ProvenanceReceived
+            | EventType::ChildContextCreated
+            | EventType::ContentKeysRotated
+            | EventType::GovernanceFreezeExpired
+            | EventType::HardRateLimitModified
+            | EventType::ContextMigrationStarted
+            | EventType::PruningPolicyModified
+            | EventType::CommitBroadcasted
+            | EventType::CommitBroadcastPending
+            | EventType::ContextTombstoned
+            | EventType::ContextMigrationCancelled
+            | EventType::TtlExtensionRejected
+            | EventType::SpendApproved
+            | EventType::PaymentCaptureFailed
+            | EventType::ConsequenceTriggered
+            | EventType::ConsequenceEnforcementFailed
+            | EventType::CommitBroadcastSucceeded
+            | EventType::CommitBroadcastFailed
+            | EventType::RecoveryEpochAdvanced
+            | EventType::AppBound
+            | EventType::AppUnbound
+            | EventType::CrossContextOutletInvoked
+            | EventType::CrossContextDivergenceMarker => return Ok(None),
+        };
+        Ok(Some(step))
+    }
+}
+
 /// The governance state of `07-trust-validation-and-capabilities.md`
 /// §7.3.1.1, "Governance state every member holds identically".
 ///
 /// Every identifier is held in its 56-byte text form, checked when a leaf
-/// names it. `recorded_proposals` gains entries only from
-/// `GovernanceProposalRecorded` leaves and `ucan_revocations` only from
-/// `TokenRevoked` leaves, which this state does not apply yet; both start
-/// empty, as they do at creation.
+/// names it.
+///
+/// Members of spec 07's list this type does not hold or fill yet, each with
+/// the story that adds it: `outlets` and `outlet_policy` (RCTX-062);
+/// `recorded_proposals`, which the `GovernanceProposalRecorded` leaf fills,
+/// and `ucan_revocations`, which the `TokenRevoked` leaf fills (SCP-335);
+/// `read_bans` (SCP-349); and `key_positions` (SCP-315). The two fields this
+/// type already holds for the second pair start empty, as they do at
+/// creation, and stay private until a leaf fills them;
+/// [`Self::apply_leaf`] refuses the leaves that would.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GovernanceState {
     /// Each member's identifier and the name of its role.
@@ -673,7 +792,8 @@ impl GovernanceState {
     /// breaks the role rules `ContextRoleState` applies at creation, or when
     /// a `Threshold` ceiling lacks `GovernanceVote`;
     /// [`GovernanceStateError::MalformedIdentifier`] for a signer or an admin
-    /// that is not an identifier; [`GovernanceStateError::DuplicateSigner`];
+    /// that is not an identifier; [`GovernanceStateError::SignerOrder`] for
+    /// signers out of ascending order or repeated;
     /// [`GovernanceStateError::SignerCounts`] for a signer count or threshold
     /// out of bounds; [`GovernanceStateError::PseudonymRotation`] for an
     /// invalid pseudonym rotation policy;
@@ -720,14 +840,22 @@ impl GovernanceState {
     ///
     /// # Errors
     ///
-    /// An error of [`Self::genesis`], or the error of the first leaf
-    /// [`Self::apply_leaf`] refuses.
+    /// An error of [`Self::genesis`];
+    /// [`GovernanceStateError::SequenceNotIncreasing`] for a leaf whose
+    /// `sequence` is not above the previous leaf's; or the error of the
+    /// first leaf [`Self::apply_leaf`] refuses.
     pub fn from_leaves<'a>(
         genesis: GenesisGovernance,
         leaves: impl IntoIterator<Item = &'a Event>,
     ) -> Result<Self, GovernanceStateError> {
         let mut state = Self::genesis(genesis)?;
+        let mut previous: Option<u64> = None;
         for leaf in leaves {
+            let sequence = leaf.sequence();
+            if let Some(previous) = previous.filter(|&previous| sequence <= previous) {
+                return Err(GovernanceStateError::SequenceNotIncreasing { previous, sequence });
+            }
+            previous = Some(sequence);
             state.apply_leaf(leaf)?;
         }
         Ok(state)
@@ -735,13 +863,26 @@ impl GovernanceState {
 
     /// Applies one commit-ordered leaf.
     ///
-    /// The leaf is an [`Event`], which its holder built or verified, so a
-    /// received leaf reaches the state only through a verification that
-    /// consumes it (`09-security-model.md` §9.5.2). `MemberJoined`,
-    /// `MemberLeft`, `MemberReset`, `TtlExtended`, `GovernanceActionExecuted`
-    /// and `ContextExpired` leaves change the state; every other leaf leaves
-    /// it unchanged. The state reads the leaf's `event_type`, `sequence` and
-    /// `payload`, and no other field.
+    /// The caller passes only a leaf it built for its own log, or one a
+    /// verification that consumed the received leaf returned
+    /// (`09-security-model.md` §9.5.2). [`Event::context_leaf`] builds any
+    /// leaf, so a caller that re-mints received bytes through it skips that
+    /// verification, and this function cannot tell.
+    ///
+    /// `MemberJoined`, `MemberLeft`, `MemberReset`, `TtlExtended`,
+    /// `GovernanceActionExecuted` and `ContextExpired` leaves change the
+    /// state. A leaf whose effect spec 07 §7.3.1.1 defines and this state does
+    /// not apply yet is refused with [`GovernanceStateError::Unapplied`], a
+    /// per-action leaf of ADR-011 that no Commit derives with
+    /// [`GovernanceStateError::NotDerived`], and every other leaf leaves the
+    /// state unchanged. The state reads the leaf's `event_type`, `sequence`
+    /// and `payload`, and no other field.
+    ///
+    /// The rules this function checks are those the state's own fields
+    /// decide. It leaves to the receiver's Commit check `anchor_seq ≤ N`,
+    /// the sequence and every other field the leaf derivation of step 1.6
+    /// computes, and every rule that reads the Commit, the tree or a
+    /// signature (`07-trust-validation-and-capabilities.md` §7.3.1.1).
     ///
     /// # Errors
     ///
@@ -749,33 +890,22 @@ impl GovernanceState {
     /// is then unchanged: the leaf is applied to a copy that replaces the
     /// state only when every step succeeds.
     pub fn apply_leaf(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
-        self.apply_transition(leaf.event_type(), leaf.sequence(), leaf.payload())
-    }
-
-    /// The transition [`Self::apply_leaf`] runs on the three fields of a leaf
-    /// the state reads.
-    fn apply_transition(
-        &mut self,
-        event_type: EventType,
-        sequence: u64,
-        payload: &EventPayload,
-    ) -> Result<(), GovernanceStateError> {
-        let mut next = match event_type {
-            EventType::MemberJoined
-            | EventType::MemberLeft
-            | EventType::MemberReset
-            | EventType::TtlExtended
-            | EventType::GovernanceActionExecuted
-            | EventType::ContextExpired => self.clone(),
-            _ => return Ok(()),
+        let Some(step) = LeafStep::of(leaf.event_type())? else {
+            return Ok(());
         };
-        match event_type {
-            EventType::MemberJoined => next.member_joined(sequence, payload)?,
-            EventType::MemberLeft => next.member_left(sequence, payload)?,
-            EventType::MemberReset => next.member_reset(payload)?,
-            EventType::TtlExtended => next.ttl_extended(payload)?,
-            EventType::GovernanceActionExecuted => next.action_executed(sequence, payload)?,
-            _ => next.close(sequence)?,
+        if let Some(closed_at) = self.closed_at {
+            return Err(GovernanceStateError::AlreadyClosed { closed_at });
+        }
+        let sequence = leaf.sequence();
+        let payload = leaf.payload();
+        let mut next = self.clone();
+        match step {
+            LeafStep::MemberJoined => next.member_joined(sequence, payload)?,
+            LeafStep::MemberLeft => next.member_left(sequence, payload)?,
+            LeafStep::MemberReset => next.member_reset(payload)?,
+            LeafStep::TtlExtended => next.ttl_extended(payload)?,
+            LeafStep::ActionExecuted => next.action_executed(sequence, payload)?,
+            LeafStep::ContextExpired => next.expire(sequence)?,
         }
         *self = next;
         Ok(())
@@ -793,23 +923,24 @@ impl GovernanceState {
             .collect()
     }
 
-    /// Whether `change`, proposed at `anchor_seq`, conflicts under
+    /// Whether `action`, proposed at `anchor_seq`, conflicts under
     /// `07-trust-validation-and-capabilities.md` §7.3.1.1, "Conflicts": rule
-    /// 1 when a key it holds has `change_seq[k] ≥ anchor_seq`, checked in key
-    /// order, then rule 2 when its subject X has
+    /// 1 when a key [`conflict_keys`] gives it has
+    /// `change_seq[k] ≥ anchor_seq`, checked in the order that function
+    /// returns the keys, then rule 2 when its target X has
     /// `member_since[X] ≥ anchor_seq`. `None` when neither holds.
     #[must_use]
     pub fn conflicts(
         &self,
-        change: GovernanceChange<'_>,
+        action: &GovernanceAction,
         anchor_seq: u64,
     ) -> Option<GovernanceConflict> {
-        let changed = change.keys().into_iter().find_map(|key| {
+        let changed = conflict_keys(action).into_iter().find_map(|key| {
             let change_seq = *self.change_seq.get(&key)?;
             (change_seq >= anchor_seq).then_some(GovernanceConflict::Changed { key, change_seq })
         });
         changed.or_else(|| {
-            let member = change.subject()?;
+            let member: &str = action.target_did()?.as_ref();
             let member_since = self.member_since(member)?;
             (member_since >= anchor_seq).then(|| GovernanceConflict::Rejoined {
                 member: member.to_owned(),
@@ -916,14 +1047,6 @@ impl GovernanceState {
         self.economic_policy.as_ref().map(|held| &held.policy)
     }
 
-    /// The recorded proposals, keyed by proposer and recorded action kind.
-    #[must_use]
-    pub const fn recorded_proposals(
-        &self,
-    ) -> &BTreeMap<(String, RecordedActionKind), RecordedProposal> {
-        &self.recorded_proposals
-    }
-
     /// The pseudonym rotation policy in effect.
     #[must_use]
     pub const fn pseudonym_rotation(&self) -> Option<&PseudonymRotationPolicy> {
@@ -934,12 +1057,6 @@ impl GovernanceState {
     #[must_use]
     pub const fn memory_scope(&self) -> MemoryScope {
         self.memory_scope
-    }
-
-    /// The revoked UCAN token CIDs.
-    #[must_use]
-    pub const fn ucan_revocations(&self) -> &BTreeSet<Vec<u8>> {
-        &self.ucan_revocations
     }
 
     const fn held(&self) -> HeldCapabilities<'_, GovernanceRoster<'_>> {
@@ -1025,9 +1142,8 @@ impl GovernanceState {
         self.blocked.remove(&member);
         self.member_since.remove(&member);
         self.reset_counter_floor.remove(&member);
-        self.change_seq.retain(|key, _| {
-            matches!(key, GovernanceConflictKey::Member(_)) || key.member() != Some(&member)
-        });
+        self.change_seq
+            .retain(|key, _| key.dropped_with() != Some(member.as_str()));
         self.recorded_proposals
             .retain(|(proposer, _), _| *proposer != member);
         self.change_seq
@@ -1036,13 +1152,23 @@ impl GovernanceState {
     }
 
     /// A `MemberReset` leaf: a reset that records a request raises X's floor
-    /// to the request's `reset_counter`; nothing else changes.
+    /// to the request's `reset_counter`, which must be above the floor;
+    /// nothing else changes.
     fn member_reset(&mut self, payload_data: &EventPayload) -> Result<(), GovernanceStateError> {
         let payload: MemberResetPayload = payload(EventType::MemberReset, payload_data)?;
         let member = self.member("subject_did", &payload.subject_did)?;
-        if let Some(counter) = payload.reset_counter {
-            self.reset_counter_floor.insert(member, counter);
+        let Some(counter) = payload.reset_counter else {
+            return Ok(());
+        };
+        let floor = self.reset_counter_floor.get(&member).copied().unwrap_or(0);
+        if counter <= floor {
+            return Err(GovernanceStateError::ResetCounterNotAboveFloor {
+                member,
+                floor,
+                counter,
+            });
         }
+        self.reset_counter_floor.insert(member, counter);
         Ok(())
     }
 
@@ -1060,11 +1186,13 @@ impl GovernanceState {
         Ok(())
     }
 
-    /// A `ContextExpired` leaf, or the `GovernanceActionExecuted` leaf of a
-    /// `CloseContext`.
-    const fn close(&mut self, sequence: u64) -> Result<(), GovernanceStateError> {
-        if let Some(closed_at) = self.closed_at {
-            return Err(GovernanceStateError::AlreadyClosed { closed_at });
+    /// A `ContextExpired` leaf: the context closes at its TTL deadline, so
+    /// a state with none refuses it.
+    const fn expire(&mut self, sequence: u64) -> Result<(), GovernanceStateError> {
+        if self.ttl_deadline.is_none() {
+            return Err(GovernanceStateError::NoTtlDeadline {
+                event_type: EventType::ContextExpired,
+            });
         }
         self.closed_at = Some(sequence);
         Ok(())
@@ -1101,12 +1229,9 @@ impl GovernanceState {
         }
         self.apply_action(&action, &payload.proposal_id, sequence)?;
         for key in conflict_keys(&action) {
-            let kept = match &key {
-                GovernanceConflictKey::Member(_) | GovernanceConflictKey::Ceiling => true,
-                GovernanceConflictKey::Role(member)
-                | GovernanceConflictKey::Read(member)
-                | GovernanceConflictKey::Write(member) => self.members.contains_key(member),
-            };
+            let kept = key
+                .dropped_with()
+                .is_none_or(|member| self.members.contains_key(member));
             if kept {
                 self.change_seq.insert(key, sequence);
             }
@@ -1157,14 +1282,7 @@ impl GovernanceState {
             GovernanceAction::SuspendCapability { did, capabilities } => {
                 self.suspend(did, capabilities.iter().cloned())
             }
-            GovernanceAction::SuspendAccess { did } => {
-                let member = identifier_text("did", did.as_ref())?;
-                let roster = GovernanceRoster {
-                    members: &self.members,
-                    model: &self.model,
-                };
-                Ok(block_member(&roster, &mut self.blocked, &member)?)
-            }
+            GovernanceAction::SuspendAccess { did } => self.block(did),
             GovernanceAction::RevokeAccess { did, access } => {
                 let revoked: &[Capability] = match access {
                     AccessScope::Read => &[Capability::MessagesRead],
@@ -1184,10 +1302,7 @@ impl GovernanceState {
                 Ok(())
             }
             GovernanceAction::SetEconomicPolicy { policy } => {
-                self.economic_policy = Some(PolicyInEffect::new(policy.clone())?);
-                self.recorded_proposals
-                    .retain(|_, entry| entry.proposal_id != *proposal_id);
-                Ok(())
+                self.set_economic_policy(policy, proposal_id)
             }
             GovernanceAction::ModifyPseudonymRotationPolicy { new_policy } => {
                 if let Some(policy) = new_policy {
@@ -1196,12 +1311,12 @@ impl GovernanceState {
                 self.pseudonym_rotation = *new_policy;
                 Ok(())
             }
-            GovernanceAction::PromoteContext => {
-                self.ttl_deadline = None;
-                self.memory_scope = MemoryScope::Full;
+            GovernanceAction::PromoteContext => self.promote(),
+            GovernanceAction::CloseContext { .. } => {
+                self.closed_at = Some(sequence);
                 Ok(())
             }
-            GovernanceAction::CloseContext { .. } => self.close(sequence),
+            GovernanceAction::LockEconomicPolicy => Err(GovernanceStateError::LockEconomicPolicy),
             GovernanceAction::AddMember { .. }
             | GovernanceAction::RemoveMember { .. }
             | GovernanceAction::RegisterOutlet { .. }
@@ -1214,7 +1329,6 @@ impl GovernanceState {
             | GovernanceAction::ResolveConflict { .. }
             | GovernanceAction::RotateContentKeys { .. }
             | GovernanceAction::ApproveSpend { .. }
-            | GovernanceAction::LockEconomicPolicy
             | GovernanceAction::ProposeContextMigration { .. }
             | GovernanceAction::CancelContextMigration
             | GovernanceAction::ModifyHardRateLimit { .. }
@@ -1222,19 +1336,19 @@ impl GovernanceState {
         }
     }
 
-    /// `ChangeRole`: X takes the role, and the suspensions its new grants no
-    /// longer cover drop, as `ContextRoleState` does on an assignment.
+    /// `ChangeRole`: X takes the role. Every suspension and block of X stays
+    /// (`07-trust-validation-and-capabilities.md` §7.2.2).
     fn change_role(&mut self, did: &DID, new_role: &str) -> Result<(), GovernanceStateError> {
         let member = self.member("did", did.as_ref())?;
         self.defined_role(new_role)?;
-        self.members.insert(member.clone(), new_role.to_owned());
-        let granted = self.held().granted_set(&member);
-        prune_member_suspensions(&mut self.suspended, &member, &granted);
+        self.members.insert(member, new_role.to_owned());
         Ok(())
     }
 
     /// `AddSigner`, under `Threshold` only, by the rule
-    /// `ContextRoleState::add_signer` applies.
+    /// `ContextRoleState::add_signer` applies. The signer takes its place in
+    /// ascending order of the text forms' UTF-8 bytes (`05-contexts.md`
+    /// §5.13.3, "Governance policy").
     fn add_signer(&mut self, did: &DID) -> Result<(), GovernanceStateError> {
         if !matches!(self.model, GovernanceModelConfig::Threshold { .. }) {
             return Err(GovernanceStateError::ModelMismatch {
@@ -1248,7 +1362,8 @@ impl GovernanceState {
         };
         check_signer_addition(&roster, self.signers().len(), &member, &self.ceiling)?;
         if let GovernanceModelConfig::Threshold { signers, .. } = &mut self.model {
-            signers.push(did.clone());
+            let position = signers.partition_point(|signer| signer.as_ref() < member.as_str());
+            signers.insert(position, did.clone());
         }
         Ok(())
     }
@@ -1302,6 +1417,54 @@ impl GovernanceState {
         Ok(())
     }
 
+    /// `SuspendAccess`: X is blocked.
+    fn block(&mut self, did: &DID) -> Result<(), GovernanceStateError> {
+        let member = identifier_text("did", did.as_ref())?;
+        let roster = GovernanceRoster {
+            members: &self.members,
+            model: &self.model,
+        };
+        Ok(block_member(&roster, &mut self.blocked, &member)?)
+    }
+
+    /// `SetEconomicPolicy`: refused while the policy in effect is locked and
+    /// for a policy that sets the lock, because only the creator sets it, at
+    /// creation (`19-economic-governance.md` §19.3). The proposal's recorded
+    /// entry drops.
+    fn set_economic_policy(
+        &mut self,
+        policy: &EconomicPolicy,
+        proposal_id: &ProposalId,
+    ) -> Result<(), GovernanceStateError> {
+        if self
+            .economic_policy
+            .as_ref()
+            .is_some_and(|held| held.policy.locked)
+        {
+            return Err(GovernanceStateError::EconomicPolicyLocked);
+        }
+        if policy.locked {
+            return Err(GovernanceStateError::NewEconomicPolicyLocked);
+        }
+        self.economic_policy = Some(PolicyInEffect::new(policy.clone())?);
+        self.recorded_proposals
+            .retain(|_, entry| entry.proposal_id != *proposal_id);
+        Ok(())
+    }
+
+    /// `PromoteContext`: the TTL deadline goes and the memory scope becomes
+    /// `Full`. A state with no TTL deadline refuses it.
+    const fn promote(&mut self) -> Result<(), GovernanceStateError> {
+        if self.ttl_deadline.is_none() {
+            return Err(GovernanceStateError::NoTtlDeadline {
+                event_type: EventType::GovernanceActionExecuted,
+            });
+        }
+        self.ttl_deadline = None;
+        self.memory_scope = MemoryScope::Full;
+        Ok(())
+    }
+
     /// `SuspendCapability`, and the suspensions a `RevokeAccess` writes.
     fn suspend(
         &mut self,
@@ -1319,7 +1482,8 @@ impl GovernanceState {
 }
 
 /// The genesis governance configuration's rules: an admin or each signer is
-/// an identifier, no signer repeats, the signer count and threshold are in
+/// an identifier, the signers are in strictly ascending order of the text
+/// forms' UTF-8 bytes, so none repeats, the signer count and threshold are in
 /// bounds, and a signer set comes with a ceiling holding `GovernanceVote`.
 fn check_genesis_model(
     model: &GovernanceModelConfig,
@@ -1332,12 +1496,13 @@ fn check_genesis_model(
         GovernanceModelConfig::Threshold {
             signers, threshold, ..
         } => {
-            let mut distinct = BTreeSet::new();
+            let mut previous: Option<&str> = None;
             for signer in signers {
                 let text = identifier_text("signers", signer.as_ref())?;
-                if !distinct.insert(text.clone()) {
-                    return Err(GovernanceStateError::DuplicateSigner(text));
+                if previous.is_some_and(|before| before >= text.as_str()) {
+                    return Err(GovernanceStateError::SignerOrder(text));
                 }
+                previous = Some(signer.as_ref());
             }
             check_threshold_counts(signers.len(), *threshold)?;
             ContextRoleState::check_signer_ceiling(!signers.is_empty(), ceiling)
@@ -1348,7 +1513,7 @@ fn check_genesis_model(
     Ok(())
 }
 
-/// Removes `did` from `signers`.
+/// Removes `did` from `signers`, keeping the order of the rest.
 fn remove_signer(signers: &mut Vec<DID>, did: &DID) -> Result<(), GovernanceStateError> {
     let text = identifier_text("did", did.as_ref())?;
     let Some(position) = signers.iter().position(|signer| signer.as_ref() == text) else {

@@ -1560,6 +1560,12 @@ pub enum RoleError {
     #[error("invalid role name: {0}")]
     InvalidRoleName(String),
 
+    /// Two genesis custom roles share a name (`05-contexts.md` §5.13.3,
+    /// "Governance state": a member rejects a value that repeats a role
+    /// name).
+    #[error("role name {0:?} is defined twice")]
+    DuplicateRoleName(String),
+
     /// A context lifecycle error occurred during role assignment.
     #[error("context error: {0}")]
     Context(#[from] ContextError),
@@ -2090,22 +2096,6 @@ pub(crate) fn block_member(
     Ok(())
 }
 
-/// Drops every suspension of `member_did` outside `granted`, the capabilities
-/// its role and its place in the signer set now give. A role assignment runs
-/// it. SHRINK-only: it never adds a suspension, and it leaves a block alone.
-pub(crate) fn prune_member_suspensions(
-    suspended: &mut HashMap<String, HashSet<Capability>>,
-    member_did: &str,
-    granted: &HashSet<Capability>,
-) {
-    if let Some(set) = suspended.get_mut(member_did) {
-        set.retain(|cap| granted.contains(cap));
-        if set.is_empty() {
-            suspended.remove(member_did);
-        }
-    }
-}
-
 /// The `AddSigner` rule (ADR-031 §6): `member_did` is a member, is not
 /// already a signer, the signer set holds fewer than [`MAX_SIGNERS`], and the
 /// ceiling in effect contains `GovernanceVote`, because §2 of ADR-031 requires
@@ -2161,8 +2151,14 @@ pub(crate) fn check_threshold_counts(signers: usize, threshold: u32) -> Result<(
 
 /// The role definitions a context with genesis ceiling `ceiling` and genesis
 /// custom roles `custom_roles` holds: the built-in and built-in broadcast roles
-/// over `ceiling`, then each custom role, which must have a valid name and lie
-/// within `ceiling`.
+/// over `ceiling`, then each custom role, which must have a valid name, lie
+/// within `ceiling`, and name no role defined before it.
+///
+/// # Errors
+///
+/// [`RoleError::InvalidCeilingCategory`], [`RoleError::InvalidRoleName`],
+/// [`RoleError::CapabilityOutsideCeiling`] or
+/// [`RoleError::DuplicateRoleName`].
 pub(crate) fn genesis_role_definitions(
     ceiling: &CapabilityCeiling,
     custom_roles: Vec<RoleDefinition>,
@@ -2174,12 +2170,17 @@ pub(crate) fn genesis_role_definitions(
         validate_role_name(&role.name)?;
         validate_role_definition(role, ceiling)?;
     }
-    Ok(builtin_roles(ceiling)
+    let mut definitions = HashMap::new();
+    for role in builtin_roles(ceiling)
         .into_iter()
         .chain(builtin_broadcast_roles(ceiling))
         .chain(custom_roles)
-        .map(|role| (role.name.clone(), role))
-        .collect())
+    {
+        if let Some(earlier) = definitions.insert(role.name.clone(), role) {
+            return Err(RoleError::DuplicateRoleName(earlier.name));
+        }
+    }
+    Ok(definitions)
 }
 
 impl ContextRoleState {
@@ -3204,14 +3205,6 @@ impl ContextRoleClassCParts<'_> {
         )
     }
 
-    /// Drops every suspension of `member_did` that neither its role nor its
-    /// place in the signer set gives any longer; see
-    /// [`prune_member_suspensions`].
-    fn prune_suspensions_to_grants(&mut self, member_did: &str) {
-        let granted = self.held().granted_set(member_did);
-        prune_member_suspensions(self.suspended_capabilities, member_did, &granted);
-    }
-
     /// Mint and apply a system-level role assignment (ADR-049 §9). Bypasses the
     /// `RoleAssign` check, for the governance consequence engine and the
     /// membership paths.
@@ -3221,8 +3214,8 @@ impl ContextRoleClassCParts<'_> {
     /// is minted only for each capability the ceiling contains
     /// (`07-trust-validation-and-capabilities.md` §7.2.1, §7.3.1.1 step 2). The
     /// member's place in the signer set is kept (ADR-031 §6 amendment), and
-    /// suspensions that neither the new role nor the signer set gives are
-    /// dropped.
+    /// every suspension and block of the member stays
+    /// (`07-trust-validation-and-capabilities.md` §7.2.2).
     ///
     /// # Errors
     ///
@@ -3246,8 +3239,8 @@ impl ContextRoleClassCParts<'_> {
     }
 
     /// Assigns `role` to `member_did`, a member, minting a token for each of
-    /// its capabilities the ceiling in effect contains, then drops the
-    /// suspensions nothing gives any longer. It cannot fail.
+    /// its capabilities the ceiling in effect contains. It writes only the
+    /// assignment, so every suspension and block stays. It cannot fail.
     fn apply_assignment(
         &mut self,
         member_did: &str,
@@ -3270,7 +3263,6 @@ impl ContextRoleClassCParts<'_> {
                 tokens: tokens.clone(),
             },
         );
-        self.prune_suspensions_to_grants(member_did);
         tokens
     }
 }
@@ -4386,13 +4378,14 @@ mod tests {
     }
 
     #[test]
-    fn assign_role_prunes_suspensions_outside_new_role_grants() {
-        // Reassigning from a role that granted GovernanceVote to a
-        // role that does NOT grant it must prune the now-meaningless
-        // suspended-capability entry.
+    fn assign_role_keeps_suspensions() {
+        // A role assignment writes only the assignment
+        // (`07-trust-validation-and-capabilities.md` §7.2.2): a suspension
+        // of a capability the new role does not grant stays, so a later
+        // assignment back to a role that grants it does not lift it.
         let ceiling = test_ceiling();
         let mut state = ContextRoleState::new(
-            "ctx-b5-prune",
+            "ctx-b5-keep",
             "did:dht:creator",
             ceiling,
             vec![],
@@ -4434,12 +4427,27 @@ mod tests {
         )
         .unwrap();
 
-        // The GovernanceVote suspension is meaningless now — observer
-        // doesn't grant GovernanceVote. The prune should have dropped
-        // the empty set entirely.
         assert!(
-            !state.suspended_capabilities.contains_key("did:dht:alice"),
-            "stale suspension set must be dropped when new role grants none of the suspended capabilities"
+            state
+                .suspended_capabilities
+                .get("did:dht:alice")
+                .is_some_and(|s| s.contains(&Capability::GovernanceVote)),
+            "a role assignment must keep a suspension the new role does not grant"
+        );
+
+        // Back to member, which grants GovernanceVote: the suspension still
+        // denies it.
+        assign_role(
+            &mut state,
+            "did:dht:alice",
+            "member",
+            "did:dht:creator",
+            &scp_clock::SystemClock,
+        )
+        .unwrap();
+        assert!(
+            !state.member_has_capability("did:dht:alice", &Capability::GovernanceVote),
+            "two role changes must not lift a suspension"
         );
     }
 
@@ -4500,10 +4508,9 @@ mod tests {
     }
 
     #[test]
-    fn assign_role_prunes_mixed_suspensions() {
-        // When only some suspensions are outside the new role's
-        // grants, only those specific entries are dropped — the
-        // rest persist.
+    fn assign_role_keeps_mixed_suspensions() {
+        // A suspension the new role does not grant and one it still grants
+        // both stay (`07-trust-validation-and-capabilities.md` §7.2.2).
         let ceiling = test_ceiling();
         let mut state = ContextRoleState::new(
             "ctx-b5-mixed",
@@ -4543,13 +4550,11 @@ mod tests {
         )
         .unwrap();
 
-        // GovernanceVote suspension → dropped (observer does not grant it).
-        // MessagesRead suspension → retained (observer grants MessagesRead).
         let suspended = state
             .suspended_capabilities
             .get("did:dht:alice")
-            .expect("suspension entry must still exist because MessagesRead is retained");
-        assert!(!suspended.contains(&Capability::GovernanceVote));
+            .expect("both suspensions must stay after the role change");
+        assert!(suspended.contains(&Capability::GovernanceVote));
         assert!(suspended.contains(&Capability::MessagesRead));
     }
 

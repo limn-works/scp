@@ -1646,8 +1646,8 @@ pub struct ClassCSplit<'a> {
     pub governance: GovernanceClassCMut<'a>,
     /// Field-granular role view (ADR-049 §9). NOT a whole `&mut ContextRoleState`:
     /// [`RoleStateClassCMut`] exposes `&mut` only for the Class-C structural fields
-    /// (role definitions / assignments / members), a SHRINK-only suspension prune, a
-    /// `system_assign_role` REPLACEMENT, and SHARED `&` reads of the granted
+    /// (role definitions / assignments / members), a `system_assign_role`
+    /// REPLACEMENT that leaves every suspension in place, and SHARED `&` reads of the granted
     /// capabilities and the downward-auth `ceiling` / `suspended_capabilities`. It
     /// exposes NO GROW ACCESSOR (`suspend_capabilities` / `suspend_all`). So a
     /// best-effort caller holding a `ClassCSplit` structurally CANNOT perform a
@@ -1716,8 +1716,8 @@ impl<'a> ClassCSplit<'a> {
     ///   matching [`ClassCMut::split_class_c`]'s `&*self.membership` narrowing.
     /// - `role_state` is wrapped in the field-granular [`RoleStateClassCMut`] (NOT
     ///   a whole `&mut ContextRoleState`, BLACK-CS-03): it exposes `ceiling`
-    ///   READ-ONLY, the suspension map through a shared read + the SHRINK-only
-    ///   prune, structural `&mut`, and a `system_assign_role` — but NO downward-auth
+    ///   READ-ONLY, the suspension map through a shared read, structural
+    ///   `&mut`, and a `system_assign_role` — but NO downward-auth
     ///   GROW ACCESSOR (`suspend_capabilities` / `suspend_all`). So a caller holding
     ///   THIS general split CANNOT perform a downward-auth GROW through its role view
     ///   — the method does not exist on `RoleStateClassCMut`. (The GROW direction is
@@ -2051,7 +2051,7 @@ impl<'a> ClassCMut<'a> {
     /// RESTRICTED Class-C view over the dual-use [`ContextRoleState`]: a
     /// [`RoleStateClassCMut`] that exposes `&mut` ONLY for the structural /
     /// Class-C fields (role definitions, assignments, the member set, derived
-    /// capabilities), the SHRINK-only suspension prune, and a `system_assign_role`
+    /// capabilities), and a `system_assign_role`
     /// that mints over those fields — plus shared `&` READS for the
     /// downward-authorization Class-S fields (`ceiling`, `suspended_capabilities`).
     /// There is deliberately NO whole-`&mut` `role_state_mut` accessor and NO GROW
