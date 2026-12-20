@@ -16,7 +16,7 @@
 //! also needs the key `Current` at that context's latest adopted state for
 //! the subscriber, is RCTX-023's.
 
-use scp_crypto::p256::{P256Error, SIGNATURE_LEN, verify_prehash_strict};
+use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
@@ -26,7 +26,7 @@ use super::{
     SubmissionKind, SubmitAd, SubmitAdFields, read_var,
 };
 use crate::bytes::{Reader, put_var};
-use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
+use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at, current_active};
 
 /// The domain separator of `subscriber_digest`.
 pub const SUBSCRIBER_SUBMIT_TAG: &[u8; 25] = b"SCP-SUBSCRIBER-SUBMIT-V1:";
@@ -192,8 +192,10 @@ impl SubscriberEnvelope {
 pub struct SubscriberEnvelopeFields<'a> {
     /// The context the submission is sent to.
     pub genesis: &'a HeldGenesis,
-    /// The subscriber's identifier.
-    pub sender: Identifier,
+    /// The subscriber's latest adopted key state: the submission names its
+    /// identifier as `sender` and its head as `key_state_head`, and the
+    /// head's `#active` key signs.
+    pub key_state: &'a ResolvedState,
     /// The subscriber's sequence number for this submission.
     pub sender_seq: u64,
     /// The position of the last chain entry the subscriber verified.
@@ -202,9 +204,6 @@ pub struct SubscriberEnvelopeFields<'a> {
     pub head_entry_digest: [u8; 32],
     /// The submission's `side`.
     pub side: Vec<u8>,
-    /// The preimage digest of the subscriber's key-event log event whose
-    /// `#active` key signs.
-    pub key_state_head: [u8; 32],
     /// The submitted content.
     pub payload: Vec<u8>,
 }
@@ -214,8 +213,8 @@ pub struct SubscriberEnvelopeFields<'a> {
 ///
 /// The subscriber signs [`Self::digest`] and hands the signature to
 /// [`Self::signed`], which returns the submission only when the signature
-/// verifies as a receiver's [`Submission::check`] verifies it. It is
-/// neither `Clone` nor `Copy`.
+/// verifies under the `#active` key [`Self::new`] read at the key state's
+/// head. It is neither `Clone` nor `Copy`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct UnsignedSubscriberEnvelope {
     genesis: HeldGenesis,
@@ -225,19 +224,25 @@ pub struct UnsignedSubscriberEnvelope {
     ad: SubmitAd,
     key_state_head: [u8; 32],
     payload: Vec<u8>,
+    key: P256PublicKey,
 }
 
 impl UnsignedSubscriberEnvelope {
     /// An unsigned kind-0x02 subscriber submission from `fields`, its `ad`
-    /// naming SHA-256(`side`).
+    /// naming SHA-256(`side`), its `sender` the key state's identifier and
+    /// its `key_state_head` the key state's head.
     ///
     /// # Errors
     ///
-    /// An `ad` kind error from [`AdKind::try_from`], which kind 0x02 does
-    /// not raise.
+    /// [`SubmissionError::SubscriberSignature`] with
+    /// [`AnchoredKeyError::ActiveKey`] when the key state's head lists no
+    /// single `#active` key on P-256.
     pub fn new(fields: SubscriberEnvelopeFields<'_>) -> Result<Self, SubmissionError> {
+        let sender = *fields.key_state.identifier();
+        let key =
+            current_active(fields.key_state, &sender).map_err(SubscriberSignatureError::from)?;
         let ad = SubmitAd::new(SubmitAdFields {
-            kind: AdKind::try_from(SubmissionKind::ApplicationMessage)?,
+            kind: AdKind::APPLICATION_MESSAGE,
             head_position: fields.head_position,
             head_entry_digest: fields.head_entry_digest,
             sender_seq: fields.sender_seq,
@@ -245,12 +250,13 @@ impl UnsignedSubscriberEnvelope {
         });
         Ok(Self {
             genesis: *fields.genesis,
-            sender: fields.sender,
+            sender,
             sender_seq: fields.sender_seq,
             side: fields.side,
             ad,
-            key_state_head: fields.key_state_head,
+            key_state_head: fields.key_state.head_digest(),
             payload: fields.payload,
+            key,
         })
     }
 
@@ -267,27 +273,25 @@ impl UnsignedSubscriberEnvelope {
         )
     }
 
-    /// The subscriber submission carrying `signature`, after the subscriber
-    /// checks of [`Submission::check`] pass on it: the same header
-    /// comparison and the same log-anchored signature verification under
-    /// `key_state`, the subscriber's resolved key state, with `first_seen`
-    /// as the receiver's [`SenderRole::Subscriber`](super::SenderRole)
-    /// states it.
+    /// The subscriber submission carrying `signature`, when its encoding
+    /// is no longer than `MAX_ITEM_BYTES` and `signature` verifies over
+    /// [`Self::digest`] in low-S form under the `#active` key at the key
+    /// state's head.
+    ///
+    /// That key is `Current` at the head, which is `key_state_head`, so the
+    /// returned submission passes [`Submission::check`] with the subscriber
+    /// role and [`FirstSeen::Unrecorded`] against that key state.
     ///
     /// # Errors
     ///
     /// [`SubmissionError::FieldTooLong`] when `payload` is longer than a
-    /// `BE32` length holds, and every error of the subscriber check:
-    /// [`SubmissionError::SubscriberSignature`] when the signature does not
-    /// verify, the key is not the `#active` key at `key_state_head` of
-    /// `key_state`, `key_state` is another identity's, or the key is
-    /// `Compromised` and `first_seen` is [`FirstSeen::Unrecorded`].
-    pub fn signed(
-        self,
-        signature: [u8; SIGNATURE_LEN],
-        key_state: &ResolvedState,
-        first_seen: FirstSeen,
-    ) -> Result<Submission, SubmissionError> {
+    /// `BE32` length holds; [`SubmissionError::TooLong`] when the
+    /// submission is longer than `MAX_ITEM_BYTES`; and
+    /// [`SubmissionError::SubscriberSignature`] with
+    /// [`SubscriberSignatureError::Signature`] when the signature does not
+    /// verify.
+    pub fn signed(self, signature: [u8; SIGNATURE_LEN]) -> Result<Submission, SubmissionError> {
+        let digest = self.digest();
         let envelope = SubscriberEnvelope {
             ad: self.ad,
             key_state_head: self.key_state_head,
@@ -303,7 +307,9 @@ impl UnsignedSubscriberEnvelope {
             side: self.side,
             mls: envelope.encode()?,
         };
-        submission.verify_subscriber(&self.genesis, key_state, first_seen)?;
+        submission.encode()?;
+        verify_prehash_strict(&self.key, &digest, &signature)
+            .map_err(SubscriberSignatureError::from)?;
         Ok(submission)
     }
 }
