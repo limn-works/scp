@@ -38,7 +38,8 @@ use crate::context::actor::signer::custody_timed_out;
 pub type WrappingCustodyFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 mod sealed {
-    /// Seals [`super::WrappingCustody`]: only this module implements it.
+    /// Seals [`super::KeyAgreementCustody`] and its subtrait
+    /// [`super::WrappingCustody`]: only this module implements them.
     pub trait Sealed {}
 }
 

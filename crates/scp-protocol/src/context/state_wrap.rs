@@ -22,7 +22,7 @@
 use zeroize::Zeroizing;
 
 use crate::crypto::hpke::HpkeError;
-use crate::crypto::hpke::p256::auth::{self, AuthDh};
+use crate::crypto::hpke::p256::auth::{self, AuthDh, AuthParties};
 use crate::crypto::hpke::p256::{P256Point, ValidatedEnc};
 
 /// The `info` prefix of a storage key wrap (`09-security-model.md` §9.18.3).
@@ -80,6 +80,14 @@ fn wrap_info(genesis_hash: &[u8; 32], state_key_seq: u64) -> [u8; 66] {
     info
 }
 
+/// `host_wrap_key` as both sender and recipient.
+const fn self_parties(host_wrap_key: &P256Point) -> AuthParties<'_> {
+    AuthParties {
+        sender: host_wrap_key,
+        recipient: host_wrap_key,
+    }
+}
+
 /// Seals `storage_key` to `host_wrap_key` in Auth mode, with `host_wrap_key`
 /// as both sender and recipient.
 ///
@@ -105,8 +113,7 @@ pub fn seal_wrap(
     let info = wrap_info(genesis_hash, state_key_seq);
     let (enc, ct) = auth::seal_with_external_dh(
         dh_self,
-        host_wrap_key,
-        host_wrap_key,
+        self_parties(host_wrap_key),
         &info,
         b"",
         storage_key,
@@ -141,7 +148,7 @@ pub fn open_wrap(
     let info = wrap_info(genesis_hash, state_key_seq);
     let enc = ValidatedEnc::from(wrap.enc);
     let pt =
-        auth::open_with_external_dh(dh, host_wrap_key, host_wrap_key, &enc, &info, b"", &wrap.ct)
+        auth::open_with_external_dh(dh, self_parties(host_wrap_key), &enc, &info, b"", &wrap.ct)
             .map_err(|_| StateWrapError::OpenFailed { state_key_seq })?;
     let mut key = Zeroizing::new([0u8; STORAGE_KEY_LEN]);
     if pt.len() != STORAGE_KEY_LEN {
@@ -241,8 +248,10 @@ mod tests {
         let (forger_secret, forger_public) = software_key()?;
         let (enc, ct) = auth::seal_with_external_dh(
             &dh(&forger_secret, &pk),
-            &forger_public,
-            &pk,
+            AuthParties {
+                sender: &forger_public,
+                recipient: &pk,
+            },
             &wrap_info(&GENESIS, 0),
             b"",
             &STORAGE_KEY,
@@ -259,8 +268,10 @@ mod tests {
                 ephemeral: &dh_ephemeral,
                 sender: &dh_forger,
             },
-            &pk,
-            &forger_public,
+            AuthParties {
+                sender: &forger_public,
+                recipient: &pk,
+            },
             &ValidatedEnc::from(forged.enc),
             &wrap_info(&GENESIS, 0),
             b"",

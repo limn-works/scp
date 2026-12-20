@@ -8,8 +8,10 @@
 
 use std::sync::Arc;
 
+use scp_crypto::CustodyFailureKind;
 use scp_platform::traits::{KeyCustody, KeyHandle, KeyType};
-use scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody;
+use scp_protocol::context::ContextError;
+use scp_runtime_types::crypto::dh_counting_custody::{DhCountingCustody, PublicKeyFault};
 
 use super::*;
 use crate::crypto::wrapping::ErasedCustody;
@@ -31,88 +33,170 @@ fn key_of(byte: u8) -> StorageKey {
     StorageKey::from_bytes(Zeroizing::new([byte; 32]))
 }
 
+/// A config for a store file in `dir`.
+fn config_in(dir: &tempfile::TempDir) -> ContextStoreConfig {
+    ContextStoreConfig {
+        path: dir.path().join("context.db"),
+        genesis_hash: GENESIS,
+    }
+}
+
+/// Whether `error` is a custody timeout (`SCP-CRYPTO-4062`).
+fn is_custody_timeout(error: &ContextStoreError) -> bool {
+    matches!(
+        error,
+        ContextStoreError::Custody(ContextError::Custody(failure))
+            if failure.kind == CustodyFailureKind::TimedOut
+    )
+}
+
 /// A wrap sealed through custody opens through custody to the same key.
-/// Sealing costs one DH (the self-DH) plus the two of its self-check; an
-/// open costs two.
+/// Sealing costs one DH (the self-DH) plus the two of the open that checks
+/// it; an open costs two.
 #[tokio::test]
 async fn state_wrap_round_trips_through_custody_dh() -> TestResult {
     let custody = Arc::new(DhCountingCustody::new());
-    let (handle, public) = host_key(&custody).await?;
+    let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
 
-    let wrap = wrap_storage_key(&erased, &handle, &public, &GENESIS, 3, &key_of(0x5a)).await?;
+    let wrap = host.wrap(&GENESIS, 3, &key_of(0x5a)).await?;
     assert_eq!(custody.dh_calls(), 3);
-    let opened = open_storage_key(&erased, &handle, &public, &GENESIS, 3, &wrap).await?;
+    let opened = host.open(&GENESIS, 3, &wrap).await?;
     assert_eq!(opened.as_bytes(), &[0x5a; 32]);
     assert_eq!(custody.dh_calls(), 5);
 
     // The wrap binds its state_key_seq and genesis hash.
     assert!(matches!(
-        open_storage_key(&erased, &handle, &public, &GENESIS, 4, &wrap).await,
-        Err(StorageKeyError::Wrap(StateWrapError::OpenFailed {
-            state_key_seq: 4
-        }))
+        host.open(&GENESIS, 4, &wrap).await,
+        Err(ContextStoreError::WrapOpenFailed { state_key_seq: 4 })
     ));
     assert!(matches!(
-        open_storage_key(&erased, &handle, &public, &[0x48; 32], 3, &wrap).await,
-        Err(StorageKeyError::Wrap(StateWrapError::OpenFailed {
-            state_key_seq: 3
-        }))
+        host.open(&[0x48; 32], 3, &wrap).await,
+        Err(ContextStoreError::WrapOpenFailed { state_key_seq: 3 })
     ));
     Ok(())
 }
 
-/// A handle whose public key is not the target is refused before any DH.
+/// `HostWrapping::new` takes its host wrapping key from custody for its
+/// handle, and refuses a custody that refuses or reports an invalid point.
 #[tokio::test]
-async fn wrap_refuses_handle_not_target() -> TestResult {
+async fn host_wrapping_reads_its_key_from_custody() -> TestResult {
     let custody = Arc::new(DhCountingCustody::new());
-    let (handle, _) = host_key(&custody).await?;
-    let (_, other_public) = host_key(&custody).await?;
+    let (handle_a, public_a) = host_key(&custody).await?;
+    let (handle_b, public_b) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
 
-    let result = wrap_storage_key(&erased, &handle, &other_public, &GENESIS, 0, &key_of(1)).await;
-    assert!(matches!(result, Err(StorageKeyError::HandleNotTarget)));
+    let host_a = HostWrapping::new(&erased, &handle_a).await?;
+    let host_b = HostWrapping::new(&erased, &handle_b).await?;
+    assert_eq!(host_a.host_wrap_key(), &public_a);
+    assert_eq!(host_b.host_wrap_key(), &public_b);
+
+    custody.set_public_key_fault(Some(PublicKeyFault::Bytes(vec![0x04; 65])));
+    assert!(matches!(
+        HostWrapping::new(&erased, &handle_a).await,
+        Err(ContextStoreError::InvalidCustodyKey)
+    ));
+    custody.set_public_key_fault(Some(PublicKeyFault::Refuse("refused".into())));
+    assert!(matches!(
+        HostWrapping::new(&erased, &handle_a).await,
+        Err(ContextStoreError::Custody(ContextError::Custody(_)))
+    ));
     assert_eq!(custody.dh_calls(), 0);
     Ok(())
 }
 
-/// When custody's self-DH is wrong, the sealed wrap does not open, and
-/// `wrap_storage_key` refuses instead of returning it.
+/// When custody's self-DH is wrong, the sealed wrap does not open, and the
+/// store refuses instead of keeping it: no store file holds a wrap.
 #[tokio::test]
 async fn wrap_is_opened_before_it_is_returned() -> TestResult {
+    let dir = tempfile::tempdir()?;
     let custody = Arc::new(DhCountingCustody::new());
-    let (handle, public) = host_key(&custody).await?;
+    let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
 
     custody.corrupt_next_dh();
-    let result = wrap_storage_key(&erased, &handle, &public, &GENESIS, 0, &key_of(2)).await;
+    let result = create_context_store(&host, config_in(&dir)).await;
     assert!(
         matches!(
             result,
-            Err(StorageKeyError::Wrap(StateWrapError::OpenFailed {
-                state_key_seq: 0
-            }))
+            Err(ContextStoreError::WrapOpenFailed { state_key_seq: 0 })
         ),
         "{result:?}"
     );
-    // Positive control: the same call with a correct DH returns a wrap.
-    wrap_storage_key(&erased, &handle, &public, &GENESIS, 0, &key_of(2)).await?;
+    assert!(!dir.path().join("context.db").exists());
+    // Positive control: the same call with a correct DH creates the store.
+    create_context_store(&host, config_in(&dir)).await?;
     Ok(())
 }
 
-/// A custody that refuses `dh_agree` (here, a handle it does not hold)
-/// surfaces as a custody error, not as a wrap.
+/// A custody that refuses `dh_agree` (here, a handle it no longer holds)
+/// surfaces as a custody error, not as a store.
 #[tokio::test]
 async fn open_refuses_handle_custody_does_not_hold() -> TestResult {
+    let dir = tempfile::tempdir()?;
     let custody = Arc::new(DhCountingCustody::new());
-    let (handle, public) = host_key(&custody).await?;
+    let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let wrap = wrap_storage_key(&erased, &handle, &public, &GENESIS, 0, &key_of(3)).await?;
+    let host = HostWrapping::new(&erased, &handle).await?;
+    drop(create_context_store(&host, config_in(&dir)).await?);
     custody.destroy_key(&handle).await?;
     assert!(matches!(
-        open_storage_key(&erased, &handle, &public, &GENESIS, 0, &wrap).await,
-        Err(StorageKeyError::Custody(_))
+        open_context_store(&host, config_in(&dir)).await,
+        Err(ContextStoreError::Custody(ContextError::Custody(_)))
     ));
+    Ok(())
+}
+
+/// A custody that never answers is one typed timeout on create, open and
+/// rotate, and none of them changes the store file.
+#[tokio::test(start_paused = true)]
+async fn custody_timeout_is_one_typed_error() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+
+    custody.set_dh_hang(true);
+    let created = create_context_store(&host, config_in(&dir)).await;
+    assert!(
+        created.as_ref().is_err_and(is_custody_timeout),
+        "{created:?}"
+    );
+    assert!(!dir.path().join("context.db").exists());
+
+    custody.set_dh_hang(false);
+    let mut store = create_context_store(&host, config_in(&dir)).await?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+
+    custody.set_dh_hang(true);
+    let rotated = rotate_context_store(&mut store, &host).await;
+    assert!(
+        rotated.as_ref().is_err_and(is_custody_timeout),
+        "{rotated:?}"
+    );
+    assert_eq!(store.state_key_seq(), 0);
+    drop(store);
+
+    let opened = open_context_store(&host, config_in(&dir)).await;
+    assert!(opened.as_ref().is_err_and(is_custody_timeout), "{opened:?}");
+
+    custody.set_public_key_fault(Some(PublicKeyFault::Hang));
+    let host_err = HostWrapping::new(&erased, &handle).await;
+    assert!(
+        host_err.as_ref().is_err_and(is_custody_timeout),
+        "{host_err:?}"
+    );
+
+    custody.set_dh_hang(false);
+    let store = open_context_store(&host, config_in(&dir)).await?;
+    assert_eq!(store.state_key_seq(), 0);
+    assert_eq!(
+        store.get(ObjectKind::Chain, "entry/0")?.map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
     Ok(())
 }
 
@@ -122,36 +206,24 @@ async fn open_refuses_handle_custody_does_not_hold() -> TestResult {
 #[tokio::test]
 async fn store_created_rotated_and_reopened_through_custody() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("context.db");
     let custody = Arc::new(DhCountingCustody::new());
-    let (handle_a, public_a) = host_key(&custody).await?;
-    let (handle_b, public_b) = host_key(&custody).await?;
+    let (handle_a, _) = host_key(&custody).await?;
+    let (handle_b, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host_a = HostWrapping {
-        custody: &erased,
-        handle: &handle_a,
-        host_wrap_key: &public_a,
-    };
-    let host_b = HostWrapping {
-        custody: &erased,
-        handle: &handle_b,
-        host_wrap_key: &public_b,
-    };
+    let host_a = HostWrapping::new(&erased, &handle_a).await?;
+    let host_b = HostWrapping::new(&erased, &handle_b).await?;
 
-    let mut store = create_context_store(host_a, &path, GENESIS).await?;
+    let mut store = create_context_store(&host_a, config_in(&dir)).await?;
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
-    let fresh = rotate_context_store(&mut store, host_b).await?;
+    let fresh = rotate_context_store(&mut store, &host_b).await?;
     assert_eq!(fresh.state_key_seq(), 1);
     drop(store);
 
     assert!(matches!(
-        open_context_store(host_a, &path, GENESIS).await,
-        Err(StorageKeyError::Store(ContextStoreError::WrapOpenFailed {
-            state_key_seq: 1,
-            ..
-        }))
+        open_context_store(&host_a, config_in(&dir)).await,
+        Err(ContextStoreError::WrapOpenFailed { state_key_seq: 1 })
     ));
-    let store = open_context_store(host_b, &path, GENESIS).await?;
+    let store = open_context_store(&host_b, config_in(&dir)).await?;
     assert_eq!(store.state_key_seq(), 1);
     assert_eq!(
         store.get(ObjectKind::Chain, "entry/0")?.map(|v| v.to_vec()),
@@ -160,18 +232,26 @@ async fn store_created_rotated_and_reopened_through_custody() -> TestResult {
     Ok(())
 }
 
-/// Two rotations draw two different storage keys: the wraps differ, and the
-/// first rotation's wrap does not open as the second's.
+/// A second store and a rotation each draw a new storage key: the keys the
+/// stores hold differ, and no key repeats across a rotation.
 #[tokio::test]
-async fn each_rotation_draws_a_new_key() -> TestResult {
+async fn rotation_and_second_store_draw_new_keys() -> TestResult {
+    let dir_a = tempfile::tempdir()?;
+    let dir_b = tempfile::tempdir()?;
     let custody = Arc::new(DhCountingCustody::new());
-    let (handle, public) = host_key(&custody).await?;
+    let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let first = new_storage_key();
-    let second = new_storage_key();
-    assert_ne!(first.as_bytes(), second.as_bytes());
-    let wrap = wrap_storage_key(&erased, &handle, &public, &GENESIS, 1, &first).await?;
-    let opened = open_storage_key(&erased, &handle, &public, &GENESIS, 1, &wrap).await?;
-    assert_eq!(opened.as_bytes(), first.as_bytes());
+    let host = HostWrapping::new(&erased, &handle).await?;
+
+    let mut store_a = create_context_store(&host, config_in(&dir_a)).await?;
+    let store_b = create_context_store(&host, config_in(&dir_b)).await?;
+    let first = store_a.storage_key_bytes_for_test();
+    assert_ne!(first, store_b.storage_key_bytes_for_test());
+    rotate_context_store(&mut store_a, &host).await?;
+    let second = store_a.storage_key_bytes_for_test();
+    assert_ne!(first, second);
+    rotate_context_store(&mut store_a, &host).await?;
+    assert_ne!(second, store_a.storage_key_bytes_for_test());
+    assert_ne!(first, store_a.storage_key_bytes_for_test());
     Ok(())
 }
