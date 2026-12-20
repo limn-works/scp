@@ -108,7 +108,9 @@
 #      --document-private-items`, which the `rust-doc` job runs and which reports the
 #      broken intra-doc links `cargo check` never reports; `cargo deny`, which the
 #      `rust-deny` job runs over `deny.toml` and the lockfile; and the `docker build` of
-#      `Dockerfile`, which the `docker-image` job runs. Each compiles a crate graph into
+#      `Dockerfile`, which the `docker-image` job runs; and `scripts/check-wheel-loads.py`
+#      over each Python wheel maturin builds, which the `native-c-manylinux-aarch64` job
+#      runs inside the manylinux_2_28 image. Each compiles a crate graph into
 #      a target directory this script's `cargo check` never writes, so each costs a cold
 #      build on first use, and the step criterion above admits a step a fix agent's edit
 #      falsifies in seconds.
@@ -131,6 +133,7 @@
 #      `scripts/tests/examples-compile/run-tests.sh` in `rust-clippy`;
 #      `scripts/tests/deleted-primitives/run-tests.sh` in `deleted-primitives`;
 #      `scripts/tests/standalone-crates/run-tests.sh` in `standalone-crates`;
+#      `scripts/tests/deny-bans/run-tests.sh` in `rust-deny`;
 #      `scripts/tests/ci-gate/run-tests.sh` in `ci-workflow-selftest-docs` and
 #      `ci-workflow-selftest`; and `scripts/tests/signing-guard/run-tests.sh` in
 #      `ci-workflow-selftest`. The
@@ -1030,6 +1033,12 @@ GATES_NOT_RUN=(
     # it compiles, which the criterion above GATES excludes. The standalone-crates job of
     # .github/workflows/ci.yml runs it with its fixture suite.
     scripts/check-standalone-crates.sh
+    # Loads the native extension of each Python wheel it is given, so it needs a wheel
+    # that maturin built, which compiles and which the criterion above GATES excludes.
+    # The native-c-manylinux-aarch64 job of .github/workflows/ci.yml and the
+    # python-wheels-linux job of .github/workflows/build-matrix.yml run it inside the
+    # manylinux_2_28 image on each wheel they build.
+    scripts/check-wheel-loads.py
 )
 
 # Every GATES_NOT_RUN entry but `scripts/check-resolved-rustc.sh`, which the toolchain
