@@ -823,7 +823,7 @@ fn mac(fixture: &mut Fixture) {
 }
 
 rejection_cases! {
-    // AC15: keys and types.
+    // SCP-383 criterion 4: keys and types.
     extra_top_level_key_malformed: ObjectEncoding => MalformedToken,
         |f| f.object_hook = Some(extra_top_level_key);
     tagged_receipt_malformed: ObjectEncoding => MalformedToken,
@@ -832,7 +832,7 @@ rejection_cases! {
         |f| f.object_hook = Some(x5c_one_element);
     tagged_x5c_element_malformed: ObjectEncoding => MalformedToken,
         |f| f.object_hook = Some(tagged_x5c_element);
-    // AC16: canonical encoding.
+    // SCP-383 criterion 5: canonical encoding.
     indefinite_length_auth_data_malformed: ObjectEncoding => MalformedToken,
         |f| f.object_hook = Some(indefinite_auth_data);
     auth_data_twice_valid_first_malformed: ObjectEncoding => MalformedToken,
@@ -857,14 +857,14 @@ rejection_cases! {
         |f| f.object_hook = Some(packed_fmt);
     x5c_with_three_elements_malformed: ObjectEncoding => MalformedToken,
         |f| f.object_hook = Some(x5c_three_elements);
-    // AC17: offsets.
+    // SCP-383 criterion 6: offsets.
     auth_data_54_bytes_truncated: AuthData => AuthDataTruncated,
         |f| f.auth_data_hook = Some(truncate_to_54);
     credential_id_length_31_invalid: AuthData => CredentialIdLengthInvalid,
         |f| f.credential_id_length = Some(31);
     auth_data_ends_inside_credential_id_truncated: AuthData => AuthDataTruncated,
         |f| f.auth_data_hook = Some(truncate_inside_credential_id);
-    // AC18: COSE key and extensions.
+    // SCP-384 criterion 1: COSE key and extensions.
     truncated_cose_key_malformed: AuthData => MalformedToken,
         |f| {
             f.extensions = None;
@@ -905,14 +905,14 @@ rejection_cases! {
             extensions.push(0x00);
             f.extensions = Some(extensions);
         };
-    // AC19: the chain. `every_chain_rule_refuses_its_own_input` runs one
-    // case per rule of check 3 through `rejection_case`.
+    // SCP-384 criterion 2: the chain. `every_chain_rule_refuses_its_own_input`
+    // runs one case per rule of check 3 through `rejection_case`.
     chain_to_foreign_root_invalid: CertificateChain => CertificateChainInvalid,
         |f| f.anchor_seed = Some([0x09; 32]);
-    // AC21: maximum age.
+    // §9.3.1 App Attest check 4: maximum age.
     app_attest_expired: MaxAge => Expired,
         |f| f.now_secs = T0 + MAX_AGE_SECS + 1;
-    // AC22 and B2: the nonce.
+    // SCP-384 criterion 4 and B2: the nonce.
     missing_8_2_malformed_token: Nonce => MalformedToken,
         |f| f.nonce = Nonce::Absent;
     nonce_31_bytes_malformed_token: Nonce => MalformedToken,
@@ -933,19 +933,19 @@ rejection_cases! {
                 f.nonce = Nonce::ForDigest(digest);
             }
         };
-    // AC24 and B1: the key ID.
+    // SCP-384 criterion 6 and B1: the key ID.
     hybrid_chain_a_cred_id_b_key_id_mismatch: KeyId => KeyIdMismatch,
         |f| {
             if let Ok(key) = P256SecretKey::from_scalar_bytes(&[0x04; 32]) {
                 f.credential_id = CredentialId::Raw(Sha256::digest(key.public_key().to_uncompressed()).to_vec());
             }
         };
-    // AC25: the path.
+    // SCP-385 criterion 1: the path.
     watchos_without_8_6_platform_unreported: PlatformPath => PlatformUnreported,
         |f| f.platform = Some(platform_extension(b"watchos"));
     malformed_8_7_platform_unreported: PlatformPath => PlatformUnreported,
         |f| f.platform = Some(vec![0x04, 0x01, 0x00]);
-    // AC29 and B3: the aclBlob.
+    // SCP-385 criterion 4 and B3: the aclBlob.
     mac_missing_8_6: AclBlob => AclBlobMismatch,
         |f| {
             mac(f);
@@ -963,7 +963,7 @@ rejection_cases! {
         };
     leaf_with_8_6_takes_macos_path: AclBlob => AclBlobMismatch,
         |f| f.acl_blob = Some(vec![0x05, 0x00]);
-    // AC28: the App ID.
+    // §9.3.1 App Attest check 8: the App ID.
     rp_id_hash_unmatched: AppId => AppIdNotAccepted,
         |f| f.rp_id = "TEAMID1234.org.example.other".to_owned();
     empty_app_id_list: AppId => AppIdNotAccepted,
@@ -975,15 +975,15 @@ rejection_cases! {
             mac(f);
             f.policy = policy_for(ApplePlatform::Ios);
         };
-    // AC26.
+    // SCP-385 criterion 2.
     nonzero_counter: Counter => CounterNotZero,
         |f| f.counter = 1;
-    // AC27.
+    // SCP-385 criterion 3.
     develop_aaguid: Aaguid => DevelopmentEnvironment,
         |f| f.aaguid = AAGUID_DEVELOPMENT;
     other_aaguid_malformed: Aaguid => MalformedToken,
         |f| f.aaguid = *b"appattestother\0\0";
-    // AC30: the validation category.
+    // §9.3.1 App Attest check 11: the validation category.
     category_three_bytes_malformed: ValidationCategory => MalformedToken,
         |f| f.extensions = Some(extensions_with_category(&[4, 0, 0]));
     category_text_malformed: ValidationCategory => MalformedToken,
@@ -1022,7 +1022,7 @@ rejection_cases! {
             f.extensions = None;
             f.policy.require_validation_category = true;
         };
-    // AC31: the bundle version.
+    // §9.3.1 App Attest check 12: the bundle version.
     bundle_version_byte_string_malformed: BundleVersion => MalformedToken,
         |f| f.extensions = Some(bundle_and_category(cbor_bytes(b"1.0")));
     bundle_version_outside_list: BundleVersion => BundleVersionNotAccepted,
@@ -1180,7 +1180,7 @@ fn verified_carries_platform_entry_credential_and_minted_at() -> TestResult {
     Ok(())
 }
 
-// ── Platform path (AC25, AC29, B3) ──────────────────────────────────────────
+// ── Platform path (SCP-385 criteria 1 and 4, B3) ────────────────────────────
 
 fn path_of(mutate: fn(&mut Fixture)) -> BoxResult<Option<ApplePlatform>> {
     let mut fixture = Fixture::valid();
