@@ -254,7 +254,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/validate/replay.rs",
         "impl ReplayedState",
-        "b4f80586750c314d92a1d6c414c7122d18a93b01b06554afd9d77f0d175912be",
+        "2608f556763af1d3ab8b18383c56358922ccecd714252a85529355c89d74147c",
         "the defining impl; its accessors return state a `ValidatedChain` derived and take none in",
     ),
     allow(

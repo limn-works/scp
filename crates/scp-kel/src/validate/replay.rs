@@ -104,8 +104,8 @@ impl ReplayedState {
     }
 
     /// The key state's one `Current` `#active` key. R3 accepts no snapshot
-    /// with none or with two (§9.7.4.2, "more than one key `Current` in any
-    /// operational role"), so every replayed state has exactly one.
+    /// with none or with two (§9.7.4.2, "more than one key `Current` in the
+    /// `Active` role"), so every replayed state has exactly one.
     #[must_use]
     pub const fn active_key(&self) -> &[u8; 33] {
         &self.active_key

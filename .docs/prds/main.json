@@ -14636,7 +14636,10 @@
         "`KeyRole::Host` with `host_wrap_key` encodes as the 78-byte entry.",
         "Several host keys may be `Current` per identity.",
         "A host-role key verifies no `#active` signature, and an `#active` key attests no context leaf.",
-        "Rotation, retirement and compromise of a host key follow the device-key lifecycle."
+        "Rotation, retirement and compromise of a host key follow the device-key lifecycle.",
+        "An event that lists `Current` a `Host` entry not `Current` at its predecessor whose key an earlier event on the chain listed is discarded: a chain that drops host key H1, once as `Retired` and once as `Compromised`, and later lists H1 `Current` in the `Host` role again is discarded at that event, and so is a chain that lists an earlier `#active` key as a `Host` entry.",
+        "An event that lists `Current` a `Host` entry not `Current` at its predecessor whose `host_wrap_key` an earlier event on the chain listed is discarded: a chain that drops host key H1 with wrapping key W1 and later lists a new host key with W1 is discarded at that event.",
+        "A host key kept `Current` with its installed `host_wrap_key` across an event that changes nothing about it is accepted."
       ],
       "actionItems": [
         "Add `KeyRole::Host` and `host_wrap_key` to the key-event log entry and snapshot codecs.",

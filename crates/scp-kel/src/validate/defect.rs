@@ -215,7 +215,8 @@ pub enum ContentDefect {
         /// The key.
         key: [u8; 33],
     },
-    /// More than one key `Current` in an operational role.
+    /// More than one key `Current` in the `Active` role (§9.7.4.2 R3
+    /// indicators).
     #[error("more than one key is Current in the {role:?} role")]
     TwoCurrentInRole {
         /// The role.

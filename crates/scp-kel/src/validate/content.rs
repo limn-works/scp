@@ -571,12 +571,13 @@ fn check_snapshot(
         Position::Inception { .. } => inception_key_list(snapshot)?,
         Position::Next(chain) => successor_key_list(chain, preimage.kind, snapshot)?,
     };
-    // The service role resolves after the key list: the only drop that
-    // leaves no successor in its role is the `#active` key's, so run first
-    // this check would report every `Superseded` drop without a successor
-    // and `SupersededWithoutSuccessor` could never be found. The role is
-    // `#active` (checked above) and at most one key is `Current` in it
-    // (`TwoCurrentInRole`), so the key found is the one `#active` key.
+    // The service role resolves after the key list: a `#active` key dropped
+    // with no successor leaves the service role unresolved, so run first
+    // this check would report every `Superseded` `#active` drop without a
+    // successor as `ServiceRoleUnresolved`, and `SupersededWithoutSuccessor`
+    // could never be found for that role. The role is `#active` (checked
+    // above) and at most one key is `Current` in it (`TwoCurrentInRole`), so
+    // the key found is the one `#active` key.
     let active = snapshot
         .keys
         .iter()
