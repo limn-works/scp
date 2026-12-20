@@ -1,0 +1,197 @@
+# TEMPORARY: measures job sqlite-exit-windows cold and warm, and runs the TypeScript
+# exit test on Linux against main's NAPI addon. Deleted in the branch's last commit.
+name: tmp-exit-measure
+on:
+  push:
+    branches: [fix/2747-sqlcipher-exit-fence]
+permissions:
+  contents: read
+# The same workflow-level env as ci.yml.
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUSTUP_AUTO_INSTALL: "0"
+  PYO3_PYTHON: python3.12
+jobs:
+  # ci.yml's sqlite-exit-windows on an empty cache, saving the group under this
+  # branch's ref so the warm job below restores it.
+  windows-cold:
+    name: sqlite-exit-windows, cold
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: nasm
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: tmp-sqlite-exit-windows
+          save-if: true
+      - uses: ./.github/actions/cargo-fetch
+      - name: Test the executable exit fence
+        shell: pwsh
+        run: cargo test -p scp-sqlite-pools --profile ci-bridge --features rusqlite/bundled-sqlcipher-vendored-openssl --test exit_windows
+
+  # The same job restoring the group the cold job saved.
+  windows-warm:
+    name: sqlite-exit-windows, warm
+    needs: windows-cold
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: nasm
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: tmp-sqlite-exit-windows
+          save-if: false
+      - uses: ./.github/actions/cargo-fetch
+      - name: Test the executable exit fence
+        shell: pwsh
+        run: cargo test -p scp-sqlite-pools --profile ci-bridge --features rusqlite/bundled-sqlcipher-vendored-openssl --test exit_windows
+
+  # This branch's TypeScript exit test against main's tree and NAPI addon: whether
+  # the test fails on Linux without this branch's fence and export changes.
+  ts-linux-main-addon:
+    name: TypeScript exit test, main's addon (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: branch
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: main
+          path: main
+      - uses: ./branch/.github/actions/pinned-tool
+        with:
+          tool: bun
+      - name: Build main's addon and run the branch's test against it
+        working-directory: main
+        # main's rust-toolchain.toml names the channel; rustup installs it here.
+        env:
+          RUSTUP_AUTO_INSTALL: "1"
+        run: |
+          rustup show active-toolchain
+          cargo build -p scp-ffi-napi --profile ci-bridge --features scp-ffi-napi/testing
+          cd bindings/typescript
+          bun install --frozen-lockfile
+          PKG_DIR="node_modules/@limn-works/scp-ts-napi-linux-x64-gnu"
+          mkdir -p "$PKG_DIR"
+          cp ../../target/ci-bridge/libscp_ffi_napi.so "$PKG_DIR/index.node"
+          echo '{"name":"@limn-works/scp-ts-napi-linux-x64-gnu","version":"0.1.0","main":"index.node"}' > "$PKG_DIR/package.json"
+          cp ../../../branch/bindings/typescript/tests/exit-without-shutdown.test.ts tests/
+          bun test tests/exit-without-shutdown.test.ts
+
+  # ci.yml's macOS command for the exit-fence tests.
+  macos-pools:
+    name: scp-sqlite-pools tests (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/cargo-fetch
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+          fallback: none
+      - run: cargo nextest run --no-tests=fail -p scp-sqlite-pools
+
+  # The exit-fence tests on Linux x86_64, where libcrypto's exit handler and the
+  # image pin have their tests.
+  linux-pools:
+    name: scp-sqlite-pools tests (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/cargo-fetch
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+          fallback: none
+      - run: cargo nextest run --no-tests=fail -p scp-sqlite-pools
+
+  # ci.yml's native-c-manylinux-aarch64, run here to show its wheel-load step.
+  manylinux-wheel-load:
+    name: Native C / Python wheel (manylinux_2_28 aarch64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: maturin
+      - uses: ./.github/actions/rust-toolchain
+      - name: Fetch crates, then take cargo offline
+        id: cargo-fetch
+        uses: ./.github/actions/cargo-fetch
+      - name: Pull the manylinux image
+        env:
+          IMAGE: quay.io/pypa/manylinux_2_28_aarch64:2026.10.31-1@sha256:724b504247662e1cf122590957c857211ec2d16b113ec134f92c570a2d01250f
+        run: |
+          for attempt in 1 2 3 4; do
+            if docker pull "$IMAGE"; then exit 0; fi
+            echo "pulling $IMAGE failed (attempt $attempt of 4)"
+            [ "$attempt" = 4 ] || sleep $((attempt * 10))
+          done
+          echo "::error::$IMAGE: every pull attempt failed"
+          exit 1
+      - name: Build wheel
+        env:
+          IMAGE: quay.io/pypa/manylinux_2_28_aarch64:2026.10.31-1@sha256:724b504247662e1cf122590957c857211ec2d16b113ec134f92c570a2d01250f
+          CARGO_HOME_ON_RUNNER: ${{ steps.cargo-fetch.outputs.cargo-home }}
+          IN_CONTAINER: |
+            dnf install -y --setopt=gpgcheck=1 perl
+            export PATH="/opt/rust/bin:/opt/python/cp312-cp312/bin:$PATH"
+            maturin build --release --out dist --compatibility manylinux_2_28 -i python3.12
+        run: |
+          sysroot="$(rustc --print sysroot)"
+          maturin="$(command -v maturin)"
+          env | command grep -E '^(CARGO_|RUSTFLAGS=)' | command grep -v '^CARGO_HOME=' \
+            > "$RUNNER_TEMP/cargo.env"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/io" \
+            -w /io/bindings/python \
+            -v "$sysroot:/opt/rust:ro" \
+            -v "$maturin:/usr/local/bin/maturin:ro" \
+            -v "$CARGO_HOME_ON_RUNNER/registry:/root/.cargo/registry:ro" \
+            -v "$CARGO_HOME_ON_RUNNER/git:/root/.cargo/git:ro" \
+            --env-file "$RUNNER_TEMP/cargo.env" \
+            -e IN_CONTAINER \
+            "$IMAGE" \
+            bash -euo pipefail -c "$IN_CONTAINER"
+
+      # The wheel's extension loads on the oldest glibc its manylinux_2_28 tag claims:
+      # each wheel runs under its own interpreter inside the image it was built in, so
+      # an extension that needs a newer glibc symbol fails to load here.
+      - name: Load the wheel's extension in the manylinux image
+        env:
+          IMAGE: quay.io/pypa/manylinux_2_28_aarch64:2026.10.31-1@sha256:724b504247662e1cf122590957c857211ec2d16b113ec134f92c570a2d01250f
+          IN_CONTAINER: |
+            for wheel in dist/*.whl; do
+              tag="$(basename "$wheel" | sed -E 's/.*-(cp3[0-9]+)-.*/\1/')"
+              "/opt/python/$tag-$tag/bin/python" /io/scripts/check-wheel-loads.py "$wheel"
+            done
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/io:ro" \
+            -w /io/bindings/python \
+            -e IN_CONTAINER \
+            "$IMAGE" \
+            bash -euo pipefail -c "$IN_CONTAINER"
