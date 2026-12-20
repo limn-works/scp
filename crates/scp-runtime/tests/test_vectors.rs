@@ -70,7 +70,6 @@ use scp_protocol::trust::challenge::{
     challenge_response_signing_digest, challenge_suite_digest, challenge_verification_id,
     challenge_verification_signing_digest,
 };
-use scp_runtime_types::sync::weeks_offline::ResetRequest;
 
 // ---------------------------------------------------------------------------
 // §25.2 Reference key material
@@ -395,11 +394,11 @@ fn vector_7_vote_signature() {
 
 #[test]
 fn vector_8_reset_request() {
-    use scp_protocol::context::governance::wire::ResetReason;
+    use scp_protocol::context::governance::wire::{ResetReason, ResetRequestRecord};
 
-    let request = ResetRequest {
-        context_id: "sync-test-context".to_owned(),
-        member_did: DID::from(ID_SYNC_MEMBER),
+    const CONTEXT: &str = "sync-test-context";
+    let request = ResetRequestRecord {
+        member_did: Identifier::from_str(ID_SYNC_MEMBER).unwrap(),
         last_known_epoch: 42,
         reset_counter: 3,
         member_since: 7,
@@ -410,10 +409,10 @@ fn vector_8_reset_request() {
             .try_into()
             .unwrap(),
         timestamp: 1_700_000_000,
-        signature: Vec::new(),
+        signature: [0; 64],
     };
     assert_eq!(request.reason.to_string(), "extended offline (8 days)");
-    let hash = request.canonical_hash().unwrap();
+    let hash = request.preimage(CONTEXT).digest().unwrap();
     assert_eq!(
         hex::encode(hash),
         "297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e"
@@ -430,24 +429,25 @@ fn vector_8_reset_request() {
         "03864b3a13df44faf45bdc8d9a62b8cf0e93a4be819819809af5b5b121dad2782e7279246680d0a71411d0fa2c60563557d5e5c11747f67961456b79ccd81310",
     );
     // Each field the preimage covers changes the hash, and so the signature.
-    let edits: [fn(&mut ResetRequest); 10] = [
-        |r| r.context_id.push('x'),
-        |r| r.member_did = DID::from(ID_PROPOSER),
-        |r| r.last_known_epoch += 1,
-        |r| r.reset_counter += 1,
-        |r| r.member_since += 1,
-        |r| r.key_package_hash[0] ^= 1,
-        |r| r.replaced_leaf_key_hash[0] ^= 1,
-        |r| r.reason = ResetReason::extended_offline(9 * 86_400),
-        |r| r.nonce[0] ^= 1,
-        |r| r.timestamp += 1,
+    let edits: [fn(&mut ResetRequestRecord, &mut &str); 10] = [
+        |_, c| *c = "sync-test-contextx",
+        |r, _| r.member_did = Identifier::from_str(ID_PROPOSER).unwrap(),
+        |r, _| r.last_known_epoch += 1,
+        |r, _| r.reset_counter += 1,
+        |r, _| r.member_since += 1,
+        |r, _| r.key_package_hash[0] ^= 1,
+        |r, _| r.replaced_leaf_key_hash[0] ^= 1,
+        |r, _| r.reason = ResetReason::extended_offline(9 * 86_400),
+        |r, _| r.nonce[0] ^= 1,
+        |r, _| r.timestamp += 1,
     ];
     let key = reference_key();
     let signature = sign_prehash_rfc6979(&key, &hash).unwrap();
     for (i, edit) in edits.into_iter().enumerate() {
-        let mut changed = request.clone();
-        edit(&mut changed);
-        let changed_hash = changed.canonical_hash().unwrap();
+        let mut changed = request;
+        let mut context = CONTEXT;
+        edit(&mut changed, &mut context);
+        let changed_hash = changed.preimage(context).digest().unwrap();
         assert_ne!(changed_hash, hash, "field {}", i + 1);
         assert_ne!(
             sign_prehash_rfc6979(&key, &changed_hash).unwrap(),
@@ -639,21 +639,24 @@ fn vector_23_governance_proposal_id() {
         did: DID::from(ID_NEW_MEMBER),
         role: "member".to_owned(),
     };
-    let action_bytes = scp_protocol::jcs::to_vec(&action).unwrap();
+    let action_bytes = wire::encode_action(action).unwrap();
     assert_eq!(
-        hex::encode(&action_bytes),
+        hex::encode(action_bytes.as_bytes()),
         "7b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d"
     );
-    assert_eq!(action_bytes.len(), 96);
+    assert_eq!(action_bytes.as_bytes().len(), 96);
 
     let proposer = Identifier::from_str(ID_PROPOSER).unwrap();
-    let proposal_id = wire::proposal_id(
-        "gov-proposal-context",
-        &proposer,
-        &wire::encode_action(&action).unwrap(),
-        4,
-        7,
-    )
+    // The proposal ID covers no leaf key, so any `leaf_key_hash` yields it.
+    let proposal_id = wire::ProposalPreimage {
+        context_id: "gov-proposal-context",
+        proposer_did: &proposer,
+        action: &action_bytes,
+        anchor_seq: 4,
+        expires_epoch: 7,
+        leaf_key_hash: &[0; 32],
+    }
+    .proposal_id()
     .unwrap();
     assert_eq!(
         hex::encode(proposal_id),
@@ -683,14 +686,18 @@ fn vector_104_proposal_id_and_votes() {
         role: "member".to_owned(),
     };
     let proposer = Identifier::from_str(ID_PROPOSER).unwrap();
-    let proposal_id = wire::proposal_id(
-        CONTEXT,
-        &proposer,
-        &wire::encode_action(&action).unwrap(),
-        4,
-        7,
-    )
-    .unwrap();
+    let action_bytes = wire::encode_action(action).unwrap();
+    let proposer_key = reference_key_at(2);
+    let proposer_leaf = wire::leaf_key_hash(&unhex(REFERENCE_KEYS[2].3).try_into().unwrap());
+    let proposal = wire::ProposalPreimage {
+        context_id: CONTEXT,
+        proposer_did: &proposer,
+        action: &action_bytes,
+        anchor_seq: 4,
+        expires_epoch: 7,
+        leaf_key_hash: &proposer_leaf,
+    };
+    let proposal_id = proposal.proposal_id().unwrap();
     assert_eq!(
         hex::encode(proposal_id),
         "1ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5"
@@ -702,14 +709,11 @@ fn vector_104_proposal_id_and_votes() {
         &proposal_id,
     );
 
-    let proposer_key = reference_key_at(2);
-    let proposer_leaf = wire::leaf_key_hash(&unhex(REFERENCE_KEYS[2].3).try_into().unwrap());
     assert_eq!(
         hex::encode(proposer_leaf),
         "ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86"
     );
-    let proposal_digest =
-        wire::governance_proposal_digest(CONTEXT, &proposal_id, &proposer_leaf).unwrap();
+    let proposal_digest = proposal.digest().unwrap();
     assert_spec_preimage(
         "vector 104 governance proposal",
         "5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d633866316437383930363338313537386538313835313739316364393231626630373531393932653466313964333465353261393661373235623862373866631ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86",
@@ -731,14 +735,15 @@ fn vector_104_proposal_id_and_votes() {
         hex::encode(voter_leaf),
         "77a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d63"
     );
-    let vote_digest = wire::vote_digest(
-        CONTEXT,
-        &proposal_id,
-        wire::VoteChoice::Approve,
-        &Identifier::from_str(ID_VOTER).unwrap(),
-        &voter_leaf,
-        7,
-    )
+    let vote_digest = wire::VotePreimage {
+        context_id: CONTEXT,
+        proposal_id: &proposal_id,
+        vote: wire::VoteChoice::Approve,
+        voter_did: &Identifier::from_str(ID_VOTER).unwrap(),
+        leaf_key_hash: &voter_leaf,
+        expires_epoch: 7,
+    }
+    .digest()
     .unwrap();
     assert_spec_preimage(
         "vector 104 vote",
@@ -1507,7 +1512,9 @@ fn vector_61_challenge_request() {
     let expected = ExpectedOutput::SchemaMatch {
         schema: serde_json::json!({"type": "object", "required": ["name", "count"]}),
     };
-    let expected_jcs = hex::encode(scp_protocol::jcs::to_vec(&expected).unwrap());
+    let expected_jcs = hex::encode(
+        scp_protocol::jcs::to_vec(&expected, scp_protocol::jcs::IntegerBound::Exact).unwrap(),
+    );
     assert!(!VR_HEX.contains(&expected_jcs));
     assert_eq!(
         hex::encode(challenge_request_signing_digest(&request).unwrap()),

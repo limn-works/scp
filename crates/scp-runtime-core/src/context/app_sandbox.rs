@@ -878,7 +878,8 @@ pub fn format_unbind_event(event: &AppUnbindEvent) -> String {
 /// Delegates to [`scp_protocol::jcs::to_vec`], which refuses a value carrying a
 /// number outside I-JSON (RFC 7493) and otherwise produces RFC 8785 bytes.
 fn canonical_json_bytes(value: &serde_json::Value) -> Result<Vec<u8>, SandboxError> {
-    scp_protocol::jcs::to_vec(value).map_err(SandboxError::SerializationFailed)
+    scp_protocol::jcs::to_vec(value, scp_protocol::jcs::IntegerBound::Exact)
+        .map_err(SandboxError::SerializationFailed)
 }
 
 // ---------------------------------------------------------------------------

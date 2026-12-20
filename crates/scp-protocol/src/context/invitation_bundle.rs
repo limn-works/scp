@@ -259,11 +259,13 @@ impl InvitationBundle {
     /// be canonically (JCS) serialized or the canonical hash construction
     /// rejects an over-length field.
     pub fn invitation_bundle_signing_hash(&self) -> Result<[u8; 32], InvitationBundleError> {
-        let relay_urls_hash = jcs_sha256(&self.relay_urls)?;
-        let welcome_message_hash = jcs_sha256(&self.welcome_message)?;
+        let relay_urls_hash = jcs_sha256(&self.relay_urls, crate::jcs::IntegerBound::Exact)?;
+        let welcome_message_hash =
+            jcs_sha256(&self.welcome_message, crate::jcs::IntegerBound::Exact)?;
         let key_material_hash = self.key_material.jcs_sha256();
-        let genesis_params_hash = jcs_sha256(&self.context_params)?;
-        let metadata_snapshot_hash = jcs_sha256(&self.metadata_snapshot)?;
+        let genesis_params_hash = jcs_sha256(&self.context_params, crate::jcs::IntegerBound::Safe)?;
+        let metadata_snapshot_hash =
+            jcs_sha256(&self.metadata_snapshot, crate::jcs::IntegerBound::Exact)?;
 
         let creator_did: &str = &self.creator_did;
         canonical_hash(
@@ -494,8 +496,8 @@ impl JoinResponse {
     /// canonically (JCS) serialized or the hash construction rejects an
     /// over-length field.
     pub fn join_response_signing_hash(&self) -> Result<[u8; 32], InvitationBundleError> {
-        let mls_commit_hash = jcs_sha256(&self.mls_commit)?;
-        let sender_key_hash = jcs_sha256(&self.sender_key)?;
+        let mls_commit_hash = jcs_sha256(&self.mls_commit, crate::jcs::IntegerBound::Exact)?;
+        let sender_key_hash = jcs_sha256(&self.sender_key, crate::jcs::IntegerBound::Exact)?;
 
         let joiner_did: &str = &self.joiner_did;
         canonical_hash(
@@ -594,8 +596,16 @@ impl std::io::Write for ByteCounter {
 
 /// Computes `SHA-256(RFC-8785-JCS(value))` — the per-field hash used in the
 /// signature preimage. Mirrors the §5.13.3 `0xFF02` extension's `jcs_sha256`.
-fn jcs_sha256<T: Serialize>(value: &T) -> Result<[u8; 32], InvitationBundleError> {
-    let bytes = crate::jcs::to_vec(value).map_err(InvitationBundleError::Canonicalization)?;
+///
+/// `bound` is the integer range of the field's spec row: `Safe` for the
+/// genesis `ContextParams` (`05-contexts.md` §5.12.3.5 general rule 3), and
+/// `Exact` for the other fields, whose rows name no narrower bound.
+fn jcs_sha256<T: Serialize>(
+    value: &T,
+    bound: crate::jcs::IntegerBound,
+) -> Result<[u8; 32], InvitationBundleError> {
+    let bytes =
+        crate::jcs::to_vec(value, bound).map_err(InvitationBundleError::Canonicalization)?;
     Ok(Sha256::digest(&bytes).into())
 }
 
@@ -1015,7 +1025,7 @@ mod tests {
                 };
                 assert_eq!(
                     km.jcs_sha256(),
-                    jcs_sha256(&km).unwrap(),
+                    jcs_sha256(&km, crate::jcs::IntegerBound::Exact).unwrap(),
                     "key byte {edge}, seed {:?}",
                     seed.as_ref().map(Vec::len)
                 );
@@ -1036,11 +1046,24 @@ mod tests {
                 &[
                     CanonicalField::VarBytes(bundle.context_id.as_bytes()),
                     CanonicalField::VarBytes(creator_did.as_bytes()),
-                    CanonicalField::Fixed32(&jcs_sha256(&bundle.relay_urls).unwrap()),
-                    CanonicalField::Fixed32(&jcs_sha256(&bundle.welcome_message).unwrap()),
-                    CanonicalField::Fixed32(&jcs_sha256(&bundle.key_material).unwrap()),
-                    CanonicalField::Fixed32(&jcs_sha256(&bundle.context_params).unwrap()),
-                    CanonicalField::Fixed32(&jcs_sha256(&bundle.metadata_snapshot).unwrap()),
+                    CanonicalField::Fixed32(
+                        &jcs_sha256(&bundle.relay_urls, crate::jcs::IntegerBound::Exact).unwrap(),
+                    ),
+                    CanonicalField::Fixed32(
+                        &jcs_sha256(&bundle.welcome_message, crate::jcs::IntegerBound::Exact)
+                            .unwrap(),
+                    ),
+                    CanonicalField::Fixed32(
+                        &jcs_sha256(&bundle.key_material, crate::jcs::IntegerBound::Exact).unwrap(),
+                    ),
+                    CanonicalField::Fixed32(
+                        &jcs_sha256(&bundle.context_params, crate::jcs::IntegerBound::Safe)
+                            .unwrap(),
+                    ),
+                    CanonicalField::Fixed32(
+                        &jcs_sha256(&bundle.metadata_snapshot, crate::jcs::IntegerBound::Exact)
+                            .unwrap(),
+                    ),
                 ],
             )
             .unwrap();

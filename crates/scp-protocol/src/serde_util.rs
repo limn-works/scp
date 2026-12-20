@@ -517,7 +517,7 @@ pub mod serde_sorted_set {
         // it as a serialization error so the export-signing path aborts.
         let mut keyed: Vec<(Vec<u8>, &T)> = set
             .iter()
-            .map(|e| crate::jcs::to_vec(e).map(|bytes| (bytes, e)))
+            .map(|e| crate::jcs::to_vec(e, crate::jcs::IntegerBound::Exact).map(|bytes| (bytes, e)))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| {
                 serde::ser::Error::custom(format!(

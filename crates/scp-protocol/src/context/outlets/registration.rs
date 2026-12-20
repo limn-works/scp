@@ -778,7 +778,7 @@ mod tests {
         .unwrap();
 
         // Serialize through JCS canonical JSON.
-        let jcs_bytes = jcs::to_vec(&reg).unwrap();
+        let jcs_bytes = jcs::to_vec(&reg, jcs::IntegerBound::Exact).unwrap();
         let decoded_via_jcs: OutletRegistration = serde_json::from_slice(&jcs_bytes).unwrap();
         assert_eq!(decoded_via_jcs, reg);
         // Stable preimage across two independent rebuilds.

@@ -2635,7 +2635,8 @@ async fn join_refuses_an_extension_without_a_creation_timestamp() {
         .expect("extension is a JSON object")
         .remove("creation_timestamp_secs")
         .expect("the honest extension carries the field");
-    let raw = scp_protocol::jcs::to_vec(&json).expect("JCS bytes");
+    let raw = scp_protocol::jcs::to_vec(&json, scp_protocol::jcs::IntegerBound::Exact)
+        .expect("JCS bytes");
     assert_join_refuses_creator_extension(seed, raw, "creation_timestamp_secs").await;
 }
 

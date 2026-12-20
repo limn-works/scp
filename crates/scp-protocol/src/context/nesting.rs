@@ -120,7 +120,8 @@ impl ParentGovernanceConfig {
     pub fn content_hash(&self) -> Result<[u8; 32], NestingError> {
         // RFC 8785 JCS canonical serialization for cross-implementation
         // deterministic hashing.
-        let json = crate::jcs::to_string(self).map_err(NestingError::SerializationFailed)?;
+        let json = crate::jcs::to_string(self, crate::jcs::IntegerBound::Safe)
+            .map_err(NestingError::SerializationFailed)?;
         let mut hasher = Sha256::new();
         hasher.update(json.as_bytes());
         let result = hasher.finalize();
