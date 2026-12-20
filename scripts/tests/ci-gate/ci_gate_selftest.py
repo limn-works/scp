@@ -3618,9 +3618,12 @@ def check_signing_guard(documents: list[tuple[Path, dict]]) -> None:
 #      an artifact a direct upload of this kind produced, or (a download naming no
 #      artifact) every artifact of a workflow whose direct uploads are all exempt or
 #      of this kind. Such a job re-uploads checked bytes after signing them.
-#   2. Any other direct upload is exempt only when every path it names is a file
-#      (not a directory) outside `target/` whose name carries no library suffix
-#      (LIBRARY_SUFFIXES). The artifact's name never decides.
+#      A download whose path is empty, `.`, or holds an expression fills no
+#      directory this rule can name, so it gives no provenance.
+#   2. Any other direct upload is exempt only when every path it names is a
+#      literal file outside `target/` whose name ends in a suffix on the closed list
+#      EXEMPT_UPLOAD_SUFFIXES: no `${{` anywhere, and no `*`, `?` or `[` outside the
+#      stem before that suffix. The artifact's name never decides.
 #   3. No step that runs a package-less `cargo build`, which builds every
 #      default member (the three bridge crates among them, without
 #      `vendored-openssl`) into `target/`, precedes a client-library upload in its
@@ -3639,7 +3642,9 @@ def check_signing_guard(documents: list[tuple[Path, dict]]) -> None:
 CLIENT_UPLOAD_ACTION = "./.github/actions/upload-client-artifact"
 UPLOAD_ACTION_PREFIX = "actions/upload-artifact"
 DOWNLOAD_ACTION_PREFIX = "actions/download-artifact"
-LIBRARY_SUFFIXES = (".so", ".dylib", ".dll", ".pyd", ".node", ".a", ".whl", ".aar", ".jar", ".zip")
+# The sdist (`dist/*.tar.gz`) and the Swift DocC archive (`swift-docs.tar.gz`) are
+# the only exempt uploads, and both are gzip tar files.
+EXEMPT_UPLOAD_SUFFIXES = (".tar.gz",)
 FEATURE_GRAPH_GATE = REPO / "scripts/check-shipped-feature-graph.sh"
 IRREVERSIBLE_RUN = re.compile(
     r"\bgit\s+push\b|\bcargo\s+publish\b|\b(npm|bun|yarn|pnpm)\s+publish\b|\btwine\s+upload\b"
@@ -3666,19 +3671,29 @@ def upload_paths(step: dict) -> list[str]:
     return [line.strip() for line in str((step.get("with") or {}).get("path", "")).splitlines() if line.strip()]
 
 
+def is_exempt_path(path: str) -> bool:
+    """A literal file outside target/ whose name ends in an exempt suffix; a glob
+    may stand only in the stem before that suffix (criterion rule 2)."""
+    if "${{" in path:
+        return False
+    if path.startswith("target/") or "/target/" in path or path.startswith("./target/"):
+        return False
+    directory, _, name = path.rpartition("/")
+    if re.search(r"[*?\[]", directory):
+        return False
+    suffix = next((suffix for suffix in EXEMPT_UPLOAD_SUFFIXES if name.endswith(suffix)), None)
+    return suffix is not None and len(name) > len(suffix)
+
+
 def is_library_path(path: str) -> bool:
-    """A path that may hold a client library: a directory, or a file under target/
-    or with a library suffix (`.xcframework` anywhere in the name counts)."""
-    name = path.rstrip("/").rsplit("/", 1)[-1]
-    return (
-        path.endswith("/")
-        or "." not in name
-        or path.startswith("target/")
-        or "/target/" in path
-        or ".xcframework" in path
-        or name.endswith(LIBRARY_SUFFIXES)
-        or re.search(r"\.(so|dylib)\.", name) is not None
-    )
+    """A path that may hold a client library: every path that is not exempt."""
+    return not is_exempt_path(path)
+
+
+def gives_provenance(download_path: str) -> bool:
+    """A download path that names a directory rule 1 can match an upload against."""
+    path = download_path.strip()
+    return path not in ("", ".", "./") and "${{" not in path
 
 
 def _steps(job: dict) -> list[dict]:
@@ -3744,6 +3759,7 @@ def client_upload_gaps(docs: dict[str, dict]) -> list[str]:
             (str((step.get("with") or {}).get("path", "")).strip().rstrip("/") + "/", (step.get("with") or {}).get("name"))
             for step in _steps(job)[:before]
             if _uses(step, DOWNLOAD_ACTION_PREFIX)
+            and gives_provenance(str((step.get("with") or {}).get("path", "")))
         ]
 
     def provenance_ok(wf: str, job: dict, index: int, step: dict) -> bool:
@@ -3916,6 +3932,8 @@ def check_client_uploads(documents: list[tuple[Path, dict]]) -> None:
     down = lambda name, path: {"uses": "actions/download-artifact@x", "with": ({"name": name} if name else {}) | {"path": path}}
     act = lambda name, path: {"uses": CLIENT_UPLOAD_ACTION, "with": {"name": name, "triple": "x86_64-unknown-linux-gnu", "path": path}}
     base = {"jobs": {"build": {"steps": [act("napi-x", "napi-out/index.node"), up("docs-swift", "swift-docs.tar.gz")]}}}
+    for path in ("dist/*.tar.gz", "swift-docs.tar.gz", "bindings/python/dist/*.tar.gz"):
+        check(f"(K2) `{path}` is exempt", is_exempt_path(path), "")
     check("a clean planted workflow reports nothing", client_upload_gaps({"w.yml": base}) == [], f"{client_upload_gaps({'w.yml': base})}")
     for label, steps in (
         ("(a) a direct upload named docs-swift that uploads a library under target/", [up("docs-swift", "target/x/release/libscp_ffi_uniffi.so")]),
@@ -3924,6 +3942,16 @@ def check_client_uploads(documents: list[tuple[Path, dict]]) -> None:
         ("(a) a direct upload of a file named *.xcframework.zip", [up("docs-swift", "ScpFFI-1.xcframework.zip")]),
         ("(a) a direct upload of a suffix-free text file under target/", [up("docs-swift", "target/x/release/build.txt")]),
         ("(a) a direct upload of a versioned shared object", [up("docs-swift", "out/libcrypto.so.3")]),
+        ("(K2) a direct upload of `dist/*.*`", [up("python-sdist", "dist/*.*")]),
+        ("(K2) a direct upload of `**/*.*`", [up("python-sdist", "**/*.*")]),
+        ("(K2) a direct upload of `**/docs.tar.gz`, a glob outside the stem", [up("docs-swift", "**/docs.tar.gz")]),
+        ("(K2) a direct upload of `${{ steps.b.outputs.file }}`", [up("docs-swift", "${{ steps.b.outputs.file }}")]),
+        ("(K2) a direct upload of `${{ steps.b.outputs.dir }}/docs.tar.gz`", [up("docs-swift", "${{ steps.b.outputs.dir }}/docs.tar.gz")]),
+        ("(K2) a direct upload of `target/docs.tar.gz`", [up("docs-swift", "target/docs.tar.gz")]),
+        ("(K2) a direct upload of `.tar.gz` with no stem", [up("docs-swift", "dist/.tar.gz")]),
+        ("(K2) a re-upload from a download into `.`", [down("napi-x", "."), up("windows-signed", "./target/x/release/libscp_ffi_uniffi.so")]),
+        ("(K2) a re-upload from a download with an empty path", [down("napi-x", ""), up("windows-signed", "/target/x/release/libscp_ffi_uniffi.so")]),
+        ("(K2) a re-upload from a download into an expression", [down("napi-x", "${{ runner.temp }}"), up("windows-signed", "${{ runner.temp }}/w/")]),
         ("(c) a signing job re-uploading a download of an unchecked artifact", [down("napi-unchecked", "w/"), up("windows-signed", "w/")]),
         ("(c) a signing job re-uploading a directory beside its download", [down("napi-x", "w/"), up("windows-signed", "w/\nv/")]),
         ("(b) a package-less cargo build before the checking action", [{"run": "cargo build --release --target x"}, act("rust-x", "target/x/release/a.dll")]),
