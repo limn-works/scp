@@ -14050,15 +14050,15 @@
         "crates/scp-relay-client/src/protocol.rs",
         "crates/scp-transport/src/native/public_records.rs"
       ],
-      "description": "Every conforming node validates the public records it stores, as defense in depth and never as a trust dependency (ADR-065 decisions 1 and 2, `09-security-model.md` §9.10.12). A node admits and selects each retained kind by the per-kind table of §9.10.12, keeps a retained record with no TTL, and charges four quota classes keyed on routing id: retained public records, KeyPackage sets, identity private state, and TTL-bearing blobs (ADR-065 decision 3, `09-security-model.md` §9.18.B). The non-validating storage class goes. A QUERY pages by the (`stored_at`, `blob_id`) cursor, the criteria SCP-RELAYRES-009 carried before its withdrawal. Private state is SCP-373's, and KeyPackage sets SCP-374's; SCP-394 deletes the witness kinds this story admitted and its governor-chain `scp:nls:` admission; its other criteria stand. Node backend execution plan code PR C4.",
+      "description": "Every conforming node validates the public records it stores, as defense in depth and never as a trust dependency (ADR-065 decisions 1 and 2, `09-security-model.md` §9.10.12). A node admits and selects each retained kind by the per-kind table of §9.10.12, keeps a retained record with no TTL, and charges four quota classes keyed on routing id: retained public records, KeyPackage sets, identity private state, and TTL-bearing blobs (ADR-065 decision 3, `09-security-model.md` §9.18.B). The non-validating storage class goes. A QUERY pages by the (`stored_at`, `blob_id`) cursor, the criteria SCP-RELAYRES-009 carried before its withdrawal. Private state is SCP-373's, and KeyPackage sets SCP-374's; SCP-394 deletes the witness kinds this story admitted and its governor-chain `scp:nls:` admission, and SCP-399 holds the `scp:nls:` clauses of its criteria 1 and 7; its other criteria stand. Node backend execution plan code PR C4.",
       "acceptanceCriteria": [
-        "One `scp-node` integration test per kind (`scp:did:`, `scp:svc:`, `scp:nls:`) shows admission and selection as the `09-security-model.md` §9.10.12 per-kind table states: a record the table admits is stored and served, and a record it refuses is answered with the code the table names",
+        "One `scp-node` integration test per kind (`scp:did:`, `scp:svc:`) shows admission and selection as the `09-security-model.md` §9.10.12 per-kind table states: a record the table admits is stored and served, and a record it refuses is answered with the code the table names",
         "Codes 4040 and 4044 keep their meaning and their numbers: a test per code",
-        "`retain` is required on `scp:did:`, `scp:svc:` and `scp:nls:`, and the node refuses a retained kind without `retain`, `retain` on any other kind, and `retain` together with `blob_ttl`: one test per refusal (`09-security-model.md` §9.10.12)",
+        "`retain` is required on `scp:did:`, `scp:svc:` and `scp:nls:`, and the node refuses a retained kind without `retain`, `retain` on any other kind, and `retain` together with `blob_ttl`: one test per refusal, `node_refuses_a_node_list_frame_on_both_paths` deciding `scp:nls:` (`09-security-model.md` §9.10.12)",
         "`BlobStorage::store` takes `retain`, and every backend (`combined.rs`, `local_cache.rs`, `postgres_blob.rs`, `redb_blob.rs`, `s3_blob.rs`, `sqlite_blob.rs`) keeps a retained record past every TTL purge: one test per backend",
         "The four quota classes exist, each keyed on routing id with no stored value; a write past a class's limit is refused and leaves the other three classes' counts unchanged: a test per class (`09-security-model.md` §9.18.B)",
         "A QUERY carrying `after_blob` returns only the blobs whose (`stored_at`, `blob_id`) pair sorts strictly after (`since`, `after_blob`); a QUERY carrying `after_blob` without `since` receives `ERR` `4002`; a query and a backfill are served in ascending (`stored_at`, `blob_id`) order: a test per boundary, one for the refusal, and one that stores blobs out of order (`10-infrastructure-and-self-hosting.md` §10.4.1)",
-        "Every retained record carries a persisted per-routing-id admission order on every backend, and every \"held earliest\" tie-break of §9.10.12 and §9.7.4.2 R9 reads it, never `stored_at` or `blob_id`: a test per kind (`scp:svc:`, `scp:nls:`) at a held-sequence tie keeps the first admitted, and a replay of two forks admitted in one second keeps the admission order",
+        "Every retained record carries a persisted per-routing-id admission order on every backend, and every \"held earliest\" tie-break of §9.10.12 and §9.7.4.2 R9 reads it, never `stored_at` or `blob_id`: a test at an `scp:svc:` held-sequence tie keeps the first admitted, and a replay of two forks admitted in one second keeps the admission order",
         "A PUBLISH's lifetime is one `scp_relay_client::BlobLifetime`, `Retained` or `Ttl(seconds)`, whose decoder maps the `retain` and `blob_ttl` keys and refuses both, neither, or `retain: false` with the §9.10.12 codes; no runtime validator re-checks the pair",
         "The non-validating storage class and its tests are deleted: `git grep` for its type name over `crates/` prints nothing",
         "No `unwrap()` or `expect()` in library code",
@@ -15213,7 +15213,6 @@
         "crates/scp-protocol/src/test_kel.rs",
         "crates/scp-protocol/src/trust/device_attestation/tests/play_integrity.rs",
         "crates/scp-protocol/src/context/node_address.rs",
-        "crates/scp-protocol/src/context/mod.rs",
         "crates/scp-relay-client/src/protocol.rs",
         "crates/scp-runtime/tests/test_vectors.rs",
         "crates/scp-transport/src/native/storage.rs",
@@ -15251,7 +15250,9 @@
         "fuzz/dicts/kel_event.dict",
         "scripts/check-doc-includes.py",
         "fuzz/corpus/fuzz_kel_decode_event",
-        "fuzz/corpus/fuzz_kel_client_data"
+        "fuzz/corpus/fuzz_kel_client_data",
+        "Cargo.lock",
+        "fuzz/Cargo.lock"
       ],
       "description": "A node holds no key, has no identity and signs nothing, and no witness signs (`09-security-model.md` §9.7.4.2 definitions, §9.7.4.3; ADR-063, \"Nodes sign nothing: the amendment of 2026-12-20\"). This story deletes the code that still encodes node keys, the keri `NodeBinding`, node proofs, cosigned heads, conflict statements, fault proofs, the witness API, the witness routing kinds and the witness fields of the key state. It deletes the node-list record that carries a node binding, and no type encodes a node-list record until SCP-399 lands, which encodes the §9.6.3 layout under the existing `SCP-NODE-LIST-V1:` separator and `0x06` frame. It removes `via` from `NodeAddress` and re-derives every `25-test-vectors.md` vector those changes touch, with the generator and the Rust tests in the same change, because a vector pin needs the generator's output. The `NodeBinding` in `crates/scp-ffi/common/src/bridge_instance.rs`, which records the node an instance's transport is bound to, is not keri's and stays. It removes from the done stories SCP-308, SCP-310, SCP-364 and SCP-366 the parts that encode deleted constructs, which each of those stories' descriptions names; their other criteria stand. File locations and function names are indicators.",
       "acceptanceCriteria": [
@@ -15269,7 +15270,7 @@
         "The fallback-set confirmation is deleted: `git grep -n -e FallbackConfirmation -e node_list_sequence -- crates scripts` prints nothing (`09-security-model.md` §9.7.1)",
         "`NodeAddress` carries no `via`, and the present `bridge` body is 65 bytes (`bridge_target` then `wrapping_key`): `NODE_BRIDGE_LEN` is 65 in `crates/scp-protocol/src/context/node_address.rs`, and a decode test refuses a 97-byte bridge body (`09-security-model.md` §9.5.2, \"NodeAddress\")",
         "A node retains `scp:did:` and `scp:svc:`: a node test per kind stores a `retain` PUBLISH with no TTL, and a test refuses the flag on a KeyPackage routing id (`09-security-model.md` §9.10.12)",
-        "An `IdentityPrivateState` service-record entry carries no derivation id, and every device derives the target's id from its URL; Vector 48 is re-derived without it (`03-identity.md` §3.7, §3.10.13)",
+        "An `IdentityPrivateState` service-record entry carries no derivation id, `NodeId::of` derives a node's id from its canonical URL (criterion 3's known-answer test), and Vector 48 is re-derived without the derivation id (`03-identity.md` §3.7, §3.10.13); every device deriving the target's id from its URL is SCP-373's, under its criteria 1 and 5",
         "Vectors 41, 42, 50 and 51 (`25-test-vectors.md` §25.26) are re-derived over the snapshot without the witness-set count, the witness entries and the interval, and the generator emits no `vector_41.witness`, `vector_41.witnessing_interval`, `vector_41.routing_id_wit` or `vector_41.routing_id_wcf`",
         "Vectors 53 to 57, 68 and 69 (§25.29), and Vectors 48 and 70 (§25.28), are re-derived from the new Vector 41 identifier, and check 4 of `scripts/check-test-vectors-p256.py` reads the re-derived `bridgeTarget`; Vectors 102, 111, 112 and 113 (§25.37) are re-derived over key positions without `confirmed`, `displaced_at`, `displaced_top` and `node_list_sequence`, so `key_positions_hash` and every byte built on it match `05-contexts.md`",
         "Vectors 43 to 46, 90 and 91 are withdrawn: §25.27 is headed \"Node-List Vectors (§9.6.3)\", a paragraph there names the six withdrawn vectors and why, and the generator's `emit_witness_and_node_objects`, `emit_node_id` and `emit_node_binding` are deleted",
@@ -15343,6 +15344,8 @@
         "`25-test-vectors.md` §25.27 holds Vector 49",
         "The `SCP-NODE-LIST-V1` sites stay (`09-security-model.md` §9.18.2)",
         "A node retains `scp:nls:`, the third of the three kinds it retains beside `scp:did:` and `scp:svc:`: a node test stores a `retain` PUBLISH at `scp:nls:` with no TTL (`09-security-model.md` §9.10.12)",
+        "One `scp-node` integration test for `scp:nls:` shows admission and selection as the `09-security-model.md` §9.10.12 per-kind table states: a record the table admits is stored and served, and a record it refuses is answered with the code the table names",
+        "Every retained `scp:nls:` record carries the persisted per-routing-id admission order, and every \"held earliest\" tie-break of §9.10.12 reads it, never `stored_at` or `blob_id`: a test at an `scp:nls:` held-sequence tie keeps the first admitted",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
