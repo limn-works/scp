@@ -1934,6 +1934,7 @@ mod tests {
             0x15, 0x16,
         ];
         let drawn = UnsignedResetRequest::create(ResetRequestConfig {
+            context_id: "sync-test-context",
             member_did: Identifier::from_str(MEMBER).unwrap(),
             last_known_epoch: 42,
             reset_counter: 3,
@@ -2082,6 +2083,7 @@ mod tests {
     /// the CSPRNG; a test that needs a nonce reads it back.
     fn make_test_request(timestamp: u64) -> ResetRequestRecord {
         UnsignedResetRequest::create(ResetRequestConfig {
+            context_id: "ctx-test",
             member_did: Identifier::from_str(MEMBER).unwrap(),
             last_known_epoch: 100,
             reset_counter: 3,

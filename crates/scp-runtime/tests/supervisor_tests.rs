@@ -13819,6 +13819,46 @@ fn deliver_incoming_delivers_recovery_only_from_an_admin() {
     }
 }
 
+/// §9.9.2 and §9.9.3 on the production receive path: a verified heartbeat
+/// is classified as `DeliverOutcome::Heartbeat` and a verified consistency
+/// checkpoint is handed to the checkpoint handler, which refuses an
+/// undecodable one; neither is delivered as application content.
+#[cfg(feature = "testing")]
+#[test]
+fn deliver_incoming_classifies_heartbeats_and_checkpoints_and_delivers_neither() {
+    use scp_protocol::envelope::inner::MessageType;
+    use scp_runtime_core::context::actor::commands::DeliverOutcome;
+
+    let ctx_str = "deliver-incoming-heartbeat-checkpoint";
+    let resolver = scp_runtime_core::crypto::mls::two_party_test_support::pair_resolver_for_test(
+        DeliverFixture::ALICE,
+        DeliverFixture::BOB,
+    );
+    let mut fx = DeliverFixture::new(ctx_str, resolver);
+
+    let (inner, ctx_id) = fx.alice_inner_of_type(ctx_str, 1, b"", MessageType::Heartbeat);
+    let blob = fx.seal_inner_from_alice(&ctx_id, &inner, 1);
+    let heartbeat = fx.deliver(ctx_str, blob);
+    assert!(
+        matches!(heartbeat, Ok(DeliverOutcome::Heartbeat)),
+        "a heartbeat is classified, never delivered: {heartbeat:?}"
+    );
+
+    let (inner, ctx_id) = fx.alice_inner_of_type(
+        ctx_str,
+        2,
+        b"not a checkpoint message",
+        MessageType::ConsistencyCheckpoint,
+    );
+    let blob = fx.seal_inner_from_alice(&ctx_id, &inner, 2);
+    let checkpoint = fx.deliver(ctx_str, blob);
+    assert!(
+        matches!(&checkpoint, Err(ContextError::CryptoFailed(m))
+            if m.starts_with("checkpoint message deserialization failed")),
+        "a checkpoint goes to the checkpoint handler, never to content: {checkpoint:?}"
+    );
+}
+
 /// §9.8.2 on the production receive path: an envelope whose inner
 /// signature fails at `(epoch, sequence)` does not advance the recv floor,
 /// so the genuine envelope at the same `(epoch, sequence)` is still

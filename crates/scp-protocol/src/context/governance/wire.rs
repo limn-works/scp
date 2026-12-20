@@ -1988,10 +1988,14 @@ pub struct ResetRequestRecord {
 /// §9.5.2 `ResetRequest`).
 ///
 /// They are every field of the `"SCP-RESET-REQUEST-V2:"` preimage except
-/// `context_id`, which the signer names when it hashes, and `nonce`, which
-/// [`UnsignedResetRequest::create`] draws.
+/// `nonce`, which [`UnsignedResetRequest::create`] draws. The request is
+/// signed for `context_id` alone; the record does not carry it, because the
+/// receiver supplies its own (`07-trust-validation-and-capabilities.md`
+/// §7.3.1.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResetRequestConfig {
+pub struct ResetRequestConfig<'a> {
+    /// The context whose reset the request asks for.
+    pub context_id: &'a str,
     /// The requesting member.
     pub member_did: Identifier,
     /// The last MLS epoch the member holds state for.
@@ -2013,12 +2017,64 @@ pub struct ResetRequestConfig {
 
 /// A reset request whose nonce is drawn and whose signature is not yet made:
 /// the one way a signer builds a [`ResetRequestRecord`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnsignedResetRequest {
+///
+/// One draw is signed for one context, once: the context is fixed at
+/// [`UnsignedResetRequest::create`], and the value is neither `Clone` nor
+/// `Copy`, so [`UnsignedResetRequest::signed`] consumes the only copy.
+///
+/// ```compile_fail,E0382
+/// # use std::str::FromStr;
+/// # use scp_protocol::context::governance::wire::{
+/// #     ResetReason, ResetRequestConfig, UnsignedResetRequest,
+/// # };
+/// # let member_did = scp_did::Identifier::from_str(
+/// #     "scp:ufveadjgygwpujfense3z6e6jwthxmug26owvhrjnvzdfjkjrq5q",
+/// # ).unwrap();
+/// let unsigned = UnsignedResetRequest::create(ResetRequestConfig {
+///     context_id: "ctx",
+///     member_did,
+///     last_known_epoch: 1,
+///     reset_counter: 1,
+///     member_since: 0,
+///     key_package_hash: [0; 32],
+///     replaced_leaf_key_hash: [0; 32],
+///     reason: ResetReason::extended_offline(691_200),
+///     timestamp: 0,
+/// })
+/// .unwrap();
+/// let first = unsigned.signed([1; 64]);
+/// let second = unsigned.signed([2; 64]); // used after `signed` consumed it
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use std::str::FromStr;
+/// # use scp_protocol::context::governance::wire::{
+/// #     ResetReason, ResetRequestConfig, UnsignedResetRequest,
+/// # };
+/// # let member_did = scp_did::Identifier::from_str(
+/// #     "scp:ufveadjgygwpujfense3z6e6jwthxmug26owvhrjnvzdfjkjrq5q",
+/// # ).unwrap();
+/// let unsigned = UnsignedResetRequest::create(ResetRequestConfig {
+///     context_id: "ctx",
+///     member_did,
+///     last_known_epoch: 1,
+///     reset_counter: 1,
+///     member_since: 0,
+///     key_package_hash: [0; 32],
+///     replaced_leaf_key_hash: [0; 32],
+///     reason: ResetReason::extended_offline(691_200),
+///     timestamp: 0,
+/// })
+/// .unwrap();
+/// let copy = unsigned.clone(); // no `Clone`
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnsignedResetRequest<'a> {
+    context_id: &'a str,
     record: ResetRequestRecord,
 }
 
-impl UnsignedResetRequest {
+impl<'a> UnsignedResetRequest<'a> {
     /// The request of `config`, with 16 nonce bytes from the operating
     /// system's CSPRNG (`09-security-model.md` §9.5.2: "random, from the
     /// CSPRNG").
@@ -2027,8 +2083,9 @@ impl UnsignedResetRequest {
     ///
     /// [`GovernanceWireError::NonceUnavailable`] when the operating system
     /// gives no random bytes.
-    pub fn create(config: ResetRequestConfig) -> Result<Self, GovernanceWireError> {
+    pub fn create(config: ResetRequestConfig<'a>) -> Result<Self, GovernanceWireError> {
         let ResetRequestConfig {
+            context_id,
             member_did,
             last_known_epoch,
             reset_counter,
@@ -2042,6 +2099,7 @@ impl UnsignedResetRequest {
         rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut nonce)
             .map_err(|_| GovernanceWireError::NonceUnavailable)?;
         Ok(Self {
+            context_id,
             record: ResetRequestRecord {
                 member_did,
                 last_known_epoch,
@@ -2063,15 +2121,21 @@ impl UnsignedResetRequest {
         &self.record.nonce
     }
 
+    /// The context the request is signed for.
+    #[must_use]
+    pub const fn context_id(&self) -> &'a str {
+        self.context_id
+    }
+
     /// The `"SCP-RESET-REQUEST-V2:"` hash the member's `#active` key signs,
-    /// for the context `context_id`.
+    /// over the context the config named.
     ///
     /// # Errors
     ///
-    /// [`GovernanceWireError::Canonical`] when `context_id` exceeds the 4-byte
-    /// length prefix.
-    pub fn digest(&self, context_id: &str) -> Result<[u8; 32], GovernanceWireError> {
-        self.record.preimage(context_id).digest()
+    /// [`GovernanceWireError::Canonical`] when the context identifier exceeds
+    /// the 4-byte length prefix.
+    pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
+        self.record.preimage(self.context_id).digest()
     }
 
     /// The record carrying `signature`, the `r ‖ s` P-256 signature over
