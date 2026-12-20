@@ -57,7 +57,8 @@ impl NodeBridge {
     }
 }
 
-/// Where a context's members reach its node (§9.5.2 **`NodeAddress`**).
+/// Where the members of a context reach its running context (§9.5.2
+/// **`NodeAddress`**).
 ///
 /// [`Self::direct`], [`Self::bridged`] and [`Self::from_bytes`] are the
 /// constructors, so a value with a bridge always has a `wss` URL.
@@ -111,17 +112,17 @@ pub enum NodeAddressError {
 }
 
 /// A cursor over bytes a peer sent. Every read fails closed at the end.
-pub(crate) struct Reader<'a> {
+struct Reader<'a> {
     bytes: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
+    const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes }
     }
 
     /// The next `n` bytes, or `None` when fewer remain.
-    pub(crate) const fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    const fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         if self.bytes.len() < n {
             return None;
         }
@@ -131,18 +132,18 @@ impl<'a> Reader<'a> {
     }
 
     /// The next `N` bytes as an array.
-    pub(crate) fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
         self.take(N).and_then(|s| s.try_into().ok())
     }
 
     /// A BE32 length followed by that many bytes.
-    pub(crate) fn var(&mut self) -> Option<&'a [u8]> {
+    fn var(&mut self) -> Option<&'a [u8]> {
         let len = u32::from_be_bytes(self.array::<4>()?);
         self.take(usize::try_from(len).ok()?)
     }
 
     /// The bytes not yet read.
-    pub(crate) const fn remaining(&self) -> usize {
+    const fn remaining(&self) -> usize {
         self.bytes.len()
     }
 }
@@ -210,7 +211,7 @@ impl NodeAddress {
     }
 
     /// Reads one address from the cursor by the §9.5.2 decode rules.
-    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, NodeAddressError> {
+    fn read(reader: &mut Reader<'_>) -> Result<Self, NodeAddressError> {
         let url_bytes = reader.var().ok_or(NodeAddressError::Truncated)?;
         let url_str = std::str::from_utf8(url_bytes).map_err(|_| NodeAddressError::UrlNotUtf8)?;
         let url = node_url(url_str)?;
