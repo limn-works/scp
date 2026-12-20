@@ -22,8 +22,8 @@ use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
 use super::{
-    FirstSeen, HeldGenesis, SUBMIT_AD_LEN, Submission, SubmissionError, SubmissionField,
-    SubmissionKind, SubmitAd, read_var,
+    AdKind, FirstSeen, HeldGenesis, SUBMIT_AD_LEN, Submission, SubmissionError, SubmissionField,
+    SubmissionKind, SubmitAd, SubmitAdFields, read_var,
 };
 use crate::bytes::{Reader, put_var};
 use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
@@ -32,17 +32,36 @@ use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
 pub const SUBSCRIBER_SUBMIT_TAG: &[u8; 25] = b"SCP-SUBSCRIBER-SUBMIT-V1:";
 
 /// A subscriber's envelope, carried in a subscriber submission's `mls`.
+///
+/// Its fields are readable and not writable outside the submission module:
+/// an envelope comes from [`SubscriberEnvelope::decode`] or from
+/// [`UnsignedSubscriberEnvelope::signed`], which verifies its signature. A
+/// literal does not compile:
+///
+/// ```compile_fail,E0451
+/// use scp_protocol::context::{SubmitAd, SubscriberEnvelope};
+/// fn forge(ad: SubmitAd) -> SubscriberEnvelope {
+///     SubscriberEnvelope { ad, key_state_head: [0; 32], signature: [0; 64], payload: Vec::new() }
+/// }
+/// ```
+///
+/// ```
+/// use scp_protocol::context::{SubmissionError, SubscriberEnvelope};
+/// fn read(bytes: &[u8]) -> Result<SubscriberEnvelope, SubmissionError> {
+///     SubscriberEnvelope::decode(bytes)
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SubscriberEnvelope {
     /// The submission's header.
-    pub ad: SubmitAd,
+    pub(super) ad: SubmitAd,
     /// The preimage digest of the subscriber's key-event log event whose
     /// `#active` key signs.
-    pub key_state_head: [u8; 32],
+    pub(super) key_state_head: [u8; 32],
     /// The signature over `subscriber_digest`.
-    pub signature: [u8; SIGNATURE_LEN],
+    pub(super) signature: [u8; SIGNATURE_LEN],
     /// The submitted content.
-    pub payload: Vec<u8>,
+    pub(super) payload: Vec<u8>,
 }
 
 /// Why a subscriber envelope's signature does not verify as log-anchored
@@ -66,7 +85,50 @@ pub enum SubscriberSignatureError {
     },
 }
 
+/// `subscriber_digest` over an envelope's signed fields.
+fn subscriber_digest(
+    genesis_hash: &[u8; 32],
+    sender: &Identifier,
+    key_state_head: &[u8; 32],
+    ad: &SubmitAd,
+    payload: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(SUBSCRIBER_SUBMIT_TAG);
+    hasher.update(genesis_hash);
+    hasher.update(sender.as_bytes());
+    hasher.update(key_state_head);
+    hasher.update(ad.encode());
+    hasher.update(Sha256::digest(payload));
+    hasher.finalize().into()
+}
+
 impl SubscriberEnvelope {
+    /// The submission's header.
+    #[must_use]
+    pub const fn ad(&self) -> &SubmitAd {
+        &self.ad
+    }
+
+    /// The preimage digest of the subscriber's key-event log event whose
+    /// `#active` key signs.
+    #[must_use]
+    pub const fn key_state_head(&self) -> &[u8; 32] {
+        &self.key_state_head
+    }
+
+    /// The signature over `subscriber_digest`.
+    #[must_use]
+    pub const fn signature(&self) -> &[u8; SIGNATURE_LEN] {
+        &self.signature
+    }
+
+    /// The submitted content.
+    #[must_use]
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
     /// The envelope's bytes.
     ///
     /// # Errors
@@ -114,14 +176,135 @@ impl SubscriberEnvelope {
     /// `sender`.
     #[must_use]
     pub(super) fn digest(&self, genesis_hash: &[u8; 32], sender: &Identifier) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(SUBSCRIBER_SUBMIT_TAG);
-        hasher.update(genesis_hash);
-        hasher.update(sender.as_bytes());
-        hasher.update(self.key_state_head);
-        hasher.update(self.ad.encode());
-        hasher.update(Sha256::digest(&self.payload));
-        hasher.finalize().into()
+        subscriber_digest(
+            genesis_hash,
+            sender,
+            &self.key_state_head,
+            &self.ad,
+            &self.payload,
+        )
+    }
+}
+
+/// The fields [`UnsignedSubscriberEnvelope::new`] builds a subscriber
+/// submission from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriberEnvelopeFields<'a> {
+    /// The context the submission is sent to.
+    pub genesis: &'a HeldGenesis,
+    /// The subscriber's identifier.
+    pub sender: Identifier,
+    /// The subscriber's sequence number for this submission.
+    pub sender_seq: u64,
+    /// The position of the last chain entry the subscriber verified.
+    pub head_position: u64,
+    /// The `entry_digest` at `head_position`.
+    pub head_entry_digest: [u8; 32],
+    /// The submission's `side`.
+    pub side: Vec<u8>,
+    /// The preimage digest of the subscriber's key-event log event whose
+    /// `#active` key signs.
+    pub key_state_head: [u8; 32],
+    /// The submitted content.
+    pub payload: Vec<u8>,
+}
+
+/// A subscriber submission before its `#active` key signs it
+/// (`05-contexts.md` §5.16.5 "Submission").
+///
+/// The subscriber signs [`Self::digest`] and hands the signature to
+/// [`Self::signed`], which returns the submission only when the signature
+/// verifies as a receiver's [`Submission::check`] verifies it. It is
+/// neither `Clone` nor `Copy`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnsignedSubscriberEnvelope {
+    genesis: HeldGenesis,
+    sender: Identifier,
+    sender_seq: u64,
+    side: Vec<u8>,
+    ad: SubmitAd,
+    key_state_head: [u8; 32],
+    payload: Vec<u8>,
+}
+
+impl UnsignedSubscriberEnvelope {
+    /// An unsigned kind-0x02 subscriber submission from `fields`, its `ad`
+    /// naming SHA-256(`side`).
+    ///
+    /// # Errors
+    ///
+    /// An `ad` kind error from [`AdKind::try_from`], which kind 0x02 does
+    /// not raise.
+    pub fn new(fields: SubscriberEnvelopeFields<'_>) -> Result<Self, SubmissionError> {
+        let ad = SubmitAd::new(SubmitAdFields {
+            kind: AdKind::try_from(SubmissionKind::ApplicationMessage)?,
+            head_position: fields.head_position,
+            head_entry_digest: fields.head_entry_digest,
+            sender_seq: fields.sender_seq,
+            side: &fields.side,
+        });
+        Ok(Self {
+            genesis: *fields.genesis,
+            sender: fields.sender,
+            sender_seq: fields.sender_seq,
+            side: fields.side,
+            ad,
+            key_state_head: fields.key_state_head,
+            payload: fields.payload,
+        })
+    }
+
+    /// `subscriber_digest`: the bytes the subscriber's `#active` key signs,
+    /// and the bytes [`Submission::check`] verifies the signature over.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        subscriber_digest(
+            self.genesis.genesis_hash(),
+            &self.sender,
+            &self.key_state_head,
+            &self.ad,
+            &self.payload,
+        )
+    }
+
+    /// The subscriber submission carrying `signature`, after the subscriber
+    /// checks of [`Submission::check`] pass on it: the same header
+    /// comparison and the same log-anchored signature verification under
+    /// `key_state`, the subscriber's resolved key state, with `first_seen`
+    /// as the receiver's [`SenderRole::Subscriber`](super::SenderRole)
+    /// states it.
+    ///
+    /// # Errors
+    ///
+    /// [`SubmissionError::FieldTooLong`] when `payload` is longer than a
+    /// `BE32` length holds, and every error of the subscriber check:
+    /// [`SubmissionError::SubscriberSignature`] when the signature does not
+    /// verify, the key is not the `#active` key at `key_state_head` of
+    /// `key_state`, `key_state` is another identity's, or the key is
+    /// `Compromised` and `first_seen` is [`FirstSeen::Unrecorded`].
+    pub fn signed(
+        self,
+        signature: [u8; SIGNATURE_LEN],
+        key_state: &ResolvedState,
+        first_seen: FirstSeen,
+    ) -> Result<Submission, SubmissionError> {
+        let envelope = SubscriberEnvelope {
+            ad: self.ad,
+            key_state_head: self.key_state_head,
+            signature,
+            payload: self.payload,
+        };
+        let submission = Submission {
+            kind: SubmissionKind::ApplicationMessage,
+            genesis_hash: *self.genesis.genesis_hash(),
+            sender: self.sender,
+            leaf_index: 0,
+            sender_seq: self.sender_seq,
+            side: self.side,
+            mls: envelope.encode()?,
+        };
+        submission.verify_subscriber(&self.genesis, key_state, first_seen)?;
+        Ok(submission)
     }
 }
 
