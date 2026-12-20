@@ -12622,7 +12622,7 @@
         "crates/scp-protocol/src/jcs.rs",
         "crates/scp-runtime/tests/test_vectors.rs",
         "scripts/gen-test-vectors-p256.py",
-        "crates/scp-runtime/src/sync/weeks_offline.rs",
+        "crates/scp-runtime-types/src/sync/weeks_offline.rs",
         "crates/scp-testing/tests/integration/conformance.rs",
         ".docs/specs/25-test-vectors.md"
       ],
@@ -12635,7 +12635,6 @@
         "A test vector fixes the `\"SCP-PROPOSAL-V2:\"` proposal ID, one fixes the `\"SCP-GOVERNANCE-PROPOSAL-V1:\"` preimage hash, and one fixes the `\"SCP-VOTE-V2:\"` preimage hash for fixed inputs, and each changes when any one field changes, including `context_id`, `anchor_seq`, the choice, `leaf_key_hash`, and `expires_epoch`",
         "`scripts/gen-test-vectors-p256.py` and `crates/scp-runtime/tests/test_vectors.rs` compute the `\"SCP-PROPOSAL-V2:\"` proposal ID over the five fields of `09-security-model.md` §9.5.2 (`context_id`, `proposer_did`, `action_bytes`, `anchor_seq`, `expires_epoch`), and for the inputs of `25-test-vectors.md` Vector 104 (`anchor_seq` 4, `expires_epoch` 7) both produce its 264-byte preimage and the proposal ID `0x1ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5`; Vector 23 of §25.11 changes to the `\"SCP-PROPOSAL-V2:\"` form, as its \"V1 vector\" note states, and loses that label",
         "`scripts/gen-test-vectors-p256.py`, `crates/scp-runtime/tests/test_vectors.rs`, and Vector 8 of `25-test-vectors.md` §25.6 change to the `\"SCP-RESET-REQUEST-V2:\"` form together: the generator and the test compute it with `reset_counter` 3, `member_since` 7, `key_package_hash` the fixture SHA-256(`SCP test vector reset key package`), `replaced_leaf_key_hash` the fixture SHA-256(`SCP test vector reset replaced leaf key`), and the reason text `extended offline (8 days)`, both produce the 243-byte preimage, the hash `0x297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e`, and the signature `0x03864b3a13df44faf45bdc8d9a62b8cf0e93a4be819819809af5b5b121dad2782e7279246680d0a71411d0fa2c60563557d5e5c11747f67961456b79ccd81310`, and §25.6 prints that preimage, hash, and signature in place of the V1 ones, with its \"V1 vector\" label removed; the signature changes when any one field changes, and the `\"SCP-RESET-REQUEST-V1:\"` separator has zero occurrences in `crates/` and `scripts/`",
-        "`compute_vote_hash`, the `\"SCP-VOTE-V1:\"` and `\"SCP-PROPOSAL-V1:\"` separator constants, the proposal ID's `timestamp` input, and every caller of them are gone from the workspace",
         "Canonicalizing a `GovernanceAction` that holds the integer 2^53 or −2^53 returns a typed error, and one holding 2^53 − 1 succeeds",
         "The `CatchUpFailed` text form of all three sources is `catch-up failed (tried: relay-backfill, peer-request, welcome-fast-forward)`, 75 bytes, and the longest `ExtendedOffline` text form is 39 bytes; the reason parser rejects, one test each, an empty source list, a repeated source, sources out of §23.4.1 order, an unknown source name, and a reason that is neither text form",
         "Validating a `GovernanceAction` whose `did` or `new_admin` field holds a 55-byte string, a 57-byte string, or a 56-byte string that is not a valid text-form identifier returns a typed error, and one holding a valid 56-byte identifier succeeds",
