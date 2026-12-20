@@ -56,13 +56,19 @@ pub enum NodeEntryUrlError {
     /// over TLS (`10-infrastructure-and-self-hosting.md` §10.12.7).
     #[error("bridge node URL scheme must be wss")]
     PlaintextBridge,
+    /// A `ws` URL whose host is not an address literal: neither an IPv4
+    /// dotted quad with no leading zero nor a bracketed IPv6 address
+    /// (`18-addressability-and-deployment.md` §18.2.1).
+    #[error("ws node URL host must be an address literal")]
+    PlaintextHostName,
 }
 
 /// The path every node URL's canonical form ends in (§18.2.1, ADR-004).
 pub const SCP_NODE_PATH: &str = "/scp/v1";
 
 /// A node's canonical URL (`03-identity.md` §3.10.10 `NodeUrl`): it has a
-/// §9.18.2 canonical form, and that form's path ends in `/scp/v1` (§18.2.1).
+/// §9.18.2 canonical form, that form's path ends in `/scp/v1`, and a `ws`
+/// URL's host is an address literal (§18.2.1).
 ///
 /// [`NodeUrl::new`] is the only constructor, and the value holds the
 /// canonical form, so every spelling of one node's URL yields one value.
@@ -72,26 +78,71 @@ pub struct NodeUrl {
 }
 
 impl NodeUrl {
-    /// Canonicalizes `url` and checks its path.
+    /// Canonicalizes `url`, checks its path, and requires a `ws` URL's host
+    /// to be an address literal.
     ///
     /// # Errors
     ///
     /// [`DidError::InvalidNodeUrl`] with reason
     /// [`NodeEntryUrlError::Canonical`] when `url` has no §9.18.2 canonical
     /// form (a scheme other than `ws` or `wss`, a query, a fragment, or user
-    /// information among the causes), or [`NodeEntryUrlError::PathNotScpV1`]
-    /// when the canonical path does not end in `/scp/v1`.
+    /// information among the causes), [`NodeEntryUrlError::PathNotScpV1`]
+    /// when the canonical path does not end in `/scp/v1`, or
+    /// [`NodeEntryUrlError::PlaintextHostName`] when the scheme is `ws` and
+    /// the host is not an IPv4 dotted quad or a bracketed IPv6 address.
     pub fn new(url: &str) -> Result<Self, DidError> {
+        let endpoint = Self::scp_path(url)?;
+        if !endpoint.is_tls() && !is_address_literal(endpoint.host()) {
+            return Err(invalid_node_url(url, NodeEntryUrlError::PlaintextHostName));
+        }
+        Ok(endpoint)
+    }
+
+    /// Canonicalizes `url` and checks its path, and no more: a bridge URL
+    /// refuses every `ws` URL with its own reason.
+    fn scp_path(url: &str) -> Result<Self, DidError> {
         let canonical = canonical_node_url(url).map_err(|e| invalid_node_url(url, e.into()))?;
-        // The canonical form is `scheme://authority[path]`; the path starts at
-        // the first `/` after the authority, so a host spelled `scp` never
-        // passes as the path.
-        let after_scheme = canonical.split_once("://").map_or("", |(_, rest)| rest);
-        let path = after_scheme.find('/').map_or("", |i| &after_scheme[i..]);
-        if !path.ends_with(SCP_NODE_PATH) {
+        let endpoint = Self { canonical };
+        if !endpoint.path().ends_with(SCP_NODE_PATH) {
             return Err(invalid_node_url(url, NodeEntryUrlError::PathNotScpV1));
         }
-        Ok(Self { canonical })
+        Ok(endpoint)
+    }
+
+    /// The authority of the canonical form `scheme://authority[path]`.
+    fn authority(&self) -> &str {
+        let after_scheme = self
+            .canonical
+            .split_once("://")
+            .map_or("", |(_, rest)| rest);
+        after_scheme
+            .find('/')
+            .map_or(after_scheme, |i| &after_scheme[..i])
+    }
+
+    /// The canonical path. It starts at the first `/` after the authority, so
+    /// a host spelled `scp` never passes as the path.
+    fn path(&self) -> &str {
+        let after_scheme = self
+            .canonical
+            .split_once("://")
+            .map_or("", |(_, rest)| rest);
+        after_scheme.find('/').map_or("", |i| &after_scheme[i..])
+    }
+
+    /// The host: a bracketed IPv6 address with its brackets, or the text
+    /// before the port.
+    fn host(&self) -> &str {
+        let authority = self.authority();
+        if authority.starts_with('[') {
+            authority
+                .find(']')
+                .map_or(authority, |end| &authority[..=end])
+        } else {
+            authority
+                .split_once(':')
+                .map_or(authority, |(host, _)| host)
+        }
     }
 
     /// The §9.18.2 canonical URL.
@@ -122,7 +173,7 @@ impl BridgeEndpoint {
     /// [`DidError::InvalidNodeUrl`] with reason
     /// [`NodeEntryUrlError::PlaintextBridge`] when the scheme is `ws`.
     pub fn new(url: &str) -> Result<Self, DidError> {
-        Self::from_endpoint(NodeUrl::new(url)?)
+        Self::from_endpoint(NodeUrl::scp_path(url)?)
     }
 
     /// Requires `endpoint`'s scheme to be `wss`.
@@ -154,6 +205,21 @@ impl BridgeEndpoint {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
+}
+
+/// Whether `host` is an address literal under §18.2.1: an IPv4 dotted quad
+/// whose four decimal octets are each at most 255 with no leading zero, or a
+/// bracketed IPv6 address. `2130706433`, `0x7f.1` and `0177.0.0.1`, which some
+/// resolvers read as `127.0.0.1`, are host names.
+fn is_address_literal(host: &str) -> bool {
+    // The standard IPv4 parser takes exactly four decimal octets and refuses
+    // a leading zero, the octal spelling `inet_aton` would accept.
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .map_or_else(
+            || host.parse::<std::net::Ipv4Addr>().is_ok(),
+            |inner| inner.parse::<std::net::Ipv6Addr>().is_ok(),
+        )
 }
 
 /// [`DidError::InvalidNodeUrl`] for `url`, with any user information removed
@@ -294,6 +360,54 @@ mod tests {
             Err(DidError::InvalidNodeUrl {
                 url: "wss://node.example/scp/v2".to_owned(),
                 reason: NodeEntryUrlError::PathNotScpV1,
+            })
+        );
+    }
+
+    /// §18.2.1: a `ws` node URL names an address literal; `wss` names any
+    /// host; a bridge URL keeps its own reason for every `ws` URL.
+    #[test]
+    fn a_ws_node_url_names_an_address_literal() {
+        for url in [
+            "ws://a.example/scp/v1",
+            "ws://2130706433/scp/v1",
+            "ws://0x7f.1/scp/v1",
+            "ws://0177.0.0.1/scp/v1",
+            "ws://127.0.0.1.example/scp/v1",
+            "ws://256.0.0.1/scp/v1",
+            "ws://1.2.3/scp/v1",
+            "ws://localhost:8080/scp/v1",
+        ] {
+            assert_eq!(
+                NodeUrl::new(url),
+                Err(DidError::InvalidNodeUrl {
+                    url: url.to_owned(),
+                    reason: NodeEntryUrlError::PlaintextHostName,
+                }),
+                "{url}"
+            );
+        }
+        for (url, canonical) in [
+            (
+                "ws://203.0.113.42:8443/scp/v1",
+                "ws://203.0.113.42:8443/scp/v1",
+            ),
+            ("ws://[2001:DB8::1]/scp/v1", "ws://[2001:db8::1]/scp/v1"),
+            ("ws://[2001:db8::1]:80/scp/v1", "ws://[2001:db8::1]/scp/v1"),
+            ("ws://0.0.0.0/scp/v1", "ws://0.0.0.0/scp/v1"),
+            ("wss://a.example/scp/v1", "wss://a.example/scp/v1"),
+        ] {
+            assert_eq!(
+                NodeUrl::new(url).map(|u| u.as_str().to_owned()),
+                Ok(canonical.to_owned()),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            BridgeEndpoint::new("ws://bridge.example/scp/v1"),
+            Err(DidError::InvalidNodeUrl {
+                url: "ws://bridge.example/scp/v1".to_owned(),
+                reason: NodeEntryUrlError::PlaintextBridge,
             })
         );
     }

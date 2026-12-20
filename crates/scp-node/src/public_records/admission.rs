@@ -18,7 +18,7 @@ use scp_transport::native::public_records::{PublicRecordRefusal, RetainedPublish
 use scp_transport::native::storage::{BlobStorage, StoredBlob};
 
 use super::selection::{
-    HeldLog, LogCache, decode_service_records, designated_service_keys, frame_refusal, held_log,
+    HeldLog, LogCache, decode_service_records, frame_refusal, held_key_states, held_log,
     held_log_from, load_retained, next_admission, select_key_events, select_service_records,
 };
 
@@ -91,14 +91,16 @@ pub(super) async fn admit_service_record(
 ) -> Result<Selection, PublicRecordRefusal> {
     let record = decode_service_record_frame(&publish.blob)
         .map_err(|e| rejected(format!("the service record does not decode: {e}")))?;
-    let chains = held_log(storage, logs, &record.identifier())
-        .await?
-        .retained();
+    let identifier = record.identifier();
+    let chains = held_log(storage, logs, &identifier).await?.retained();
     if chains.is_empty() {
         return Err(rejected("this node holds no key-event log of the identity"));
     }
-    let designated = designated_service_keys(&chains);
-    if !designated.iter().any(|key| record.verify(key).is_ok()) {
+    let states = held_key_states(&chains);
+    if !states
+        .iter()
+        .any(|state| record.verify(&identifier, state).is_ok())
+    {
         return Err(rejected(
             "the service record verifies under no service key a held chain designates",
         ));
@@ -106,7 +108,7 @@ pub(super) async fn admit_service_record(
     let held = load_retained(storage, &publish.routing_id).await?;
     let mut records = decode_service_records(&held)?;
     records.push((publish.blob_id, record));
-    let kept = select_service_records(&records, &designated);
+    let kept = select_service_records(&records, &identifier, &states);
     Ok(Selection { held, kept })
 }
 
@@ -132,7 +134,8 @@ pub(super) async fn reselect_service_records(
     let chains = held_log(storage, logs, identifier).await?.retained();
     let kept = select_service_records(
         &decode_service_records(&held)?,
-        &designated_service_keys(&chains),
+        identifier,
+        &held_key_states(&chains),
     );
     Ok(Selection { held, kept })
 }

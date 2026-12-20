@@ -11,26 +11,33 @@
 //! signature := ECDSA-P256 over SHA-256("SCP-SERVICE-RECORD-V1:" ‖ fields)
 //! ```
 //!
-//! [`encode_service_record`] is the one encoder of the §3.10.13 preimage and
-//! [`decode_service_record`] the one parser of its field bytes; both return
-//! an [`EncodedServiceRecord`], the only type that applies the separator, so
-//! no caller assembles a preimage by hand. Every entry type,
-//! `IdentityPrivateState` included, carries its three strings and nothing
-//! after them: a device derives a private-state target's id from the entry's
-//! URL (§3.7 "Derivation id", §3.10.13). The entry count is at most
-//! `MAX_SERVICE_RECORD_ENTRIES`, and every count and length is bounded by the
-//! bytes that remain before any allocation (§9.10.12). A decoder rejects a
-//! `value` that does not end exactly where the signature ends, a record whose
-//! signed identifier is not the frame's, and a record at sequence `u64::MAX`
-//! (§3.10.13: "A reader rejects a record at the maximum representable
-//! value"); the encoder refuses to write that sequence.
+//! A writer builds a [`ServiceRecord`], encodes it with
+//! [`encode_service_record`], the one encoder of the §3.10.13 preimage, signs
+//! [`EncodedServiceRecord::signing_digest`], and joins the two with
+//! [`encode_service_record_frame`], which verifies the signature under the
+//! writer's own key state before it returns a frame. A reader decodes a frame
+//! with [`decode_service_record_frame`] and reads the record only from the
+//! [`VerifiedServiceRecord`] that [`ServiceRecordFrame::verify`] returns.
+//! Verification takes the identifier the reader read and that identity's
+//! [`KeyState`], refuses a record naming another identifier before any
+//! signature work, and reads the designated key through
+//! [`KeyState::designated_service_key`]. No other function builds a
+//! `VerifiedServiceRecord`, and the field-bytes parser is private to this
+//! module, so no code reads an entry, the sequence or a node URL of a record
+//! whose signature it has not checked.
 //!
-//! A decoded frame yields its record only through
-//! [`ServiceRecordFrame::verify`], so no code reads an entry of a record whose
-//! signature it has not checked.
+//! Every entry type, `IdentityPrivateState` included, carries its three
+//! strings and nothing after them: a device derives a private-state target's
+//! id from the entry's URL (§3.7 "Derivation id", §3.10.13). The entry count
+//! is at most `MAX_SERVICE_RECORD_ENTRIES`, and every count and length is
+//! bounded by the bytes that remain before any allocation (§9.10.12). A
+//! decoder rejects a `value` that does not end exactly where the signature
+//! ends, a record whose signed identifier is not the frame's, and a record at
+//! sequence `u64::MAX` (§3.10.13: "A reader rejects a record at the maximum
+//! representable value"); the encoder refuses to write that sequence.
 
 use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
-use scp_did::{Identifier, NodeUrl};
+use scp_did::{Identifier, KeyState, NodeUrl, ServiceKeyDesignationError};
 use scp_kel::constants::MAX_SERVICE_RECORD_ENTRIES;
 use sha2::{Digest, Sha256};
 
@@ -61,9 +68,10 @@ const MIN_ENTRY_LEN: usize = 12;
 /// One entry of a service record: three strings and nothing else
 /// (§3.10.13).
 ///
-/// `entry_type` stays a `String`: the signature covers the type's
-/// bytes, so a reader re-carries a type it does not know byte for byte, which
-/// a closed enum cannot.
+/// The fields stay public and `entry_type` stays a `String`: the signature
+/// covers the type's bytes, so a reader re-carries a type it does not know
+/// byte for byte, which a closed enum cannot. A writer builds a node entry
+/// with [`Self::scp_node`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceEntry {
     /// The entry's `id`.
@@ -74,8 +82,23 @@ pub struct ServiceEntry {
     pub service_endpoint: String,
 }
 
-/// A service record, `(identifier, sequence, entries)` (§3.10.13); the type
-/// `03-identity.md` §3.10.10's `fallback_set` reads.
+impl ServiceEntry {
+    /// An `SCPNode` entry naming `url` in its canonical form, so every reader
+    /// reads the URL the writer meant (`18-addressability-and-deployment.md`
+    /// §18.2.1).
+    #[must_use]
+    pub fn scp_node(id: String, url: &NodeUrl) -> Self {
+        Self {
+            id,
+            entry_type: SCP_NODE_TYPE.to_owned(),
+            service_endpoint: url.as_str().to_owned(),
+        }
+    }
+}
+
+/// The record a writer encodes, `(identifier, sequence, entries)`
+/// (§3.10.13). A reader never holds one: it reads a decoded record through
+/// [`VerifiedServiceRecord`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceRecord {
     /// The identifier the record names.
@@ -86,28 +109,11 @@ pub struct ServiceRecord {
     pub entries: Vec<ServiceEntry>,
 }
 
-impl ServiceRecord {
-    /// The canonical URL of every `SCPNode` entry whose `serviceEndpoint` has
-    /// a `09-security-model.md` §9.18.2 canonical form whose path ends in
-    /// `/scp/v1`, in record order (`18-addressability-and-deployment.md`
-    /// §18.2.1). Every other `SCPNode` entry is skipped, and no entry of
-    /// another type is read: §18.2.1's rejection "reaches the entry and not
-    /// the record", so the record and its signature check stay as they are.
-    #[must_use]
-    pub fn node_urls(&self) -> Vec<NodeUrl> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.entry_type == SCP_NODE_TYPE)
-            .filter_map(|entry| NodeUrl::new(&entry.service_endpoint).ok())
-            .collect()
-    }
-}
-
 /// A record and its field bytes `identifier ‖ BE64(sequence) ‖ entries`.
 ///
-/// Only [`encode_service_record`] and [`decode_service_record`] build one, so
-/// the bytes are always the record's, and the separator is implied and
-/// applied only here.
+/// Only [`encode_service_record`] and this module's field-bytes parser build
+/// one, so the bytes are always the record's, and the separator is applied
+/// only here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedServiceRecord {
     record: ServiceRecord,
@@ -115,12 +121,6 @@ pub struct EncodedServiceRecord {
 }
 
 impl EncodedServiceRecord {
-    /// The record the field bytes encode.
-    #[must_use]
-    pub const fn record(&self) -> &ServiceRecord {
-        &self.record
-    }
-
     /// `identifier ‖ BE64(sequence) ‖ entries`, the frame's `value` before
     /// the signature.
     #[must_use]
@@ -148,48 +148,155 @@ impl EncodedServiceRecord {
     }
 }
 
-/// A service record frame that passed every decoder rule. Its signature is
-/// unverified, so it hands out its record only through [`Self::verify`].
+/// A service record frame that passed every decoder rule.
+///
+/// Its signature is unverified, so it exposes the identifier a reader needs
+/// to find the identity's log and nothing else of the signed content; the
+/// record comes only out of [`Self::verify`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceRecordFrame {
     encoded: EncodedServiceRecord,
     signing_digest: [u8; 32],
     signature: [u8; SIGNATURE_LEN],
+    frame: Vec<u8>,
 }
 
-/// Why bytes are not a service record frame, why a record cannot be encoded,
-/// or why the record's signature does not verify.
+/// A service record whose signature verified under the key its identity's
+/// key state designates, for the identifier the reader read (§3.10.13).
+///
+/// Only [`ServiceRecordFrame::verify`] and [`encode_service_record_frame`]
+/// build one, so holding one proves that check ran. It is the only value
+/// from which code outside this module reads a decoded record's entries,
+/// sequence or node URLs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedServiceRecord {
+    record: ServiceRecord,
+    designated_key: [u8; 33],
+    frame: Vec<u8>,
+}
+
+impl VerifiedServiceRecord {
+    /// The identifier the record names, which is the identifier the reader
+    /// read.
+    #[must_use]
+    pub const fn identifier(&self) -> Identifier {
+        self.record.identifier
+    }
+
+    /// The record's own sequence, unrelated to the log's.
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.record.sequence
+    }
+
+    /// The entries, in record order, every type included.
+    #[must_use]
+    pub fn entries(&self) -> &[ServiceEntry] {
+        &self.record.entries
+    }
+
+    /// The 33-byte key the record verified under. §3.10.13 keys a reader's
+    /// high-water mark to the pair (identifier, these bytes).
+    #[must_use]
+    pub const fn designated_key(&self) -> &[u8; 33] {
+        &self.designated_key
+    }
+
+    /// The signed frame `0x05 ‖ identifier ‖ fields ‖ signature`: the bytes a
+    /// node stores and a publisher sends.
+    #[must_use]
+    pub fn frame(&self) -> &[u8] {
+        &self.frame
+    }
+
+    /// The node URLs the record names (`18-addressability-and-deployment.md`
+    /// §18.2.1): the canonical URL of every `SCPNode` entry that
+    /// [`NodeUrl::new`] accepts, once, at the position of its first entry.
+    /// An entry whose URL has no §9.18.2 canonical form, whose canonical path
+    /// does not end in `/scp/v1`, or whose `ws` host is not an address
+    /// literal is skipped, and no entry of another type is read: the
+    /// rejection "reaches the entry and not the record".
+    #[must_use]
+    pub fn node_urls(&self) -> Vec<NodeUrl> {
+        let mut urls: Vec<NodeUrl> = Vec::new();
+        let named = self
+            .record
+            .entries
+            .iter()
+            .filter(|entry| entry.entry_type == SCP_NODE_TYPE)
+            .filter_map(|entry| NodeUrl::new(&entry.service_endpoint).ok());
+        for url in named {
+            // At most `MAX_SERVICE_RECORD_ENTRIES` entries, so the linear
+            // search is bounded.
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+        urls
+    }
+}
+
+/// Why [`encode_service_record`] cannot encode a record.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ServiceRecordFrameError {
-    /// A prefix rule, or an encoded record whose frame `value` would pass
-    /// `Max blob size − 33`.
+pub enum ServiceRecordEncodeError {
+    /// The record's sequence is `u64::MAX`.
+    #[error("service record sequence is the maximum value")]
+    SequenceExhausted,
+    /// The record carries more than `MAX_SERVICE_RECORD_ENTRIES` entries; it
+    /// carries the count, saturating at `u32::MAX`.
+    #[error("service record carries {0} entries, more than the cap")]
+    TooManyEntries(u32),
+    /// An entry's string is longer than `u32::MAX` bytes.
+    #[error("service record entry {0} has a string longer than u32::MAX bytes")]
+    EntryMalformed(u32),
+    /// The fields and the signature, this many bytes, pass the frame's
+    /// `value` bound, `Max blob size − 33` (§9.10.12).
+    #[error("service record value of {0} bytes passes the frame bound")]
+    ValueTooLarge(usize),
+}
+
+/// Why bytes are not a service record frame.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ServiceRecordDecodeError {
+    /// A frame prefix rule.
     #[error(transparent)]
     Prefix(#[from] FramePrefixError),
     /// `value` ends before the record header or the signature.
     #[error("service record value ends before its fields and signature")]
     Truncated,
     /// The signed identifier is not the frame's identifier field.
-    #[error("service record names an identifier other than the frame's")]
-    IdentifierMismatch,
+    #[error("service record names an identifier other than its frame's")]
+    FrameIdentifierMismatch,
     /// The record's sequence is `u64::MAX`.
     #[error("service record sequence is the maximum value")]
     SequenceExhausted,
-    /// The entry count exceeds `MAX_SERVICE_RECORD_ENTRIES`; it carries the
-    /// count, saturating at `u32::MAX` on the encoder.
+    /// The entry count exceeds `MAX_SERVICE_RECORD_ENTRIES`.
     #[error("service record declares {0} entries, more than the cap")]
     TooManyEntries(u32),
     /// The entry count is within the cap, but its entries' minimum bytes
     /// pass the bytes that remain.
     #[error("service record declares {0} entries, more than its bytes hold")]
     CountPastEnd(u32),
-    /// An entry's bytes do not parse: a length past the bytes that remain, a
-    /// string that is not UTF-8, or, on the encoder, a string longer than
-    /// `u32::MAX` bytes.
+    /// An entry's bytes do not parse: a length past the bytes that remain,
+    /// or a string that is not UTF-8.
     #[error("service record entry {0} does not parse")]
     EntryMalformed(u32),
     /// Bytes remain between the last entry and the signature.
     #[error("service record value does not end where its signature ends")]
     TrailingBytes,
+}
+
+/// Why a decoded record, or a record a writer joined to its signature, does
+/// not verify (§3.10.13).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ServiceRecordVerifyError {
+    /// The record names an identifier other than the one read; refused
+    /// before any signature work (§3.10.13 "Where the record lives").
+    #[error("service record names an identifier other than the one read")]
+    IdentifierMismatch,
+    /// The key state designates no service-record key.
+    #[error("service record key state: {0}")]
+    NoDesignatedKey(ServiceKeyDesignationError),
     /// The designated key does not parse, or the signature does not verify
     /// under it.
     #[error("service record signature: {0}")]
@@ -201,21 +308,20 @@ pub enum ServiceRecordFrameError {
 ///
 /// # Errors
 ///
-/// [`ServiceRecordFrameError::SequenceExhausted`] for sequence `u64::MAX`,
-/// [`ServiceRecordFrameError::TooManyEntries`] past the cap,
-/// [`ServiceRecordFrameError::EntryMalformed`] for a string longer than
-/// `u32::MAX` bytes, and [`ServiceRecordFrameError::Prefix`] with
-/// [`FramePrefixError::ValueTooLarge`] when the fields and the signature
-/// would pass the frame's `value` bound.
+/// [`ServiceRecordEncodeError::SequenceExhausted`] for sequence `u64::MAX`,
+/// [`ServiceRecordEncodeError::TooManyEntries`] past the cap,
+/// [`ServiceRecordEncodeError::EntryMalformed`] for a string longer than
+/// `u32::MAX` bytes, and [`ServiceRecordEncodeError::ValueTooLarge`] when the
+/// fields and the signature would pass the frame's `value` bound.
 pub fn encode_service_record(
     record: &ServiceRecord,
-) -> Result<EncodedServiceRecord, ServiceRecordFrameError> {
+) -> Result<EncodedServiceRecord, ServiceRecordEncodeError> {
     if record.sequence == u64::MAX {
-        return Err(ServiceRecordFrameError::SequenceExhausted);
+        return Err(ServiceRecordEncodeError::SequenceExhausted);
     }
     let count = u32::try_from(record.entries.len()).unwrap_or(u32::MAX);
     if count > MAX_SERVICE_RECORD_ENTRIES {
-        return Err(ServiceRecordFrameError::TooManyEntries(count));
+        return Err(ServiceRecordEncodeError::TooManyEntries(count));
     }
     let mut fields = Vec::new();
     fields.extend_from_slice(record.identifier.as_bytes());
@@ -224,12 +330,12 @@ pub fn encode_service_record(
     for (index, entry) in (0u32..).zip(&record.entries) {
         for text in [&entry.id, &entry.entry_type, &entry.service_endpoint] {
             put_var(&mut fields, text.as_bytes())
-                .ok_or(ServiceRecordFrameError::EntryMalformed(index))?;
+                .ok_or(ServiceRecordEncodeError::EntryMalformed(index))?;
         }
     }
     let value_len = fields.len() + SIGNATURE_LEN;
     if value_len > MAX_RECORD_FRAME_VALUE_LEN {
-        return Err(FramePrefixError::ValueTooLarge(value_len).into());
+        return Err(ServiceRecordEncodeError::ValueTooLarge(value_len));
     }
     Ok(EncodedServiceRecord {
         record: record.clone(),
@@ -253,48 +359,47 @@ fn read_entry(reader: &mut Reader<'_>) -> Option<ServiceEntry> {
     })
 }
 
-/// Parses §3.10.13 field bytes into the record they encode; the one parser
-/// of the field bytes, which the frame decoder calls.
+/// Parses §3.10.13 field bytes into the record they encode. Private: only
+/// the frame decoder calls it, so a decoded record leaves this module only
+/// through verification.
 ///
 /// # Errors
 ///
-/// [`ServiceRecordFrameError`] names the first rule the bytes break, in this
-/// order: [`Truncated`](ServiceRecordFrameError::Truncated) before the
-/// header ends, [`SequenceExhausted`](ServiceRecordFrameError::SequenceExhausted),
-/// [`TooManyEntries`](ServiceRecordFrameError::TooManyEntries) and
-/// [`CountPastEnd`](ServiceRecordFrameError::CountPastEnd) before any
-/// allocation, [`EntryMalformed`](ServiceRecordFrameError::EntryMalformed),
-/// and [`TrailingBytes`](ServiceRecordFrameError::TrailingBytes).
-pub fn decode_service_record(
-    fields: &[u8],
-) -> Result<EncodedServiceRecord, ServiceRecordFrameError> {
+/// [`ServiceRecordDecodeError`] names the first rule the bytes break, in this
+/// order: [`Truncated`](ServiceRecordDecodeError::Truncated) before the
+/// header ends, [`SequenceExhausted`](ServiceRecordDecodeError::SequenceExhausted),
+/// [`TooManyEntries`](ServiceRecordDecodeError::TooManyEntries) and
+/// [`CountPastEnd`](ServiceRecordDecodeError::CountPastEnd) before any
+/// allocation, [`EntryMalformed`](ServiceRecordDecodeError::EntryMalformed),
+/// and [`TrailingBytes`](ServiceRecordDecodeError::TrailingBytes).
+fn decode_service_record(fields: &[u8]) -> Result<EncodedServiceRecord, ServiceRecordDecodeError> {
     let mut reader = Reader::new(fields);
     let identifier = reader
         .array::<32>()
         .map(Identifier::from_bytes)
-        .ok_or(ServiceRecordFrameError::Truncated)?;
-    let sequence = reader.be64().ok_or(ServiceRecordFrameError::Truncated)?;
+        .ok_or(ServiceRecordDecodeError::Truncated)?;
+    let sequence = reader.be64().ok_or(ServiceRecordDecodeError::Truncated)?;
     if sequence == u64::MAX {
-        return Err(ServiceRecordFrameError::SequenceExhausted);
+        return Err(ServiceRecordDecodeError::SequenceExhausted);
     }
-    let count = reader.be32().ok_or(ServiceRecordFrameError::Truncated)?;
+    let count = reader.be32().ok_or(ServiceRecordDecodeError::Truncated)?;
     if count > MAX_SERVICE_RECORD_ENTRIES {
-        return Err(ServiceRecordFrameError::TooManyEntries(count));
+        return Err(ServiceRecordDecodeError::TooManyEntries(count));
     }
     let fits = usize::try_from(count)
         .ok()
         .and_then(|count| count.checked_mul(MIN_ENTRY_LEN))
         .is_some_and(|min| min <= reader.remaining());
     if !fits {
-        return Err(ServiceRecordFrameError::CountPastEnd(count));
+        return Err(ServiceRecordDecodeError::CountPastEnd(count));
     }
     let mut entries = Vec::new();
     for index in 0..count {
         entries
-            .push(read_entry(&mut reader).ok_or(ServiceRecordFrameError::EntryMalformed(index))?);
+            .push(read_entry(&mut reader).ok_or(ServiceRecordDecodeError::EntryMalformed(index))?);
     }
     if reader.remaining() != 0 {
-        return Err(ServiceRecordFrameError::TrailingBytes);
+        return Err(ServiceRecordDecodeError::TrailingBytes);
     }
     Ok(EncodedServiceRecord {
         record: ServiceRecord {
@@ -307,33 +412,47 @@ pub fn decode_service_record(
 }
 
 impl ServiceRecordFrame {
-    /// The identifier the record names, equal to the frame's field.
+    /// The identifier the record names, equal to the frame's field. A reader
+    /// reads it to find the identity's key-event log; it says nothing about
+    /// which identifier the reader asked for.
     #[must_use]
     pub const fn identifier(&self) -> Identifier {
         self.encoded.record.identifier
     }
 
-    /// The record's own sequence, unrelated to the log's.
-    #[must_use]
-    pub const fn sequence(&self) -> u64 {
-        self.encoded.record.sequence
-    }
-
-    /// Verifies the signature strictly under `designated`, the 33-byte key a
-    /// retained chain designates for the service-record role, and returns the
-    /// record only when it verifies.
+    /// Verifies the record for `identifier`, the identifier the reader read,
+    /// under the service key `state` designates, where `state` is the key
+    /// state of that identity's verified key-event log (§3.10.13 "Who signs
+    /// it"), and returns the verified record.
     ///
     /// # Errors
     ///
-    /// [`ServiceRecordFrameError::Signature`] for a key that is not a valid
-    /// compressed P-256 point, a signature whose `s` exceeds half the group
-    /// order, or a signature that does not verify.
-    pub fn verify(&self, designated: &[u8; 33]) -> Result<&ServiceRecord, ServiceRecordFrameError> {
-        let key =
-            P256PublicKey::from_sec1(designated).map_err(ServiceRecordFrameError::Signature)?;
+    /// [`ServiceRecordVerifyError::IdentifierMismatch`] when the record names
+    /// another identifier, before any signature work;
+    /// [`ServiceRecordVerifyError::NoDesignatedKey`] when `state` designates
+    /// no key; [`ServiceRecordVerifyError::Signature`] for a designated key
+    /// that is not a valid compressed P-256 point, a signature whose `s`
+    /// exceeds half the group order, or a signature that does not verify.
+    pub fn verify(
+        &self,
+        identifier: &Identifier,
+        state: &KeyState,
+    ) -> Result<VerifiedServiceRecord, ServiceRecordVerifyError> {
+        if self.encoded.record.identifier != *identifier {
+            return Err(ServiceRecordVerifyError::IdentifierMismatch);
+        }
+        let designated_key = state
+            .designated_service_key()
+            .map_err(ServiceRecordVerifyError::NoDesignatedKey)?;
+        let key = P256PublicKey::from_sec1(&designated_key)
+            .map_err(ServiceRecordVerifyError::Signature)?;
         verify_prehash_strict(&key, &self.signing_digest, &self.signature)
-            .map_err(ServiceRecordFrameError::Signature)?;
-        Ok(&self.encoded.record)
+            .map_err(ServiceRecordVerifyError::Signature)?;
+        Ok(VerifiedServiceRecord {
+            record: self.encoded.record.clone(),
+            designated_key,
+            frame: self.frame.clone(),
+        })
     }
 }
 
@@ -342,14 +461,14 @@ impl ServiceRecordFrame {
 ///
 /// # Errors
 ///
-/// [`ServiceRecordFrameError`] names the first rule the bytes break: the
-/// prefix rules, [`Truncated`](ServiceRecordFrameError::Truncated),
-/// [`IdentifierMismatch`](ServiceRecordFrameError::IdentifierMismatch) before
-/// the rest of the record is read, then every rule of
-/// [`decode_service_record`].
+/// [`ServiceRecordDecodeError`] names the first rule the bytes break: the
+/// prefix rules, [`Truncated`](ServiceRecordDecodeError::Truncated),
+/// [`FrameIdentifierMismatch`](ServiceRecordDecodeError::FrameIdentifierMismatch)
+/// before the rest of the record is read, then every rule of the field-bytes
+/// parser in the order its documentation gives.
 pub fn decode_service_record_frame(
     bytes: &[u8],
-) -> Result<ServiceRecordFrame, ServiceRecordFrameError> {
+) -> Result<ServiceRecordFrame, ServiceRecordDecodeError> {
     let (identifier, value) = split_frame(bytes, SERVICE_RECORD_FRAME_VERSION)?;
     let Some((fields, signature)) = value
         .len()
@@ -357,10 +476,10 @@ pub fn decode_service_record_frame(
         .filter(|at| *at >= RECORD_HEADER_LEN)
         .map(|at| value.split_at(at))
     else {
-        return Err(ServiceRecordFrameError::Truncated);
+        return Err(ServiceRecordDecodeError::Truncated);
     };
     if fields.first_chunk::<32>() != Some(identifier.as_bytes()) {
-        return Err(ServiceRecordFrameError::IdentifierMismatch);
+        return Err(ServiceRecordDecodeError::FrameIdentifierMismatch);
     }
     let encoded = decode_service_record(fields)?;
     let mut sig = [0u8; SIGNATURE_LEN];
@@ -369,33 +488,50 @@ pub fn decode_service_record_frame(
         signing_digest: encoded.signing_digest(),
         encoded,
         signature: sig,
+        frame: bytes.to_vec(),
     })
 }
 
-/// Encodes the frame `0x05 ‖ identifier ‖ fields ‖ signature` from an encoded
-/// record and the designated key's signature over its digest.
+/// Joins an encoded record and the designated key's signature over its
+/// digest into a verified frame.
 ///
-/// Infallible:
+/// The frame is `0x05 ‖ identifier ‖ fields ‖ signature`, verified under
+/// `state`, the writer's own current key state, for the record's own
+/// identifier.
+///
 /// [`encode_service_record`] already refused a record whose `value` would
-/// pass the bound.
-#[must_use]
+/// pass the frame bound, so the frame always decodes.
+///
+/// # Errors
+///
+/// Every error of [`ServiceRecordFrame::verify`]: a signature over another
+/// record, a stale signature from an earlier sequence among them, never
+/// yields frame bytes.
 pub fn encode_service_record_frame(
-    encoded: &EncodedServiceRecord,
+    encoded: EncodedServiceRecord,
     signature: &[u8; SIGNATURE_LEN],
-) -> Vec<u8> {
+    state: &KeyState,
+) -> Result<VerifiedServiceRecord, ServiceRecordVerifyError> {
     let mut value = Vec::with_capacity(encoded.fields.len() + SIGNATURE_LEN);
     value.extend_from_slice(&encoded.fields);
     value.extend_from_slice(signature);
-    join_frame(
-        SERVICE_RECORD_FRAME_VERSION,
-        &encoded.record.identifier,
-        &value,
-    )
+    let identifier = encoded.record.identifier;
+    let frame = ServiceRecordFrame {
+        signing_digest: encoded.signing_digest(),
+        frame: join_frame(SERVICE_RECORD_FRAME_VERSION, &identifier, &value),
+        encoded,
+        signature: *signature,
+    };
+    frame.verify(&identifier, state)
 }
 
 #[cfg(test)]
 mod tests {
     use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
+    use scp_did::{
+        CustodyType, EntryRole, FixedCommitment, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole,
+        StandingCommitment,
+    };
 
     use super::*;
 
@@ -410,8 +546,53 @@ mod tests {
         0x25, 0x51,
     ];
 
+    /// The seeds of the keys [`state`] lists: a root member, `#active` and a
+    /// host key.
+    const ROOT: u8 = 1;
+    const ACTIVE: u8 = 2;
+    const HOST: u8 = 3;
+
     fn key(seed: u8) -> P256SecretKey {
         P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[seed; 32])
+    }
+
+    fn key_entry(seed: u8, role: EntryRole) -> KeyEntry {
+        KeyEntry {
+            key: key(seed).public_key().to_compressed(),
+            role,
+            condition: KeyCondition::Current,
+            compromised_from: 0,
+            custody_type: CustodyType::Software,
+            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        }
+    }
+
+    /// A key state listing `ROOT` as its root member, `active` as `#active`
+    /// and `HOST` as a host key, each `Current`.
+    fn state_with_active(active: u8) -> KeyState {
+        KeyState {
+            root_threshold: 1,
+            keys: vec![
+                key_entry(ROOT, EntryRole::RootMember),
+                key_entry(active, EntryRole::Active),
+                key_entry(
+                    HOST,
+                    EntryRole::Host {
+                        wrap_key: key(HOST + 10).public_key().to_compressed(),
+                    },
+                ),
+            ],
+            service_key_role: KeyRole::Active,
+            delegator: Identifier::ZERO,
+            standing_commitment: StandingCommitment::Fixed(FixedCommitment {
+                commitments: Vec::new(),
+                next_threshold: 1,
+            }),
+        }
+    }
+
+    fn state() -> KeyState {
+        state_with_active(ACTIVE)
     }
 
     fn entry(id: &str, entry_type: &str, endpoint: &str) -> ServiceEntry {
@@ -433,21 +614,57 @@ mod tests {
         ]
     }
 
-    fn record(sequence: u64, entries: Vec<ServiceEntry>) -> ServiceRecord {
+    fn record_of(
+        identifier: Identifier,
+        sequence: u64,
+        entries: Vec<ServiceEntry>,
+    ) -> ServiceRecord {
         ServiceRecord {
-            identifier: IDENTIFIER,
+            identifier,
             sequence,
             entries,
         }
     }
 
-    fn signed_frame(
-        key: &P256SecretKey,
+    fn record(sequence: u64, entries: Vec<ServiceEntry>) -> ServiceRecord {
+        record_of(IDENTIFIER, sequence, entries)
+    }
+
+    /// The signature of `signer` over `record`'s digest.
+    fn signature(
+        signer: u8,
+        record: &ServiceRecord,
+    ) -> Result<[u8; SIGNATURE_LEN], Box<dyn std::error::Error>> {
+        let encoded = encode_service_record(record)?;
+        Ok(sign_prehash_rfc6979(
+            &key(signer),
+            &encoded.signing_digest(),
+        )?)
+    }
+
+    /// The frame bytes of `record` signed by `signer`, joined without the
+    /// writer's check, as a node or an attacker can serve them.
+    fn served_frame(
+        signer: u8,
         record: &ServiceRecord,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let encoded = encode_service_record(record)?;
-        let signature = sign_prehash_rfc6979(key, &encoded.signing_digest())?;
-        Ok(encode_service_record_frame(&encoded, &signature))
+        let mut value = encoded.fields().to_vec();
+        value.extend_from_slice(&signature(signer, record)?);
+        Ok(join_frame(
+            SERVICE_RECORD_FRAME_VERSION,
+            &record.identifier,
+            &value,
+        ))
+    }
+
+    /// `record` signed by `#active` and joined under [`state`].
+    fn verified(
+        record: &ServiceRecord,
+    ) -> Result<VerifiedServiceRecord, Box<dyn std::error::Error>> {
+        let encoded = encode_service_record(record)?;
+        let signature = signature(ACTIVE, record)?;
+        Ok(encode_service_record_frame(encoded, &signature, &state())?)
     }
 
     /// A frame over hand-built field bytes, which no encoder would write.
@@ -483,46 +700,155 @@ mod tests {
         out
     }
 
-    fn node_urls_of(endpoints: &[&str]) -> Vec<String> {
-        let entries = endpoints
-            .iter()
-            .enumerate()
-            .map(|(i, url)| entry(&format!("#node-{i}"), SCP_NODE_TYPE, url))
-            .collect();
-        record(1, entries)
+    fn node_urls_of_entries(
+        entries: Vec<ServiceEntry>,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        Ok(verified(&record(1, entries))?
             .node_urls()
             .iter()
             .map(|url| url.as_str().to_owned())
-            .collect()
+            .collect())
+    }
+
+    fn node_urls_of(endpoints: &[&str]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        node_urls_of_entries(
+            endpoints
+                .iter()
+                .enumerate()
+                .map(|(i, url)| entry(&format!("#node-{i}"), SCP_NODE_TYPE, url))
+                .collect(),
+        )
     }
 
     #[test]
     fn a_record_round_trips_and_verify_yields_it_only_under_its_key() -> TestResult {
-        let signer = key(1);
         let original = record(4, entries());
-        let decoded = decode_service_record_frame(&signed_frame(&signer, &original)?)?;
+        let bytes = served_frame(ACTIVE, &original)?;
+        let decoded = decode_service_record_frame(&bytes)?;
         assert_eq!(decoded.identifier(), IDENTIFIER);
-        assert_eq!(decoded.sequence(), 4);
+        let read = decoded.verify(&IDENTIFIER, &state())?;
+        assert_eq!(read.identifier(), IDENTIFIER);
+        assert_eq!(read.sequence(), 4);
+        assert_eq!(read.entries(), original.entries.as_slice());
         assert_eq!(
-            decoded.verify(&signer.public_key().to_compressed())?,
-            &original
+            read.designated_key(),
+            &key(ACTIVE).public_key().to_compressed()
         );
+        assert_eq!(read.frame(), bytes.as_slice());
         assert_eq!(
-            decoded.verify(&key(2).public_key().to_compressed()),
-            Err(ServiceRecordFrameError::Signature(
+            decoded.verify(&IDENTIFIER, &state_with_active(4)),
+            Err(ServiceRecordVerifyError::Signature(
                 P256Error::VerificationFailed
             ))
         );
         Ok(())
     }
 
+    /// The writer's join builds the frame a reader decodes and verifies to
+    /// the same value.
     #[test]
-    fn a_record_naming_another_identifier_is_refused() -> TestResult {
-        let mut bytes = signed_frame(&key(1), &record(4, entries()))?;
+    fn the_writers_frame_verifies_for_a_reader() -> TestResult {
+        let written = verified(&record(4, entries()))?;
+        let read = decode_service_record_frame(written.frame())?.verify(&IDENTIFIER, &state())?;
+        assert_eq!(read, written);
+        Ok(())
+    }
+
+    #[test]
+    fn a_frame_whose_field_names_another_identifier_is_refused() -> TestResult {
+        let mut bytes = served_frame(ACTIVE, &record(4, entries()))?;
         bytes[1] ^= 1;
         assert_eq!(
             decode_service_record_frame(&bytes),
-            Err(ServiceRecordFrameError::IdentifierMismatch)
+            Err(ServiceRecordDecodeError::FrameIdentifierMismatch)
+        );
+        Ok(())
+    }
+
+    /// A record naming another identifier is refused before any signature
+    /// work: the key state here designates no key, and the identifier check
+    /// still answers first.
+    #[test]
+    fn a_record_naming_another_identifier_is_refused_before_the_signature() -> TestResult {
+        let decoded = decode_service_record_frame(&served_frame(ACTIVE, &record(4, entries()))?)?;
+        let mut no_designation = state();
+        no_designation.service_key_role = KeyRole::RootMember;
+        assert_eq!(
+            decoded.verify(&Identifier::from_bytes([8; 32]), &no_designation),
+            Err(ServiceRecordVerifyError::IdentifierMismatch)
+        );
+        Ok(())
+    }
+
+    /// Identities J and I designate the same key bytes. J's genuine record,
+    /// served to a reader of I, is refused; read for J it verifies.
+    #[test]
+    fn a_record_for_another_identity_sharing_the_key_is_refused() -> TestResult {
+        let j = Identifier::from_bytes([7; 32]);
+        let decoded =
+            decode_service_record_frame(&served_frame(ACTIVE, &record_of(j, 4, entries()))?)?;
+        let i_state = state();
+        assert_eq!(
+            decoded.verify(&IDENTIFIER, &i_state),
+            Err(ServiceRecordVerifyError::IdentifierMismatch)
+        );
+        assert_eq!(decoded.verify(&j, &i_state)?.identifier(), j);
+        Ok(())
+    }
+
+    /// A root member and a host key of the same state are listed `Current`,
+    /// and neither signs the record.
+    #[test]
+    fn a_record_signed_by_a_root_member_or_a_host_key_is_refused() -> TestResult {
+        for signer in [ROOT, HOST] {
+            let decoded =
+                decode_service_record_frame(&served_frame(signer, &record(4, entries()))?)?;
+            assert_eq!(
+                decoded.verify(&IDENTIFIER, &state()),
+                Err(ServiceRecordVerifyError::Signature(
+                    P256Error::VerificationFailed
+                )),
+                "signer {signer}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_state_designating_no_key_is_refused() -> TestResult {
+        let decoded = decode_service_record_frame(&served_frame(ACTIVE, &record(4, entries()))?)?;
+        let mut no_active = state();
+        no_active
+            .keys
+            .retain(|entry| entry.role != EntryRole::Active);
+        assert_eq!(
+            decoded.verify(&IDENTIFIER, &no_active),
+            Err(ServiceRecordVerifyError::NoDesignatedKey(
+                ServiceKeyDesignationError::NoCurrentKey
+            ))
+        );
+        let mut host_role = state();
+        host_role.service_key_role = KeyRole::Host;
+        assert_eq!(
+            decoded.verify(&IDENTIFIER, &host_role),
+            Err(ServiceRecordVerifyError::NoDesignatedKey(
+                ServiceKeyDesignationError::RoleNotActive(KeyRole::Host)
+            ))
+        );
+        Ok(())
+    }
+
+    /// A signature over sequence n joined to the record at n + 1 is refused,
+    /// and no frame bytes come back.
+    #[test]
+    fn a_stale_signature_is_refused_by_the_writers_join() -> TestResult {
+        let stale = signature(ACTIVE, &record(4, entries()))?;
+        let next = encode_service_record(&record(5, entries()))?;
+        assert_eq!(
+            encode_service_record_frame(next, &stale, &state()),
+            Err(ServiceRecordVerifyError::Signature(
+                P256Error::VerificationFailed
+            ))
         );
         Ok(())
     }
@@ -534,7 +860,7 @@ mod tests {
         fields.extend_from_slice(&0u32.to_be_bytes());
         assert_eq!(
             decode_service_record_frame(&raw_frame(&fields)),
-            Err(ServiceRecordFrameError::SequenceExhausted)
+            Err(ServiceRecordDecodeError::SequenceExhausted)
         );
     }
 
@@ -542,7 +868,7 @@ mod tests {
     fn the_maximum_sequence_is_refused_by_the_encoder() {
         assert_eq!(
             encode_service_record(&record(u64::MAX, entries())),
-            Err(ServiceRecordFrameError::SequenceExhausted)
+            Err(ServiceRecordEncodeError::SequenceExhausted)
         );
         assert!(encode_service_record(&record(u64::MAX - 1, entries())).is_ok());
     }
@@ -555,7 +881,7 @@ mod tests {
         fields.push(0);
         assert_eq!(
             decode_service_record_frame(&raw_frame(&fields)),
-            Err(ServiceRecordFrameError::TrailingBytes)
+            Err(ServiceRecordDecodeError::TrailingBytes)
         );
         Ok(())
     }
@@ -571,12 +897,11 @@ mod tests {
                 )
             })
             .collect();
-        let signer = key(1);
         let original = record(1, many);
-        let decoded = decode_service_record_frame(&signed_frame(&signer, &original)?)?;
+        let decoded = decode_service_record_frame(&served_frame(ACTIVE, &original)?)?;
         assert_eq!(
-            decoded.verify(&signer.public_key().to_compressed())?,
-            &original
+            decoded.verify(&IDENTIFIER, &state())?.entries(),
+            original.entries.as_slice()
         );
         Ok(())
     }
@@ -594,7 +919,7 @@ mod tests {
             .collect();
         assert_eq!(
             encode_service_record(&record(1, many)),
-            Err(ServiceRecordFrameError::TooManyEntries(65))
+            Err(ServiceRecordEncodeError::TooManyEntries(65))
         );
     }
 
@@ -606,20 +931,43 @@ mod tests {
         fields.extend_from_slice(&[0; 65 * MIN_ENTRY_LEN]);
         assert_eq!(
             decode_service_record_frame(&raw_frame(&fields)),
-            Err(ServiceRecordFrameError::TooManyEntries(65))
+            Err(ServiceRecordDecodeError::TooManyEntries(65))
         );
     }
 
-    /// A count of 2 with the bytes of one empty entry: within the cap, past
-    /// the bytes, refused before any entry is read.
+    /// The `CountPastEnd` bound at its edge: a count of 2 over 23 bytes is
+    /// past the bytes, over 24 zero bytes it is two entries of three empty
+    /// strings.
     #[test]
-    fn a_count_within_the_cap_past_the_bytes_refused_as_count_past_end() {
-        let mut fields = header(2);
-        fields.extend_from_slice(&[0; MIN_ENTRY_LEN]);
+    fn a_count_past_the_bytes_is_refused_at_the_exact_bound() -> TestResult {
+        let mut short = header(2);
+        short.extend_from_slice(&[0; 2 * MIN_ENTRY_LEN - 1]);
         assert_eq!(
-            decode_service_record_frame(&raw_frame(&fields)),
-            Err(ServiceRecordFrameError::CountPastEnd(2))
+            decode_service_record_frame(&raw_frame(&short)),
+            Err(ServiceRecordDecodeError::CountPastEnd(2))
         );
+        let empty = record(1, vec![entry("", "", ""), entry("", "", "")]);
+        let encoded = encode_service_record(&empty)?;
+        let mut exact = header(2);
+        exact.extend_from_slice(&[0; 2 * MIN_ENTRY_LEN]);
+        assert_eq!(encoded.fields(), exact.as_slice());
+        let decoded = decode_service_record_frame(&served_frame(ACTIVE, &empty)?)?;
+        assert_eq!(
+            decoded.verify(&IDENTIFIER, &state())?.entries(),
+            empty.entries.as_slice()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_with_no_entries_signs_decodes_and_verifies() -> TestResult {
+        let none = record(1, Vec::new());
+        assert_eq!(encode_service_record(&none)?.fields(), header(0).as_slice());
+        let written = verified(&none)?;
+        let read = decode_service_record_frame(written.frame())?.verify(&IDENTIFIER, &state())?;
+        assert!(read.entries().is_empty());
+        assert!(read.node_urls().is_empty());
+        Ok(())
     }
 
     #[test]
@@ -629,7 +977,7 @@ mod tests {
         fields.extend_from_slice(&[0; 8]);
         assert_eq!(
             decode_service_record_frame(&raw_frame(&fields)),
-            Err(ServiceRecordFrameError::EntryMalformed(0))
+            Err(ServiceRecordDecodeError::EntryMalformed(0))
         );
     }
 
@@ -641,7 +989,7 @@ mod tests {
         fields.extend_from_slice(&[0; 8]);
         assert_eq!(
             decode_service_record_frame(&raw_frame(&fields)),
-            Err(ServiceRecordFrameError::EntryMalformed(0))
+            Err(ServiceRecordDecodeError::EntryMalformed(0))
         );
     }
 
@@ -662,7 +1010,7 @@ mod tests {
         fields.extend_from_slice(&[3; 32]);
         assert_eq!(
             decode_service_record_frame(&raw_frame(&fields)),
-            Err(ServiceRecordFrameError::TrailingBytes)
+            Err(ServiceRecordDecodeError::TrailingBytes)
         );
         Ok(())
     }
@@ -672,31 +1020,46 @@ mod tests {
         let bytes = join_frame(SERVICE_RECORD_FRAME_VERSION, &Identifier::ZERO, &[0; 107]);
         assert_eq!(
             decode_service_record_frame(&bytes),
-            Err(ServiceRecordFrameError::Truncated)
+            Err(ServiceRecordDecodeError::Truncated)
         );
     }
 
     #[test]
     fn a_high_s_signature_is_refused() -> TestResult {
-        let signer = key(1);
-        let encoded = encode_service_record(&record(4, entries()))?;
-        let signature = sign_prehash_rfc6979(&signer, &encoded.signing_digest())?;
-        let frame = encode_service_record_frame(&encoded, &high_s_form(&signature));
+        let original = record(4, entries());
+        let encoded = encode_service_record(&original)?;
+        let high = high_s_form(&signature(ACTIVE, &original)?);
         assert_eq!(
-            decode_service_record_frame(&frame)?.verify(&signer.public_key().to_compressed()),
-            Err(ServiceRecordFrameError::Signature(P256Error::HighS))
+            encode_service_record_frame(encoded.clone(), &high, &state()),
+            Err(ServiceRecordVerifyError::Signature(P256Error::HighS))
+        );
+        let mut value = encoded.fields().to_vec();
+        value.extend_from_slice(&high);
+        let served = join_frame(SERVICE_RECORD_FRAME_VERSION, &IDENTIFIER, &value);
+        assert_eq!(
+            decode_service_record_frame(&served)?.verify(&IDENTIFIER, &state()),
+            Err(ServiceRecordVerifyError::Signature(P256Error::HighS))
         );
         Ok(())
     }
 
     #[test]
     fn an_invalid_designated_point_is_refused() -> TestResult {
-        let decoded = decode_service_record_frame(&signed_frame(&key(1), &record(4, entries()))?)?;
-        let mut uncompressed_prefix = key(1).public_key().to_compressed();
+        let decoded = decode_service_record_frame(&served_frame(ACTIVE, &record(4, entries()))?)?;
+        let with_key = |bytes: [u8; 33]| {
+            let mut state = state();
+            for entry in &mut state.keys {
+                if entry.role == EntryRole::Active {
+                    entry.key = bytes;
+                }
+            }
+            state
+        };
+        let mut uncompressed_prefix = key(ACTIVE).public_key().to_compressed();
         uncompressed_prefix[0] = 0x04;
         assert_eq!(
-            decoded.verify(&uncompressed_prefix),
-            Err(ServiceRecordFrameError::Signature(
+            decoded.verify(&IDENTIFIER, &with_key(uncompressed_prefix)),
+            Err(ServiceRecordVerifyError::Signature(
                 P256Error::InvalidPointPrefix { len: 33, prefix: 4 }
             ))
         );
@@ -705,89 +1068,164 @@ mod tests {
         off_curve[0] = 0x02;
         off_curve[32] = 1;
         assert_eq!(
-            decoded.verify(&off_curve),
-            Err(ServiceRecordFrameError::Signature(
+            decoded.verify(&IDENTIFIER, &with_key(off_curve)),
+            Err(ServiceRecordVerifyError::Signature(
                 P256Error::PointNotOnCurve
             ))
         );
         Ok(())
     }
 
-    /// 64 entries, within the cap, whose 4,096-byte endpoints carry the
-    /// fields and the signature past the 262,111-byte `value` bound.
+    /// The encoder's bound is the frame decoder's: a record whose `value` is
+    /// exactly `MAX_RECORD_FRAME_VALUE_LEN` encodes, signs and round-trips
+    /// through the frame decoder, and one more endpoint byte is refused.
     #[test]
-    fn a_record_whose_fields_pass_the_frame_bound_is_refused_by_the_encoder() {
-        let endpoint = "x".repeat(4_096);
-        let many = (0..64)
-            .map(|i| entry(&format!("#e{i:02}"), SCP_NODE_TYPE, &endpoint))
-            .collect();
-        // 44 header bytes, and per entry 12 length bytes, a 4-byte id, a
-        // 7-byte type and the endpoint: 44 + 64 × (12 + 4 + 7 + 4,096).
-        let fields = 44 + 64 * (12 + 4 + 7 + 4_096);
+    fn the_encoders_frame_bound_is_the_decoders() -> TestResult {
+        let (id, entry_type) = ("#e", SCP_NODE_TYPE);
+        let endpoint_len = MAX_RECORD_FRAME_VALUE_LEN
+            - SIGNATURE_LEN
+            - RECORD_HEADER_LEN
+            - MIN_ENTRY_LEN
+            - id.len()
+            - entry_type.len();
+        let at_bound = record(1, vec![entry(id, entry_type, &"x".repeat(endpoint_len))]);
+        let encoded = encode_service_record(&at_bound)?;
         assert_eq!(
-            encode_service_record(&record(1, many)),
-            Err(ServiceRecordFrameError::Prefix(
-                FramePrefixError::ValueTooLarge(fields + SIGNATURE_LEN)
+            encoded.fields().len() + SIGNATURE_LEN,
+            MAX_RECORD_FRAME_VALUE_LEN
+        );
+        let written = verified(&at_bound)?;
+        let read = decode_service_record_frame(written.frame())?.verify(&IDENTIFIER, &state())?;
+        assert_eq!(read, written);
+        let past = record(
+            1,
+            vec![entry(id, entry_type, &"x".repeat(endpoint_len + 1))],
+        );
+        assert_eq!(
+            encode_service_record(&past),
+            Err(ServiceRecordEncodeError::ValueTooLarge(
+                MAX_RECORD_FRAME_VALUE_LEN + 1
             ))
         );
+        Ok(())
     }
 
     #[test]
-    fn node_urls_skip_a_query() {
+    fn a_node_entry_built_from_a_node_url_carries_its_canonical_form() -> TestResult {
+        let url = NodeUrl::new("WSS://Node.Example:443/scp/v1/")?;
+        let built = ServiceEntry::scp_node("#node-1".to_owned(), &url);
         assert_eq!(
-            node_urls_of(&["wss://a.example/scp/v1?region=eu", "wss://b.example/scp/v1"]),
-            ["wss://b.example/scp/v1"]
+            built,
+            entry("#node-1", SCP_NODE_TYPE, "wss://node.example/scp/v1")
         );
-    }
-
-    #[test]
-    fn node_urls_skip_a_fragment() {
         assert_eq!(
-            node_urls_of(&["wss://a.example/scp/v1#top", "wss://b.example/scp/v1"]),
-            ["wss://b.example/scp/v1"]
-        );
-    }
-
-    #[test]
-    fn node_urls_skip_user_information() {
-        assert_eq!(
-            node_urls_of(&["wss://user@a.example/scp/v1", "wss://b.example/scp/v1"]),
-            ["wss://b.example/scp/v1"]
-        );
-    }
-
-    #[test]
-    fn node_urls_skip_a_path_other_than_scp_v1() {
-        assert_eq!(
-            node_urls_of(&["wss://a.example/scp/v2", "wss://b.example/scp/v1"]),
-            ["wss://b.example/scp/v1"]
-        );
-    }
-
-    #[test]
-    fn node_urls_return_the_canonical_form() {
-        assert_eq!(
-            node_urls_of(&["WSS://Node.Example:443/scp/v1/"]),
+            node_urls_of_entries(vec![built])?,
             ["wss://node.example/scp/v1"]
         );
+        Ok(())
     }
 
-    /// Record order is kept across a skipped entry, and an
-    /// `IdentityPrivateState` entry whose URL passes every rule is not a node
-    /// URL.
     #[test]
-    fn node_urls_keep_record_order_and_read_no_other_type() {
-        let mixed = record(
-            1,
-            vec![
+    fn node_urls_skip_a_query() -> TestResult {
+        assert_eq!(
+            node_urls_of(&["wss://a.example/scp/v1?region=eu", "wss://b.example/scp/v1"])?,
+            ["wss://b.example/scp/v1"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn node_urls_skip_a_fragment() -> TestResult {
+        assert_eq!(
+            node_urls_of(&["wss://a.example/scp/v1#top", "wss://b.example/scp/v1"])?,
+            ["wss://b.example/scp/v1"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn node_urls_skip_user_information() -> TestResult {
+        assert_eq!(
+            node_urls_of(&["wss://user@a.example/scp/v1", "wss://b.example/scp/v1"])?,
+            ["wss://b.example/scp/v1"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn node_urls_skip_a_path_other_than_scp_v1() -> TestResult {
+        assert_eq!(
+            node_urls_of(&["wss://a.example/scp/v2", "wss://b.example/scp/v1"])?,
+            ["wss://b.example/scp/v1"]
+        );
+        Ok(())
+    }
+
+    /// §18.2.1: a `ws` URL names an address literal, parsed strictly.
+    #[test]
+    fn node_urls_skip_a_ws_url_naming_a_host_name() -> TestResult {
+        assert_eq!(
+            node_urls_of(&[
+                "ws://a.example/scp/v1",
+                "ws://2130706433/scp/v1",
+                "ws://0x7f.1/scp/v1",
+                "ws://203.0.113.42:8443/scp/v1",
+                "ws://[2001:db8::1]/scp/v1",
+                "wss://a.example/scp/v1",
+            ])?,
+            [
+                "ws://203.0.113.42:8443/scp/v1",
+                "ws://[2001:db8::1]/scp/v1",
+                "wss://a.example/scp/v1",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn node_urls_return_the_canonical_form() -> TestResult {
+        assert_eq!(
+            node_urls_of(&["WSS://Node.Example:443/scp/v1/"])?,
+            ["wss://node.example/scp/v1"]
+        );
+        Ok(())
+    }
+
+    /// Two spellings of one URL name one node, kept at the first entry's
+    /// position.
+    #[test]
+    fn node_urls_return_each_canonical_url_once_at_its_first_position() -> TestResult {
+        assert_eq!(
+            node_urls_of(&[
+                "wss://b.example/scp/v1",
+                "WSS://A.example:443/scp/v1/",
+                "wss://c.example/scp/v1",
+                "wss://a.example/scp/v1",
+            ])?,
+            [
+                "wss://b.example/scp/v1",
+                "wss://a.example/scp/v1",
+                "wss://c.example/scp/v1",
+            ]
+        );
+        Ok(())
+    }
+
+    /// Record order is kept across a skipped entry; an `IdentityPrivateState`
+    /// entry whose URL passes every rule is not a node URL, and the type
+    /// match is exact, so `scpnode` is another type.
+    #[test]
+    fn node_urls_keep_record_order_and_read_no_other_type() -> TestResult {
+        assert_eq!(
+            node_urls_of_entries(vec![
                 entry("#c", SCP_NODE_TYPE, "wss://c.example/scp/v1"),
                 entry("#p", IDENTITY_PRIVATE_STATE_TYPE, "wss://p.example/scp/v1"),
+                entry("#lower", "scpnode", "wss://l.example/scp/v1"),
                 entry("#bad", SCP_NODE_TYPE, "wss://bad.example/x"),
                 entry("#a", SCP_NODE_TYPE, "wss://a.example/scp/v1"),
-            ],
+            ])?,
+            ["wss://c.example/scp/v1", "wss://a.example/scp/v1"]
         );
-        let urls = mixed.node_urls();
-        let urls: Vec<&str> = urls.iter().map(NodeUrl::as_str).collect();
-        assert_eq!(urls, ["wss://c.example/scp/v1", "wss://a.example/scp/v1"]);
+        Ok(())
     }
 }

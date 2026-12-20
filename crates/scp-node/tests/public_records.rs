@@ -36,8 +36,8 @@ use scp_node::{ApplicationNode, DhtMode, IdentitySource, Node, NodeConfig, Reach
 use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_protocol::node::{
-    NodeRecordKind, SCP_NODE_TYPE, ServiceEntry, ServiceRecord, classify_node_record,
-    encode_key_event_frame, encode_service_record, encode_service_record_frame, join_frame,
+    NodeRecordKind, SCP_NODE_TYPE, SERVICE_RECORD_FRAME_VERSION, ServiceEntry, ServiceRecord,
+    classify_node_record, encode_key_event_frame, encode_service_record, join_frame,
 };
 use scp_relay_client::{BlobLifetime, ClientMessage, RelayMessage, code};
 use scp_transport::native::public_records::{
@@ -225,7 +225,10 @@ impl Identity {
     }
 
     /// A service record at `sequence` naming the endpoint host `host`,
-    /// signed by `signer`: two hosts give two records at one sequence.
+    /// signed by `signer`: two hosts give two records at one sequence. The
+    /// frame is joined without the writer's check, as a publisher holding
+    /// any key can send it, so a node test can serve a record its identity
+    /// never designated a key for.
     fn service_record_at(&self, sequence: u64, signer: &P256SecretKey, host: &str) -> Vec<u8> {
         let encoded = encode_service_record(&ServiceRecord {
             identifier: self.id,
@@ -237,8 +240,9 @@ impl Identity {
             }],
         })
         .unwrap();
-        let signature = sign(signer, &encoded.signing_digest());
-        encode_service_record_frame(&encoded, &signature)
+        let mut value = encoded.fields().to_vec();
+        value.extend_from_slice(&sign(signer, &encoded.signing_digest()));
+        join_frame(SERVICE_RECORD_FRAME_VERSION, &self.id, &value)
     }
 }
 

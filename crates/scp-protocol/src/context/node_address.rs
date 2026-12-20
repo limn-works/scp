@@ -328,9 +328,10 @@ mod tests {
             NodeAddress::from_bytes(&encode(&[0xff, 0xfe], &ABSENT_SENTINEL)),
             Err(NodeAddressError::UrlNotUtf8)
         );
-        // A bridge beside a ws URL.
+        // A bridge beside a ws URL naming an address literal, which a direct
+        // address may carry and a bridge may not.
         assert_eq!(
-            NodeAddress::from_bytes(&encode(b"ws://bridge.example.com/scp/v1", &good_body)),
+            NodeAddress::from_bytes(&encode(b"ws://192.0.2.7/scp/v1", &good_body)),
             Err(NodeAddressError::PlaintextBridge)
         );
         let url = b"wss://bridge.example.com/scp/v1";
