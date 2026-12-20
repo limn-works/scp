@@ -1116,6 +1116,7 @@ async fn application_layer_demo() {
     let mut role_state = ContextRoleState::new(
         outlet_ctx.to_owned(),
         ALICE_DID,
+        scp_core::context::ContextMode::Encrypted,
         default_ceiling(),
         vec![],
         &scp_clock::TestClock::new(1_700_000_000),

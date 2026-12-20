@@ -157,6 +157,7 @@ mod tests {
         let role_state = ContextRoleState::new(
             context_id,
             "did:dht:z6MkTestCreator",
+            scp_protocol::context::ContextMode::Encrypted,
             default_ceiling(),
             Vec::new(),
             &scp_clock::SystemClock,

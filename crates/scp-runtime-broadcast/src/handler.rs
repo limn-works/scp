@@ -896,6 +896,7 @@ mod tests {
         state.role_state = ContextRoleState::new(
             ctx_hex.clone(),
             CREATOR_DID,
+            ContextMode::Broadcast,
             ceiling,
             vec![],
             &scp_clock::SystemClock,

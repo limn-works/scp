@@ -1324,6 +1324,7 @@ mod tests {
         let role_state = ContextRoleState::new(
             "ctx-snap-1",
             "did:dht:z6MkCreator",
+            scp_protocol::context::ContextMode::Encrypted,
             scp_protocol::context::roles::CapabilityCeiling::new(std::iter::empty()),
             vec![],
             &scp_clock::SystemClock,

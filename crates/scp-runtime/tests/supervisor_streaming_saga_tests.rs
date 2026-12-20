@@ -397,6 +397,7 @@ fn ss_registry() -> OutletRegistry {
     let mut role_state = ContextRoleState::new(
         hex::encode(SS_TARGET),
         &ss_invoker().0,
+        scp_protocol::context::ContextMode::Encrypted,
         default_ceiling(),
         vec![],
         &scp_clock::TestClock::new(SS_NOW),
