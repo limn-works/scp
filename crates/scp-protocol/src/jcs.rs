@@ -67,7 +67,7 @@ pub const I_JSON_MAX_INTEGER: u64 = 1 << 53;
 /// integer of a `GovernanceAction` to the range −(2^53 − 1) to 2^53 − 1, and
 /// §5.12.3.5 holds every integer of a context's genesis parameters to the same
 /// range.
-pub const I_JSON_SAFE_MAX_INTEGER: u64 = (1 << 53) - 1;
+pub(crate) const I_JSON_SAFE_MAX_INTEGER: u64 = (1 << 53) - 1;
 
 /// The integer range a JCS value is checked against.
 ///
@@ -75,7 +75,7 @@ pub const I_JSON_SAFE_MAX_INTEGER: u64 = (1 << 53) - 1;
 /// [`Exact`](Self::Exact); `05-contexts.md` §5.9.1 bounds a `GovernanceAction`
 /// at [`Safe`](Self::Safe).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IntegerBound {
+pub(crate) enum IntegerBound {
     /// Magnitude at most 2^53 ([`I_JSON_MAX_INTEGER`]).
     Exact,
     /// Magnitude at most 2^53 − 1 ([`I_JSON_SAFE_MAX_INTEGER`]).
@@ -150,7 +150,7 @@ pub fn require_i_json(value: &serde_json::Value) -> Result<(), IJsonViolation> {
 ///
 /// Returns [`IJsonViolation`] naming the JSON Pointer of the first number that
 /// is not finite or whose integer magnitude exceeds `bound`.
-pub fn require_i_json_within(
+pub(crate) fn require_i_json_within(
     value: &serde_json::Value,
     bound: IntegerBound,
 ) -> Result<(), IJsonViolation> {
