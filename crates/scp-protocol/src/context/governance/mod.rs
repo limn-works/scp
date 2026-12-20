@@ -3134,7 +3134,7 @@ mod tests {
             },
             GovernanceAction::TransferAdmin { new_admin: bob() },
             GovernanceAction::CreateChildContext {
-                params: Box::new(ContextParams::default()),
+                params: Box::new(ContextParams::for_test()),
             },
             GovernanceAction::SuspendCapability {
                 did: bob(),
@@ -3226,7 +3226,7 @@ mod tests {
             },
             GovernanceAction::LockEconomicPolicy,
             GovernanceAction::ProposeContextMigration {
-                new_context_params: Box::new(crate::context::params::ContextParams::default()),
+                new_context_params: Box::new(crate::context::params::ContextParams::for_test()),
                 reason: "protocol upgrade".to_owned(),
                 grace_period_secs: 604_800,
                 auto_invite: true,
@@ -3711,7 +3711,7 @@ mod tests {
             },
             GovernanceAction::TransferAdmin { new_admin: carol() },
             GovernanceAction::CreateChildContext {
-                params: Box::new(ContextParams::default()),
+                params: Box::new(ContextParams::for_test()),
             },
             GovernanceAction::SetEconomicPolicy {
                 policy: crate::economy::types::EconomicPolicy {

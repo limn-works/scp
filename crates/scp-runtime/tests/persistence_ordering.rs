@@ -306,7 +306,7 @@ async fn setup_context_with_member(supervisor: &Arc<Supervisor>, ctx_id: &str) {
     let params = ContextParams {
         ceiling: suspension_ceiling(),
         governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let handle = supervisor
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())

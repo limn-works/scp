@@ -939,7 +939,7 @@ fn unkeyed_actions() -> Vec<GovernanceAction> {
             additional_secs: 60,
         },
         GovernanceAction::CreateChildContext {
-            params: Box::new(ContextParams::default()),
+            params: Box::new(ContextParams::for_test()),
         },
         GovernanceAction::ModifyPruningPolicy {
             new_policy: PruningPolicy::default(),
@@ -963,7 +963,7 @@ fn unkeyed_actions() -> Vec<GovernanceAction> {
             purpose: "hosting".to_owned(),
         },
         GovernanceAction::ProposeContextMigration {
-            new_context_params: Box::new(ContextParams::default()),
+            new_context_params: Box::new(ContextParams::for_test()),
             reason: "move".to_owned(),
             grace_period_secs: 60,
             auto_invite: false,

@@ -148,16 +148,11 @@ pub enum ContextCommand {
 ///
 /// Every field is owned (`Vec<u8>`, `String`, `DID`, `ContextParams`)
 /// rather than borrowed so the command can cross the actor mailbox
-/// without lifetime juggling. The handler reconstructs an ephemeral
-/// [`ContextHandle`](crate::context::ContextHandle) on the receive
-/// side to match the legacy method's signature.
+/// without lifetime juggling. It carries no params: the handler acts under
+/// the actor's own handle.
 pub struct SendMessagePayload {
     /// Context identifier (plain string, matches the legacy API).
     pub context_id: String,
-    /// Creation-time parameters used to rebuild an ephemeral
-    /// [`ContextHandle`](crate::context::ContextHandle) on the handler
-    /// side. Cloned from the caller's handle at dispatch time.
-    pub params: scp_protocol::context::params::ContextParams,
     /// Sender DID.
     pub sender_did: scp_did::DID,
     /// Plaintext payload to encrypt and send.
@@ -780,16 +775,10 @@ pub type CompareRemoteCheckpointReply =
 
 /// Payload for [`MessagingCommand::SendPseudonymAnnouncement`]. Boxed
 /// inside the variant so the enum's variant sizes stay uniform under
-/// `clippy::large_enum_variant` despite carrying
-/// [`ContextParams`](scp_protocol::context::params::ContextParams)
-/// (~1KB) and a zeroizing signing key.
+/// `clippy::large_enum_variant` despite carrying a zeroizing signing key.
 pub struct SendPseudonymAnnouncementPayload {
     /// Context identifier (plain string, matches the legacy API).
     pub context_id: String,
-    /// Creation-time parameters used to rebuild an ephemeral
-    /// [`ContextHandle`](crate::context::ContextHandle) on the handler
-    /// side. Cloned from the caller's handle at dispatch time.
-    pub params: scp_protocol::context::params::ContextParams,
     /// Sender DID (the announcing member).
     pub sender_did: scp_did::DID,
     /// The sender's signer; the announcement is signed through it in the
@@ -852,10 +841,6 @@ pub struct CreateContextPayload {
 pub struct JoinContextPayload {
     /// Context identifier string (matches the legacy API).
     pub context_id: String,
-    /// Context params — used to rebuild an ephemeral
-    /// [`ContextHandle`](crate::context::ContextHandle) on the
-    /// handler side, matching the legacy method's borrow shape.
-    pub params: scp_protocol::context::params::ContextParams,
     /// MLS key package identifying the joining member. Carries the
     /// member DID + TLS-serialized key-package bytes.
     pub key_package: scp_protocol::context::membership::KeyPackage,
@@ -871,8 +856,6 @@ pub struct JoinContextPayload {
 pub struct LeaveContextPayload {
     /// Context identifier string.
     pub context_id: String,
-    /// Context params — used to rebuild an ephemeral handle.
-    pub params: scp_protocol::context::params::ContextParams,
     /// Caller DID (the initiator of the leave operation).
     pub caller_did: scp_did::DID,
     /// Target DID (the member to remove; may equal `caller_did`).
@@ -884,26 +867,20 @@ pub struct LeaveContextPayload {
 pub struct CloseContextPayload {
     /// Context identifier string.
     pub context_id: String,
-    /// Context params — used to rebuild an ephemeral handle.
-    pub params: scp_protocol::context::params::ContextParams,
     /// Initiator DID. Requires the `ContextClose` capability under
     /// `SingleAdmin` governance.
     pub initiator_did: scp_did::DID,
 }
 
 /// Payload for [`LifecycleCommand::RestoreContext`]. Boxed inside the
-/// variant for the same reason as [`CreateContextPayload`] —
-/// `ContextParams` is ~1KB.
+/// variant for the same reason as [`CreateContextPayload`].
+///
+/// It carries no params: the restore reads them from the persisted snapshot,
+/// the one authoritative copy, so no caller can restore a context under
+/// params other than its own.
 pub struct RestoreContextPayload {
     /// Context identifier string.
     pub context_id: String,
-    /// Context params — used to rebuild an ephemeral
-    /// [`ContextHandle`](crate::context::ContextHandle) on the handler
-    /// side. The legacy method takes the handle by reference; the
-    /// command carries the underlying params so the dispatch layer can
-    /// reconstruct the handle without lifetime juggling across the
-    /// mailbox.
-    pub params: scp_protocol::context::params::ContextParams,
 }
 
 /// See [`ContextCommand::Lifecycle`]. Real variants land in commit 9 of
@@ -2059,24 +2036,17 @@ pub enum StandingCommand {
     },
 }
 
-/// Payload for TTL-close variants that carry a
-/// [`ContextParams`](scp_protocol::context::params::ContextParams) —
-/// specifically [`TtlCloseCommand::StartTtlTimer`],
-/// [`TtlCloseCommand::ExecuteTtlClose`], and
-/// [`TtlCloseCommand::FinalizeClose`]. Boxed inside each variant so
-/// the enum's variant sizes stay uniform under
-/// `clippy::large_enum_variant`.
+/// Payload for [`TtlCloseCommand::ExecuteTtlClose`] and
+/// [`TtlCloseCommand::FinalizeClose`]. Each handler acts on the actor's own
+/// handle, so the payload carries no params.
 pub struct TtlContextPayload {
     /// Context identifier string.
     pub context_id: String,
-    /// Context params — used to rebuild the ephemeral handle the
-    /// legacy TTL methods accept.
-    pub params: scp_protocol::context::params::ContextParams,
 }
 
-/// Payload for [`TtlCloseCommand::StartTtlTimer`] — adds an optional absolute
-/// deadline to the base [`TtlContextPayload`] shape. Boxed inside the variant
-/// for the same reason.
+/// Payload for [`TtlCloseCommand::StartTtlTimer`]: the context's params and
+/// an optional absolute deadline. Boxed inside the variant so the enum's
+/// variant sizes stay uniform under `clippy::large_enum_variant`.
 pub struct TtlTimerPayload {
     /// Context identifier string.
     pub context_id: String,

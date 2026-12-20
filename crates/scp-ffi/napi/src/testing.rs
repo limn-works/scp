@@ -164,7 +164,7 @@ pub(crate) fn fullstack_create_context_on(
     let params = ContextParams {
         mode: ContextMode::Encrypted,
         ceiling,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
 
     // Testing feature; FullStackNode signs with in-process custody, so no

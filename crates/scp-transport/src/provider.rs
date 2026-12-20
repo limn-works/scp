@@ -328,7 +328,7 @@ mod tests {
         let ctx_id = [1u8; 32];
 
         let result = provider
-            .publish_context(&ctx_id, &ContextParams::default())
+            .publish_context(&ctx_id, &ContextParams::for_test())
             .await;
         assert!(result.is_ok());
 
@@ -344,7 +344,7 @@ mod tests {
         let ctx_id = [2u8; 32];
 
         let result = provider
-            .publish_context(&ctx_id, &ContextParams::default())
+            .publish_context(&ctx_id, &ContextParams::for_test())
             .await;
         assert!(result.is_err());
         assert!(matches!(
@@ -426,7 +426,7 @@ mod tests {
         let provider = RelayTransportProvider::new(TestAdapter::new());
 
         provider
-            .publish_context(&[7u8; 32], &ContextParams::default())
+            .publish_context(&[7u8; 32], &ContextParams::for_test())
             .await
             .unwrap();
         assert_eq!(provider.adapter.last_blob_ttl.load(Ordering::Relaxed), 3600);

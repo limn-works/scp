@@ -156,7 +156,7 @@ fn create_test_context(bi: &PyBridgeInstance, creator_did: &str) -> String {
                 .iter()
                 .cloned()
                 .collect(),
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test()
         };
         supervisor
             .create_context(ctx_id.clone(), params, creator.clone(), None, Vec::new())
@@ -1691,7 +1691,7 @@ fn create_test_context_with_id(bi: &PyBridgeInstance, creator_did: &str, context
                 .iter()
                 .cloned()
                 .collect(),
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test()
         };
         supervisor
             .create_context(ctx_id.clone(), params, creator.clone(), None, Vec::new())
@@ -1733,7 +1733,6 @@ fn drive_context_closing(bi: &PyBridgeInstance, context_id: &str, initiator_did:
     let cmd = LifecycleCommand::CloseContext {
         payload: Box::new(CloseContextPayload {
             context_id: context_id.to_owned(),
-            params: scp_core::context::ContextParams::default(),
             initiator_did: scp_did::DID(initiator_did.to_owned()),
         }),
         reply: tx,
@@ -3588,7 +3587,7 @@ fn ucan_validate_evaluate_and_delegate_compare_against_the_supervisor_ceiling() 
                     .iter()
                     .map(|c| scp_core::context::roles::Capability::new(c).unwrap())
                     .collect(),
-                ..scp_core::context::ContextParams::default()
+                ..scp_core::context::ContextParams::for_test()
             };
             let (sup, id, creator) = (supervisor.clone(), ctx.clone(), scp_did::DID(owner.clone()));
             rt.block_on(async move {
@@ -3683,7 +3682,7 @@ fn ucan_validate_and_evaluate_anchor_on_the_supervisor_creator() {
                     .iter()
                     .map(|c| scp_core::context::roles::Capability::new(c).unwrap())
                     .collect(),
-                ..scp_core::context::ContextParams::default()
+                ..scp_core::context::ContextParams::for_test()
             };
             let (sup, id, creator) = (
                 supervisor.clone(),
@@ -3977,7 +3976,7 @@ fn ucan_mint_enforces_the_supervisor_ceiling_not_the_registration_ceiling() {
                     scp_core::context::roles::Capability::new("messages:read").unwrap(),
                     scp_core::context::roles::Capability::new("messages:write").unwrap(),
                 ],
-                ..scp_core::context::ContextParams::default()
+                ..scp_core::context::ContextParams::for_test()
             };
             supervisor
                 .create_context(narrow_ctx, params, creator.clone(), None, Vec::new())
@@ -4371,7 +4370,7 @@ fn session_invoke_validates_the_ucan_against_the_supervisor_ceiling() {
                     .iter()
                     .map(|c| scp_core::context::roles::Capability::new(c).unwrap())
                     .collect(),
-                ..scp_core::context::ContextParams::default()
+                ..scp_core::context::ContextParams::for_test()
             };
             supervisor
                 .create_context(supervisor_ctx, params, creator.clone(), None, Vec::new())

@@ -479,7 +479,7 @@ mod tests {
     fn base() -> ContextParams {
         ContextParams {
             ceiling: vec![Capability::MessagesRead],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         }
     }
 

@@ -991,7 +991,7 @@ mod tests {
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
             ceiling_policy: policy,
             governance: governance(),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         }
     }
 

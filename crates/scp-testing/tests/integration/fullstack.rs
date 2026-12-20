@@ -56,7 +56,7 @@ fn encrypted_params() -> ContextParams {
             Capability::GovernanceVote,
             Capability::ContextClose,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     }
 }
 
@@ -1044,7 +1044,7 @@ async fn a_broadcast_post_reaches_the_relay_with_the_relay_maximum_ttl() {
                 mode: ContextMode::Broadcast,
                 memory_scope: MemoryScope::Full,
                 ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-                ..ContextParams::default()
+                ..ContextParams::for_test()
             },
         )
         .await

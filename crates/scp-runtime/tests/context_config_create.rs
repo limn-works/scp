@@ -344,7 +344,7 @@ fn params_with_ceiling(ceiling: Vec<Capability>) -> ContextParams {
     ContextParams {
         ceiling,
         governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     }
 }
 

@@ -1435,13 +1435,13 @@ mod tests {
                 scp_protocol::context::roles::Capability::MessagesRead,
                 scp_protocol::context::roles::Capability::MessagesWrite,
             ],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         }
     }
 
     #[test]
     fn validate_params_rejects_an_empty_ceiling() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         assert!(
             params.ceiling.is_empty(),
             "test precondition: default ceiling is empty"

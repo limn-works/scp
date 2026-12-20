@@ -550,7 +550,7 @@ mod live_supervisor_send {
                 Capability::GovernanceVote,
                 Capability::ContextClose,
             ],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         }
     }
 
@@ -812,9 +812,16 @@ mod live_supervisor_send {
             SigningKeyId::Active => MessageSigner::Active(&command_signer),
             SigningKeyId::Agent => MessageSigner::Agent(&command_signer),
         };
-        sup.send_message(&handle, &DID::from(ALICE_DID), payload, signer, None, None)
-            .await
-            .expect("Supervisor::send_message (public API) succeeds");
+        sup.send_message(
+            handle.context_id(),
+            &DID::from(ALICE_DID),
+            payload,
+            signer,
+            None,
+            None,
+        )
+        .await
+        .expect("Supervisor::send_message (public API) succeeds");
 
         // Exactly one application ciphertext, addressed to Bob's pseudonym
         // (§9.10.4 — never the shared context routing id).

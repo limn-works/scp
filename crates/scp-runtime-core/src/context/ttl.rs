@@ -1382,7 +1382,7 @@ mod tests {
     fn active_handle(context_id: &str, memory_scope: MemoryScope) -> ContextHandle {
         let params = ContextParams {
             memory_scope,
-            ..Default::default()
+            ..ContextParams::for_test()
         };
         let handle = ContextHandle::new(context_id.to_owned(), params);
         handle.transition_to(&ContextState::Active).ok();
@@ -1435,7 +1435,7 @@ mod tests {
     #[tokio::test]
     async fn ttl_expiry_rejects_non_active_contexts() {
         let event_log = NullEventLog;
-        let handle = ContextHandle::new("ctx-new".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new("ctx-new".to_owned(), ContextParams::for_test());
         // Handle is in Creating state — not Active / Expired, so the terminal
         // transition is refused: the cleanup reports failure and no transition.
         let res =

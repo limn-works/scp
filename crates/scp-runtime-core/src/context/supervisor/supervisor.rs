@@ -5074,14 +5074,6 @@ impl Supervisor {
                     let _ = reply.send(Err(e));
                     return Outcome::err(sketch);
                 }
-                let handle = crate::context::ContextHandle::new(p.context_id.clone(), p.params);
-                if let Err(e) = handle
-                    .transition_to(&scp_protocol::context::ContextState::Active)
-                {
-                    let sketch = crate::context::actor::outcome::outcome_error_sketch(&e);
-                    let _ = reply.send(Err(e));
-                    return Outcome::err(sketch);
-                }
                 let deps = match self.build_actor_deps(&owner).await {
                     Ok(deps) => deps,
                     Err(e) => {
@@ -5093,7 +5085,6 @@ impl Supervisor {
                 let fut = deps.domains.lifecycle.restore_context(
                     &deps,
                     &p.context_id,
-                    &handle,
                     None, // process-restart / dispatch arm: load the snapshot here
                 );
                 let (outcome, reply_result) = match tokio::time::timeout(LIFECYCLE_TIMEOUT, fut)
@@ -6915,25 +6906,6 @@ impl Supervisor {
         owning_did: &DID,
         snapshot: &crate::context::state::ContextSnapshot,
     ) -> Result<(), ContextError> {
-        let handle =
-            crate::context::ContextHandle::new(ctx_id.to_owned(), snapshot.context_params.clone());
-        // Drive the handle to `Active` BEFORE restore — `restore_context`
-        // assumes a live handle and never transitions it itself, so a fresh
-        // `ContextHandle` (which starts `Creating`) would otherwise leave the
-        // respawned context stuck in `Creating`. This mirrors the
-        // `RestoreContext` direct dispatch arm, which transitions to `Active`
-        // before calling `restore_context`. On a transition failure, count it
-        // as a failed respawn.
-        if let Err(e) = handle.transition_to(&scp_protocol::context::ContextState::Active) {
-            return self
-                .record_respawn_failure(
-                    ctx_id,
-                    ContextError::ActorCrashed(format!(
-                        "{ctx_id} (could not activate respawned context handle: {e})"
-                    )),
-                )
-                .await;
-        }
         let deps = match self.build_actor_deps(owning_did).await {
             Ok(deps) => deps,
             Err(e) => return self.record_respawn_failure(ctx_id, e).await,
@@ -6966,7 +6938,7 @@ impl Supervisor {
         let restore_fut =
             deps.domains
                 .lifecycle
-                .restore_context(&deps, ctx_id, &handle, Some(snapshot.clone()));
+                .restore_context(&deps, ctx_id, Some(snapshot.clone()));
         match tokio::time::timeout(Self::LIFECYCLE_TIMEOUT, restore_fut).await {
             Ok(Ok(())) => {
                 // Respawn succeeded: clear the "silently dead" flag (the
@@ -12411,12 +12383,7 @@ impl Supervisor {
                 continue;
             }
 
-            let handle = crate::context::ContextHandle::new(
-                ctx_id.clone(),
-                ctx_snapshot.context_params.clone(),
-            );
-
-            match self.restore_context(ctx_id, &handle).await {
+            match self.restore_context(ctx_id).await {
                 Ok(()) => restored.push(ctx_id.clone()),
                 Err(e) => {
                     tracing::warn!(
@@ -12491,35 +12458,16 @@ impl Supervisor {
     /// the actor mailbox.
     ///
     /// Builds a [`LifecycleCommand::RestoreContext`] with an embedded
-    /// reply oneshot. Note: `context_id` and `handle.context_id()` must
-    /// agree (the legacy helper carries both for historical reasons);
-    /// the command payload uses `handle.context_id()`, and a caller-
-    /// supplied `context_id` argument that does not match is ignored.
+    /// reply oneshot. The restore runs under the params of the context's
+    /// persisted snapshot.
     ///
     /// # Errors
     ///
     /// Propagates [`ContextError`] from the handler.
-    pub async fn restore_context(
-        self: &Arc<Self>,
-        context_id: &str,
-        handle: &crate::context::ContextHandle,
-    ) -> Result<(), ContextError> {
-        // The legacy method takes both `context_id` and `handle`
-        // because the original helper signature predates `ContextHandle`
-        // exposing its own `context_id()` accessor. The boxed payload
-        // here is built from the handle (the authoritative source); the
-        // separate `context_id` parameter is retained on the signature
-        // for caller compatibility and silently overridden when the two
-        // disagree.
-        debug_assert_eq!(
-            context_id,
-            handle.context_id(),
-            "Supervisor::restore_context — context_id argument must match handle.context_id()"
-        );
+    pub async fn restore_context(self: &Arc<Self>, context_id: &str) -> Result<(), ContextError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let payload = Box::new(crate::context::actor::commands::RestoreContextPayload {
-            context_id: handle.context_id().to_owned(),
-            params: handle.params().clone(),
+            context_id: context_id.to_owned(),
         });
         let cmd = LifecycleCommand::RestoreContext { payload, reply: tx };
         self.dispatch_lifecycle_command(cmd).await?;
@@ -17993,7 +17941,6 @@ impl Supervisor {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let payload = Box::new(crate::context::actor::commands::JoinContextPayload {
             context_id: handle.context_id().to_owned(),
-            params: handle.params().clone(),
             key_package,
             spending_ucan: spending_ucan.cloned(),
             local_pseudonym,
@@ -18026,7 +17973,6 @@ impl Supervisor {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let payload = Box::new(crate::context::actor::commands::LeaveContextPayload {
             context_id: handle.context_id().to_owned(),
-            params: handle.params().clone(),
             caller_did: caller_did.clone(),
             member_did: member_did.clone(),
         });
@@ -18072,7 +18018,7 @@ impl Supervisor {
     ///   actor shutdown).
     pub async fn send_message(
         &self,
-        handle: &crate::context::ContextHandle,
+        context_id: &str,
         sender_did: &DID,
         payload: &[u8],
         signer: MessageSigner<'_>,
@@ -18087,8 +18033,7 @@ impl Supervisor {
         // together here — there is no cross-crate seam to set them
         // inconsistently.
         let payload_box = Box::new(crate::context::actor::commands::SendMessagePayload {
-            context_id: handle.context_id().to_owned(),
-            params: handle.params().clone(),
+            context_id: context_id.to_owned(),
             sender_did: sender_did.clone(),
             payload: payload.to_vec(),
             signer: signer.signer().clone(),
@@ -18100,7 +18045,7 @@ impl Supervisor {
             payload: payload_box,
             reply: tx,
         };
-        self.dispatch_command(handle.context_id(), cmd).await?;
+        self.dispatch_command(context_id, cmd).await?;
         bounded_reply_await(rx).await.map_err(|_| {
             ContextError::TransportFailed(
                 "Supervisor::send_message — actor reply channel closed".to_owned(),
@@ -19062,21 +19007,8 @@ impl Supervisor {
     pub async fn restore_unrestored_contexts(
         self: &Arc<Self>,
     ) -> Result<Vec<String>, ContextError> {
-        let persistence = self.persistence_ref().ok_or_else(|| {
-            ContextError::PersistenceFailed("no persistence provider configured".to_owned())
-        })?;
         for context_id in self.unrestored_active_contexts().await? {
-            let snapshot = match persistence.load_context(&context_id).await {
-                Ok(Some(snapshot)) => snapshot,
-                Ok(None) => continue,
-                Err(e) => {
-                    tracing::warn!(context_id = %context_id, error = %e, "loading an unrestored context failed");
-                    continue;
-                }
-            };
-            let handle =
-                crate::context::ContextHandle::new(context_id.clone(), snapshot.context_params);
-            if let Err(e) = self.restore_context(&context_id, &handle).await {
+            if let Err(e) = self.restore_context(&context_id).await {
                 tracing::warn!(context_id = %context_id, error = %e, "restoring an unrestored context failed");
             }
         }

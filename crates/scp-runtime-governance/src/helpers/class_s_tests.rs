@@ -137,7 +137,7 @@ fn active_governed_cell(ctx_byte: u8) -> ClassSCell {
     let mut state = fresh_state(ctx_byte);
     let params = scp_protocol::context::params::ContextParams {
         ceiling_policy: scp_protocol::context::params::CeilingPolicy::Governed,
-        ..scp_protocol::context::params::ContextParams::default()
+        ..scp_protocol::context::params::ContextParams::for_test()
     };
     // Replace the handle with one carrying the Governed policy, then activate.
     state.handle = scp_runtime_core::context::ContextHandle::new(ctx_hex(ctx_byte), params);
@@ -199,7 +199,7 @@ async fn governance_modify_capability_requirements_failure_direction() {
         let mut state = fresh_state(byte);
         state.handle = scp_runtime_core::context::ContextHandle::new(
             ctx_hex(byte),
-            scp_protocol::context::params::ContextParams::default(),
+            scp_protocol::context::params::ContextParams::for_test(),
         );
         state
             .handle
@@ -257,7 +257,7 @@ async fn awaiting_joiner_takes_the_list_governance_sets() {
         let mut state = fresh_state(byte);
         state.handle = scp_runtime_core::context::ContextHandle::new(
             ctx_hex(byte),
-            scp_protocol::context::params::ContextParams::default(),
+            scp_protocol::context::params::ContextParams::for_test(),
         );
         state
             .handle
@@ -294,7 +294,7 @@ async fn suspending_a_membership_only_did_is_refused() {
     let mut state = fresh_state(0xC5);
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_id.clone(),
-        scp_protocol::context::params::ContextParams::default(),
+        scp_protocol::context::params::ContextParams::for_test(),
     );
     state
         .handle

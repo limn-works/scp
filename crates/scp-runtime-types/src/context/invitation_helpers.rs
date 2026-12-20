@@ -209,7 +209,7 @@ mod tests {
             memory_scope: MemoryScope::Ephemeral,
             governance: GovernanceModel::SingleAdmin,
             template_id: Some(TemplateId::BilateralEphemeral),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         }
     }
 

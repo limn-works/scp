@@ -483,7 +483,7 @@ mod tests {
 
     /// Creates an active context handle.
     fn active_context() -> ContextHandle {
-        let handle = ContextHandle::new("ctx-session-test".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new("ctx-session-test".to_owned(), ContextParams::for_test());
         handle.transition_to(&ContextState::Active).unwrap();
         handle
     }
@@ -762,7 +762,7 @@ mod tests {
         let creator_did = "did:dht:z6MkCreator";
         let role_state = test_role_state(creator_did);
         let registry = setup_registry_with_outlet(&role_state, creator_did);
-        let context = ContextHandle::new("ctx-creating".to_owned(), ContextParams::default());
+        let context = ContextHandle::new("ctx-creating".to_owned(), ContextParams::for_test());
         let mut store = SessionStore::new();
 
         let result = create_session(
@@ -821,7 +821,7 @@ mod tests {
         // Use a context with session_cap = Some(5) for a manageable test.
         let params = ContextParams {
             session_cap: Some(5),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let context = ContextHandle::new("ctx-session-test".to_owned(), params);
         context.transition_to(&ContextState::Active).unwrap();
@@ -891,7 +891,7 @@ mod tests {
         // Use session_cap = Some(3) for a manageable test.
         let params = ContextParams {
             session_cap: Some(3),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let context = ContextHandle::new("ctx-session-test".to_owned(), params);
         context.transition_to(&ContextState::Active).unwrap();
@@ -1290,7 +1290,7 @@ mod tests {
         let creator_did = "did:dht:z6MkCreator";
         let role_state = test_role_state(creator_did);
         let registry = setup_registry_with_outlet(&role_state, creator_did);
-        let context = ContextHandle::new("ctx-creating".to_owned(), ContextParams::default());
+        let context = ContextHandle::new("ctx-creating".to_owned(), ContextParams::for_test());
         let mut store = SessionStore::new();
 
         // Insert a session directly.

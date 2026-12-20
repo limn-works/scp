@@ -266,11 +266,20 @@ pub fn build_context_params(
         consequence_rules,
         allow_automatic_access_revocation: params.allow_automatic_access_revocation,
         pseudonym_rotation: params.pseudonym_rotation,
-        // §9.18.B streaming ContextParams fields (SCP-OUT-034) are not yet
+        // §9.18.B streaming ContextParams members (SCP-OUT-034) are not
         // projected onto the FFI `CommonContextParams` surface; a context
-        // created through the bridges takes the protocol defaults until the
-        // outlet-streaming FFI surface wires them explicitly.
-        ..ContextParams::default()
+        // created through the bridges takes each member's protocol default.
+        stream_window_default: scp_protocol::context::params::default_stream_window_default(),
+        stream_credit_stall_secs: scp_protocol::context::params::default_stream_credit_stall_secs(),
+        stream_cancel_ack_secs: scp_protocol::context::params::default_stream_cancel_ack_secs(),
+        stream_ucan_recheck_secs: scp_protocol::context::params::default_stream_ucan_recheck_secs(),
+        max_concurrent_inbound_streams_per_invoker:
+            scp_protocol::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+        max_concurrent_inbound_streams_per_origin_invoker:
+            scp_protocol::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(
+            ),
+        max_concurrent_inbound_streams_per_outlet:
+            scp_protocol::context::params::default_max_concurrent_inbound_streams_per_outlet(),
     };
     for rule in &built.consequence_rules {
         rule.validate_against_params(&built)
