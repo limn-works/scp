@@ -2075,3 +2075,239 @@ fn an_add_member_loses_to_a_departure_at_or_after_its_anchor() -> TestResult {
     assert_eq!(state.conflicts(GovernanceChange::Action(&action), 5), None);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Economic policy hash (SCP-335 criteria 15 and 16)
+// ---------------------------------------------------------------------------
+
+/// `economic_policy_hash` of a context with no economic policy: SHA-256 of
+/// `null`, the value of `25-test-vectors.md` Vector 111.
+const NO_POLICY_HASH: &str = "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b";
+
+/// The form of [`full_policy`] under `05-contexts.md` §5.12.3.5, written by
+/// hand: members sorted, currencies as text, amounts and the coefficient as
+/// strings, each list ascending by its elements' bytes (`[10,…]` before
+/// `[9,…]`).
+const FULL_POLICY_FORM: &str = concat!(
+    r#"{"cost_schedule":{"currency":"USD","per_byte_stored":null,"per_join":null,"#,
+    r#""per_message":"100","per_outlet_call":null,"per_period":{"amount":"500","#,
+    r#""currency":"EUR","period":"Monthly"}},"locked":false,"#,
+    r#""payee":"scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa","#,
+    r#""payment_adapters":["lightning","x402"],"pricing_formula":{"base_cost":"10","#,
+    r#""cap":null,"floor":"1","variables":[{"Linear":{"coefficient":"1500000","#,
+    r#""metric":"MemberCount"}},{"Step":{"metric":"TimeOfDay","#,
+    r#""thresholds":[[10,"5"],[9,"3"]]}}]}}"#,
+);
+
+/// SHA-256 of [`FULL_POLICY_FORM`], computed outside this crate.
+const FULL_POLICY_HASH: &str = "fd36144c9868352045e92f44771ae3bc627f8aab2e2364ca38d504155c0c3fa7";
+
+/// SHA-256 of the form of `policy(3)`, computed outside this crate.
+const POLICY_3_HASH: &str = "a83f85e6b2662fd0753594596691999ae4b41bf2b783d4b1cb2bc3b8a344a2c7";
+
+fn full_policy() -> EconomicPolicy {
+    use crate::economy::types::{
+        Coefficient, PricingFormula, PricingMetric, PricingVariable, SubscriptionCost,
+        SubscriptionPeriod,
+    };
+    EconomicPolicy {
+        locked: false,
+        cost_schedule: CostSchedule {
+            currency: CurrencyCode::from("USD"),
+            per_message: Some(Amount::new(100)),
+            per_outlet_call: None,
+            per_join: None,
+            per_period: Some(SubscriptionCost {
+                amount: Amount::new(500),
+                period: SubscriptionPeriod::Monthly,
+                currency: CurrencyCode::from("EUR"),
+            }),
+            per_byte_stored: None,
+        },
+        payment_adapters: vec!["lightning".to_owned(), "x402".to_owned()],
+        pricing_formula: Some(PricingFormula {
+            base_cost: Amount::new(10),
+            variables: vec![
+                PricingVariable::Linear {
+                    metric: PricingMetric::MemberCount,
+                    coefficient: Coefficient::new(1_500_000),
+                },
+                PricingVariable::Step {
+                    metric: PricingMetric::TimeOfDay,
+                    thresholds: vec![(10, Amount::new(5)), (9, Amount::new(3))],
+                },
+            ],
+            cap: None,
+            floor: Some(Amount::new(1)),
+        }),
+        payee: did(A),
+    }
+}
+
+fn with_policy(policy: EconomicPolicy) -> Result<GovernanceState, GovernanceStateError> {
+    let mut values = genesis(majority());
+    values.economic_policy = Some(policy);
+    GovernanceState::genesis(values)
+}
+
+fn form_error(policy: EconomicPolicy) -> Option<EconomicPolicyFormError> {
+    match with_policy(policy) {
+        Err(GovernanceStateError::EconomicPolicyForm(err)) => Some(err),
+        _ => None,
+    }
+}
+
+#[test]
+fn the_hash_of_no_economic_policy_is_the_hash_of_null() -> TestResult {
+    let state = GovernanceState::genesis(genesis(majority()))?;
+    assert_eq!(hex::encode(economic_policy_hash(&state)), NO_POLICY_HASH);
+    Ok(())
+}
+
+#[test]
+fn the_economic_policy_form_and_hash_are_pinned() -> TestResult {
+    assert_eq!(
+        String::from_utf8(economic_policy_form(&full_policy())?)?,
+        FULL_POLICY_FORM
+    );
+    let state = with_policy(full_policy())?;
+    assert_eq!(state.economic_policy(), Some(&full_policy()));
+    assert_eq!(hex::encode(economic_policy_hash(&state)), FULL_POLICY_HASH);
+    Ok(())
+}
+
+#[test]
+fn an_executed_set_economic_policy_changes_the_hash() -> TestResult {
+    let mut state = threshold_roster()?;
+    assert_eq!(hex::encode(economic_policy_hash(&state)), NO_POLICY_HASH);
+    state.apply_leaf(&executed(
+        3,
+        1,
+        &GovernanceAction::SetEconomicPolicy { policy: policy(3) },
+    )?)?;
+    assert_eq!(hex::encode(economic_policy_hash(&state)), POLICY_3_HASH);
+    Ok(())
+}
+
+#[test]
+fn a_currency_code_shorter_than_three_characters_has_no_form() {
+    let mut policy = full_policy();
+    policy.cost_schedule.currency = CurrencyCode::new(*b"US\0\0");
+    assert_eq!(
+        form_error(policy),
+        Some(EconomicPolicyFormError::CurrencyCode(*b"US\0\0"))
+    );
+}
+
+#[test]
+fn a_currency_code_with_a_character_after_its_padding_has_no_form() {
+    let mut policy = full_policy();
+    policy.cost_schedule.currency = CurrencyCode::new(*b"USD\0");
+    if let Some(cost) = policy.cost_schedule.per_period.as_mut() {
+        cost.currency = CurrencyCode::new(*b"EU\0R");
+    }
+    assert_eq!(
+        form_error(policy),
+        Some(EconomicPolicyFormError::CurrencyCode(*b"EU\0R"))
+    );
+}
+
+#[test]
+fn payment_adapters_out_of_order_have_no_form() {
+    let mut policy = full_policy();
+    policy.payment_adapters.reverse();
+    assert_eq!(
+        form_error(policy),
+        Some(EconomicPolicyFormError::ListOrder {
+            field: "payment_adapters"
+        })
+    );
+}
+
+#[test]
+fn a_repeated_payment_adapter_has_no_form() {
+    let mut policy = full_policy();
+    policy.payment_adapters = vec!["x402".to_owned(), "x402".to_owned()];
+    assert_eq!(
+        form_error(policy),
+        Some(EconomicPolicyFormError::ListOrder {
+            field: "payment_adapters"
+        })
+    );
+}
+
+#[test]
+fn pricing_variables_out_of_order_have_no_form() {
+    let mut policy = full_policy();
+    if let Some(formula) = policy.pricing_formula.as_mut() {
+        formula.variables.reverse();
+    }
+    assert_eq!(
+        form_error(policy),
+        Some(EconomicPolicyFormError::ListOrder { field: "variables" })
+    );
+}
+
+#[test]
+fn step_thresholds_in_numeric_order_have_no_form() {
+    use crate::economy::types::{PricingMetric, PricingVariable};
+    let mut policy = full_policy();
+    if let Some(formula) = policy.pricing_formula.as_mut() {
+        formula.variables = vec![PricingVariable::Step {
+            metric: PricingMetric::TimeOfDay,
+            thresholds: vec![(9, Amount::new(3)), (10, Amount::new(5))],
+        }];
+    }
+    assert_eq!(
+        form_error(policy),
+        Some(EconomicPolicyFormError::ListOrder {
+            field: "thresholds"
+        })
+    );
+}
+
+#[test]
+fn a_threshold_outside_the_i_json_range_has_no_form() {
+    use crate::economy::types::{PricingMetric, PricingVariable};
+    let mut policy = full_policy();
+    if let Some(formula) = policy.pricing_formula.as_mut() {
+        formula.variables = vec![PricingVariable::Step {
+            metric: PricingMetric::TimeOfDay,
+            thresholds: vec![(1 << 53, Amount::new(3))],
+        }];
+    }
+    assert!(matches!(
+        form_error(policy),
+        Some(EconomicPolicyFormError::NoRfc8785Form(_))
+    ));
+}
+
+#[test]
+fn a_payee_that_is_not_an_identifier_has_no_form() {
+    let mut policy = full_policy();
+    policy.payee = did(SHORT);
+    assert_eq!(
+        form_error(policy),
+        Some(EconomicPolicyFormError::Payee(SHORT.to_owned()))
+    );
+}
+
+#[test]
+fn a_set_economic_policy_with_no_form_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    let mut unordered = full_policy();
+    unordered.payment_adapters.reverse();
+    let err = refuse(
+        &mut state,
+        &executed(
+            3,
+            1,
+            &GovernanceAction::SetEconomicPolicy { policy: unordered },
+        )?,
+    )?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::EconomicPolicyForm(EconomicPolicyFormError::ListOrder { .. })
+    ));
+    Ok(())
+}
