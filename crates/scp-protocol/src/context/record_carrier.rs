@@ -23,6 +23,7 @@
 
 use sha2::{Digest, Sha256};
 
+use super::evidence::{Evidence, EvidenceError};
 use super::join_key::{self, JoinKeySeal};
 
 /// One chunk of a record larger than one blob, and the room for a first blob
@@ -183,6 +184,65 @@ pub enum CarrierError {
     /// The record's seal failed.
     #[error("record seal: {0}")]
     Seal(#[from] RecordSealError),
+    /// The head check passed to [`FirstBlob::authorize`] checks another kind.
+    #[error("the head check is for another record kind")]
+    CheckKindMismatch,
+    /// The kind's check on `A` refused it.
+    #[error("the record kind's check refused A")]
+    HeadCheckFailed,
+    /// An invitation bundle's first blob was authorized without a consent
+    /// check.
+    #[error("an invitation bundle needs the invitee's consent check")]
+    ConsentMissing,
+    /// A consent check was passed for a kind that has none.
+    #[error("founding evidence takes no consent check")]
+    ConsentNotApplicable,
+    /// The invitee's consent check refused `metadata_snapshot.structural`.
+    #[error("the invitee's consent check refused the bundle")]
+    ConsentRefused,
+    /// A chunk index at or past `k`.
+    #[error("chunk index {0} is past the manifest's last chunk")]
+    ChunkIndex(u32),
+    /// SHA-256 of a blob from a chunk route differs from the manifest's hash
+    /// at that index. A route may hold other blobs, so the reader keeps
+    /// reading the route.
+    #[error("blob for chunk {0} does not hash to the manifest's entry")]
+    ChunkHashMismatch(u32),
+    /// A blob whose hash matches the manifest did not open.
+    #[error("chunk {0} does not open under the record's seal")]
+    ChunkOpen(u32),
+    /// An opened chunk has a length other than its place requires.
+    #[error("chunk {index} opened to {found} bytes where {expected} are required")]
+    ChunkLength {
+        /// The chunk's index.
+        index: u32,
+        /// The opened length.
+        found: usize,
+        /// `MAX_RECORD_CHUNK_BYTES`, or `len(R) − (k − 1) × MAX_RECORD_CHUNK_BYTES`
+        /// for the last chunk.
+        expected: u64,
+    },
+    /// The reader holds fewer than `k` chunks, so it holds no record.
+    #[error("{held} of {total} chunks held; no record")]
+    MissingChunks {
+        /// Chunks held.
+        held: usize,
+        /// `k`.
+        total: usize,
+    },
+    /// The reassembled founding evidence does not decode.
+    #[error("reassembled record: {0}")]
+    RecordFields(EvidenceError),
+    /// The reassembled record decodes as evidence of another tag.
+    #[error("reassembled record is not founding evidence")]
+    NotFoundingEvidence,
+    /// A field `A` holds differs from that field of the reassembled record.
+    #[error("A's field {0} differs from the reassembled record's")]
+    FieldMismatch(usize),
+    /// The reader cannot yet split an invitation bundle into its fields, so
+    /// it holds no reassembled bundle.
+    #[error("the invitation bundle's field check is not implemented")]
+    KindCheckNotImplemented,
 }
 
 /// `0x00 ‖ R`, a record's single-blob form before its seal.
@@ -474,6 +534,241 @@ impl FirstBlob {
     #[must_use]
     pub const fn chunk_count(&self) -> usize {
         self.manifest.chunk_hashes.len()
+    }
+}
+
+/// Why a record kind's check, or an invitee's consent check, refused `A`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the check refused A")]
+pub struct HeadRefusal;
+
+/// A record kind's check on `A` before any chunk.
+///
+/// §5.16.7's table names each check under "Check on `A` before any chunk".
+/// Founding evidence's check verifies `g` under
+/// §5.16.6 checks 3 and 4, `c` against `params_hash`, and `bh`'s record
+/// signatures; an invitation bundle's verifies `genesis_record`,
+/// `address_record` and the chain entry of `add_entry`.
+pub trait HeadCheck {
+    /// The kind this check reads.
+    fn kind(&self) -> CarrierKind;
+
+    /// Checks `A`'s fields, in the order the kind names them.
+    ///
+    /// # Errors
+    ///
+    /// [`HeadRefusal`] when `A` fails the check.
+    fn check(&self, head_fields: &[Vec<u8>]) -> Result<(), HeadRefusal>;
+}
+
+/// An invitee's consent check (§5.12.3.1 step 3) on an invitation bundle's
+/// `metadata_snapshot.structural`.
+pub trait ConsentCheck {
+    /// Accepts or refuses the bundle's structural metadata.
+    ///
+    /// # Errors
+    ///
+    /// [`HeadRefusal`] when the invitee does not consent.
+    fn accept(&self, structural: &[u8]) -> Result<(), HeadRefusal>;
+}
+
+/// The index of `metadata_snapshot.structural` in an invitation bundle's `A`.
+const BUNDLE_STRUCTURAL_FIELD: usize = 3;
+
+impl FirstBlob {
+    /// Runs the kind's check on `A`, then yields the chunk-naming head.
+    ///
+    /// For an invitation bundle it also runs the invitee's consent check.
+    /// Only the [`AuthorizedHead`] it returns names chunk routes. `FirstBlob`
+    /// itself has no method that names a
+    /// chunk route:
+    ///
+    /// ```compile_fail,E0599
+    /// use scp_protocol::context::record_carrier::FirstBlob;
+    /// fn routes(first: &FirstBlob) -> Vec<[u8; 32]> {
+    ///     first.chunk_routes()
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// use scp_protocol::context::record_carrier::AuthorizedHead;
+    /// fn routes(head: &AuthorizedHead) -> Vec<[u8; 32]> {
+    ///     head.chunk_routes()
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`CarrierError::CheckKindMismatch`] when `check` reads another kind,
+    /// [`CarrierError::HeadCheckFailed`] when it refuses `A`,
+    /// [`CarrierError::ConsentMissing`] or [`CarrierError::ConsentRefused`]
+    /// for a bundle without consent, and
+    /// [`CarrierError::ConsentNotApplicable`] for founding evidence passed a
+    /// consent check.
+    pub fn authorize(
+        self,
+        check: &dyn HeadCheck,
+        consent: Option<&dyn ConsentCheck>,
+    ) -> Result<AuthorizedHead, CarrierError> {
+        if check.kind() != self.kind {
+            return Err(CarrierError::CheckKindMismatch);
+        }
+        check
+            .check(&self.head_fields)
+            .map_err(|HeadRefusal| CarrierError::HeadCheckFailed)?;
+        match (self.kind, consent) {
+            (CarrierKind::InvitationBundle, None) => return Err(CarrierError::ConsentMissing),
+            (CarrierKind::InvitationBundle, Some(consent)) => consent
+                .accept(&self.head_fields[BUNDLE_STRUCTURAL_FIELD])
+                .map_err(|HeadRefusal| CarrierError::ConsentRefused)?,
+            (CarrierKind::FoundingEvidence, Some(_)) => {
+                return Err(CarrierError::ConsentNotApplicable);
+            }
+            (CarrierKind::FoundingEvidence, None) => {}
+        }
+        let chunks = vec![None; self.manifest.chunk_hashes.len()];
+        Ok(AuthorizedHead { head: self, chunks })
+    }
+}
+
+/// How many of a record's chunks a reader holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkProgress {
+    /// Chunks held.
+    pub held: usize,
+    /// `k`.
+    pub total: usize,
+}
+
+/// A first blob whose `A` passed its kind's check.
+///
+/// For a bundle, `A` also passed the consent check. Only this type names chunk routes and accepts chunks.
+#[derive(Debug)]
+pub struct AuthorizedHead {
+    head: FirstBlob,
+    chunks: Vec<Option<Vec<u8>>>,
+}
+
+impl AuthorizedHead {
+    /// `chunk_route_i` for each `i` from 0 to `k − 1`: the routes to fetch.
+    #[must_use]
+    pub fn chunk_routes(&self) -> Vec<[u8; 32]> {
+        (0u32..)
+            .zip(&self.head.manifest.chunk_hashes)
+            .map(|(index, _)| chunk_route(&self.head.manifest_hash, index))
+            .collect()
+    }
+
+    /// Hands in one blob fetched from `chunk_route_i`.
+    ///
+    /// The blob's SHA-256 is
+    /// compared with the manifest's hash at `index` before `seal` opens it,
+    /// and the opened chunk must be `MAX_RECORD_CHUNK_BYTES` long, or the
+    /// remainder for the last chunk.
+    ///
+    /// # Errors
+    ///
+    /// [`CarrierError::ChunkIndex`] for an index at or past `k`,
+    /// [`CarrierError::ChunkHashMismatch`] for another blob on the route,
+    /// which leaves the reader's state unchanged, and
+    /// [`CarrierError::ChunkOpen`] or [`CarrierError::ChunkLength`] for a
+    /// blob whose hash matches but whose content fails.
+    pub fn accept_chunk(
+        &mut self,
+        index: u32,
+        sealed: &[u8],
+        seal: &dyn RecordSeal,
+    ) -> Result<ChunkProgress, CarrierError> {
+        let slot = usize::try_from(index).map_err(|_| CarrierError::ChunkIndex(index))?;
+        let expected_hash = self
+            .head
+            .manifest
+            .chunk_hashes
+            .get(slot)
+            .ok_or(CarrierError::ChunkIndex(index))?;
+        if <[u8; 32]>::from(Sha256::digest(sealed)) != *expected_hash {
+            return Err(CarrierError::ChunkHashMismatch(index));
+        }
+        if self.chunks[slot].is_none() {
+            let opened = seal
+                .open(sealed)
+                .map_err(|_| CarrierError::ChunkOpen(index))?;
+            let expected_len = self.chunk_len(slot);
+            if u64::try_from(opened.len()).ok() != Some(expected_len) {
+                return Err(CarrierError::ChunkLength {
+                    index,
+                    found: opened.len(),
+                    expected: expected_len,
+                });
+            }
+            self.chunks[slot] = Some(opened);
+        }
+        Ok(self.progress())
+    }
+
+    /// The length the chunk at `slot` opens to.
+    fn chunk_len(&self, slot: usize) -> u64 {
+        let full = MAX_RECORD_CHUNK_BYTES as u64;
+        if slot + 1 < self.chunks.len() {
+            full
+        } else {
+            let before = u64::try_from(slot).map_or(u64::MAX, |s| s.saturating_mul(full));
+            self.head.manifest.record_len.saturating_sub(before)
+        }
+    }
+
+    fn progress(&self) -> ChunkProgress {
+        ChunkProgress {
+            held: self.chunks.iter().filter(|c| c.is_some()).count(),
+            total: self.chunks.len(),
+        }
+    }
+
+    /// Reassembles `R` and compares its fields with `A`'s.
+    ///
+    /// It concatenates the `k` chunks in order into `R`, splits `R` into its
+    /// kind's fields, and compares each with the same field of `A`.
+    ///
+    /// # Errors
+    ///
+    /// [`CarrierError::MissingChunks`] while any chunk is missing,
+    /// [`CarrierError::RecordFields`] or
+    /// [`CarrierError::NotFoundingEvidence`] when `R` does not split into its
+    /// kind's fields, [`CarrierError::FieldMismatch`] when a field differs,
+    /// and [`CarrierError::KindCheckNotImplemented`] for an invitation bundle.
+    pub fn finish(self) -> Result<Vec<u8>, CarrierError> {
+        let progress = self.progress();
+        if progress.held != progress.total {
+            return Err(CarrierError::MissingChunks {
+                held: progress.held,
+                total: progress.total,
+            });
+        }
+        let record: Vec<u8> = self.chunks.into_iter().flatten().flatten().collect();
+        match self.head.kind {
+            CarrierKind::FoundingEvidence => {
+                let Evidence::Founding(founding) =
+                    Evidence::decode(&record).map_err(CarrierError::RecordFields)?
+                else {
+                    return Err(CarrierError::NotFoundingEvidence);
+                };
+                for (index, (from_r, from_a)) in founding
+                    .head_fields()
+                    .into_iter()
+                    .zip(&self.head.head_fields)
+                    .enumerate()
+                {
+                    if from_r != from_a.as_slice() {
+                        return Err(CarrierError::FieldMismatch(index));
+                    }
+                }
+            }
+            // Stub — see RCTX-010: the spec `InvitationBundle` decoder that
+            // splits a bundle into A's four fields is RCTX-010's. Until it
+            // lands, a reassembled bundle is refused, never returned unchecked.
+            CarrierKind::InvitationBundle => return Err(CarrierError::KindCheckNotImplemented),
+        }
+        Ok(record)
     }
 }
 
@@ -819,6 +1114,406 @@ mod tests {
         );
     }
 
+    /// A seal whose blob is its plaintext, so a test can place any bytes on
+    /// a route; it counts the blobs it opens. Production seals are the
+    /// join-time key seal and HPKE.
+    #[derive(Default)]
+    struct PlainSeal {
+        opened: std::cell::Cell<usize>,
+    }
+
+    impl RecordSeal for PlainSeal {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+            Ok(plaintext.to_vec())
+        }
+
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+            self.opened.set(self.opened.get() + 1);
+            Ok(sealed.to_vec())
+        }
+    }
+
+    /// A head check that records each `A` it reads and passes or refuses.
+    struct RecordingCheck {
+        kind: CarrierKind,
+        pass: bool,
+        seen: std::cell::RefCell<Vec<Vec<Vec<u8>>>>,
+    }
+
+    impl RecordingCheck {
+        fn new(kind: CarrierKind, pass: bool) -> Self {
+            Self {
+                kind,
+                pass,
+                seen: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HeadCheck for RecordingCheck {
+        fn kind(&self) -> CarrierKind {
+            self.kind
+        }
+
+        fn check(&self, head_fields: &[Vec<u8>]) -> Result<(), HeadRefusal> {
+            self.seen.borrow_mut().push(head_fields.to_vec());
+            if self.pass { Ok(()) } else { Err(HeadRefusal) }
+        }
+    }
+
+    /// A consent check that records the structural metadata it reads.
+    struct RecordingConsent {
+        pass: bool,
+        seen: std::cell::RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl ConsentCheck for RecordingConsent {
+        fn accept(&self, structural: &[u8]) -> Result<(), HeadRefusal> {
+            self.seen.borrow_mut().push(structural.to_vec());
+            if self.pass { Ok(()) } else { Err(HeadRefusal) }
+        }
+    }
+
+    /// Five 32-byte fixtures standing for founding evidence's `g`, `c`, `si`,
+    /// `se` and `bh`; the carrier reads them as opaque fields.
+    fn evidence_head() -> [[u8; 32]; 5] {
+        [
+            fixture("carrier genesis record"),
+            fixture("carrier params"),
+            fixture("carrier start item"),
+            fixture("carrier start entry"),
+            fixture("carrier baseline hash form"),
+        ]
+    }
+
+    /// Founding evidence (tag 0x04) of `evidence_head`'s fields and a `v`
+    /// holding fields 1 and 7 (the fixtures "carrier governance state" and
+    /// "carrier host assignments") and field 8 of `filler` bytes 0x6f. A
+    /// `filler` of 260,844 makes the record 261,121 bytes, one byte past one
+    /// chunk.
+    fn evidence_record(head: &[[u8; 32]; 5], filler: usize) -> TestResult<Vec<u8>> {
+        let mut v = 3u32.to_be_bytes().to_vec();
+        for (index, value) in [
+            (1u32, fixture("carrier governance state").to_vec()),
+            (7, fixture("carrier host assignments").to_vec()),
+            (8, vec![0x6f; filler]),
+        ] {
+            v.extend_from_slice(&index.to_be_bytes());
+            v.extend_from_slice(&u32::try_from(value.len())?.to_be_bytes());
+            v.extend_from_slice(&value);
+        }
+        let mut out = vec![0x04];
+        for field in head.iter().map(<[u8; 32]>::as_slice).chain([v.as_slice()]) {
+            out.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        Ok(out)
+    }
+
+    /// Posts `record` with `head` as `A` under `seal`, and reads its first
+    /// blob back.
+    fn posted(
+        kind: CarrierKind,
+        record: &[u8],
+        head: &[&[u8]],
+        seal: &dyn RecordSeal,
+    ) -> TestResult<(FirstBlob, Vec<PostedChunk>)> {
+        let PostedRecord::Chunked { first_blob, chunks } = post(kind, record, head, seal)? else {
+            return Err("a record past one blob was posted whole".into());
+        };
+        let ReadPost::First(first) = read_post(kind, &seal.open(&first_blob)?)? else {
+            return Err("first blob read as a single blob".into());
+        };
+        Ok((first, chunks))
+    }
+
+    fn evidence_posted(seal: &dyn RecordSeal) -> TestResult<(FirstBlob, Vec<PostedChunk>)> {
+        let head = evidence_head();
+        let record = evidence_record(&head, 260_844)?;
+        let refs: Vec<&[u8]> = head.iter().map(<[u8; 32]>::as_slice).collect();
+        posted(CarrierKind::FoundingEvidence, &record, &refs, seal)
+    }
+
+    #[test]
+    fn no_chunk_route_before_check_passes() -> TestResult {
+        let seal = PlainSeal::default();
+        let (first, _) = evidence_posted(&seal)?;
+        let refusing = RecordingCheck::new(CarrierKind::FoundingEvidence, false);
+        assert_eq!(
+            first
+                .authorize(&refusing, None)
+                .map(|head| head.chunk_routes()),
+            Err(CarrierError::HeadCheckFailed)
+        );
+        let expected: Vec<Vec<u8>> = evidence_head().iter().map(|f| f.to_vec()).collect();
+        assert_eq!(*refusing.seen.borrow(), vec![expected]);
+
+        let (first, chunks) = evidence_posted(&seal)?;
+        let passing = RecordingCheck::new(CarrierKind::FoundingEvidence, true);
+        let routes = first.authorize(&passing, None)?.chunk_routes();
+        let posted_routes: Vec<[u8; 32]> = chunks.iter().map(|c| c.route).collect();
+        assert_eq!(routes, posted_routes);
+        Ok(())
+    }
+
+    #[test]
+    fn authorize_refuses_a_check_of_another_kind() -> TestResult {
+        let seal = PlainSeal::default();
+        let (first, _) = evidence_posted(&seal)?;
+        let bundle_check = RecordingCheck::new(CarrierKind::InvitationBundle, true);
+        assert_eq!(
+            first.authorize(&bundle_check, None).map(|_| ()),
+            Err(CarrierError::CheckKindMismatch)
+        );
+        assert!(bundle_check.seen.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn consent_failure_blocks_chunks() -> TestResult {
+        let seal = PlainSeal::default();
+        let head: [&[u8]; 4] = [b"genesis record", b"add entry", b"address", b"structural"];
+        let record = vec![0x62; MAX_RECORD_CHUNK_BYTES + 1];
+        let check = RecordingCheck::new(CarrierKind::InvitationBundle, true);
+
+        let (first, _) = posted(CarrierKind::InvitationBundle, &record, &head, &seal)?;
+        let refusing = RecordingConsent {
+            pass: false,
+            seen: std::cell::RefCell::new(Vec::new()),
+        };
+        assert_eq!(
+            first
+                .authorize(&check, Some(&refusing))
+                .map(|h| h.chunk_routes()),
+            Err(CarrierError::ConsentRefused)
+        );
+        assert_eq!(*refusing.seen.borrow(), vec![b"structural".to_vec()]);
+
+        let (first, _) = posted(CarrierKind::InvitationBundle, &record, &head, &seal)?;
+        assert_eq!(
+            first.authorize(&check, None).map(|h| h.chunk_routes()),
+            Err(CarrierError::ConsentMissing)
+        );
+
+        let (first, _) = posted(CarrierKind::InvitationBundle, &record, &head, &seal)?;
+        let consenting = RecordingConsent {
+            pass: true,
+            seen: std::cell::RefCell::new(Vec::new()),
+        };
+        assert_eq!(
+            first
+                .authorize(&check, Some(&consenting))?
+                .chunk_routes()
+                .len(),
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn founding_evidence_refuses_a_consent_check() -> TestResult {
+        let seal = PlainSeal::default();
+        let (first, _) = evidence_posted(&seal)?;
+        let check = RecordingCheck::new(CarrierKind::FoundingEvidence, true);
+        let consent = RecordingConsent {
+            pass: true,
+            seen: std::cell::RefCell::new(Vec::new()),
+        };
+        assert_eq!(
+            first.authorize(&check, Some(&consent)).map(|_| ()),
+            Err(CarrierError::ConsentNotApplicable)
+        );
+        Ok(())
+    }
+
+    fn authorized(seal: &dyn RecordSeal) -> TestResult<(AuthorizedHead, Vec<PostedChunk>)> {
+        let (first, chunks) = evidence_posted(seal)?;
+        let check = RecordingCheck::new(CarrierKind::FoundingEvidence, true);
+        Ok((first.authorize(&check, None)?, chunks))
+    }
+
+    #[test]
+    fn chunk_hash_checked_before_open() -> TestResult {
+        let seal = PlainSeal::default();
+        let (mut head, chunks) = authorized(&seal)?;
+        let opened_before = seal.opened.get();
+        let mut foreign = chunks[0].blob.clone();
+        foreign[0] ^= 0x01;
+        assert_eq!(
+            head.accept_chunk(0, &foreign, &seal),
+            Err(CarrierError::ChunkHashMismatch(0))
+        );
+        assert_eq!(
+            seal.opened.get(),
+            opened_before,
+            "a mismatched blob was opened"
+        );
+        assert_eq!(
+            head.accept_chunk(0, &chunks[0].blob, &seal)?,
+            ChunkProgress { held: 1, total: 2 }
+        );
+        assert_eq!(seal.opened.get(), opened_before + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn other_blobs_on_route_ignored() -> TestResult {
+        let seal = PlainSeal::default();
+        let (mut head, chunks) = authorized(&seal)?;
+        assert_eq!(
+            head.accept_chunk(1, b"another record's blob", &seal),
+            Err(CarrierError::ChunkHashMismatch(1))
+        );
+        assert_eq!(
+            head.accept_chunk(1, &chunks[0].blob, &seal),
+            Err(CarrierError::ChunkHashMismatch(1))
+        );
+        head.accept_chunk(1, &chunks[1].blob, &seal)?;
+        head.accept_chunk(0, &chunks[0].blob, &seal)?;
+        let record = evidence_record(&evidence_head(), 260_844)?;
+        assert_eq!(head.finish()?, record);
+        Ok(())
+    }
+
+    #[test]
+    fn accept_chunk_refuses_an_index_past_k() -> TestResult {
+        let seal = PlainSeal::default();
+        let (mut head, chunks) = authorized(&seal)?;
+        assert_eq!(
+            head.accept_chunk(2, &chunks[1].blob, &seal),
+            Err(CarrierError::ChunkIndex(2))
+        );
+        Ok(())
+    }
+
+    /// An authorized head over a hand-built manifest whose two hashes are
+    /// SHA-256 of `blob_0` and `blob_1`, for a record of `TWO_CHUNKS` bytes.
+    fn head_over(blob_0: &[u8], blob_1: &[u8]) -> TestResult<AuthorizedHead> {
+        let mut bytes = first_blob_bytes(&head_of(5), TWO_CHUNKS, 2, 0);
+        bytes.extend_from_slice(&Sha256::digest(blob_0));
+        bytes.extend_from_slice(&Sha256::digest(blob_1));
+        let first = FirstBlob::parse(CarrierKind::FoundingEvidence, &bytes)?;
+        let check = RecordingCheck::new(CarrierKind::FoundingEvidence, true);
+        Ok(first.authorize(&check, None)?)
+    }
+
+    #[test]
+    fn short_chunk_rejected() -> TestResult {
+        let seal = PlainSeal::default();
+        let short = vec![0x73; MAX_RECORD_CHUNK_BYTES - 1];
+        let mut head = head_over(&short, b"l")?;
+        assert_eq!(
+            head.accept_chunk(0, &short, &seal),
+            Err(CarrierError::ChunkLength {
+                index: 0,
+                found: 261_119,
+                expected: 261_120
+            })
+        );
+        assert_eq!(
+            head.accept_chunk(1, b"l", &seal)?,
+            ChunkProgress { held: 1, total: 2 }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn last_chunk_length_checked() -> TestResult {
+        let seal = PlainSeal::default();
+        let full = vec![0x73; MAX_RECORD_CHUNK_BYTES];
+        let mut head = head_over(&full, b"ll")?;
+        assert_eq!(
+            head.accept_chunk(1, b"ll", &seal),
+            Err(CarrierError::ChunkLength {
+                index: 1,
+                found: 2,
+                expected: 1
+            })
+        );
+        assert_eq!(
+            head.accept_chunk(0, &full, &seal)?,
+            ChunkProgress { held: 1, total: 2 }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chunk_holds_no_record() -> TestResult {
+        let seal = PlainSeal::default();
+        let (mut head, chunks) = authorized(&seal)?;
+        head.accept_chunk(0, &chunks[0].blob, &seal)?;
+        assert_eq!(
+            head.finish(),
+            Err(CarrierError::MissingChunks { held: 1, total: 2 })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_differs_from_r_rejected() -> TestResult {
+        let seal = PlainSeal::default();
+        let record = evidence_record(&evidence_head(), 260_844)?;
+        for differing in 0..5 {
+            let mut head = evidence_head();
+            head[differing][0] ^= 0x01;
+            let refs: Vec<&[u8]> = head.iter().map(<[u8; 32]>::as_slice).collect();
+            let (first, chunks) = posted(CarrierKind::FoundingEvidence, &record, &refs, &seal)?;
+            let check = RecordingCheck::new(CarrierKind::FoundingEvidence, true);
+            let mut authorized = first.authorize(&check, None)?;
+            for (index, chunk) in (0u32..).zip(&chunks) {
+                authorized.accept_chunk(index, &chunk.blob, &seal)?;
+            }
+            assert_eq!(
+                authorized.finish(),
+                Err(CarrierError::FieldMismatch(differing)),
+                "field {differing}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finish_refuses_a_record_that_is_not_founding_evidence() -> TestResult {
+        let seal = PlainSeal::default();
+        let head = evidence_head();
+        let refs: Vec<&[u8]> = head.iter().map(<[u8; 32]>::as_slice).collect();
+        let mut observation = vec![0x03];
+        for field in [vec![0x65; MAX_RECORD_CHUNK_BYTES], b"item".to_vec()] {
+            observation.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
+            observation.extend_from_slice(&field);
+        }
+        let (first, chunks) = posted(CarrierKind::FoundingEvidence, &observation, &refs, &seal)?;
+        let check = RecordingCheck::new(CarrierKind::FoundingEvidence, true);
+        let mut authorized = first.authorize(&check, None)?;
+        for (index, chunk) in (0u32..).zip(&chunks) {
+            authorized.accept_chunk(index, &chunk.blob, &seal)?;
+        }
+        assert_eq!(authorized.finish(), Err(CarrierError::NotFoundingEvidence));
+        Ok(())
+    }
+
+    #[test]
+    fn invitation_bundle_finish_is_refused_until_its_decoder_lands() -> TestResult {
+        let seal = PlainSeal::default();
+        let head: [&[u8]; 4] = [b"genesis record", b"add entry", b"address", b"structural"];
+        let record = vec![0x62; MAX_RECORD_CHUNK_BYTES + 1];
+        let (first, chunks) = posted(CarrierKind::InvitationBundle, &record, &head, &seal)?;
+        let check = RecordingCheck::new(CarrierKind::InvitationBundle, true);
+        let consent = RecordingConsent {
+            pass: true,
+            seen: std::cell::RefCell::new(Vec::new()),
+        };
+        let mut authorized = first.authorize(&check, Some(&consent))?;
+        for (index, chunk) in (0u32..).zip(&chunks) {
+            authorized.accept_chunk(index, &chunk.blob, &seal)?;
+        }
+        assert_eq!(
+            authorized.finish(),
+            Err(CarrierError::KindCheckNotImplemented)
+        );
+        Ok(())
+    }
+
     #[test]
     fn read_post_rejects_an_unknown_form() {
         assert_eq!(
@@ -865,5 +1560,34 @@ mod tests {
             post(CarrierKind::FoundingEvidence, b"record", &[], &RefusingSeal).map(|_| ()),
             Err(CarrierError::Seal(RecordSealError::Seal))
         );
+    }
+
+    #[test]
+    fn accept_chunk_refuses_a_matching_blob_that_does_not_open() -> TestResult {
+        let full = vec![0x73; MAX_RECORD_CHUNK_BYTES];
+        let mut head = head_over(&full, b"l")?;
+        assert_eq!(
+            head.accept_chunk(0, &full, &RefusingSeal),
+            Err(CarrierError::ChunkOpen(0))
+        );
+        assert_eq!(
+            head.accept_chunk(0, &full, &PlainSeal::default())?,
+            ChunkProgress { held: 1, total: 2 }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn finish_refuses_a_record_that_does_not_decode() -> TestResult {
+        let seal = PlainSeal::default();
+        let full = vec![0x62; MAX_RECORD_CHUNK_BYTES];
+        let mut head = head_over(&full, b"b")?;
+        head.accept_chunk(0, &full, &seal)?;
+        head.accept_chunk(1, b"b", &seal)?;
+        assert_eq!(
+            head.finish(),
+            Err(CarrierError::RecordFields(EvidenceError::UnknownTag(0x62)))
+        );
+        Ok(())
     }
 }
