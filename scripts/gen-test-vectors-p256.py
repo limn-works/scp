@@ -4512,15 +4512,15 @@ def vector_101_operators() -> dict:
 CONTEXT_CREATED_AT = 1_700_000_000
 
 
-def parse_genesis_record(record: bytes, id_lo: bytes | None) -> tuple:
-    """Parse a genesis record as `05-contexts.md` §5.16.6 "Strict parsing"
-    reads it, from the record's bytes alone: `operator_set`, whose `n` is
-    bounded before any read by `n`; `genesis_rest` field by field; `n`
-    signatures; and a 96-byte consent tail only for a standing pair whose
-    operators do not include `id_lo`. `id_lo` is the pair's lower identifier,
-    or None for a record whose `pair_digest` is zero. Returns
-    (`operator_set`, `genesis_rest`, signatures, tail); fails on any byte the
-    rule rejects."""
+def parse_genesis_record(record: bytes) -> dict:
+    """Parse a genesis record from its bytes alone, as `05-contexts.md`
+    §5.16.6 "Strict parsing" reads it: `operator_set`, whose `n` is bounded
+    before any read by `n`; `genesis_rest` field by field; `n` signatures;
+    and bytes after the last signature only when `pair_digest` is not zero,
+    `n` is 1 and those bytes are exactly 96. Returns `operator_set`,
+    `operators`, `genesis_rest`, `pair_digest`, `signatures` and `tail`;
+    fails on any byte that rule rejects. It does not run the "Standing pair"
+    validity rule, which `check_standing_pair` runs."""
     assert len(record) >= 8, "genesis record: shorter than BE32(threshold) || BE32(n)"
     n = int.from_bytes(record[4:8], "big")
     assert 1 <= n <= 16, f"genesis record: n = {n} lies outside 1 to 16"
@@ -4555,13 +4555,45 @@ def parse_genesis_record(record: bytes, id_lo: bytes | None) -> tuple:
     genesis_rest = record[set_end:pos]
     signatures = take(64 * n, "signatures")
     tail = record[pos:]
-    assert pair_digest == bytes(32) or id_lo is not None, "genesis record: a standing pair needs its id_lo to check the consent tail"
-    tail_required = pair_digest != bytes(32) and id_lo is not None and id_lo not in operators
-    if tail_required:
-        assert len(tail) == 96, f"genesis record: standing pair needs a 96-byte consent tail, has {len(tail)}"
+    if tail:
+        assert pair_digest != bytes(32) and n == 1 and len(tail) == 96, (
+            f"genesis record: {len(tail)} bytes after the last signature, n = {n}, "
+            f"pair_digest {'zero' if pair_digest == bytes(32) else 'not zero'}"
+        )
+    return {
+        "operator_set": operator_set,
+        "operators": operators,
+        "genesis_rest": genesis_rest,
+        "pair_digest": pair_digest,
+        "signatures": signatures,
+        "tail": tail,
+    }
+
+
+def check_standing_pair(parsed: dict, pair: tuple[bytes, bytes] | None) -> None:
+    """Run the `05-contexts.md` §5.16.6 "Standing pair" validity rule on a
+    record that `parse_genesis_record` returned, as a party that holds both
+    identifiers of the pair runs it. `pair` is (`id_lo`, `id_hi`), or None
+    for a record that founds no standing pair. Checks that `pair_digest`
+    matches the pair, that every operator is `id_lo` or `id_hi`, and that the
+    record carries a consent tail exactly when its operators exclude `id_lo`.
+    It does not verify the consent signature."""
+    if pair is None:
+        assert parsed["pair_digest"] == bytes(32), "standing pair: pair_digest not zero, but no pair given"
+        assert parsed["tail"] == b"", "standing pair: consent tail on a record that founds no pair"
+        return
+    id_lo, id_hi = pair
+    assert id_lo < id_hi, "standing pair: id_lo must sort before id_hi"
+    assert parsed["pair_digest"] == sha256(b"SCP-STANDING-PAIR-V1:", id_lo, id_hi), (
+        "standing pair: pair_digest does not match the pair"
+    )
+    assert all(op in (id_lo, id_hi) for op in parsed["operators"]), (
+        "standing pair: an operator is neither id_lo nor id_hi"
+    )
+    if id_lo in parsed["operators"]:
+        assert parsed["tail"] == b"", "standing pair: id_lo is an operator, so the record carries no consent tail"
     else:
-        assert tail == b"", f"genesis record: {len(tail)} bytes after the last signature"
-    return operator_set, genesis_rest, signatures, tail
+        assert len(parsed["tail"]) == 96, "standing pair: id_lo is not an operator, so the record needs a consent tail"
 
 
 def vector_101_genesis() -> dict:
@@ -4593,11 +4625,14 @@ def vector_101_genesis() -> dict:
         assert ecdsa_verify(key.point, genesis_hash, signature)
         signatures += signature
     record = operator_set + genesis_rest + signatures
-    # Re-read the record as a strict reader does (§5.16.6, "Strict parsing")
-    # and recompute the digests from the parts it reads.
-    read_set, read_rest, read_signatures, tail = parse_genesis_record(record, None)
+    # Re-read the record as a strict reader does (§5.16.6, "Strict parsing"),
+    # run the "Standing pair" rule on it (Vector 101 founds no pair), and
+    # recompute the digests from the parts the parse returned.
+    parsed = parse_genesis_record(record)
+    check_standing_pair(parsed, None)
+    read_set, read_rest = parsed["operator_set"], parsed["genesis_rest"]
     assert read_set == operator_set and read_rest == genesis_rest
-    assert read_signatures == signatures and tail == b""
+    assert parsed["signatures"] == signatures and parsed["tail"] == b""
     assert genesis_hash == sha256(
         b"SCP-CONTEXT-GENESIS-V2:",
         sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", read_set),
