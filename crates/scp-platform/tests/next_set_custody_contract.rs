@@ -12,7 +12,7 @@ use core::future::{Future, ready};
 use scp_platform::{
     BackupArtifact, BackupRequest, CustodyProbe, IndexedSignature, KeyEventSignError,
     KeyEventSigner, MaybeSend, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
-    PreRotationCustodyKind, ProbeSignature, RestoreMaterial, SigningChange,
+    PreRotationCustodyKind, ProbeSignature, RestoreMaterial, RestorePurpose, SigningChange,
 };
 
 struct Complete;
@@ -73,6 +73,7 @@ impl NextSetCustody for Complete {
         &self,
         _material: RestoreMaterial,
         _expected_commitment: [u8; 32],
+        _purpose: RestorePurpose,
     ) -> impl Future<Output = Result<NextSetKeyHandle, NextSetCustodyError>> + Send {
         ready(Err(NextSetCustodyError::MethodNotOffered))
     }

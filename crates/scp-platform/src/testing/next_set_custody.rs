@@ -8,7 +8,8 @@
 //! **Not suitable for production.** The keys sit in process memory beside the
 //! operational keys, so the §9.7.4.1 §3 substrate isolation does not hold. A
 //! shipped build compiles no `NextSetCustody` implementor from this crate;
-//! SCP-311 owns the production implementors.
+//! SCP-390, the headless copyable custody story, owns
+//! the production implementors.
 
 // The module declaration in `testing/mod.rs` carries the same gate; this
 // file repeats it because scp-testing's `test_double_gating` test parses each
@@ -27,7 +28,8 @@ use tokio::sync::Mutex;
 
 use crate::traits::{
     BackupArtifact, BackupRequest, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
-    PreRotationCustodyKind, RestoreMaterial, generate_p256_os_rng, sign_key_event_digest,
+    PreRotationCustodyKind, RestoreMaterial, RestorePurpose, generate_p256_os_rng,
+    sign_key_event_digest,
 };
 
 /// In-memory [`NextSetCustody`] for tests: software P-256 keys, raw-arm
@@ -139,6 +141,7 @@ impl NextSetCustody for InMemoryNextSetCustody {
         &self,
         _material: RestoreMaterial,
         _expected_commitment: [u8; 32],
+        _purpose: RestorePurpose,
     ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
         Err(NextSetCustodyError::MethodNotOffered)
     }

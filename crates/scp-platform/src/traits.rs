@@ -1285,6 +1285,21 @@ pub enum PreRotationCustodyKind {
     /// operational custody, Android Keystore alias with separate
     /// authentication flow, FIDO2/PRF, encrypted backup, etc.).
     Callback,
+    /// A hardware security module, a cloud key-management service or a cloud
+    /// key vault under a principal distinct from the operational-custody
+    /// principal: the `Headless` floor (`09-security-model.md` §9.7.4.1
+    /// item 4, "Headless methods"). Its commitment entry records
+    /// `CustodyType::Hsm` (§9.7.4.2 definitions, "Custody type").
+    ///
+    /// SCP ships no implementation of this kind. The host supplies one, and
+    /// declaring this kind is the host's statement that its custody meets
+    /// §9.7.4.1 item 3a: "no secret, handle, or capability the custody
+    /// holding the `#active` key can reach, directly or transitively, may
+    /// suffice, alone or together with publicly stored artifacts, to recover
+    /// it". The SDK cannot verify that statement. The implementation must
+    /// pass `scp_testing::next_set_custody_conformance!` in the host's own
+    /// tests (`16-test-infrastructure.md` §16.12.3a).
+    IndependentPrincipalBackend,
 }
 
 impl PreRotationCustodyKind {
@@ -1298,9 +1313,13 @@ impl PreRotationCustodyKind {
     /// `PlatformCloudKeyStore` is a synced platform passkey store, so it
     /// declares `Passkey`. `InMemory` keeps its key in process memory, the
     /// operational path's own copyable substrate, so it declares `Software`.
+    /// `IndependentPrincipalBackend` declares `Hsm`, the type an HSM, a cloud
+    /// key-management service and a cloud key vault all record (§9.7.4.2
+    /// definitions, "Custody type").
     #[must_use]
     pub const fn declared_custody_type(self) -> Option<scp_did::CustodyType> {
         match self {
+            Self::IndependentPrincipalBackend => Some(scp_did::CustodyType::Hsm),
             Self::HardwareSecurityKey => Some(scp_did::CustodyType::Fido2Token),
             Self::EncryptedOfflineBackup => Some(scp_did::CustodyType::EncryptedOfflineBackup),
             Self::ShamirSecretSharing => Some(scp_did::CustodyType::ShamirShares),
@@ -1481,7 +1500,10 @@ pub trait PreRotationCustody: Send + Sync {
 /// included, and never reissues the id of a destroyed key**, because a
 /// holder retrying a destroy after a crash treats
 /// [`NextSetCustodyError::HandleNotFound`] as already destroyed, and a
-/// reissued id would let that retry destroy a newer next-set key.
+/// reissued id would let that retry destroy a newer next-set key. A custody
+/// that keeps no store draws each id as 64 bits from the operating system's
+/// CSPRNG and draws again on 0 or on an id it holds, which bounds a reissue
+/// to at most 16 / 2^64 per retried destroy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NextSetKeyHandle(u64);
 
@@ -1635,6 +1657,22 @@ impl std::fmt::Debug for BackupArtifact {
     }
 }
 
+/// Why a caller restores a next-set key.
+///
+/// A required argument of [`NextSetCustody::restore`], so a caller always
+/// states which of the two lifetimes the restored scalar gets
+/// (`09-security-model.md` §9.7.4.1 item 4, restore).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RestorePurpose {
+    /// The key signs a reveal-authorized event: the restored scalar lives
+    /// until the caller destroys the handle or drops the custody.
+    Rotation,
+    /// The key answers item 5(d)'s reachability probe: the custody wipes the
+    /// restored scalar as soon as the probe's signature returns, and the
+    /// handle refuses both signatures after that.
+    Probe,
+}
+
 /// What [`NextSetCustody::restore`] reconstructs a next-set key from
 /// (`09-security-model.md` §9.7.4.1 item 4, restore).
 ///
@@ -1704,7 +1742,7 @@ impl std::fmt::Debug for RestoreMaterial {
 /// use scp_platform::{
 ///     BackupArtifact, BackupRequest, CustodyProbe, KeyEventSignError, KeyEventSigner,
 ///     MaybeSend, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
-///     PreRotationCustodyKind, ProbeSignature, RestoreMaterial,
+///     PreRotationCustodyKind, ProbeSignature, RestoreMaterial, RestorePurpose,
 /// };
 ///
 /// struct Partial;
@@ -1754,6 +1792,7 @@ impl std::fmt::Debug for RestoreMaterial {
 ///         &self,
 ///         _material: RestoreMaterial,
 ///         _expected_commitment: [u8; 32],
+///         _purpose: RestorePurpose,
 ///     ) -> impl Future<Output = Result<NextSetKeyHandle, NextSetCustodyError>> + Send {
 ///         async { Err(NextSetCustodyError::MethodNotOffered) }
 ///     }
@@ -1771,7 +1810,7 @@ impl std::fmt::Debug for RestoreMaterial {
 /// use scp_platform::{
 ///     BackupArtifact, BackupRequest, CustodyProbe, IndexedSignature, KeyEventSignError,
 ///     KeyEventSigner, MaybeSend, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
-///     PreRotationCustodyKind, ProbeSignature, RestoreMaterial, SigningChange,
+///     PreRotationCustodyKind, ProbeSignature, RestoreMaterial, RestorePurpose, SigningChange,
 /// };
 ///
 /// struct Partial;
@@ -1829,6 +1868,7 @@ impl std::fmt::Debug for RestoreMaterial {
 ///         &self,
 ///         _material: RestoreMaterial,
 ///         _expected_commitment: [u8; 32],
+///         _purpose: RestorePurpose,
 ///     ) -> impl Future<Output = Result<NextSetKeyHandle, NextSetCustodyError>> + Send {
 ///         async { Err(NextSetCustodyError::MethodNotOffered) }
 ///     }
@@ -1896,7 +1936,8 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     /// Reconstructs a key from `material` inside the custody and returns its
     /// handle, never its scalar (`09-security-model.md` §9.7.4.1 item 4,
     /// restore). `expected_commitment` is the pre-rotation commitment the
-    /// caller expects the restored key to derive. Only a headless custody
+    /// caller expects the restored key to derive, and `purpose` decides how
+    /// long the restored scalar lives ([`RestorePurpose`]). Only a headless custody
     /// restores, and only material of the method its
     /// [`custody_kind`](Self::custody_kind) declares. The check of
     /// `expected_commitment`, and the error that reports a mismatch, arrive
@@ -1911,6 +1952,7 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
         &self,
         material: RestoreMaterial,
         expected_commitment: [u8; 32],
+        purpose: RestorePurpose,
     ) -> impl std::future::Future<Output = Result<NextSetKeyHandle, NextSetCustodyError>> + Send;
 
     /// The substrate this custody keeps its keys in (ADR-054), a fixed value
@@ -2471,6 +2513,16 @@ mod tests {
         for (kind, declared) in table {
             assert_eq!(kind.declared_custody_type(), declared, "{kind:?}");
         }
+    }
+
+    /// The `Headless` floor kind declares `Hsm`, whose registered byte is
+    /// `0x03` (`09-security-model.md` §9.7.4.2 definitions, "Custody type").
+    #[test]
+    fn independent_principal_backend_declares_hsm() {
+        use super::PreRotationCustodyKind as Kind;
+        let declared = Kind::IndependentPrincipalBackend.declared_custody_type();
+        assert_eq!(declared, Some(scp_did::CustodyType::Hsm));
+        assert_eq!(declared.map(scp_did::CustodyType::to_byte), Some(0x03));
     }
 
     /// Software and in-memory keys disclose `Software`; a hardware key

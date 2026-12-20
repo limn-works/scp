@@ -16,7 +16,8 @@ use scp_kel::verify_indexed;
 use scp_platform::{
     BackupRequest, CustodyProbe, ENCRYPTED_BACKUP_BYTES, IndexedSignature, KeyEventSignError,
     NextSetCustody, NextSetCustodyError, NextSetKeyHandle, PassphraseSource,
-    PreRotationCustodyKind, ProbeSignature, RestoreMaterial, SHAMIR_SHARE_BYTES, SigningChange,
+    PreRotationCustodyKind, ProbeSignature, RestoreMaterial, RestorePurpose, SHAMIR_SHARE_BYTES,
+    SigningChange,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -325,7 +326,7 @@ async fn check_gone<C: NextSetCustody>(
 /// The headless branch of the seal and restore cases needs the errors and
 /// the custody the headless-backup change adds, so a headless custody fails
 /// the case until then instead of passing unchecked.
-// Stub — see SCP-311: the headless branch asserts `BackupWindowClosed` and
+// Stub — see SCP-390: the headless branch asserts `BackupWindowClosed` and
 // `CommitmentMismatch` once the headless custody lands.
 fn headless_branch_unwritten() -> ConformanceFailure {
     failure(HEADLESS_BRANCH_UNWRITTEN)
@@ -419,11 +420,12 @@ pub async fn seal_backup_refused_off_headless_or_outside_window<C: NextSetCustod
 }
 
 /// A custody that is not headless refuses `restore` with
-/// `MethodNotOffered` for every kind of material.
+/// `MethodNotOffered` for every kind of material under each
+/// [`RestorePurpose`].
 ///
 /// A headless custody
 /// refuses, with `MethodNotOffered`, material whose method differs from its
-/// own kind.
+/// own kind, under each purpose.
 ///
 /// # Errors
 ///
@@ -434,19 +436,23 @@ pub async fn restore_refuses_commitment_mismatch<C: NextSetCustody>(
 ) -> Result<(), ConformanceFailure> {
     let kind = custody.custody_kind();
     let headless = is_headless(kind);
-    for material in every_material() {
-        let method = material.custody_kind();
-        if headless && method == kind {
-            continue;
-        }
-        let result = custody.restore(material, [0x42; 32]).await;
-        if !matches!(result, Err(NextSetCustodyError::MethodNotOffered)) {
-            let check = if headless {
-                format!("restore by the {method:?} method on the {kind:?} custody")
-            } else {
-                format!("restore by the {method:?} method off headless")
-            };
-            return Err(failure_saw(check, &result));
+    for purpose in [RestorePurpose::Rotation, RestorePurpose::Probe] {
+        for material in every_material() {
+            let method = material.custody_kind();
+            if headless && method == kind {
+                continue;
+            }
+            let result = custody.restore(material, [0x42; 32], purpose).await;
+            if !matches!(result, Err(NextSetCustodyError::MethodNotOffered)) {
+                let check = if headless {
+                    format!(
+                        "restore by the {method:?} method on the {kind:?} custody under {purpose:?}"
+                    )
+                } else {
+                    format!("restore by the {method:?} method off headless under {purpose:?}")
+                };
+                return Err(failure_saw(check, &result));
+            }
         }
     }
     if headless {
@@ -534,7 +540,8 @@ mod tests {
     use scp_platform::{
         BackupArtifact, BackupRequest, CustodyProbe, ENCRYPTED_BACKUP_BYTES, IndexedSignature,
         KeyEventSignError, KeyEventSigner, MaybeSend, NextSetCustody, NextSetCustodyError,
-        NextSetKeyHandle, PreRotationCustodyKind, ProbeSignature, RestoreMaterial, SigningChange,
+        NextSetKeyHandle, PreRotationCustodyKind, ProbeSignature, RestoreMaterial, RestorePurpose,
+        SigningChange,
     };
     use zeroize::Zeroizing;
 
@@ -563,6 +570,10 @@ mod tests {
         /// The first `generate` after a `destroy` returns the destroyed id,
         /// naming a fresh inner key.
         ReissuesDestroyedId,
+        /// Refuses `restore` under `RestorePurpose::Rotation` as a custody
+        /// that is not headless does, and restores under
+        /// `RestorePurpose::Probe`.
+        RestoresUnderProbe,
     }
 
     struct Mutant {
@@ -681,9 +692,10 @@ mod tests {
         ) -> Result<BackupArtifact, NextSetCustodyError> {
             let handle = &self.inner_of(*handle);
             match self.flaw {
-                Flaw::Unbroken | Flaw::ProbeSignsD | Flaw::ReissuesDestroyedId => {
-                    self.inner.seal_backup(handle, request).await
-                }
+                Flaw::Unbroken
+                | Flaw::ProbeSignsD
+                | Flaw::ReissuesDestroyedId
+                | Flaw::RestoresUnderProbe => self.inner.seal_backup(handle, request).await,
                 Flaw::SealsUnknownHandle => {
                     if self.inner.reveal_public_key(handle).await.is_err() {
                         return Ok(encrypted_artifact());
@@ -706,11 +718,18 @@ mod tests {
             &self,
             material: RestoreMaterial,
             expected_commitment: [u8; 32],
+            purpose: RestorePurpose,
         ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
-            if self.flaw == Flaw::HeadlessAnyMethod {
-                return Ok(NextSetKeyHandle::new(0));
+            match self.flaw {
+                Flaw::HeadlessAnyMethod => return Ok(NextSetKeyHandle::new(0)),
+                Flaw::RestoresUnderProbe if purpose == RestorePurpose::Probe => {
+                    return Ok(NextSetKeyHandle::new(0));
+                }
+                _ => {}
             }
-            self.inner.restore(material, expected_commitment).await
+            self.inner
+                .restore(material, expected_commitment, purpose)
+                .await
         }
 
         fn custody_kind(&self) -> PreRotationCustodyKind {
@@ -810,6 +829,19 @@ mod tests {
         );
     }
 
+    /// A custody that is not headless and restores under one purpose fails
+    /// the restore case, which runs every material under both purposes.
+    #[tokio::test]
+    async fn a_custody_that_restores_under_probe_fails_the_restore_case() {
+        assert_eq!(
+            checks(Flaw::RestoresUnderProbe).await,
+            expected(&[(
+                "restore_refuses_commitment_mismatch",
+                "restore by the EncryptedOfflineBackup method off headless under Probe"
+            )])
+        );
+    }
+
     #[tokio::test]
     async fn a_headless_custody_that_serves_another_method_fails_the_method_checks() {
         assert_eq!(
@@ -823,7 +855,7 @@ mod tests {
                 (
                     "restore_refuses_commitment_mismatch",
                     "restore by the ShamirSecretSharing method on the \
-                     EncryptedOfflineBackup custody"
+                     EncryptedOfflineBackup custody under Rotation"
                 ),
             ])
         );

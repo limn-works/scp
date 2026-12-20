@@ -21,8 +21,8 @@ use scp_platform::testing::{InMemoryKeyCustody, InMemoryNextSetCustody};
 use scp_platform::{
     BackupArtifact, BackupRequest, CustodyType as PlatformCustodyType, KeyCustody, KeyHandle,
     KeyType, NextSetCustody, NextSetCustodyError, NextSetKeyHandle, PlatformError,
-    PreRotationCustodyKind, Pseudonym, PublicKey, RestoreMaterial, SharedSecret, Signature,
-    Storage,
+    PreRotationCustodyKind, Pseudonym, PublicKey, RestoreMaterial, RestorePurpose, SharedSecret,
+    Signature, Storage,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -315,8 +315,11 @@ impl NextSetCustody for RecordingNextSetCustody {
         &self,
         material: RestoreMaterial,
         expected_commitment: [u8; 32],
+        purpose: RestorePurpose,
     ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
-        self.inner.restore(material, expected_commitment).await
+        self.inner
+            .restore(material, expected_commitment, purpose)
+            .await
     }
 
     fn custody_kind(&self) -> PreRotationCustodyKind {
@@ -1642,6 +1645,7 @@ impl NextSetCustody for TwinNextSet {
         &self,
         _material: RestoreMaterial,
         _expected_commitment: [u8; 32],
+        _purpose: RestorePurpose,
     ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
         Err(NextSetCustodyError::Unavailable("twin".to_owned()))
     }
