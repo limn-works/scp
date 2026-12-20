@@ -3001,7 +3001,7 @@ mod tests {
         scp_protocol::context::params::ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
             min_protocol_version: Some((9, 0)),
-            ..scp_protocol::context::params::ContextParams::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         }
     }
 
@@ -3011,7 +3011,7 @@ mod tests {
     fn destination_params() -> scp_protocol::context::params::ContextParams {
         scp_protocol::context::params::ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..scp_protocol::context::params::ContextParams::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         }
     }
 
@@ -3832,7 +3832,7 @@ mod tests {
             ctx_hex.clone(),
             scp_protocol::context::ContextParams {
                 ttl: Some(std::time::Duration::from_secs(FIXTURE_TTL_SECS)),
-                ..Default::default()
+                ..scp_protocol::context::ContextParams::for_test()
             },
         );
         state
@@ -4803,7 +4803,7 @@ mod tests {
             ctx_hex.clone(),
             scp_protocol::context::ContextParams {
                 ttl: Some(std::time::Duration::from_secs(3_600)),
-                ..Default::default()
+                ..scp_protocol::context::ContextParams::for_test()
             },
         );
         state

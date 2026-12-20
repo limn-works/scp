@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Capability::MemberInvite,
             Capability::MemberRemove,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
 
     // The example runs in process with no relay, so no relay hosts the context.
@@ -102,7 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let alice_signer = support::command_signer_for(&alice).await?;
     manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &alice,
             b"Hello Bob!",
             MessageSigner::Active(&alice_signer),
@@ -115,7 +115,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 6. Bob sends a reply.
     manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &bob,
             b"Hi Alice!",
             MessageSigner::Active(&bob_signer),

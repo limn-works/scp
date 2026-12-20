@@ -6521,12 +6521,12 @@ mod tests {
 
     /// Creates an active context handle (transitions from Creating to Active).
     ///
-    /// `ContextParams::default()` uses `MemoryScope::Ephemeral`, so the
+    /// `ContextParams::for_test()` uses `MemoryScope::Ephemeral`, so the
     /// terminal `End` chunk's provenance built from this handle carries
     /// `Ephemeral` — the item-4 assertion that the scope is the REAL param,
     /// not a hardcoded `Full`.
     fn active_context() -> ContextHandle {
-        let handle = ContextHandle::new("ctx-invoke-test".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new("ctx-invoke-test".to_owned(), ContextParams::for_test());
         handle.transition_to(&ContextState::Active).unwrap();
         handle
     }
@@ -6537,7 +6537,7 @@ mod tests {
     fn active_context_with_scope(memory_scope: MemoryScope) -> ContextHandle {
         let params = ContextParams {
             memory_scope,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let handle = ContextHandle::new("ctx-invoke-test".to_owned(), params);
         handle.transition_to(&ContextState::Active).unwrap();
@@ -6617,7 +6617,7 @@ mod tests {
         let registry = setup_registry_with_outlet(&role_state, creator_did);
 
         // Context is in Creating state (not Active).
-        let context = ContextHandle::new("ctx-test".to_owned(), ContextParams::default());
+        let context = ContextHandle::new("ctx-test".to_owned(), ContextParams::for_test());
 
         let result = invoke_outlet_aggregating(
             &context,
@@ -6953,7 +6953,7 @@ mod tests {
         let role_state = test_role_state(creator_did);
         let registry = setup_registry_with_outlet(&role_state, creator_did);
 
-        let context = ContextHandle::new("ctx-closing".to_owned(), ContextParams::default());
+        let context = ContextHandle::new("ctx-closing".to_owned(), ContextParams::for_test());
         context.transition_to(&ContextState::Active).unwrap();
         context.transition_to(&ContextState::Closing).unwrap();
 

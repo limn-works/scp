@@ -780,45 +780,59 @@ pub struct ContextParams {
 }
 
 /// §9.18.B default for [`ContextParams::stream_window_default`] (chunks).
-const fn default_stream_window_default() -> u32 {
+#[must_use]
+pub const fn default_stream_window_default() -> u32 {
     32
 }
 
 /// §9.18.B default for [`ContextParams::stream_credit_stall_secs`] (seconds).
-const fn default_stream_credit_stall_secs() -> u32 {
+#[must_use]
+pub const fn default_stream_credit_stall_secs() -> u32 {
     30
 }
 
 /// §9.18.B default for [`ContextParams::stream_cancel_ack_secs`] (seconds).
-const fn default_stream_cancel_ack_secs() -> u32 {
+#[must_use]
+pub const fn default_stream_cancel_ack_secs() -> u32 {
     5
 }
 
 /// §9.18.B default for [`ContextParams::stream_ucan_recheck_secs`] (seconds).
-const fn default_stream_ucan_recheck_secs() -> u32 {
+#[must_use]
+pub const fn default_stream_ucan_recheck_secs() -> u32 {
     10
 }
 
 /// §9.18.B default for
 /// [`ContextParams::max_concurrent_inbound_streams_per_invoker`].
-const fn default_max_concurrent_inbound_streams_per_invoker() -> u32 {
+#[must_use]
+pub const fn default_max_concurrent_inbound_streams_per_invoker() -> u32 {
     8
 }
 
 /// §9.18.B default for
 /// [`ContextParams::max_concurrent_inbound_streams_per_origin_invoker`].
-const fn default_max_concurrent_inbound_streams_per_origin_invoker() -> u32 {
+#[must_use]
+pub const fn default_max_concurrent_inbound_streams_per_origin_invoker() -> u32 {
     16
 }
 
 /// §9.18.B default for
 /// [`ContextParams::max_concurrent_inbound_streams_per_outlet`].
-const fn default_max_concurrent_inbound_streams_per_outlet() -> u32 {
+#[must_use]
+pub const fn default_max_concurrent_inbound_streams_per_outlet() -> u32 {
     128
 }
 
-impl Default for ContextParams {
-    fn default() -> Self {
+#[cfg(any(test, feature = "testing"))]
+impl ContextParams {
+    /// Params for a test fixture: an encrypted, ephemeral, single-admin
+    /// context with an empty ceiling and every optional member absent.
+    /// Compiled only under `test` or the `testing` feature; production
+    /// names every member, because `ContextParams` has no default (spec 05
+    /// §5.12.3.5).
+    #[must_use]
+    pub fn for_test() -> Self {
         Self {
             mode: ContextMode::default(),
             ceiling: Vec::new(),
@@ -994,7 +1008,7 @@ mod tests {
 
     #[test]
     fn context_params_default_has_expected_values() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         assert_eq!(params.mode, ContextMode::Encrypted);
         assert!(params.ceiling.is_empty());
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
@@ -1160,7 +1174,7 @@ mod tests {
 
     #[test]
     fn context_params_without_pseudonym_rotation_key_deserializes_to_none() {
-        let mut value = serde_json::to_value(ContextParams::default()).expect("serialize");
+        let mut value = serde_json::to_value(ContextParams::for_test()).expect("serialize");
         let removed = value
             .as_object_mut()
             .expect("params serialize as an object")
@@ -1177,7 +1191,7 @@ mod tests {
                 interval_secs: Some(3_600),
                 on_membership_change: false,
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let bytes = rmp_serde::to_vec_named(&params).expect("encode");
         let back: ContextParams = rmp_serde::from_slice(&bytes).expect("decode");
@@ -1313,7 +1327,7 @@ mod tests {
             min_protocol_version: None,
             consequence_rules: Vec::new(),
             allow_automatic_access_revocation: false,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
 
         let json = serde_json::to_string(&params).ok();
@@ -1374,7 +1388,7 @@ mod tests {
             min_protocol_version: None,
             consequence_rules: Vec::new(),
             allow_automatic_access_revocation: false,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -1536,7 +1550,7 @@ mod tests {
         let params = ContextParams {
             ceiling: vec![Capability::new("messages:read").expect("known capability stem")],
             mode: ContextMode::Encrypted,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
@@ -1579,7 +1593,7 @@ mod tests {
                 member_count: FieldVisibility::MemberOnly,
                 ..MetadataVisibilityPolicy::default()
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
@@ -1603,7 +1617,7 @@ mod tests {
                 name: FieldVisibility::MemberOnly,
                 ..MetadataVisibilityPolicy::default()
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
@@ -1642,7 +1656,7 @@ mod tests {
                 outlet_interface_count: FieldVisibility::MemberOnly,
                 child_context_info: FieldVisibility::MemberOnly,
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
@@ -1698,7 +1712,7 @@ mod tests {
         let params = ContextParams {
             economic_policy: Some(policy.clone()),
             metadata_visibility: MetadataVisibilityPolicy::default(),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let meta = params.public_metadata(&RuntimeMetadata::default());
         assert_eq!(meta.economic_policy, Some(policy.clone()));
@@ -1710,7 +1724,7 @@ mod tests {
                 economic_policy: FieldVisibility::MemberOnly,
                 ..MetadataVisibilityPolicy::default()
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let meta_hidden = params_hidden.public_metadata(&RuntimeMetadata::default());
         assert!(meta_hidden.economic_policy.is_none());
@@ -1719,7 +1733,7 @@ mod tests {
     #[test]
     fn public_metadata_runtime_none_stays_none_even_when_pre_join() {
         // When runtime doesn't supply a value, field is None regardless of policy.
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         let runtime = RuntimeMetadata::default();
         let meta = params.public_metadata(&runtime);
 
@@ -1742,7 +1756,7 @@ mod tests {
                 creator_identity: FieldVisibility::MemberOnly,
                 ..MetadataVisibilityPolicy::default()
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
@@ -1808,7 +1822,7 @@ mod tests {
     fn public_metadata_serialization_roundtrip() {
         let params = ContextParams {
             ceiling: vec![Capability::new("messages:read").expect("known capability stem")],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
@@ -1841,7 +1855,7 @@ mod tests {
                     min_contexts: 1,
                 },
             ],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -1903,7 +1917,7 @@ mod tests {
             ]
             .try_into()
             .unwrap(),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -1962,13 +1976,13 @@ mod tests {
 
     #[test]
     fn context_params_default_min_protocol_version_is_none() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         assert!(params.min_protocol_version.is_none());
     }
 
     #[test]
     fn effective_min_protocol_version_defaults_to_1_0() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         assert_eq!(params.effective_min_protocol_version(), (1, 0));
     }
 
@@ -1976,7 +1990,7 @@ mod tests {
     fn effective_min_protocol_version_returns_set_value() {
         let params = ContextParams {
             min_protocol_version: Some((1, 2)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert_eq!(params.effective_min_protocol_version(), (1, 2));
     }
@@ -1985,7 +1999,7 @@ mod tests {
     fn check_version_compatibility_passes_for_matching_version() {
         let params = ContextParams {
             min_protocol_version: Some((1, 0)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(params.check_version_compatibility(0x0100).is_ok());
     }
@@ -1994,7 +2008,7 @@ mod tests {
     fn check_version_compatibility_passes_for_higher_minor_version() {
         let params = ContextParams {
             min_protocol_version: Some((1, 0)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         // SDK version 1.2 meets context requirement of 1.0.
         assert!(params.check_version_compatibility(0x0102).is_ok());
@@ -2004,7 +2018,7 @@ mod tests {
     fn check_version_compatibility_fails_for_lower_minor_version() {
         let params = ContextParams {
             min_protocol_version: Some((1, 2)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         // SDK version 1.0 does not meet context requirement of 1.2.
         let result = params.check_version_compatibility(0x0100);
@@ -2025,7 +2039,7 @@ mod tests {
     fn check_version_compatibility_fails_for_different_major_version() {
         let params = ContextParams {
             min_protocol_version: Some((2, 0)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         // SDK version 1.0 does not meet context requirement of 2.0.
         let result = params.check_version_compatibility(0x0100);
@@ -2034,7 +2048,7 @@ mod tests {
 
     #[test]
     fn check_version_compatibility_none_defaults_to_1_0_and_passes() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         // SDK version 1.0 (0x0100) meets default requirement of 1.0.
         assert!(params.check_version_compatibility(0x0100).is_ok());
     }
@@ -2043,7 +2057,7 @@ mod tests {
     fn min_protocol_version_serialization_roundtrip() {
         let params = ContextParams {
             min_protocol_version: Some((1, 3)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let json = serde_json::to_string(&params).unwrap();
         let deserialized: ContextParams = serde_json::from_str(&json).unwrap();
@@ -2073,7 +2087,7 @@ mod tests {
     fn public_metadata_includes_min_protocol_version() {
         let params = ContextParams {
             min_protocol_version: Some((1, 2)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let meta = params.public_metadata(&RuntimeMetadata::default());
         assert_eq!(meta.min_protocol_version, Some((1, 2)));
@@ -2081,7 +2095,7 @@ mod tests {
 
     #[test]
     fn public_metadata_min_protocol_version_none_when_unset() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         let meta = params.public_metadata(&RuntimeMetadata::default());
         assert!(meta.min_protocol_version.is_none());
     }

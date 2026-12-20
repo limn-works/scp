@@ -194,7 +194,7 @@ fn close_action_of_len(len: usize) -> BoxResult<ActionBytes> {
 
 fn child_action() -> BoxResult<ActionBytes> {
     Ok(encode_action(&GovernanceAction::CreateChildContext {
-        params: Box::default(),
+        params: Box::new(ContextParams::for_test()),
     })?)
 }
 
@@ -2060,7 +2060,7 @@ fn params_with(site: &str, did: &str) -> ContextParams {
             consequence_rule(at("revoke"), true),
             consequence_rule(at("remove"), false),
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     }
 }
 

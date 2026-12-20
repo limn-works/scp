@@ -6087,7 +6087,7 @@ mod tests {
                 .iter()
                 .map(|c| scp_core::context::params::Capability::new(c).expect("known capability"))
                 .collect(),
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test()
         };
         crate::runtime()
             .unwrap()

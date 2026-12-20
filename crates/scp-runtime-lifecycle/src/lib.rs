@@ -107,13 +107,11 @@ impl scp_runtime_core::context::domains::LifecycleDomain for Lifecycle {
         &self,
         deps: &scp_runtime_core::context::actor::deps::ActorDeps,
         context_id: &str,
-        handle: &scp_runtime_core::context::ContextHandle,
         preloaded_snapshot: Option<scp_runtime_core::context::state::ContextSnapshot>,
     ) -> Result<(), scp_protocol::context::ContextError> {
         Box::pin(crate::helpers::restore_context(
             deps,
             context_id,
-            handle,
             preloaded_snapshot,
         ))
         .await

@@ -26,7 +26,7 @@ fn context_state(policy: Option<PseudonymRotationPolicy>) -> PerContextState {
         state.handle.context_id().to_owned(),
         scp_protocol::context::ContextParams {
             pseudonym_rotation: policy,
-            ..scp_protocol::context::ContextParams::default()
+            ..scp_protocol::context::ContextParams::for_test()
         },
     );
     state.creation_timestamp_secs = T0;

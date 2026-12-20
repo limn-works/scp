@@ -1282,7 +1282,7 @@ impl FullStackNode {
             scp_core::context::actor::CommandSigner::local_ed25519(self.signing_key.clone());
         self.manager
             .send_message(
-                handle,
+                handle.context_id(),
                 &self.did,
                 payload,
                 MessageSigner::Active(&signer),

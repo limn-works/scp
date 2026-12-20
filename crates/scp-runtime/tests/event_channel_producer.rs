@@ -203,7 +203,7 @@ async fn supervisor_send_emits_stripped_message_sent_to_subscriber() {
             threshold: 1,
             signers: vec![alice()],
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let handle = supervisor
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -242,7 +242,7 @@ async fn supervisor_send_emits_stripped_message_sent_to_subscriber() {
     let send_handle = ContextHandle::new(ctx_id.to_owned(), handle.params().clone());
     supervisor
         .send_message(
-            &send_handle,
+            send_handle.context_id(),
             &alice(),
             plaintext,
             MessageSigner::Active(
@@ -318,7 +318,7 @@ async fn supervisor_leave_emits_member_left_audit_event_to_subscriber() {
     let params = ContextParams {
         ceiling: messaging_ceiling(),
         governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let handle = supervisor
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())

@@ -760,7 +760,7 @@ async fn tier3_governance_revoke_write_access() {
             threshold: 2,
             signers: vec![alice(), bob(), author_did()],
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params.clone(), alice(), None, Vec::new())
@@ -824,7 +824,7 @@ async fn tier3_governance_revoke_write_access() {
     let handle = ContextHandle::new(ctx_id.to_owned(), params.clone());
     let send_result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &author_did(),
             b"blocked message",
             MessageSigner::Active(
@@ -883,7 +883,7 @@ async fn tier3_governance_revoke_write_access() {
     // Author can send again.
     let send_result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &author_did(),
             b"restored message",
             MessageSigner::Active(
@@ -1497,7 +1497,7 @@ async fn governance_tier_stacking_via_context_manager() {
             threshold: 2,
             signers: vec![alice(), bob()],
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params.clone(), alice(), None, Vec::new())
@@ -1565,7 +1565,7 @@ async fn governance_tier_stacking_via_context_manager() {
     let handle = ContextHandle::new(ctx_id.to_owned(), params.clone());
     let send = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"should fail",
             MessageSigner::Active(
@@ -1597,7 +1597,7 @@ async fn governance_tier_stacking_via_context_manager() {
     // Dave STILL cannot write (governance Tier 3 still active).
     let send2 = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"still blocked",
             MessageSigner::Active(
@@ -1627,7 +1627,7 @@ async fn governance_tier_stacking_via_context_manager() {
     // Dave CAN write now (both tiers reversed).
     let send3 = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"success",
             MessageSigner::Active(

@@ -41,7 +41,6 @@
 use scp_protocol::context::ContextError;
 use tokio::sync::oneshot;
 
-use scp_runtime_core::context::ContextHandle;
 use scp_runtime_core::context::actor::commands::{
     CloseContextReply, ExportContextReply, LifecycleCommand,
 };
@@ -120,7 +119,6 @@ async fn dispatch_actor_inner(
                 cell,
                 deps,
                 p.context_id,
-                p.params,
                 p.key_package,
                 p.spending_ucan.as_ref(),
                 p.local_pseudonym,
@@ -130,21 +128,12 @@ async fn dispatch_actor_inner(
         }
         LifecycleCommand::LeaveContext { payload, reply } => {
             let p = *payload;
-            handle_leave_context_actor(
-                cell,
-                deps,
-                p.context_id,
-                p.params,
-                p.caller_did,
-                p.member_did,
-                reply,
-            )
-            .await
+            handle_leave_context_actor(cell, deps, p.context_id, p.caller_did, p.member_did, reply)
+                .await
         }
         LifecycleCommand::CloseContext { payload, reply } => {
             let p = *payload;
-            handle_close_context_actor(cell, deps, p.context_id, p.params, p.initiator_did, reply)
-                .await
+            handle_close_context_actor(cell, deps, p.context_id, p.initiator_did, reply).await
         }
         LifecycleCommand::ExportContext {
             context_id,
@@ -246,28 +235,19 @@ async fn dispatch_actor_inner(
 // Actor-shape per-context handlers
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_join_context_actor(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: String,
-    params: scp_protocol::context::params::ContextParams,
     key_package: scp_protocol::context::membership::KeyPackage,
     spending_ucan: Option<&scp_protocol::crypto::ucan::UcanToken>,
     local_pseudonym: Option<[u8; 32]>,
     reply: oneshot::Sender<Result<(), ContextError>>,
 ) -> Outcome<()> {
-    let handle = ContextHandle::new(context_id.clone(), params);
-    if let Err(e) = handle.transition_to(&scp_protocol::context::ContextState::Active) {
-        let sketch = outcome_error_sketch(&e);
-        let _ = reply.send(Err(e));
-        return Outcome::err(sketch);
-    }
-
     let join_fut = crate::helpers::join_context(
         cell,
         deps,
-        &handle,
+        &context_id,
         key_package,
         spending_ucan,
         local_pseudonym,
@@ -296,7 +276,6 @@ async fn handle_leave_context_actor(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: String,
-    _params: scp_protocol::context::params::ContextParams,
     caller_did: scp_did::DID,
     member_did: scp_did::DID,
     reply: oneshot::Sender<Result<(), ContextError>>,
@@ -316,9 +295,6 @@ async fn handle_leave_context_actor(
     // "context already exists" (the gate sees a live context). The same
     // bug was present on `CloseContext` and fixed by cloning (see the
     // comment on `handle_close_context_actor`).
-    //
-    // The payload `_params` is unused: `cell.handle` already carries the
-    // authoritative creation-time params.
     let handle = cell.handle.clone();
 
     let leave_fut = crate::helpers::leave_context(cell, deps, &handle, &caller_did, &member_did);
@@ -346,7 +322,6 @@ async fn handle_close_context_actor(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: String,
-    _params: scp_protocol::context::params::ContextParams,
     initiator_did: scp_did::DID,
     reply: CloseContextReply,
 ) -> Outcome<()> {
@@ -362,9 +337,6 @@ async fn handle_close_context_actor(
     // Closing transition landed on a throwaway cell and `state.handle`
     // stayed `Active` forever — which made export -> close -> import
     // reject with "context already exists" (the gate saw a live context).
-    // The payload `params` is ignored: `state.handle` already carries the
-    // authoritative creation-time params, and they are immutable.
-    //
     // `cell.handle.clone()` reads through the cell's `Deref` (the clone ends the
     // borrow before the `&mut cell` close call below).
     let handle = cell.handle.clone();

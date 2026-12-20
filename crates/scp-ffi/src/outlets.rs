@@ -1879,13 +1879,8 @@ fn outlet_interface_expose_impl(
     let creator_did = role_state.creator_did.clone();
 
     Ok(crate::runtime::with_context(bi, context_id, |rt| {
-        let context_handle = scp_core::context::ContextHandle::new(
-            context_id.to_string(),
-            scp_core::context::ContextParams::default(),
-        );
-
         let interface = scp_core::context::outlets::interface::expose_outlet(
-            context_handle.context_id(),
+            context_id,
             &outlet_id.to_owned(),
             &target_context_id.to_owned(),
             &role_state,
@@ -1954,13 +1949,8 @@ fn outlet_interface_accept_impl(
     // outlet offer into this context. Roles and the creator come from the role
     // state the gate above read from the supervisor actor.
 
-    let context_handle = scp_core::context::ContextHandle::new(
-        context_id.to_string(),
-        scp_core::context::ContextParams::default(),
-    );
-
     scp_core::context::outlets::interface::accept_outlet_interface(
-        context_handle.context_id(),
+        context_id,
         &mut interface,
         &role_state,
         &role_state.creator_did,

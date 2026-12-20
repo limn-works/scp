@@ -158,7 +158,7 @@ async fn drive_vector(vec: &Vector) -> DrainOutcome {
         stream_credit_stall_secs: credit_stall_secs,
         stream_cancel_ack_secs: cancel_ack_secs,
         stream_ucan_recheck_secs: 3_600,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     node.create_context(&ctx_id, params_ctx)
         .await

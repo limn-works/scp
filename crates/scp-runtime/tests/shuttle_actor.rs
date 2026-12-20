@@ -147,7 +147,7 @@ mod context_handle_cas_stress {
 
         for iter in 0..ITERATIONS {
             // Fresh handle; drive Creating -> Active before the race.
-            let handle = ContextHandle::new(format!("ctx-{iter}"), ContextParams::default());
+            let handle = ContextHandle::new(format!("ctx-{iter}"), ContextParams::for_test());
             handle
                 .transition_to(&ContextState::Active)
                 .expect("Creating -> Active must succeed");
@@ -217,7 +217,7 @@ mod context_handle_cas_stress {
     /// loop's `Err` path).
     #[test]
     fn rejected_transition_leaves_state_unchanged() {
-        let handle = ContextHandle::new("ctx-reject".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new("ctx-reject".to_owned(), ContextParams::for_test());
         handle
             .transition_to(&ContextState::Active)
             .expect("Creating -> Active");

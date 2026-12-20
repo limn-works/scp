@@ -493,7 +493,7 @@ async fn context_manager_creates_usable_context() {
             Capability::MemberRemove,
             Capability::GovernancePropose,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
 
     let ctx_id = "usability-test-ctx";
@@ -637,7 +637,7 @@ async fn context_create_produces_active_context_with_members() {
             Capability::MemberInvite,
             Capability::GovernancePropose,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
 
     let ctx_id = "api-test-ctx";
