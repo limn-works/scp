@@ -168,11 +168,23 @@ use sealed::{Part, TOKEN};
 /// [`EvidenceSeal`], and an invitation bundle's HPKE seal (§5.12.3.1) is
 /// RCTX-013's. No caller outside the crate can seal or open a blob through
 /// it, and no crate outside it can implement it, so no caller can post a
-/// record in plaintext:
+/// record in plaintext. The bypass names the private supertrait, whose
+/// module no other crate can reach:
 ///
-/// ```compile_fail,E0277
-/// use scp_protocol::context::record_carrier::{FoundingEvidenceKind, RecordSeal};
+/// ```compile_fail,E0603
+/// use scp_protocol::context::record_carrier::sealed::{Part, SealBlobs, Token};
+/// use scp_protocol::context::record_carrier::{
+///     FoundingEvidenceKind, RecordSeal, RecordSealError,
+/// };
 /// struct Plaintext;
+/// impl SealBlobs for Plaintext {
+///     fn seal(&self, _: Token, _: Part, pt: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+///         Ok(pt.to_vec())
+///     }
+///     fn open(&self, _: Token, _: Part, sealed: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+///         Ok(sealed.to_vec())
+///     }
+/// }
 /// impl RecordSeal<FoundingEvidenceKind> for Plaintext {}
 /// ```
 ///
@@ -199,9 +211,15 @@ pub trait RecordSeal<K>: sealed::SealBlobs {}
 /// of `add_entry` (RCTX-013). No crate outside it can implement it, so no
 /// caller can authorize a first blob under a check that passes everything:
 ///
-/// ```compile_fail,E0277
-/// use scp_protocol::context::record_carrier::{FoundingEvidenceKind, HeadCheck};
+/// ```compile_fail,E0603
+/// use scp_protocol::context::record_carrier::sealed::CheckHead;
+/// use scp_protocol::context::record_carrier::{FoundingEvidenceKind, HeadCheck, HeadRefusal};
 /// struct Yes;
+/// impl CheckHead for Yes {
+///     fn check(&self, _: &[Vec<u8>]) -> Result<(), HeadRefusal> {
+///         Ok(())
+///     }
+/// }
 /// impl HeadCheck<FoundingEvidenceKind> for Yes {}
 /// ```
 pub trait HeadCheck<K>: sealed::CheckHead {}
@@ -327,9 +345,6 @@ pub enum CarrierError {
     /// The kind's check on `A` refused it.
     #[error("the record kind's check refused A")]
     HeadCheckFailed,
-    /// The invitee's consent check refused `metadata_snapshot.structural`.
-    #[error("the invitee's consent check refused the bundle")]
-    ConsentRefused,
     /// A chunk index at or past `k`.
     #[error("chunk index {0} is past the manifest's last chunk")]
     ChunkIndex(u32),
@@ -1469,15 +1484,26 @@ mod tests {
     /// `post_record` refuses a record one byte past its kind's bound before
     /// it reads any byte of it, so the zeroed allocation stays untouched.
     #[test]
+    /// The writer at each kind's record bound, without writing the record:
+    /// under `RefusingSeal`, a record one byte under or at the bound passes
+    /// the bound and fails at its first chunk's seal, so no byte of the zeroed
+    /// allocation is read; one byte over, the bound refuses it.
     fn post_refuses_a_record_over_its_kinds_bound() {
-        let record = vec![0u8; 4_063 * 261_120 + 1];
+        let bound = 4_063 * 261_120;
+        let record = vec![0u8; bound + 1];
         for kind in [CarrierKind::FoundingEvidence, CarrierKind::InvitationBundle] {
             let fields = vec![b"field".as_slice(); kind.head_field_count()];
-            assert_eq!(
-                post_record(kind, &record, &fields, &PlainSeal).map(|_| ()),
-                Err(CarrierError::RecordTooLarge(1_060_930_561)),
-                "{kind:?}"
-            );
+            for (len, expected) in [
+                (bound - 1, CarrierError::Seal),
+                (bound, CarrierError::Seal),
+                (bound + 1, CarrierError::RecordTooLarge(1_060_930_561)),
+            ] {
+                assert_eq!(
+                    post_record(kind, &record[..len], &fields, &RefusingSeal).map(|_| ()),
+                    Err(expected),
+                    "{kind:?} at {len}"
+                );
+            }
         }
     }
 

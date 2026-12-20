@@ -163,15 +163,22 @@ impl fmt::Debug for JoinKey {
 /// `info` of its seal, so a record sealed for one purpose never opens as
 /// another.
 ///
-/// No public operation takes a label: each record kind's own seal type fixes
-/// its label, so no caller pairs a record with another kind's label.
+/// Crate-private, because no public operation takes a label: each record
+/// kind's own seal type fixes its label, so no caller pairs a record with
+/// another kind's label. A label whose record kind has no seal entry yet is
+/// compiled for the vector tests only; the part that adds that kind's entry
+/// (head records, divergence posts, resubmissions, founding confirmations
+/// and close notices, RCTX-014) compiles its label in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SealLabel {
+pub(crate) enum SealLabel {
     /// A head record (§5.16.7, "Heads").
+    #[cfg(test)]
     Head,
     /// A divergence post (§5.16.7, "Divergence post").
+    #[cfg(test)]
     Divergence,
     /// A resubmission (§5.16.7, "Resubmission").
+    #[cfg(test)]
     Resubmit,
     /// A context misconduct attestation (`09-security-model.md` §9.9.3 step 1),
     /// or the first blob of one larger than one blob.
@@ -180,22 +187,29 @@ pub enum SealLabel {
     /// larger than one blob"), so a chunk opens under no head-route label.
     EvidenceChunk,
     /// A founding confirmation (§5.16.7, "Founding confirmation").
+    #[cfg(test)]
     Founding,
     /// A close notice (§5.16.7, "Close notice").
+    #[cfg(test)]
     Close,
 }
 
 impl SealLabel {
     /// The label bytes §5.16.7 fixes; none ends in a colon.
     #[must_use]
-    pub const fn as_bytes(self) -> &'static [u8] {
+    pub(crate) const fn as_bytes(self) -> &'static [u8] {
         match self {
+            #[cfg(test)]
             Self::Head => b"SCP-CONTEXT-HEAD-SEAL-V1",
+            #[cfg(test)]
             Self::Divergence => b"SCP-CONTEXT-DIVERGENCE-SEAL-V1",
+            #[cfg(test)]
             Self::Resubmit => b"SCP-CONTEXT-RESUBMIT-SEAL-V1",
             Self::Evidence => b"SCP-CONTEXT-EVIDENCE-SEAL-V1",
             Self::EvidenceChunk => b"SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1",
+            #[cfg(test)]
             Self::Founding => b"SCP-CONTEXT-FOUNDING-SEAL-V1",
+            #[cfg(test)]
             Self::Close => b"SCP-CONTEXT-CLOSE-SEAL-V1",
         }
     }
@@ -1017,6 +1031,14 @@ mod tests {
         let other = JoinKey::generate()?;
         assert_eq!(
             JoinKey::restore(key.to_stored_bytes(), &other.hash()).map(|_| ()),
+            Err(JoinKeyError::KeyHashMismatch)
+        );
+        // A hash that differs only in its last byte: the comparison reads all
+        // 32 bytes.
+        let mut last_byte = key.hash();
+        last_byte[31] ^= 0x01;
+        assert_eq!(
+            JoinKey::restore(key.to_stored_bytes(), &last_byte).map(|_| ()),
             Err(JoinKeyError::KeyHashMismatch)
         );
         Ok(())
