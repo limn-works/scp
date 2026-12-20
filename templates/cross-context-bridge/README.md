@@ -1,51 +1,35 @@
 # Cross-Context Tool Bridge
 
-A Rust template demonstrating cross-context tool interfaces (spec section 6.2). Two isolated SCP contexts exchange structured data through a governed bridge: Context A exposes a tool, Context B consumes it, and every interaction is mediated by both contexts' governance, rate-limited, and recorded in both event logs.
+A Rust template for a cross-context tool interface (`06-services-and-ai.md` §6.2) on production components. Context B provides a translator outlet, Context A calls it, and the call runs as the cross-context outlet invocation saga, which both contexts take part in.
 
 ## What it does today
 
-The bridge operator is a participant in both contexts, so the bridge first obtains the operator's identity through `create_operator_identity`. No build can create an identity today: creation needs a pre-rotation custody on a substrate that satisfies `09-security-model.md` §9.7.4.1 item 3a, and none ships. `create_operator_identity` is therefore a stub that fails closed with `IdentityError::NoIndependentSubstrate`, code `SCP-IDENT-1100` (`03-identity.md` §3.10.10); story SCP-311 ships the custody it waits on. The binary prints the error and exits 1 before any protocol step runs:
+The bridge operator is the one member of both contexts, so the bridge first obtains the operator's identity through `create_operator_identity`. No build can create an identity today: creation needs a pre-rotation custody on a substrate that satisfies `09-security-model.md` §9.7.4.1 item 3a, and none ships. `create_operator_identity` is therefore a stub that fails closed with `IdentityError::NoIndependentSubstrate`, code `SCP-IDENT-1100` (`03-identity.md` §3.10.10); story SCP-311 ships the custody it waits on. The binary opens its storage, prints the error and exits 1 before any protocol step runs:
 
 ```text
 error: SCP-IDENT-1100: no substrate satisfies the independent-residence requirement for next-set keys (security model 9.7.4.1 item 3a), so identity creation fails closed
 ```
 
-`tests/no_identity.rs` checks that exit. `run_bridge` holds the steps below and takes the operator identity as a parameter; its unit test runs them as an identity built in the test.
+`tests/no_identity.rs` checks that exit. `run_bridge` takes the operator identity as a parameter and runs the steps below on a `Supervisor` over production providers. A test in `src/main.rs` runs it as an operator that a test-only pre-rotation custody creates, against a relay started in the test process.
 
-Below the identity step, the operator DID comes from the identity, `registered_at` is the current time, and `implementation_hash` is SHA-256 of `src/translator.rs`, the executor's source (`05-contexts.md` §5.4 lets the operator choose the artifact the hash covers). Two things still wait on story SCP-342, which registers an outlet at every member by Commit, and each carries a `// Stub — see SCP-342` marker:
+1. **Create the contexts.** `Supervisor::create_context` creates Context A, the caller, and Context B, the provider, each encrypted, governed by a single admin, hosted on `SCP_BRIDGE_TRANSPORT_URL`, and routed by the operator's pseudonym for it. Context A's ceiling holds `governance:propose`, `outlet:interface`, `outlet:call:*`, `messages:read` and `messages:write`; Context B's holds `governance:propose` and `outlet:register`.
+2. **Register the outlet.** A `RegisterOutlet` governance action registers `outlet-translator` in Context B. The registration names the operator's DID, the current time as `registered_at`, and SHA-256 of `src/translator.rs`, the executor's source, as `implementation_hash` (`05-contexts.md` §5.4 lets the operator choose the artifact the hash covers).
+3. **Establish the interface.** An `EstablishOutletInterface` governance action in Context A records the interface from A to B for `outlet-translator`, approved by both sides (§6.2.0.1). The operator is the single admin of both contexts, so it approves for both.
+4. **Invoke the outlet.** `Supervisor::start_cross_context_outlet_invocation_saga` runs the call from Context A at chain depth 0. Context B runs `translator::translate` at its Commit step, checks the output against the outlet's output schema, and signs a receipt. The bridge prints the saga's identifier, the receipt's length and the output.
+5. **Exceed the chain depth.** A second call asserts chain depth 8. Context B adds one hop and refuses a depth above the default maximum of 8 with `SCP-SAGA-13020` (§6.2.4).
+6. **Tear down.** On every exit after the `Supervisor` exists, the bridge flushes every context snapshot, drains the `Supervisor` (ADR-049 Decision 16), and closes its `mls/` store in the drain's after-drain step.
 
-1. **The registration signature.** Each `OutletRegistration` carries `signature: Vec::new()`. The operator signs under `SCP-OUTLET-REGISTRATION-V3:` (`05-contexts.md` §5.4.1) when the registration is sent beside its Commit.
-2. **Hand-built contexts.** The template builds its `ContextHandle` and `ContextRoleState` values itself and calls `register_outlet`, `expose_outlet`, `create_interface_offer`, `accept_outlet_interface` and `invoke_cross_context` directly. A production bridge creates its contexts with `Supervisor::create_context`, and the interface and the call then run as governance actions and `Supervisor::start_cross_context_outlet_invocation_saga` on an outlet every member holds, which needs the SCP-342 registration first.
+Each governance action runs under the single-admin model, so it executes when proposed; the bridge stops with an error when one does not execute.
 
-## How cross-context communication works
+One value below the identity step waits on two stories, and carries a `// Stub — see SCP-OUT-040, SCP-342` marker: the registration's `signature` is empty. `RegisterOutlet` reads no signature today. The operator signs the `SCP-OUTLET-REGISTRATION-V3:` preimage (`05-contexts.md` §5.4.1), which story SCP-OUT-040 defines, and members verify that signature on the registration body sent beside its Commit, which story SCP-342 builds.
 
-SCP contexts are fully isolated by default. Agents in Context A cannot read, write, or interact with Context B. The protocol provides two mechanisms for crossing boundaries:
+## Configuration
 
-1. **Cross-context tool interfaces** (this template) -- asymmetric, request/response. One context queries another's tool. Both contexts govern every call.
-2. **Multi-parent child contexts** -- symmetric, full context. A shared space governed by multiple parent contexts.
-
-Tool interfaces are the right choice for service-style interactions: translation, lookup, computation, or any structured API call across context boundaries.
-
-## How the bridge operates
-
-The bridge follows the bidirectional consent protocol (section 6.2.0.1):
-
-1. **Register an outlet** in Context A using `register_outlet`. The outlet has a declared JSON schema for input and output.
-2. **Expose the outlet** from Context A to Context B using `expose_outlet`. This creates an `OutletInterface` with an `OutboundPolicy` (who can call, rate limits, payload size limits). The source side is now approved.
-3. **Create an `InterfaceOffer`** via `create_interface_offer`. This captures the full tool schema and has a 7-day expiry. In production, a shared member carries the offer to Context B.
-4. **Accept the interface** in Context B using `accept_outlet_interface`. This sets the `InboundPolicy` (allowed source roles, response size limits, spending UCAN requirements). Both sides are now approved.
-5. **Invoke across contexts** using `invoke_cross_context`. The bridge enforces:
-   - Chain depth limit (default 8, context-configurable per ADR-043) to prevent amplification
-   - Bidirectional approval check
-   - Per-interface rate limit (default 60 calls/min)
-   - Per-caller rate limit (default 10 calls/min)
-   - Outbound policy: allowed callers list, payload size limit
-   - Source context governance: invoker must hold `OutletCallAll` or `OutletCall(outlet_id)` capability
-   - Target context governance: outlet must exist in target registry
-   - Inbound policy: response size limit
-6. **Event logging** -- both contexts receive a `CrossContextOutletEvent` with a shared `request_id`, providing full provenance of every cross-context call.
-
-The bridge can be torn down unilaterally by either context using `revoke_outlet_interface`.
+| Variable | Meaning |
+|---|---|
+| `SCP_BRIDGE_STORAGE_PATH` | Storage directory, default `scp-bridge-data`. It holds `.key`, `custody/` and `mls/`, the layout `scp-node` uses (`17-persistence-and-storage.md` §17.3). |
+| `SCP_STORAGE_KEY` | The SQLCipher key as 64 hex characters. When unset, the bridge reads `.key` from the storage directory, or creates it. |
+| `SCP_BRIDGE_TRANSPORT_URL` | The `wss://` URL of the server that hosts both contexts, or `ws://` to a loopback host. Read only once an identity exists. |
 
 ## Running
 
@@ -57,24 +41,18 @@ cargo run
 cargo test
 ```
 
+The tests resolve the operator's DID document from the bridge's DID cache, where the test puts it, so they need no network.
+
 ## Customizing
 
 ### Change the tool
 
-Replace the `OutletRegistration` in `translator_registration` with your own outlet schema and `src/translator.rs` with your implementation. The schema must have at least two distinct fields in input or output (schema specificity floor, section 9.2.1).
+Replace the `OutletRegistration` in `translator_registration` with your own outlet schema, and `src/translator.rs` with your implementation. The schema must have at least two distinct fields in input or output (schema specificity floor, §9.2.1); `RegisterOutlet` refuses a registration below it.
 
-### Restrict callers
+### Limit the interface
 
-Set `OutboundPolicy.allowed_callers` to a list of DIDs that may invoke the interface. When empty, any member with the `OutletInterface` capability can call.
-
-### Adjust rate limits
-
-Both `OutboundPolicy.max_calls_per_minute` and `InboundPolicy.max_calls_per_minute` are enforced. The effective rate is `min(outbound, inbound)`. Per-caller limits default to 10 calls/min.
+`OutletInterface` carries `rate_limit`, `inbound_rate_limit`, `per_caller_rate_limit`, `outbound_policy` and `inbound_policy`. The bridge sets each to `None`; set them in step 3 to restrict who calls the outlet and how often (§6.2.0).
 
 ### Chain depth
 
-Set `ContextParams.max_chain_depth` on the source context to control how many hops a cross-context call can traverse. There is no protocol hard maximum; the default is 8 (ADR-043).
-
-### Stateful sessions
-
-For multi-turn workflows (negotiation, coordination), use `create_session` and `invoke_session` from `scp_core::context::outlets::session` to maintain state across sequential invocations within the governed tool call framework.
+Set `ContextParams.max_chain_depth` on Context B to change the depth it accepts. The default is 8 (ADR-043).
