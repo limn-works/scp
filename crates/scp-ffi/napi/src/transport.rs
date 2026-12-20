@@ -299,8 +299,7 @@ pub(crate) async fn transport_connect_on(
 /// so callers can observe the disconnected shape before ever calling
 /// `transportConnect`, without needing to construct a
 /// `NapiTransportManager` handle.
-#[allow(clippy::unused_async)] // napi-rs requires async for Promise return
-pub(crate) async fn transport_status_on(
+pub(crate) fn transport_status_on(
     bi: &NapiBridgeInstance,
     manager: Option<&NapiTransportManager>,
 ) -> napi::Result<NapiTransportStatus> {
@@ -331,8 +330,7 @@ pub(crate) async fn transport_status_on(
 }
 
 /// Per-bridge-instance implementation of [`Scp::transport_disconnect`](crate::scp::Scp::transport_disconnect).
-#[allow(clippy::unused_async)] // napi-rs requires async for Promise return
-pub(crate) async fn transport_disconnect_on(
+pub(crate) fn transport_disconnect_on(
     bi: &NapiBridgeInstance,
     manager: &NapiTransportManager,
 ) -> napi::Result<()> {

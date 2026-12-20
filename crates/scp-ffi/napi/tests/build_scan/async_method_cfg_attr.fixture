@@ -1,0 +1,7 @@
+struct Handle;
+
+#[napi]
+impl Handle {
+    #[cfg_attr(feature = "x", napi)]
+    pub async fn method(&self) {}
+}

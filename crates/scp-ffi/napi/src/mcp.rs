@@ -916,8 +916,7 @@ fn mcp_server_bundle(
 /// `resources/list|read` fail, so attaching a
 /// supervisor changes which contexts a running server serves from the next
 /// request on.
-#[allow(clippy::unused_async)]
-pub(crate) async fn mcp_server_create_on(
+pub(crate) fn mcp_server_create_on(
     bi: &Arc<NapiBridgeInstance>,
     config: NapiMcpServerConfig,
 ) -> napi::Result<NapiMcpServerHandle> {
@@ -1018,8 +1017,7 @@ pub(crate) async fn mcp_server_create_on(
 }
 
 /// Per-bridge-instance implementation of [`Scp::mcp_server_stop`](crate::scp::Scp::mcp_server_stop).
-#[allow(clippy::unused_async)]
-pub(crate) async fn mcp_server_stop_on(
+pub(crate) fn mcp_server_stop_on(
     bi: &NapiBridgeInstance,
     handle: &NapiMcpServerHandle,
 ) -> napi::Result<()> {
@@ -1144,8 +1142,7 @@ pub(crate) async fn mcp_client_connect_sse_on(
 }
 
 /// Per-bridge-instance implementation of [`Scp::mcp_client_disconnect`](crate::scp::Scp::mcp_client_disconnect).
-#[allow(clippy::unused_async)]
-pub(crate) async fn mcp_client_disconnect_on(
+pub(crate) fn mcp_client_disconnect_on(
     bi: &NapiBridgeInstance,
     handle: &NapiMcpClientHandle,
 ) -> napi::Result<()> {
@@ -1553,14 +1550,16 @@ mod tests {
                     .shutdown_core_async(std::time::Duration::from_secs(5), None),
             )
             .expect("shutdown");
-        let Err(error) = crate::runtime().block_on(mcp_server_create_on(
-            &bi,
-            NapiMcpServerConfig {
-                identity_did: AGENT_DID.to_owned(),
-                context_ids: vec![SUB_CTX.to_owned()],
-                transport: "sse".to_owned(),
-            },
-        )) else {
+        let Err(error) = crate::runtime().block_on(async {
+            mcp_server_create_on(
+                &bi,
+                NapiMcpServerConfig {
+                    identity_did: AGENT_DID.to_owned(),
+                    context_ids: vec![SUB_CTX.to_owned()],
+                    transport: "sse".to_owned(),
+                },
+            )
+        }) else {
             panic!("a serve after shutdown must fail");
         };
         assert!(
@@ -1675,7 +1674,6 @@ mod tests {
                     let started = std::time::Instant::now();
                     match teardown {
                         Teardown::Disconnect => mcp_client_disconnect_on(&bi, &handle)
-                            .await
                             .expect("disconnect a known handle"),
                         Teardown::Shutdown => {
                             scp_ffi_common::bridge_instance::BridgeInstanceCore::bridge_specific_shutdown(&bi);
@@ -1772,9 +1770,7 @@ mod tests {
                             tokio::task::spawn_blocking(|| ()),
                         )
                         .await;
-                        mcp_client_disconnect_on(&bi, &handle)
-                            .await
-                            .expect("disconnect a known handle");
+                        mcp_client_disconnect_on(&bi, &handle).expect("disconnect a known handle");
                         probe
                     }
                 )
@@ -1875,9 +1871,7 @@ mod tests {
                     },
                     async {
                         tokio::time::sleep(short * 2).await;
-                        mcp_client_disconnect_on(&bi, &handle)
-                            .await
-                            .expect("disconnect a known handle");
+                        mcp_client_disconnect_on(&bi, &handle).expect("disconnect a known handle");
                     }
                 )
             })
@@ -2018,7 +2012,7 @@ mod tests {
         assert_mcp_client_code(&invoke, codes::TRANS_5025);
 
         runtime
-            .block_on(mcp_client_disconnect_on(&bi, &handle))
+            .block_on(async { mcp_client_disconnect_on(&bi, &handle) })
             .expect("disconnect a known handle");
         let Some((list, invoke)) = list_and_invoke(&runtime) else {
             runtime.shutdown_background();
@@ -2114,7 +2108,6 @@ mod tests {
                     let disconnected_at = std::time::Instant::now();
                     match teardown {
                         Teardown::Disconnect => mcp_client_disconnect_on(&bi, &handle)
-                            .await
                             .expect("disconnect a known handle"),
                         Teardown::Shutdown => {
                             scp_ffi_common::bridge_instance::BridgeInstanceCore::bridge_specific_shutdown(&bi);
@@ -3200,17 +3193,19 @@ mod tests {
         // propagate the missing-supervisor error (`supervisor(bi)?`), this
         // call would return `Err` and the test would fail.
         let handle = crate::runtime()
-            .block_on(mcp_server_create_on(
-                &bi,
-                NapiMcpServerConfig {
-                    identity_did: AGENT_DID.to_owned(),
-                    context_ids: vec![SUB_CTX.to_owned()],
-                    transport: "sse".to_owned(),
-                },
-            ))
+            .block_on(async {
+                mcp_server_create_on(
+                    &bi,
+                    NapiMcpServerConfig {
+                        identity_did: AGENT_DID.to_owned(),
+                        context_ids: vec![SUB_CTX.to_owned()],
+                        transport: "sse".to_owned(),
+                    },
+                )
+            })
             .expect("a missing supervisor must degrade subscriptions, not fail MCP serving");
         crate::runtime()
-            .block_on(mcp_server_stop_on(&bi, &handle))
+            .block_on(async { mcp_server_stop_on(&bi, &handle) })
             .expect("the server created without a supervisor must stop cleanly");
 
         let bundle = mcp_server_bundle(
@@ -3293,14 +3288,16 @@ mod tests {
     fn instance_cancel_stops_an_sse_mcp_server_napi() {
         let (bi, _fixture_server) = napi_mcp_fixture();
         let handle = crate::runtime()
-            .block_on(mcp_server_create_on(
-                &bi,
-                NapiMcpServerConfig {
-                    identity_did: AGENT_DID.to_owned(),
-                    context_ids: vec![SUB_CTX.to_owned()],
-                    transport: "sse".to_owned(),
-                },
-            ))
+            .block_on(async {
+                mcp_server_create_on(
+                    &bi,
+                    NapiMcpServerConfig {
+                        identity_did: AGENT_DID.to_owned(),
+                        context_ids: vec![SUB_CTX.to_owned()],
+                        transport: "sse".to_owned(),
+                    },
+                )
+            })
             .expect("create an SSE MCP server");
         let Some((_, entry)) = bi.mcp_server_registry().remove(&handle.handle_id) else {
             panic!("the created server must be registered");

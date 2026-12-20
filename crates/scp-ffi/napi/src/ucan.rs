@@ -1428,7 +1428,6 @@ mod tests {
             // The ungated session close finds no session and builds no state.
             let err =
                 crate::outlets::outlet_session_close_on(&bi, &handle, "no-such-session".to_owned())
-                    .await
                     .expect_err("a released context holds no session");
             assert!(
                 err.to_string().contains(codes::OUTLET_6021),

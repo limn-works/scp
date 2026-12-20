@@ -5114,6 +5114,7 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "proc-macro2",
  "rand 0.8.8",
  "rmp-serde",
  "scp-alloc",

@@ -1,0 +1,4 @@
+other_crate::wrap! {
+    #[napi]
+    pub async fn export() {}
+}

@@ -44,10 +44,11 @@
 //!
 //! # Shutdown ordering
 //!
-//! A global `HANDLE_COUNT` counts live opaque handle objects; all four opaque
-//! types (`NapiIdentity`, `NapiContextHandle`, `NapiUcanToken`,
-//! `NapiTransportManager`) decrement it in their `Drop` impl. Nothing waits
-//! on it at exit.
+//! A global `HANDLE_COUNT` counts live opaque handle objects. Eight types
+//! decrement it in their `Drop` impl: `NapiIdentity`, `NapiContextHandleInner`
+//! (shared by every clone of a `NapiContextHandle`), `NapiUcanToken`,
+//! `NapiTransportManager`, `NapiMcpServerHandle`, `NapiMcpClientHandle`,
+//! `NapiRelayHandle` and `NapiNodeHandleShared`. Nothing waits on it at exit.
 //!
 //! SCP registers no exit hook for `RUNTIME`, and Rust never drops a `static`,
 //! so the runtime's worker threads can still be running SCP code when the
@@ -124,7 +125,7 @@ macro_rules! napi_check_handle {
         $(
             __core
                 .check_handle($crate::runtime::HandleInstance::instance_id($handle))
-                .map_err(|e| ::napi::Error::from($crate::error::ScpNapiError::from(e)))?;
+                .map_err($crate::error::ScpNapiError::from)?;
         )+
     }};
 }

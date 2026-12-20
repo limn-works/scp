@@ -6895,7 +6895,6 @@ mod tests {
         let handle =
             super::NapiContextHandle::test_active_on(&bi, ctx_id.clone(), creator.to_owned());
         let events = crate::event_log::event_log_query_on(&bi, &handle, None)
-            .await
             .expect("manager-path query succeeds");
         assert!(
             !events.is_empty(),
@@ -6967,7 +6966,6 @@ mod tests {
             super::NapiContextHandle::test_active_on(&bi, ctx_id.clone(), creator.to_owned());
         let filter = serde_json::json!({ "event_type": "RoleAssigned" }).to_string();
         let events = crate::event_log::event_log_query_on(&bi, &handle, Some(filter))
-            .await
             .expect("manager-path query succeeds");
         assert_eq!(
             events.len(),
@@ -10572,7 +10570,6 @@ mod tests {
 
         let err =
             crate::outlets::outlet_session_close_on(&bi, &handle, "napi-no-session".to_owned())
-                .await
                 .expect_err("a context with no bridge state holds no session");
         assert!(
             err.to_string().contains(codes::OUTLET_6021),
@@ -10893,7 +10890,7 @@ mod tests {
     /// test binary; a child builds an instance whose context actors write
     /// through its `SQLCipher` store, leaves them running, and returns from its
     /// test, so the process exits while they write. The instance's
-    /// connection pool must fence every connection before `SQLCipher`'s and
+    /// connection fence must fence every connection before `SQLCipher`'s and
     /// libcrypto's exit teardown, so every child exits 0.
     #[cfg(feature = "testing")]
     mod exit_without_shutdown {

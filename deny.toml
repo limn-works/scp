@@ -172,8 +172,12 @@ deny = [
     # Exit). No other workspace crate may depend on rusqlite, and only rusqlite
     # and scp-platform (which reads SQLCipher's configuration functions, never
     # an open) may depend on libsqlite3-sys.
-    { crate = "rusqlite", wrappers = ["scp-sqlite-pools"], reason = "every SQLCipher connection opens through scp-sqlite-pools, whose pool fences it at process exit (spec §17.6, Connections at Process Exit)" },
-    { crate = "libsqlite3-sys", wrappers = ["rusqlite", "scp-platform"], reason = "every SQLCipher connection opens through scp-sqlite-pools, whose pool fences it at process exit (spec §17.6, Connections at Process Exit)" },
+    { crate = "rusqlite", wrappers = ["scp-sqlite-pools"], reason = "every SQLCipher connection opens through scp-sqlite-pools, whose connection fence fences it at process exit (spec §17.6, Connections at Process Exit)" },
+    { crate = "libsqlite3-sys", wrappers = ["rusqlite", "scp-platform"], reason = "every SQLCipher connection opens through scp-sqlite-pools, whose connection fence fences it at process exit (spec §17.6, Connections at Process Exit)" },
+    # `crates/scp-ffi/napi/build.rs` refuses an async napi export by reading
+    # that crate's sources. A second crate that depended on napi-derive could
+    # declare an export the scan never reads (persistence spec §17.6).
+    { crate = "napi-derive", wrappers = ["scp-ffi-napi"], reason = "only scp-ffi-napi declares napi exports, so its build script reads every one (spec §17.6, Connections at Process Exit)" },
 ]
 
 # ── Sources ─────────────────────────────────────────────────────────────────

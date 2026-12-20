@@ -569,6 +569,12 @@ fn testing_handle(key_id: &str) -> napi::Result<scp_platform::KeyHandle> {
     scp_ffi_common::custody_parse::parse_handle("testing", key_id).map_err(custody_err)
 }
 
+// Each `#[napi]` method below that carries `js_name` and calls a method of
+// the plain `impl` block after this one is that method's JS entry point: it
+// clones what the call reads on the JS thread, checks the handles it was
+// passed, and returns `env.spawn_future` over a future that owns the
+// clones, so the future never reads an object the host finalizes at exit
+// (persistence spec §17.6).
 #[napi]
 impl TestingCallbackCustody {
     /// Wraps `provider` in a fresh callback custody adapter.
@@ -627,6 +633,92 @@ impl TestingCallbackCustody {
         ))
     }
 
+    /// The JS entry point of [`Self::generate_keypair`].
+    #[napi(js_name = "generateKeypair")]
+    pub fn spawn_generate_keypair<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.generate_keypair().await })
+    }
+
+    /// The JS entry point of [`Self::generate_operational_keypair`].
+    #[napi(js_name = "generateOperationalKeypair")]
+    pub fn spawn_generate_operational_keypair<'env>(
+        &self,
+        env: &'env napi::Env,
+        key_type: crate::custody::NapiCustodyKeyType,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.generate_operational_keypair(key_type).await })
+    }
+
+    /// The JS entry point of [`Self::derive_pseudonym`].
+    #[napi(js_name = "derivePseudonym")]
+    pub fn spawn_derive_pseudonym<'env>(
+        &self,
+        env: &'env napi::Env,
+        identity_key_id: String,
+        context_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.derive_pseudonym(identity_key_id, context_id).await })
+    }
+
+    /// The JS entry point of [`Self::derive_rotatable_pseudonym`].
+    #[napi(js_name = "deriveRotatablePseudonym")]
+    pub fn spawn_derive_rotatable_pseudonym<'env>(
+        &self,
+        env: &'env napi::Env,
+        identity_key_id: String,
+        context_id: String,
+        epoch: napi::bindgen_prelude::BigInt,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.derive_rotatable_pseudonym(identity_key_id, context_id, epoch)
+                .await
+        })
+    }
+
+    /// The JS entry point of [`Self::sign`].
+    #[napi(js_name = "sign")]
+    pub fn spawn_sign<'env>(
+        &self,
+        env: &'env napi::Env,
+        key_id: String,
+        data: Buffer,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.sign(key_id, data).await })
+    }
+
+    /// The JS entry point of [`Self::dh_agree`].
+    #[napi(js_name = "dhAgree")]
+    pub fn spawn_dh_agree<'env>(
+        &self,
+        env: &'env napi::Env,
+        key_id: String,
+        peer_public: Buffer,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.dh_agree(key_id, peer_public).await })
+    }
+
+    /// The JS entry point of [`Self::destroy_key`].
+    #[napi(js_name = "destroyKey")]
+    pub fn spawn_destroy_key<'env>(
+        &self,
+        env: &'env napi::Env,
+        key_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.destroy_key(key_id).await })
+    }
+}
+
+impl TestingCallbackCustody {
     /// Generates an Ed25519 identity key through the provider.
     ///
     /// # Errors
@@ -640,20 +732,6 @@ impl TestingCallbackCustody {
             .await
             .map(|h| h.id().to_string())
             .map_err(custody_err)
-    }
-
-    /// The JS entry point of [`Self::generate_keypair`].
-    ///
-    /// Clones what the call reads on the JS thread and spawns a future that
-    /// owns the clones, so the future never reads an object the host
-    /// finalizes at exit (persistence spec §17.6).
-    #[napi(js_name = "generateKeypair")]
-    pub fn spawn_generate_keypair<'env>(
-        &self,
-        env: &'env napi::Env,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
-        let this = self.clone();
-        env.spawn_future(async move { this.generate_keypair().await })
     }
 
     /// Generates an operational key of `key_type` through the provider, as
@@ -673,21 +751,6 @@ impl TestingCallbackCustody {
             .await
             .map(|h| h.id().to_string())
             .map_err(custody_err)
-    }
-
-    /// The JS entry point of [`Self::generate_operational_keypair`].
-    ///
-    /// Clones what the call reads on the JS thread and spawns a future that
-    /// owns the clones, so the future never reads an object the host
-    /// finalizes at exit (persistence spec §17.6).
-    #[napi(js_name = "generateOperationalKeypair")]
-    pub fn spawn_generate_operational_keypair<'env>(
-        &self,
-        env: &'env napi::Env,
-        key_type: crate::custody::NapiCustodyKeyType,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
-        let this = self.clone();
-        env.spawn_future(async move { this.generate_operational_keypair(key_type).await })
     }
 
     /// Derives the v1 pseudonym of `identity_key_id` in `context_id` and
@@ -711,22 +774,6 @@ impl TestingCallbackCustody {
             .await
             .map_err(|e| napi::Error::from(crate::context::pseudonym_derivation_failed(&e)))?;
         Ok(Buffer::from(pseudonym.routing_id().to_vec()))
-    }
-
-    /// The JS entry point of [`Self::derive_pseudonym`].
-    ///
-    /// Clones what the call reads on the JS thread and spawns a future that
-    /// owns the clones, so the future never reads an object the host
-    /// finalizes at exit (persistence spec §17.6).
-    #[napi(js_name = "derivePseudonym")]
-    pub fn spawn_derive_pseudonym<'env>(
-        &self,
-        env: &'env napi::Env,
-        identity_key_id: String,
-        context_id: String,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
-        let this = self.clone();
-        env.spawn_future(async move { this.derive_pseudonym(identity_key_id, context_id).await })
     }
 
     /// Derives the v2 (rotatable) pseudonym of `identity_key_id` in
@@ -754,26 +801,6 @@ impl TestingCallbackCustody {
         Ok(Buffer::from(pseudonym.routing_id().to_vec()))
     }
 
-    /// The JS entry point of [`Self::derive_rotatable_pseudonym`].
-    ///
-    /// Clones what the call reads on the JS thread and spawns a future that
-    /// owns the clones, so the future never reads an object the host
-    /// finalizes at exit (persistence spec §17.6).
-    #[napi(js_name = "deriveRotatablePseudonym")]
-    pub fn spawn_derive_rotatable_pseudonym<'env>(
-        &self,
-        env: &'env napi::Env,
-        identity_key_id: String,
-        context_id: String,
-        epoch: napi::bindgen_prelude::BigInt,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
-        let this = self.clone();
-        env.spawn_future(async move {
-            this.derive_rotatable_pseudonym(identity_key_id, context_id, epoch)
-                .await
-        })
-    }
-
     /// Signs `data` with `key_id` through the adapter's `sign`.
     ///
     /// # Errors
@@ -788,22 +815,6 @@ impl TestingCallbackCustody {
             .await
             .map(|signature| Buffer::from(signature.as_bytes().to_vec()))
             .map_err(custody_err)
-    }
-
-    /// The JS entry point of [`Self::sign`].
-    ///
-    /// Clones what the call reads on the JS thread and spawns a future that
-    /// owns the clones, so the future never reads an object the host
-    /// finalizes at exit (persistence spec §17.6).
-    #[napi(js_name = "sign")]
-    pub fn spawn_sign<'env>(
-        &self,
-        env: &'env napi::Env,
-        key_id: String,
-        data: Buffer,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
-        let this = self.clone();
-        env.spawn_future(async move { this.sign(key_id, data).await })
     }
 
     /// Runs the adapter's `dh_agree` for `key_id` against `peer_public` and
@@ -828,22 +839,6 @@ impl TestingCallbackCustody {
             .map_err(custody_err)
     }
 
-    /// The JS entry point of [`Self::dh_agree`].
-    ///
-    /// Clones what the call reads on the JS thread and spawns a future that
-    /// owns the clones, so the future never reads an object the host
-    /// finalizes at exit (persistence spec §17.6).
-    #[napi(js_name = "dhAgree")]
-    pub fn spawn_dh_agree<'env>(
-        &self,
-        env: &'env napi::Env,
-        key_id: String,
-        peer_public: Buffer,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
-        let this = self.clone();
-        env.spawn_future(async move { this.dh_agree(key_id, peer_public).await })
-    }
-
     /// Destroys `key_id` through the adapter.
     ///
     /// # Errors
@@ -854,21 +849,6 @@ impl TestingCallbackCustody {
         use scp_platform::KeyCustody;
         let key = testing_handle(&key_id)?;
         self.adapter()?.destroy_key(&key).await.map_err(custody_err)
-    }
-
-    /// The JS entry point of [`Self::destroy_key`].
-    ///
-    /// Clones what the call reads on the JS thread and spawns a future that
-    /// owns the clones, so the future never reads an object the host
-    /// finalizes at exit (persistence spec §17.6).
-    #[napi(js_name = "destroyKey")]
-    pub fn spawn_destroy_key<'env>(
-        &self,
-        env: &'env napi::Env,
-        key_id: String,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
-        let this = self.clone();
-        env.spawn_future(async move { this.destroy_key(key_id).await })
     }
 }
 

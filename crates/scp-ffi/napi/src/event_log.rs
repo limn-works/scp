@@ -59,8 +59,7 @@ pub struct NapiProof {
 // ---------------------------------------------------------------------------
 
 /// Per-bridge-instance implementation of [`Scp::event_log_query`](crate::scp::Scp::event_log_query).
-#[allow(clippy::unused_async)] // napi-rs requires async for Promise return
-pub(crate) async fn event_log_query_on(
+pub(crate) fn event_log_query_on(
     bi: &NapiBridgeInstance,
     handle: &NapiContextHandle,
     filter_json: Option<String>,
@@ -232,10 +231,9 @@ pub(crate) async fn event_log_query_on(
 }
 
 /// Per-bridge-instance implementation of [`Scp::event_log_verify`](crate::scp::Scp::event_log_verify).
-#[allow(clippy::unused_async)] // napi-rs requires async for Promise return
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned String
 #[allow(clippy::too_many_lines)] // Proof generation with match arms is inherently verbose.
-pub(crate) async fn event_log_verify_on(
+pub(crate) fn event_log_verify_on(
     bi: &NapiBridgeInstance,
     handle: &NapiContextHandle,
     claim_json: String,
@@ -773,15 +771,13 @@ mod tests {
                 .await
                 .expect("context_create should succeed");
             let claim = r#"{"type":"inclusion","leaf_index":0}"#.to_owned();
-            let running = event_log_query_on(&bi, &handle, None).await;
+            let running = event_log_query_on(&bi, &handle, None);
             assert!(
                 running.as_ref().is_ok_and(|events| !events.is_empty()),
                 "control: the loaded log answers the query"
             );
             assert!(
-                event_log_verify_on(&bi, &handle, claim.clone())
-                    .await
-                    .is_ok(),
+                event_log_verify_on(&bi, &handle, claim.clone()).is_ok(),
                 "control: the loaded log answers the proof"
             );
 
@@ -792,11 +788,8 @@ mod tests {
                 ))
                 .expect("release");
             for (read, result) in [
-                ("query", event_log_query_on(&bi, &handle, None).await.err()),
-                (
-                    "proof",
-                    event_log_verify_on(&bi, &handle, claim).await.err(),
-                ),
+                ("query", event_log_query_on(&bi, &handle, None).err()),
+                ("proof", event_log_verify_on(&bi, &handle, claim).err()),
             ] {
                 let err = result.unwrap_or_else(|| panic!("a released log must fail the {read}"));
                 assert!(

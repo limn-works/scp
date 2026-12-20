@@ -133,12 +133,17 @@ scp-ffi-napi-test-stubs = { path = "../napi-test-stubs" }
 # The HPKE P-256 custody test pins the RFC 5903 ECDH vector in
 # `scp_crypto::p256::testing`.
 scp-crypto = { path = "../../scp-crypto", features = ["testing"] }
+# `tests/build_scan.rs` includes `build_scan.rs` and runs it on fixtures.
+syn = { version = "2", features = ["full", "visit"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [build-dependencies]
 napi-build = "2"
 # build.rs parses `src/` to refuse `#[napi] async fn` (persistence spec §17.6).
-# `full` parses items and statements; `visit` walks them.
+# `full` parses items and statements; `visit` walks them. `span-locations`
+# gives each refusal its line.
 syn = { version = "2", features = ["full", "visit"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [lints]
 workspace = true

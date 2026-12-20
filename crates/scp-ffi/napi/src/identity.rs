@@ -509,6 +509,12 @@ pub struct NapiIdentity {
     pub(crate) inner: Arc<NapiIdentityInner>,
 }
 
+// Each `#[napi]` method below that carries `js_name` and calls a method of
+// the plain `impl` block after this one is that method's JS entry point: it
+// clones what the call reads on the JS thread, checks the handles it was
+// passed, and returns `env.spawn_future` over a future that owns the
+// clones, so the future never reads an object the host finalizes at exit
+// (persistence spec §17.6).
 #[napi]
 impl NapiIdentity {
     /// Returns the DID string for this identity.
@@ -576,6 +582,88 @@ impl NapiIdentity {
         self.inner.verifying_key_hex.clone()
     }
 
+    /// The JS entry point of [`Self::rotate_key`].
+    #[napi(js_name = "rotateKey")]
+    pub fn spawn_rotate_key<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
+        let this = self.clone();
+        #[cfg(feature = "testing")]
+        let update = async move { this.rotate_key().await };
+        #[cfg(not(feature = "testing"))]
+        let update = std::future::ready(this.rotate_key());
+        env.spawn_future(update)
+    }
+
+    /// The JS entry point of [`Self::add_agent_key`].
+    #[napi(js_name = "addAgentKey")]
+    pub fn spawn_add_agent_key<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
+        let this = self.clone();
+        #[cfg(feature = "testing")]
+        let update = async move { this.add_agent_key().await };
+        #[cfg(not(feature = "testing"))]
+        let update = std::future::ready(this.add_agent_key());
+        env.spawn_future(update)
+    }
+
+    /// The JS entry point of [`Self::rotate_agent_key`].
+    #[napi(js_name = "rotateAgentKey")]
+    pub fn spawn_rotate_agent_key<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
+        let this = self.clone();
+        #[cfg(feature = "testing")]
+        let update = async move { this.rotate_agent_key().await };
+        #[cfg(not(feature = "testing"))]
+        let update = std::future::ready(this.rotate_agent_key());
+        env.spawn_future(update)
+    }
+
+    /// The JS entry point of [`Self::remove_agent_key`].
+    #[napi(js_name = "removeAgentKey")]
+    pub fn spawn_remove_agent_key<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
+        let this = self.clone();
+        #[cfg(feature = "testing")]
+        let update = async move { this.remove_agent_key().await };
+        #[cfg(not(feature = "testing"))]
+        let update = std::future::ready(this.remove_agent_key());
+        env.spawn_future(update)
+    }
+
+    /// The JS entry point of [`Self::migrate`].
+    #[napi(js_name = "migrate")]
+    pub fn spawn_migrate<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
+        let this = self.clone();
+        #[cfg(feature = "testing")]
+        let update = async move { this.migrate().await };
+        #[cfg(not(feature = "testing"))]
+        let update = std::future::ready(this.migrate());
+        env.spawn_future(update)
+    }
+
+    /// Returns the JSON-serialized `DidRotationEvent` if this handle was
+    /// produced by [`NapiIdentity::migrate`]; `None` otherwise. The SDK
+    /// distributes the event to active context members per spec §9.12,
+    /// ADR-003 §4b.
+    #[napi(getter, js_name = "rotationEventJson")]
+    #[must_use]
+    pub fn rotation_event_json(&self) -> Option<String> {
+        self.inner.rotation_event_json.clone()
+    }
+}
+
+impl NapiIdentity {
     /// Rotates the active signing key for this identity.
     ///
     /// Generates a new Active Signing Key, updates the DID document on the
@@ -596,132 +684,112 @@ impl NapiIdentity {
     /// - `SCP-IDENT-1001`: Key generation or DHT publishing failed.
     ///
     /// See §3.9 Key Lifecycle, ADR-003 DID Creation.
-    #[allow(clippy::unused_async)] // napi requires async for Promise return type
-    pub async fn rotate_key(&self) -> napi::Result<Self> {
+    #[cfg(not(feature = "testing"))]
+    pub fn rotate_key(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped (no-`testing`) build: no identity can exist
         // (every production create path fails closed before building a registry
         // entry — ADR-062 §Decision 6), so key rotation is unreachable. The
         // `NapiIdentityEntry.pre_rotation_custody` field this method reads and
         // rebuilds exists only under `testing`, so the original body must be
         // `testing`-gated to compile. Mirror the create-path fail-closed shape.
-        #[cfg(not(feature = "testing"))]
-        {
-            Err::<Self, NapiError>(NapiError::from(no_pre_rotation_backend()))
-        }
-        #[cfg(feature = "testing")]
-        {
-            let (_, custody, _) = self.extract_in_memory_state("rotateKey")?;
-
-            let bi = &self.inner.bi;
-
-            // Read attestations + pre-rotation state BEFORE async operation
-            // (entry guaranteed to exist). `rotate_active_key` does not touch
-            // the pre-rotation key, so we reuse the existing handle/custody.
-            // The update holds the DID's update slot from this registry read
-            // through the install (spec §17.3), so a concurrent update of the
-            // identity reads this one's result rather than the handle's.
-            let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
-            let (
-                scp_identity,
-                document,
-                existing_attestations,
-                pre_rotation_handle,
-                pre_rotation_custody,
-            ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
-                Ok((
-                    e.identity.clone(),
-                    e.document.clone(),
-                    e.identity_link_attestations.clone(),
-                    e.pre_rotation_handle,
-                    Arc::clone(&e.pre_rotation_custody),
-                ))
-            })
-            .map_err(|e| {
-                // Fail-fast rather than fabricate a synthetic
-                // `(handle = 0, fresh empty custody)` pair: a fresh
-                // empty custody would silently overwrite the
-                // registered pre-rotation state, leaving the
-                // identity un-migratable. Surface the real error
-                // so the caller can recover.
-                NapiError::from(e)
-            })?;
-
-            let dht = make_dht_with_signer(&custody)?;
-            // Bootstrap the BEP44 sequence past the shared DHT's current record so
-            // the rotated document strictly overwrites it — a lower-or-equal seq is
-            // a silent no-op (BEP44 monotonicity). Mirrors the PyO3 bridge.
-            dht.initialize_sequence(&scp_identity.did)
-                .await
-                .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-            let (new_identity, new_document) = dht
-                .rotate_active_key(&scp_identity, &document, &*custody)
-                .await
-                .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-
-            // The stored entry takes the change before the registry does
-            // (spec §17.3), so a restart loads the changed identity.
-            crate::scp::rewrite_callback_entry(
-                bi,
-                &mut slot,
-                &custody,
-                &new_identity,
-                &new_document,
-            )
-            .await?;
-
-            let verifying_key_hex =
-                identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
-
-            // Update the identity registry with the rotated key handles.
-            crate::runtime::register_identity(
-                bi,
-                &new_identity.did,
-                crate::runtime::NapiIdentityEntry {
-                    identity: new_identity.clone(),
-                    custody: Arc::clone(&custody),
-                    document: new_document.clone(),
-                    identity_link_attestations: existing_attestations,
-                    pre_rotation_handle,
-                    pre_rotation_custody,
-                },
-            );
-
-            // The rotated document was re-published at a higher BEP44 `seq` into the
-            // shared DHT client; drop the resolver's now-stale cached copy so the
-            // next resolve serves the rotated `#active` key and rejects the retired
-            // one (AC[6]).
-            invalidate_resolver_cache(bi, &new_identity.did).await;
-
-            let handle = Self {
-                inner: Arc::new(NapiIdentityInner {
-                    did: new_identity.did.clone(),
-                    custody_type: self.inner.custody_type.clone(),
-                    scp_identity: Some(new_identity),
-                    custody: self.inner.custody.clone(),
-                    document: Some(new_document),
-                    bi: Arc::clone(&self.inner.bi),
-                    verifying_key_hex,
-                    instance_id: self.inner.bi.instance_id(),
-                    rotation_event_json: None,
-                }),
-            };
-            increment_handle_count();
-            Ok(handle)
-        }
+        Err(NapiError::from(no_pre_rotation_backend()))
     }
 
-    /// The JS entry point of [`Self::rotate_key`].
-    ///
-    /// Clones what the call reads on the JS thread and spawns a future that
-    /// owns the clones, so the future never reads an object the host
-    /// finalizes at exit (persistence spec §17.6).
-    #[napi(js_name = "rotateKey")]
-    pub fn spawn_rotate_key<'env>(
-        &self,
-        env: &'env napi::Env,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        let this = self.clone();
-        env.spawn_future(async move { this.rotate_key().await })
+    /// The `testing` build of [`Self::rotate_key`], which runs the update on the
+    /// in-memory pre-rotation custody only that build has.
+    #[cfg(feature = "testing")]
+    pub async fn rotate_key(&self) -> napi::Result<Self> {
+        let (_, custody, _) = self.extract_in_memory_state("rotateKey")?;
+
+        let bi = &self.inner.bi;
+
+        // Read attestations + pre-rotation state BEFORE async operation
+        // (entry guaranteed to exist). `rotate_active_key` does not touch
+        // the pre-rotation key, so we reuse the existing handle/custody.
+        // The update holds the DID's update slot from this registry read
+        // through the install (spec §17.3), so a concurrent update of the
+        // identity reads this one's result rather than the handle's.
+        let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
+        let (
+            scp_identity,
+            document,
+            existing_attestations,
+            pre_rotation_handle,
+            pre_rotation_custody,
+        ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
+            Ok((
+                e.identity.clone(),
+                e.document.clone(),
+                e.identity_link_attestations.clone(),
+                e.pre_rotation_handle,
+                Arc::clone(&e.pre_rotation_custody),
+            ))
+        })
+        .map_err(|e| {
+            // Fail-fast rather than fabricate a synthetic
+            // `(handle = 0, fresh empty custody)` pair: a fresh
+            // empty custody would silently overwrite the
+            // registered pre-rotation state, leaving the
+            // identity un-migratable. Surface the real error
+            // so the caller can recover.
+            NapiError::from(e)
+        })?;
+
+        let dht = make_dht_with_signer(&custody)?;
+        // Bootstrap the BEP44 sequence past the shared DHT's current record so
+        // the rotated document strictly overwrites it — a lower-or-equal seq is
+        // a silent no-op (BEP44 monotonicity). Mirrors the PyO3 bridge.
+        dht.initialize_sequence(&scp_identity.did)
+            .await
+            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
+        let (new_identity, new_document) = dht
+            .rotate_active_key(&scp_identity, &document, &*custody)
+            .await
+            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
+
+        // The stored entry takes the change before the registry does
+        // (spec §17.3), so a restart loads the changed identity.
+        crate::scp::rewrite_callback_entry(bi, &mut slot, &custody, &new_identity, &new_document)
+            .await?;
+
+        let verifying_key_hex =
+            identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
+
+        // Update the identity registry with the rotated key handles.
+        crate::runtime::register_identity(
+            bi,
+            &new_identity.did,
+            crate::runtime::NapiIdentityEntry {
+                identity: new_identity.clone(),
+                custody: Arc::clone(&custody),
+                document: new_document.clone(),
+                identity_link_attestations: existing_attestations,
+                pre_rotation_handle,
+                pre_rotation_custody,
+            },
+        );
+
+        // The rotated document was re-published at a higher BEP44 `seq` into the
+        // shared DHT client; drop the resolver's now-stale cached copy so the
+        // next resolve serves the rotated `#active` key and rejects the retired
+        // one (AC[6]).
+        invalidate_resolver_cache(bi, &new_identity.did).await;
+
+        let handle = Self {
+            inner: Arc::new(NapiIdentityInner {
+                did: new_identity.did.clone(),
+                custody_type: self.inner.custody_type.clone(),
+                scp_identity: Some(new_identity),
+                custody: self.inner.custody.clone(),
+                document: Some(new_document),
+                bi: Arc::clone(&self.inner.bi),
+                verifying_key_hex,
+                instance_id: self.inner.bi.instance_id(),
+                rotation_event_json: None,
+            }),
+        };
+        increment_handle_count();
+        Ok(handle)
     }
 
     /// Adds an agent signing key to this identity (ADR-039).
@@ -743,128 +811,108 @@ impl NapiIdentity {
     /// - `SCP-IDENT-1001`: Key generation or DHT publishing failed.
     ///
     /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    #[allow(clippy::unused_async)] // napi requires async for Promise return type
-    pub async fn add_agent_key(&self) -> napi::Result<Self> {
+    #[cfg(not(feature = "testing"))]
+    pub fn add_agent_key(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped build: no identity can exist, so agent-key
         // add is unreachable; the `testing`-gated `pre_rotation_custody` field
         // rebuilt below forces the original body under `testing`
         // (ADR-062 §Decision 6).
-        #[cfg(not(feature = "testing"))]
-        {
-            Err::<Self, NapiError>(NapiError::from(no_pre_rotation_backend()))
-        }
-        #[cfg(feature = "testing")]
-        {
-            let (_, custody, _) = self.extract_in_memory_state("addAgentKey")?;
-
-            let bi = &self.inner.bi;
-
-            // Read attestations + pre-rotation state BEFORE async operation.
-            // `add_agent_key` does not touch the pre-rotation key.
-            // The update holds the DID's update slot from this registry read
-            // through the install (spec §17.3), so a concurrent update of the
-            // identity reads this one's result rather than the handle's.
-            let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
-            let (
-                scp_identity,
-                document,
-                existing_attestations,
-                pre_rotation_handle,
-                pre_rotation_custody,
-            ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
-                Ok((
-                    e.identity.clone(),
-                    e.document.clone(),
-                    e.identity_link_attestations.clone(),
-                    e.pre_rotation_handle,
-                    Arc::clone(&e.pre_rotation_custody),
-                ))
-            })
-            .map_err(|e| {
-                // Fail-fast rather than fabricate a synthetic
-                // `(handle = 0, fresh empty custody)` pair: a fresh
-                // empty custody would silently overwrite the
-                // registered pre-rotation state, leaving the
-                // identity un-migratable. Surface the real error
-                // so the caller can recover.
-                NapiError::from(e)
-            })?;
-
-            let dht = make_dht_with_signer(&custody)?;
-            // Bootstrap the BEP44 sequence past the shared DHT's current record so
-            // the agent-key-bearing document strictly overwrites it (see rotate_key).
-            dht.initialize_sequence(&scp_identity.did)
-                .await
-                .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-            let (new_identity, new_document) = dht
-                .add_agent_key(&scp_identity, &document, &*custody)
-                .await
-                .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-
-            // The stored entry takes the change before the registry does
-            // (spec §17.3), so a restart loads the changed identity.
-            crate::scp::rewrite_callback_entry(
-                bi,
-                &mut slot,
-                &custody,
-                &new_identity,
-                &new_document,
-            )
-            .await?;
-
-            let verifying_key_hex =
-                identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
-
-            // Update the identity registry with the new key state so that
-            // bridge functions (ucan_delegate, etc.) see the updated identity.
-            crate::runtime::register_identity(
-                bi,
-                &new_identity.did,
-                crate::runtime::NapiIdentityEntry {
-                    identity: new_identity.clone(),
-                    custody: Arc::clone(&custody),
-                    document: new_document.clone(),
-                    identity_link_attestations: existing_attestations,
-                    pre_rotation_handle,
-                    pre_rotation_custody,
-                },
-            );
-
-            // The agent-key-bearing document was re-published at a higher BEP44
-            // `seq` into the shared DHT client; drop the resolver's stale cached
-            // copy so the next resolve serves the new agent key (AC[6]).
-            invalidate_resolver_cache(bi, &new_identity.did).await;
-
-            let handle = Self {
-                inner: Arc::new(NapiIdentityInner {
-                    did: new_identity.did.clone(),
-                    custody_type: self.inner.custody_type.clone(),
-                    scp_identity: Some(new_identity),
-                    custody: self.inner.custody.clone(),
-                    document: Some(new_document),
-                    bi: Arc::clone(&self.inner.bi),
-                    verifying_key_hex,
-                    instance_id: self.inner.bi.instance_id(),
-                    rotation_event_json: None,
-                }),
-            };
-            increment_handle_count();
-            Ok(handle)
-        }
+        Err(NapiError::from(no_pre_rotation_backend()))
     }
 
-    /// The JS entry point of [`Self::add_agent_key`].
-    ///
-    /// Clones what the call reads on the JS thread and spawns a future that
-    /// owns the clones, so the future never reads an object the host
-    /// finalizes at exit (persistence spec §17.6).
-    #[napi(js_name = "addAgentKey")]
-    pub fn spawn_add_agent_key<'env>(
-        &self,
-        env: &'env napi::Env,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        let this = self.clone();
-        env.spawn_future(async move { this.add_agent_key().await })
+    /// The `testing` build of [`Self::add_agent_key`], which runs the update on the
+    /// in-memory pre-rotation custody only that build has.
+    #[cfg(feature = "testing")]
+    pub async fn add_agent_key(&self) -> napi::Result<Self> {
+        let (_, custody, _) = self.extract_in_memory_state("addAgentKey")?;
+
+        let bi = &self.inner.bi;
+
+        // Read attestations + pre-rotation state BEFORE async operation.
+        // `add_agent_key` does not touch the pre-rotation key.
+        // The update holds the DID's update slot from this registry read
+        // through the install (spec §17.3), so a concurrent update of the
+        // identity reads this one's result rather than the handle's.
+        let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
+        let (
+            scp_identity,
+            document,
+            existing_attestations,
+            pre_rotation_handle,
+            pre_rotation_custody,
+        ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
+            Ok((
+                e.identity.clone(),
+                e.document.clone(),
+                e.identity_link_attestations.clone(),
+                e.pre_rotation_handle,
+                Arc::clone(&e.pre_rotation_custody),
+            ))
+        })
+        .map_err(|e| {
+            // Fail-fast rather than fabricate a synthetic
+            // `(handle = 0, fresh empty custody)` pair: a fresh
+            // empty custody would silently overwrite the
+            // registered pre-rotation state, leaving the
+            // identity un-migratable. Surface the real error
+            // so the caller can recover.
+            NapiError::from(e)
+        })?;
+
+        let dht = make_dht_with_signer(&custody)?;
+        // Bootstrap the BEP44 sequence past the shared DHT's current record so
+        // the agent-key-bearing document strictly overwrites it (see rotate_key).
+        dht.initialize_sequence(&scp_identity.did)
+            .await
+            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
+        let (new_identity, new_document) = dht
+            .add_agent_key(&scp_identity, &document, &*custody)
+            .await
+            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
+
+        // The stored entry takes the change before the registry does
+        // (spec §17.3), so a restart loads the changed identity.
+        crate::scp::rewrite_callback_entry(bi, &mut slot, &custody, &new_identity, &new_document)
+            .await?;
+
+        let verifying_key_hex =
+            identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
+
+        // Update the identity registry with the new key state so that
+        // bridge functions (ucan_delegate, etc.) see the updated identity.
+        crate::runtime::register_identity(
+            bi,
+            &new_identity.did,
+            crate::runtime::NapiIdentityEntry {
+                identity: new_identity.clone(),
+                custody: Arc::clone(&custody),
+                document: new_document.clone(),
+                identity_link_attestations: existing_attestations,
+                pre_rotation_handle,
+                pre_rotation_custody,
+            },
+        );
+
+        // The agent-key-bearing document was re-published at a higher BEP44
+        // `seq` into the shared DHT client; drop the resolver's stale cached
+        // copy so the next resolve serves the new agent key (AC[6]).
+        invalidate_resolver_cache(bi, &new_identity.did).await;
+
+        let handle = Self {
+            inner: Arc::new(NapiIdentityInner {
+                did: new_identity.did.clone(),
+                custody_type: self.inner.custody_type.clone(),
+                scp_identity: Some(new_identity),
+                custody: self.inner.custody.clone(),
+                document: Some(new_document),
+                bi: Arc::clone(&self.inner.bi),
+                verifying_key_hex,
+                instance_id: self.inner.bi.instance_id(),
+                rotation_event_json: None,
+            }),
+        };
+        increment_handle_count();
+        Ok(handle)
     }
 
     /// Rotates the agent signing key for this identity (ADR-039).
@@ -886,127 +934,107 @@ impl NapiIdentity {
     /// - `SCP-IDENT-1001`: Key generation or DHT publishing failed.
     ///
     /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    #[allow(clippy::unused_async)] // napi requires async for Promise return type
-    pub async fn rotate_agent_key(&self) -> napi::Result<Self> {
+    #[cfg(not(feature = "testing"))]
+    pub fn rotate_agent_key(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped build: no identity can exist, so agent-key
         // rotation is unreachable; the `testing`-gated `pre_rotation_custody`
         // field rebuilt below forces the original body under `testing`
         // (ADR-062 §Decision 6).
-        #[cfg(not(feature = "testing"))]
-        {
-            Err::<Self, NapiError>(NapiError::from(no_pre_rotation_backend()))
-        }
-        #[cfg(feature = "testing")]
-        {
-            let (_, custody, _) = self.extract_in_memory_state("rotateAgentKey")?;
-
-            let bi = &self.inner.bi;
-
-            // Read attestations + pre-rotation state BEFORE async operation.
-            // `rotate_agent_key` does not touch the pre-rotation key.
-            // The update holds the DID's update slot from this registry read
-            // through the install (spec §17.3), so a concurrent update of the
-            // identity reads this one's result rather than the handle's.
-            let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
-            let (
-                scp_identity,
-                document,
-                existing_attestations,
-                pre_rotation_handle,
-                pre_rotation_custody,
-            ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
-                Ok((
-                    e.identity.clone(),
-                    e.document.clone(),
-                    e.identity_link_attestations.clone(),
-                    e.pre_rotation_handle,
-                    Arc::clone(&e.pre_rotation_custody),
-                ))
-            })
-            .map_err(|e| {
-                // Fail-fast rather than fabricate a synthetic
-                // `(handle = 0, fresh empty custody)` pair: a fresh
-                // empty custody would silently overwrite the
-                // registered pre-rotation state, leaving the
-                // identity un-migratable. Surface the real error
-                // so the caller can recover.
-                NapiError::from(e)
-            })?;
-
-            let dht = make_dht_with_signer(&custody)?;
-            // Bootstrap the BEP44 sequence past the shared DHT's current record so
-            // the rotated-agent-key document strictly overwrites it (see rotate_key).
-            dht.initialize_sequence(&scp_identity.did)
-                .await
-                .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-            let (new_identity, new_document) = dht
-                .rotate_agent_key(&scp_identity, &document, &*custody)
-                .await
-                .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-
-            // The stored entry takes the change before the registry does
-            // (spec §17.3), so a restart loads the changed identity.
-            crate::scp::rewrite_callback_entry(
-                bi,
-                &mut slot,
-                &custody,
-                &new_identity,
-                &new_document,
-            )
-            .await?;
-
-            let verifying_key_hex =
-                identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
-
-            // Update the identity registry with the rotated key state.
-            crate::runtime::register_identity(
-                bi,
-                &new_identity.did,
-                crate::runtime::NapiIdentityEntry {
-                    identity: new_identity.clone(),
-                    custody: Arc::clone(&custody),
-                    document: new_document.clone(),
-                    identity_link_attestations: existing_attestations,
-                    pre_rotation_handle,
-                    pre_rotation_custody,
-                },
-            );
-
-            // The rotated-agent-key document was re-published at a higher BEP44
-            // `seq` into the shared DHT client; drop the resolver's stale cached
-            // copy so the next resolve rejects the retired agent key (AC[6]).
-            invalidate_resolver_cache(bi, &new_identity.did).await;
-
-            let handle = Self {
-                inner: Arc::new(NapiIdentityInner {
-                    did: new_identity.did.clone(),
-                    custody_type: self.inner.custody_type.clone(),
-                    scp_identity: Some(new_identity),
-                    custody: self.inner.custody.clone(),
-                    document: Some(new_document),
-                    bi: Arc::clone(&self.inner.bi),
-                    verifying_key_hex,
-                    instance_id: self.inner.bi.instance_id(),
-                    rotation_event_json: None,
-                }),
-            };
-            increment_handle_count();
-            Ok(handle)
-        }
+        Err(NapiError::from(no_pre_rotation_backend()))
     }
 
-    /// The JS entry point of [`Self::rotate_agent_key`].
-    ///
-    /// Clones what the call reads on the JS thread and spawns a future that
-    /// owns the clones, so the future never reads an object the host
-    /// finalizes at exit (persistence spec §17.6).
-    #[napi(js_name = "rotateAgentKey")]
-    pub fn spawn_rotate_agent_key<'env>(
-        &self,
-        env: &'env napi::Env,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        let this = self.clone();
-        env.spawn_future(async move { this.rotate_agent_key().await })
+    /// The `testing` build of [`Self::rotate_agent_key`], which runs the update on the
+    /// in-memory pre-rotation custody only that build has.
+    #[cfg(feature = "testing")]
+    pub async fn rotate_agent_key(&self) -> napi::Result<Self> {
+        let (_, custody, _) = self.extract_in_memory_state("rotateAgentKey")?;
+
+        let bi = &self.inner.bi;
+
+        // Read attestations + pre-rotation state BEFORE async operation.
+        // `rotate_agent_key` does not touch the pre-rotation key.
+        // The update holds the DID's update slot from this registry read
+        // through the install (spec §17.3), so a concurrent update of the
+        // identity reads this one's result rather than the handle's.
+        let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
+        let (
+            scp_identity,
+            document,
+            existing_attestations,
+            pre_rotation_handle,
+            pre_rotation_custody,
+        ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
+            Ok((
+                e.identity.clone(),
+                e.document.clone(),
+                e.identity_link_attestations.clone(),
+                e.pre_rotation_handle,
+                Arc::clone(&e.pre_rotation_custody),
+            ))
+        })
+        .map_err(|e| {
+            // Fail-fast rather than fabricate a synthetic
+            // `(handle = 0, fresh empty custody)` pair: a fresh
+            // empty custody would silently overwrite the
+            // registered pre-rotation state, leaving the
+            // identity un-migratable. Surface the real error
+            // so the caller can recover.
+            NapiError::from(e)
+        })?;
+
+        let dht = make_dht_with_signer(&custody)?;
+        // Bootstrap the BEP44 sequence past the shared DHT's current record so
+        // the rotated-agent-key document strictly overwrites it (see rotate_key).
+        dht.initialize_sequence(&scp_identity.did)
+            .await
+            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
+        let (new_identity, new_document) = dht
+            .rotate_agent_key(&scp_identity, &document, &*custody)
+            .await
+            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
+
+        // The stored entry takes the change before the registry does
+        // (spec §17.3), so a restart loads the changed identity.
+        crate::scp::rewrite_callback_entry(bi, &mut slot, &custody, &new_identity, &new_document)
+            .await?;
+
+        let verifying_key_hex =
+            identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
+
+        // Update the identity registry with the rotated key state.
+        crate::runtime::register_identity(
+            bi,
+            &new_identity.did,
+            crate::runtime::NapiIdentityEntry {
+                identity: new_identity.clone(),
+                custody: Arc::clone(&custody),
+                document: new_document.clone(),
+                identity_link_attestations: existing_attestations,
+                pre_rotation_handle,
+                pre_rotation_custody,
+            },
+        );
+
+        // The rotated-agent-key document was re-published at a higher BEP44
+        // `seq` into the shared DHT client; drop the resolver's stale cached
+        // copy so the next resolve rejects the retired agent key (AC[6]).
+        invalidate_resolver_cache(bi, &new_identity.did).await;
+
+        let handle = Self {
+            inner: Arc::new(NapiIdentityInner {
+                did: new_identity.did.clone(),
+                custody_type: self.inner.custody_type.clone(),
+                scp_identity: Some(new_identity),
+                custody: self.inner.custody.clone(),
+                document: Some(new_document),
+                bi: Arc::clone(&self.inner.bi),
+                verifying_key_hex,
+                instance_id: self.inner.bi.instance_id(),
+                rotation_event_json: None,
+            }),
+        };
+        increment_handle_count();
+        Ok(handle)
     }
 
     /// Removes the agent signing key from this identity (ADR-039).
@@ -1028,127 +1056,107 @@ impl NapiIdentity {
     /// - `SCP-IDENT-1001`: DHT publishing failed.
     ///
     /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    #[allow(clippy::unused_async)] // napi requires async for Promise return type
-    pub async fn remove_agent_key(&self) -> napi::Result<Self> {
+    #[cfg(not(feature = "testing"))]
+    pub fn remove_agent_key(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped build: no identity can exist, so agent-key
         // removal is unreachable; the `testing`-gated `pre_rotation_custody`
         // field rebuilt below forces the original body under `testing`
         // (ADR-062 §Decision 6).
-        #[cfg(not(feature = "testing"))]
-        {
-            Err::<Self, NapiError>(NapiError::from(no_pre_rotation_backend()))
-        }
-        #[cfg(feature = "testing")]
-        {
-            let (_, custody, _) = self.extract_in_memory_state("removeAgentKey")?;
-
-            let bi = &self.inner.bi;
-
-            // Read attestations + pre-rotation state BEFORE async operation.
-            // `remove_agent_key` does not touch the pre-rotation key.
-            // The update holds the DID's update slot from this registry read
-            // through the install (spec §17.3), so a concurrent update of the
-            // identity reads this one's result rather than the handle's.
-            let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
-            let (
-                scp_identity,
-                document,
-                existing_attestations,
-                pre_rotation_handle,
-                pre_rotation_custody,
-            ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
-                Ok((
-                    e.identity.clone(),
-                    e.document.clone(),
-                    e.identity_link_attestations.clone(),
-                    e.pre_rotation_handle,
-                    Arc::clone(&e.pre_rotation_custody),
-                ))
-            })
-            .map_err(|e| {
-                // Fail-fast rather than fabricate a synthetic
-                // `(handle = 0, fresh empty custody)` pair: a fresh
-                // empty custody would silently overwrite the
-                // registered pre-rotation state, leaving the
-                // identity un-migratable. Surface the real error
-                // so the caller can recover.
-                NapiError::from(e)
-            })?;
-
-            let dht = make_dht_with_signer(&custody)?;
-            // Bootstrap the BEP44 sequence past the shared DHT's current record so
-            // the agent-key-removed document strictly overwrites it (see rotate_key).
-            dht.initialize_sequence(&scp_identity.did)
-                .await
-                .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-            let (new_identity, new_document) = dht
-                .remove_agent_key(&scp_identity, &document)
-                .await
-                .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-
-            // The stored entry takes the change before the registry does
-            // (spec §17.3), so a restart loads the changed identity.
-            crate::scp::rewrite_callback_entry(
-                bi,
-                &mut slot,
-                &custody,
-                &new_identity,
-                &new_document,
-            )
-            .await?;
-
-            let verifying_key_hex =
-                identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
-
-            // Update the identity registry with the post-removal key state.
-            crate::runtime::register_identity(
-                bi,
-                &new_identity.did,
-                crate::runtime::NapiIdentityEntry {
-                    identity: new_identity.clone(),
-                    custody: Arc::clone(&custody),
-                    document: new_document.clone(),
-                    identity_link_attestations: existing_attestations,
-                    pre_rotation_handle,
-                    pre_rotation_custody,
-                },
-            );
-
-            // The agent-key-removed document was re-published at a higher BEP44
-            // `seq` into the shared DHT client; drop the resolver's stale cached
-            // copy so the next resolve stops serving the removed agent key (AC[6]).
-            invalidate_resolver_cache(bi, &new_identity.did).await;
-
-            let handle = Self {
-                inner: Arc::new(NapiIdentityInner {
-                    did: new_identity.did.clone(),
-                    custody_type: self.inner.custody_type.clone(),
-                    scp_identity: Some(new_identity),
-                    custody: self.inner.custody.clone(),
-                    document: Some(new_document),
-                    bi: Arc::clone(&self.inner.bi),
-                    verifying_key_hex,
-                    instance_id: self.inner.bi.instance_id(),
-                    rotation_event_json: None,
-                }),
-            };
-            increment_handle_count();
-            Ok(handle)
-        }
+        Err(NapiError::from(no_pre_rotation_backend()))
     }
 
-    /// The JS entry point of [`Self::remove_agent_key`].
-    ///
-    /// Clones what the call reads on the JS thread and spawns a future that
-    /// owns the clones, so the future never reads an object the host
-    /// finalizes at exit (persistence spec §17.6).
-    #[napi(js_name = "removeAgentKey")]
-    pub fn spawn_remove_agent_key<'env>(
-        &self,
-        env: &'env napi::Env,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        let this = self.clone();
-        env.spawn_future(async move { this.remove_agent_key().await })
+    /// The `testing` build of [`Self::remove_agent_key`], which runs the update on the
+    /// in-memory pre-rotation custody only that build has.
+    #[cfg(feature = "testing")]
+    pub async fn remove_agent_key(&self) -> napi::Result<Self> {
+        let (_, custody, _) = self.extract_in_memory_state("removeAgentKey")?;
+
+        let bi = &self.inner.bi;
+
+        // Read attestations + pre-rotation state BEFORE async operation.
+        // `remove_agent_key` does not touch the pre-rotation key.
+        // The update holds the DID's update slot from this registry read
+        // through the install (spec §17.3), so a concurrent update of the
+        // identity reads this one's result rather than the handle's.
+        let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
+        let (
+            scp_identity,
+            document,
+            existing_attestations,
+            pre_rotation_handle,
+            pre_rotation_custody,
+        ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
+            Ok((
+                e.identity.clone(),
+                e.document.clone(),
+                e.identity_link_attestations.clone(),
+                e.pre_rotation_handle,
+                Arc::clone(&e.pre_rotation_custody),
+            ))
+        })
+        .map_err(|e| {
+            // Fail-fast rather than fabricate a synthetic
+            // `(handle = 0, fresh empty custody)` pair: a fresh
+            // empty custody would silently overwrite the
+            // registered pre-rotation state, leaving the
+            // identity un-migratable. Surface the real error
+            // so the caller can recover.
+            NapiError::from(e)
+        })?;
+
+        let dht = make_dht_with_signer(&custody)?;
+        // Bootstrap the BEP44 sequence past the shared DHT's current record so
+        // the agent-key-removed document strictly overwrites it (see rotate_key).
+        dht.initialize_sequence(&scp_identity.did)
+            .await
+            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
+        let (new_identity, new_document) = dht
+            .remove_agent_key(&scp_identity, &document)
+            .await
+            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
+
+        // The stored entry takes the change before the registry does
+        // (spec §17.3), so a restart loads the changed identity.
+        crate::scp::rewrite_callback_entry(bi, &mut slot, &custody, &new_identity, &new_document)
+            .await?;
+
+        let verifying_key_hex =
+            identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
+
+        // Update the identity registry with the post-removal key state.
+        crate::runtime::register_identity(
+            bi,
+            &new_identity.did,
+            crate::runtime::NapiIdentityEntry {
+                identity: new_identity.clone(),
+                custody: Arc::clone(&custody),
+                document: new_document.clone(),
+                identity_link_attestations: existing_attestations,
+                pre_rotation_handle,
+                pre_rotation_custody,
+            },
+        );
+
+        // The agent-key-removed document was re-published at a higher BEP44
+        // `seq` into the shared DHT client; drop the resolver's stale cached
+        // copy so the next resolve stops serving the removed agent key (AC[6]).
+        invalidate_resolver_cache(bi, &new_identity.did).await;
+
+        let handle = Self {
+            inner: Arc::new(NapiIdentityInner {
+                did: new_identity.did.clone(),
+                custody_type: self.inner.custody_type.clone(),
+                scp_identity: Some(new_identity),
+                custody: self.inner.custody.clone(),
+                document: Some(new_document),
+                bi: Arc::clone(&self.inner.bi),
+                verifying_key_hex,
+                instance_id: self.inner.bi.instance_id(),
+                rotation_event_json: None,
+            }),
+        };
+        increment_handle_count();
+        Ok(handle)
     }
 
     /// Migrates this identity to a new DID (Layer 2 DID rotation, spec §9.12).
@@ -1181,168 +1189,138 @@ impl NapiIdentity {
     /// (spec §9.12, ADR-003 §4b/4c). The SDK distributes the event to
     /// active context members per spec §9.12, ADR-003 §4b. Wire shape is
     /// `serde_json::to_string(&scp_did::DidRotationEvent)`.
-    #[allow(clippy::unused_async)] // napi requires async for Promise return type
-    pub async fn migrate(&self) -> napi::Result<Self> {
+    #[cfg(not(feature = "testing"))]
+    pub fn migrate(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped build: no identity can exist, so DID
         // migration is unreachable. Migration reveals the committed pre-rotation
         // key from the `testing`-gated `pre_rotation_custody`, so the original
         // body must be `testing`-gated to compile (ADR-062 §Decision 6). Mirrors
         // the `PyO3` reference bridge's `identity_migrate` fail-closed arm.
-        #[cfg(not(feature = "testing"))]
-        {
-            Err::<Self, NapiError>(NapiError::from(no_pre_rotation_backend()))
-        }
-        #[cfg(feature = "testing")]
-        {
-            let (_, custody, _) = self.extract_in_memory_state("migrate")?;
+        Err(NapiError::from(no_pre_rotation_backend()))
+    }
 
-            let bi = &self.inner.bi;
+    /// The `testing` build of [`Self::migrate`], which runs the update on the
+    /// in-memory pre-rotation custody only that build has.
+    #[cfg(feature = "testing")]
+    pub async fn migrate(&self) -> napi::Result<Self> {
+        let (_, custody, _) = self.extract_in_memory_state("migrate")?;
 
-            // Read attestations + pre-rotation state BEFORE async operation
-            // (entry guaranteed to exist now).
-            // The update holds the DID's update slot from this registry read
-            // through the install (spec §17.3), so a concurrent update of the
-            // identity reads this one's result rather than the handle's.
-            let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
-            let (
-                scp_identity,
-                document,
-                existing_attestations,
-                pre_rotation_handle,
-                pre_rotation_custody,
-            ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
-                Ok((
-                    e.identity.clone(),
-                    e.document.clone(),
-                    e.identity_link_attestations.clone(),
-                    e.pre_rotation_handle,
-                    Arc::clone(&e.pre_rotation_custody),
-                ))
-            })
-            .map_err(NapiError::from)?;
+        let bi = &self.inner.bi;
 
-            // Spec §3.7 / §9.12 (Compromise Recovery Protocol): the
-            // pre-rotation key whose hash equals the published
-            // `pre_rotation_commitment` is the only key that satisfies the
-            // `SHA-256(revealed_key) == commitment` invariant verified by
-            // `verify_migration`. The committed pre-rotation key is held in
-            // cold-storage `pre_rotation_custody`, referenced by
-            // `pre_rotation_handle`.
-            let rotated_at = scp_clock::SystemClock.now_secs();
+        // Read attestations + pre-rotation state BEFORE async operation
+        // (entry guaranteed to exist now).
+        // The update holds the DID's update slot from this registry read
+        // through the install (spec §17.3), so a concurrent update of the
+        // identity reads this one's result rather than the handle's.
+        let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
+        let (
+            scp_identity,
+            document,
+            existing_attestations,
+            pre_rotation_handle,
+            pre_rotation_custody,
+        ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
+            Ok((
+                e.identity.clone(),
+                e.document.clone(),
+                e.identity_link_attestations.clone(),
+                e.pre_rotation_handle,
+                Arc::clone(&e.pre_rotation_custody),
+            ))
+        })
+        .map_err(NapiError::from)?;
 
-            let dht = make_dht_with_signer(&custody)?;
-            // Bootstrap the BEP44 sequence from the OLD DID's current record so the
-            // migration republish (old-DID `alsoKnownAs` update + new-DID document)
-            // strictly overwrites the pre-migration record (see rotate_key).
-            dht.initialize_sequence(&scp_identity.did)
-                .await
-                .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-            let scp_identity::MigrationOutcome {
-                new_identity,
-                new_document,
-                rotation_event,
-                new_pre_rotation_handle,
-            } = dht
-                .migrate_identity(
-                    &scp_identity,
-                    &document,
-                    &pre_rotation_handle,
-                    pre_rotation_custody.as_ref(),
-                    &*custody,
-                    rotated_at,
-                )
-                .await
-                .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
+        // Spec §3.7 / §9.12 (Compromise Recovery Protocol): the
+        // pre-rotation key whose hash equals the published
+        // `pre_rotation_commitment` is the only key that satisfies the
+        // `SHA-256(revealed_key) == commitment` invariant verified by
+        // `verify_migration`. The committed pre-rotation key is held in
+        // cold-storage `pre_rotation_custody`, referenced by
+        // `pre_rotation_handle`.
+        let rotated_at = scp_clock::SystemClock.now_secs();
 
-            let rotation_event_json = serde_json::to_string(&rotation_event).map_err(|e| {
-                NapiError::from(ScpNapiError::Identity {
-                    message: format!("failed to serialize rotation event: {e}"),
-                    code: codes::IDENT_1004.to_owned(),
-                })
-            })?;
-
-            let new_did = new_identity.did.clone();
-
-            // The stored entry takes the change before the registry does
-            // (spec §17.3), so a restart loads the changed identity.
-            crate::scp::rewrite_callback_entry(
-                bi,
-                &mut slot,
-                &custody,
-                &new_identity,
-                &new_document,
+        let dht = make_dht_with_signer(&custody)?;
+        // Bootstrap the BEP44 sequence from the OLD DID's current record so the
+        // migration republish (old-DID `alsoKnownAs` update + new-DID document)
+        // strictly overwrites the pre-migration record (see rotate_key).
+        dht.initialize_sequence(&scp_identity.did)
+            .await
+            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
+        let scp_identity::MigrationOutcome {
+            new_identity,
+            new_document,
+            rotation_event,
+            new_pre_rotation_handle,
+        } = dht
+            .migrate_identity(
+                &scp_identity,
+                &document,
+                &pre_rotation_handle,
+                pre_rotation_custody.as_ref(),
+                &*custody,
+                rotated_at,
             )
+            .await
+            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
+
+        let rotation_event_json = serde_json::to_string(&rotation_event).map_err(|e| {
+            NapiError::from(ScpNapiError::Identity {
+                message: format!("failed to serialize rotation event: {e}"),
+                code: codes::IDENT_1004.to_owned(),
+            })
+        })?;
+
+        let new_did = new_identity.did.clone();
+
+        // The stored entry takes the change before the registry does
+        // (spec §17.3), so a restart loads the changed identity.
+        crate::scp::rewrite_callback_entry(bi, &mut slot, &custody, &new_identity, &new_document)
             .await?;
 
-            let verifying_key_hex =
-                identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
+        let verifying_key_hex =
+            identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
 
-            // Remove the old identity and register the new one. The same
-            // pre-rotation custody Arc is reused (we don't mint a new
-            // custody per migration); only the handle changes to point at
-            // the freshly committed key.
-            crate::runtime::remove_identity(bi, &self.inner.did);
-            crate::runtime::register_identity(
-                bi,
-                &new_did,
-                crate::runtime::NapiIdentityEntry {
-                    identity: new_identity.clone(),
-                    custody: Arc::clone(&custody),
-                    document: new_document.clone(),
-                    identity_link_attestations: existing_attestations,
-                    pre_rotation_handle: new_pre_rotation_handle,
-                    pre_rotation_custody,
-                },
-            );
+        // Remove the old identity and register the new one. The same
+        // pre-rotation custody Arc is reused (we don't mint a new
+        // custody per migration); only the handle changes to point at
+        // the freshly committed key.
+        crate::runtime::remove_identity(bi, &self.inner.did);
+        crate::runtime::register_identity(
+            bi,
+            &new_did,
+            crate::runtime::NapiIdentityEntry {
+                identity: new_identity.clone(),
+                custody: Arc::clone(&custody),
+                document: new_document.clone(),
+                identity_link_attestations: existing_attestations,
+                pre_rotation_handle: new_pre_rotation_handle,
+                pre_rotation_custody,
+            },
+        );
 
-            // Migration re-published BOTH documents at higher BEP44 sequences into
-            // the shared DHT client: the new DID's document and the old DID's
-            // `alsoKnownAs` update. Drop both stale cache entries so resolution
-            // follows the migration forward instead of serving pre-migration docs
-            // (AC[6]).
-            invalidate_resolver_cache(bi, &self.inner.did).await;
-            invalidate_resolver_cache(bi, &new_did).await;
+        // Migration re-published BOTH documents at higher BEP44 sequences into
+        // the shared DHT client: the new DID's document and the old DID's
+        // `alsoKnownAs` update. Drop both stale cache entries so resolution
+        // follows the migration forward instead of serving pre-migration docs
+        // (AC[6]).
+        invalidate_resolver_cache(bi, &self.inner.did).await;
+        invalidate_resolver_cache(bi, &new_did).await;
 
-            let handle = Self {
-                inner: Arc::new(NapiIdentityInner {
-                    did: new_did,
-                    custody_type: self.inner.custody_type.clone(),
-                    scp_identity: Some(new_identity),
-                    custody: self.inner.custody.clone(),
-                    document: Some(new_document),
-                    bi: Arc::clone(&self.inner.bi),
-                    verifying_key_hex,
-                    instance_id: self.inner.bi.instance_id(),
-                    rotation_event_json: Some(rotation_event_json),
-                }),
-            };
-            increment_handle_count();
-            Ok(handle)
-        }
-    }
-
-    /// The JS entry point of [`Self::migrate`].
-    ///
-    /// Clones what the call reads on the JS thread and spawns a future that
-    /// owns the clones, so the future never reads an object the host
-    /// finalizes at exit (persistence spec §17.6).
-    #[napi(js_name = "migrate")]
-    pub fn spawn_migrate<'env>(
-        &self,
-        env: &'env napi::Env,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        let this = self.clone();
-        env.spawn_future(async move { this.migrate().await })
-    }
-
-    /// Returns the JSON-serialized `DidRotationEvent` if this handle was
-    /// produced by [`NapiIdentity::migrate`]; `None` otherwise. The SDK
-    /// distributes the event to active context members per spec §9.12,
-    /// ADR-003 §4b.
-    #[napi(getter, js_name = "rotationEventJson")]
-    #[must_use]
-    pub fn rotation_event_json(&self) -> Option<String> {
-        self.inner.rotation_event_json.clone()
+        let handle = Self {
+            inner: Arc::new(NapiIdentityInner {
+                did: new_did,
+                custody_type: self.inner.custody_type.clone(),
+                scp_identity: Some(new_identity),
+                custody: self.inner.custody.clone(),
+                document: Some(new_document),
+                bi: Arc::clone(&self.inner.bi),
+                verifying_key_hex,
+                instance_id: self.inner.bi.instance_id(),
+                rotation_event_json: Some(rotation_event_json),
+            }),
+        };
+        increment_handle_count();
+        Ok(handle)
     }
 }
 

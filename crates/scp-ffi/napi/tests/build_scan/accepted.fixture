@@ -1,0 +1,30 @@
+use napi::bindgen_prelude::*;
+use napi_derive::napi;
+
+#[napi]
+pub fn export() {}
+
+struct Handle;
+
+#[napi]
+impl Handle {
+    #[napi(js_name = "method")]
+    pub fn method(&self) {}
+
+    pub async fn inner(&self) {}
+}
+
+mod inner {
+    #[path = "../../../sibling.rs"]
+    mod sibling;
+}
+
+macro_rules! count {
+    () => {
+        0
+    };
+}
+
+fn values() -> Vec<u8> {
+    vec![1]
+}
