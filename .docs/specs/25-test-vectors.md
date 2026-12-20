@@ -3312,11 +3312,15 @@ signature:
 
 ### Vector 109: an equivocation proof with full signature sets
 
-Two chain entries of Vector 101's context at position 7, with `previous_hash` the fixture "equivocation previous entry" and item hashes the fixtures "equivocation item a" and "equivocation item b". Each entry carries a record signature of both genesis operators, in ascending byte order of operators, each under a host key that HKDF derives from the §25.2 tertiary seed under the label `SCP test vector host key admin` or `... member`, with the operator's genesis key-state head. `e1` is the entry whose `entry_digest` sorts first.
+Two chain entries of Vector 101's context at position 7, with `previous_hash` the fixture "equivocation previous entry" and item hashes the fixtures "equivocation item a" and "equivocation item b". Each entry carries a record signature of both genesis operators, in ascending byte order of operators, each under a host key that HKDF derives from the §25.2 tertiary seed under the label `SCP test vector host key admin` or `... member`, with the operator's genesis key-state head. `e1` is the entry whose `entry_digest` sorts first. Each host key's private scalar is printed beside it, so an implementation whose key derivation takes no arbitrary label can sign under that host key.
 
 ```
 host key, member: 0x03ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c9
+host private scalar, member:
+  0xb787bf39f3fe57004e8b12dcf73af1b455c35e7a76ae12cd2f700ac3fd2a7ef4
 host key, admin:  0x03c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e
+host private scalar, admin:
+  0x0faadf2e078d21c26a9c7532546c7261b031835705bb36a3ca8db457921e8c5f
 entry_digest e1:
   0x8ed125204fa490fcb9dc21ec7c42c30c1654bb36cabd530199a62aa2713137f2
 chain_entry e1: 430 bytes, SHA-256
