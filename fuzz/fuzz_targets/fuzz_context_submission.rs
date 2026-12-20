@@ -37,7 +37,7 @@ use libfuzzer_sys::fuzz_target;
 use scp_kel::ResolvedState;
 use scp_protocol::context::{
     CheckInput, CheckedKind, CommitSide, ContextCommitItem, ContextLeafCommitAad, FirstSeen,
-    GOVERNANCE_LEAF_BLOCK_LEN, HeldGenesis, MEMBER_COMMIT_AAD_LEN, MemberCommitAad, MessageAad,
+    GOVERNANCE_LEAF_BLOCK_LEN, HeldGenesis, ItemBytes, MEMBER_COMMIT_AAD_LEN, MemberCommitAad, MessageAad,
     MlsMessageHeader, ReceiptSubject, ReseatRequest, SUBMIT_AD_LEN, SenderRole, Submission,
     SubmissionError, SubmitAd, SubscriberEnvelope, SubscriberSignatureError,
 };
@@ -85,7 +85,7 @@ fn check_submission(data: &[u8], submission: &Submission) {
         assert_eq!(checked.submission(), submission);
         assert_eq!(checked.submission_hash(), &own);
         if let CheckedKind::Resubmission { inner } = checked.kind() {
-            assert_eq!(inner.submission().encode().unwrap(), submission.side);
+            assert_eq!(inner.submission().encode().unwrap().as_slice(), submission.side);
             assert_eq!(
                 checked.receipt_subject(),
                 ReceiptSubject::Hash(Sha256::digest(&submission.side).into())
@@ -124,8 +124,9 @@ fn check_submission(data: &[u8], submission: &Submission) {
 }
 
 fuzz_target!(|data: &[u8]| {
-    if let Ok(submission) = Submission::decode(data) {
-        assert_eq!(submission.encode().unwrap(), data);
+    let item_bytes = ItemBytes::new(data).ok();
+    if let Some(submission) = item_bytes.and_then(|bytes| Submission::decode(bytes).ok()) {
+        assert_eq!(submission.encode().unwrap().as_slice(), data);
         check_submission(data, &submission);
     }
     if let Ok(bytes) = <&[u8; SUBMIT_AD_LEN]>::try_from(data) {
@@ -142,8 +143,8 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(envelope) = SubscriberEnvelope::decode(data) {
         assert_eq!(envelope.encode().unwrap(), data);
     }
-    if let Ok(item) = ContextCommitItem::decode(data) {
-        assert_eq!(item.encode().unwrap(), data);
+    if let Some(item) = item_bytes.and_then(|bytes| ContextCommitItem::decode(bytes).ok()) {
+        assert_eq!(item.encode().unwrap().as_slice(), data);
         if let Ok(checked) = item.clone().check() {
             assert_eq!(checked.item(), &item);
         }

@@ -9,6 +9,18 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
+/// [`Submission::decode`] of `bytes`, refusing bytes over
+/// [`MAX_ITEM_BYTES`] as a receiver's [`ItemBytes::new`] does.
+pub(super) fn decode_submission(bytes: &[u8]) -> Result<Submission, SubmissionError> {
+    Submission::decode(ItemBytes::new(bytes)?)
+}
+
+/// [`ContextCommitItem::decode`] of `bytes`, refusing bytes over
+/// [`MAX_ITEM_BYTES`].
+pub(super) fn decode_commit_item(bytes: &[u8]) -> Result<ContextCommitItem, SubmissionError> {
+    ContextCommitItem::decode(ItemBytes::new(bytes)?)
+}
+
 const GENESIS: [u8; 32] = [0x6e; 32];
 const SENDER: [u8; 32] = [0x5a; 32];
 
@@ -96,7 +108,7 @@ fn every_kind_byte_decodes_or_is_rejected() {
     for kind in 0..=u8::MAX {
         for class in 0..=u8::MAX {
             let expected = expected_kind(kind, class);
-            let decoded = Submission::decode(&wire(kind, class, 0, 0, &[], &[]));
+            let decoded = decode_submission(&wire(kind, class, 0, 0, &[], &[]));
             assert_eq!(
                 decoded.clone().map(|s| s.kind),
                 expected.clone(),
@@ -124,7 +136,7 @@ fn every_kind_byte_decodes_or_is_rejected() {
 #[test]
 fn submission_decodes_its_fields_and_encodes_back() -> Result<(), SubmissionError> {
     let bytes = wire(0x01, 3, 7, 0x0102_0304_0506_0708, b"side", b"mls!");
-    let submission = Submission::decode(&bytes)?;
+    let submission = Submission::decode(ItemBytes::new(&bytes)?)?;
     assert_eq!(
         submission,
         Submission {
@@ -137,7 +149,7 @@ fn submission_decodes_its_fields_and_encodes_back() -> Result<(), SubmissionErro
             mls: b"mls!".to_vec(),
         }
     );
-    assert_eq!(submission.encode()?, bytes);
+    assert_eq!(submission.encode()?.into_vec(), bytes);
     Ok(())
 }
 
@@ -172,7 +184,7 @@ fn submission_truncated_in_each_field_names_it() {
     assert_eq!(bytes.len(), 92);
     for (len, field) in cuts {
         assert_eq!(
-            Submission::decode(&bytes[..len]),
+            decode_submission(&bytes[..len]),
             Err(SubmissionError::Truncated(field)),
             "cut at {len}"
         );
@@ -186,7 +198,7 @@ fn submission_side_length_past_input_rejected() {
     let mut bytes = wire(0x02, 0, 1, 2, &[], &[]);
     bytes[79..83].copy_from_slice(&u32::MAX.to_be_bytes());
     assert_eq!(
-        Submission::decode(&bytes),
+        decode_submission(&bytes),
         Err(SubmissionError::Truncated(SubmissionField::Side))
     );
 }
@@ -197,7 +209,7 @@ fn submission_with_trailing_byte_rejected() {
     let mut bytes = wire(0x02, 0, 1, 2, b"s", b"m");
     bytes.push(0);
     assert_eq!(
-        Submission::decode(&bytes),
+        decode_submission(&bytes),
         Err(SubmissionError::TrailingBytes(1))
     );
 }
@@ -208,7 +220,7 @@ fn submission_version_other_than_1_rejected() {
     let mut bytes = wire(0x02, 0, 1, 2, b"s", b"m");
     bytes[0] = 2;
     assert_eq!(
-        Submission::decode(&bytes),
+        decode_submission(&bytes),
         Err(SubmissionError::UnsupportedVersion(2))
     );
 }
@@ -335,7 +347,7 @@ proptest! {
             leaf_index, sender_seq, side, mls,
         };
         let bytes = submission.encode().map_err(|e| TestCaseError::fail(e.to_string()))?;
-        prop_assert_eq!(Submission::decode(&bytes), Ok(submission));
+        prop_assert_eq!(Submission::decode(bytes.as_item()), Ok(submission));
     }
 
     /// Every `ad` of a kind that carries one encodes to 99 bytes that decode
@@ -680,13 +692,107 @@ fn mls_header_truncated_anywhere_rejected() {
     );
 }
 
+/// The three lengths every `MAX_ITEM_BYTES` boundary table reads: the
+/// bound minus one, the bound, and the bound plus one.
+const AROUND_BOUND: [usize; 3] = [MAX_ITEM_BYTES - 1, MAX_ITEM_BYTES, MAX_ITEM_BYTES + 1];
+
+/// `05-contexts.md` §5.16.5 "Submission": decoder input is an item only to
+/// `MAX_ITEM_BYTES`. One zeroed allocation, sliced at each length.
+///
+/// Mutant (run, then restored): `>=` in place of `>` in `check_item_len`.
+#[test]
+fn item_bytes_bound() {
+    let zeros = vec![0u8; MAX_ITEM_BYTES + 1];
+    for (len, expected) in
+        AROUND_BOUND
+            .into_iter()
+            .zip([Ok(()), Ok(()), Err(ItemTooLong(MAX_ITEM_BYTES + 1))])
+    {
+        let item = ItemBytes::new(&zeros[..len]);
+        assert_eq!(
+            item.map(|item| item.as_slice().len()),
+            expected.map(|()| len)
+        );
+    }
+}
+
+/// An encoder's output is an item only to `MAX_ITEM_BYTES`.
+///
+/// Mutant (run, then restored): `ItemBuf::new` without `check_item_len`.
+#[test]
+fn item_buf_bound() {
+    for (len, expected) in
+        AROUND_BOUND
+            .into_iter()
+            .zip([Ok(()), Ok(()), Err(ItemTooLong(MAX_ITEM_BYTES + 1))])
+    {
+        let item = ItemBuf::new(vec![0u8; len]);
+        assert_eq!(
+            item.map(|item| item.as_slice().len()),
+            expected.map(|()| len)
+        );
+    }
+}
+
+/// A submission whose `side` alone is `MAX_ITEM_BYTES` bytes encodes past
+/// the bound, so `encode`, `submission_hash` and `check` each refuse it.
+///
+/// Mutant (run, then restored): `ItemBuf::new` without `check_item_len`.
+#[test]
+fn submission_encode_refuses_over_max_item_bytes() {
+    let submission = Submission {
+        kind: SubmissionKind::ApplicationMessage,
+        genesis_hash: [0x11; 32],
+        sender: Identifier::from_bytes([0x22; 32]),
+        leaf_index: 0,
+        sender_seq: 1,
+        side: vec![0u8; MAX_ITEM_BYTES],
+        mls: Vec::new(),
+    };
+    let expected = SubmissionError::TooLong(SUBMISSION_FIXED_LEN + MAX_ITEM_BYTES);
+    assert_eq!(submission.encode(), Err(expected.clone()));
+    assert_eq!(submission.submission_hash(), Err(expected));
+}
+
+/// A context Commit item whose `side` alone is `MAX_ITEM_BYTES` bytes
+/// encodes past the bound.
+#[test]
+fn context_commit_item_encode_refuses_over_max_item_bytes() {
+    let item = ContextCommitItem {
+        class: CommitClass::Arrival,
+        side: vec![0u8; MAX_ITEM_BYTES],
+        mls: Vec::new(),
+    };
+    assert_eq!(
+        item.encode(),
+        Err(SubmissionError::TooLong(9 + MAX_ITEM_BYTES))
+    );
+}
+
+/// A context Commit item (kind 0x10) longer than `MAX_ITEM_BYTES` is
+/// refused before any field is read. At the bound minus one and the bound,
+/// the zeroed bytes fail on their class byte 0.
+#[test]
+fn context_commit_item_over_max_item_bytes_rejected() {
+    let zeros = vec![0u8; MAX_ITEM_BYTES + 1];
+    let class_0 = SubmissionError::KindClass {
+        kind: ItemKind::ContextCommit.byte(),
+        class: 0,
+    };
+    for (len, expected) in AROUND_BOUND.into_iter().zip([
+        class_0.clone(),
+        class_0,
+        SubmissionError::TooLong(MAX_ITEM_BYTES + 1),
+    ]) {
+        assert_eq!(decode_commit_item(&zeros[..len]), Err(expected));
+    }
+}
+
 /// `09-security-model.md` §9.18.11: a submission longer than
 /// `MAX_ITEM_BYTES` is refused before any field is read. One zeroed
 /// allocation, sliced at the bound minus one, the bound and the bound plus
 /// one: only the last is `TooLong`; the two others fail on their version
 /// byte 0.
-///
-/// Mutant (run, then restored): `>=` in place of `>`.
 #[test]
 fn submission_over_max_item_bytes_rejected() {
     let zeros = vec![0u8; 1_060_925_244];
@@ -695,6 +801,6 @@ fn submission_over_max_item_bytes_rejected() {
         (1_060_925_243, SubmissionError::UnsupportedVersion(0)),
         (1_060_925_244, SubmissionError::TooLong(1_060_925_244)),
     ] {
-        assert_eq!(Submission::decode(&zeros[..len]), Err(expected));
+        assert_eq!(decode_submission(&zeros[..len]), Err(expected));
     }
 }

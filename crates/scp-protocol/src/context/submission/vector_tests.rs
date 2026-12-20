@@ -151,12 +151,15 @@ fn submission_matches_vector_115() -> TestResult {
         side: Vec::new(),
         mls: bytes(MESSAGE_MLS)?,
     };
-    assert_eq!(submission.encode()?, bytes(MESSAGE_SUBMISSION)?);
+    assert_eq!(submission.encode()?.into_vec(), bytes(MESSAGE_SUBMISSION)?);
     assert_eq!(
         submission.submission_hash()?,
         array(MESSAGE_SUBMISSION_HASH)?
     );
-    assert_eq!(Submission::decode(&bytes(MESSAGE_SUBMISSION)?)?, submission);
+    assert_eq!(
+        Submission::decode(ItemBytes::new(&bytes(MESSAGE_SUBMISSION)?)?)?,
+        submission
+    );
     let checked = submission.clone().check(member_input(&held()?))?;
     let CheckedKind::Message { ad } = checked.kind() else {
         return Err("Vector 115's message checks as a message".into());
@@ -252,8 +255,11 @@ fn resubmission_matches_vector_115() -> TestResult {
         side: bytes(MESSAGE_SUBMISSION)?,
         mls: Vec::new(),
     };
-    assert_eq!(resubmission.encode()?, bytes(RESUBMISSION)?);
-    assert_eq!(Submission::decode(&bytes(RESUBMISSION)?)?, resubmission);
+    assert_eq!(resubmission.encode()?.into_vec(), bytes(RESUBMISSION)?);
+    assert_eq!(
+        Submission::decode(ItemBytes::new(&bytes(RESUBMISSION)?)?)?,
+        resubmission
+    );
     assert_eq!(
         resubmission.submission_hash()?,
         array(RESUBMISSION_REFUSAL_HASH)?
@@ -267,8 +273,12 @@ fn resubmission_matches_vector_115() -> TestResult {
     let CheckedKind::Resubmission { inner } = checked.kind() else {
         return Err("Vector 115's resubmission checks as a resubmission".into());
     };
-    assert_eq!(inner.submission().encode()?, bytes(MESSAGE_SUBMISSION)?);
-    let alone = Submission::decode(&bytes(MESSAGE_SUBMISSION)?)?.check(member_input(&held))?;
+    assert_eq!(
+        inner.submission().encode()?.into_vec(),
+        bytes(MESSAGE_SUBMISSION)?
+    );
+    let alone = Submission::decode(ItemBytes::new(&bytes(MESSAGE_SUBMISSION)?)?)?
+        .check(member_input(&held))?;
     assert_eq!(**inner, alone);
     Ok(())
 }
