@@ -304,7 +304,7 @@ fn admitted_as_sole_member(custody_type: CustodyType, profile: &CustodyProfile) 
     meets_floor
         && match custody_type.offered_on(profile) {
             CustodyOffer::Offered | CustodyOffer::HardwareCustodyAwaitingRuling => true,
-            CustodyOffer::NotConforming | CustodyOffer::ServerFloorAwaitingRuling => false,
+            CustodyOffer::NotConforming | CustodyOffer::NotBuilt => false,
         }
 }
 
