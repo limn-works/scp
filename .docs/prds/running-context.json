@@ -609,7 +609,8 @@
         "Add the vectors and tests the criteria name."
       ],
       "blockedBy": [
-        "RCTX-009"
+        "RCTX-009",
+        "SCP-401"
       ],
       "sources": [
         {
@@ -1946,7 +1947,8 @@
         "crates/scp-ffi/src/context.rs",
         "crates/scp-ffi/src/server.rs",
         "crates/scp-ffi/src/testing.rs",
-        "crates/scp-testing/tests/integration/ffi_conformance.rs"
+        "crates/scp-testing/tests/integration/ffi_conformance.rs",
+        "crates/scp-ffi/common/src/bridge_instance.rs"
       ],
       "description": "ADR-071 \"What not to build\": \"No `ContextActor` and no copy of a context's state in a member's SDK\"; ADR-071 Consequences names `wire_supervisor_to_node`. AGENTS.md checklist item 1 gives the member path as SDK call to the `scp-client` member client. On the PyO3 bridge, every member operation (tagged M or MI in the workstream design's operation table) calls the member client, the bridge spawns no `ContextActor` on create or Welcome, and `wire_supervisor_to_node` leaves its server module. The bridge's tests run member operations against a running context that `scp-node` starts in-process under `testing`. Enforcement files change only by added assertions. RCTX-043 adds the SDK wrappers and matrix rows; this story and RCTX-043 ship in PR 8.4, after RCTX-054 has deleted member export and import and RCTX-051 has given the member client its restart (`05-contexts.md` §5.16.7, \"What it keeps\" and \"Restart\"). Module and file locations named here are indicators.",
       "acceptanceCriteria": [
@@ -1954,7 +1956,8 @@
         "The PyO3 bridge spawns no `ContextActor` on create or Welcome, and `spawn_actor_from_welcome` has zero occurrences in that bridge.",
         "`wire_supervisor_to_node` is gone from the PyO3 bridge's server module.",
         "`ffi_conformance.rs`, `bridge-aliases.json`, `ffi-export-allowlist.json` and `check-bridge-symmetry.sh` pass with added assertions only.",
-        "The PyO3 bridge's tests run member operations against a running context started in-process by `scp-node` under `testing`."
+        "The PyO3 bridge's tests run member operations against a running context started in-process by `scp-node` under `testing`.",
+        "The PyO3 bridge's type implements `SigningAnchorSource` (RCTX-030) over the identity registry's `signing_anchor` (SCP-371) for each identity the registry holds, and a member client built in the same bridge instance takes it as `MemberClientConfig`'s anchor field: a test builds a member client over it, rotates `#active`, and asserts that the next leaf's `key_state_head` names the rotating `KeyState` and its signature verifies under the new key (`09-security-model.md` §9.7.4.2 R10)"
       ],
       "actionItems": [
         "Route each member operation of the PyO3 bridge to the member client.",
