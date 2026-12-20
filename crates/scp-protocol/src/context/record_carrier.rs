@@ -23,8 +23,9 @@
 
 use sha2::{Digest, Sha256};
 
-use super::evidence::{Evidence, EvidenceError, FoundingEvidence};
+use super::evidence::{EvidenceError, FoundingEvidence, founding_head_fields};
 use super::join_key::{JoinKey, JoinKeySeal, SealLabel};
+use crate::bytes::{Reader, be32_len, put_var};
 
 /// One chunk of a record larger than one blob, the longest `R` of the single
 /// form, and the room for a first blob before its seal
@@ -309,9 +310,6 @@ pub enum CarrierError {
         /// The manifest's `k`.
         found: u32,
     },
-    /// A field or a record is longer than its length prefix can state.
-    #[error("a field or record is longer than its length prefix can state")]
-    FieldTooLong,
     /// `len(A)` exceeds [`MAX_RECORD_HEAD_BYTES`].
     #[error("A is {0} bytes, over MAX_RECORD_HEAD_BYTES")]
     HeadTooLarge(u64),
@@ -391,20 +389,6 @@ fn encode_single(record: &[u8]) -> Vec<u8> {
 struct Manifest {
     record_len: u64,
     chunk_hashes: Vec<[u8; 32]>,
-}
-
-impl Manifest {
-    /// `BE64(len(R)) ‖ BE32(k) ‖ k × SHA-256(s_i)`.
-    fn encode(&self) -> Result<Vec<u8>, CarrierError> {
-        let k = u32::try_from(self.chunk_hashes.len()).map_err(|_| CarrierError::FieldTooLong)?;
-        let mut out = Vec::with_capacity(12 + 32 * self.chunk_hashes.len());
-        out.extend_from_slice(&self.record_len.to_be_bytes());
-        out.extend_from_slice(&k.to_be_bytes());
-        for hash in &self.chunk_hashes {
-            out.extend_from_slice(hash);
-        }
-        Ok(out)
-    }
 }
 
 /// `manifest_hash = SHA-256("SCP-RECORD-MANIFEST-V1:" ‖ manifest)`.
@@ -519,7 +503,8 @@ pub(crate) fn post_record(
     head_fields: &[&[u8]],
     seal: &dyn sealed::SealBlobs,
 ) -> Result<PostedRecord, CarrierError> {
-    let record_len = u64::try_from(record.len()).map_err(|_| CarrierError::FieldTooLong)?;
+    let record_len =
+        u64::try_from(record.len()).map_err(|_| CarrierError::RecordTooLarge(u64::MAX))?;
     if travels_single(record_len) {
         return Ok(PostedRecord::Single {
             blob: seal
@@ -527,15 +512,17 @@ pub(crate) fn post_record(
                 .map_err(|RecordSealError| CarrierError::Seal)?,
         });
     }
-    let mut head = Vec::new();
-    for field in head_fields {
-        head.extend_from_slice(&be32(field.len())?);
-        head.extend_from_slice(field);
-    }
-    if head.len() > MAX_RECORD_HEAD_BYTES {
-        return Err(CarrierError::HeadTooLarge(
-            u64::try_from(head.len()).map_err(|_| CarrierError::FieldTooLong)?,
-        ));
+    // `len(A)` is bounded before any byte of `A` is framed, so every length
+    // prefix below fits a `BE32`.
+    let head_len = head_fields
+        .iter()
+        .try_fold(0usize, |len, field| {
+            len.checked_add(4)?.checked_add(field.len())
+        })
+        .and_then(|len| u64::try_from(len).ok())
+        .unwrap_or(u64::MAX);
+    if head_len > MAX_RECORD_HEAD_BYTES as u64 {
+        return Err(CarrierError::HeadTooLarge(head_len));
     }
     if record_len > kind.max_record_len() {
         return Err(CarrierError::RecordTooLarge(record_len));
@@ -547,20 +534,26 @@ pub(crate) fn post_record(
                 .map_err(|RecordSealError| CarrierError::Seal)?,
         );
     }
-    let manifest = Manifest {
-        record_len,
-        chunk_hashes: sealed_chunks
-            .iter()
-            .map(|blob| Sha256::digest(blob).into())
-            .collect(),
-    }
-    .encode()?;
-    let hash = manifest_hash(&manifest);
-    let mut first = Vec::with_capacity(5 + head.len() + manifest.len());
+    // `0x01 ‖ BE32(len(A)) ‖ A ‖ manifest`, where
+    // `manifest = BE64(len(R)) ‖ BE32(k) ‖ k × SHA-256(s_i)`.
+    let too_large = CarrierError::HeadTooLarge(head_len);
+    let mut first = Vec::new();
     first.push(FIRST_BLOB_FORM);
-    first.extend_from_slice(&be32(head.len())?);
-    first.extend_from_slice(&head);
-    first.extend_from_slice(&manifest);
+    first.extend_from_slice(
+        &be32_len(usize::try_from(head_len).map_err(|_| too_large)?).ok_or(too_large)?,
+    );
+    for field in head_fields {
+        put_var(&mut first, field).ok_or(too_large)?;
+    }
+    let manifest_start = first.len();
+    first.extend_from_slice(&record_len.to_be_bytes());
+    first.extend_from_slice(
+        &be32_len(sealed_chunks.len()).ok_or(CarrierError::RecordTooLarge(record_len))?,
+    );
+    for blob in &sealed_chunks {
+        first.extend_from_slice(&Sha256::digest(blob));
+    }
+    let hash = manifest_hash(&first[manifest_start..]);
     let mut chunks = Vec::with_capacity(sealed_chunks.len());
     for (index, blob) in (0u32..).zip(sealed_chunks) {
         chunks.push(PostedChunk {
@@ -574,12 +567,6 @@ pub(crate) fn post_record(
             .map_err(|RecordSealError| CarrierError::Seal)?,
         chunks,
     })
-}
-
-fn be32(len: usize) -> Result<[u8; 4], CarrierError> {
-    u32::try_from(len)
-        .map(u32::to_be_bytes)
-        .map_err(|_| CarrierError::FieldTooLong)
 }
 
 /// A read of a record kind's route: the kind, named once, with the check,
@@ -683,7 +670,7 @@ impl<'a> CarrierRead<'a> {
                 }
                 Ok(ReadPost::Single(record.to_vec()))
             }
-            Some(&FIRST_BLOB_FORM) => FirstBlob::parse(self, opened).map(ReadPost::First),
+            Some(&FIRST_BLOB_FORM) => FirstBlob::parse(self, &opened[1..]).map(ReadPost::First),
             Some(&other) => Err(CarrierError::UnknownForm(other)),
         }
     }
@@ -709,27 +696,25 @@ pub struct FirstBlob<'a> {
 }
 
 impl<'a> FirstBlob<'a> {
-    /// Parses an opened first blob, `0x01 ‖ BE32(len(A)) ‖ A ‖ manifest`.
+    /// Parses an opened first blob after its form byte,
+    /// `BE32(len(A)) ‖ A ‖ manifest`.
     ///
     /// # Errors
     ///
     /// The [`CarrierError`] of the first rule the bytes break.
-    fn parse(read: CarrierRead<'a>, opened: &[u8]) -> Result<Self, CarrierError> {
+    fn parse(read: CarrierRead<'a>, after_form: &[u8]) -> Result<Self, CarrierError> {
         let kind = read.kind();
-        let rest = match opened.split_first() {
-            Some((&FIRST_BLOB_FORM, rest)) => rest,
-            Some((&other, _)) => return Err(CarrierError::UnknownForm(other)),
-            None => return Err(CarrierError::Empty),
-        };
-        let mut reader = Reader { bytes: rest };
-        let head_len = reader.be32()?;
-        if usize::try_from(head_len).map_or(true, |len| len > MAX_RECORD_HEAD_BYTES) {
-            return Err(CarrierError::HeadTooLarge(u64::from(head_len)));
-        }
-        let head = reader.bytes_of(head_len)?;
+        let mut reader = Reader::new(after_form);
+        let head_len = reader.be32().ok_or(CarrierError::Truncated)?;
+        let head_len = usize::try_from(head_len)
+            .ok()
+            .filter(|len| *len <= MAX_RECORD_HEAD_BYTES)
+            .ok_or_else(|| CarrierError::HeadTooLarge(u64::from(head_len)))?;
+        let head = reader.take(head_len).ok_or(CarrierError::Truncated)?;
         let head_fields = split_head(kind, head)?;
-        let record_len = reader.be64()?;
-        let k = reader.be32()?;
+        let manifest = reader.rest();
+        let record_len = reader.be64().ok_or(CarrierError::Truncated)?;
+        let k = reader.be32().ok_or(CarrierError::Truncated)?;
         if record_len > kind.max_record_len() {
             return Err(CarrierError::RecordTooLarge(record_len));
         }
@@ -746,34 +731,23 @@ impl<'a> FirstBlob<'a> {
             .ok()
             .and_then(|k| k.checked_mul(32))
             .ok_or(CarrierError::Truncated)?;
-        match reader.bytes.len().cmp(&hashes_len) {
+        match reader.remaining().cmp(&hashes_len) {
             std::cmp::Ordering::Less => return Err(CarrierError::Truncated),
             std::cmp::Ordering::Greater => {
-                return Err(CarrierError::TrailingBytes(reader.bytes.len() - hashes_len));
+                return Err(CarrierError::TrailingBytes(reader.remaining() - hashes_len));
             }
             std::cmp::Ordering::Equal => {}
         }
-        let chunk_hashes: Vec<[u8; 32]> = reader
-            .bytes
-            .as_chunks::<32>()
-            .0
-            .iter()
-            .map(|hash| {
-                let mut out = [0u8; 32];
-                out.copy_from_slice(hash);
-                out
-            })
-            .collect();
-        let manifest = Manifest {
-            record_len,
-            chunk_hashes,
-        };
-        let manifest_hash = manifest_hash(&manifest.encode()?);
+        // The manifest's bytes are exactly the rest of the blob from `len(R)`
+        // on, so its hash is taken over them as read.
         Ok(Self {
             read,
             head_fields,
-            manifest,
-            manifest_hash,
+            manifest: Manifest {
+                record_len,
+                chunk_hashes: reader.rest().as_chunks::<32>().0.to_vec(),
+            },
+            manifest_hash: manifest_hash(manifest),
         })
     }
 
@@ -977,17 +951,21 @@ impl AuthorizedHead<'_> {
                 total: progress.total,
             });
         }
-        let record: Vec<u8> = self.chunks.into_iter().flatten().flatten().collect();
-        let Evidence::Founding(founding) =
-            Evidence::decode(&record).map_err(CarrierError::RecordFields)?
+        // `len(R)` is reserved once, bounded by the kind in `parse`, and each
+        // chunk is dropped once copied, so `R` is never held twice.
+        let record_len = self.manifest.record_len;
+        let mut record = Vec::with_capacity(
+            usize::try_from(record_len).map_err(|_| CarrierError::RecordTooLarge(record_len))?,
+        );
+        for chunk in self.chunks.into_iter().flatten() {
+            record.extend_from_slice(&chunk);
+        }
+        let Some(from_record) =
+            founding_head_fields(&record).map_err(CarrierError::RecordFields)?
         else {
             return Err(CarrierError::NotFoundingEvidence);
         };
-        for (index, (from_r, from_a)) in founding
-            .head_fields()
-            .into_iter()
-            .zip(&self.head_fields)
-            .enumerate()
+        for (index, (from_r, from_a)) in from_record.into_iter().zip(&self.head_fields).enumerate()
         {
             if from_r != from_a.as_slice() {
                 return Err(CarrierError::FieldMismatch(index));
@@ -1055,16 +1033,16 @@ pub mod testing {
 /// Splits `A` into exactly the kind's fields, refusing a different count.
 fn split_head(kind: CarrierKind, head: &[u8]) -> Result<Vec<Vec<u8>>, CarrierError> {
     let expected = kind.head_field_count();
-    let mut reader = Reader { bytes: head };
+    let mut reader = Reader::new(head);
     let mut fields = Vec::with_capacity(expected);
-    while !reader.bytes.is_empty() {
+    while reader.remaining() != 0 {
         if fields.len() == expected {
             return Err(CarrierError::WrongFieldCount {
                 expected,
                 found: expected + 1,
             });
         }
-        fields.push(reader.field()?.to_vec());
+        fields.push(reader.var().ok_or(CarrierError::Truncated)?.to_vec());
     }
     if fields.len() != expected {
         return Err(CarrierError::WrongFieldCount {
@@ -1075,47 +1053,6 @@ fn split_head(kind: CarrierKind, head: &[u8]) -> Result<Vec<Vec<u8>>, CarrierErr
     Ok(fields)
 }
 
-/// A cursor over first-blob bytes. Every read checks the bytes present first.
-struct Reader<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> Reader<'a> {
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], CarrierError> {
-        let (head, rest) = self
-            .bytes
-            .split_first_chunk::<N>()
-            .ok_or(CarrierError::Truncated)?;
-        self.bytes = rest;
-        Ok(*head)
-    }
-
-    fn be32(&mut self) -> Result<u32, CarrierError> {
-        self.take::<4>().map(u32::from_be_bytes)
-    }
-
-    fn be64(&mut self) -> Result<u64, CarrierError> {
-        self.take::<8>().map(u64::from_be_bytes)
-    }
-
-    /// Reads `BE32(len(f)) ‖ f`, checking `len(f)` against the bytes present.
-    fn field(&mut self) -> Result<&'a [u8], CarrierError> {
-        let len = self.be32()?;
-        self.bytes_of(len)
-    }
-
-    /// Reads `len` bytes, checking `len` against the bytes present.
-    fn bytes_of(&mut self, len: u32) -> Result<&'a [u8], CarrierError> {
-        let len = usize::try_from(len).map_err(|_| CarrierError::Truncated)?;
-        if len > self.bytes.len() {
-            return Err(CarrierError::Truncated);
-        }
-        let (field, rest) = self.bytes.split_at(len);
-        self.bytes = rest;
-        Ok(field)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -1124,16 +1061,9 @@ mod tests {
 
     use super::testing::{PassingCheck, PlainSeal};
     use super::*;
-    use crate::context::evidence::{FoundingCondition, FoundingEvidenceFields};
+    use crate::context::evidence::{Evidence, FoundingCondition, FoundingEvidenceFields};
+    use crate::context::test_fixtures::{fixture, fixture_key, vector_101_genesis_hash};
     use crate::test_kel::TestResult;
-
-    fn fixture(label: &str) -> [u8; 32] {
-        Sha256::digest(format!("SCP test vector {label}").as_bytes()).into()
-    }
-
-    fn fixture_key() -> JoinKey {
-        JoinKey::from_secret(Zeroizing::new(fixture("join key")))
-    }
 
     fn evidence_seal(key: &JoinKey) -> EvidenceSeal<'_> {
         EvidenceSeal::new(key, fixture("carrier genesis"))
@@ -1182,12 +1112,17 @@ mod tests {
         ]
     }
 
+    fn head_refs(head: &[[u8; 32]; 5]) -> [&[u8]; 5] {
+        head.each_ref().map(<[u8; 32]>::as_slice)
+    }
+
     /// Founding evidence of `head`'s fields and a `v` holding fields 1 and 7
     /// (the fixtures "carrier governance state" and "carrier host
-    /// assignments") and field 8 of `filler` bytes 0x6f: 277 + `filler`
-    /// bytes. A `filler` of 260,844 makes it 261,121 bytes, one past one
-    /// chunk.
-    fn evidence(head: &[[u8; 32]; 5], filler: usize) -> TestResult<FoundingEvidence> {
+    /// assignments") and field 8 of `filler` bytes 0x6f. With 32-byte head
+    /// fields it is 277 + `filler` bytes, so a `filler` of 260,844 makes it
+    /// 261,121 bytes, one past one chunk; Vector 120 builds its record here
+    /// too.
+    fn evidence(head: &[&[u8]; 5], filler: usize) -> TestResult<FoundingEvidence> {
         Ok(FoundingEvidence::new(FoundingEvidenceFields {
             g: head[0].to_vec(),
             c: head[1].to_vec(),
@@ -1202,7 +1137,7 @@ mod tests {
         })?)
     }
 
-    fn evidence_record(head: &[[u8; 32]; 5], filler: usize) -> TestResult<Vec<u8>> {
+    fn evidence_record(head: &[&[u8]; 5], filler: usize) -> TestResult<Vec<u8>> {
         Ok(evidence(head, filler)?.encode()?)
     }
 
@@ -1212,7 +1147,7 @@ mod tests {
         seal: &dyn RecordSeal<FoundingEvidenceKind>,
         read: CarrierRead<'a>,
     ) -> TestResult<(FirstBlob<'a>, Vec<PostedChunk>)> {
-        let evidence = evidence(&evidence_head(), 260_844)?;
+        let evidence = evidence(&head_refs(&evidence_head()), 260_844)?;
         let PostedRecord::Chunked { first_blob, chunks } = CarrierRecord::FoundingEvidence {
             evidence: &evidence,
             seal,
@@ -1231,7 +1166,7 @@ mod tests {
     fn single_blob_round_trips() -> TestResult {
         let key = fixture_key();
         let seal = evidence_seal(&key);
-        let evidence = evidence(&evidence_head(), 100)?;
+        let evidence = evidence(&head_refs(&evidence_head()), 100)?;
         let record = evidence.encode()?;
         let PostedRecord::Single { blob } = CarrierRecord::FoundingEvidence {
             evidence: &evidence,
@@ -1330,30 +1265,6 @@ mod tests {
     }
 
     #[test]
-    fn first_blob_rejects_a_head_over_max_record_head_bytes() {
-        // A head one byte over the bound, of five fields, before a manifest
-        // that is otherwise valid.
-        let mut head = head_of(4);
-        let last = MAX_RECORD_HEAD_BYTES + 1 - head.len() - 4;
-        head.extend_from_slice(&u32::try_from(last).unwrap_or(0).to_be_bytes());
-        head.extend(std::iter::repeat_n(0x66, last));
-        assert_eq!(head.len(), MAX_RECORD_HEAD_BYTES + 1);
-        assert_eq!(
-            evidence_refusal(&first_blob_bytes(&head, TWO_CHUNKS, 2, 2)),
-            Some(CarrierError::HeadTooLarge(131_073))
-        );
-        // A head of exactly MAX_RECORD_HEAD_BYTES passes the bound.
-        let mut shorter = head_of(4);
-        let last = MAX_RECORD_HEAD_BYTES - shorter.len() - 4;
-        shorter.extend_from_slice(&u32::try_from(last).unwrap_or(0).to_be_bytes());
-        shorter.extend(std::iter::repeat_n(0x66, last));
-        assert_eq!(
-            evidence_refusal(&first_blob_bytes(&shorter, TWO_CHUNKS, 2, 2)),
-            None
-        );
-    }
-
-    #[test]
     fn first_blob_rejects_a_wrong_field_count() {
         for (kind, count) in [
             (CarrierKind::FoundingEvidence, 4),
@@ -1394,20 +1305,92 @@ mod tests {
         );
     }
 
+    /// The reader at each kind's record bound: one byte under and at the
+    /// bound read, one byte over is refused. The writer's side is
+    /// `post_refuses_a_record_over_its_kinds_bound`; posting a 1.06 GB record
+    /// at the bound is left to the reader rows, whose bytes the writer would
+    /// produce.
     #[test]
     fn first_blob_rejects_a_record_over_its_kinds_bound() {
+        let bound = 4_063 * 261_120;
         for kind in [CarrierKind::FoundingEvidence, CarrierKind::InvitationBundle] {
-            let over = 4_063 * 261_120 + 1;
-            let bytes = first_blob_bytes(&head_of(kind.head_field_count()), over, 4_064, 4_064);
-            assert_eq!(
-                read_plain(kind, &bytes).err(),
-                Some(CarrierError::RecordTooLarge(1_060_930_561)),
-                "{kind:?}"
-            );
-            let at_bound =
-                first_blob_bytes(&head_of(kind.head_field_count()), over - 1, 4_063, 4_063);
-            assert!(read_plain(kind, &at_bound).is_ok(), "{kind:?}");
+            assert_eq!(kind.max_record_len(), bound);
+            let head = head_of(kind.head_field_count());
+            for (len, k, refusal) in [
+                (bound - 1, 4_063, None),
+                (bound, 4_063, None),
+                (
+                    bound + 1,
+                    4_064,
+                    Some(CarrierError::RecordTooLarge(1_060_930_561)),
+                ),
+            ] {
+                let bytes = first_blob_bytes(&head, len, k, usize::try_from(k).unwrap_or(0));
+                assert_eq!(read_plain(kind, &bytes).err(), refusal, "{kind:?} at {len}");
+            }
         }
+    }
+
+    /// A head of `len` bytes, five fields: four one-byte fields and a fifth
+    /// that fills the rest.
+    fn head_of_len(len: usize) -> Vec<u8> {
+        let mut head = head_of(4);
+        let last = len - head.len() - 4;
+        head.extend_from_slice(&u32::try_from(last).unwrap_or(0).to_be_bytes());
+        head.extend(std::iter::repeat_n(0x66, last));
+        head
+    }
+
+    /// The writer and the reader at `MAX_RECORD_HEAD_BYTES`: founding
+    /// evidence whose `A` is one byte under or at the bound posts, reads,
+    /// authorizes and comes back whole; one byte over, the writer refuses it
+    /// and the reader refuses a first blob carrying it.
+    #[test]
+    fn head_bound_round_trips_at_each_side() -> TestResult {
+        // A is five 4-byte length prefixes, `g`, and four 32-byte fields.
+        let others = 4 * 5 + 4 * 32;
+        let head = evidence_head();
+        for head_len in [
+            MAX_RECORD_HEAD_BYTES - 1,
+            MAX_RECORD_HEAD_BYTES,
+            MAX_RECORD_HEAD_BYTES + 1,
+        ] {
+            let g = vec![0x61; head_len - others];
+            let evidence = evidence(
+                &[&g, &head[1], &head[2], &head[3], &head[4]],
+                MAX_RECORD_CHUNK_BYTES,
+            )?;
+            let posted = CarrierRecord::FoundingEvidence {
+                evidence: &evidence,
+                seal: &PlainSeal,
+            }
+            .post();
+            if head_len > MAX_RECORD_HEAD_BYTES {
+                assert_eq!(posted.map(|_| ()), Err(CarrierError::HeadTooLarge(131_073)));
+                assert_eq!(
+                    evidence_refusal(&first_blob_bytes(&head_of_len(head_len), TWO_CHUNKS, 2, 2)),
+                    Some(CarrierError::HeadTooLarge(131_073))
+                );
+                continue;
+            }
+            let PostedRecord::Chunked { first_blob, chunks } = posted? else {
+                return Err(format!("{head_len}: a record past one blob was posted whole").into());
+            };
+            let ReadPost::First(first) = evidence_read(&PlainSeal).read(&first_blob)? else {
+                return Err(format!("{head_len}: first blob read as a single blob").into());
+            };
+            let mut authorized = first.authorize()?;
+            for (index, chunk) in (0u32..).zip(&chunks) {
+                authorized.accept_chunk(index, &chunk.blob)?;
+            }
+            assert_eq!(authorized.finish()?, evidence.encode()?, "{head_len}");
+            assert_eq!(
+                evidence_refusal(&first_blob_bytes(&head_of_len(head_len), TWO_CHUNKS, 2, 2)),
+                None,
+                "{head_len}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1448,7 +1431,7 @@ mod tests {
             (2 * max, 2),
             (2 * max + 1, 3),
         ] {
-            let evidence = evidence(&evidence_head(), len - 277)?;
+            let evidence = evidence(&head_refs(&evidence_head()), len - 277)?;
             let record = evidence.encode()?;
             assert_eq!(record.len(), len);
             let posted = CarrierRecord::FoundingEvidence {
@@ -1496,42 +1479,6 @@ mod tests {
                 "{kind:?}"
             );
         }
-    }
-
-    #[test]
-    fn post_refuses_a_head_over_max_record_head_bytes() -> TestResult {
-        // A is five 4-byte length prefixes, `g`, and four 32-byte fields.
-        let others = 4 * 5 + 4 * 32;
-        for (g_len, refused) in [
-            (MAX_RECORD_HEAD_BYTES - others, false),
-            (MAX_RECORD_HEAD_BYTES - others + 1, true),
-        ] {
-            let head = evidence_head();
-            let evidence = FoundingEvidence::new(FoundingEvidenceFields {
-                g: vec![0x61; g_len],
-                c: head[1].to_vec(),
-                si: head[2].to_vec(),
-                se: head[3].to_vec(),
-                bh: head[4].to_vec(),
-                condition: FoundingCondition::OperatorSet {
-                    governance_state: head[0].to_vec(),
-                    host_assignments: head[0].to_vec(),
-                    operator_set: vec![0x6f; MAX_RECORD_CHUNK_BYTES],
-                },
-            })?;
-            let posted = CarrierRecord::FoundingEvidence {
-                evidence: &evidence,
-                seal: &PlainSeal,
-            }
-            .post()
-            .map(|_| ());
-            if refused {
-                assert_eq!(posted, Err(CarrierError::HeadTooLarge(131_073)));
-            } else {
-                assert_eq!(posted, Ok(()));
-            }
-        }
-        Ok(())
     }
 
     /// A head check that records each `A` it reads and passes or refuses.
@@ -1722,7 +1669,7 @@ mod tests {
         );
         head.accept_chunk(1, &chunks[1].blob)?;
         head.accept_chunk(0, &chunks[0].blob)?;
-        let record = evidence_record(&evidence_head(), 260_844)?;
+        let record = evidence_record(&head_refs(&evidence_head()), 260_844)?;
         assert_eq!(head.finish()?, record);
         Ok(())
     }
@@ -1823,7 +1770,7 @@ mod tests {
 
     #[test]
     fn a_differs_from_r_rejected() -> TestResult {
-        let record = evidence_record(&evidence_head(), 260_844)?;
+        let record = evidence_record(&head_refs(&evidence_head()), 260_844)?;
         for differing in 0..5 {
             let mut head = evidence_head();
             head[differing][0] ^= 0x01;
@@ -1911,18 +1858,8 @@ mod tests {
         let g = hex::decode(spec_block("genesis record (g, 469 bytes):")?)?;
         let c = spec_block("c (2253 bytes):")?.into_bytes();
         assert_eq!((g.len(), c.len()), (469, 2253));
-        Ok(FoundingEvidence::new(FoundingEvidenceFields {
-            g,
-            c,
-            si: fixture("carrier start item").to_vec(),
-            se: fixture("carrier start entry").to_vec(),
-            bh: fixture("carrier baseline hash form").to_vec(),
-            condition: FoundingCondition::OperatorSet {
-                governance_state: fixture("carrier governance state").to_vec(),
-                host_assignments: fixture("carrier host assignments").to_vec(),
-                operator_set: vec![0x6f; 258_186],
-            },
-        })?)
+        let fixtures = evidence_head();
+        evidence(&[&g, &c, &fixtures[2], &fixtures[3], &fixtures[4]], 258_186)
     }
 
     /// Spec 25 Vector 120: founding evidence one byte past one chunk, posted
@@ -1939,10 +1876,7 @@ mod tests {
         );
 
         let key = fixture_key();
-        let genesis_hash = <[u8; 32]>::try_from(hex::decode(
-            "1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7",
-        )?)
-        .map_err(|_| "genesis hash is not 32 bytes")?;
+        let genesis_hash = vector_101_genesis_hash()?;
         let fixed = FixedSaltSeal {
             seal: JoinKeySeal::new(&key, genesis_hash),
             salts: RefCell::new(
@@ -1999,7 +1933,7 @@ mod tests {
             return Err("Vector 120's first blob read as a single blob".into());
         };
         assert_eq!(
-            hex::encode(first.manifest.encode()?),
+            hex::encode(&opened[opened.len() - 76..]),
             "000000000003fc01000000024575bf0ea5ef7c8547cf9b2fbe5aea40ea6cabef9b6b2b0ad56dd143a4cd8d4e\
              5b9f3311af7d6f5317a500d6cc319b96735d018bf3585bc138753fd0e95db922"
         );
@@ -2046,7 +1980,7 @@ mod tests {
         let key = fixture_key();
         let seal = evidence_seal(&key);
         let other = JoinKey::from_secret(Zeroizing::new(fixture("another join key")));
-        let evidence = evidence(&evidence_head(), 0)?;
+        let evidence = evidence(&head_refs(&evidence_head()), 0)?;
         let PostedRecord::Single { blob } = CarrierRecord::FoundingEvidence {
             evidence: &evidence,
             seal: &evidence_seal(&other),
@@ -2069,7 +2003,7 @@ mod tests {
     fn a_chunk_does_not_open_as_the_blob_at_the_route() -> TestResult {
         let key = fixture_key();
         let seal = evidence_seal(&key);
-        let evidence = evidence(&evidence_head(), 260_844)?;
+        let evidence = evidence(&head_refs(&evidence_head()), 260_844)?;
         let PostedRecord::Chunked { first_blob, chunks } = CarrierRecord::FoundingEvidence {
             evidence: &evidence,
             seal: &seal,
@@ -2117,7 +2051,7 @@ mod tests {
 
     #[test]
     fn post_reports_a_seal_that_refuses() -> TestResult {
-        let evidence = evidence(&evidence_head(), 0)?;
+        let evidence = evidence(&head_refs(&evidence_head()), 0)?;
         assert_eq!(
             CarrierRecord::FoundingEvidence {
                 evidence: &evidence,

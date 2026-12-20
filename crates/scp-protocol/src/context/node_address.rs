@@ -19,6 +19,7 @@
 use scp_crypto::p256::{COMPRESSED_POINT_LEN, P256PublicKey};
 use scp_did::{BridgeEndpoint, BridgeTarget, DidError, NodeEntryUrlError, NodeId, NodeUrl};
 
+use crate::bytes::Reader;
 use crate::crypto::canonical::{
     ABSENT_SENTINEL, CanonicalError, CanonicalField, canonical_hash_bytes,
 };
@@ -109,43 +110,6 @@ pub enum NodeAddressError {
     /// The encoding could not be length-prefixed.
     #[error("node address encoding: {0}")]
     Encoding(#[from] CanonicalError),
-}
-
-/// A cursor over bytes a peer sent. Every read fails closed at the end.
-struct Reader<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> Reader<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
-    }
-
-    /// The next `n` bytes, or `None` when fewer remain.
-    const fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        if self.bytes.len() < n {
-            return None;
-        }
-        let (head, rest) = self.bytes.split_at(n);
-        self.bytes = rest;
-        Some(head)
-    }
-
-    /// The next `N` bytes as an array.
-    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
-        self.take(N).and_then(|s| s.try_into().ok())
-    }
-
-    /// A BE32 length followed by that many bytes.
-    fn var(&mut self) -> Option<&'a [u8]> {
-        let len = u32::from_be_bytes(self.array::<4>()?);
-        self.take(usize::try_from(len).ok()?)
-    }
-
-    /// The bytes not yet read.
-    const fn remaining(&self) -> usize {
-        self.bytes.len()
-    }
 }
 
 /// Decodes 33 bytes as a compressed SEC1 point on P-256, refusing the
