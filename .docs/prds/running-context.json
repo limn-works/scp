@@ -277,7 +277,8 @@
         "Every operator signature verifies as log-anchored evidence over `genesis_body`, and a signature by a key that the operator list does not name is rejected.",
         "`set_digest` (V1) and `operator_set_hash` (`\"SCP-CONTEXT-OPERATOR-SET-V2:\"` over the operator set and assignment digests) match fixed vectors.",
         "The group ID is SHA-256(`\"SCP-MLS-GROUP-ID-V1:\"` ‖ `genesis_hash` ‖ `context_metadata_key`), and two genesis records that differ only in `context_metadata_key` give different IDs.",
-        "A standing-pair genesis carries `pair_digest` (`\"SCP-STANDING-PAIR-V1:\"`) and `id_lo`'s consent (`\"SCP-STANDING-CONSENT-V1:\"`) after the operator signatures, and a record that fails the standing-pair validity rule is rejected."
+        "A standing-pair genesis carries `pair_digest` (`\"SCP-STANDING-PAIR-V1:\"`) and `id_lo`'s consent (`\"SCP-STANDING-CONSENT-V1:\"`) after the operator signatures, and a record that fails the standing-pair validity rule is rejected.",
+        "The verified genesis record yields the held `genesis_hash` value that RCTX-007's `Submission::check` takes, and that value's type has no other production constructor."
       ],
       "actionItems": [
         "Add the genesis body, record and strict parser.",
@@ -411,7 +412,10 @@
         "A Commit's `side` is `BE32(len(welcome)) ‖ welcome ‖ BE32(len(reseat_request)) ‖ reseat_request ‖ BE32(len(rejoin_proofs)) ‖ rejoin_proofs` with no byte after it; a non-empty `reseat_request` decodes under §5.12.3.4; `rejoin_proofs` is `BE32(n) ‖ n × (BE32(len(proof)) ‖ proof)` with each proof `BE64(leaf_index) ‖ BE64(tree_size) ‖ BE8(m) ‖ m × 32 bytes`; the reader checks every length against the bytes present before it reads; any other form is refused with reason 11, one test per rule.",
         "A member Commit's `authenticated_data` is `ad ‖ block` (32,904 bytes), a context-leaf Commit's is the block alone (32,805 bytes), and a kind-0x02 or 0x03 message's is `ad` alone (99 bytes), and a reader rejects any other length.",
         "The kind-0x04 header comparison and the `side_hash` comparison reject a mismatch.",
-        "The subscriber envelope (`\"SCP-SUBSCRIBER-SUBMIT-V1:\"`) round-trips."
+        "The subscriber envelope (`\"SCP-SUBSCRIBER-SUBMIT-V1:\"`) round-trips, and `Submission::check` with the subscriber role runs the header comparison and the log-anchored signature check together, one test per rule.",
+        "`Submission::check` takes a decoded submission, its context's held `genesis_hash` and the sender's role, and returns a checked submission; only a checked submission names a receipt subject: its own `submission_hash` for kinds 0x01 to 0x03 and for a subscriber submission, its inner submission's for kind 0x05, and none for kind 0x04, one test per kind.",
+        "`Submission::check` refuses with reason 11 a submission whose `genesis_hash` differs from its context's held `genesis_hash`, and a kind-0x05 submission whose inner submission's does, one test each.",
+        "The MLSMessage header reader refuses a PublicMessage carrying `application` content and a sender type that RFC 9420 §6.1 does not allow for its content type, and the checks of kinds 0x01, 0x02, 0x03 and 0x10 refuse a sender other than a member, one test each."
       ],
       "actionItems": [
         "Add the submission header codec, kinds, `side` and subscriber envelope.",
@@ -1067,7 +1071,9 @@
         "The running context accepts messages under retained epochs of the current segment and refuses earlier-segment or out-of-count epochs with reason 1 (`message_before_segment_refused`).",
         "Context-leaf Updates start no segment and void no resubmission (`resubmission_survives_context_update`).",
         "The epoch secrets of a segment are deleted at its next Remove.",
-        "`pipeline_wiring.rs` asserts the messaging domain's append step."
+        "`pipeline_wiring.rs` asserts the messaging domain's append step.",
+        "The running context decodes each kind-0x02 or 0x03 submission from a member link, and each submission from a subscriber link, with `Submission::decode`, runs `Submission::check` with its held `genesis_hash` and the link's sender role before it orders or appends it, and refuses each failure with reason 11, one test per kind and one per subscriber rule.",
+        "The running context accepts a subscriber submission only when the subscriber's signing key is `Current` in its `#active` role at the envelope's `key_state_head` and at that context's latest adopted state for that subscriber (`05-contexts.md` §5.16.5), one test per condition."
       ],
       "actionItems": [
         "Add arrival-order append and segment tracking in the messaging domain.",
@@ -1244,7 +1250,8 @@
         "Checks 1 to 5 of \"Re-seat\" refuse with reason 8, one test each.",
         "Every MLS external Commit is refused.",
         "A member holding the group installs that Welcome only under the held-group Welcome rule.",
-        "`pipeline_wiring.rs` asserts the lifecycle domain's re-seat step, and `context_reseat` is exported on every bridge, wrapped in every SDK and listed in the capability matrix."
+        "`pipeline_wiring.rs` asserts the lifecycle domain's re-seat step, and `context_reseat` is exported on every bridge, wrapped in every SDK and listed in the capability matrix.",
+        "The running context decodes each kind-0x04 submission from a re-seat link with `Submission::decode` and runs `Submission::check` before it applies the re-seat checks, and refuses with reason 11 one whose `sender` differs from its request's `identifier`, whose `leaf_index` differs from its request's `lost_leaf_index`, whose `class` or `sender_seq` is not 0, whose `mls` is not empty, or whose `genesis_hash` names another context, one test each."
       ],
       "actionItems": [
         "Add the re-seat request intake and the context-leaf re-seat Commit in the lifecycle domain.",
@@ -1288,20 +1295,23 @@
         "crates/scp-runtime-messaging/src/helpers.rs",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs"
       ],
-      "description": "`05-contexts.md` §5.16.5 \"Submission\" and §5.16.7 \"Resubmission\", and `09-security-model.md` §9.9.4: a member whose submission was refused posts it sealed at its head route, and any member that finds it absent from its chain resubmits it as the `side` of a kind-0x05 submission naming that resubmitter. The running context checks that the resubmitter is the leaf its context link proved and that the inner submission comes from a member leaf, appends the inner submission once, answers a resubmission whose inner submission its chain already carries with that entry's receipt, and refuses a resubmitted message under a non-retained epoch with reason 1. RCTX-007 owns the kind-0x05 form rules that need no state. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.5 \"Submission\" and §5.16.7 \"Resubmission\", and `09-security-model.md` §9.9.4: a member whose submission was refused or never answered posts it sealed at its head route, and any member that finds it absent from its chain resubmits it as the `side` of a kind-0x05 submission naming that resubmitter. The running context checks that the resubmitter is the leaf its context link proved and that the inner submission comes from a member leaf, appends the inner submission once, answers a resubmission whose inner submission its chain already carries with that entry's receipt, and refuses a resubmitted message under a non-retained epoch with reason 1. RCTX-007 owns the kind-0x05 form rules that need no state. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "Kind 0x05 carries, as its `side`, the inner submission that another member posted sealed at its head route, and the running context appends that inner submission once.",
         "A resubmission whose inner submission the chain already carries is answered with that entry's receipt, and nothing is appended.",
         "A running context refuses with reason 11 a kind-0x05 submission whose `sender` and `leaf_index` differ from the leaf its context link proved (§5.16.7, \"Context link\"), one test.",
         "A running context refuses with reason 11 a kind-0x05 submission whose inner submission is not from a member leaf, one test.",
         "A resubmitted message under a non-retained epoch is refused with reason 1.",
-        "`pipeline_wiring.rs` asserts the messaging domain's resubmission step."
+        "`pipeline_wiring.rs` asserts the messaging domain's resubmission step.",
+        "The running context runs `Submission::check` on each kind-0x05 submission before criteria 3 and 4, and refuses each failure with reason 11, one test."
       ],
       "actionItems": [
         "Add kind-0x05 intake in the messaging domain.",
         "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
       ],
-      "blockedBy": [],
+      "blockedBy": [
+        "RCTX-022"
+      ],
       "sources": [
         {
           "file": ".docs/specs/05-contexts.md",
@@ -1434,14 +1444,12 @@
         "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "`05-contexts.md` §5.16.7 \"Context link\", \"Offline\" and \"What it submits\": the member client runs the member side of the link handshake in modes 0x01 and 0x03 against its running context and sends every submission kind in its §5.16.5 form. Offline, submissions queue; on reconnect it catches up first, re-encrypts queued messages at the current epoch with a fresh head, and rebuilds queued Commits from intent. A refused Commit is discarded and rebuilt. `context_connect` reaches the member client through every bridge and SDK. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.7 \"Context link\", \"Offline\" and \"What it submits\": the member client runs the member side of the link handshake in modes 0x01 and 0x03 against its running context and sends every submission kind in its §5.16.5 form. Offline, submissions queue; on reconnect it catches up first and re-encrypts queued messages at the current epoch with a fresh head. It sends member Commits, and rebuilds queued and refused ones, from RCTX-043 on. `context_connect` reaches the member client through every bridge and SDK. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "The member side of the handshake, modes 0x01 and 0x03, completes against the running context.",
-        "Every submission kind a member sends goes in its §5.16.5 form.",
-        "Offline, submissions queue; on reconnect the member client catches up first, re-encrypts queued messages at the current epoch with a fresh head, and rebuilds queued Commits from intent (`offline_queue_rebuilds_commit_after_reconnect`).",
-        "A refused Commit is discarded and rebuilt.",
-        "`context_connect` is exported on every bridge, wrapped in every SDK and listed in the capability matrix.",
-        "The member client builds each member Commit through `scp-mls` builders that take the submission's `SubmitAd` and emit `ad ‖ block` as `authenticated_data`, one test per builder (`add_member`, `remove_member`, `reset_member`, `propose_update`, `propose_update_with_wrapping_key`, `seal_commit_block`); the context-leaf builder emits the block alone; the shipped block-alone member form stays until RCTX-043 deletes it."
+        "Every submission kind a member sends goes in its §5.16.5 form; the member client sends member Commits from RCTX-043 on.",
+        "Offline, submissions queue; on reconnect the member client catches up first and re-encrypts queued messages at the current epoch with a fresh head (`offline_queue_reencrypts_messages_after_reconnect`).",
+        "`context_connect` is exported on every bridge, wrapped in every SDK and listed in the capability matrix."
       ],
       "actionItems": [
         "Add the member side of the link handshake and the submission encoders.",
@@ -1477,7 +1485,7 @@
         "An invalid item is recorded as the member's own misconduct observation.",
         "A reason-1 refusal inside the retained count is an invalid-item observation only for epochs at or after the member's Welcome's epoch.",
         "A head of a removed member after its removal is ignored (`head_of_removed_member_after_removal_ignored`).",
-        "The member client rejects a member Commit whose `ad`, as `receive_commit` returns it, differs from its chain entry's header, one test per mismatched field."
+        "The member client rejects a member item whose `genesis_hash` differs from its context's, one test."
       ],
       "actionItems": [
         "Add chain-entry checks 1 to 4 and the misconduct observation to the member client.",
@@ -1676,11 +1684,11 @@
         "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "`05-contexts.md` §5.16.7 \"Heads\" and \"Resubmission\", and `09-security-model.md` §9.9.3 and §9.9.4: each member posts a signed head record sealed under the join-time key at `head_route`; \"It also publishes a head record after every reconnect, and every `HEAD_RECORD_INTERVAL_SECS` (600 s, `09-security-model.md` §9.18.11) while it runs, whether or not its context link is up, each with a `blob_ttl` of `HEAD_RECORD_BLOB_TTL_SECS` (1,200 s)\". RCTX-048 adds the head-record and divergence-post reader checks and the alert. It reads other members' heads and builds equivocation and drop proofs. A refused submitter posts its sealed bytes, and any member resubmits them as kind 0x05 (RCTX-028). `context_head`, `context_publish_head` and `context_resubmit` reach the member client through every bridge and SDK. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.7 \"Heads\" and \"Resubmission\", and `09-security-model.md` §9.9.3 and §9.9.4: each member posts a signed head record sealed under the join-time key at `head_route`; \"It also publishes a head record after every reconnect, and every `HEAD_RECORD_INTERVAL_SECS` (600 s, `09-security-model.md` §9.18.11) while it runs, whether or not its context link is up, each with a `blob_ttl` of `HEAD_RECORD_BLOB_TTL_SECS` (1,200 s)\". RCTX-048 adds the head-record and divergence-post reader checks and the alert. It reads other members' heads and builds equivocation and drop proofs. A member whose submission was refused or never answered posts it sealed at its head route, and any member that finds that submission absent from its chain resubmits it unchanged as the `side` of a kind-0x05 submission naming itself (RCTX-007, RCTX-028). `context_head`, `context_publish_head` and `context_resubmit` reach the member client through every bridge and SDK. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "Each member posts a signed head record sealed under the join-time key at `head_route` after every reconnect and every `HEAD_RECORD_INTERVAL_SECS`, with a `blob_ttl` of `HEAD_RECORD_BLOB_TTL_SECS`, with or without a context link, each head record carrying its `chain_entry` at its position with its full `record_sig` set (`head_record_published_after_reconnect`, `head_record_published_every_interval_without_link`).",
         "The member client reads other heads and builds equivocation and drop proofs (`equivocation_proof_verifies_from_bytes`, `drop_proof_verifies_from_bytes`, `proof_survives_later_compromise_mark`); it posts its own entry as a divergence post when a head record or post carries another entry at a position it holds signed by at least `operator_threshold` operators of an operator set its own chain puts in force at or below that position, checked before any key-event log is resolved, under host keys `Current` at their `key_state_head`, walks down to the lowest position both sides hold, counts both entries under its own chain's assignments, and raises the §9.9.2 alert for an entry that passes that trigger and fails the count, a host-change record on one branch included.",
-        "A refused submitter posts sealed bytes, and any member resubmits them as kind 0x05.",
+        "A member whose submission was refused or never answered posts it sealed at its head route, and any member that finds that submission absent from its chain resubmits it unchanged as the `side` of a kind-0x05 submission naming itself (RCTX-007, RCTX-028), one test.",
         "`context_head`, `context_publish_head` and `context_resubmit` are exported on every bridge, wrapped in every SDK and listed in the capability matrix.",
         "The member client reads every head-route node by paging with `after_blob` from a cursor it keeps per node, stops at `HEAD_ROUTE_PAGE_LIMIT` blobs per node per reconnect, and resumes at that cursor on the next reconnect (`head_route_paging_resumes_at_cursor`)."
       ],
@@ -1927,12 +1935,14 @@
         "crates/scp-ffi/common/src/bridge_instance.rs",
         "crates/scp-client/src/client.rs",
         "crates/scp-mls/src/encrypt.rs",
-        "crates/scp-mls/src/convergent_timestamp.rs"
+        "crates/scp-mls/src/convergent_timestamp.rs",
+        "crates/scp-mls/src/ratchet.rs"
       ],
-      "description": "ADR-071 \"What not to build\": \"No member that merges its own Commit before it verifies that Commit's chain entry\", and `05-contexts.md` §5.16.7 \"What it never finalizes\". This story gives each new member operation a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row, deletes `admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core`, and removes `wire_supervisor_to_node` from `crates/scp-ffi/common`. RCTX-054 deletes member export and import in PR 7.3, and RCTX-051 gives the member client its restart in PR 8.3b, so criterion 2 deletes the member-side restore path with the rest of the member-side actor, and criterion 5 deletes the bridge operation `restore_context`. Module and file locations named here are indicators. Deleting `admit_and_merge_own_commit` deletes the merge of `add_member`, through which `add_member_with_convergent_timestamp` builds the browser client's add Commit (`crates/scp-client/src/client.rs`), so this story also removes the ADR-057 `SCPT` timestamp blob that `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Timestamps\" retires; SCP-328 moved that removal here.",
+      "description": "ADR-071 \"What not to build\": \"No member that merges its own Commit before it verifies that Commit's chain entry\", and `05-contexts.md` §5.16.7 \"What it never finalizes\". This story gives each new member operation a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row, deletes `admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core`, and removes `wire_supervisor_to_node` from `crates/scp-ffi/common`. RCTX-054 deletes member export and import in PR 7.3, and RCTX-051 gives the member client its restart in PR 8.3b, so criterion 2 deletes the member-side restore path with the rest of the member-side actor, and criterion 6 deletes the bridge operation `restore_context`. Module and file locations named here are indicators. Deleting `admit_and_merge_own_commit` deletes the merge of `add_member`, through which `add_member_with_convergent_timestamp` builds the browser client's add Commit (`crates/scp-client/src/client.rs`), so this story also removes the ADR-057 `SCPT` timestamp blob that `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Timestamps\" retires; SCP-328 moved that removal here.",
       "acceptanceCriteria": [
         "Each new member operation has a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row.",
-        "`admit_and_merge_own_commit`, every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core`, and the `scp-mls` member Commit builders that emit the block alone are gone, so every member Commit carries `ad ‖ block`.",
+        "`admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core` are gone, and in the same change the `scp-mls` member Commit builders (`add_member`, `remove_member`, `reset_member`, `propose_update`, `propose_update_with_wrapping_key`) take the submission's `SubmitAd` and emit `ad ‖ block` as `authenticated_data`, and the context-leaf Commit builder emits the block alone, one test per builder, so every member Commit carries `ad ‖ block` and no block-alone member builder remains.",
+        "The member client builds each member Commit through those builders; on reconnect it rebuilds queued Commits from intent (`offline_queue_rebuilds_commit_after_reconnect`), and it discards and rebuilds a refused Commit.",
         "`wire_supervisor_to_node` has zero occurrences in `crates/scp-ffi/common`.",
         "`python3.12 scripts/check-sdk-coverage.py` passes.",
         "`restore_context` has zero occurrences in the PyO3, napi and UniFFI bridges and the Python, TypeScript, Swift and Kotlin SDKs, and the capability-matrix rows `restore_context` and `restore_context_includes_consequence_state` are deleted, because a member client restarts by loading what it keeps (RCTX-051).",
@@ -1949,7 +1959,8 @@
         "RCTX-041",
         "RCTX-042",
         "RCTX-051",
-        "RCTX-054"
+        "RCTX-054",
+        "SCP-328"
       ],
       "sources": [
         {
