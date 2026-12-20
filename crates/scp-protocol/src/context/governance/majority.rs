@@ -34,7 +34,68 @@ use super::{
     GovernanceRoster, KeyResolver, ProposalId, ProposalStatus, ProposeIntent, RejectionReason,
     SignedVote, VoteIntent, VoteType,
 };
+use crate::context::ContextError;
+use crate::context::params::GovernanceModel;
 use scp_did::{DID, SigningKeyId};
+
+// ---------------------------------------------------------------------------
+// The approval floor a running context executes under
+// ---------------------------------------------------------------------------
+
+/// `floor(eligible / 2) + 1`: the approvals a `Majority` proposal needs before
+/// a running context executes it (`07-trust-validation-and-capabilities.md`
+/// §7.3.1.1, the `Majority` row).
+const fn majority_floor(eligible: usize) -> usize {
+    eligible / 2 + 1
+}
+
+impl GovernanceAction {
+    /// Refuses this action under a `Majority` model when the approvals from
+    /// `eligible` number fewer than `floor(eligible / 2) + 1`.
+    ///
+    /// Spec 07 §7.3.1.1 executes a `Majority` proposal only under that row
+    /// until `00-open-questions.md` settles the deadline arm of ADR-031 §4c,
+    /// which approves a proposal whose approvals exceed its rejections without
+    /// reaching the floor; this check holds such a proposal back at execution
+    /// and leaves the engine's resolution as it is. `eligible` is the members
+    /// that hold `GovernanceVote` in the state the action executes against.
+    /// Each eligible voter counts once, however often it appears in either
+    /// list, and an approval from a DID outside `eligible` counts for nothing.
+    /// `ExtendTtl` and `PromoteContext` keep their own row (every member
+    /// approves, [`GovernanceAction::check_every_member_approved`]), and every
+    /// other model passes.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextError::MajorityFloorNotMet`] naming the approvals counted, the
+    /// floor, and the eligible voters.
+    pub fn check_majority_floor(
+        &self,
+        model: &GovernanceModel,
+        eligible: &[DID],
+        approvals: &[SignedVote],
+    ) -> Result<(), ContextError> {
+        if !matches!(model, GovernanceModel::Majority { .. }) || self.requires_every_member() {
+            return Ok(());
+        }
+        let eligible: HashSet<&DID> = eligible.iter().collect();
+        let approving: HashSet<&DID> = approvals
+            .iter()
+            .filter(|vote| vote.vote == VoteType::Approve)
+            .map(|vote| &vote.voter_did)
+            .filter(|did| eligible.contains(did))
+            .collect();
+        let required = majority_floor(eligible.len());
+        if approving.len() >= required {
+            return Ok(());
+        }
+        Err(ContextError::MajorityFloorNotMet {
+            approvals: approving.len(),
+            required,
+            eligible: eligible.len(),
+        })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // MajorityVoteEngine
@@ -778,6 +839,98 @@ mod tests {
 
     fn all_five() -> Vec<DID> {
         vec![alice(), bob(), carol(), dave(), eve()]
+    }
+
+    fn approval(did: &DID) -> SignedVote {
+        crate::context::governance::signed_vote(&VoteType::Approve, did, 0, [0; 64])
+    }
+
+    fn majority_of(voters: &[DID]) -> GovernanceModel {
+        GovernanceModel::Majority {
+            eligible_voters: voters.to_vec(),
+        }
+    }
+
+    fn remove_eve() -> GovernanceAction {
+        GovernanceAction::RemoveMember {
+            did: eve(),
+            reason: None,
+        }
+    }
+
+    /// The floor at its boundary, for an even and an odd `eligible`:
+    /// `floor(eligible / 2)` approvals are refused naming the counts,
+    /// `floor(eligible / 2) + 1` and one more execute.
+    #[test]
+    fn the_majority_floor_at_its_boundary() {
+        let six = [all_five(), vec![DID::from("did:dht:z6MkFrank")]].concat();
+        for eligible in [&six[..4], &six[..5], &six[..6]] {
+            let n = eligible.len();
+            for (approvers, admitted) in [(n / 2, false), (n / 2 + 1, true), (n / 2 + 2, true)] {
+                let approvals: Vec<SignedVote> =
+                    eligible[..approvers.min(n)].iter().map(approval).collect();
+                let verdict =
+                    remove_eve().check_majority_floor(&majority_of(eligible), eligible, &approvals);
+                if admitted {
+                    assert!(
+                        verdict.is_ok(),
+                        "{n} eligible, {approvers} approve: {verdict:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            verdict,
+                            Err(ContextError::MajorityFloorNotMet { approvals: a, required: r, eligible: e })
+                                if a == n / 2 && r == n / 2 + 1 && e == n
+                        ),
+                        "{n} eligible, {approvers} approve: {verdict:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Only the `Majority` model has this row, and `ExtendTtl` and
+    /// `PromoteContext` keep their own under it.
+    #[test]
+    fn the_majority_floor_binds_only_majority_and_not_the_every_member_actions() {
+        let five = all_five();
+        let none: Vec<SignedVote> = Vec::new();
+        for model in [
+            GovernanceModel::SingleAdmin,
+            GovernanceModel::Threshold {
+                threshold: 2,
+                signers: five.clone(),
+            },
+            GovernanceModel::Unanimity {
+                eligible_voters: five.clone(),
+            },
+        ] {
+            assert!(
+                remove_eve()
+                    .check_majority_floor(&model, &five, &none)
+                    .is_ok(),
+                "{model:?}"
+            );
+        }
+        for action in [
+            GovernanceAction::ExtendTtl {
+                additional_secs: 60,
+            },
+            GovernanceAction::PromoteContext,
+        ] {
+            assert!(
+                action
+                    .check_majority_floor(&majority_of(&five), &five, &none)
+                    .is_ok(),
+                "{action:?}"
+            );
+        }
+        assert!(
+            remove_eve()
+                .check_majority_floor(&majority_of(&five), &five, &none)
+                .is_err()
+        );
     }
 
     fn sk_alice() -> ed25519_dalek::SigningKey {

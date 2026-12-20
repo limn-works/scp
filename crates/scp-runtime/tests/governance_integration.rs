@@ -6051,23 +6051,44 @@ impl EveryMember {
         proposal_id: &[u8; 32],
         voter: &DID,
     ) -> Result<ProposalStatus, ContextError> {
+        self.vote(ctx_id, proposal_id, voter, true).await
+    }
+
+    async fn reject(
+        &self,
+        ctx_id: &str,
+        proposal_id: &[u8; 32],
+        voter: &DID,
+    ) -> Result<ProposalStatus, ContextError> {
+        self.vote(ctx_id, proposal_id, voter, false).await
+    }
+
+    async fn vote(
+        &self,
+        ctx_id: &str,
+        proposal_id: &[u8; 32],
+        voter: &DID,
+        approve: bool,
+    ) -> Result<ProposalStatus, ContextError> {
+        use scp_runtime_core::context::actor::commands::{
+            GovernanceCommand, VoteOnProposalPayload,
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let payload = Box::new(VoteOnProposalPayload {
+            context_id: ctx_id.to_owned(),
+            proposal_id: *proposal_id,
+            voter_did: voter.clone(),
+            signer: signer(voter),
+        });
+        let cmd = if approve {
+            GovernanceCommand::ApproveGovernanceProposal { payload, reply: tx }
+        } else {
+            GovernanceCommand::RejectGovernanceProposal { payload, reply: tx }
+        };
         self.sup
-            .dispatch_governance_command(
-                scp_runtime_core::context::actor::commands::GovernanceCommand::ApproveGovernanceProposal {
-                    payload: Box::new(
-                        scp_runtime_core::context::actor::commands::VoteOnProposalPayload {
-                            context_id: ctx_id.to_owned(),
-                            proposal_id: *proposal_id,
-                            voter_did: voter.clone(),
-                            signer: signer(voter),
-                        },
-                    ),
-                    reply: tx,
-                },
-            )
+            .dispatch_governance_command(cmd)
             .await
-            .expect("dispatch the approval");
+            .expect("dispatch the vote");
         rx.await.expect("the actor replies")
     }
 
@@ -7063,4 +7084,275 @@ async fn an_executed_extension_stays_executed_when_a_member_joins() {
         h.snapshot(ctx_id).await.ttl_deadline_secs,
         executed.snapshot.ttl_deadline_secs
     );
+}
+
+/// The `Majority` voting window of a context the Supervisor creates.
+const EM_MAJORITY_WINDOW_SECS: u64 = 86_400;
+
+/// A `Majority` context of Alice and `others`, each holding `GovernanceVote`
+/// through the `admin` role, whose engine names every one an eligible voter.
+async fn majority_context(
+    h: &EveryMember,
+    ctx_id: &str,
+    others: &[DID],
+) -> scp_runtime_core::context::ContextHandle {
+    use scp_protocol::context::params::PromotionPolicy;
+    let voters: Vec<DID> = std::iter::once(alice())
+        .chain(others.iter().cloned())
+        .collect();
+    let roles: Vec<(DID, &str)> = others.iter().map(|d| (d.clone(), "admin")).collect();
+    h.create(
+        ctx_id,
+        GovernanceModel::Majority {
+            eligible_voters: voters,
+        },
+        false,
+        PromotionPolicy::NoPromotion,
+        &roles,
+    )
+    .await
+}
+
+/// A `Majority` proposal the deadline arm of ADR-031 §4c approves below
+/// `floor(eligible / 2) + 1` approvals never executes (spec 07 §7.3.1.1).
+/// For five and for four eligible voters, Alice and Bob approve and Carol
+/// rejects, so approvals exceed rejections at the participation minimum; the
+/// voting window ends and one tick resolves the proposal `Approved`. The tick's
+/// execute is refused: no leaf lands and Eve stays a member. A direct execute
+/// returns `MajorityFloorNotMet` naming two approvals of the floor, and the
+/// proposal stays `Approved`, as the engine resolved it, with no replay marker.
+#[tokio::test(start_paused = true)]
+async fn a_majority_proposal_below_the_floor_never_executes() {
+    for (eligible, others, required) in [
+        (5, vec![bob(), carol(), dave(), eve()], 3),
+        (4, vec![bob(), carol(), eve()], 3),
+    ] {
+        let h = EveryMember::new();
+        let ctx_id = format!("ctx-majority-floor-{eligible}");
+        let _handle = majority_context(&h, &ctx_id, &others).await;
+        let id = h
+            .propose(
+                &ctx_id,
+                &alice(),
+                GovernanceAction::RemoveMember {
+                    did: eve(),
+                    reason: None,
+                },
+            )
+            .await
+            .expect("propose")
+            .proposal_id;
+        for voter in [alice(), bob()] {
+            assert_eq!(
+                h.approve(&ctx_id, &id, &voter).await.ok(),
+                Some(ProposalStatus::Pending),
+                "{eligible}"
+            );
+        }
+        assert_eq!(
+            h.reject(&ctx_id, &id, &carol()).await.ok(),
+            Some(ProposalStatus::Pending),
+            "{eligible}"
+        );
+        let before = h.before(&ctx_id).await;
+
+        h.clock.advance(EM_MAJORITY_WINDOW_SECS);
+        fire_governance_tick().await;
+        assert_eq!(
+            h.status(&ctx_id, &id).await,
+            ProposalStatus::Approved,
+            "{eligible}"
+        );
+        assert!(
+            h.new_leaves(&ctx_id, &before).is_empty(),
+            "{eligible}: no leaf"
+        );
+        assert!(
+            h.snapshot(&ctx_id)
+                .await
+                .role_state
+                .members
+                .contains(eve().as_ref()),
+            "{eligible}: Eve stays a member"
+        );
+
+        let refused = h.execute(&ctx_id, &id).await;
+        assert!(
+            matches!(
+                refused,
+                Err(ContextError::MajorityFloorNotMet { approvals: 2, required: r, eligible: e })
+                    if r == required && e == eligible
+            ),
+            "{eligible}: got {refused:?}"
+        );
+        assert_eq!(
+            h.status(&ctx_id, &id).await,
+            ProposalStatus::Approved,
+            "{eligible}"
+        );
+        let snapshot = h.snapshot(&ctx_id).await;
+        assert!(
+            !snapshot.executed_proposals.contains(&id),
+            "{eligible}: no marker"
+        );
+        assert!(
+            snapshot.role_state.members.contains(eve().as_ref()),
+            "{eligible}"
+        );
+        assert!(
+            h.new_leaves(&ctx_id, &before).is_empty(),
+            "{eligible}: no leaf"
+        );
+    }
+}
+
+/// The same proposal with a third approval reaches the floor of five
+/// eligible voters and executes: Dave's approval, after Alice's and Bob's and
+/// Carol's rejection, removes Eve and lands the action's leaf.
+#[tokio::test]
+async fn a_majority_proposal_at_the_floor_executes() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-majority-floor-met";
+    let _handle = majority_context(&h, ctx_id, &[bob(), carol(), dave(), eve()]).await;
+    let id = h
+        .propose(
+            ctx_id,
+            &alice(),
+            GovernanceAction::RemoveMember {
+                did: eve(),
+                reason: None,
+            },
+        )
+        .await
+        .expect("propose")
+        .proposal_id;
+    h.approve(ctx_id, &id, &alice()).await.expect("Alice");
+    h.approve(ctx_id, &id, &bob()).await.expect("Bob");
+    h.reject(ctx_id, &id, &carol()).await.expect("Carol");
+    let before = h.before(ctx_id).await;
+    assert_eq!(
+        h.approve(ctx_id, &id, &dave()).await.ok(),
+        Some(ProposalStatus::Approved)
+    );
+    let snapshot = h.snapshot(ctx_id).await;
+    assert!(snapshot.executed_proposals.contains(&id));
+    assert!(
+        !snapshot.role_state.members.contains(eve().as_ref()),
+        "Eve is removed"
+    );
+    assert_eq!(
+        h.new_leaves(ctx_id, &before)
+            .iter()
+            .map(|e| e.event_type)
+            .collect::<Vec<_>>(),
+        vec![scp_event_log::EventType::GovernanceActionExecuted]
+    );
+}
+
+/// A voter that departs without approving lowers `eligible`, and the floor
+/// with it: of Alice, Bob, Carol and Dave, Alice and Bob approve (two of the
+/// floor three); a tick records the four members; Dave leaves, and the next
+/// tick approves the proposal and executes it, two of the floor two.
+#[tokio::test(start_paused = true)]
+async fn a_departure_that_brings_a_majority_proposal_to_the_floor_executes_on_the_tick() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-majority-floor-departure";
+    let handle = majority_context(&h, ctx_id, &[bob(), carol(), dave()]).await;
+    let id = h
+        .propose(
+            ctx_id,
+            &alice(),
+            GovernanceAction::ChangeRole {
+                did: carol(),
+                new_role: "observer".into(),
+            },
+        )
+        .await
+        .expect("propose")
+        .proposal_id;
+    h.approve(ctx_id, &id, &alice()).await.expect("Alice");
+    assert_eq!(
+        h.approve(ctx_id, &id, &bob()).await.ok(),
+        Some(ProposalStatus::Pending),
+        "two of four is below the floor"
+    );
+    // A first tick records the members, so the next one sees Dave's departure.
+    fire_governance_tick().await;
+    assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Pending);
+    h.sup
+        .leave_context(&handle, &dave(), &dave())
+        .await
+        .expect("Dave leaves");
+    let before = h.before(ctx_id).await;
+
+    fire_governance_tick().await;
+    let snapshot = h.snapshot(ctx_id).await;
+    assert!(
+        snapshot.executed_proposals.contains(&id),
+        "the tick executed it"
+    );
+    assert_eq!(
+        h.new_leaves(ctx_id, &before)
+            .iter()
+            .map(|e| e.event_type)
+            .collect::<Vec<_>>(),
+        vec![scp_event_log::EventType::GovernanceActionExecuted]
+    );
+}
+
+/// `ExtendTtl` keeps its own row under `Majority`: in a context whose ceiling
+/// holds no `governance:vote`, no member is an eligible voter, so the
+/// `Majority` floor of one could never be met, and the extension still waits
+/// for, then executes on, every member's approval.
+#[tokio::test]
+async fn an_extension_under_majority_needs_every_member_and_no_majority_floor() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let ctx_id = "ctx-majority-extension";
+    let handle = h
+        .sup
+        .create_context(
+            ctx_id.into(),
+            ContextParams {
+                ceiling: governance_ceiling()
+                    .into_iter()
+                    .filter(|c| c.to_string() != "governance:vote")
+                    .collect(),
+                governance: GovernanceModel::Majority {
+                    eligible_voters: vec![alice(), bob()],
+                },
+                promotion_policy: PromotionPolicy::NoPromotion,
+                ttl: Some(std::time::Duration::from_secs(EM_TTL_SECS)),
+                ..ContextParams::default()
+            },
+            alice(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("create the context");
+    drop(handle);
+    h.sup
+        .test_insert_member(ctx_id, bob(), "admin")
+        .await
+        .expect("insert Bob");
+    let before = h.before(ctx_id).await;
+    let id = h
+        .propose(ctx_id, &alice(), Subject::ExtendTtl.action())
+        .await
+        .expect("propose")
+        .proposal_id;
+    h.assert_waiting(ctx_id, &id, &before, "before Bob").await;
+    assert_eq!(
+        h.approve(ctx_id, &id, &bob()).await.ok(),
+        Some(ProposalStatus::Approved)
+    );
+    h.assert_executed(
+        ctx_id,
+        Subject::ExtendTtl,
+        &[alice(), bob()],
+        &before,
+        "every member approved",
+    )
+    .await;
 }
