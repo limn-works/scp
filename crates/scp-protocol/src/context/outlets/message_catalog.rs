@@ -10,10 +10,10 @@
 //!
 //! Catalog contents are committed to the registration signature via
 //! `catalog_hash = SHA-256(MessagePack(message_catalog))` — a dedicated term
-//! of the `SCP-OUTLET-REGISTRATION-V2:` preimage (§5.4.1). The catalog is NOT
+//! of the `SCP-OUTLET-REGISTRATION-V3:` preimage (§5.4.1). The catalog is NOT
 //! covered by `schema_hash`: the `schema` preimage hashes only `input`,
-//! `output`, and `aggregate_schema`, so a separate term is required to bring
-//! the catalog under the operator signature.
+//! `output`, and `aggregate`, so a separate term is required to bring the
+//! catalog under the operator signature.
 //!
 //! # Bounds (§5.4.1)
 //!
@@ -30,28 +30,12 @@
 //!
 //! # Canonical `MessagePack` encoding rule
 //!
-//! `catalog_hash` is byte-stable across SDKs because the catalog serializes
-//! through a canonical `MessagePack` form:
-//!
-//! 1. The outer `Vec<MessageTemplate>` serializes as a `MessagePack` array
-//!    with entries in **insertion order** — the order the operator
-//!    registered them. Re-ordering the catalog produces a different
-//!    `catalog_hash` and therefore a different signature.
-//! 2. Each [`MessageTemplate`] serializes as a `MessagePack` map with keys
-//!    in **alphabetical order**: `key` first, then `template`. Both are
-//!    serialized as `MessagePack` `str` (UTF-8). The `#[serde]` field order
-//!    in the [`MessageTemplate`] declaration is alphabetical by design —
-//!    this crate's `rmp-serde` encoder honors struct-field declaration
-//!    order, so the canonical layout is enforced by the type definition
-//!    itself.
-//! 3. An empty catalog (`Vec::new()`) serializes to the single `MessagePack`
-//!    byte `0x90` (fixarray, length 0); `catalog_hash = SHA-256(0x90)` is
-//!    therefore a fixed deterministic value.
-//!
-//! Consumers MUST use the helpers in [`super::hash`] to compute
-//! `catalog_hash` rather than reimplementing the encoding — those helpers
-//! call [`canonical_catalog_messagepack`] below and the [`MessageTemplate`]
-//! `Serialize` impl, both of which are pinned to the canonical rule.
+//! §5.4.1 fixes the bytes [`canonical_catalog_messagepack`] writes: the
+//! catalog is an array of its entries in the operator's order, and each
+//! [`MessageTemplate`] is the 2-element array `[key, template]` of two
+//! strings, each header in its shortest form. Re-ordering the catalog changes
+//! `catalog_hash` and so the signature. An empty catalog is the single byte
+//! `0x90`, so `catalog_hash = SHA-256(0x90)`.
 
 use serde::{Deserialize, Serialize};
 
@@ -275,31 +259,20 @@ pub const fn empty_catalog_messagepack() -> &'static [u8] {
     &EMPTY_CATALOG_MESSAGEPACK
 }
 
-/// Encodes a `Vec<MessageTemplate>` to its canonical `MessagePack` byte
-/// sequence.
+/// Encodes a catalog to the `MessagePack` form §5.4.1 fixes.
 ///
-/// Defers to `rmp-serde` with the type's [`Serialize`] impl. The
-/// canonicalization rule (insertion-order array; alphabetical-key map per
-/// entry) is enforced by:
-///
-/// 1. The slice is iterated in the caller's insertion order.
-/// 2. The [`MessageTemplate`] field declaration is alphabetical (`key` then
-///    `template`); `rmp-serde` emits struct fields in declaration order, so
-///    the encoded map keys are alphabetical without an explicit sort.
-///
-/// Any future field addition to [`MessageTemplate`] MUST preserve
-/// alphabetical declaration order to avoid silently changing every
-/// `catalog_hash` in the universe.
-///
-/// `rmp-serde` encoding of owned `String`s in this struct is infallible in
-/// practice; encoder error returns an empty buffer rather than panicking,
-/// matching the upstream `unwrap_or_default` convention used by the rest of
-/// the V2 preimage builder. Empty bytes still hash deterministically — but
-/// because the type only contains `String` + `String`, this branch is
-/// unreachable for any well-formed input.
+/// The form is an array of `[key, template]` arrays in the operator's order,
+/// each header in its shortest form. The writer cannot fail.
 #[must_use]
 pub fn canonical_catalog_messagepack(catalog: &[MessageTemplate]) -> Vec<u8> {
-    rmp_serde::to_vec(catalog).unwrap_or_default()
+    let mut buf = Vec::new();
+    super::hash::write_array_len(&mut buf, catalog.len());
+    for entry in catalog {
+        super::hash::write_array_len(&mut buf, 2);
+        super::hash::write_str(&mut buf, &entry.key);
+        super::hash::write_str(&mut buf, &entry.template);
+    }
+    buf
 }
 
 #[cfg(test)]

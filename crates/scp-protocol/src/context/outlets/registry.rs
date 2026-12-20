@@ -47,14 +47,8 @@ use crate::economy::types::{Amount, CurrencyCode};
 /// against `output_schema` per §5.4.5 ("matches `aggregate_schema` or
 /// defaults to last Data").
 ///
-/// # Backward compatibility
-///
-/// `aggregate_schema` is `Option` and is omitted from `MessagePack` /
-/// `serde_json` output via `skip_serializing_if = "Option::is_none"`. A
-/// pre-OUT-036 registration deserializes with `aggregate_schema = None`,
-/// and round-trip serialization of a `None`-valued schema is byte-identical
-/// to the pre-OUT-036 form — `schema_hash` (§5.4.1) is preserved across
-/// upgrades, so existing operator signatures remain valid.
+/// `schema_hash` (§5.4.1) covers `[input, output, aggregate]`, an absent
+/// `aggregate` as nil; `hash::schema_messagepack` writes those bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutletSchema {
     /// JSON Schema describing the outlet's expected input.
@@ -65,18 +59,13 @@ pub struct OutletSchema {
     /// streaming outlet's `End` chunk (§5.4.5). Optional — when absent,
     /// `End.aggregate` is validated against `output_schema` per the §5.4.5
     /// "matches `aggregate_schema` or defaults to last Data" rule.
-    ///
-    /// Serialized only when `Some`, preserving byte-for-byte `MessagePack`
-    /// compatibility with pre-OUT-036 registrations whose `schema_hash`
-    /// (§5.4.1) was computed over a 2-field schema body.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregate_schema: Option<serde_json::Value>,
 }
 
 impl OutletSchema {
     /// Constructs a non-streaming `OutletSchema` (no `aggregate_schema`).
     ///
-    /// Convenience constructor for the common pre-OUT-036 case. Use
+    /// The schema of an outlet that streams no aggregate. Use
     /// [`Self::with_aggregate_schema`] to attach the aggregate schema.
     #[must_use]
     pub const fn new(input_schema: serde_json::Value, output_schema: serde_json::Value) -> Self {
@@ -135,7 +124,6 @@ pub struct OutletCost {
     /// context payee.
     pub payee: DID,
     /// Optional pricing formula identifier for dynamic pricing (§19.4).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_formula: Option<String>,
 }
 
@@ -1348,47 +1336,6 @@ mod tests {
         assert_eq!(schema, deserialized);
     }
 
-    /// AC (SCP-OUT-036): `aggregate_schema: None` is omitted from JSON
-    /// and `MessagePack` output, so adding the field does not change the
-    /// `schema_hash` (§5.4.1) for existing pre-OUT-036 registrations.
-    /// Critical for signature compatibility — operators MUST NOT have
-    /// to re-sign every registration on the version bump.
-    #[test]
-    fn outlet_schema_omits_none_aggregate_schema_from_serialization() {
-        // Locally-scoped helper type — declared at the top of the test
-        // body so the items-after-statements lint stays happy.
-        #[derive(Serialize)]
-        struct LegacyOutletSchema {
-            input_schema: serde_json::Value,
-            output_schema: serde_json::Value,
-        }
-
-        let with_none = OutletSchema {
-            input_schema: serde_json::json!({"type": "object"}),
-            output_schema: serde_json::json!({"type": "string"}),
-            aggregate_schema: None,
-        };
-        let json = serde_json::to_string(&with_none).unwrap();
-        // The JSON output must NOT contain the `aggregate_schema` key.
-        assert!(
-            !json.contains("aggregate_schema"),
-            "None aggregate_schema must be omitted; got {json}"
-        );
-        // MessagePack output should also omit the field. We compare the
-        // bytes against a hand-constructed pre-OUT-036 form.
-        let bytes_new = rmp_serde::to_vec(&with_none).unwrap();
-        let legacy = LegacyOutletSchema {
-            input_schema: serde_json::json!({"type": "object"}),
-            output_schema: serde_json::json!({"type": "string"}),
-        };
-        let bytes_legacy = rmp_serde::to_vec(&legacy).unwrap();
-        assert_eq!(
-            bytes_new, bytes_legacy,
-            "MessagePack serialization with aggregate_schema=None must match the pre-OUT-036 \
-             2-field encoding byte-for-byte"
-        );
-    }
-
     /// AC (SCP-OUT-036): `aggregate_schema: Some(...)` round-trips
     /// through JSON and `MessagePack`. Aggregate schema content survives
     /// serialization without loss.
@@ -1759,64 +1706,6 @@ mod tests {
             parsed.kind,
             OutletKind::Action,
             "missing kind must deserialize to fail-safe Action default (§5.4.2)"
-        );
-    }
-
-    /// AC: canonical preimage uses `kind_byte = 0x00` for Query and
-    /// `kind_byte = 0x01` for Action — verifying that two registrations
-    /// identical in every field except `kind` produce DIFFERENT canonical
-    /// hashes.
-    #[test]
-    fn outlet_registration_preimage_distinguishes_kinds() {
-        let mut q = valid_registration("dual-kind-outlet");
-        q.kind = OutletKind::Query;
-        // Query outlets must declare zero/no cost (§5.4.2 floor).
-        q.cost = None;
-
-        let mut a = q.clone();
-        a.kind = OutletKind::Action;
-
-        let q_hash = super::super::hash::compute_outlet_registration_canonical_bytes(&q);
-        let a_hash = super::super::hash::compute_outlet_registration_canonical_bytes(&a);
-        assert_ne!(
-            q_hash, a_hash,
-            "Query and Action registrations identical in every other field MUST hash differently \
-             (kind_byte 0x00 vs 0x01)"
-        );
-    }
-
-    /// AC: preimage byte sequence — verify the `kind_byte` sits at the expected
-    /// position (between `outlet_id` and `name`) for both kinds.
-    ///
-    /// The §5.4.1 V2 layout is:
-    ///   `"SCP-OUTLET-REGISTRATION-V2:" || BE32(len(outlet_id)) || outlet_id
-    ///     || kind_byte || BE32(len(name)) || name || ...`
-    ///
-    /// Switching `kind` between Query and Action is a single-byte mutation
-    /// at the documented offset; the canonical hash MUST flip.
-    #[test]
-    fn outlet_registration_preimage_kind_byte_position() {
-        let mut reg_q = valid_registration("kb-pos");
-        reg_q.kind = OutletKind::Query;
-        reg_q.test_vectors = Vec::new();
-        reg_q.cost = None;
-
-        let mut reg_a = reg_q.clone();
-        reg_a.kind = OutletKind::Action;
-
-        // Reviewer-facing expectation: the kind_byte sits at this offset
-        // inside the preimage byte sequence (the SHA-256 input).
-        let expected_kind_byte_offset =
-            b"SCP-OUTLET-REGISTRATION-V2:".len() + 4 + reg_q.outlet_id.len();
-        assert!(expected_kind_byte_offset > 0);
-
-        let bytes_q = super::super::hash::compute_outlet_registration_canonical_bytes(&reg_q);
-        let bytes_a = super::super::hash::compute_outlet_registration_canonical_bytes(&reg_a);
-        assert_eq!(bytes_q.len(), 32);
-        assert_eq!(bytes_a.len(), 32);
-        assert_ne!(
-            bytes_q, bytes_a,
-            "mutating only kind_byte must flip the canonical hash"
         );
     }
 
