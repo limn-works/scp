@@ -48,7 +48,8 @@
         "RCTX-029",
         "RCTX-050",
         "RCTX-054",
-        "RCTX-057"
+        "RCTX-057",
+        "RCTX-058"
       ]
     },
     {
@@ -2601,6 +2602,54 @@
         {
           "file": ".docs/specs/07-trust-validation-and-capabilities.md",
           "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-058",
+      "title": "Run the governance check in the running context before it appends",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-lifecycle/src/running/handler.rs",
+        "crates/scp-runtime-lifecycle/src/running/helpers.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "`07-trust-validation-and-capabilities.md` §7.3.1.1 \"Receiver processing\" and \"Commit order\", and `05-contexts.md` §5.16.2 and §5.16.5: before it appends a Commit, a running context runs steps 1 and 2 of §7.3.1.1 against its governance state at the previous position, refuses a Commit that fails either with reason 2 (governance check failed), and applies the appended Commit's leaves to its governance state in the durable step that persists the chain entry. It checks the Commits its own context leaf authors as it checks members' Commits. SCP-335 is the pure check this story wires, RCTX-017 the context leaf and the V2 leaf form, and RCTX-021 the append path; SCP-330 wires the same check into the member client. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "A table test of step 1 rejections shows the running context refuses each submitted Commit with reason 2 and appends nothing, its governance state unchanged.",
+        "Step 2 authorization rejections (capability, role registry, threshold) each make the running context refuse the Commit with reason 2, one test each.",
+        "The running context runs the check on a Commit its own context leaf authors before it appends it, and appends the founding Commit and an executing Commit that pass it (`context_leaf_commit_is_checked_before_append`).",
+        "The check reads no clock and no leaf timestamp.",
+        "A crash between appending a Commit and applying its leaves leaves the old chain entry and governance state or the new ones, never a mix.",
+        "`pipeline_wiring.rs` asserts that the running context's append step calls the SCP-335 check."
+      ],
+      "actionItems": [
+        "Wire the SCP-335 check into the running context's append path.",
+        "Apply the appended leaves in the durable step that persists the entry.",
+        "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
+      ],
+      "blockedBy": [
+        "SCP-328",
+        "SCP-335",
+        "RCTX-017",
+        "RCTX-021"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "##### Commit order"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
         }
       ],
       "details": {}
