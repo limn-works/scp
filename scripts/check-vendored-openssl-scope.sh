@@ -10,8 +10,13 @@
 # library); each installs onto a machine whose OpenSSL its build never saw.
 #
 # Presence: the PRESENCE set is the one entry
-# `scripts/check-shipped-feature-graph.sh --print-wheel-entries` writes, plus the
-# CLIENT_ENTRIES below. `--print-artifacts` must list each PRESENCE entry exactly once,
+# `scripts/check-shipped-feature-graph.sh --print-wheel-entries` writes, plus each
+# configuration `--print-shipping-entries` writes whose package builds a library another
+# program loads (a `cdylib` or `staticlib` target in `cargo metadata --no-deps`): every
+# configuration a shipping `cargo build` or `cargo run` line compiles for a client
+# library. A shipping line that builds a client library without `vendored-openssl`
+# therefore lands in PRESENCE and fails it, whatever ARTIFACTS holds, and the set must not
+# be empty. `--print-artifacts` must list each PRESENCE entry exactly once,
 # and each reaches at least one `openssl-src` under `cargo tree --target all`, keeping
 # build edges because `openssl-src` is a build-dependency of `openssl-sys`. A second
 # `cargo tree --target all -e no-dev,features -i libsqlite3-sys --depth 1` for each entry
@@ -25,8 +30,8 @@
 # NOT_SHIPPED_ROOTS, each under `--workspace`, reach no `openssl-src` under
 # `cargo tree --target all`. That set holds the scp-node and scp-relay binaries, which
 # link the runtime image's libssl3 so that an operator patches OpenSSL by upgrading it,
-# and each bridge under its default and its `server` features, which the `rust` job of
-# `.github/workflows/build-matrix.yml` builds.
+# and each bridge under its default and its `server` features, which no shipping file
+# builds and which ARTIFACTS keeps so that neither feature set comes to reach OpenSSL.
 #
 # Roots: WORKSPACE_ROOTS is the one list of this repository's Cargo workspace roots. Each
 # entry must be a directory `cargo metadata` names as its own workspace root, and every
@@ -67,9 +72,6 @@ cd "$REPO_ROOT"
 VENDOR_CRATE="openssl-src"
 SQLCIPHER_FEATURE="bundled-sqlcipher-vendored-openssl"
 FEATURE_GRAPH_GATE="$REPO_ROOT/scripts/check-shipped-feature-graph.sh"
-# The client artifacts besides the wheel that select a bridge crate's `vendored-openssl`
-# feature, as `--print-artifacts` writes them: the npm addon, and the uniffi libraries.
-CLIENT_ENTRIES=("scp-ffi-napi|--features vendored-openssl" "scp-ffi-uniffi|--features vendored-openssl")
 # Every Cargo workspace root in this repository, as a directory relative to its root.
 WORKSPACE_ROOTS=(. scaffolds/relay scaffolds/rust-client templates/cross-context-bridge templates/personal-relay tools/uniffi-bindgen fuzz)
 # The WORKSPACE_ROOTS entries absence does not resolve. `fuzz` builds libFuzzer harnesses
@@ -130,6 +132,41 @@ wheel_line() {
   [[ "$line" =~ $shape ]] || { echo "the wheel entry is not '<file><TAB><package>|<arguments>': '$line'" >&2; return 1; }
   is_feature_selection "${line#*|}" || return 1
   printf '%s\n' "$line"
+}
+
+# library_packages: the name of each root-workspace package with a `cdylib` or `staticlib`
+# target, one per line, from `cargo metadata --no-deps`. Such a target is a library another
+# program loads, which is what a client artifact ships. A cargo or parser failure, or an
+# empty answer, fails the call.
+library_packages() {
+  local json names
+  json="$(cargo metadata --no-deps --offline --format-version 1)" || { echo "cargo metadata --no-deps failed" >&2; return 1; }
+  names="$(printf '%s' "$json" | python3.12 -P -c 'import json, sys
+for p in json.load(sys.stdin)["packages"]:
+    if any(k in ("cdylib", "staticlib") for t in p["targets"] for k in t["crate_types"]): print(p["name"])')" ||
+    { echo "could not read the cargo metadata answer" >&2; return 1; }
+  [[ -n "$names" ]] || { echo "cargo metadata lists no package with a cdylib or staticlib target" >&2; return 1; }
+  printf '%s\n' "$names"
+}
+
+# client_entries: each `<package>|<feature arguments>` line
+# `--print-shipping-entries` writes whose package library_packages names, after checking
+# that the print mode exited 0 and that each line's arguments are a feature selection.
+# An answer naming no such configuration fails, so an emptied or unread shipping set
+# cannot leave PRESENCE holding the wheel alone.
+client_entries() {
+  local shipping libs entry found=""
+  shipping="$(bash "$FEATURE_GRAPH_GATE" --print-shipping-entries)" ||
+    { echo "$FEATURE_GRAPH_GATE --print-shipping-entries exited non-zero" >&2; return 1; }
+  libs="$(library_packages)" || return 1
+  while IFS= read -r entry; do
+    [[ -z "$entry" ]] && continue
+    printf '%s\n' "$libs" | grep -qxF -- "${entry%%|*}" || continue
+    is_feature_selection "${entry#*|}" || return 1
+    found+="$entry"$'\n'
+  done <<<"$shipping"
+  [[ -n "$found" ]] || { echo "no shipping line builds a package with a cdylib or staticlib target" >&2; return 1; }
+  printf '%s' "$found"
 }
 
 # vendored_occurrences <package>|<feature arguments>: the `openssl-src` count of that
@@ -227,12 +264,13 @@ report() {
 }
 
 run_gate() {
-  local failures=0 resolved=0 line wheel_file wheel_entry entry present n root seen
+  local failures=0 resolved=0 line wheel_file wheel_entry entry present n root seen clients
   local -a args=() presence=()
   line="$(wheel_line)" || { echo "FAIL — no readable wheel entry"; return 1; }
   wheel_file="${line%%$'\t'*}"; wheel_entry="${line#*$'\t'}"
-  presence=("$wheel_entry" "${CLIENT_ENTRIES[@]}")
-  echo "--> the client artifacts (the wheel, $wheel_entry from $wheel_file, and CLIENT_ENTRIES), over every triple"
+  clients="$(client_entries)" || { echo "FAIL — no readable client configuration"; return 1; }
+  while IFS= read -r entry; do presence+=("$entry"); done < <(printf '%s\n%s' "$wheel_entry" "$clients" | sed '/^$/d' | sort -u)
+  echo "--> the client artifacts (the wheel, $wheel_entry from $wheel_file, and each shipping line's client library configuration), over every triple"
   for entry in "${presence[@]}"; do
     n="$(vendored_occurrences "$entry")" || n=""
     report "$entry" "$n" some || failures=$((failures + 1))
@@ -432,14 +470,18 @@ run_fixtures() {
   hit "could not copy the root Cargo.lock for sub/root"; expect "(lock) it names the root Cargo.lock" PASS $?
   mv "$dir/root.lock" "$repo/Cargo.lock"
 
-  # A planted owner gate. $FAKE_WHEEL and $FAKE_ARTIFACTS, when set, replace a print
-  # mode's default answer; $FAKE_WHEEL_RC and $FAKE_ARTIFACTS_RC make that mode exit
-  # non-zero after writing it.
+  # A planted owner gate. $FAKE_WHEEL, $FAKE_ARTIFACTS and $FAKE_SHIPPING, when set,
+  # replace a print mode's default answer; $FAKE_WHEEL_RC, $FAKE_ARTIFACTS_RC and
+  # $FAKE_SHIPPING_RC make that mode exit non-zero after writing it. The client
+  # configurations the fixtures expect are written here, not read from the gate.
+  local clients
+  clients="$(printf '%s\n' 'scp-ffi-napi|--features vendored-openssl' 'scp-ffi-uniffi|--features vendored-openssl')"
   wheel="$(printf 'bindings/python/pyproject.toml\tscp-ffi|--features extension-module,vendored-openssl')"
   wheel_entry="${wheel#*$'\t'}"
   printf '%s\n' '#!/usr/bin/env bash' 'case "$1" in' \
     "  --print-wheel-entries) if [ -n \"\${FAKE_WHEEL+x}\" ]; then printf '%s\n' \"\$FAKE_WHEEL\"; else printf '%s\n' $(printf '%q' "$wheel"); fi; exit \"\${FAKE_WHEEL_RC:-0}\" ;;" \
     "  --print-artifacts) if [ -n \"\${FAKE_ARTIFACTS+x}\" ]; then printf '%s\n' \"\$FAKE_ARTIFACTS\"; else printf '%s\n' 'scp-node|' 'scp-ffi|--no-default-features --features server' $(printf '%q' "$wheel_entry") 'scp-ffi-napi|--features vendored-openssl' 'scp-ffi-uniffi|--features vendored-openssl'; fi; exit \"\${FAKE_ARTIFACTS_RC:-0}\" ;;" \
+    "  --print-shipping-entries) if [ -n \"\${FAKE_SHIPPING+x}\" ]; then printf '%s\n' \"\$FAKE_SHIPPING\"; else printf '%s\n' 'scp-ffi-napi|--features vendored-openssl' 'scp-ffi-uniffi|--features vendored-openssl' 'scp-node|' 'scp-relay|'; fi; exit \"\${FAKE_SHIPPING_RC:-0}\" ;;" \
     'esac' > "$dir/gate.sh"
   FEATURE_GRAPH_GATE="$dir/gate.sh"
 
@@ -495,9 +537,25 @@ run_fixtures() {
   FAKE_VENDORS="vendored-openssl" scenario "(presence) run_gate FAILS when the wheel reaches no $VENDOR_CRATE" FAIL
   printf '%s\n' "$out" | grep -F "FAIL — $wheel_entry reaches 0" >/dev/null; expect "(presence) it names the wheel entry" PASS $?
   FAKE_VENDORS="extension-module,vendored-openssl" scenario "(presence) run_gate FAILS when the client entries reach no $VENDOR_CRATE" FAIL
-  for n in "${CLIENT_ENTRIES[@]}"; do
+  while IFS= read -r n; do
     printf '%s\n' "$out" | grep -F "FAIL — $n reaches 0" >/dev/null; expect "(presence) it names $n" PASS $?
-  done
+  done <<<"$clients"
+  FAKE_SHIPPING="$(printf '%s\n' "$clients" 'scp-ffi-uniffi|' 'scp-node|')" FAKE_ARTIFACTS="$(printf '%s\n' 'scp-node|' "$wheel_entry" "$clients" 'scp-ffi-uniffi|')" \
+    scenario "(presence) run_gate FAILS when a shipping line builds a client library without vendored-openssl" FAIL
+  printf '%s\n' "$out" | grep -F "FAIL — scp-ffi-uniffi| reaches 0" >/dev/null; expect "(presence) it names that configuration" PASS $?
+  FAKE_SHIPPING="$(printf '%s\n' 'scp-ffi-napi|--features vendored-openssl' 'scp-node|')" \
+    scenario "(presence) run_gate takes its client configurations from the shipping lines, so one no shipping line builds is resolved under absence" FAIL
+  printf '%s\n' "$out" | grep -F "FAIL — scp-ffi-uniffi|--features vendored-openssl reaches 1" >/dev/null; expect "(presence) it names the unbuilt uniffi configuration" PASS $?
+  FAKE_SHIPPING_RC=1 scenario "(presence) run_gate FAILS when --print-shipping-entries exits non-zero" FAIL
+  printf '%s\n' "$out" | grep -F -- "--print-shipping-entries exited non-zero" >/dev/null; expect "(presence) it names the failed print mode" PASS $?
+  FAKE_SHIPPING="$(printf '%s\n' 'scp-node|' 'scp-relay|')" scenario "(presence) run_gate FAILS when no shipping line builds a client library" FAIL
+  printf '%s\n' "$out" | grep -F "no shipping line builds a package with a cdylib or staticlib target" >/dev/null; expect "(presence) it names the missing client library" PASS $?
+  FAKE_SHIPPING="$(printf '%s\n' "$clients" 'scp-ffi-napi|--prune openssl-src')" scenario "(presence) run_gate FAILS when a client configuration carries a resolver flag" FAIL
+  printf '%s\n' "$out" | grep -F "a shipped configuration names a cargo argument this gate does not build: '--prune'" >/dev/null
+  expect "(presence) it names the resolver flag" PASS $?
+  out="$(library_packages)"
+  hit scp-ffi-napi && hit scp-ffi-uniffi && hit scp-ffi; expect "(presence) library_packages names the three bridge packages" PASS $?
+  printf '%s\n' "$out" | grep -xE 'scp-(node|relay)' >/dev/null; expect "(presence) library_packages names neither server binary" FAIL $?
   FAKE_ARTIFACTS="$(printf '%s\n' 'scp-node|' "$wheel_entry" 'scp-ffi-napi|--features vendored-openssl')" \
     scenario "(presence) run_gate FAILS when --print-artifacts omits a client entry" FAIL
   printf '%s\n' "$out" | grep -F "lists scp-ffi-uniffi|--features vendored-openssl 0 time(s)" >/dev/null; expect "(presence) it names the missing client entry" PASS $?
@@ -521,7 +579,6 @@ run_fixtures() {
   FAKE_ARTIFACTS="" scenario "(absence) run_gate FAILS when --print-artifacts lists nothing" FAIL
   printf '%s\n' "$out" | grep -F "lists $wheel_entry 0 time(s)" >/dev/null; expect "(absence) it names the missing wheel entry" PASS $?
   printf '%s\n' "$out" | grep -F "lists no shipped configuration besides the client artifacts" >/dev/null; expect "(absence) it names the empty list" PASS $?
-  clients="$(printf '%s\n' "${CLIENT_ENTRIES[@]}")"
   FAKE_ARTIFACTS="$(printf '%s\n' 'scp-node|' "$clients")" scenario "(absence) run_gate FAILS when --print-artifacts omits the wheel entry" FAIL
   FAKE_ARTIFACTS="$(printf '%s\n' "$wheel_entry" 'scp-node|' "$wheel_entry" "$clients")" scenario "(absence) run_gate FAILS when --print-artifacts lists the wheel entry twice" FAIL
   FAKE_ARTIFACTS="$(printf '%s\n' "$wheel_entry" "$clients")" scenario "(absence) run_gate FAILS when --print-artifacts lists only the client entries" FAIL

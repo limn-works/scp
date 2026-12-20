@@ -1615,8 +1615,11 @@ assert_permitted_print_modes_emit_the_lists() {
 #   CRITERION: `--print-artifacts` writes the ARTIFACTS array as bash holds it
 #   when main runs, one entry per line and nothing else, and
 #   `--print-wheel-entries` writes the entry `maturin_artifact_entry` derives for
-#   each MATURIN_PROJECT_FILES file, beside that file's path. Each mode exits
-#   non-zero, writing no line, when its array is empty.
+#   each MATURIN_PROJECT_FILES file, beside that file's path, and
+#   `--print-shipping-entries` writes the set shipping_build_entries derives
+#   from SHIPPING_FILES. Each mode exits non-zero, writing no line, when its
+#   array is empty, and `--print-shipping-entries` also when a shipping file is
+#   missing or no shipping line builds a package.
 #
 #   Bash expands every spelling of an assignment before either mode writes a
 #   line, so a copy of this file carrying an appended `ARTIFACTS+=(` writes the
@@ -1644,6 +1647,30 @@ assert_print_modes_emit_what_this_gate_holds() {
   expect "(print-modes) --print-wheel-entries exits 0" "PASS" "$rc"
   same_string "$printed" "$expected"; rc=$?
   expect "(print-modes) its output names each maturin project file and the entry maturin_artifact_entry derives from it" "PASS" "$rc"
+
+  expected="$(shipping_build_entries "$(join_continued_lines "$(cat "${SHIPPING_FILES[@]}")")" \
+    "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
+  printed="$(bash "$self" --print-shipping-entries)"; rc=$?
+  expect "(print-modes) --print-shipping-entries exits 0" "PASS" "$rc"
+  same_string "$printed" "$expected"; rc=$?
+  expect "(print-modes) its output is the set shipping_build_entries derives from SHIPPING_FILES" "PASS" "$rc"
+  printf '%s\n' "$printed" | grep -xF 'scp-ffi-uniffi|--features vendored-openssl' >/dev/null; rc=$?
+  expect "(print-modes) that set holds the uniffi client configuration the shipping files build" "PASS" "$rc"
+  local entries_lines
+  entries_lines="$(printf '%s\n' \
+    'run: cargo build -p scp-ffi-napi --release --target x86_64-pc-windows-msvc --features vendored-openssl' \
+    'RUN cargo build --release --offline -p scp-relay' \
+    '  cargo run --release -p scp-ffi-uniffi --features vendored-openssl --bin uniffi-bindgen -- generate' \
+    'run: cargo build --release -p scp-ffi-uniffi' \
+    'run: cargo publish -p scp-core --allow-dirty' \
+    'RUN cargo chef cook --release --offline --recipe-path recipe.json -p scp-node' \
+    'run: cargo build --release --target x86_64-pc-windows-msvc' \
+    'run: cargo build -p scp-ffi --features scp-ffi/testing' \
+    'echo cargo build -p scp-ffi-napi' \
+    'run: cargo build -p scp-ffi-uniffi --features testing')"
+  same_string "$(shipping_build_entries "$entries_lines" "" 'run: cargo build -p scp-ffi-uniffi --features testing')" \
+    "$(printf '%s\n' 'scp-ffi-napi|--features vendored-openssl' 'scp-ffi-uniffi|' 'scp-ffi-uniffi|--features vendored-openssl' 'scp-ffi|--features scp-ffi/testing' 'scp-relay|')"; rc=$?
+  expect "(print-modes) shipping_build_entries keeps each build and run line naming a package, featureless included, and drops publish, chef, package-less, non-cargo and declared lines" "PASS" "$rc"
 
   # Each plant deletes the `main "$@"` line, adds an assignment, and writes that
   # line back, so the added assignment runs before main reads the array. A copy
@@ -1692,6 +1719,20 @@ assert_print_modes_emit_what_this_gate_holds() {
   same_string "$(cat "$print_err")" "--print-wheel-entries: MATURIN_PROJECT_FILES is empty"; rc=$?
   expect "(print-modes) that copy states MATURIN_PROJECT_FILES is empty" "PASS" "$rc"
 
+  sed '$d' "$self" > "$copy"
+  printf '%s\n' 'SHIPPING_FILES=("nowhere/Dockerfile")' 'main "$@"' >> "$copy"
+  printed="$(bash "$copy" --print-shipping-entries 2>"$print_err")"; rc=$?
+  expect "(print-modes) a copy naming a shipping file that does not exist FAILS --print-shipping-entries" "FAIL" "$rc"
+  same_string "$printed" ""; rc=$?
+  expect "(print-modes) that copy writes no line" "PASS" "$rc"
+
+  printf 'FROM scratch\n' > "$plant_dir/Empty"
+  sed '$d' "$self" > "$copy"
+  printf '%s\n' "SHIPPING_FILES=(\"$plant_dir/Empty\")" 'main "$@"' >> "$copy"
+  printed="$(bash "$copy" --print-shipping-entries 2>"$print_err")"; rc=$?
+  expect "(print-modes) a copy whose shipping files build no package FAILS --print-shipping-entries" "FAIL" "$rc"
+  same_string "$(cat "$print_err")" "--print-shipping-entries: no shipping line builds a package"; rc=$?
+  expect "(print-modes) that copy states no shipping line builds a package" "PASS" "$rc"
 
   sed '$d' "$self" > "$copy"
   printf '%s\n' "MATURIN_PROJECT_FILES=(\"$REPO_ROOT/${MATURIN_PROJECT_FILES[0]}\")" 'main "$@"' >> "$copy"
@@ -2146,6 +2187,33 @@ shipping_lines_outside_grammar() {
     done <<<"$(printf '%s\n' "$judged" | sed -E '/^$/d' | sort -u)"
     normalize_shipping_lines "$(cargo_matrix_target_lines_outside_grammar "$1")"
   } | sed -E '/^$/d' | sort -u
+}
+
+# shipping_build_entries <joined-lines> <declared-flag-lines> <declared-package-lines>
+#   Pure. Emit, sorted unique, the `<package>|<feature-args>` string
+#   cargo_line_artifact_entry derives for each cargo line (is_cargo_line) of
+#   <joined-lines> that neither declaration list carries, whose cargo subcommand
+#   is `build` or `run`, and that names a package: the configuration each such
+#   line compiles. A line the grammar rejects emits nothing here, because half 2
+#   of assert_shipping_invocations_are_gated already fails it.
+#   `scripts/check-vendored-openssl-scope.sh` reads this set through
+#   `--print-shipping-entries` and takes its client configurations from it.
+shipping_build_entries() {
+  local line entry tok sub
+  local -a toks
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    is_cargo_line "$line" || continue
+    entry="$(cargo_line_artifact_entry "$line")" || continue
+    [[ "${entry%%|*}" == "" ]] && continue
+    read -r -a toks <<<"$line"; sub=""
+    for tok in "${!toks[@]}"; do
+      [[ "${toks[tok]}" == cargo ]] && { sub="${toks[tok + 1]:-}"; break; }
+    done
+    [[ "$sub" == build || "$sub" == run ]] && printf '%s\n' "$entry"
+  done <<<"$(normalize_shipping_lines "$(printf '%s\n' "$1" | grep -i cargo || true)" \
+      | comm -23 - <(normalize_shipping_lines "$2") \
+      | comm -23 - <(normalize_shipping_lines "$3"))" | sort -u
 }
 
 # ---------------------------------------------------------------------------
@@ -3513,10 +3581,12 @@ ROWS
 
 # ---------------------------------------------------------------------------
 main() {
-  # The two print modes write this gate's own declarations and exit without
+  # The print modes write this gate's own declarations and exit without
   # running a check: `--print-artifacts` writes the ARTIFACTS array as bash holds
-  # it, and `--print-wheel-entries` writes the configuration each
-  # MATURIN_PROJECT_FILES file makes maturin build, beside the file it read. A
+  # it, `--print-wheel-entries` writes the configuration each
+  # MATURIN_PROJECT_FILES file makes maturin build, beside the file it read, and
+  # `--print-shipping-entries` writes the configuration each shipping `cargo
+  # build` or `cargo run` line compiles (shipping_build_entries). A
   # caller compares the whole output against the entries it expects, so neither
   # mode writes a fixture line. An empty array, or a project file the reader
   # cannot read, exits non-zero. `assert_print_modes_emit_what_this_gate_holds`
@@ -3528,6 +3598,17 @@ main() {
         exit 1
       fi
       printf '%s\n' "${ARTIFACTS[@]}"
+      exit 0
+      ;;
+    --print-shipping-entries)
+      local file entries
+      for file in "${SHIPPING_FILES[@]}"; do
+        [[ -f "$file" ]] || { echo "--print-shipping-entries: shipping file '$file' does not exist" >&2; exit 1; }
+      done
+      entries="$(shipping_build_entries "$(join_continued_lines "$(cat "${SHIPPING_FILES[@]}")")" \
+        "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
+      [[ -n "$entries" ]] || { echo "--print-shipping-entries: no shipping line builds a package" >&2; exit 1; }
+      printf '%s\n' "$entries"
       exit 0
       ;;
     --print-permitted-features | --print-permitted-crates)
