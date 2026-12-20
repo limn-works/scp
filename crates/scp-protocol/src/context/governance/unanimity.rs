@@ -606,6 +606,10 @@ impl GovernanceEngine for UnanimityEngine {
         super::invalidate_in(&mut self.proposals, proposal_id, reason)
     }
 
+    fn discard_votes_of_departed_member(&mut self, voter: &DID) {
+        super::discard_member_votes_in(&mut self.proposals, voter);
+    }
+
     fn checkpoint_cosignature_requirements(&self, _quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
         // Unanimity: all voters must cosign for full attestation (ADR-031 §9)
         (self.voters.clone(), self.voters.len())

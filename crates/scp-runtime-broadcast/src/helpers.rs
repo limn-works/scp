@@ -212,13 +212,12 @@ pub async fn unsubscribe_broadcast(
     // the unsubscribe is not an MLS-gated authorization boundary — so a
     // coalesce-window rollback at most re-lists a public-content subscriber for
     // the window, with no membership-secrecy consequence. The restricted
-    // `MembershipClassCMut::remove_subscriber` (scoped by name + contract to the
-    // broadcast roster) expresses exactly this best-effort removal; the general
-    // `remove_member` (a fail-closed downward-auth Class-S op) is deliberately
-    // NOT exposed on the view. Behaviour is unchanged (best-effort, coalesced).
-    cell.class_c_view()
-        .membership_class_c_mut()
-        .remove_subscriber(subscriber_did);
+    // `ClassCMut::remove_subscriber` (scoped by name + contract to the
+    // broadcast roster) expresses exactly this best-effort removal, and drops
+    // the subscriber's votes from every proposal that has not executed, as a
+    // member's departure does; the general `remove_member` (a fail-closed
+    // downward-auth Class-S op) is deliberately NOT exposed on the view.
+    cell.class_c_view().remove_subscriber(subscriber_did);
     emit_event(
         cell.class_c_view().receive_buffer_mut(),
         ContextEvent::MemberLeft {

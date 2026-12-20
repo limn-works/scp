@@ -2332,9 +2332,9 @@ async fn clear_committed_reservation_idempotent_removes_then_noops() {
 // remove_subscriber (foundation #4 — broadcast-roster best-effort removal)
 // ------------------------------------------------------------------
 
-/// `MembershipClassCMut::remove_subscriber` removes a broadcast subscriber
-/// from the roster (returns `true` when present, `false` when absent), via
-/// the restricted Class-C membership view.
+/// `ClassCMut::remove_subscriber` removes a broadcast subscriber from the
+/// roster (returns `true` when present, `false` when absent) through the
+/// best-effort Class-C view.
 #[tokio::test]
 async fn remove_subscriber_removes_from_roster() {
     let deps = build_deps(Box::new(OkPersistence)).await;
@@ -2352,16 +2352,16 @@ async fn remove_subscriber_removes_from_roster() {
         );
         // Remove the broadcast subscriber through the scoped removal.
         assert!(
-            m.remove_subscriber(&sub_for_f),
+            view.remove_subscriber(&sub_for_f),
             "remove_subscriber returns true for a present subscriber"
         );
         assert!(
-            !m.contains(sub_for_f.0.as_str()),
+            !view.membership_class_c_mut().contains(sub_for_f.0.as_str()),
             "subscriber gone after remove_subscriber"
         );
         // A second removal of the now-absent subscriber returns false.
         assert!(
-            !m.remove_subscriber(&sub_for_f),
+            !view.remove_subscriber(&sub_for_f),
             "remove_subscriber returns false for an absent subscriber"
         );
     })

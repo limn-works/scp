@@ -1142,14 +1142,16 @@ async fn handle_process_pending_commits_actor(
     Outcome::ok_mutated(())
 }
 
-/// Executes each proposal that `events` resolves to `Approved`: the conflict
-/// detection of [`crate::helpers::clear_approved_proposal`], then
+/// Executes, once, each proposal that `events` resolves to `Approved`: the
+/// conflict detection of [`crate::helpers::clear_approved_proposal`], then
 /// [`crate::helpers::execute_governance_action`], the two steps the vote path
-/// runs, with the tracked proposer as executor and as the actor of any
-/// conflict leaf (ADR-031 §8).
+/// runs. The executor, and the actor of any conflict leaf, is the proposal's
+/// proposer, the executor a direct execute with no executor uses, because a
+/// tick has no voter whose approval completed the set.
 ///
-/// The tick has no caller to answer, so an execute error is logged with the
-/// proposal id; the proposal stays `Approved` and a direct execute can run it.
+/// The tick has no caller to answer. A proposal that a governance freeze or a
+/// lost conflict holds back, or whose execute fails, stays `Approved` until a
+/// direct execute, and the tick logs the proposal id and the reason.
 async fn execute_proposals_the_tick_approved(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
@@ -1185,7 +1187,17 @@ async fn execute_proposals_the_tick_approved(
         ))
         .await
         {
-            Ok(true) => Box::pin(crate::helpers::execute_governance_action(
+            Ok(Some(hold)) => {
+                tracing::info!(
+                    context_id,
+                    proposal_id = %hex::encode(proposal_id),
+                    reason = %hold,
+                    "a proposal the governance tick approved is held back; it stays \
+                     Approved for a direct execute"
+                );
+                continue;
+            }
+            Ok(None) => Box::pin(crate::helpers::execute_governance_action(
                 cell,
                 deps,
                 context_id,
@@ -1198,7 +1210,6 @@ async fn execute_proposals_the_tick_approved(
             ))
             .await
             .map(drop),
-            Ok(false) => Ok(()),
             Err(error) => Err(error),
         };
         if let Err(error) = executed {

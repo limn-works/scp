@@ -2638,6 +2638,10 @@ mod tests {
             self.inner.discard_votes_of_departed_signer(voter);
         }
 
+        fn discard_votes_of_departed_member(&mut self, voter: &DID) {
+            self.inner.discard_votes_of_departed_member(voter);
+        }
+
         fn eligible_voters(
             &self,
             context: &scp_protocol::context::governance::GovernanceContext,
@@ -4202,6 +4206,219 @@ mod tests {
             .expect("the creator proposes the extension");
         assert!(executed.is_none(), "one approval of two executes nothing");
         proposal
+    }
+
+    /// Sets a governance freeze, which holds every approved proposal back
+    /// from execution (ADR-031 §7), or lifts it with `None`.
+    fn set_freeze(cell: &mut ClassSCell, freeze: Option<([u8; 32], [u8; 32], u64)>) {
+        *cell.class_c_view().governance_class_c_mut().freeze_mut() = freeze;
+    }
+
+    /// The creator proposes an `ExtendTtl` and, under a freeze, the second
+    /// member completes its approval set: the proposal is `Approved`, has not
+    /// executed, and holds both approvals. The freeze is lifted on return.
+    async fn approved_unexecuted_extension(
+        cell: &mut ClassSCell,
+        fixture: &MerkleFixture,
+        ctx_hex: &str,
+    ) -> scp_protocol::context::governance::ProposalId {
+        let id = propose_extension(cell, &fixture.deps, ctx_hex, EXTENSION_SECS)
+            .await
+            .proposal_id;
+        set_freeze(cell, Some(([0xF1; 32], [0xF2; 32], u64::MAX)));
+        assert_eq!(
+            second_member_approves(cell, &fixture.deps, ctx_hex, &id)
+                .await
+                .ok(),
+            Some(ProposalStatus::Approved)
+        );
+        set_freeze(cell, None);
+        assert!(fixture.ttl_extended().is_empty(), "the freeze held it back");
+        assert_eq!(approvers(cell, &id).len(), 2);
+        id
+    }
+
+    /// The DIDs whose approvals `proposal_id` holds.
+    fn approvers(
+        cell: &ClassSCell,
+        proposal_id: &scp_protocol::context::governance::ProposalId,
+    ) -> Vec<String> {
+        cell.governance()
+            .engine
+            .get_proposal(proposal_id)
+            .map(|p| p.approvals.iter().map(|v| v.voter_did.0.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// A governance freeze holds back an extension its last vote approves
+    /// (ADR-031 §7): the vote leaves it `Approved` with no leaf and the
+    /// deadline unmoved, and once the freeze lifts a direct execute extends
+    /// the deadline.
+    #[tokio::test]
+    async fn a_freeze_holds_back_an_extension_its_last_vote_approves() {
+        let (state, ctx_hex) = two_member_governed_state();
+        let fixture = merkle_fixture(&ctx_hex).await;
+        let deadline_before = state.ttl().timer.deadline_unix_secs;
+        let mut cell = ClassSCell::new_for_test(state);
+        let id = approved_unexecuted_extension(&mut cell, &fixture, &ctx_hex).await;
+        assert_eq!(cell.ttl().timer.deadline_unix_secs, deadline_before);
+
+        scp_runtime_governance::testing_access::execute_governance_action(
+            &mut cell,
+            &fixture.deps,
+            &ctx_hex,
+            &id,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the direct execute runs it");
+        assert_eq!(fixture.ttl_extended().len(), 1);
+        assert_eq!(
+            cell.ttl().timer.deadline_unix_secs,
+            deadline_before.map(|d| d + EXTENSION_SECS)
+        );
+    }
+
+    /// A governance freeze holds back an extension the tick approves: the
+    /// second member leaves the roster while the creator's approval stands,
+    /// and the tick that resolves the proposal `Approved` under a freeze
+    /// executes nothing, so it stays `Approved` with no leaf until a direct
+    /// execute after the freeze lifts.
+    #[tokio::test]
+    async fn a_freeze_holds_back_an_extension_the_tick_approves() {
+        use scp_protocol::context::governance::GovernanceEngine as _;
+        use scp_runtime_governance::testing_access::evaluate_governance_timeouts;
+        let (state, ctx_hex) = two_member_governed_state();
+        let fixture = merkle_fixture(&ctx_hex).await;
+        let deadline_before = state.ttl().timer.deadline_unix_secs;
+        let mut cell = ClassSCell::new_for_test(state);
+        let id = propose_extension(&mut cell, &fixture.deps, &ctx_hex, EXTENSION_SECS)
+            .await
+            .proposal_id;
+        // A first tick records both members.
+        let _ = evaluate_governance_timeouts(&mut cell, &fixture.deps).await;
+        assert!(
+            cell.class_c_view()
+                .remove_subscriber(&DID(SECOND_MEMBER_DID.to_owned()))
+        );
+        let now = fixture.deps.clock.now_secs();
+        set_freeze(&mut cell, Some(([0xF1; 32], [0xF2; 32], now)));
+
+        let _ = evaluate_governance_timeouts(&mut cell, &fixture.deps).await;
+        assert_eq!(
+            cell.governance()
+                .engine
+                .get_proposal(&id)
+                .map(|p| p.status.clone()),
+            Some(ProposalStatus::Approved),
+            "the tick approved it"
+        );
+        assert!(fixture.ttl_extended().is_empty(), "the freeze held it back");
+        assert_eq!(cell.ttl().timer.deadline_unix_secs, deadline_before);
+
+        set_freeze(&mut cell, None);
+        scp_runtime_governance::testing_access::execute_governance_action(
+            &mut cell,
+            &fixture.deps,
+            &ctx_hex,
+            &id,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the direct execute runs it");
+        assert_eq!(fixture.ttl_extended().len(), 1);
+    }
+
+    /// A member whose epoch is reset loses its approval of an `Approved`
+    /// extension that has not executed (ADR-031 §5): the tick that drains
+    /// the reset drops it, and the execute then refuses because one of the
+    /// two members has not approved.
+    #[tokio::test]
+    async fn an_epoch_reset_drops_an_approval_from_an_approved_unexecuted_extension() {
+        let (state, ctx_hex) = two_member_governed_state();
+        let fixture = merkle_fixture(&ctx_hex).await;
+        let deadline_before = state.ttl().timer.deadline_unix_secs;
+        let mut cell = ClassSCell::new_for_test(state);
+        let id = approved_unexecuted_extension(&mut cell, &fixture, &ctx_hex).await;
+
+        // The queue `execute_reset_member` fills once the reset Commit lands.
+        cell.class_c_view()
+            .governance_class_c_mut()
+            .pending_epoch_resets_mut()
+            .push(DID(SECOND_MEMBER_DID.to_owned()));
+        let _ = scp_runtime_governance::testing_access::evaluate_governance_timeouts(
+            &mut cell,
+            &fixture.deps,
+        )
+        .await;
+
+        assert_eq!(approvers(&cell, &id), vec![CREATOR_DID.to_owned()]);
+        let refused = scp_runtime_governance::testing_access::execute_governance_action(
+            &mut cell,
+            &fixture.deps,
+            &ctx_hex,
+            &id,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("1 of 2 members")),
+            "{refused:?}"
+        );
+        assert!(fixture.ttl_extended().is_empty(), "nothing extended");
+        assert_eq!(cell.ttl().timer.deadline_unix_secs, deadline_before);
+    }
+
+    /// A broadcast unsubscribe drops the subscriber's approval from an
+    /// `Approved` extension that has not executed, as a member's departure
+    /// does: the second member subscribes, approves, unsubscribes and
+    /// subscribes again, and the execute refuses because its earlier approval
+    /// no longer counts.
+    #[tokio::test]
+    async fn an_unsubscribe_drops_an_approval_from_an_approved_unexecuted_extension() {
+        let (state, ctx_hex) = two_member_governed_state();
+        let fixture = merkle_fixture(&ctx_hex).await;
+        let mut cell = ClassSCell::new_for_test(state);
+        dispatch_subscribe(&mut cell, &fixture.deps, &ctx_hex, None)
+            .await
+            .expect("the second member subscribes");
+        let id = approved_unexecuted_extension(&mut cell, &fixture, &ctx_hex).await;
+
+        crate::helpers::unsubscribe_broadcast(
+            &mut cell,
+            &fixture.deps,
+            &ctx_hex,
+            &DID(SECOND_MEMBER_DID.to_owned()),
+            false,
+        )
+        .await
+        .expect("unsubscribe");
+        assert_eq!(approvers(&cell, &id), vec![CREATOR_DID.to_owned()]);
+
+        dispatch_subscribe(&mut cell, &fixture.deps, &ctx_hex, None)
+            .await
+            .expect("the second member subscribes again");
+        let refused = scp_runtime_governance::testing_access::execute_governance_action(
+            &mut cell,
+            &fixture.deps,
+            &ctx_hex,
+            &id,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("1 of 2 members")),
+            "{refused:?}"
+        );
+        assert!(fixture.ttl_extended().is_empty(), "nothing extended");
     }
 
     /// The second member approves `proposal_id` through the production vote

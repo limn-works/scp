@@ -742,6 +742,10 @@ impl GovernanceEngine for MajorityVoteEngine {
         super::invalidate_in(&mut self.proposals, proposal_id, reason)
     }
 
+    fn discard_votes_of_departed_member(&mut self, voter: &DID) {
+        super::discard_member_votes_in(&mut self.proposals, voter);
+    }
+
     fn checkpoint_cosignature_requirements(&self, _quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
         // Majority: require >50% cosignatures from eligible voters (ADR-031 §9)
         let majority_count = (self.eligible_voter_dids.len() / 2) + 1;

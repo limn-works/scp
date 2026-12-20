@@ -154,6 +154,13 @@ pub fn process_pending_proposals(
     epoch_reset_members: &[DID],
 ) -> TimeoutProcessingResult {
     let mut result = TimeoutProcessingResult::default();
+    // A departed or epoch-reset member's votes leave every proposal that has
+    // not executed, `Approved` as well as `Pending` (ADR-031 §5), through the
+    // one method the departure path uses; the loop below then resolves the
+    // pending ones against what is left.
+    for did in departed_members.iter().chain(epoch_reset_members) {
+        engine.discard_votes_of_departed_member(did);
+    }
     let pending_ids = engine.pending_proposal_ids();
 
     for proposal_id in &pending_ids {
@@ -188,8 +195,8 @@ pub fn process_pending_proposals(
 
         // 3. Handle epoch reset — invalidate votes from reset members (ADR-031 §5).
         for reset_member in epoch_reset_members {
-            // Epoch reset invalidates votes but not the proposal itself.
-            // Remove the vote (treated as departure from voting perspective).
+            // Epoch reset invalidates votes but not the proposal itself; the
+            // votes left above, and this recalculates the pending proposal.
             if let Ok((_status_change, events)) =
                 engine.remove_departed_voter(proposal_id, reset_member, context)
             {

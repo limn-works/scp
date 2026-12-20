@@ -1245,7 +1245,7 @@ pub async fn join_context(
                 // The role-state admission and the membership-list add rode
                 // the add, so they go with it.
                 s.role_state.remove_member(member_did.as_ref());
-                s.membership.remove_member(member_did.as_ref());
+                s.remove_from_membership(&member_did);
                 // §9.10.4.1: the add did not commit, so neither does its
                 // membership trigger.
                 s.class_s_mut().pseudonym_rotation = rotation_before_add;

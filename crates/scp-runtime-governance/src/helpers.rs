@@ -4757,6 +4757,7 @@ pub async fn vote_on_proposal_inner(
             voter_did,
         ))
         .await?
+        .is_none()
     {
         // Quorum-approval path: the executor is THIS voter — the member whose
         // approval crossed quorum and therefore committed the action (ADR-031
@@ -4783,10 +4784,32 @@ pub async fn vote_on_proposal_inner(
     Ok((status, events))
 }
 
+/// Why [`clear_approved_proposal`] holds an `Approved` proposal back from
+/// execution. The proposal stays `Approved` in the engine in every case, so
+/// a direct execute can run it later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalHold {
+    /// The conflict detection of ADR-031 §7 made the proposal the loser.
+    LostConflict,
+    /// A governance freeze (ADR-031 §7) holds every execution back.
+    Freeze,
+    /// The engine no longer holds the proposal.
+    Untracked,
+}
+
+impl std::fmt::Display for ApprovalHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::LostConflict => "it lost a governance conflict",
+            Self::Freeze => "a governance freeze holds it back",
+            Self::Untracked => "the engine no longer holds it",
+        })
+    }
+}
+
 /// Runs conflict detection on the `Approved` proposal `proposal_id`, appends
-/// its conflict leaves, and returns whether the proposal may execute: `false`
-/// when a governance freeze holds it back, when the conflict detection made it
-/// the loser, or when the engine no longer holds it.
+/// its conflict leaves, and returns `None` when the proposal may execute, or
+/// the [`ApprovalHold`] that holds it back.
 ///
 /// Every path that leaves a proposal `Approved` runs this step and then
 /// `execute_governance_action` when it returns `true`: a vote that completes
@@ -4803,9 +4826,9 @@ pub async fn clear_approved_proposal(
     context_id: &str,
     proposal_id: &ProposalId,
     actor_did: &DID,
-) -> Result<bool, ContextError> {
+) -> Result<Option<ApprovalHold>, ContextError> {
     let Some(proposal) = cell.governance().engine.get_proposal(proposal_id).cloned() else {
-        return Ok(false);
+        return Ok(Some(ApprovalHold::Untracked));
     };
     let conflict_events = detect_and_handle_conflicts(cell, deps, &proposal);
 
@@ -4839,12 +4862,18 @@ pub async fn clear_approved_proposal(
         *cell.class_c_view().checkpoint_events_since_mut() += conflict_event_count;
     }
 
-    let invalidated_by_conflict = conflict_events.iter().any(|e| {
+    if conflict_events.iter().any(|e| {
         matches!(e, GovernanceEvent::ConflictResolved { loser_id, .. } if *loser_id == *proposal_id)
-    });
+    }) {
+        return Ok(Some(ApprovalHold::LostConflict));
+    }
     // A freeze, standing or set by the conflict detection above, holds the
     // execution back.
-    Ok(cell.governance().freeze.is_none() && !invalidated_by_conflict)
+    Ok(cell
+        .governance()
+        .freeze
+        .is_some()
+        .then_some(ApprovalHold::Freeze))
 }
 
 // The unchecked actor-shape twin of `vote_on_proposal` is not provided
@@ -8444,7 +8473,8 @@ mod commit_broadcast_retry_tests {
         }
 
         /// An active context whose four members A-D are governed by `engine`,
-        /// with A the creator (the only role-state member, as `admin`).
+        /// with A the creator (as `admin`); under `Majority`, B and C also
+        /// hold `GovernanceVote`.
         fn cell_with(
             governance: GovernanceModel,
             engine: Box<dyn GovernanceEngine>,
@@ -8463,6 +8493,23 @@ mod commit_broadcast_retry_tests {
                 ContextRoleState::from_genesis(ctx_hex(), A, &params, clock).expect("role state");
             for member in [B, C, D] {
                 state.role_state.insert_member_for_test(member);
+            }
+            // Under `Majority`, B and C hold `GovernanceVote`, so the
+            // execute-time floor of spec 07 §7.3.1.1 counts A, B and C and
+            // needs two; D is an engine voter without it, so two approvals of
+            // the engine's four reach no early majority and the deadline
+            // decides.
+            if matches!(params.governance, GovernanceModel::Majority { .. }) {
+                for member in [B, C] {
+                    state
+                        .role_state
+                        .assign_fixture_capabilities(
+                            member,
+                            &[scp_protocol::context::roles::Capability::GovernanceVote],
+                            clock,
+                        )
+                        .expect("grant governance:vote");
+                }
             }
             if let GovernanceModel::Threshold { threshold, .. } = &params.governance {
                 state.governance_mut().class_s.threshold_value = *threshold;
@@ -8674,21 +8721,23 @@ mod commit_broadcast_retry_tests {
             let (deps, clock, persists) = deps_and_clock().await;
             let mut cell = majority_cell(&clock);
             let pid = propose(&mut cell, &deps, A, &local(A)).await;
-            let (status, _) = vote(&mut cell, &deps, &pid, B, &local(B))
-                .await
-                .expect("B approves");
-            assert_eq!(
-                status,
-                ProposalStatus::Pending,
-                "one approval of four voters is not an absolute majority"
-            );
+            for voter in [B, C] {
+                let (status, _) = vote(&mut cell, &deps, &pid, voter, &local(voter))
+                    .await
+                    .expect("an approval");
+                assert_eq!(
+                    status,
+                    ProposalStatus::Pending,
+                    "two approvals of four voters is not an absolute majority"
+                );
+            }
 
             clock.advance(WINDOW + 1);
             let persists_before = persists.load(Ordering::SeqCst);
-            let (c_signer, c_signs) = probe(C, &clock, 0);
-            let (status, events) = vote(&mut cell, &deps, &pid, C, &c_signer)
+            let (a_signer, a_signs) = probe(A, &clock, 0);
+            let (status, events) = vote(&mut cell, &deps, &pid, A, &a_signer)
                 .await
-                .expect("C's vote past the deadline resolves the proposal");
+                .expect("A's vote past the deadline resolves the proposal");
 
             assert_eq!(status, ProposalStatus::Approved);
             assert!(
@@ -8701,7 +8750,7 @@ mod commit_broadcast_retry_tests {
                 )),
                 "expected ProposalResolved(Approved): {events:?}"
             );
-            assert_eq!(c_signs.load(Ordering::SeqCst), 0, "nothing is signed");
+            assert_eq!(a_signs.load(Ordering::SeqCst), 0, "nothing is signed");
             assert_eq!(
                 cell.membership.get(&did(A)).map(|m| m.role_name.as_str()),
                 Some("observer"),
@@ -8846,10 +8895,12 @@ mod commit_broadcast_retry_tests {
             let (deps, clock, _) = deps_and_clock().await;
             let mut cell = majority_cell(&clock);
             let pid = propose_migration(&mut cell, &deps).await;
-            let (status, _) = vote(&mut cell, &deps, &pid, B, &local(B))
-                .await
-                .expect("B approves");
-            assert_eq!(status, ProposalStatus::Pending);
+            for voter in [B, C] {
+                let (status, _) = vote(&mut cell, &deps, &pid, voter, &local(voter))
+                    .await
+                    .expect("an approval");
+                assert_eq!(status, ProposalStatus::Pending);
+            }
             clock.advance(WINDOW + 1);
 
             let held = deps
@@ -8858,7 +8909,7 @@ mod commit_broadcast_retry_tests {
                 .expect("the bootstrap lock is free");
             let busy = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                vote(&mut cell, &deps, &pid, C, &local(C)),
+                vote(&mut cell, &deps, &pid, A, &local(A)),
             )
             .await
             .expect("the vote turn must not wait for the bootstrap lock");
@@ -8875,7 +8926,7 @@ mod commit_broadcast_retry_tests {
             assert!(cell.migration_state.is_none());
             drop(held);
 
-            let retried = vote(&mut cell, &deps, &pid, C, &local(C)).await;
+            let retried = vote(&mut cell, &deps, &pid, A, &local(A)).await;
             assert_migrated(&cell, &retried);
         }
 
