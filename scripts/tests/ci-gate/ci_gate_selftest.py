@@ -585,6 +585,8 @@ EXPRESSION = re.compile(r"\$\{\{[^}]*\}\}")
 PATH_DEP_CLOSURE_FILTERS = {
     "fuzz": "fuzz/Cargo.toml",
     "typescript-wasm": "crates/scp-client-wasm/Cargo.toml",
+    # Job sqlite-exit-windows compiles scp-sqlite-pools and its exit tests.
+    "sqlite-exit": "crates/scp-sqlite-pools/Cargo.toml",
 }
 
 # CRITERION for check_workspace_scoped_filters: a cargo command carrying
