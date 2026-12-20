@@ -390,28 +390,39 @@
       "status": "pending",
       "files": [
         "crates/scp-protocol/src/context/submission.rs",
-        "crates/scp-protocol/src/context/mod.rs"
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-mls/src/governance_leaf_block.rs",
+        "crates/scp-mls/src/group.rs",
+        "crates/scp-mls/src/ratchet.rs"
       ],
-      "description": "`05-contexts.md` §5.16.5 \"Submission\": every submission's `authenticated_data` begins with the 99-byte header `ad` under `\"SCP-SUBMIT-AD-V1:\"`, so a running context reads `kind` and `class` before it decrypts. Kinds 0x01 to 0x05, 0x10 and 0x11 each pair with one content type. A Commit's `side` is `welcome ‖ reseat_request ‖ rejoin_proofs`. A member Commit's `authenticated_data` is `ad` followed by its governance leaf block (32,904 bytes); a context-leaf Commit carries the block alone (32,805 bytes). A broadcast subscriber submits in its own envelope. SCP-328 places the block in the Commit; this story is the header codec. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.5 \"Submission\": every submission's `authenticated_data` begins with the 99-byte header `ad` under `\"SCP-SUBMIT-AD-V1:\"`, so a running context reads `kind` and `class` before it decrypts. Kinds 0x01 to 0x05, 0x10 and 0x11 each pair with one content type. A Commit's `side` is `welcome ‖ reseat_request ‖ rejoin_proofs`. A member Commit's `authenticated_data` is `ad` followed by its governance leaf block (32,904 bytes); a context-leaf Commit carries the block alone (32,805 bytes). A broadcast subscriber submits in its own envelope. SCP-328 builds the block and places it alone in a context-leaf Commit; this story is the header codec, and it gives the member Commit builders the `ad` parameter and the `ad ‖ block` placement, which SCP-328 does not build because no committer has a submission header before this story. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "`ad` is 99 bytes under `\"SCP-SUBMIT-AD-V1:\"`, and a vector fixes it.",
         "Kinds 0x01, 0x02, 0x03, 0x04, 0x05, 0x10 and 0x11 decode, every other kind is rejected, and each kind pairs with its content type.",
         "`side` = `welcome ‖ reseat_request ‖ rejoin_proofs`, its bound holds, and any other form is refused with reason 11.",
         "A member Commit's `authenticated_data` is `ad ‖ block` (32,904 bytes) and a context-leaf Commit's is the block alone (32,805 bytes), and a reader rejects any other length.",
         "The kind-0x04 header comparison and the `side_hash` comparison reject a mismatch.",
-        "The subscriber envelope (`\"SCP-SUBSCRIBER-SUBMIT-V1:\"`) round-trips."
+        "The subscriber envelope (`\"SCP-SUBSCRIBER-SUBMIT-V1:\"`) round-trips.",
+        "Decoding fails closed with a typed error when `len(authenticated_data)` is other than 99 + 21 + `ciphertext_len` (32,904 bytes, the 99-byte submission header `ad` followed by the block) for every Commit whose committer is not the context leaf, with the block read as the last 32,805 bytes, one test (moved from SCP-328 criterion 4).",
+        "The member Commit builders (`add_member`, `remove_member`, `reset_member`, `propose_update`, `propose_update_with_wrapping_key`, `seal_commit_block`) take the submission header `ad` and emit `ad ‖ block` as `authenticated_data`, and the context-leaf builder emits the block alone (`05-contexts.md` §5.16.5 \"Submission\", `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Canonical encoding\"), one test per builder (moved from SCP-328)."
       ],
       "actionItems": [
         "Add the submission header codec, kinds, `side` and subscriber envelope.",
+        "Give the member Commit builders the `ad` parameter and emit `ad ‖ block`; emit the block alone from the context-leaf builder; decode both placements.",
         "Add the vectors and tests the criteria name."
       ],
       "blockedBy": [
-        "RCTX-004"
+        "RCTX-004",
+        "SCP-328"
       ],
       "sources": [
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
         }
       ],
       "details": {}
@@ -1890,19 +1901,24 @@
         "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
         "crates/scp-mls/src/group.rs",
         "crates/scp-ffi/common/src/server.rs",
-        "crates/scp-ffi/common/src/bridge_instance.rs"
+        "crates/scp-ffi/common/src/bridge_instance.rs",
+        "crates/scp-client/src/client.rs",
+        "crates/scp-mls/src/encrypt.rs",
+        "crates/scp-mls/src/convergent_timestamp.rs"
       ],
-      "description": "ADR-071 \"What not to build\": \"No member that merges its own Commit before it verifies that Commit's chain entry\", and `05-contexts.md` §5.16.7 \"What it never finalizes\". This story gives each new member operation a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row, deletes `admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core`, and removes `wire_supervisor_to_node` from `crates/scp-ffi/common`. RCTX-054 deletes member export and import in PR 7.3, and RCTX-051 gives the member client its restart in PR 8.3b, so criterion 2 deletes the member-side restore path with the rest of the member-side actor, and criterion 5 deletes the bridge operation `restore_context`. Module and file locations named here are indicators.",
+      "description": "ADR-071 \"What not to build\": \"No member that merges its own Commit before it verifies that Commit's chain entry\", and `05-contexts.md` §5.16.7 \"What it never finalizes\". This story gives each new member operation a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row, deletes `admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core`, and removes `wire_supervisor_to_node` from `crates/scp-ffi/common`. RCTX-054 deletes member export and import in PR 7.3, and RCTX-051 gives the member client its restart in PR 8.3b, so criterion 2 deletes the member-side restore path with the rest of the member-side actor, and criterion 5 deletes the bridge operation `restore_context`. Module and file locations named here are indicators. Deleting `admit_and_merge_own_commit` deletes the merge of `add_member`, through which `add_member_with_convergent_timestamp` builds the browser client's add Commit (`crates/scp-client/src/client.rs`), so this story also removes the ADR-057 `SCPT` timestamp blob that `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Timestamps\" retires; SCP-328 moved that removal here.",
       "acceptanceCriteria": [
         "Each new member operation has a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row.",
         "`admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core` are gone.",
         "`wire_supervisor_to_node` has zero occurrences in `crates/scp-ffi/common`.",
         "`python3.12 scripts/check-sdk-coverage.py` passes.",
-        "`restore_context` has zero occurrences in the PyO3, napi and UniFFI bridges and the Python, TypeScript, Swift and Kotlin SDKs, and the capability-matrix rows `restore_context` and `restore_context_includes_consequence_state` are deleted, because a member client restarts by loading what it keeps (RCTX-051)."
+        "`restore_context` has zero occurrences in the PyO3, napi and UniFFI bridges and the Python, TypeScript, Swift and Kotlin SDKs, and the capability-matrix rows `restore_context` and `restore_context_includes_consequence_state` are deleted, because a member client restarts by loading what it keeps (RCTX-051).",
+        "The `SCPT` blob of `add_member_with_convergent_timestamp` is gone: no Commit carries it, and `SCPT` has zero occurrences in `crates/scp-mls` (`07-trust-validation-and-capabilities.md` §7.3.1.1 \"Timestamps\") (moved from SCP-328)."
       ],
       "actionItems": [
         "Add the SDK wrappers and matrix rows.",
         "Delete `admit_and_merge_own_commit`, the member-side actor construction paths and `wire_supervisor_to_node`.",
+        "Delete the `SCPT` blob, its builder `add_member_with_convergent_timestamp`, and its decode on receive.",
         "Run `check-sdk-coverage.py`."
       ],
       "blockedBy": [
@@ -1924,6 +1940,10 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
         }
       ],
       "details": {}
