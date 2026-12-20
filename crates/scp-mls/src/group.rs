@@ -20,9 +20,7 @@ use crate::InMemoryMlsProvider;
 use crate::convergent_timestamp::encode_convergent_timestamp_aad;
 use crate::credential::ScpCredential;
 use crate::error::{MlsError, SignerDefect};
-use crate::governance_leaf_block::{
-    COMMIT_PADDING_MULTIPLE, GovernanceLeafBlockInput, seal_for_group,
-};
+use crate::governance_leaf_block::{COMMIT_PADDING_MULTIPLE, GovernanceLeafBlockInput, seal_block};
 use crate::lifetime::{
     key_package_lifetime, validate_key_package_lifetime_for_add, validate_own_join_leaf_lifetime,
     validate_tree_leaf_lifetime_ranges,
@@ -88,18 +86,6 @@ pub(crate) fn set_padding(
     group
         .set_configuration(provider.storage(), &scp_join_config(padding))
         .map_err(|e| MlsError::CommitPadding(format!("setting padding {padding}: {e}")))
-}
-
-/// Seals the governance leaf block this member puts on the Commit it is about
-/// to build, in the current (sending) epoch from its own leaf
-/// (`07-trust-validation-and-capabilities.md` §7.3.1.1). The block key is
-/// exported and dropped inside this call, before any Commit exists.
-pub(crate) fn seal_commit_block(
-    group: &ScpMlsGroup,
-    block: &GovernanceLeafBlockInput<'_>,
-) -> Result<Vec<u8>, MlsError> {
-    let g = group.group.as_ref().ok_or(MlsError::GroupDestroyed)?;
-    Ok(seal_for_group(g, &group.provider, block)?)
 }
 
 /// Builds one Commit of this member with `authenticated_data` set to `aad`,
@@ -807,7 +793,7 @@ pub struct AddMemberResult {
 /// * `block` - The governance leaf block the Commit carries in its
 ///   `authenticated_data` (`07-trust-validation-and-capabilities.md`
 ///   §7.3.1.1); an empty body sends the empty block. The Commit is padded to
-///   a multiple of [`COMMIT_PADDING_MULTIPLE`] (§9.10.3 "Commits").
+///   a multiple of 4,096 bytes (§9.10.3 "Commits").
 /// * `clock` - The injected hardened [`Clock`]. After openmls validates the
 ///   key package (which runs its own un-injectable internal `Lifetime::validate`
 ///   against openmls's clock), the accepted `Lifetime` is *additionally*
@@ -853,9 +839,7 @@ pub fn add_member(
     block: &GovernanceLeafBlockInput<'_>,
     clock: &dyn Clock,
 ) -> Result<AddMemberResult, MlsError> {
-    add_member_with_aad(group, key_package, clock, |group| {
-        seal_commit_block(group, block)
-    })
+    add_member_with_aad(group, key_package, clock, |group| seal_block(group, block))
 }
 
 /// [`add_member`] with the Commit's `authenticated_data` produced by `aad`,
@@ -1162,7 +1146,7 @@ pub fn remove_member(
     block: &GovernanceLeafBlockInput<'_>,
     clock: &dyn Clock,
 ) -> Result<RemoveMemberResult, MlsError> {
-    let aad = seal_commit_block(group, block)?;
+    let aad = seal_block(group, block)?;
 
     // Remove the member. Returns (commit, optional_welcome, group_info).
     let (commit, _welcome, group_info) = build_own_commit(group, aad, |g, provider, signer| {
@@ -1269,7 +1253,7 @@ pub fn reset_member(
         )));
     }
 
-    let aad = seal_commit_block(group, block)?;
+    let aad = seal_block(group, block)?;
 
     // One Commit holding the Remove and the Add. The Commit is pending, not
     // merged, and may also carry proposals openmls held from earlier messages.

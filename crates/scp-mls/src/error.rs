@@ -400,9 +400,10 @@ pub enum GovernanceLeafBlockError {
     /// The MLS exporter could not produce the block key.
     #[error("block key export failed: {0}")]
     KeyExport(String),
-    /// The AEAD failed to encrypt.
-    #[error("block seal failed: {0}")]
-    Seal(String),
+    /// The AEAD failed to encrypt, or returned a ciphertext or plaintext of
+    /// another length than the block layout fixes.
+    #[error("block AEAD failed: {0}")]
+    Aead(String),
     /// The CSPRNG failed to produce a nonce.
     #[error("block nonce generation failed: {0}")]
     Random(String),

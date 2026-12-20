@@ -19,7 +19,8 @@ use tls_codec::Serialize as TlsSerializeTrait;
 
 use crate::error::MlsError;
 use crate::governance_leaf_block::GovernanceLeafBlockInput;
-use crate::group::{ScpMlsGroup, build_own_commit, seal_commit_block};
+use crate::governance_leaf_block::seal_block;
+use crate::group::{ScpMlsGroup, build_own_commit};
 
 /// Issues an MLS Update proposal and immediately commits it.
 ///
@@ -35,8 +36,8 @@ use crate::group::{ScpMlsGroup, build_own_commit, seal_commit_block};
 /// * `group` - The MLS group to update within. Must be active.
 /// * `block` - The governance leaf block the Commit carries
 ///   (`07-trust-validation-and-capabilities.md` §7.3.1.1); an empty body
-///   sends the empty block. The Commit is padded to a multiple of
-///   [`crate::COMMIT_PADDING_MULTIPLE`] (§9.10.3 "Commits").
+///   sends the empty block. The Commit is padded to a multiple of 4,096
+///   bytes (§9.10.3 "Commits").
 /// * `clock` - The injected hardened [`Clock`] for the Commit's admission.
 ///
 /// # Returns
@@ -65,7 +66,7 @@ pub fn propose_update(
     block: &GovernanceLeafBlockInput<'_>,
     clock: &dyn Clock,
 ) -> Result<UpdateCommitResult, MlsError> {
-    let aad = seal_commit_block(group, block)?;
+    let aad = seal_block(group, block)?;
 
     // self_update() generates an Update proposal, builds a Commit that includes
     // it, and stages the commit. It returns a CommitMessageBundle containing the
@@ -133,7 +134,7 @@ pub fn propose_update_with_wrapping_key(
 ) -> Result<UpdateCommitResult, MlsError> {
     let leaf_params =
         crate::wrapping_extension::leaf_node_params_with_wrapping_key(wrapping_pubkey)?;
-    let aad = seal_commit_block(group, block)?;
+    let aad = seal_block(group, block)?;
 
     let bundle = build_own_commit(group, aad, |g, provider, signer| {
         g.self_update(provider, signer, leaf_params)

@@ -18,19 +18,21 @@
 //! This module treats the body as opaque bytes; its record codec is SCP-331.
 //! It holds:
 //!
-//! - the layout constants and the pure codec, [`encode_block`] and
-//!   [`decode_block`], with every header-level canonical-encoding check;
-//! - the exporter key, taken only through `MlsGroup::export_secret` (the
-//!   sending epoch), never the staged commit's `export_secret` (the new epoch);
+//! - the layout and the crate-private codec, `encode_block` and
+//!   `decode_block`, with every header-level canonical-encoding check;
+//! - the block key, a [`BlockKey`], which only a secret that
+//!   `MlsGroup::export_secret` returns (the sending epoch) constructs, never
+//!   the staged commit's `export_secret` (the new epoch);
 //! - [`seal_block`] and [`open_block`], which bind a block to a live group;
+//!   every committer entry point seals through [`seal_block`];
 //! - the two-phase receive, [`receive_commit`] then
 //!   [`StagedGovernanceCommit::merge`] or [`StagedGovernanceCommit::discard`],
 //!   which returns the decrypted body, the sending epoch, and the pre-Commit
 //!   tree before anything is merged.
 //!
 //! The committer entry points in [`crate::group`] and [`crate::ratchet`] set the
-//! block on every Commit they build and pad the Commit to
-//! [`COMMIT_PADDING_MULTIPLE`] (`09-security-model.md` §9.10.3 "Commits").
+//! block on every Commit they build and pad the Commit to a multiple of 4,096
+//! bytes (`09-security-model.md` §9.10.3 "Commits").
 
 use openmls::group::{ExportedSecret, GroupExport};
 use openmls::prelude::ContentType;
@@ -49,19 +51,19 @@ use crate::error::{GovernanceLeafBlockError, MlsError};
 use crate::group::ScpMlsGroup;
 
 /// The block's magic, `b"SCPG"`.
-pub const GOVERNANCE_LEAF_BLOCK_MAGIC: [u8; 4] = *b"SCPG";
+pub(crate) const GOVERNANCE_LEAF_BLOCK_MAGIC: [u8; 4] = *b"SCPG";
 /// The block format version this crate writes and accepts.
-pub const GOVERNANCE_LEAF_BLOCK_VERSION: u8 = 1;
+pub(crate) const GOVERNANCE_LEAF_BLOCK_VERSION: u8 = 1;
 /// The length of the random AES-128-GCM nonce.
-pub const GOVERNANCE_LEAF_NONCE_LEN: usize = 12;
+pub(crate) const GOVERNANCE_LEAF_NONCE_LEN: usize = 12;
 /// The header before the ciphertext: magic, version, nonce, `ciphertext_len`.
-pub const GOVERNANCE_LEAF_HEADER_LEN: usize = 4 + 1 + GOVERNANCE_LEAF_NONCE_LEN + 4;
+pub(crate) const GOVERNANCE_LEAF_HEADER_LEN: usize = 4 + 1 + GOVERNANCE_LEAF_NONCE_LEN + 4;
 /// The padded plaintext length.
-pub const GOVERNANCE_LEAF_PLAINTEXT_LEN: usize = 32_768;
+pub(crate) const GOVERNANCE_LEAF_PLAINTEXT_LEN: usize = 32_768;
 /// The AES-128-GCM tag length.
-pub const GOVERNANCE_LEAF_TAG_LEN: usize = 16;
+pub(crate) const GOVERNANCE_LEAF_TAG_LEN: usize = 16;
 /// The one `ciphertext_len` a block carries: the padded plaintext plus the tag.
-pub const GOVERNANCE_LEAF_CIPHERTEXT_LEN: usize =
+pub(crate) const GOVERNANCE_LEAF_CIPHERTEXT_LEN: usize =
     GOVERNANCE_LEAF_PLAINTEXT_LEN + GOVERNANCE_LEAF_TAG_LEN;
 /// The whole block.
 ///
@@ -73,12 +75,12 @@ pub const GOVERNANCE_LEAF_BLOCK_LEN: usize =
 /// The largest body one block carries: the padded plaintext less `body_len`.
 pub const MAX_GOVERNANCE_LEAF_BODY_LEN: usize = GOVERNANCE_LEAF_PLAINTEXT_LEN - 4;
 /// The MLS exporter label of the block key (§7.3.1.1 "Encryption").
-pub const GOVERNANCE_LEAF_EXPORTER_LABEL: &str = "SCP-GOVERNANCE-LEAF-V1";
+pub(crate) const GOVERNANCE_LEAF_EXPORTER_LABEL: &str = "SCP-GOVERNANCE-LEAF-V1";
 /// The block key length, AES-128.
-pub const GOVERNANCE_LEAF_KEY_LEN: usize = 16;
+pub(crate) const GOVERNANCE_LEAF_KEY_LEN: usize = 16;
 /// Every Commit's `PrivateMessage` `ciphertext` is a multiple of this
 /// (`09-security-model.md` §9.10.3 "Commits", §9.18.A; ADR-066 decision 32).
-pub const COMMIT_PADDING_MULTIPLE: usize = 4_096;
+pub(crate) const COMMIT_PADDING_MULTIPLE: usize = 4_096;
 
 const _: () = assert!(GOVERNANCE_LEAF_HEADER_LEN == 21);
 const _: () = assert!(GOVERNANCE_LEAF_CIPHERTEXT_LEN == 32_784);
@@ -88,18 +90,21 @@ const _: () = assert!(MAX_GOVERNANCE_LEAF_BODY_LEN == 32_764);
 /// `ciphertext_len` as it is written, big-endian.
 const CIPHERTEXT_LEN_FIELD: u32 = 32_784;
 const _: () = assert!(CIPHERTEXT_LEN_FIELD as usize == GOVERNANCE_LEAF_CIPHERTEXT_LEN);
+/// The largest `body_len` as it is written, big-endian.
+const MAX_BODY_LEN_FIELD: u32 = 32_764;
+const _: () = assert!(MAX_BODY_LEN_FIELD as usize == MAX_GOVERNANCE_LEAF_BODY_LEN);
 
 /// What the block's additional data binds it to (§7.3.1.1 "Encryption"): the
 /// MLS group, the sending epoch, and the committer's leaf index in the sending
 /// epoch's tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlockBinding<'a> {
+pub(crate) struct BlockBinding<'a> {
     /// The MLS group ID.
-    pub group_id: &'a [u8],
+    pub(crate) group_id: &'a [u8],
     /// The epoch the Commit is sent in.
-    pub epoch: u64,
+    pub(crate) epoch: u64,
     /// The committer's leaf index in the sending epoch's tree.
-    pub sender_leaf_index: u32,
+    pub(crate) sender_leaf_index: u32,
 }
 
 /// The block a committer entry point puts on its Commit.
@@ -126,6 +131,65 @@ impl<'a> GovernanceLeafBlockInput<'a> {
             context_id,
             body: &[],
         }
+    }
+}
+
+/// The AES-128-GCM key of one epoch's blocks,
+/// `MLS-Exporter("SCP-GOVERNANCE-LEAF-V1", UTF-8 context_id, 16)`
+/// (§7.3.1.1 "Encryption"), held in a [`Zeroizing`] buffer.
+///
+/// Its one constructor takes the secret `MlsGroup::export_secret` returns,
+/// which before a merge is the sending epoch's. The secret a staged commit
+/// exports is the new epoch's and carries another openmls marker type, so it
+/// does not compile into a block key:
+///
+/// ```
+/// use openmls::group::{ExportedSecret, GroupExport};
+/// use scp_mls::GovernanceLeafBlockError;
+/// use scp_mls::governance_leaf_block::BlockKey;
+///
+/// fn key(secret: &ExportedSecret<GroupExport>) -> Result<BlockKey, GovernanceLeafBlockError> {
+///     BlockKey::from_group_export(secret)
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use openmls::group::{ExportedSecret, StagedCommitExport};
+/// use scp_mls::GovernanceLeafBlockError;
+/// use scp_mls::governance_leaf_block::BlockKey;
+///
+/// fn key(secret: &ExportedSecret<StagedCommitExport>) -> Result<BlockKey, GovernanceLeafBlockError> {
+///     BlockKey::from_group_export(secret)
+/// }
+/// ```
+pub struct BlockKey(Zeroizing<[u8; GOVERNANCE_LEAF_KEY_LEN]>);
+
+impl BlockKey {
+    /// Copies a sending-epoch export into the zeroizing key buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceLeafBlockError::KeyExport`] when the secret is not 16 bytes.
+    pub fn from_group_export(
+        secret: &ExportedSecret<GroupExport>,
+    ) -> Result<Self, GovernanceLeafBlockError> {
+        let bytes = secret.as_slice();
+        let mut key = Zeroizing::new([0u8; GOVERNANCE_LEAF_KEY_LEN]);
+        if bytes.len() != GOVERNANCE_LEAF_KEY_LEN {
+            return Err(GovernanceLeafBlockError::KeyExport(format!(
+                "exporter returned {} bytes, expected {GOVERNANCE_LEAF_KEY_LEN}",
+                bytes.len()
+            )));
+        }
+        key.copy_from_slice(bytes);
+        Ok(Self(key))
+    }
+
+    /// A key of fixed bytes, for the known-answer tests whose key spec 25
+    /// fixes in place of an exporter output.
+    #[cfg(test)]
+    pub(crate) fn from_bytes_for_test(bytes: [u8; GOVERNANCE_LEAF_KEY_LEN]) -> Self {
+        Self(Zeroizing::new(bytes))
     }
 }
 
@@ -156,31 +220,36 @@ fn additional_data(binding: &BlockBinding<'_>) -> Result<Vec<u8>, GovernanceLeaf
 ///
 /// [`GovernanceLeafBlockError::BodyTooLarge`] for a body above
 /// [`MAX_GOVERNANCE_LEAF_BODY_LEN`], [`GovernanceLeafBlockError::GroupIdTooLong`],
-/// or [`GovernanceLeafBlockError::Seal`] when the AEAD fails or returns a
+/// or [`GovernanceLeafBlockError::Aead`] when the AEAD fails or returns a
 /// ciphertext of another length.
-pub fn encode_block(
+pub(crate) fn encode_block(
     crypto: &impl OpenMlsCrypto,
-    key: &[u8; GOVERNANCE_LEAF_KEY_LEN],
+    key: &BlockKey,
     nonce: &[u8; GOVERNANCE_LEAF_NONCE_LEN],
     binding: &BlockBinding<'_>,
     body: &[u8],
 ) -> Result<Vec<u8>, GovernanceLeafBlockError> {
-    if body.len() > MAX_GOVERNANCE_LEAF_BODY_LEN {
-        return Err(GovernanceLeafBlockError::BodyTooLarge { len: body.len() });
-    }
     let body_len = u32::try_from(body.len())
-        .map_err(|_| GovernanceLeafBlockError::BodyTooLarge { len: body.len() })?;
+        .ok()
+        .filter(|len| *len <= MAX_BODY_LEN_FIELD)
+        .ok_or(GovernanceLeafBlockError::BodyTooLarge { len: body.len() })?;
     let mut plaintext = Zeroizing::new(vec![0u8; GOVERNANCE_LEAF_PLAINTEXT_LEN]);
     plaintext[..4].copy_from_slice(&body_len.to_be_bytes());
     plaintext[4..4 + body.len()].copy_from_slice(body);
 
     let aad = additional_data(binding)?;
     let ciphertext = crypto
-        .aead_encrypt(AeadType::Aes128Gcm, key, &plaintext, nonce, &aad)
-        .map_err(|e| GovernanceLeafBlockError::Seal(format!("AES-128-GCM: {e:?}")))?;
+        .aead_encrypt(
+            AeadType::Aes128Gcm,
+            key.0.as_slice(),
+            &plaintext,
+            nonce,
+            &aad,
+        )
+        .map_err(|e| GovernanceLeafBlockError::Aead(format!("AES-128-GCM seal: {e:?}")))?;
     if ciphertext.len() != GOVERNANCE_LEAF_CIPHERTEXT_LEN {
-        return Err(GovernanceLeafBlockError::Seal(format!(
-            "AES-128-GCM returned {} bytes, expected {GOVERNANCE_LEAF_CIPHERTEXT_LEN}",
+        return Err(GovernanceLeafBlockError::Aead(format!(
+            "AES-128-GCM seal returned {} bytes, expected {GOVERNANCE_LEAF_CIPHERTEXT_LEN}",
             ciphertext.len()
         )));
     }
@@ -204,31 +273,26 @@ pub fn encode_block(
 ///
 /// # Errors
 ///
-/// The [`GovernanceLeafBlockError`] variant of the first check that fails.
-pub fn decode_block(
+/// The [`GovernanceLeafBlockError`] variant of the first check that fails;
+/// [`GovernanceLeafBlockError::Aead`] when the AEAD returns a plaintext other
+/// than 32,768 bytes.
+pub(crate) fn decode_block(
     crypto: &impl OpenMlsCrypto,
-    key: &[u8; GOVERNANCE_LEAF_KEY_LEN],
+    key: &BlockKey,
     binding: &BlockBinding<'_>,
     block: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, GovernanceLeafBlockError> {
     let (header, ciphertext) = block
-        .split_at_checked(GOVERNANCE_LEAF_HEADER_LEN)
+        .split_first_chunk::<GOVERNANCE_LEAF_HEADER_LEN>()
         .ok_or(GovernanceLeafBlockError::WrongLength { len: block.len() })?;
-    let (magic, rest) = header.split_at(4);
-    if magic != GOVERNANCE_LEAF_BLOCK_MAGIC {
+    let [m0, m1, m2, m3, version, nonce @ .., l0, l1, l2, l3] = *header;
+    if [m0, m1, m2, m3] != GOVERNANCE_LEAF_BLOCK_MAGIC {
         return Err(GovernanceLeafBlockError::WrongMagic);
     }
-    let (version, rest) = rest.split_at(1);
-    if version != [GOVERNANCE_LEAF_BLOCK_VERSION] {
-        return Err(GovernanceLeafBlockError::UnknownVersion(
-            version.first().copied().unwrap_or_default(),
-        ));
+    if version != GOVERNANCE_LEAF_BLOCK_VERSION {
+        return Err(GovernanceLeafBlockError::UnknownVersion(version));
     }
-    let (nonce, len_field) = rest.split_at(GOVERNANCE_LEAF_NONCE_LEN);
-    let ciphertext_len = len_field
-        .try_into()
-        .map(u32::from_be_bytes)
-        .map_err(|_| GovernanceLeafBlockError::WrongLength { len: block.len() })?;
+    let ciphertext_len = u32::from_be_bytes([l0, l1, l2, l3]);
     if ciphertext_len != CIPHERTEXT_LEN_FIELD {
         return Err(GovernanceLeafBlockError::WrongCiphertextLen(ciphertext_len));
     }
@@ -239,19 +303,27 @@ pub fn decode_block(
     let aad = additional_data(binding)?;
     let plaintext = Zeroizing::new(
         crypto
-            .aead_decrypt(AeadType::Aes128Gcm, key, ciphertext, nonce, &aad)
+            .aead_decrypt(
+                AeadType::Aes128Gcm,
+                key.0.as_slice(),
+                ciphertext,
+                &nonce,
+                &aad,
+            )
             .map_err(|_| GovernanceLeafBlockError::TagMismatch)?,
     );
-    let (len_bytes, rest) = plaintext
-        .split_at_checked(4)
-        .ok_or(GovernanceLeafBlockError::TagMismatch)?;
-    let body_len = len_bytes
-        .try_into()
-        .map(u32::from_be_bytes)
-        .map_err(|_| GovernanceLeafBlockError::TagMismatch)?;
+    let padded: &[u8; GOVERNANCE_LEAF_PLAINTEXT_LEN] =
+        plaintext.as_slice().try_into().map_err(|_| {
+            GovernanceLeafBlockError::Aead(format!(
+                "AES-128-GCM open returned {} bytes, expected {GOVERNANCE_LEAF_PLAINTEXT_LEN}",
+                plaintext.len()
+            ))
+        })?;
+    let [b0, b1, b2, b3, rest @ ..] = padded;
+    let body_len = u32::from_be_bytes([*b0, *b1, *b2, *b3]);
     let body_end = usize::try_from(body_len)
         .ok()
-        .filter(|len| *len <= MAX_GOVERNANCE_LEAF_BODY_LEN)
+        .filter(|_| body_len <= MAX_BODY_LEN_FIELD)
         .ok_or(GovernanceLeafBlockError::BodyLenTooLarge(body_len))?;
     let (body, padding) = rest.split_at(body_end);
     if padding.iter().any(|b| *b != 0) {
@@ -263,19 +335,17 @@ pub fn decode_block(
 /// Exports the block key of `group`'s current epoch for `context_id`.
 ///
 /// The key comes from `MlsGroup::export_secret`, the epoch the group is in,
-/// which before a merge is the sending epoch. The function takes the openmls
-/// `GroupExport` secret by type, so the secret a staged commit exports,
-/// which carries a different marker type, cannot reach it.
+/// which before a merge is the sending epoch.
 ///
 /// # Errors
 ///
 /// [`GovernanceLeafBlockError::EmptyContextId`] or
 /// [`GovernanceLeafBlockError::KeyExport`].
-pub fn export_block_key(
+pub(crate) fn export_block_key(
     group: &MlsGroup,
     provider: &InMemoryMlsProvider,
     context_id: &str,
-) -> Result<Zeroizing<[u8; GOVERNANCE_LEAF_KEY_LEN]>, GovernanceLeafBlockError> {
+) -> Result<BlockKey, GovernanceLeafBlockError> {
     if context_id.is_empty() {
         return Err(GovernanceLeafBlockError::EmptyContextId);
     }
@@ -287,53 +357,17 @@ pub fn export_block_key(
             GOVERNANCE_LEAF_KEY_LEN,
         )
         .map_err(|e| GovernanceLeafBlockError::KeyExport(e.to_string()))?;
-    key_from_group_export(&secret)
+    BlockKey::from_group_export(&secret)
 }
 
-/// Copies a sending-epoch export into the zeroizing key buffer.
-fn key_from_group_export(
-    secret: &ExportedSecret<GroupExport>,
-) -> Result<Zeroizing<[u8; GOVERNANCE_LEAF_KEY_LEN]>, GovernanceLeafBlockError> {
-    let mut key = Zeroizing::new([0u8; GOVERNANCE_LEAF_KEY_LEN]);
-    let bytes = secret.as_slice();
-    if bytes.len() != GOVERNANCE_LEAF_KEY_LEN {
-        return Err(GovernanceLeafBlockError::KeyExport(format!(
-            "exporter returned {} bytes, expected {GOVERNANCE_LEAF_KEY_LEN}",
-            bytes.len()
-        )));
-    }
-    key.copy_from_slice(bytes);
-    Ok(key)
-}
-
-/// Builds the block the local member puts on a Commit it is about to create:
-/// bound to the group, its current epoch, and the member's own leaf, under a
-/// fresh CSPRNG nonce. The key lives only inside this call.
-pub(crate) fn seal_for_group(
-    group: &MlsGroup,
-    provider: &InMemoryMlsProvider,
-    input: &GovernanceLeafBlockInput<'_>,
-) -> Result<Vec<u8>, GovernanceLeafBlockError> {
-    if input.body.len() > MAX_GOVERNANCE_LEAF_BODY_LEN {
-        return Err(GovernanceLeafBlockError::BodyTooLarge {
-            len: input.body.len(),
-        });
-    }
-    let key = export_block_key(group, provider, input.context_id)?;
-    let nonce: [u8; GOVERNANCE_LEAF_NONCE_LEN] = provider
-        .rand()
-        .random_array()
-        .map_err(|e| GovernanceLeafBlockError::Random(e.to_string()))?;
-    let binding = BlockBinding {
-        group_id: group.group_id().as_slice(),
-        epoch: group.epoch().as_u64(),
-        sender_leaf_index: group.own_leaf_index().u32(),
-    };
-    encode_block(provider.crypto(), &key, &nonce, &binding, input.body)
-}
-
-/// Seals `input` as the block the local member would send in its current
-/// epoch from its own leaf.
+/// Seals `input` as the block the local member puts on its next Commit.
+///
+/// The block is bound to the group, its current (sending) epoch, and the
+/// member's own leaf, under a fresh CSPRNG nonce
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1). The block key is
+/// exported and dropped inside this call, before any Commit exists. Every
+/// committer entry point in [`crate::group`] and [`crate::ratchet`] seals
+/// through this function.
 ///
 /// # Errors
 ///
@@ -344,11 +378,29 @@ pub fn seal_block(
     input: &GovernanceLeafBlockInput<'_>,
 ) -> Result<Vec<u8>, MlsError> {
     let g = group.group.as_ref().ok_or(MlsError::GroupDestroyed)?;
-    Ok(seal_for_group(g, &group.provider, input)?)
+    let key = export_block_key(g, &group.provider, input.context_id)?;
+    let nonce: [u8; GOVERNANCE_LEAF_NONCE_LEN] = group
+        .provider
+        .rand()
+        .random_array()
+        .map_err(|e| GovernanceLeafBlockError::Random(e.to_string()))?;
+    let binding = BlockBinding {
+        group_id: g.group_id().as_slice(),
+        epoch: g.epoch().as_u64(),
+        sender_leaf_index: g.own_leaf_index().u32(),
+    };
+    Ok(encode_block(
+        group.provider.crypto(),
+        &key,
+        &nonce,
+        &binding,
+        input.body,
+    )?)
 }
 
 /// Opens a block sent in `group`'s current epoch by the member at
-/// `sender_leaf_index`, returning its body.
+/// `sender_leaf_index`, returning its body. [`receive_commit`] opens every
+/// received Commit's block through this function.
 ///
 /// # Errors
 ///
@@ -361,29 +413,18 @@ pub fn open_block(
     block: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, MlsError> {
     let g = group.group.as_ref().ok_or(MlsError::GroupDestroyed)?;
-    Ok(open_for_group(
-        g,
-        &group.provider,
-        context_id,
-        sender_leaf_index,
-        block,
-    )?)
-}
-
-fn open_for_group(
-    group: &MlsGroup,
-    provider: &InMemoryMlsProvider,
-    context_id: &str,
-    sender_leaf_index: u32,
-    block: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, GovernanceLeafBlockError> {
-    let key = export_block_key(group, provider, context_id)?;
+    let key = export_block_key(g, &group.provider, context_id)?;
     let binding = BlockBinding {
-        group_id: group.group_id().as_slice(),
-        epoch: group.epoch().as_u64(),
+        group_id: g.group_id().as_slice(),
+        epoch: g.epoch().as_u64(),
         sender_leaf_index,
     };
-    decode_block(provider.crypto(), &key, &binding, block)
+    Ok(decode_block(
+        group.provider.crypto(),
+        &key,
+        &binding,
+        block,
+    )?)
 }
 
 /// A received Commit whose block decrypted, held before merge.
@@ -391,12 +432,16 @@ fn open_for_group(
 /// [`receive_commit`] returns it. The group is still in the sending epoch:
 /// the caller authorizes the body against the pre-Commit state, then calls
 /// [`Self::merge`] or [`Self::discard`]. Dropping it discards it.
+///
+/// It names the committer by its leaf index only. The committer's identifier
+/// is the one the `KeyPackage` attestation (`0xFF03`) binds on that leaf in
+/// [`Self::pre_commit_tree`], never the identity the leaf's MLS credential
+/// asserts (§7.3.1.1 "Authentication").
 pub struct StagedGovernanceCommit {
     staged: Box<StagedCommit>,
     group_id: Vec<u8>,
     sending_epoch: u64,
     sender_leaf_index: LeafNodeIndex,
-    sender_did: String,
     pre_commit_tree: Vec<Member>,
     body: Zeroizing<Vec<u8>>,
     added: Vec<AdmittedLeaf>,
@@ -409,7 +454,6 @@ impl std::fmt::Debug for StagedGovernanceCommit {
         f.debug_struct("StagedGovernanceCommit")
             .field("sending_epoch", &self.sending_epoch)
             .field("sender_leaf_index", &self.sender_leaf_index)
-            .field("sender_did", &self.sender_did)
             .field("body_len", &self.body.len())
             .finish_non_exhaustive()
     }
@@ -426,12 +470,6 @@ impl StagedGovernanceCommit {
     #[must_use]
     pub const fn sender_leaf_index(&self) -> LeafNodeIndex {
         self.sender_leaf_index
-    }
-
-    /// The DID the committer's verified credential names.
-    #[must_use]
-    pub fn sender_did(&self) -> &str {
-        &self.sender_did
     }
 
     /// The sending epoch's tree, read before the merge: the committer's leaf
@@ -457,12 +495,6 @@ impl StagedGovernanceCommit {
     #[must_use]
     pub const fn members(&self) -> &MemberLeaves {
         &self.members
-    }
-
-    /// The openmls staged Commit, for inspection before the merge.
-    #[must_use]
-    pub fn staged_commit(&self) -> &StagedCommit {
-        &self.staged
     }
 
     /// Merges the Commit, advancing `group` to the next epoch, and returns the
@@ -501,7 +533,9 @@ impl StagedGovernanceCommit {
 ///
 /// The frame must be a Commit; another content type is refused before openmls
 /// processes it, so no message key is consumed. openmls verifies the frame's
-/// signature and AEAD, which cover `authenticated_data`. The block key is
+/// signature and AEAD, which cover `authenticated_data`. The block is the
+/// whole of `authenticated_data`, the placement of a Commit whose committer
+/// is the context leaf (§7.3.1.1 "Wire placement"). The block key is
 /// exported from the group, which is still in the sending epoch, so the key
 /// is the sending epoch's. The pre-Commit tree is read before anything merges.
 ///
@@ -537,7 +571,10 @@ pub fn receive_commit(
     let g = group.group.as_mut().ok_or(MlsError::GroupDestroyed)?;
     let processed = crate::encrypt::process_inbound(g, &group.provider, protocol_message)?;
     let g = group.group.as_ref().ok_or(MlsError::GroupDestroyed)?;
-    let (sender_leaf_index, sender_did) =
+    // The check runs for its membership and signature-key refusals; the
+    // credential's DID it returns never names the committer (§7.3.1.1
+    // "Authentication").
+    let (sender_leaf_index, _credential_did) =
         crate::encrypt::sender_member(g, &group.provider, &processed)?;
     let sending_epoch = processed.epoch().as_u64();
     let aad = processed.aad().to_vec();
@@ -547,20 +584,13 @@ pub fn receive_commit(
     };
 
     let admission = admit_staged_commit(g, &staged, sender_leaf_index, LifetimeCheck::Receiver)?;
-    let body = open_for_group(
-        g,
-        &group.provider,
-        context_id,
-        sender_leaf_index.u32(),
-        &aad,
-    )?;
+    let body = open_block(group, context_id, sender_leaf_index.u32(), &aad)?;
 
     Ok(StagedGovernanceCommit {
         staged,
         group_id: g.group_id().as_slice().to_vec(),
         sending_epoch,
         sender_leaf_index,
-        sender_did,
         pre_commit_tree: g.members().collect(),
         body,
         added: admission.added,
@@ -777,9 +807,13 @@ mod tests {
     const KEY: [u8; 16] = [0x11; 16];
     const NONCE: [u8; 12] = [0x22; 12];
 
+    fn key() -> BlockKey {
+        BlockKey::from_bytes_for_test(KEY)
+    }
+
     fn encode(body: &[u8]) -> Vec<u8> {
         let provider = InMemoryMlsProvider::default();
-        encode_block(provider.crypto(), &KEY, &NONCE, &fixed_binding(), body).unwrap()
+        encode_block(provider.crypto(), &key(), &NONCE, &fixed_binding(), body).unwrap()
     }
 
     fn decode_with(
@@ -787,7 +821,7 @@ mod tests {
         block: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, GovernanceLeafBlockError> {
         let provider = InMemoryMlsProvider::default();
-        decode_block(provider.crypto(), &KEY, binding, block)
+        decode_block(provider.crypto(), &key(), binding, block)
     }
 
     fn decode(block: &[u8]) -> Result<Zeroizing<Vec<u8>>, GovernanceLeafBlockError> {
@@ -815,7 +849,13 @@ mod tests {
         let oversize = body(MAX_GOVERNANCE_LEAF_BODY_LEN + 1);
         let provider = InMemoryMlsProvider::default();
         assert_eq!(
-            encode_block(provider.crypto(), &KEY, &NONCE, &fixed_binding(), &oversize),
+            encode_block(
+                provider.crypto(),
+                &key(),
+                &NONCE,
+                &fixed_binding(),
+                &oversize
+            ),
             Err(GovernanceLeafBlockError::BodyTooLarge { len: 32_765 })
         );
 
@@ -1162,85 +1202,25 @@ mod tests {
         );
     }
 
-    /// Every `.rs` file under `src/`, with its path.
-    fn crate_sources() -> Vec<(std::path::PathBuf, String)> {
-        fn walk(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    walk(&path, out);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    out.push((path, text));
-                }
-            }
-        }
-        let mut out = Vec::new();
-        walk(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut out,
-        );
-        assert!(out.len() > 10, "found {} source files", out.len());
-        out
-    }
-
-    /// The staged commit's `export_secret` gives the new epoch's secret, so the
-    /// block key never comes from it. The one exporter call in `scp-mls` is
-    /// the one in [`export_block_key`], on the `MlsGroup`, and no source names
-    /// the staged-commit export marker type.
-    #[test]
-    fn staged_commit_export_secret_has_no_call_site() {
-        let call = concat!(".export_", "secret(");
-        let marker = concat!("StagedCommit", "Export");
-        let qualified = concat!("StagedCommit::", "export_secret");
-        let mut calls = Vec::new();
-        for (path, text) in crate_sources() {
-            assert!(!text.contains(marker), "{} names {marker}", path.display());
-            assert!(
-                !text.contains(qualified),
-                "{} calls {qualified}",
-                path.display()
-            );
-            for (at, _) in text.match_indices(call) {
-                calls.push((path.clone(), text[..at].trim_end().to_owned()));
-            }
-        }
-        let paths: Vec<_> = calls.iter().map(|c| c.0.display().to_string()).collect();
-        assert_eq!(calls.len(), 1, "exporter calls: {paths:?}");
-        let (path, before) = &calls[0];
-        assert!(path.ends_with("governance_leaf_block.rs"));
-        assert!(
-            before.ends_with("group"),
-            "the one exporter call's receiver is the MlsGroup"
-        );
-    }
-
     // The key is zeroized and local.
 
-    /// The block key is a `Zeroizing` value: `export_block_key` returns no
-    /// other type, and the committer path holds it only inside
-    /// `seal_for_group`, which returns before the Commit is built.
+    /// The block key is a `BlockKey`, whose bytes sit in a `Zeroizing`
+    /// buffer: `export_block_key` returns no other type, and the committer
+    /// path holds it only inside `seal_block`, which returns before the
+    /// Commit is built.
     #[test]
     fn the_block_key_is_held_in_zeroizing() {
         type Exporter =
-            fn(
-                &MlsGroup,
-                &InMemoryMlsProvider,
-                &str,
-            )
-                -> Result<Zeroizing<[u8; GOVERNANCE_LEAF_KEY_LEN]>, GovernanceLeafBlockError>;
+            fn(&MlsGroup, &InMemoryMlsProvider, &str) -> Result<BlockKey, GovernanceLeafBlockError>;
         let exporter: Exporter = export_block_key;
         let f = fixture();
-        assert_eq!(
-            exporter(inner(&f.alice), &f.alice.provider, CTX)
-                .unwrap()
-                .len(),
-            16
-        );
-        assert_eq!(
+        let key = exporter(inner(&f.alice), &f.alice.provider, CTX).unwrap();
+        let held: &Zeroizing<[u8; GOVERNANCE_LEAF_KEY_LEN]> = &key.0;
+        assert_eq!(held.len(), 16);
+        assert!(matches!(
             exporter(inner(&f.alice), &f.alice.provider, ""),
             Err(GovernanceLeafBlockError::EmptyContextId)
-        );
+        ));
     }
 
     // Committer entry points and the two-phase receive.
@@ -1266,7 +1246,6 @@ mod tests {
         assert_eq!(staged.body(), expected_body);
         assert_eq!(staged.sending_epoch(), 2);
         assert_eq!(staged.sender_leaf_index().u32(), alice);
-        assert_eq!(staged.sender_did(), cred("alice").did);
         assert_eq!(staged.pre_commit_tree(), tree_before.as_slice());
         assert_eq!(f.bob.epoch().unwrap(), 2, "nothing merged");
         staged
@@ -1386,14 +1365,7 @@ mod tests {
         let mut f = fixture();
         let mut block = seal_block(&f.alice, &empty()).unwrap();
         block[GOVERNANCE_LEAF_HEADER_LEN + 5] ^= 1;
-        let commit = build_own_commit(&mut f.alice, block, |g, provider, signer| {
-            g.self_update(provider, signer, LeafNodeParameters::default())
-                .map_err(|e| MlsError::UpdateFailed(e.to_string()))
-        })
-        .unwrap()
-        .into_commit()
-        .tls_serialize_detached()
-        .unwrap();
+        let commit = self_update_with_aad(&mut f.alice, block);
         let err = receive_commit(&mut f.bob, CTX, &commit).unwrap_err();
         assert!(
             matches!(
@@ -1410,6 +1382,19 @@ mod tests {
             .merge(&mut f.bob)
             .unwrap();
         assert_eq!(f.bob.epoch().unwrap(), 3);
+    }
+
+    /// `committer` signs a self-update Commit whose `authenticated_data` is
+    /// `aad`.
+    fn self_update_with_aad(committer: &mut ScpMlsGroup, aad: Vec<u8>) -> Vec<u8> {
+        build_own_commit(committer, aad, |g, provider, signer| {
+            g.self_update(provider, signer, LeafNodeParameters::default())
+                .map_err(|e| MlsError::UpdateFailed(e.to_string()))
+        })
+        .unwrap()
+        .into_commit()
+        .tls_serialize_detached()
+        .unwrap()
     }
 
     #[test]
