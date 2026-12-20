@@ -1336,7 +1336,7 @@ mod tests {
             context_id: "ctx-snap-1".to_owned(),
             creation_timestamp_secs: 1_700_000_000,
             state: ContextState::Active,
-            context_params: ContextParams::default(),
+            context_params: ContextParams::for_test(),
             membership,
             role_state,
             event_log_merkle_root: [0u8; 32],

@@ -2401,7 +2401,7 @@ mod tests {
                 .iter()
                 .cloned()
                 .collect(),
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test()
         };
         crate::runtime()
             .block_on(supervisor.create_context(
@@ -2865,7 +2865,7 @@ mod tests {
                 scp_core::context::params::Capability::new("messages:read")
                     .expect("known capability"),
             ],
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test()
         };
         crate::runtime()
             .block_on(supervisor.create_context(
@@ -3014,7 +3014,7 @@ mod tests {
                 scp_core::context::params::Capability::new("messages:read")
                     .expect("known capability"),
             ],
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test()
         };
         crate::runtime()
             .block_on(supervisor.create_context(

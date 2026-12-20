@@ -180,7 +180,7 @@ fn all_governance_actions_for_test() -> Vec<GovernanceAction> {
         },
         GovernanceAction::TransferAdmin { new_admin: bob() },
         GovernanceAction::CreateChildContext {
-            params: Box::new(ContextParams::default()),
+            params: Box::new(ContextParams::for_test()),
         },
         GovernanceAction::RevokeAccess {
             did: bob(),
@@ -240,7 +240,7 @@ fn all_governance_actions_for_test() -> Vec<GovernanceAction> {
         },
         GovernanceAction::LockEconomicPolicy,
         GovernanceAction::ProposeContextMigration {
-            new_context_params: Box::new(ContextParams::default()),
+            new_context_params: Box::new(ContextParams::for_test()),
             reason: "protocol upgrade".to_owned(),
             grace_period_secs: 604_800,
             auto_invite: true,

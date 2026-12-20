@@ -169,12 +169,10 @@ fn close_context_on(
         let context_id = handle.context_id.clone();
 
         use scp_core::context::actor::commands::{CloseContextPayload, LifecycleCommand};
-        let core_params = build_core_context_params(&handle.params)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let cmd = LifecycleCommand::CloseContext {
             payload: Box::new(CloseContextPayload {
                 context_id,
-                params: core_params,
                 initiator_did,
             }),
             reply: tx,
@@ -2215,9 +2213,8 @@ fn py_validate_capability_declaration(
     ceiling_capabilities: Vec<String>,
     role_capabilities: Vec<String>,
 ) -> PyResult<String> {
-    use scp_core::context::app_sandbox::{CapabilityDeclaration, validate_declaration};
+    use scp_core::context::app_sandbox::{CapabilityDeclaration, check_declaration};
     use scp_core::context::roles::Capability;
-    use scp_core::context::{ContextHandle, ContextParams};
 
     let decl: CapabilityDeclaration = serde_json::from_str(&declaration_json)
         .map_err(|e| PyValueError::new_err(format!("invalid declaration JSON: {e}")))?;
@@ -2243,12 +2240,9 @@ fn py_validate_capability_declaration(
         })
         .collect::<PyResult<Vec<_>>>()?;
 
-    let handle = ContextHandle::new("validation-context".to_owned(), ContextParams::default());
-
-    let result_json = match validate_declaration(&decl, &ceiling, &role_caps, handle) {
-        Ok(scoped) => {
-            let granted: Vec<String> = scoped
-                .allowed_capabilities()
+    let result_json = match check_declaration(&decl, &ceiling, &role_caps) {
+        Ok(granted_set) => {
+            let granted: Vec<String> = granted_set
                 .iter()
                 .map(std::string::ToString::to_string)
                 .collect();
@@ -2828,14 +2822,12 @@ impl crate::scp::PyScp {
                 MessagingCommand, SendPseudonymAnnouncementPayload,
             };
             let sender_did = scp_did::DID(identity_did.to_owned());
-            let core_params = build_core_context_params(&handle.params)?;
             let ann_ctx_id = context_id.clone();
             crate::actor_wait::block_on_released(py, async move {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 let cmd = MessagingCommand::SendPseudonymAnnouncement {
                     payload: Box::new(SendPseudonymAnnouncementPayload {
                         context_id: ann_ctx_id.clone(),
-                        params: core_params,
                         sender_did,
                         signer: sk,
                     }),
@@ -3011,13 +3003,11 @@ impl crate::scp::PyScp {
                 };
                 let sender_did = scp_did::DID(member_did.clone());
                 let ann_ctx_id = context_id.clone();
-                let core_params = build_core_context_params(&handle.params)?;
                 crate::actor_wait::block_on_released(py, async move {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let cmd = MessagingCommand::SendPseudonymAnnouncement {
                         payload: Box::new(SendPseudonymAnnouncementPayload {
                             context_id: ann_ctx_id.clone(),
-                            params: core_params,
                             sender_did,
                             signer: sk,
                         }),
@@ -3634,7 +3624,7 @@ impl crate::scp::PyScp {
             crate::actor_wait::block_on_released(py, async {
                 let _ = temp_handle.transition_to(&scp_core::context::ContextState::Active);
                 sup.send_message(
-                    &temp_handle,
+                    temp_handle.context_id(),
                     &sender_did,
                     &payload_bytes,
                     // The `MessageSigner` is derived from the same persona that
@@ -3926,7 +3916,6 @@ impl crate::scp::PyScp {
                 let ann_cmd = MessagingCommand::SendPseudonymAnnouncement {
                     payload: Box::new(SendPseudonymAnnouncementPayload {
                         context_id: ann_ctx_id.clone(),
-                        params: imported_core_params,
                         sender_did,
                         signer: sk,
                     }),
@@ -4566,17 +4555,13 @@ impl crate::scp::PyScp {
         let sup =
             crate::runtime::supervisor(bi).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let sup = sup.clone();
-        let core_params = build_core_context_params(&handle.params)?;
         let context_id = handle.context_id.clone();
 
         crate::actor_wait::block_on_released(py, async move {
             use scp_core::context::actor::commands::{TtlCloseCommand, TtlContextPayload};
             let (tx, rx) = tokio::sync::oneshot::channel();
             let cmd = TtlCloseCommand::FinalizeClose {
-                payload: Box::new(TtlContextPayload {
-                    context_id,
-                    params: core_params,
-                }),
+                payload: Box::new(TtlContextPayload { context_id }),
                 reply: tx,
             };
             sup.dispatch_ttl_close_command(cmd).await.map_err(|e| {
@@ -4810,19 +4795,13 @@ impl crate::scp::PyScp {
 
         let admitted_at = std::time::Instant::now();
         crate::actor_wait::block_on_released(py, async move {
-            // Route through the ADR-049 commit-9 lifecycle shim. The handler
-            // reconstructs an ephemeral ContextHandle and delegates to the
-            // manager's restore_context, which loads its own snapshot from
-            // persistence — the ContextParams we supply here is only used to
-            // initialise the ephemeral handle wrapper (default is acceptable
-            // because restore_context overwrites all memory-scope-sensitive
-            // state from the loaded snapshot anyway).
+            // Route through the ADR-049 lifecycle dispatch surface. The
+            // restore loads the persisted snapshot and runs under its params.
             use scp_core::context::actor::commands::{LifecycleCommand, RestoreContextPayload};
             let (tx, rx) = tokio::sync::oneshot::channel();
             let cmd = LifecycleCommand::RestoreContext {
                 payload: Box::new(RestoreContextPayload {
                     context_id: context_id_owned,
-                    params: scp_core::context::ContextParams::default(),
                 }),
                 reply: tx,
             };
@@ -5815,16 +5794,12 @@ impl crate::scp::PyScp {
             crate::runtime::supervisor(bi).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let sup = sup.clone();
         let context_id = handle.context_id.clone();
-        let core_params = build_core_context_params(&handle.params)?;
 
         crate::actor_wait::block_on_released(py, async move {
             use scp_core::context::actor::commands::{TtlCloseCommand, TtlContextPayload};
             let (tx, rx) = tokio::sync::oneshot::channel();
             let cmd = TtlCloseCommand::ExecuteTtlClose {
-                payload: Box::new(TtlContextPayload {
-                    context_id,
-                    params: core_params,
-                }),
+                payload: Box::new(TtlContextPayload { context_id }),
                 reply: tx,
             };
             sup.dispatch_ttl_close_command(cmd).await.map_err(|e| {
@@ -6409,7 +6384,7 @@ mod tests {
                         scp_core::context::params::Capability::new("messages:read")
                             .expect("known capability"),
                     ],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test()
                 },
                 scp_did::DID(creator.clone()),
                 None,
@@ -7635,7 +7610,7 @@ mod tests {
                     .expect("known capability"),
                 scp_core::context::params::Capability::new("member:ban").expect("known capability"),
             ],
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test()
         };
         rt.block_on(sup.create_context(
             ctx_id.clone(),
@@ -8537,7 +8512,7 @@ mod tests {
                 ctx_id.clone(),
                 scp_core::context::ContextParams {
                     ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test()
                 },
                 scp_did::DID(creator.to_owned()),
                 None,
@@ -8620,7 +8595,7 @@ mod tests {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|_py| {
             // Use serde to produce a valid ContextParams JSON.
-            let params = scp_core::context::ContextParams::default();
+            let params = scp_core::context::ContextParams::for_test();
             let params_json = serde_json::to_string(&params).unwrap();
             let result = eval_invitation(
                 &params_json,
@@ -9949,7 +9924,7 @@ class SlowAgreeCustody(P256Custody):
             ctx_id.clone(),
             scp_core::context::ContextParams {
                 ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                ..scp_core::context::ContextParams::default()
+                ..scp_core::context::ContextParams::for_test()
             },
             scp_did::DID(did),
             None,
@@ -10030,7 +10005,7 @@ class SlowAgreeCustody(P256Custody):
             ctx_id.clone(),
             scp_core::context::ContextParams {
                 ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                ..scp_core::context::ContextParams::default()
+                ..scp_core::context::ContextParams::for_test()
             },
             scp_did::DID(did.clone()),
             None,
@@ -10109,7 +10084,7 @@ class SlowAgreeCustody(P256Custody):
                         scp_core::context::params::Capability::new("messages:read")
                             .expect("known capability"),
                     ],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test()
                 },
                 scp_did::DID(creator.clone()),
                 None,
@@ -10959,7 +10934,7 @@ class SlowAgreeCustody(P256Custody):
     fn evaluate_invitation_accepts_spending_json() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|_py| {
-            let params = scp_core::context::ContextParams::default();
+            let params = scp_core::context::ContextParams::for_test();
             let params_json = serde_json::to_string(&params).unwrap();
             let spending_json = r#"{"has_spending_ucan":true,"configured_adapters":["x402"],"available_balance":10000}"#;
 
@@ -10984,7 +10959,7 @@ class SlowAgreeCustody(P256Custody):
     fn evaluate_invitation_rejects_invalid_spending_json() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|_py| {
-            let params = scp_core::context::ContextParams::default();
+            let params = scp_core::context::ContextParams::for_test();
             let params_json = serde_json::to_string(&params).unwrap();
 
             let result = eval_invitation(
@@ -11003,7 +10978,7 @@ class SlowAgreeCustody(P256Custody):
     fn evaluate_invitation_none_spending_accepted() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|_py| {
-            let params = scp_core::context::ContextParams::default();
+            let params = scp_core::context::ContextParams::for_test();
             let params_json = serde_json::to_string(&params).unwrap();
 
             let result = eval_invitation(
@@ -11067,7 +11042,7 @@ class SlowAgreeCustody(P256Custody):
                     scp_core::context::params::Capability::new("governance:vote")
                         .expect("known capability"),
                 ],
-                ..scp_core::context::ContextParams::default()
+                ..scp_core::context::ContextParams::for_test()
             };
             rt.block_on(sup.create_context(
                 ctx_id.clone(),
@@ -11333,7 +11308,7 @@ class SignOnlyCustody:
                 ctx_id.clone(),
                 scp_core::context::ContextParams {
                     ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test()
                 },
                 scp_did::DID(creator.clone()),
                 None,
@@ -11658,7 +11633,7 @@ class SignOnlyCustody:
                     ctx_id.clone(),
                     scp_core::context::ContextParams {
                         ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                        ..scp_core::context::ContextParams::default()
+                        ..scp_core::context::ContextParams::for_test()
                     },
                     scp_did::DID(did.clone()),
                     None,

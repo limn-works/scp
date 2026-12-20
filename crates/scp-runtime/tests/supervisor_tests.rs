@@ -733,22 +733,19 @@ async fn contexts_of_one_identity_share_its_wrapping_key_across_a_restore() {
     let identity = sup.node_identity().unwrap();
     let ctx_a = hex::encode([0xA1u8; 32]);
     let ctx_b = hex::encode([0xB2u8; 32]);
-    let mut handle_a = None;
     for ctx in [&ctx_a, &ctx_b] {
-        let handle = sup
-            .create_context(
-                ctx.clone(),
-                scp_protocol::context::ContextParams {
-                    ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                    ..Default::default()
-                },
-                identity.clone(),
-                None,
-                Vec::new(),
-            )
-            .await
-            .unwrap();
-        handle_a.get_or_insert(handle);
+        sup.create_context(
+            ctx.clone(),
+            scp_protocol::context::ContextParams {
+                ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+                ..scp_protocol::context::ContextParams::for_test()
+            },
+            identity.clone(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
     }
     let key = sup.load_wrapping_key_for_test(&identity).await.unwrap();
     let owner = *key.public();
@@ -756,9 +753,7 @@ async fn contexts_of_one_identity_share_its_wrapping_key_across_a_restore() {
     assert_eq!(persisted_own_wrapping_key(&contexts, &ctx_b), Some(owner));
 
     assert!(sup.despawn_actor(&ctx_a).await);
-    sup.restore_context(&ctx_a, &handle_a.unwrap())
-        .await
-        .unwrap();
+    sup.restore_context(&ctx_a).await.unwrap();
     let after = sup.load_wrapping_key_for_test(&identity).await.unwrap();
     assert!(
         Arc::ptr_eq(&key, &after),
@@ -798,19 +793,18 @@ async fn context_relay_set_is_set_at_create_and_installed_on_restore() {
             .map(|snapshot| snapshot.relay_urls.clone())
     };
 
-    let handle = sup
-        .create_context(
-            ctx.clone(),
-            scp_protocol::context::ContextParams {
-                ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..Default::default()
-            },
-            identity,
-            None,
-            vec![RELAY_B.to_owned(), RELAY_A.to_owned(), RELAY_B.to_owned()],
-        )
-        .await
-        .unwrap();
+    sup.create_context(
+        ctx.clone(),
+        scp_protocol::context::ContextParams {
+            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+            ..scp_protocol::context::ContextParams::for_test()
+        },
+        identity,
+        None,
+        vec![RELAY_B.to_owned(), RELAY_A.to_owned(), RELAY_B.to_owned()],
+    )
+    .await
+    .unwrap();
     assert_eq!(
         stored(&contexts),
         Some(vec![RELAY_B.to_owned(), RELAY_A.to_owned()]),
@@ -822,13 +816,55 @@ async fn context_relay_set_is_set_at_create_and_installed_on_restore() {
         .get_mut(&ctx)
         .expect("context persisted")
         .relay_urls = vec![RELAY_C.to_owned()];
-    sup.restore_context(&ctx, &handle).await.unwrap();
+    sup.restore_context(&ctx).await.unwrap();
     contexts.remove(&ctx);
     sup.flush_all_contexts().await.unwrap();
     assert_eq!(
         stored(&contexts),
         Some(vec![RELAY_C.to_owned()]),
         "restore installs the stored relay set on the live actor"
+    );
+}
+
+/// A restore runs under the params its persisted snapshot holds. The restore
+/// command carries no params, so no caller can restore a context under
+/// params other than its own; the restored actor's handle reports exactly the
+/// params the context was created with.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_runs_under_the_snapshot_params() {
+    use scp_protocol::context::params::{ContextMode, MemoryScope};
+    use scp_protocol::context::roles::Capability;
+    let persistence = MapPersistence::default();
+    let sup = supervisor_with_clock_and_persistence(
+        Arc::new(TestClock::new(1_700_000_000)),
+        Box::new(persistence),
+    );
+    let identity = sup.node_identity().unwrap();
+    let ctx = hex::encode([0xC7u8; 32]);
+    let params = scp_protocol::context::ContextParams {
+        mode: ContextMode::Encrypted,
+        memory_scope: MemoryScope::Full,
+        ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
+        max_chain_depth: Some(3),
+        ..scp_protocol::context::ContextParams::for_test()
+    };
+    assert_ne!(
+        params,
+        scp_protocol::context::ContextParams::for_test(),
+        "the fixture's params differ from the test defaults"
+    );
+    sup.create_context(ctx.clone(), params.clone(), identity, None, Vec::new())
+        .await
+        .unwrap();
+
+    assert!(sup.despawn_actor(&ctx).await);
+    sup.restore_context(&ctx).await.unwrap();
+
+    assert_eq!(
+        sup.context_params(&ctx).await,
+        Some(params),
+        "the restored actor holds the params the context was created with"
     );
 }
 
@@ -851,7 +887,7 @@ async fn created_relay_set(
         ctx.clone(),
         scp_protocol::context::ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..Default::default()
+            ..scp_protocol::context::ContextParams::for_test()
         },
         identity,
         None,
@@ -903,25 +939,24 @@ async fn restored_relay_set(ctx_byte: u8, stored: &[&str]) -> Option<Vec<String>
     );
     let identity = sup.node_identity().unwrap();
     let ctx = hex::encode([ctx_byte; 32]);
-    let handle = sup
-        .create_context(
-            ctx.clone(),
-            scp_protocol::context::ContextParams {
-                ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..Default::default()
-            },
-            identity,
-            None,
-            vec!["wss://relay-z.example".to_owned()],
-        )
-        .await
-        .unwrap();
+    sup.create_context(
+        ctx.clone(),
+        scp_protocol::context::ContextParams {
+            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+            ..scp_protocol::context::ContextParams::for_test()
+        },
+        identity,
+        None,
+        vec!["wss://relay-z.example".to_owned()],
+    )
+    .await
+    .unwrap();
     assert!(sup.despawn_actor(&ctx).await);
     contexts
         .get_mut(&ctx)
         .expect("context persisted")
         .relay_urls = stored.iter().map(|u| (*u).to_owned()).collect();
-    sup.restore_context(&ctx, &handle)
+    sup.restore_context(&ctx)
         .await
         .expect("restore succeeds whatever the relay URLs");
     contexts.remove(&ctx);
@@ -974,7 +1009,7 @@ async fn push_routing_ids_group_by_relay_and_follow_the_local_pseudonym() {
     let identity = sup.node_identity().unwrap();
     let params = || scp_protocol::context::ContextParams {
         ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-        ..Default::default()
+        ..scp_protocol::context::ContextParams::for_test()
     };
     let ctx_a = hex::encode([0xA0u8; 32]);
     let ctx_b = hex::encode([0xB0u8; 32]);
@@ -1057,7 +1092,7 @@ async fn create_push_context(sup: &Arc<Supervisor>, ctx_id: &str, relay_urls: &[
         ctx_id.to_owned(),
         scp_protocol::context::ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..Default::default()
+            ..scp_protocol::context::ContextParams::for_test()
         },
         identity,
         Some([0x5A; 32]),
@@ -2291,7 +2326,7 @@ fn supervisor_with_event_log_and_resolver(
 /// export/restore tests below only exercise the crypto MATERIAL + floors, not
 /// the §5.13.3 binding, so any well-formed extension suffices.
 fn test_ctx_ext(ctx: &[u8; 32]) -> scp_protocol::context::ScpContextExtension {
-    let params = scp_protocol::context::ContextParams::default();
+    let params = scp_protocol::context::ContextParams::for_test();
     scp_protocol::context::ScpContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
         context_id: hex::encode(ctx),
         creator_did: DID(String::new()),
@@ -2318,7 +2353,7 @@ fn verified_test_floors(
         restored,
         &hex::encode(ctx),
         "",
-        &scp_protocol::context::ContextParams::default(),
+        &scp_protocol::context::ContextParams::for_test(),
         1_700_000_000,
         1_700_000_000,
         "test",
@@ -2639,7 +2674,7 @@ async fn actor_owned_ttl_arm_fires_and_despawns_self() {
         ctx_key.clone(),
         scp_protocol::context::params::ContextParams {
             ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     align_role_state_with_genesis(&mut state);
@@ -2919,7 +2954,7 @@ async fn restore_rearms_ttl_from_convergent_deadline() {
         scp_protocol::context::params::ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
             ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     align_role_state_with_genesis(&mut state);
@@ -3033,7 +3068,7 @@ async fn restore_active_with_no_ttl_remaining() {
             // re-arms (D1). The promotion-disarm case (`params.ttl == None`)
             // is covered by `restore_promoted_context_does_not_re_expire`.
             memory_scope: scp_protocol::context::params::MemoryScope::Ephemeral,
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     align_role_state_with_genesis(&mut state);
@@ -3139,7 +3174,7 @@ async fn restore_promoted_context_does_not_re_expire() {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
             ttl: None,
             memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     align_role_state_with_genesis(&mut state);
@@ -3224,7 +3259,7 @@ async fn restore_created_full_scope_with_ttl_re_arms() {
             // Created `Full` scope (NOT promoted) — the case the old gate
             // mis-classified.
             memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     align_role_state_with_genesis(&mut state);
@@ -3322,7 +3357,7 @@ async fn restore_preserves_extended_ttl_deadline() {
         scp_protocol::context::params::ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
             ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     align_role_state_with_genesis(&mut state);
@@ -3564,7 +3599,7 @@ async fn ttl_expiry_aborts_when_convergent_deadline_is_none() {
             // prune-immune authority that drives the derivation to `None`.
             ttl: None,
             memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     align_role_state_with_genesis(&mut state);
@@ -3668,7 +3703,7 @@ async fn finalize_close_explicit_stamps_actual_close_time() {
         scp_protocol::context::params::ContextParams {
             ttl: Some(std::time::Duration::from_secs(CREATE_TTL)),
             memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     align_role_state_with_genesis(&mut state);
@@ -3858,7 +3893,7 @@ async fn a_checkpoint_whose_prune_fails_returns_the_error() {
     );
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_id.clone(),
-        scp_protocol::context::params::ContextParams::default(),
+        scp_protocol::context::params::ContextParams::for_test(),
     );
     align_role_state_with_genesis(&mut state);
     state
@@ -3976,7 +4011,7 @@ async fn retry_stamps_convergent_leaf_timestamp() {
         scp_protocol::context::params::ContextParams {
             ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
             memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     align_role_state_with_genesis(&mut state);
@@ -4117,7 +4152,7 @@ async fn retry_stamps_extended_convergent_deadline() {
         scp_protocol::context::params::ContextParams {
             ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
             memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     align_role_state_with_genesis(&mut state);
@@ -4225,7 +4260,7 @@ impl TwoMemberTtlContext {
                     scp_protocol::context::roles::Capability::GovernancePropose,
                 ],
                 ttl: Some(std::time::Duration::from_secs(3_600)),
-                ..Default::default()
+                ..scp_protocol::context::ContextParams::for_test()
             },
             admin.clone(),
             None,
@@ -4404,7 +4439,7 @@ async fn an_unreadable_log_at_expiry_stamps_no_shortened_deadline() {
         scp_protocol::context::params::ContextParams {
             ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
             memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     align_role_state_with_genesis(&mut state);
@@ -4490,7 +4525,7 @@ async fn reconcile_timers_idempotent_no_rearm_when_deadline_unchanged() {
         ctx_key.clone(),
         scp_protocol::context::params::ContextParams {
             ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     align_role_state_with_genesis(&mut state);
@@ -5400,7 +5435,7 @@ fn import_test_snapshot(
     // A non-empty ceiling: import runs the params validator, which refuses an empty one.
     let context_params = ContextParams {
         ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let role_state = ContextRoleState::from_genesis(
         context_id,
@@ -5899,7 +5934,7 @@ async fn imported_snapshot_with_out_of_ceiling_grant_is_denied() {
     snapshot.context_params = ContextParams {
         ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
         ceiling_policy: CeilingPolicy::Governed,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let mut role_state = ContextRoleState::from_genesis(
         context_id,
@@ -7285,7 +7320,7 @@ fn rule9_params() -> scp_protocol::context::ContextParams {
             on_membership_change: false,
         }),
         ttl: Some(std::time::Duration::from_secs(RULE9_TTL_SECS)),
-        ..Default::default()
+        ..scp_protocol::context::ContextParams::for_test()
     }
 }
 
@@ -7605,8 +7640,7 @@ async fn rule9_restore(
     snapshot.creation_timestamp_secs = snapshot_t0;
     let stored = serde_json::to_value(&snapshot).expect("snapshot to JSON");
     contexts.insert(context_id.clone(), snapshot);
-    let handle = scp_runtime_core::context::ContextHandle::new(context_id.clone(), rule9_params());
-    let result = sup.restore_context(&context_id, &handle).await;
+    let result = sup.restore_context(&context_id).await;
     (result, sup, contexts, context_id, stored)
 }
 
@@ -7813,9 +7847,7 @@ async fn a_restore_refused_by_the_event_log_merges_no_replay_floor() {
             Some(CommittedT0::Value(RULE9_T0)),
         );
         contexts.insert(context_id.clone(), snapshot);
-        let handle =
-            scp_runtime_core::context::ContextHandle::new(context_id.clone(), rule9_params());
-        let result = sup.restore_context(&context_id, &handle).await;
+        let result = sup.restore_context(&context_id).await;
         let floors = sup.export_sender_key_epochs_for_test(
             &scp_runtime_core::context::state::context_id_to_bytes(&context_id),
         );
@@ -7867,9 +7899,8 @@ async fn a_refused_restore_hydrates_no_event_log_and_merges_no_replay_floor() {
     );
     snapshot.creation_timestamp_secs = RULE9_T0 + 60;
     contexts.insert(context_id.clone(), snapshot);
-    let handle = scp_runtime_core::context::ContextHandle::new(context_id.clone(), rule9_params());
     let err = sup
-        .restore_context(&context_id, &handle)
+        .restore_context(&context_id)
         .await
         .expect_err("a T0 mismatch must be refused");
     assert!(
@@ -7938,8 +7969,7 @@ async fn a_keyless_restore_installs_no_creation_timestamp_and_keeps_its_snapshot
             RULE9_T0,
         );
     contexts.insert(context_id.clone(), snapshot);
-    let handle = scp_runtime_core::context::ContextHandle::new(context_id.clone(), rule9_params());
-    sup.restore_context(&context_id, &handle)
+    sup.restore_context(&context_id)
         .await
         .expect("a keyless snapshot restores");
     let ids = sup
@@ -8711,7 +8741,7 @@ async fn create_after_terminal_snapshot_is_refused() {
                 ctx_id.to_owned(),
                 scp_protocol::context::ContextParams {
                     ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                    ..scp_protocol::context::ContextParams::default()
+                    ..scp_protocol::context::ContextParams::for_test()
                 },
                 DID(creator.to_owned()),
                 None,
@@ -8748,7 +8778,7 @@ async fn create_over_absent_snapshot_still_creates() {
             ctx_id.to_owned(),
             scp_protocol::context::ContextParams {
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..scp_protocol::context::ContextParams::default()
+                ..scp_protocol::context::ContextParams::for_test()
             },
             DID(creator.to_owned()),
             None,
@@ -8769,7 +8799,7 @@ async fn create_after_shutdown_keeps_supervisor_shut_down() {
     let sup = supervisor_with_clock_and_persistence(clock, Box::new(MapPersistence::default()));
     let params = || scp_protocol::context::ContextParams {
         ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-        ..scp_protocol::context::ContextParams::default()
+        ..scp_protocol::context::ContextParams::for_test()
     };
 
     sup.create_context(
@@ -9287,7 +9317,7 @@ async fn a_failed_create_restores_the_crash_window_before_it_replies() {
         &id,
         ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         },
     );
     let (seen, reply) = state_read_at_reply(&sup, &id, rx, cmd).await;
@@ -9310,7 +9340,7 @@ async fn a_failed_create_restores_the_crash_window_before_it_replies() {
         &id,
         ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         },
     );
     let (seen, reply) = state_read_at_reply(&sup, &id, rx, cmd).await;
@@ -9329,7 +9359,7 @@ async fn a_failed_create_restores_the_crash_window_before_it_replies() {
         &id,
         ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         },
     );
     let (seen, reply) = state_read_at_reply(&sup, &id, rx, cmd).await;
@@ -9351,7 +9381,7 @@ async fn a_failed_create_restores_the_crash_window_before_it_replies() {
     let params = ContextParams {
         min_protocol_version: Some((9, 0)),
         ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let (cmd, rx) = reply_order_create(&id, params);
     let (seen, reply) = state_read_at_reply(&sup, &id, rx, cmd).await;
@@ -9691,7 +9721,7 @@ async fn respawn_from_coalesce_lagged_snapshot_max_merges_floor() {
     // bound to precisely those values.
     let ctx_params = scp_protocol::context::ContextParams {
         ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-        ..scp_protocol::context::ContextParams::default()
+        ..scp_protocol::context::ContextParams::for_test()
     };
     // The committed genesis creator must equal the snapshot's
     // `role_state.creator_did` so the restore-time §5.13.3 rule-8 creator
@@ -11437,7 +11467,7 @@ async fn create_context_fails_closed_without_the_owners_wrapping_custody() {
             ctx.clone(),
             scp_protocol::context::ContextParams {
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..Default::default()
+                ..scp_protocol::context::ContextParams::for_test()
             },
             identity,
             None,
@@ -11474,7 +11504,7 @@ async fn create_restore_and_import_return_a_wrapping_key_load_failure_before_any
     let ctx = hex::encode([0xC6u8; 32]);
     let params = scp_protocol::context::ContextParams {
         ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-        ..Default::default()
+        ..scp_protocol::context::ContextParams::for_test()
     };
     // A valid export from a supervisor that has custody, so the import
     // passes its export check and reaches the wrapping-key load.
@@ -11520,8 +11550,7 @@ async fn create_restore_and_import_return_a_wrapping_key_load_failure_before_any
         "{err:?}"
     );
 
-    let handle = scp_runtime_core::context::ContextHandle::new(ctx.clone(), params);
-    let err = tokio::time::timeout(budget, sup.restore_context(&ctx, &handle))
+    let err = tokio::time::timeout(budget, sup.restore_context(&ctx))
         .await
         .expect("restore returns without taking bootstrap_spawn_lock")
         .unwrap_err();
@@ -11628,7 +11657,7 @@ fn durable_with_failing_contacts() -> DurableProviders {
 fn first_contact_params() -> scp_protocol::context::ContextParams {
     scp_protocol::context::ContextParams {
         ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-        ..Default::default()
+        ..scp_protocol::context::ContextParams::for_test()
     }
 }
 
@@ -11677,16 +11706,15 @@ async fn create_stores_the_first_relay_contact_and_restore_keeps_it() {
     );
     let identity = sup.node_identity().unwrap();
     let ctx = hex::encode([0xE1u8; 32]);
-    let handle = sup
-        .create_context(
-            ctx.clone(),
-            first_contact_params(),
-            identity,
-            None,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+    sup.create_context(
+        ctx.clone(),
+        first_contact_params(),
+        identity,
+        None,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
     let contacts = sup.relay_contact_store();
     assert_eq!(
         contacts.load_last_relay_contact(&ctx).await.unwrap(),
@@ -11700,7 +11728,7 @@ async fn create_stores_the_first_relay_contact_and_restore_keeps_it() {
         .unwrap();
     assert!(sup.despawn_actor(&ctx).await);
     sup.wrapping_keys_for_test().clear();
-    sup.restore_context(&ctx, &handle).await.unwrap();
+    sup.restore_context(&ctx).await.unwrap();
     assert!(
         sup.lookup_for_test(&ctx).is_some(),
         "the context is restored"
@@ -12480,8 +12508,7 @@ async fn a_restore_or_respawn_of_an_unsettled_first_state_is_busy() {
         "the snapshot is written"
     );
 
-    let handle = scp_runtime_core::context::ContextHandle::new(ctx.clone(), first_contact_params());
-    let err = sup.restore_context(&ctx, &handle).await.unwrap_err();
+    let err = sup.restore_context(&ctx).await.unwrap_err();
     assert!(
         matches!(&err, ContextError::ActorBusy(msg) if msg.contains("retry")),
         "{err:?}"
@@ -12503,8 +12530,7 @@ async fn a_restore_or_respawn_of_an_unsettled_first_state_is_busy() {
         !persistence.contexts.contains_key(&ctx),
         "the snapshot is deleted"
     );
-    let handle = scp_runtime_core::context::ContextHandle::new(ctx.clone(), first_contact_params());
-    let err = sup.restore_context(&ctx, &handle).await.unwrap_err();
+    let err = sup.restore_context(&ctx).await.unwrap_err();
     assert!(
         !matches!(err, ContextError::ActorBusy(_)),
         "the claim is released after the rollback: {err:?}"
@@ -12981,11 +13007,11 @@ async fn no_wrapping_custody_call_runs_under_write_lock_or_bootstrap_spawn_lock(
     let identity = sup.node_identity().unwrap();
     let params = scp_protocol::context::ContextParams {
         ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-        ..Default::default()
+        ..scp_protocol::context::ContextParams::for_test()
     };
 
     let ctx = hex::encode([0xD1u8; 32]);
-    let handle = assert_custody_called(
+    assert_custody_called(
         &custody,
         "CreateContext",
         sup.create_context(
@@ -13001,7 +13027,7 @@ async fn no_wrapping_custody_call_runs_under_write_lock_or_bootstrap_spawn_lock(
 
     assert!(sup.despawn_actor(&ctx).await);
     sup.wrapping_keys_for_test().clear();
-    assert_custody_called(&custody, "Restore", sup.restore_context(&ctx, &handle))
+    assert_custody_called(&custody, "Restore", sup.restore_context(&ctx))
         .await
         .unwrap();
 
@@ -14199,7 +14225,7 @@ async fn recovery_direct_keys_real_context_via_chokepoint_not_raw_primitive() {
             context_id.clone(),
             scp_protocol::context::ContextParams {
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..scp_protocol::context::ContextParams::default()
+                ..scp_protocol::context::ContextParams::for_test()
             },
             creator,
             None,
@@ -23006,7 +23032,7 @@ fn build_prepared_a_fields_with_escrow_for_test()
     let payee = DID("did:example:xctx-drain-payee".to_owned());
     let handle = scp_runtime_core::context::ContextHandle::new(
         "ctx-drain-escrow".to_owned(),
-        ContextParams::default(),
+        ContextParams::for_test(),
     );
     let role_state = ContextRoleState::new(
         "ctx-drain-escrow",
@@ -23136,7 +23162,7 @@ fn build_prepared_a_fields_for_test() -> scp_runtime_core::context::actor::comma
     let invoker = DID("did:example:xctx-extractor".to_owned());
     let handle = scp_runtime_core::context::ContextHandle::new(
         "ctx-extractor".to_owned(),
-        ContextParams::default(),
+        ContextParams::for_test(),
     );
     let role_state = ContextRoleState::new(
         "ctx-extractor",

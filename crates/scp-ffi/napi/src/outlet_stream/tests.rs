@@ -1414,7 +1414,6 @@ mod xctx_streaming_saga_tests {
         let cmd = LifecycleCommand::CloseContext {
             payload: Box::new(CloseContextPayload {
                 context_id: context_id.to_owned(),
-                params: scp_core::context::ContextParams::default(),
                 initiator_did: scp_did::DID(initiator_did.to_owned()),
             }),
             reply: tx,

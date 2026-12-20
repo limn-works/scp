@@ -1035,7 +1035,7 @@ mod manager_read_tests {
         let supervisor = Arc::clone(crate::runtime::supervisor(&bi).unwrap());
         let params = scp_core::context::ContextParams {
             ceiling: vec![scp_core::context::params::Capability::new("messages:read").unwrap()],
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test()
         };
         crate::runtime()
             .unwrap()
@@ -1083,7 +1083,7 @@ mod manager_read_tests {
         let supervisor = Arc::clone(crate::runtime::supervisor(&bi).unwrap());
         let params = scp_core::context::ContextParams {
             ceiling: vec![scp_core::context::params::Capability::new("messages:read").unwrap()],
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test()
         };
         crate::runtime()
             .unwrap()

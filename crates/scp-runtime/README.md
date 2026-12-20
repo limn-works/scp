@@ -72,7 +72,7 @@ let supervisor = test_supervisor(
 //     ContextError::CeilingRequired(CeilingDeclaration::Empty))`.
 let params = ContextParams {
     ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-    ..ContextParams::default()     // encrypted mode, default TTL
+    ..ContextParams::for_test()     // encrypted mode, default TTL
 };
 let handle = supervisor
     .create_context(

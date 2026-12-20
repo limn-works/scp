@@ -247,7 +247,7 @@ fn governance_params_with_outlets() -> ContextParams {
             Capability::OutletRegister,
             Capability::OutletCallAll,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     }
 }
 

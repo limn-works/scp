@@ -111,7 +111,7 @@ mod tests {
         for path in paths {
             let mut state = encrypted([0x77; 32]);
             let context_id = state.handle.context_id().to_owned();
-            state.handle = ContextHandle::new(context_id, ContextParams::default());
+            state.handle = ContextHandle::new(context_id, ContextParams::for_test());
             assert!(
                 state.handle.transition_to(&ContextState::Active).is_ok(),
                 "Creating to Active"

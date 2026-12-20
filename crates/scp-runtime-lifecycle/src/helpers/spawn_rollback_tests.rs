@@ -41,7 +41,7 @@ fn import_test_snapshot(
     // A non-empty ceiling: import runs the params validator, which refuses an empty one.
     let context_params = ContextParams {
         ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let role_state = ContextRoleState::from_genesis(
         context_id,
@@ -210,7 +210,7 @@ fn durable_over_one_store() -> DurableProviders {
 fn first_contact_params() -> scp_protocol::context::ContextParams {
     scp_protocol::context::ContextParams {
         ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-        ..Default::default()
+        ..scp_protocol::context::ContextParams::for_test()
     }
 }
 

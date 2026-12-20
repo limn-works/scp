@@ -3885,7 +3885,7 @@ mod tests {
         let params = ContextParams {
             mode,
             ceiling: test_ceiling().iter().cloned().collect(),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         ContextRoleState::from_genesis(
             "ctx-mode",
@@ -3958,7 +3958,7 @@ mod tests {
                         name,
                         HashSet::from([Capability::MessagesRead]),
                     )],
-                    ..ContextParams::default()
+                    ..ContextParams::for_test()
                 };
                 let err = ContextRoleState::check_genesis_roles(&params).unwrap_err();
                 assert!(
@@ -6100,7 +6100,7 @@ mod tests {
                 .into_iter()
                 .cloned()
                 .collect(),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let decoded = ContextRoleState::from_record(record, "ctx-1", 0, &params).expect("rebuild");
 
@@ -7094,7 +7094,7 @@ mod tests {
                     .map(|s| scp_did::DID((*s).to_owned()))
                     .collect(),
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         }
     }
 

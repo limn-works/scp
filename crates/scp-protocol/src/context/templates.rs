@@ -319,7 +319,17 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             min_protocol_version: None,
             consequence_rules: Vec::new(),
             allow_automatic_access_revocation: false,
-            ..ContextParams::default()
+            stream_window_default: crate::context::params::default_stream_window_default(),
+            stream_credit_stall_secs: crate::context::params::default_stream_credit_stall_secs(),
+            stream_cancel_ack_secs: crate::context::params::default_stream_cancel_ack_secs(),
+            stream_ucan_recheck_secs: crate::context::params::default_stream_ucan_recheck_secs(),
+            max_concurrent_inbound_streams_per_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+            max_concurrent_inbound_streams_per_origin_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+            max_concurrent_inbound_streams_per_outlet:
+                crate::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+            pseudonym_rotation: None,
         },
         TemplateId::BilateralPersistent => ContextParams {
             mode: ContextMode::Encrypted,
@@ -344,7 +354,17 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             min_protocol_version: None,
             consequence_rules: Vec::new(),
             allow_automatic_access_revocation: false,
-            ..ContextParams::default()
+            stream_window_default: crate::context::params::default_stream_window_default(),
+            stream_credit_stall_secs: crate::context::params::default_stream_credit_stall_secs(),
+            stream_cancel_ack_secs: crate::context::params::default_stream_cancel_ack_secs(),
+            stream_ucan_recheck_secs: crate::context::params::default_stream_ucan_recheck_secs(),
+            max_concurrent_inbound_streams_per_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+            max_concurrent_inbound_streams_per_origin_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+            max_concurrent_inbound_streams_per_outlet:
+                crate::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+            pseudonym_rotation: None,
         },
         TemplateId::Coordination => ContextParams {
             mode: ContextMode::Encrypted,
@@ -369,7 +389,17 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             min_protocol_version: None,
             consequence_rules: Vec::new(),
             allow_automatic_access_revocation: false,
-            ..ContextParams::default()
+            stream_window_default: crate::context::params::default_stream_window_default(),
+            stream_credit_stall_secs: crate::context::params::default_stream_credit_stall_secs(),
+            stream_cancel_ack_secs: crate::context::params::default_stream_cancel_ack_secs(),
+            stream_ucan_recheck_secs: crate::context::params::default_stream_ucan_recheck_secs(),
+            max_concurrent_inbound_streams_per_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+            max_concurrent_inbound_streams_per_origin_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+            max_concurrent_inbound_streams_per_outlet:
+                crate::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+            pseudonym_rotation: None,
         },
         TemplateId::GroupDiscussion => ContextParams {
             mode: ContextMode::Encrypted,
@@ -394,7 +424,17 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             min_protocol_version: None,
             consequence_rules: Vec::new(),
             allow_automatic_access_revocation: false,
-            ..ContextParams::default()
+            stream_window_default: crate::context::params::default_stream_window_default(),
+            stream_credit_stall_secs: crate::context::params::default_stream_credit_stall_secs(),
+            stream_cancel_ack_secs: crate::context::params::default_stream_cancel_ack_secs(),
+            stream_ucan_recheck_secs: crate::context::params::default_stream_ucan_recheck_secs(),
+            max_concurrent_inbound_streams_per_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+            max_concurrent_inbound_streams_per_origin_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+            max_concurrent_inbound_streams_per_outlet:
+                crate::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+            pseudonym_rotation: None,
         },
         TemplateId::PublicBroadcast => ContextParams {
             mode: ContextMode::Broadcast,
@@ -422,7 +462,17 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             min_protocol_version: None,
             consequence_rules: Vec::new(),
             allow_automatic_access_revocation: false,
-            ..ContextParams::default()
+            stream_window_default: crate::context::params::default_stream_window_default(),
+            stream_credit_stall_secs: crate::context::params::default_stream_credit_stall_secs(),
+            stream_cancel_ack_secs: crate::context::params::default_stream_cancel_ack_secs(),
+            stream_ucan_recheck_secs: crate::context::params::default_stream_ucan_recheck_secs(),
+            max_concurrent_inbound_streams_per_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+            max_concurrent_inbound_streams_per_origin_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+            max_concurrent_inbound_streams_per_outlet:
+                crate::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+            pseudonym_rotation: None,
         },
         TemplateId::GatedBroadcast => ContextParams {
             mode: ContextMode::Broadcast,
@@ -450,7 +500,17 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             min_protocol_version: None,
             consequence_rules: Vec::new(),
             allow_automatic_access_revocation: false,
-            ..ContextParams::default()
+            stream_window_default: crate::context::params::default_stream_window_default(),
+            stream_credit_stall_secs: crate::context::params::default_stream_credit_stall_secs(),
+            stream_cancel_ack_secs: crate::context::params::default_stream_cancel_ack_secs(),
+            stream_ucan_recheck_secs: crate::context::params::default_stream_ucan_recheck_secs(),
+            max_concurrent_inbound_streams_per_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+            max_concurrent_inbound_streams_per_origin_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+            max_concurrent_inbound_streams_per_outlet:
+                crate::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+            pseudonym_rotation: None,
         },
         TemplateId::OutletInterfaceTemplate => ContextParams {
             mode: ContextMode::Encrypted,
@@ -475,7 +535,17 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             min_protocol_version: None,
             consequence_rules: Vec::new(),
             allow_automatic_access_revocation: false,
-            ..ContextParams::default()
+            stream_window_default: crate::context::params::default_stream_window_default(),
+            stream_credit_stall_secs: crate::context::params::default_stream_credit_stall_secs(),
+            stream_cancel_ack_secs: crate::context::params::default_stream_cancel_ack_secs(),
+            stream_ucan_recheck_secs: crate::context::params::default_stream_ucan_recheck_secs(),
+            max_concurrent_inbound_streams_per_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+            max_concurrent_inbound_streams_per_origin_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+            max_concurrent_inbound_streams_per_outlet:
+                crate::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+            pseudonym_rotation: None,
         },
         // Extends scp:template/outlet-interface -- same ceiling and governance,
         // but economic_policy is caller-provided and validated separately.
@@ -502,7 +572,17 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             min_protocol_version: None,
             consequence_rules: Vec::new(),
             allow_automatic_access_revocation: false,
-            ..ContextParams::default()
+            stream_window_default: crate::context::params::default_stream_window_default(),
+            stream_credit_stall_secs: crate::context::params::default_stream_credit_stall_secs(),
+            stream_cancel_ack_secs: crate::context::params::default_stream_cancel_ack_secs(),
+            stream_ucan_recheck_secs: crate::context::params::default_stream_ucan_recheck_secs(),
+            max_concurrent_inbound_streams_per_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+            max_concurrent_inbound_streams_per_origin_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+            max_concurrent_inbound_streams_per_outlet:
+                crate::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+            pseudonym_rotation: None,
         },
         // Extends scp:template/gated-broadcast -- broadcast mode with gated
         // subscriber admission. economic_policy is caller-provided.
@@ -532,7 +612,17 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             min_protocol_version: None,
             consequence_rules: Vec::new(),
             allow_automatic_access_revocation: false,
-            ..ContextParams::default()
+            stream_window_default: crate::context::params::default_stream_window_default(),
+            stream_credit_stall_secs: crate::context::params::default_stream_credit_stall_secs(),
+            stream_cancel_ack_secs: crate::context::params::default_stream_cancel_ack_secs(),
+            stream_ucan_recheck_secs: crate::context::params::default_stream_ucan_recheck_secs(),
+            max_concurrent_inbound_streams_per_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+            max_concurrent_inbound_streams_per_origin_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+            max_concurrent_inbound_streams_per_outlet:
+                crate::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+            pseudonym_rotation: None,
         },
         // Context: encrypted mode with messaging + outlet invocation
         // ceiling. Discoverable by default so it can be found via DHT. Used
@@ -560,7 +650,17 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             min_protocol_version: None,
             consequence_rules: Vec::new(),
             allow_automatic_access_revocation: false,
-            ..ContextParams::default()
+            stream_window_default: crate::context::params::default_stream_window_default(),
+            stream_credit_stall_secs: crate::context::params::default_stream_credit_stall_secs(),
+            stream_cancel_ack_secs: crate::context::params::default_stream_cancel_ack_secs(),
+            stream_ucan_recheck_secs: crate::context::params::default_stream_ucan_recheck_secs(),
+            max_concurrent_inbound_streams_per_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+            max_concurrent_inbound_streams_per_origin_invoker:
+                crate::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+            max_concurrent_inbound_streams_per_outlet:
+                crate::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+            pseudonym_rotation: None,
         },
     }
 }
@@ -1112,7 +1212,7 @@ mod tests {
 
     #[test]
     fn validate_no_template_id_returns_ok() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         assert!(validate_against_template(&params).is_ok());
     }
 
@@ -2286,7 +2386,7 @@ mod tests {
                 default_rule: ProjectionRule::Public,
                 overrides: vec![],
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let err = validate_context_params(&params).unwrap_err();
         assert!(matches!(err, TemplateError::ProjectionPolicyOnEncrypted));
@@ -2300,7 +2400,7 @@ mod tests {
                 default_rule: ProjectionRule::Public,
                 overrides: vec![],
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(validate_context_params(&params).is_ok());
     }
@@ -2310,7 +2410,7 @@ mod tests {
         let params = ContextParams {
             mode: ContextMode::Encrypted,
             projection_policy: None,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(validate_context_params(&params).is_ok());
     }
@@ -2320,7 +2420,7 @@ mod tests {
         let params = ContextParams {
             mode: ContextMode::Broadcast,
             projection_policy: None,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(validate_context_params(&params).is_ok());
     }

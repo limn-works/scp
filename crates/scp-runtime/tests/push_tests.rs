@@ -274,7 +274,7 @@ async fn create_context(
         hex::encode(context_id),
         scp_protocol::context::ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..Default::default()
+            ..scp_protocol::context::ContextParams::for_test()
         },
         identity,
         Some(pseudonym),

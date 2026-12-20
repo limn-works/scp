@@ -569,7 +569,7 @@ async fn an_actor_persists_under_its_handle_id_when_the_id_is_not_hex() {
     state.context_id = scp_runtime_core::context::state::context_id_to_bytes(name);
     state.handle = scp_runtime_core::context::ContextHandle::new(
         name.to_owned(),
-        scp_protocol::context::ContextParams::default(),
+        scp_protocol::context::ContextParams::for_test(),
     );
 
     let (tx, rx) = mpsc::channel::<ContextCommand>(4);
@@ -1129,7 +1129,7 @@ fn active_state_with_past_ttl(ctx_byte: u8, now_secs: u64) -> state::PerContextS
         context_id_hex,
         scp_protocol::context::params::ContextParams {
             ttl: Some(std::time::Duration::from_hours(1)),
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     state
@@ -1315,7 +1315,7 @@ async fn execute_ttl_close_transitions_real_context_state() {
         ctx.clone(),
         scp_protocol::context::params::ContextParams {
             ttl: Some(std::time::Duration::from_hours(1)),
-            ..Default::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         },
     );
     state
@@ -1335,7 +1335,6 @@ async fn execute_ttl_close_transitions_real_context_state() {
                     payload: Box::new(
                         scp_runtime_core::context::actor::commands::TtlContextPayload {
                             context_id: ctx.clone(),
-                            params: scp_protocol::context::params::ContextParams::default(),
                         },
                     ),
                     reply,

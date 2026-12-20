@@ -333,7 +333,7 @@ async fn conf_006_create_context() {
     let params = ContextParams {
         mode: ContextMode::Encrypted,
         template_id: Some(TemplateId::GroupDiscussion),
-        ..Default::default()
+        ..ContextParams::for_test()
     };
 
     print_step(2, "Initialize context handle");
@@ -508,7 +508,7 @@ async fn conf_011_context_parameter_update() {
     println!("=== CONF-011: Context Parameter Update ===");
 
     print_step(1, "Create context with default params");
-    let params = ContextParams::default();
+    let params = ContextParams::for_test();
     let handle = ContextHandle::new("conf-011-ctx".to_owned(), params);
     handle.transition_to(&ContextState::Active).unwrap();
 
@@ -586,7 +586,7 @@ fn conf_012_nested_context() {
 async fn conf_013_context_close_lifecycle() {
     println!("=== CONF-013: Context Close Lifecycle ===");
 
-    let handle = ContextHandle::new("conf-013-ctx".to_owned(), ContextParams::default());
+    let handle = ContextHandle::new("conf-013-ctx".to_owned(), ContextParams::for_test());
     handle.transition_to(&ContextState::Active).unwrap();
 
     print_step(1, "Initiate context close");
@@ -1635,7 +1635,7 @@ async fn conf_040_cross_implementation_join() {
     println!("=== CONF-040: Cross-Implementation Context Join ===");
 
     print_step(1, "Implementation A creates context");
-    let handle = ContextHandle::new("conf-040-ctx".to_owned(), ContextParams::default());
+    let handle = ContextHandle::new("conf-040-ctx".to_owned(), ContextParams::for_test());
     handle.transition_to(&ContextState::Active).unwrap();
 
     let mut membership = MembershipState::new();

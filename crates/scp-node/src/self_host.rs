@@ -553,9 +553,8 @@ impl SelfHostDeployer {
             .map_err(|e| SelfHostError::RegisterContext(e.to_string()))?;
             let context_params = scp_core::context::ContextParams {
                 mode: scp_core::context::params::ContextMode::Broadcast,
-                // Broadcast contexts only support `MemoryScope::Full`; the default
-                // scope is `Ephemeral`, which `create_context` rejects for
-                // broadcast mode.
+                // Broadcast contexts only support `MemoryScope::Full`;
+                // `create_context` rejects any other scope for broadcast mode.
                 memory_scope: scp_core::context::params::MemoryScope::Full,
                 // A create must declare a non-empty ceiling (construction.md M2);
                 // the site's author publishes content and its subscribers read
@@ -564,7 +563,33 @@ impl SelfHostDeployer {
                     scp_core::context::roles::Capability::MessagesRead,
                     scp_core::context::roles::Capability::MessagesWrite,
                 ],
-                ..Default::default()
+                ceiling_policy: scp_protocol::context::params::CeilingPolicy::Immutable,
+                promotion_policy: scp_protocol::context::params::PromotionPolicy::NoPromotion,
+                roles: Vec::new(),
+                outlets: Vec::new(),
+                ttl: None,
+                governance: scp_protocol::context::params::GovernanceModel::SingleAdmin,
+                template_id: None,
+                economic_policy: None,
+                metadata_visibility: scp_protocol::context::params::MetadataVisibilityPolicy::default(),
+                projection_policy: None,
+                max_chain_depth: None,
+                max_nesting_depth: None,
+                session_cap: None,
+                counterparty_policy: scp_protocol::provenance::CounterpartyPolicy::default(),
+                participation_requirements: Vec::new(),
+                capability_requirements: scp_protocol::trust::CapabilityRequirements::default(),
+                min_protocol_version: None,
+                consequence_rules: Vec::new(),
+                allow_automatic_access_revocation: false,
+                stream_window_default: scp_protocol::context::params::default_stream_window_default(),
+                stream_credit_stall_secs: scp_protocol::context::params::default_stream_credit_stall_secs(),
+                stream_cancel_ack_secs: scp_protocol::context::params::default_stream_cancel_ack_secs(),
+                stream_ucan_recheck_secs: scp_protocol::context::params::default_stream_ucan_recheck_secs(),
+                max_concurrent_inbound_streams_per_invoker: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+                max_concurrent_inbound_streams_per_origin_invoker: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+                max_concurrent_inbound_streams_per_outlet: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+                pseudonym_rotation: None,
             };
             // The node's own relay hosts the site's context (§5.12.3.1): the
             // public URL it publishes in its DID document, not the loopback

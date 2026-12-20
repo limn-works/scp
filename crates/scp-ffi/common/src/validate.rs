@@ -1744,7 +1744,7 @@ mod tests {
         use scp_protocol::context::roles::RoleDefinition;
         use std::collections::HashSet;
 
-        let mut params = ContextParams::default();
+        let mut params = ContextParams::for_test();
         params.roles.push(RoleDefinition {
             name: "role<xss>".to_owned(),
             capabilities: HashSet::new(),

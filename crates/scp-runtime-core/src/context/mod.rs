@@ -95,7 +95,7 @@ pub use crate::context::push_routes::ContextWakeTarget;
 /// use scp_runtime_core::context::ContextHandle;
 /// use scp_protocol::context::{ContextParams, ContextState};
 ///
-/// let handle = ContextHandle::new("ctx-001".to_owned(), ContextParams::default());
+/// let handle = ContextHandle::new("ctx-001".to_owned(), ContextParams::for_test());
 /// ```
 #[derive(Debug, Clone)]
 pub struct ContextHandle {
@@ -258,13 +258,13 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_starts_in_creating_state() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
         assert_eq!(handle.state(), ContextState::Creating);
     }
 
     #[tokio::test]
     async fn context_handle_context_id() {
-        let handle = ContextHandle::new("ctx-42".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new("ctx-42".to_owned(), ContextParams::for_test());
         assert_eq!(handle.context_id(), "ctx-42");
     }
 
@@ -272,7 +272,7 @@ mod tests {
     async fn context_handle_params() {
         let params = ContextParams {
             mode: ContextMode::Broadcast,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let handle = ContextHandle::new("ctx-1".to_owned(), params.clone());
         assert_eq!(*handle.params(), params);
@@ -280,7 +280,7 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_transition_creating_to_active() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
         let result = handle.transition_to(&ContextState::Active);
         assert_eq!(result.ok(), Some(ContextState::Active));
         assert_eq!(handle.state(), ContextState::Active);
@@ -288,7 +288,7 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_full_lifecycle() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
 
         // Creating -> Active
         let result = handle.transition_to(&ContextState::Active);
@@ -308,7 +308,7 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_expiry_lifecycle() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
 
         // Creating -> Active
         let result = handle.transition_to(&ContextState::Active);
@@ -322,7 +322,7 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_invalid_transition_preserves_state() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
 
         // Creating -> Closing is invalid
         let result = handle.transition_to(&ContextState::Closing);
@@ -334,7 +334,7 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_closed_is_terminal() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
         handle.transition_to(&ContextState::Active).ok();
         handle.transition_to(&ContextState::Closing).ok();
         handle.transition_to(&ContextState::Closed).ok();
@@ -347,7 +347,7 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_expired_is_terminal() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
         handle.transition_to(&ContextState::Active).ok();
         handle.transition_to(&ContextState::Expired).ok();
 
@@ -359,7 +359,7 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_clone_shares_state() {
-        let handle1 = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle1 = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
         let handle2 = handle1.clone();
 
         // Transition via handle1.

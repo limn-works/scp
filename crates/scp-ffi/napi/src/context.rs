@@ -463,7 +463,6 @@ async fn announce_pseudonym_best_effort(
     sup: &scp_core::context::supervisor::Supervisor,
     did: &str,
     context_id: &str,
-    params: scp_core::context::ContextParams,
 ) {
     // Best effort by design (see the UniFFI bridge's
     // `announce_pseudonym_best_effort`): peers recover on the next explicit
@@ -485,7 +484,6 @@ async fn announce_pseudonym_best_effort(
     let cmd = MessagingCommand::SendPseudonymAnnouncement {
         payload: Box::new(SendPseudonymAnnouncementPayload {
             context_id: context_id.to_owned(),
-            params,
             sender_did: DID(did.to_owned()),
             signer,
         }),
@@ -1041,13 +1039,11 @@ pub(crate) async fn context_join_on(
     use scp_core::context::actor::commands::{JoinContextPayload, LifecycleCommand};
     let sup = crate::runtime::supervisor(bi)?;
     let join_ctx_id = context_id.clone();
-    let join_params = core_handle.params().clone();
     {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let cmd = LifecycleCommand::JoinContext {
             payload: Box::new(JoinContextPayload {
                 context_id: join_ctx_id,
-                params: join_params,
                 key_package,
                 spending_ucan,
                 local_pseudonym,
@@ -1070,14 +1066,7 @@ pub(crate) async fn context_join_on(
     // §9.10.4: Send pseudonym announcement to inform existing members.
     // Best-effort: if the signing key is not available, skip silently.
     if local_pseudonym.is_some() {
-        announce_pseudonym_best_effort(
-            bi,
-            sup,
-            &identity_did,
-            &context_id,
-            core_handle.params().clone(),
-        )
-        .await;
+        announce_pseudonym_best_effort(bi, sup, &identity_did, &context_id).await;
     }
 
     // Register the joined context in the known-contexts discovery registry so the
@@ -1662,12 +1651,10 @@ pub(crate) async fn context_leave_on(
     use scp_core::context::actor::commands::{LeaveContextPayload, LifecycleCommand};
     let sup = crate::runtime::supervisor(bi)?;
     let leave_ctx_id = core_handle.context_id().to_owned();
-    let leave_params = core_handle.params().clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let cmd = LifecycleCommand::LeaveContext {
         payload: Box::new(LeaveContextPayload {
             context_id: leave_ctx_id,
-            params: leave_params,
             caller_did: did.clone(),
             member_did: did,
         }),
@@ -1793,7 +1780,6 @@ pub(crate) async fn context_close_on(
         let cmd = LifecycleCommand::CloseContext {
             payload: Box::new(CloseContextPayload {
                 context_id: core_handle.context_id().to_owned(),
-                params: core_handle.params().clone(),
                 initiator_did: did,
             }),
             reply: tx,
@@ -1930,7 +1916,6 @@ pub(crate) async fn context_send_on(
     use scp_core::context::actor::commands::{MessagingCommand, SendMessagePayload};
     let sup = crate::runtime::supervisor(bi)?;
     let context_id = core_handle.context_id().to_owned();
-    let params = core_handle.params().clone();
     // ADR-039 Enforcement-Stack Layer 2: consult the per-instance persona-source
     // seam to choose the send persona (default `#active`; a future determiner —
     // RFC #2242 — overrides it), then resolve BOTH the key handle and the
@@ -1948,7 +1933,6 @@ pub(crate) async fn context_send_on(
     let cmd = MessagingCommand::SendMessage {
         payload: Box::new(SendMessagePayload {
             context_id: context_id.clone(),
-            params,
             sender_did: did,
             payload: payload.clone(),
             signer: command_signer,
@@ -4401,7 +4385,6 @@ pub(crate) async fn context_finalize_close_on(
     let cmd = TtlCloseCommand::FinalizeClose {
         payload: Box::new(TtlContextPayload {
             context_id: core_handle.context_id().to_owned(),
-            params: core_handle.params().clone(),
         }),
         reply: tx,
     };
@@ -4591,11 +4574,8 @@ pub(crate) async fn context_add_checkpoint_cosignature_on(
 
 /// Per-bridge-instance implementation of [`Scp::context_restore`](crate::scp::Scp::context_restore).
 ///
-/// Routed through the ADR-049 lifecycle dispatch surface. The handler
-/// loads the persisted snapshot itself and reconstructs an ephemeral
-/// `ContextHandle` from it — the `ContextParams` supplied here are only
-/// used to initialise the ephemeral wrapper; the handler overwrites all
-/// memory-scope-sensitive state from the loaded snapshot.
+/// Routed through the ADR-049 lifecycle dispatch surface. The restore
+/// loads the persisted snapshot and runs under its params.
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) async fn context_restore_on(
     bi: &NapiBridgeInstance,
@@ -4607,7 +4587,6 @@ pub(crate) async fn context_restore_on(
     let cmd = LifecycleCommand::RestoreContext {
         payload: Box::new(RestoreContextPayload {
             context_id: context_id.clone(),
-            params: scp_core::context::ContextParams::default(),
         }),
         reply: tx,
     };
@@ -4803,7 +4782,6 @@ pub(crate) async fn context_handle_ttl_expiry_on(
     let cmd = TtlCloseCommand::ExecuteTtlClose {
         payload: Box::new(TtlContextPayload {
             context_id: core_handle.context_id().to_owned(),
-            params: core_handle.params().clone(),
         }),
         reply: tx,
     };
@@ -4970,8 +4948,7 @@ pub(crate) async fn context_import_on(
         // reference. Without it, a production node that imports a context derives
         // its routing pseudonym but never announces it, so peers' registries
         // stay stale and app-data fan-out silently misses it.
-        announce_pseudonym_best_effort(bi, sup, &importer_did, &context_id, imported_core_params)
-            .await;
+        announce_pseudonym_best_effort(bi, sup, &importer_did, &context_id).await;
     }
 
     Ok(context_id)
@@ -5019,9 +4996,8 @@ pub(crate) fn validate_capability_declaration_on(
     ceiling_capabilities: Vec<String>,
     role_capabilities: Vec<String>,
 ) -> napi::Result<String> {
-    use scp_core::context::app_sandbox::{CapabilityDeclaration, validate_declaration};
+    use scp_core::context::app_sandbox::{CapabilityDeclaration, check_declaration};
     use scp_core::context::roles::Capability;
-    use scp_core::context::{ContextHandle, ContextParams};
 
     let decl: CapabilityDeclaration = serde_json::from_str(&declaration_json)
         .map_err(|e| NapiError::from_reason(format!("invalid declaration JSON: {e}")))?;
@@ -5047,12 +5023,9 @@ pub(crate) fn validate_capability_declaration_on(
         })
         .collect::<napi::Result<Vec<_>>>()?;
 
-    let handle = ContextHandle::new("validation-context".to_owned(), ContextParams::default());
-
-    let result_json = match validate_declaration(&decl, &ceiling, &role_caps, handle) {
-        Ok(scoped) => {
-            let granted: Vec<String> = scoped
-                .allowed_capabilities()
+    let result_json = match check_declaration(&decl, &ceiling, &role_caps) {
+        Ok(granted_set) => {
+            let granted: Vec<String> = granted_set
                 .iter()
                 .map(std::string::ToString::to_string)
                 .collect();
@@ -5591,7 +5564,6 @@ mod tests {
         let cmd = LifecycleCommand::JoinContext {
             payload: Box::new(JoinContextPayload {
                 context_id: handle.context_id().to_owned(),
-                params: handle.params().clone(),
                 key_package,
                 spending_ucan: None,
                 local_pseudonym: None,
@@ -6760,7 +6732,7 @@ mod tests {
 
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
 
         let handle = test_dispatch_create_context(&bi, &ctx_id, params, creator).await;
@@ -6794,7 +6766,7 @@ mod tests {
         let creator = "did:key:z6MkNapiProjection";
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         test_dispatch_create_context(&bi, &ctx_id, params, DID(creator.to_owned())).await;
         crate::runtime::register_test_context(&bi, &ctx_id);
@@ -6843,7 +6815,7 @@ mod tests {
         let subject_did = "did:key:z6MkNapiSubjectMember";
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         test_dispatch_create_context(&bi, &ctx_id, params, DID(creator.to_owned())).await;
         crate::runtime::register_test_context(&bi, &ctx_id);
@@ -6978,7 +6950,7 @@ mod tests {
         let creator = "did:key:z6MkNapiForgery1";
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         test_dispatch_create_context(&bi, &ctx_id, params, DID(creator.to_owned())).await;
         crate::runtime::register_test_context(&bi, &ctx_id);
@@ -7228,7 +7200,6 @@ mod tests {
         sup.dispatch_lifecycle_command(LifecycleCommand::CloseContext {
             payload: Box::new(CloseContextPayload {
                 context_id: ctx_id.clone(),
-                params: ContextParams::default(),
                 initiator_did: DID(owner_did.clone()),
             }),
             reply: tx,
@@ -7827,7 +7798,7 @@ mod tests {
         let ctx_id = format!("napi-closing-{}", uuid::Uuid::new_v4());
         let creator = "did:key:z6MkNapiClosingCreator";
         // The creator needs `context:close` for the supervisor's close to run.
-        let mut params = ContextParams::default();
+        let mut params = ContextParams::for_test();
         params.ceiling.push(
             scp_core::context::roles::Capability::new("context:close")
                 .expect("context:close parses"),
@@ -7846,7 +7817,6 @@ mod tests {
         sup.dispatch_lifecycle_command(LifecycleCommand::CloseContext {
             payload: Box::new(CloseContextPayload {
                 context_id: ctx_id.clone(),
-                params: ContextParams::default(),
                 initiator_did: DID(creator.to_owned()),
             }),
             reply: tx,
@@ -8615,7 +8585,7 @@ mod tests {
         let victim = "did:key:z6MkNapiVictimNeverAdded";
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         test_dispatch_create_context(&bi, &ctx_id, params, DID(creator.to_owned())).await;
         crate::runtime::register_test_context(&bi, &ctx_id);
@@ -8659,7 +8629,7 @@ mod tests {
 
         let params = ContextParams {
             consequence_rules: rules,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
 
         assert_eq!(
@@ -8676,7 +8646,7 @@ mod tests {
     #[test]
     fn evaluate_invitation_accepts_spending_json() {
         let bi = std::sync::Arc::new(crate::runtime::NapiBridgeInstance::new_napi());
-        let params = scp_core::context::ContextParams::default();
+        let params = scp_core::context::ContextParams::for_test();
         let params_json = serde_json::to_string(&params).unwrap();
         let spending_json =
             r#"{"has_spending_ucan":true,"configured_adapters":["x402"],"available_balance":10000}"#
@@ -8699,7 +8669,7 @@ mod tests {
     #[test]
     fn evaluate_invitation_rejects_invalid_spending_json() {
         let bi = std::sync::Arc::new(crate::runtime::NapiBridgeInstance::new_napi());
-        let params = scp_core::context::ContextParams::default();
+        let params = scp_core::context::ContextParams::for_test();
         let params_json = serde_json::to_string(&params).unwrap();
 
         let result = super::evaluate_invitation_on(
@@ -8717,7 +8687,7 @@ mod tests {
     #[test]
     fn evaluate_invitation_none_spending_accepted() {
         let bi = std::sync::Arc::new(crate::runtime::NapiBridgeInstance::new_napi());
-        let params = scp_core::context::ContextParams::default();
+        let params = scp_core::context::ContextParams::for_test();
         let params_json = serde_json::to_string(&params).unwrap();
 
         let result = super::evaluate_invitation_on(
@@ -9496,7 +9466,7 @@ mod tests {
         // before reimport (import needs a terminal state).
         let params = ContextParams {
             ceiling: vec![Capability::new("context:close").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let handle = test_dispatch_create_context(&bi, &ctx_id, params, creator.clone()).await;
 
@@ -9578,7 +9548,7 @@ mod tests {
         let ctx_id = format!("no-custody-export-{}", uuid::Uuid::new_v4());
         let params = ContextParams {
             ceiling: vec![Capability::new("context:close").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let core_handle = test_dispatch_create_context(&bi, &ctx_id, params, creator.clone()).await;
 
@@ -10236,7 +10206,6 @@ mod tests {
         sup.dispatch_lifecycle_command(LifecycleCommand::CloseContext {
             payload: Box::new(CloseContextPayload {
                 context_id: closing_id.clone(),
-                params: ContextParams::default(),
                 initiator_did: DID(owner_did.clone()),
             }),
             reply: tx,

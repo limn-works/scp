@@ -2563,7 +2563,7 @@ pub(crate) fn create_supervisor_context_for_test(
         .collect();
     let params = scp_core::context::ContextParams {
         ceiling: capabilities,
-        ..scp_core::context::ContextParams::default()
+        ..scp_core::context::ContextParams::for_test()
     };
     create_supervisor_context_with_params_for_test(bi, context_id, creator_did, params);
 }

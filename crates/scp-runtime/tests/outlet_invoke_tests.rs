@@ -93,12 +93,12 @@ fn setup_registry_with_outlet(
 
 /// Creates an active context handle (transitions from Creating to Active).
 ///
-/// `ContextParams::default()` uses `MemoryScope::Ephemeral`, so the
+/// `ContextParams::for_test()` uses `MemoryScope::Ephemeral`, so the
 /// terminal `End` chunk's provenance built from this handle carries
 /// `Ephemeral` — the item-4 assertion that the scope is the REAL param,
 /// not a hardcoded `Full`.
 fn active_context() -> ContextHandle {
-    let handle = ContextHandle::new("ctx-invoke-test".to_owned(), ContextParams::default());
+    let handle = ContextHandle::new("ctx-invoke-test".to_owned(), ContextParams::for_test());
     handle.transition_to(&ContextState::Active).unwrap();
     handle
 }

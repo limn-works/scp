@@ -7216,7 +7216,7 @@ mod commit_broadcast_retry_tests {
                         DID("did:dht:z6MkThirdSigner".to_owned()),
                     ],
                 },
-                ..scp_protocol::context::ContextParams::default()
+                ..scp_protocol::context::ContextParams::for_test()
             },
             &scp_clock::SystemClock,
         )
@@ -7768,7 +7768,7 @@ mod commit_broadcast_retry_tests {
             ContextParams {
                 promotion_policy: PromotionPolicy::Promotable,
                 ttl: Some(std::time::Duration::from_secs(500)),
-                ..Default::default()
+                ..ContextParams::for_test()
             },
         );
         state
@@ -7889,7 +7889,7 @@ mod commit_broadcast_retry_tests {
                 ContextParams {
                     ceiling: full_ceiling(),
                     governance,
-                    ..ContextParams::default()
+                    ..ContextParams::for_test()
                 },
             );
             state
@@ -8492,7 +8492,7 @@ mod commit_broadcast_retry_tests {
             let params = ContextParams {
                 ceiling: ceiling(),
                 governance,
-                ..ContextParams::default()
+                ..ContextParams::for_test()
             };
             // The role state names the signer set and the stored threshold,
             // which every engine call reads (ADR-031 §6); B, C and D are
@@ -8787,7 +8787,7 @@ mod commit_broadcast_retry_tests {
                 new_context_params: Box::new(ContextParams {
                     ceiling: ceiling(),
                     governance: GovernanceModel::SingleAdmin,
-                    ..ContextParams::default()
+                    ..ContextParams::for_test()
                 }),
                 reason: "fixture".to_owned(),
                 grace_period_secs: 60,
