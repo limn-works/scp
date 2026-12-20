@@ -4,14 +4,20 @@
  *
  * Each case runs a `bun` child that opens an `SCP` over SQLCipher storage,
  * creates one context, starts eight more `contextCreate` calls without
- * awaiting them, and calls `process.exit(0)` while they run: after 0 ms,
- * after 5 ms, or after a `shutdown` given 1 ms. bun frees every NAPI object
+ * awaiting them, and calls `process.exit(0)` while they run: after 0 ms or
+ * after 5 ms. bun frees every NAPI object
  * when its environment tears down at exit, whether or not a call still uses
  * it, so each in-flight call runs on state it owns: every async export clones
  * what it reads on the JS thread before it spawns its future. The instance's
  * connection fence fences every connection before SQLCipher's and libcrypto's
  * exit teardown. So every child exits 0. A child that dies of a signal
  * reports a null exit code and the signal.
+ *
+ * CI runs this file on Linux, where it fails when an async export reads an
+ * object the host freed: against an addon whose exports borrowed what they
+ * read, 8 of 100 children (0 ms) and 1 of 100 (5 ms) died of `SIGILL`. A case
+ * that first gave `shutdown` 1 ms exited 0 in 100 of 100 runs against that
+ * addon, so no edit could fail it on Linux, and this file has none.
  *
  * Requires the NAPI addon built with the bridge's `testing` feature, for the
  * in-memory identity.
@@ -34,15 +40,13 @@ const RUNS = 100;
 /** Child processes that run at once. */
 const PARALLEL = 8;
 
-/** Each case: the child's milliseconds between starting its calls and exiting, and whether it shuts down first. */
+/** Each case: the child's milliseconds between starting its calls and exiting. */
 const CASES: readonly {
   readonly name: string;
   readonly delayMillis: number;
-  readonly shutdown: boolean;
 }[] = [
-  { name: "exit at once", delayMillis: 0, shutdown: false },
-  { name: "exit after 5 ms", delayMillis: 5, shutdown: false },
-  { name: "exit after a 1 ms shutdown", delayMillis: 0, shutdown: true },
+  { name: "exit at once", delayMillis: 0 },
+  { name: "exit after 5 ms", delayMillis: 5 },
 ];
 
 /** How one child ended. */
@@ -52,7 +56,7 @@ interface ChildResult {
   readonly stderr: string;
 }
 
-/** The child: `argv[2]` is its storage directory, `argv[3]` its delay, `argv[4]` "shutdown" or "drop". */
+/** The child: `argv[2]` is its storage directory, `argv[3]` its delay. */
 function childScript(): string {
   const src = JSON.stringify(join(HERE, "..", "src", "scp.ts"));
   const harness = JSON.stringify(join(HERE, "harness-custody.ts"));
@@ -60,7 +64,7 @@ function childScript(): string {
 import { SCP } from ${src};
 import { createInMemoryIdentity } from ${harness};
 
-const [path, delay, kase] = [process.argv[2], Number(process.argv[3]), process.argv[4]];
+const [path, delay] = [process.argv[2], Number(process.argv[3])];
 const scp = new SCP({ storage: { type: "sqlite", path, key: new Uint8Array(32).fill(0x44) } });
 const creator = await createInMemoryIdentity(scp);
 const params = JSON.stringify({
@@ -73,25 +77,17 @@ for (let i = 0; i < 8; i++) {
   scp.contextCreate(creator, params).catch(() => {});
 }
 await Bun.sleep(delay);
-if (kase === "shutdown") {
-  await scp.shutdown(0.001).catch(() => {});
-}
 process.exit(0);
 `;
 }
 
 /** Runs one child over a fresh directory under `parent`. */
-async function runChild(
-  script: string,
-  parent: string,
-  delayMillis: number,
-  shutdown: boolean,
-): Promise<ChildResult> {
+async function runChild(script: string, parent: string, delayMillis: number): Promise<ChildResult> {
   const dir = await mkdtemp(join(parent, "child-"));
-  const child = Bun.spawn(
-    [process.execPath, "run", script, dir, String(delayMillis), shutdown ? "shutdown" : "drop"],
-    { stdout: "ignore", stderr: "pipe" },
-  );
+  const child = Bun.spawn([process.execPath, "run", script, dir, String(delayMillis)], {
+    stdout: "ignore",
+    stderr: "pipe",
+  });
   const [stderr] = await Promise.all([new Response(child.stderr).text(), child.exited]);
   return { exitCode: child.exitCode, signal: child.signalCode, stderr };
 }
@@ -104,7 +100,7 @@ const suite = await napiSuite(() => {
 });
 
 suite.describe("process exit with SDK calls in flight", () => {
-  for (const { name, delayMillis, shutdown } of CASES) {
+  for (const { name, delayMillis } of CASES) {
     it(`exits cleanly in every run: ${name}`, async () => {
       const parent = await mkdtemp(join(tmpdir(), "scp-exit-"));
       try {
@@ -114,7 +110,7 @@ suite.describe("process exit with SDK calls in flight", () => {
         for (let first = 0; first < RUNS; first += PARALLEL) {
           const batch: Promise<ChildResult>[] = [];
           for (let i = first; i < Math.min(first + PARALLEL, RUNS); i++) {
-            batch.push(runChild(script, parent, delayMillis, shutdown));
+            batch.push(runChild(script, parent, delayMillis));
           }
           results.push(...(await Promise.all(batch)));
         }
