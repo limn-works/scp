@@ -269,7 +269,42 @@
       "status": "pending",
       "files": [
         "crates/scp-protocol/src/context/params.rs",
-        "crates/scp-protocol/src/jcs.rs"
+        "crates/scp-protocol/src/jcs.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-protocol/src/context/templates.rs",
+        "crates/scp-protocol/src/context/roles.rs",
+        "crates/scp-protocol/src/context/builder.rs",
+        "crates/scp-protocol/src/context/invitation_bundle.rs",
+        "crates/scp-protocol/src/context/group_context_extension.rs",
+        "crates/scp-protocol/src/context/governance/mod.rs",
+        "crates/scp-protocol/src/context/governance/majority.rs",
+        "crates/scp-protocol/src/context/governance/unanimity.rs",
+        "crates/scp-protocol/src/trust/consequence.rs",
+        "crates/scp-runtime-core/src/context/params_validation.rs",
+        "crates/scp-runtime-core/src/context/builder.rs",
+        "crates/scp-runtime-core/src/context/mod.rs",
+        "crates/scp-runtime-core/src/context/state.rs",
+        "crates/scp-runtime-core/src/context/snapshot.rs",
+        "crates/scp-runtime-core/src/context/export_import.rs",
+        "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
+        "crates/scp-runtime-core/src/context/providers/persistence.rs",
+        "crates/scp-runtime-core/src/store/context.rs",
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-runtime-lifecycle/src/logic.rs",
+        "crates/scp-runtime-governance/src/helpers.rs",
+        "crates/scp-runtime-broadcast/src/handler.rs",
+        "crates/scp-ffi/common/src/context_params.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "crates/scp-node/src/self_host.rs",
+        "crates/scp-testing/tests/integration/context_lifecycle.rs",
+        "crates/scp-runtime/tests/content_access_integration.rs",
+        "bindings/typescript/src/types.ts",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/TypedContextParams.kt",
+        "bindings/swift/Sources/SCP/Context.swift",
+        "scripts/ffi-export-allowlist.json"
       ],
       "description": "`05-contexts.md` §5.12.3.5 fixes `ContextParams` as a closed set of members whose RFC 8785 form `c` the genesis record hashes (`params_hash` = SHA-256(`c`)). A member accepts `c` only under the §5.12.3.5 \"Acceptance\" checks, run in order: the `MAX_CONTEXT_PARAMS_BYTES` and `MAX_CONTEXT_PARAMS_DEPTH` bounds before any parse, no repeated member name, canonical form, exactly the listed members, each value of its row's form. A member keeps `c` as it received it and never re-encodes a parsed value in its place (\"Readers\"). Context creation rejects what no spec section lets a context hold: a sybil policy (`00-open-questions.md` \"Context sybil policy: wire form, challenge carrier and admission rule\"), every consequence rule (`consequence_rules` is `[]`, §7.3.7), and every `ParentGovernanceConfig` value other than the only ones §5.13.4 accepts. `roles` lists custom roles only. `capability_requirements`, `metadata_visibility` and `projection_policy` are fixed at genesis while their `00-open-questions.md` entry is open. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
@@ -279,7 +314,8 @@
         "Creation rejects, one test each: a `ContextSybilPolicy`; any consequence rule; an `on_sever` other than `.preserve_membership`; `can_close_child`, `can_evict_members` or `can_restrict_ceiling` true; a non-empty `requires_approval_for`.",
         "`roles` holds custom roles only, and a built-in role name in it is rejected.",
         "No code path changes `capability_requirements`, `metadata_visibility` or `projection_policy` after creation: a test executes every `GovernanceAction` and compares the three fields before and after.",
-        "`OutletRegistrationPolicy` (SCP-OUT-040) is the required `outlet_registration_policy` field of `ContextParams` with no `Default` impl (`05-contexts.md` §5.4 'Registration and its policy')."
+        "`OutletRegistrationPolicy` (SCP-OUT-040) is the required `outlet_registration_policy` field of `ContextParams` with no `Default` impl (`05-contexts.md` §5.4 'Registration and its policy'); creation rejects genesis `ContextParams` without `outlet_registration_policy` with a typed error, and every SDK's create operation takes it as a required field: `from_wire_rejects_c_without_outlet_registration_policy` shows the parser rejects a `c` without the member with `MissingMember`, and `build_context_params_rejects_missing_outlet_registration_policy` shows the shared bridge builder rejects create input without the policy.",
+        "Governance policy hash input (§5.13.3 'Governance policy', ADR-066 decision 17): creation and every `0xFF02` check compute `governance_policy_hash` as the SHA-256 of the RFC 8785 form of the context's `GovernanceModelConfig`, not of `ContextParams.governance`. A test pins the JCS bytes of a `SingleAdmin` policy as `{\"SingleAdmin\":{\"admin_did\":\"<the creator's text form>\"}}`; two `SingleAdmin` contexts with different creators get different hashes; a `Threshold` policy created with its `signers` in two orders gets one hash; creation rejects a `Threshold` policy that repeats a signer, and a Welcome join and the §5.13.3 state check each reject a bundle or loaded state whose policy repeats a signer or lists signers out of order; and adding a member that holds `GovernanceVote` to a `Majority` context leaves the hash unchanged."
       ],
       "actionItems": [
         "Replace the `ContextParams` codec with the §5.12.3.5 member table and acceptance checks, and remove the five members the table does not list.",
@@ -287,7 +323,9 @@
         "Add the creation rejections and the `roles` rule.",
         "Add the tests the criteria name."
       ],
-      "blockedBy": [],
+      "blockedBy": [
+        "SCP-OUT-040"
+      ],
       "sources": [
         {
           "file": ".docs/specs/05-contexts.md",
@@ -304,6 +342,18 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.13.4 Parent Governance Configuration"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.5.1 Default Role Set"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.3 Creation"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.12.1 Well-Known Templates"
         }
       ],
       "details": {}

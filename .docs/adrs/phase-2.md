@@ -243,7 +243,7 @@ pub enum ContextMode {
 // Broadcast mode acceptance criteria (§5.14):
 //
 // When `mode == Broadcast`:
-// - The owner and the authors form an MLS group, the authors group, that
+// - The admin and the authors form an MLS group, the authors group, that
 //   orders the authors' governance (§5.14.13, ADR-066
 //   decision 38). Content uses per-author AES-256-GCM broadcast keys
 //   instead of MLS group keys.
@@ -399,9 +399,10 @@ pub struct RoleDefinition {
    - `observer` — `MessagesRead` only.
    Custom roles are defined at context creation with arbitrary capability subsets of the ceiling.
 
-   **Broadcast-specific roles.** Broadcast contexts (§5.14) add two roles that reuse existing primitives:
-   - `author` — `MessagesWrite`, `MessagesRead`, `OutletQueryAll`, `OutletCallAll`. Authors are bounded. Added via `RoleAssigned` event.
-   - `subscriber` — `MessagesRead` only. In open broadcast contexts (`public-broadcast` template), `MessagesRead` is auto-granted on identity-authenticated registration, following the context reader-tier pattern (§6.2.2B [no such section]). In gated broadcast contexts (`gated-broadcast` template), `MessagesRead` requires an explicit admin-issued UCAN.
+   **Broadcast built-in role.** A broadcast context (§5.14) has one more built-in role, which an encrypted context does not have:
+   - `author` — `MessagesWrite`, `MessagesRead`, `OutletQueryAll`, `OutletCallAll`, each only while the ceiling contains it. Authors are bounded. An `AddMember` or a `ChangeRole` naming `author` adds one.
+
+   A subscriber holds no role (`05-contexts.md` §5.6.1, ADR-066 decision 38). Its read right is `MessagesRead`: in open broadcast contexts (`public-broadcast` template) an author grants it on identity-authenticated registration, following the context reader-tier pattern (§6.2.2B [no such section]), and in gated broadcast contexts (`gated-broadcast` template) an explicit admin-issued UCAN grants it. The creator of a broadcast context holds `admin`, and a role grants no capability outside the ceiling, so each broadcast template's ceiling holds the creator's `MemberInvite`, `RoleAssign` and `ContextClose` (`05-contexts.md` §5.12.1).
 
    The auto-grant subscriber pattern extends the context two-tier model — it is not a new primitive.
 
