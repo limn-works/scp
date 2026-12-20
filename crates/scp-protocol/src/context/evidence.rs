@@ -13,14 +13,16 @@
 //!
 //! This module applies the reader rules that need no signature and no key
 //! state: a known tag, every length within the bytes present, no byte after
-//! the last field, `e1` before `e2` in ascending byte order of `entry_digest`,
-//! and a `v` whose indices are none or exactly 1, 7 and 8, ascending.
+//! the last field, `e1`, `e2`, a drop's `e` and an observation's `e` each a
+//! chain entry that [`ReceivedChainEntry::decode`] accepts, `e1` before `e2`
+//! in ascending byte order of `entry_digest`, and a `v` whose indices are
+//! none or exactly 1, 7 and 8, ascending.
 //! Signature counts and key-event-log checks belong to the verifier
 //! (RCTX-011).
 
 use sha2::{Digest, Sha256};
 
-use super::chain::{RECORD_SIG_LEN, entry_digest as chain_entry_digest};
+use super::chain::ReceivedChainEntry;
 use crate::bytes::{Reader, be32_len, put_var};
 
 /// Domain separator of `evidence_hash`.
@@ -57,9 +59,9 @@ pub enum EvidenceError {
     /// Bytes follow the last field.
     #[error("evidence carries {0} bytes after its last field")]
     TrailingBytes(usize),
-    /// An equivocation entry is not a chain entry: shorter than its header, or
-    /// a length other than the header, `BE32(k)` and `k` record signatures.
-    #[error("equivocation entry is not a chain entry")]
+    /// A chain entry the evidence carries (`e1`, `e2`, a drop's `e` or an
+    /// observation's `e`) is one [`ReceivedChainEntry::decode`] refuses.
+    #[error("evidence carries a chain entry the chain-entry decoder refuses")]
     MalformedChainEntry,
     /// `e1`'s `entry_digest` does not sort strictly before `e2`'s.
     #[error("equivocation entries are not in ascending order of entry_digest")]
@@ -343,7 +345,10 @@ impl Evidence {
     pub fn equivocation(a: Vec<u8>, b: Vec<u8>) -> Result<Self, EvidenceError> {
         be32(a.len())?;
         be32(b.len())?;
-        let (da, db) = (entry_digest(&a)?, entry_digest(&b)?);
+        let (da, db) = (
+            read_chain_entry(&a)?.entry_digest(),
+            read_chain_entry(&b)?.entry_digest(),
+        );
         let (e1, e2) = match da.cmp(&db) {
             std::cmp::Ordering::Less => (a, b),
             std::cmp::Ordering::Greater => (b, a),
@@ -414,12 +419,14 @@ impl Evidence {
                 let e = field(&mut reader)?.to_vec();
                 let s = field(&mut reader)?.to_vec();
                 finish(&reader)?;
+                read_chain_entry(&e)?;
                 Self::Drop { r, e, s }
             }
             0x03 => {
                 let e = field(&mut reader)?.to_vec();
                 let i = field(&mut reader)?.to_vec();
                 finish(&reader)?;
+                read_chain_entry(&e)?;
                 Self::Observation { e, i }
             }
             0x04 => Self::Founding(decode_founding(&mut reader)?),
@@ -506,38 +513,20 @@ fn decode_founding(reader: &mut Reader<'_>) -> Result<FoundingEvidence, Evidence
     })
 }
 
-/// Checks that `e1`'s `entry_digest` sorts strictly before `e2`'s.
+/// Checks that `e1` and `e2` are chain entries and that `e1`'s
+/// `entry_digest` sorts strictly before `e2`'s.
 fn check_equivocation_order(e1: &[u8], e2: &[u8]) -> Result<(), EvidenceError> {
-    if entry_digest(e1)? < entry_digest(e2)? {
+    if read_chain_entry(e1)?.entry_digest() < read_chain_entry(e2)?.entry_digest() {
         Ok(())
     } else {
         Err(EvidenceError::EquivocationOutOfOrder)
     }
 }
 
-/// `entry_digest` of a chain entry, after checking that its length is its
-/// header, `BE32(k)` and `k` record signatures.
-fn entry_digest(chain_entry: &[u8]) -> Result<[u8; 32], EvidenceError> {
-    let mut reader = Reader::new(chain_entry);
-    let malformed = || EvidenceError::MalformedChainEntry;
-    let genesis_hash: [u8; 32] = reader.array().ok_or_else(malformed)?;
-    let position = reader.be64().ok_or_else(malformed)?;
-    let item_hash: [u8; 32] = reader.array().ok_or_else(malformed)?;
-    let previous_hash: [u8; 32] = reader.array().ok_or_else(malformed)?;
-    let k = reader.be32().ok_or(EvidenceError::MalformedChainEntry)?;
-    let sigs_len = usize::try_from(k)
-        .ok()
-        .and_then(|k| k.checked_mul(RECORD_SIG_LEN))
-        .ok_or(EvidenceError::MalformedChainEntry)?;
-    if reader.remaining() != sigs_len {
-        return Err(EvidenceError::MalformedChainEntry);
-    }
-    Ok(chain_entry_digest(
-        &genesis_hash,
-        position,
-        &item_hash,
-        &previous_hash,
-    ))
+/// Reads a chain entry the evidence carries through the one chain-entry
+/// decoder, so evidence accepts exactly the entries a chain reader accepts.
+fn read_chain_entry(chain_entry: &[u8]) -> Result<ReceivedChainEntry, EvidenceError> {
+    ReceivedChainEntry::decode(chain_entry).map_err(|_| EvidenceError::MalformedChainEntry)
 }
 
 /// Appends `BE32(len(field)) ‖ field`.
@@ -567,19 +556,33 @@ mod tests {
     use super::*;
     use crate::context::chain::CHAIN_ENTRY_HEADER_LEN;
     use crate::context::test_fixtures::{VECTOR_101_GENESIS_HASH, fixture};
-    use crate::test_kel::TestResult;
+    use crate::test_kel::{TestResult, point};
 
-    /// A chain entry of Vector 109's shape: Vector 101's genesis hash,
-    /// position 7, the fixture item hash and previous hash, and `k` record
-    /// signatures of filler bytes. The codec reads no signature.
-    fn chain_entry(item_label: &str, k: u32) -> TestResult<Vec<u8>> {
+    /// A chain entry of Vector 109's header: Vector 101's genesis hash,
+    /// position 7, the fixture item hash and previous hash, followed by
+    /// `BE32(count)` and one record signature of operator `[b; 32]` for each
+    /// `b` in `operators`, each under a P-256 host key with filler signature
+    /// bytes. The codec checks no signature.
+    fn entry_with(item_label: &str, count: u32, operators: &[u8]) -> TestResult<Vec<u8>> {
         let mut entry = hex::decode(VECTOR_101_GENESIS_HASH)?;
         entry.extend_from_slice(&7u64.to_be_bytes());
         entry.extend_from_slice(&fixture(item_label));
         entry.extend_from_slice(&fixture("equivocation previous entry"));
-        entry.extend_from_slice(&k.to_be_bytes());
-        entry.extend(std::iter::repeat_n(0x5a, 161 * usize::try_from(k)?));
+        entry.extend_from_slice(&count.to_be_bytes());
+        for operator in operators {
+            entry.extend_from_slice(&[*operator; 32]);
+            entry.extend_from_slice(&point(0x61));
+            entry.extend_from_slice(&[0x62; 32]);
+            entry.extend_from_slice(&[0x63; 64]);
+        }
         Ok(entry)
+    }
+
+    /// [`entry_with`] carrying `k` record signatures in ascending order of
+    /// operators, as Vector 109's entries carry two.
+    fn chain_entry(item_label: &str, k: u8) -> TestResult<Vec<u8>> {
+        let operators: Vec<u8> = (1..=k).collect();
+        entry_with(item_label, u32::from(k), &operators)
     }
 
     fn framed(tag: u8, fields: &[&[u8]]) -> TestResult<Vec<u8>> {
@@ -591,15 +594,20 @@ mod tests {
         Ok(out)
     }
 
-    /// Spec 25 Vector 109's two `entry_digest`s, from the entries' headers.
+    /// Spec 25 Vector 109's two `entry_digest`s, from the entries as the
+    /// chain-entry decoder reads them.
     #[test]
     fn entry_digest_matches_vector_109() -> TestResult {
         assert_eq!(
-            hex::encode(entry_digest(&chain_entry("equivocation item b", 2)?)?),
+            hex::encode(
+                ReceivedChainEntry::decode(&chain_entry("equivocation item b", 2)?)?.entry_digest()
+            ),
             "1cdd216f031fd346dad36633084816ed64b8b9a65c9db3136397fb1f68dabb7a"
         );
         assert_eq!(
-            hex::encode(entry_digest(&chain_entry("equivocation item a", 2)?)?),
+            hex::encode(
+                ReceivedChainEntry::decode(&chain_entry("equivocation item a", 2)?)?.entry_digest()
+            ),
             "b60d900643ec77bd96a45021f457065787d9797d8d8aceb83fd8c70a07716a2e"
         );
         Ok(())
@@ -660,27 +668,65 @@ mod tests {
 
     #[test]
     fn drop_and_observation_decode_and_encode_their_bytes() -> TestResult {
-        let drop_bytes = framed(0x02, &[b"receipt", b"entry", b"submission"])?;
+        let entry = chain_entry("equivocation item a", 2)?;
+        let drop_bytes = framed(0x02, &[b"receipt", &entry, b"submission"])?;
         let evidence = Evidence::decode(&drop_bytes)?;
         assert_eq!(
             evidence,
             Evidence::Drop {
                 r: b"receipt".to_vec(),
-                e: b"entry".to_vec(),
+                e: entry.clone(),
                 s: b"submission".to_vec()
             }
         );
         assert_eq!(evidence.encode()?, drop_bytes);
-        let observation = framed(0x03, &[b"entry", b"item"])?;
+        let observation = framed(0x03, &[&entry, b"item"])?;
         let evidence = Evidence::decode(&observation)?;
         assert_eq!(
             evidence,
             Evidence::Observation {
-                e: b"entry".to_vec(),
+                e: entry,
                 i: b"item".to_vec()
             }
         );
         assert_eq!(evidence.encode()?, observation);
+        Ok(())
+    }
+
+    /// `09-security-model.md` §9.9.3: evidence reads every chain entry it
+    /// carries through the chain-entry decoder, so an entry with 17 record
+    /// signatures, two of one operator, or two in descending order is
+    /// refused as `e1`, as a drop's `e` and as an observation's `e`.
+    ///
+    /// Mutants (each run, then restored): a drop's `e` not decoded; an
+    /// observation's `e` not decoded; `e1` read by its header alone.
+    #[test]
+    fn evidence_refuses_each_chain_entry_the_decoder_refuses() -> TestResult {
+        let operators: Vec<u8> = (1..=17).collect();
+        let good = chain_entry("equivocation item a", 2)?;
+        for refused in [
+            entry_with("equivocation item b", 17, &operators)?,
+            entry_with("equivocation item b", 2, &[1, 1])?,
+            entry_with("equivocation item b", 2, &[2, 1])?,
+        ] {
+            assert!(ReceivedChainEntry::decode(&refused).is_err());
+            for evidence in [
+                framed(0x01, &[&refused, &good])?,
+                framed(0x02, &[b"receipt", &refused, b"submission"])?,
+                framed(0x03, &[&refused, b"item"])?,
+            ] {
+                assert_eq!(
+                    Evidence::decode(&evidence),
+                    Err(EvidenceError::MalformedChainEntry),
+                    "tag {:#04x}",
+                    evidence[0]
+                );
+            }
+            assert_eq!(
+                Evidence::equivocation(refused, good.clone()),
+                Err(EvidenceError::MalformedChainEntry)
+            );
+        }
         Ok(())
     }
 
@@ -788,8 +834,8 @@ mod tests {
         );
         Ok([
             framed(0x01, &[&e1, &e2])?,
-            framed(0x02, &[b"receipt", b"entry", b"submission"])?,
-            framed(0x03, &[b"entry", b"item"])?,
+            framed(0x02, &[b"receipt", &e2, b"submission"])?,
+            framed(0x03, &[&e2, b"item"])?,
             framed(0x04, &[b"g", b"c", b"si", b"se", b"bh", &v_bytes(&[])?])?,
         ])
     }
