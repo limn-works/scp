@@ -777,11 +777,11 @@ impl LeafStep {
 /// second pair start empty, as they do at creation, and stay private until a
 /// leaf fills them; [`Self::apply_leaf`] refuses the leaves that would.
 ///
-/// Spec 07's `key_positions` is not a field of this type: SCP-401 holds the
-/// key positions in a separate type beside this state, committed by their own
-/// `key_positions_hash` and not by `governance_state_hash` (`05-contexts.md`
-/// §5.13.3 rule 17), and [`Self::apply_leaf`] refuses the
-/// `KeyPositionRecorded` leaf that moves one with
+/// Spec 07's `key_positions` is held outside this type, because
+/// `05-contexts.md` §5.13.3 rule 17 commits key positions by their own
+/// `key_positions_hash` and not by `governance_state_hash`. Part 2 of SCP-401
+/// adds the type that holds it. [`Self::apply_leaf`] refuses the
+/// `KeyPositionRecorded` leaf that moves a position with
 /// [`GovernanceStateError::KeyPositionLeaf`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GovernanceState {

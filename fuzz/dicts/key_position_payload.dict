@@ -1,0 +1,36 @@
+# Dictionary for the KeyPositionRecorded payload (fuzz_key_position_payload).
+# 07-trust-validation-and-capabilities.md §7.3.1.1 step 1.6: the six-item
+# array [identifier, heads, contested_since, presented, pending_since,
+# staged_by]; 25-test-vectors.md Vector 80.
+
+# Array headers: six items, a pair, empty, one, eight and nine pairs, and the
+# array 16 and array 32 forms the decoder refuses below their floors
+"\x96"
+"\x92"
+"\x90"
+"\x91"
+"\x98"
+"\x99"
+"\xdc\x00\x06"
+"\xdd\x00\x00\x00\x06"
+
+# Identifier text: the str 8 header for 56 bytes, the wider forms, the prefix
+"\xd9\x38"
+"\xda\x00\x38"
+"\xdb\x00\x00\x00\x38"
+"scp:"
+
+# Digest: the bin 8 header for 32 bytes and the wider forms
+"\xc4\x20"
+"\xc5\x00\x20"
+"\xc6\x00\x00\x00\x20"
+
+# nil, and the integer markers with the largest value each shorter form holds
+"\xc0"
+"\x7f"
+"\xcc\x80"
+"\xcc\x7f"
+"\xcd\x00\xff"
+"\xce\x00\x00\xff\xff"
+"\xcf\x00\x00\x00\x00\xff\xff\xff\xff"
+"\xcf\xff\xff\xff\xff\xff\xff\xff\xff"

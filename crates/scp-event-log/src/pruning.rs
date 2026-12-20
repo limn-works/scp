@@ -386,10 +386,12 @@ pub fn verify_compact_proof(proof: &CompactProof) -> bool {
 /// cross-context analog of `OutletInvoked`) is operational.
 /// `PseudonymRotationPolicyModified` (ADR-031 amendment of 2026-10-12) is a
 /// governance change to a context parameter, so it is structural.
-/// `Checkpoint` (ADR-066 decision 24), the leaf pruning keeps as a kept leaf
-/// (ADR-030 pruning invariant 3), and `KeyPositionRecorded` (ADR-066 decision
-/// 40), which records group state a checkpoint snapshot carries, are
-/// structural.
+/// `Checkpoint` (ADR-066 decision 24) and `KeyPositionRecorded` (ADR-066
+/// decision 40), which records group state a checkpoint snapshot carries, are
+/// structural. Structural classification lengthens time-based retention only:
+/// it keeps no leaf indefinitely, and the size-based rule ignores it. ADR-030
+/// pruning invariant 3 requires pruning to keep a `Checkpoint` leaf, and
+/// SCP-337, the checkpoint story, builds that.
 ///
 /// Classification note:
 /// [`EventType::ContentKeysRotated`] and [`EventType::RecoveryEpochAdvanced`]

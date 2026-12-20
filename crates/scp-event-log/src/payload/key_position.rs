@@ -2,15 +2,15 @@
 //! advances ride"; `07-trust-validation-and-capabilities.md` §7.3.1.1 step
 //! 1.6, "With key-history advances"; `25-test-vectors.md` Vector 80).
 //!
-//! The payload is the positional `rmp_serde` array of six items, `[identifier,
-//! heads, contested_since, presented, pending_since, staged_by]`: each
-//! identifier a 56-character text form, each pair of `heads` and `presented`
-//! a two-item array `[seq, event_digest]` whose digest is a 32-byte binary,
-//! and each optional item nil when absent. A receiver compares the payload it
-//! derives with the received one byte for byte, so one position has exactly
-//! one encoding: every header and integer takes its shortest `MessagePack` form,
-//! the form `rmp_serde` writes, and both lists are in strictly ascending byte
-//! order of `event_digest`.
+//! The payload is the six-item array that step 1.6's per-payload enumeration
+//! defines, `[identifier, heads, contested_since, presented, pending_since,
+//! staged_by]`: `identifier` a string; `heads` and `presented` arrays of
+//! `[seq, event_digest]` two-item arrays of an unsigned integer and a 32-byte
+//! binary; `contested_since` and `pending_since` each an unsigned integer or
+//! nil; `staged_by` a string or nil. Every header and integer takes its
+//! shortest `MessagePack` form, and both lists are in strictly ascending byte
+//! order of `event_digest`. A receiver compares the payload it derives with
+//! the received one byte for byte, so one position has exactly one encoding.
 //!
 //! [`KeyPositionRecordedPayload::decode`] reads each array header and checks
 //! its count before it sizes a list, so no input makes it allocate more than
@@ -19,6 +19,8 @@
 use std::str::FromStr;
 
 use scp_did::Identifier;
+
+use crate::EventPayload;
 
 /// The most pairs `heads` or `presented` holds: `MAX_RETAINED_SUFFIXES` of
 /// `09-security-model.md` §9.18.17.
@@ -33,6 +35,10 @@ const IDENTIFIER_TEXT_LEN: usize = 56;
 /// The length of an event digest (`09-security-model.md` §9.7.4.2 R9).
 const DIGEST_LEN: usize = 32;
 
+/// The largest payload: 1 + 58 + 2 × (1 + 8 × 44) + 2 × 9 + 58 bytes
+/// (`25-test-vectors.md` Vector 80).
+const MAX_PAYLOAD_LEN: usize = 841;
+
 /// One `(seq, event_digest)` pair of a key position: an event's sequence
 /// number and its digest under `09-security-model.md` §9.7.4.2 R9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,26 +49,86 @@ pub struct HeadPair {
     pub event_digest: [u8; 32],
 }
 
-/// The six items of a `KeyPositionRecorded` payload, the input of
+/// The heads of a key position, with the epoch a contest began when there is
+/// more than one (`09-security-model.md` §9.7.1: `contested_since` is
+/// "present exactly when `heads` holds more than one pair").
+///
+/// A contest cannot be built without its epoch:
+///
+/// ```compile_fail,E0063
+/// use scp_event_log::payload::Heads;
+/// let _ = Heads::Contested { heads: Vec::new() };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heads {
+    /// One head, and no contest.
+    Linear(HeadPair),
+    /// Two to [`MAX_KEY_POSITION_PAIRS`] heads, and `contested_since`.
+    Contested {
+        /// The heads. [`KeyPositionRecordedPayload::new`] puts them in
+        /// ascending byte order of `event_digest`.
+        heads: Vec<HeadPair>,
+        /// The sending epoch of the Commit that first recorded more than one
+        /// head.
+        since: u64,
+    },
+}
+
+impl Heads {
+    /// Every head, one for [`Self::Linear`].
+    #[must_use]
+    pub fn pairs(&self) -> &[HeadPair] {
+        match self {
+            Self::Linear(pair) => std::slice::from_ref(pair),
+            Self::Contested { heads, .. } => heads,
+        }
+    }
+
+    /// `contested_since`: the epoch of [`Self::Contested`], and `None` for
+    /// [`Self::Linear`].
+    #[must_use]
+    pub const fn contested_since(&self) -> Option<u64> {
+        match self {
+            Self::Linear(_) => None,
+            Self::Contested { since, .. } => Some(*since),
+        }
+    }
+}
+
+/// `pending_since` and `staged_by`, which a position carries together or not
+/// at all (`05-contexts.md` §5.13.3, "Key positions": `staged_by` "is present
+/// exactly when `pending_since` is").
+///
+/// Staging cannot be built without its stager:
+///
+/// ```compile_fail,E0063
+/// use scp_event_log::payload::Staging;
+/// let _ = Staging { since: 7 };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staging {
+    /// `pending_since`: the sending epoch of the Commit that last staged the
+    /// position.
+    pub since: u64,
+    /// `staged_by`: the committer of that Commit.
+    pub by: Identifier,
+}
+
+/// The items of a `KeyPositionRecorded` payload, the input of
 /// [`KeyPositionRecordedPayload::new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyPositionRecordedFields {
     /// The identity whose position the leaf records.
     pub identifier: Identifier,
-    /// One to [`MAX_KEY_POSITION_PAIRS`] heads, in strictly ascending byte
-    /// order of `event_digest`.
-    pub heads: Vec<HeadPair>,
-    /// The sending epoch of the Commit that first recorded more than one
-    /// head: present exactly when `heads` holds more than one pair.
-    pub contested_since: Option<u64>,
-    /// Zero to [`MAX_KEY_POSITION_PAIRS`] tips of a chain being re-presented,
-    /// in strictly ascending byte order of `event_digest`.
+    /// The heads, and `contested_since` when there is more than one.
+    pub heads: Heads,
+    /// Zero to [`MAX_KEY_POSITION_PAIRS`] tips of a chain being re-presented.
+    /// [`KeyPositionRecordedPayload::new`] puts them in ascending byte order
+    /// of `event_digest`.
     pub presented: Vec<HeadPair>,
-    /// The sending epoch of the Commit that last staged the position.
-    pub pending_since: Option<u64>,
-    /// The committer of the Commit that last set `pending_since`: present
-    /// exactly when `pending_since` is.
-    pub staged_by: Option<Identifier>,
+    /// `pending_since` and `staged_by`, or `None` when the position is not
+    /// staged.
+    pub staging: Option<Staging>,
 }
 
 /// The payload of an [`EventType::KeyPositionRecorded`](crate::EventType::KeyPositionRecorded)
@@ -76,9 +142,10 @@ pub struct KeyPositionRecordedPayload {
     fields: KeyPositionRecordedFields,
 }
 
-/// The item of the payload a [`KeyPositionPayloadError`] names.
+/// The item of a `KeyPositionRecorded` payload a
+/// [`KeyPositionPayloadError`] names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PayloadItem {
+pub enum KeyPositionItem {
     /// The six-item array itself.
     Payload,
     /// `identifier`.
@@ -95,20 +162,82 @@ pub enum PayloadItem {
     StagedBy,
 }
 
-/// Why bytes or fields are not a `KeyPositionRecorded` payload.
+/// One of the two items that hold an identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentifierItem {
+    /// `identifier`.
+    Identifier,
+    /// `staged_by`.
+    StagedBy,
+}
+
+/// One of the two lists of `(seq, event_digest)` pairs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairList {
+    /// `heads`.
+    Heads,
+    /// `presented`.
+    Presented,
+}
+
+impl From<IdentifierItem> for KeyPositionItem {
+    fn from(item: IdentifierItem) -> Self {
+        match item {
+            IdentifierItem::Identifier => Self::Identifier,
+            IdentifierItem::StagedBy => Self::StagedBy,
+        }
+    }
+}
+
+impl From<PairList> for KeyPositionItem {
+    fn from(list: PairList) -> Self {
+        match list {
+            PairList::Heads => Self::Heads,
+            PairList::Presented => Self::Presented,
+        }
+    }
+}
+
+/// Why [`KeyPositionRecordedFields`] are not a `KeyPositionRecorded`
+/// payload: the errors of [`KeyPositionRecordedPayload::new`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KeyPositionFieldsError {
+    /// A contest holds fewer than two heads or more than
+    /// [`MAX_KEY_POSITION_PAIRS`].
+    #[error("a contest holds {count} heads, not 2 to 8")]
+    ContestedHeadCount {
+        /// The number of heads.
+        count: usize,
+    },
+    /// `presented` holds more than [`MAX_KEY_POSITION_PAIRS`] pairs.
+    #[error("presented holds {count} pairs, more than 8")]
+    PresentedCount {
+        /// The number of pairs.
+        count: usize,
+    },
+    /// Two pairs of `list` carry one `event_digest`.
+    #[error("two pairs of {list:?} carry one event_digest")]
+    DuplicateDigest {
+        /// The list.
+        list: PairList,
+    },
+}
+
+/// Why bytes are not a `KeyPositionRecorded` payload: the errors of
+/// [`KeyPositionRecordedPayload::decode`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KeyPositionPayloadError {
     /// The bytes end inside `item`.
     #[error("the payload ends inside {item:?}")]
     Truncated {
         /// The item being read.
-        item: PayloadItem,
+        item: KeyPositionItem,
     },
     /// `item` starts with a `MessagePack` marker its type does not allow.
     #[error("{item:?} starts with marker {marker:#04x}, which its type does not allow")]
     WrongType {
         /// The item being read.
-        item: PayloadItem,
+        item: KeyPositionItem,
         /// The marker byte read.
         marker: u8,
     },
@@ -117,7 +246,7 @@ pub enum KeyPositionPayloadError {
     #[error("{item:?} holds a header or an integer that is not in its shortest form")]
     NonCanonical {
         /// The item being read.
-        item: PayloadItem,
+        item: KeyPositionItem,
     },
     /// The payload array does not hold six items.
     #[error("the payload array holds {count} items, not 6")]
@@ -128,42 +257,40 @@ pub enum KeyPositionPayloadError {
     /// `item` is not an identifier in its 56-character text form.
     #[error("{item:?} is not an identifier in its 56-character text form")]
     Identifier {
-        /// `Identifier` or `StagedBy`.
-        item: PayloadItem,
+        /// The item.
+        item: IdentifierItem,
     },
-    /// A pair in `item` is not a two-item array.
-    #[error("a pair of {item:?} holds {count} items, not 2")]
+    /// The array header of `list` states a count outside the list's bound:
+    /// one to [`MAX_KEY_POSITION_PAIRS`] heads, or zero to
+    /// [`MAX_KEY_POSITION_PAIRS`] `presented` tips.
+    #[error("{list:?} states {count} pairs, outside its bound")]
+    ListCount {
+        /// The list.
+        list: PairList,
+        /// The count the array header states.
+        count: usize,
+    },
+    /// A pair in `list` is not a two-item array.
+    #[error("a pair of {list:?} holds {count} items, not 2")]
     PairLength {
-        /// `Heads` or `Presented`.
-        item: PayloadItem,
+        /// The list.
+        list: PairList,
         /// The item count the pair's array header states.
         count: u32,
     },
-    /// An event digest in `item` is not 32 bytes.
-    #[error("an event digest of {item:?} is {len} bytes, not 32")]
+    /// An event digest in `list` is not 32 bytes.
+    #[error("an event digest of {list:?} is {len} bytes, not 32")]
     DigestLength {
-        /// `Heads` or `Presented`.
-        item: PayloadItem,
+        /// The list.
+        list: PairList,
         /// The length the binary header states.
         len: u32,
     },
-    /// `heads` holds no pair or more than [`MAX_KEY_POSITION_PAIRS`].
-    #[error("heads holds {count} pairs, not 1 to 8")]
-    HeadCount {
-        /// The number of pairs.
-        count: usize,
-    },
-    /// `presented` holds more than [`MAX_KEY_POSITION_PAIRS`] pairs.
-    #[error("presented holds {count} pairs, more than 8")]
-    PresentedCount {
-        /// The number of pairs.
-        count: usize,
-    },
-    /// `item` is not in strictly ascending byte order of `event_digest`.
-    #[error("{item:?} is not in strictly ascending byte order of event_digest")]
+    /// `list` is not in strictly ascending byte order of `event_digest`.
+    #[error("{list:?} is not in strictly ascending byte order of event_digest")]
     Order {
-        /// `Heads` or `Presented`.
-        item: PayloadItem,
+        /// The list.
+        list: PairList,
     },
     /// `contested_since` is present with one head, or absent with more.
     #[error("contested_since is present: {present}, with {heads} heads")]
@@ -187,95 +314,141 @@ pub enum KeyPositionPayloadError {
         /// The number of bytes after the array.
         extra: usize,
     },
+    /// The six items decode but are not a payload.
+    #[error(transparent)]
+    Fields(#[from] KeyPositionFieldsError),
 }
 
 impl KeyPositionRecordedPayload {
-    /// The payload of `fields`.
+    /// The payload of `fields`, with the heads of a contest and the
+    /// `presented` tips put in ascending byte order of `event_digest`, the
+    /// one order `09-security-model.md` §9.7.1 allows.
     ///
     /// # Errors
     ///
-    /// [`KeyPositionPayloadError::HeadCount`],
-    /// [`KeyPositionPayloadError::PresentedCount`],
-    /// [`KeyPositionPayloadError::Order`],
-    /// [`KeyPositionPayloadError::ContestedSince`] or
-    /// [`KeyPositionPayloadError::StagedBy`] for the first rule of
-    /// `09-security-model.md` §9.7.1 the fields break, in that order.
-    pub fn new(fields: KeyPositionRecordedFields) -> Result<Self, KeyPositionPayloadError> {
-        check_head_count(fields.heads.len())?;
-        check_presented_count(fields.presented.len())?;
-        check_order(PayloadItem::Heads, &fields.heads)?;
-        check_order(PayloadItem::Presented, &fields.presented)?;
-        let contested = fields.heads.len() > 1;
-        if contested != fields.contested_since.is_some() {
-            return Err(KeyPositionPayloadError::ContestedSince {
-                heads: fields.heads.len(),
-                present: fields.contested_since.is_some(),
+    /// [`KeyPositionFieldsError::ContestedHeadCount`] for a contest of fewer
+    /// than two or more than [`MAX_KEY_POSITION_PAIRS`] heads,
+    /// [`KeyPositionFieldsError::PresentedCount`] for more than
+    /// [`MAX_KEY_POSITION_PAIRS`] tips, and
+    /// [`KeyPositionFieldsError::DuplicateDigest`] for two pairs of one list
+    /// with one digest.
+    pub fn new(fields: KeyPositionRecordedFields) -> Result<Self, KeyPositionFieldsError> {
+        let KeyPositionRecordedFields {
+            identifier,
+            heads,
+            mut presented,
+            staging,
+        } = fields;
+        let heads = match heads {
+            Heads::Linear(pair) => Heads::Linear(pair),
+            Heads::Contested { mut heads, since } => {
+                if !(2..=MAX_KEY_POSITION_PAIRS).contains(&heads.len()) {
+                    return Err(KeyPositionFieldsError::ContestedHeadCount { count: heads.len() });
+                }
+                sort_by_digest(PairList::Heads, &mut heads)?;
+                Heads::Contested { heads, since }
+            }
+        };
+        if presented.len() > MAX_KEY_POSITION_PAIRS {
+            return Err(KeyPositionFieldsError::PresentedCount {
+                count: presented.len(),
             });
         }
-        if fields.pending_since.is_some() != fields.staged_by.is_some() {
-            return Err(KeyPositionPayloadError::StagedBy {
-                pending_since: fields.pending_since.is_some(),
-                staged_by: fields.staged_by.is_some(),
-            });
-        }
-        Ok(Self { fields })
+        sort_by_digest(PairList::Presented, &mut presented)?;
+        Ok(Self {
+            fields: KeyPositionRecordedFields {
+                identifier,
+                heads,
+                presented,
+                staging,
+            },
+        })
     }
 
-    /// Reads a payload from its bytes.
+    /// Reads a payload from a leaf's payload bytes.
     ///
     /// # Errors
     ///
     /// A [`KeyPositionPayloadError`] naming the first item, in array order,
-    /// whose bytes break a rule, or an error of [`Self::new`] when the six
-    /// items decode but break a rule that reads more than one of them.
-    pub fn decode(bytes: &[u8]) -> Result<Self, KeyPositionPayloadError> {
+    /// whose bytes break a rule; then [`KeyPositionPayloadError::Order`],
+    /// [`KeyPositionPayloadError::ContestedSince`] and
+    /// [`KeyPositionPayloadError::StagedBy`] for the rules that read more
+    /// than one item.
+    pub fn decode(payload: &EventPayload) -> Result<Self, KeyPositionPayloadError> {
+        let bytes = payload.data.as_slice();
         let mut reader = Reader { bytes, pos: 0 };
-        let count = reader.array_len(PayloadItem::Payload)?;
+        let count = reader.array_len(KeyPositionItem::Payload)?;
         if count != ITEMS {
             return Err(KeyPositionPayloadError::ItemCount { count });
         }
-        let identifier = reader.identifier(PayloadItem::Identifier)?;
-        let heads = reader.pairs(PayloadItem::Heads, check_head_count)?;
-        let contested_since = reader.optional_uint(PayloadItem::ContestedSince)?;
-        let presented = reader.pairs(PayloadItem::Presented, check_presented_count)?;
-        let pending_since = reader.optional_uint(PayloadItem::PendingSince)?;
-        let staged_by = if reader.nil(PayloadItem::StagedBy)? {
+        let identifier = reader.identifier(IdentifierItem::Identifier)?;
+        let head_pairs = reader.pairs(PairList::Heads)?;
+        let contested_since = reader.optional_uint(KeyPositionItem::ContestedSince)?;
+        let presented = reader.pairs(PairList::Presented)?;
+        let pending_since = reader.optional_uint(KeyPositionItem::PendingSince)?;
+        let staged_by = if reader.nil(KeyPositionItem::StagedBy)? {
             None
         } else {
-            Some(reader.identifier(PayloadItem::StagedBy)?)
+            Some(reader.identifier(IdentifierItem::StagedBy)?)
         };
         let extra = bytes.len() - reader.pos;
         if extra != 0 {
             return Err(KeyPositionPayloadError::TrailingBytes { extra });
         }
-        Self::new(KeyPositionRecordedFields {
+        // `new` would sort; received bytes in any other order are not the
+        // derived payload, so they are refused before `new` runs.
+        check_ascending(PairList::Heads, &head_pairs)?;
+        check_ascending(PairList::Presented, &presented)?;
+        let heads = match (head_pairs.len(), contested_since) {
+            (1, None) => Heads::Linear(head_pairs[0]),
+            (count, Some(since)) if count > 1 => Heads::Contested {
+                heads: head_pairs,
+                since,
+            },
+            (count, since) => {
+                return Err(KeyPositionPayloadError::ContestedSince {
+                    heads: count,
+                    present: since.is_some(),
+                });
+            }
+        };
+        let staging = match (pending_since, staged_by) {
+            (Some(since), Some(by)) => Some(Staging { since, by }),
+            (None, None) => None,
+            (pending_since, staged_by) => {
+                return Err(KeyPositionPayloadError::StagedBy {
+                    pending_since: pending_since.is_some(),
+                    staged_by: staged_by.is_some(),
+                });
+            }
+        };
+        Ok(Self::new(KeyPositionRecordedFields {
             identifier,
             heads,
-            contested_since,
             presented,
-            pending_since,
-            staged_by,
-        })
+            staging,
+        })?)
     }
 
     /// The payload's bytes: the one encoding [`Self::decode`] accepts for
-    /// these fields.
+    /// this payload.
     #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> EventPayload {
         let fields = &self.fields;
-        // 1 + 58 + 2 × (1 + 8 × 44) + 2 × 9 + 58 = 841 bytes at most.
-        let mut out = Vec::with_capacity(841);
+        let mut out = Vec::with_capacity(MAX_PAYLOAD_LEN);
         out.push(0x90 | 6);
         put_identifier(&mut out, &fields.identifier);
-        put_pairs(&mut out, &fields.heads);
-        put_optional_uint(&mut out, fields.contested_since);
+        put_pairs(&mut out, fields.heads.pairs());
+        put_optional_uint(&mut out, fields.heads.contested_since());
         put_pairs(&mut out, &fields.presented);
-        put_optional_uint(&mut out, fields.pending_since);
-        match &fields.staged_by {
-            Some(staged_by) => put_identifier(&mut out, staged_by),
-            None => out.push(0xc0),
+        match &fields.staging {
+            Some(staging) => {
+                put_uint(&mut out, staging.since);
+                put_identifier(&mut out, &staging.by);
+            }
+            None => out.extend_from_slice(&[0xc0, 0xc0]),
         }
-        out
+        EventPayload { data: out }
     }
 
     /// The identity whose position the leaf records.
@@ -284,16 +457,10 @@ impl KeyPositionRecordedPayload {
         &self.fields.identifier
     }
 
-    /// The heads, in ascending byte order of `event_digest`.
+    /// The heads, and `contested_since` when there is more than one.
     #[must_use]
-    pub fn heads(&self) -> &[HeadPair] {
+    pub const fn heads(&self) -> &Heads {
         &self.fields.heads
-    }
-
-    /// `contested_since`, present exactly when there is more than one head.
-    #[must_use]
-    pub const fn contested_since(&self) -> Option<u64> {
-        self.fields.contested_since
     }
 
     /// The `presented` tips, in ascending byte order of `event_digest`.
@@ -302,47 +469,40 @@ impl KeyPositionRecordedPayload {
         &self.fields.presented
     }
 
-    /// `pending_since`.
+    /// `pending_since` and `staged_by`, or `None` when the position is not
+    /// staged.
     #[must_use]
-    pub const fn pending_since(&self) -> Option<u64> {
-        self.fields.pending_since
+    pub const fn staging(&self) -> Option<&Staging> {
+        self.fields.staging.as_ref()
     }
 
-    /// `staged_by`, present exactly when `pending_since` is.
-    #[must_use]
-    pub const fn staged_by(&self) -> Option<&Identifier> {
-        self.fields.staged_by.as_ref()
-    }
-
-    /// The six items.
+    /// The items.
     #[must_use]
     pub fn into_fields(self) -> KeyPositionRecordedFields {
         self.fields
     }
 }
 
-const fn check_head_count(count: usize) -> Result<(), KeyPositionPayloadError> {
-    if count == 0 || count > MAX_KEY_POSITION_PAIRS {
-        return Err(KeyPositionPayloadError::HeadCount { count });
+/// Sorts `pairs` by `event_digest` and refuses a repeated digest.
+fn sort_by_digest(list: PairList, pairs: &mut [HeadPair]) -> Result<(), KeyPositionFieldsError> {
+    pairs.sort_unstable_by_key(|pair| pair.event_digest);
+    if pairs
+        .windows(2)
+        .any(|pair| pair[0].event_digest == pair[1].event_digest)
+    {
+        return Err(KeyPositionFieldsError::DuplicateDigest { list });
     }
     Ok(())
 }
 
-const fn check_presented_count(count: usize) -> Result<(), KeyPositionPayloadError> {
-    if count > MAX_KEY_POSITION_PAIRS {
-        return Err(KeyPositionPayloadError::PresentedCount { count });
-    }
-    Ok(())
-}
-
-fn check_order(item: PayloadItem, pairs: &[HeadPair]) -> Result<(), KeyPositionPayloadError> {
+fn check_ascending(list: PairList, pairs: &[HeadPair]) -> Result<(), KeyPositionPayloadError> {
     if pairs
         .windows(2)
         .all(|pair| pair[0].event_digest < pair[1].event_digest)
     {
         Ok(())
     } else {
-        Err(KeyPositionPayloadError::Order { item })
+        Err(KeyPositionPayloadError::Order { list })
     }
 }
 
@@ -411,7 +571,11 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize, item: PayloadItem) -> Result<&'a [u8], KeyPositionPayloadError> {
+    fn take(
+        &mut self,
+        len: usize,
+        item: KeyPositionItem,
+    ) -> Result<&'a [u8], KeyPositionPayloadError> {
         let end = self
             .pos
             .checked_add(len)
@@ -422,12 +586,12 @@ impl<'a> Reader<'a> {
         Ok(taken)
     }
 
-    fn byte(&mut self, item: PayloadItem) -> Result<u8, KeyPositionPayloadError> {
+    fn byte(&mut self, item: KeyPositionItem) -> Result<u8, KeyPositionPayloadError> {
         Ok(self.take(1, item)?[0])
     }
 
     /// A big-endian length or integer of `width` bytes.
-    fn be(&mut self, width: usize, item: PayloadItem) -> Result<u64, KeyPositionPayloadError> {
+    fn be(&mut self, width: usize, item: KeyPositionItem) -> Result<u64, KeyPositionPayloadError> {
         Ok(self
             .take(width, item)?
             .iter()
@@ -439,7 +603,7 @@ impl<'a> Reader<'a> {
     /// type has no such form. A length a shorter form holds is refused.
     fn length(
         &mut self,
-        item: PayloadItem,
+        item: KeyPositionItem,
         fix: Option<(u8, u8)>,
         wide: [Option<u8>; 3],
     ) -> Result<u32, KeyPositionPayloadError> {
@@ -466,11 +630,11 @@ impl<'a> Reader<'a> {
         u32::try_from(len).map_err(|_| KeyPositionPayloadError::NonCanonical { item })
     }
 
-    fn array_len(&mut self, item: PayloadItem) -> Result<u32, KeyPositionPayloadError> {
+    fn array_len(&mut self, item: KeyPositionItem) -> Result<u32, KeyPositionPayloadError> {
         self.length(item, Some((0x90, 0x0f)), [None, Some(0xdc), Some(0xdd)])
     }
 
-    fn uint(&mut self, item: PayloadItem) -> Result<u64, KeyPositionPayloadError> {
+    fn uint(&mut self, item: KeyPositionItem) -> Result<u64, KeyPositionPayloadError> {
         let marker = self.byte(item)?;
         let (width, floor) = match marker {
             0x00..=0x7f => return Ok(u64::from(marker)),
@@ -489,7 +653,7 @@ impl<'a> Reader<'a> {
 
     /// Consumes a nil and returns `true`, or consumes nothing and returns
     /// `false`.
-    fn nil(&mut self, item: PayloadItem) -> Result<bool, KeyPositionPayloadError> {
+    fn nil(&mut self, item: KeyPositionItem) -> Result<bool, KeyPositionPayloadError> {
         let marker = *self
             .bytes
             .get(self.pos)
@@ -501,52 +665,59 @@ impl<'a> Reader<'a> {
         Ok(false)
     }
 
-    fn optional_uint(&mut self, item: PayloadItem) -> Result<Option<u64>, KeyPositionPayloadError> {
+    fn optional_uint(
+        &mut self,
+        item: KeyPositionItem,
+    ) -> Result<Option<u64>, KeyPositionPayloadError> {
         if self.nil(item)? {
             return Ok(None);
         }
         self.uint(item).map(Some)
     }
 
-    fn identifier(&mut self, item: PayloadItem) -> Result<Identifier, KeyPositionPayloadError> {
+    fn identifier(&mut self, which: IdentifierItem) -> Result<Identifier, KeyPositionPayloadError> {
+        let item = KeyPositionItem::from(which);
         let len = self.length(
             item,
             Some((0xa0, 0x1f)),
             [Some(0xd9), Some(0xda), Some(0xdb)],
         )?;
         if usize::try_from(len).ok() != Some(IDENTIFIER_TEXT_LEN) {
-            return Err(KeyPositionPayloadError::Identifier { item });
+            return Err(KeyPositionPayloadError::Identifier { item: which });
         }
         let text = self.take(IDENTIFIER_TEXT_LEN, item)?;
         std::str::from_utf8(text)
             .ok()
             .and_then(|text| Identifier::from_str(text).ok())
-            .ok_or(KeyPositionPayloadError::Identifier { item })
+            .ok_or(KeyPositionPayloadError::Identifier { item: which })
     }
 
-    /// A list of pairs. `check` bounds the count the array header states
-    /// before any list is sized.
-    fn pairs(
-        &mut self,
-        item: PayloadItem,
-        check: fn(usize) -> Result<(), KeyPositionPayloadError>,
-    ) -> Result<Vec<HeadPair>, KeyPositionPayloadError> {
+    /// A list of pairs. The count the array header states is checked against
+    /// the list's bound before any list is sized.
+    fn pairs(&mut self, list: PairList) -> Result<Vec<HeadPair>, KeyPositionPayloadError> {
+        let item = KeyPositionItem::from(list);
         let count = self.array_len(item)?;
         let count = usize::try_from(count).unwrap_or(usize::MAX);
-        check(count)?;
+        let least = match list {
+            PairList::Heads => 1,
+            PairList::Presented => 0,
+        };
+        if !(least..=MAX_KEY_POSITION_PAIRS).contains(&count) {
+            return Err(KeyPositionPayloadError::ListCount { list, count });
+        }
         let mut pairs = Vec::with_capacity(count);
         for _ in 0..count {
             let pair_len = self.array_len(item)?;
             if pair_len != 2 {
                 return Err(KeyPositionPayloadError::PairLength {
-                    item,
+                    list,
                     count: pair_len,
                 });
             }
             let seq = self.uint(item)?;
             let len = self.length(item, None, [Some(0xc4), Some(0xc5), Some(0xc6)])?;
             if usize::try_from(len).ok() != Some(DIGEST_LEN) {
-                return Err(KeyPositionPayloadError::DigestLength { item, len });
+                return Err(KeyPositionPayloadError::DigestLength { list, len });
             }
             let mut event_digest = [0u8; DIGEST_LEN];
             event_digest.copy_from_slice(self.take(DIGEST_LEN, item)?);
@@ -561,6 +732,7 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), KeyPositionPayloadError>;
+    type Row = (&'static str, Vec<u8>, KeyPositionPayloadError);
 
     // A test-only `MessagePack` writer, independent of the production encoder,
     // so each rejection row below states its bytes directly.
@@ -575,8 +747,15 @@ mod tests {
         out
     }
 
-    fn digest(byte: u8) -> [u8; 32] {
+    const fn digest(byte: u8) -> [u8; 32] {
         [byte; 32]
+    }
+
+    const fn head(seq: u64, byte: u8) -> HeadPair {
+        HeadPair {
+            seq,
+            event_digest: digest(byte),
+        }
     }
 
     fn pair(seq: &[u8], digest: [u8; 32]) -> Vec<u8> {
@@ -628,117 +807,236 @@ mod tests {
         assemble(&items)
     }
 
+    fn decode(bytes: &[u8]) -> Result<KeyPositionRecordedPayload, KeyPositionPayloadError> {
+        KeyPositionRecordedPayload::decode(&EventPayload {
+            data: bytes.to_vec(),
+        })
+    }
+
+    /// The fields of `items()`.
     fn fields() -> KeyPositionRecordedFields {
         KeyPositionRecordedFields {
             identifier: Identifier::from_bytes([1; 32]),
-            heads: vec![
-                HeadPair {
-                    seq: 1,
-                    event_digest: digest(0x10),
-                },
-                HeadPair {
-                    seq: 5,
-                    event_digest: digest(0x20),
-                },
-            ],
-            contested_since: Some(12),
-            presented: vec![HeadPair {
-                seq: 2,
-                event_digest: digest(0x30),
-            }],
-            pending_since: Some(10),
-            staged_by: Some(Identifier::from_bytes([2; 32])),
+            heads: Heads::Contested {
+                heads: vec![head(1, 0x10), head(5, 0x20)],
+                since: 12,
+            },
+            presented: vec![head(2, 0x30)],
+            staging: Some(Staging {
+                since: 10,
+                by: Identifier::from_bytes([2; 32]),
+            }),
+        }
+    }
+
+    fn assert_refused(rows: Vec<Row>) {
+        for (name, bytes, expected) in rows {
+            assert_eq!(decode(&bytes), Err(expected), "{name}");
         }
     }
 
     #[test]
     fn decode_reads_every_item_of_a_valid_payload() -> TestResult {
-        let payload = KeyPositionRecordedPayload::decode(&assemble(&items()))?;
-        assert_eq!(payload.into_fields(), fields());
+        assert_eq!(decode(&assemble(&items()))?.into_fields(), fields());
         Ok(())
     }
 
     #[test]
     fn encode_writes_the_bytes_the_test_writer_writes() -> TestResult {
         let payload = KeyPositionRecordedPayload::new(fields())?;
-        assert_eq!(payload.encode(), assemble(&items()));
+        assert_eq!(payload.encode().data, assemble(&items()));
         Ok(())
     }
 
-    /// Each integer form boundary of `MessagePack`: 0x7f is a positive fixint,
-    /// and 0x80, 0x100, `0x1_0000` and `0x1_0000_0000` are the smallest values
-    /// of the 8-, 16-, 32- and 64-bit forms.
+    /// A linear, unstaged position: one head, and nil for `contested_since`,
+    /// `pending_since` and `staged_by`.
     #[test]
-    fn integers_take_their_shortest_form_at_each_boundary() -> TestResult {
-        let seqs = [0x7f, 0x80, 0x100, 0x1_0000, 0x1_0000_0000_u64];
-        let forms: [&[u8]; 5] = [
-            &[0x7f],
-            &[0xcc, 0x80],
-            &[0xcd, 0x01, 0x00],
-            &[0xce, 0x00, 0x01, 0x00, 0x00],
-            &[0xcf, 0, 0, 0, 1, 0, 0, 0, 0],
-        ];
-        let heads: Vec<HeadPair> = seqs
-            .iter()
-            .zip(1u8..)
-            .map(|(&seq, byte)| HeadPair {
-                seq,
-                event_digest: digest(byte),
-            })
-            .collect();
-        let pairs: Vec<Vec<u8>> = forms
-            .iter()
-            .zip(1u8..)
-            .map(|(form, byte)| pair(form, digest(byte)))
-            .collect();
+    fn a_linear_unstaged_position_writes_three_nils() -> TestResult {
+        let fields = KeyPositionRecordedFields {
+            identifier: Identifier::from_bytes([1; 32]),
+            heads: Heads::Linear(head(3, 0x10)),
+            presented: Vec::new(),
+            staging: None,
+        };
         let bytes = assemble(&[
             str8(&identifier_text(1)),
-            list(&pairs),
-            vec![0xcd, 0x01, 0x00],
+            list(&[pair(&[3], digest(0x10))]),
+            vec![0xc0],
             list(&[]),
             vec![0xc0],
             vec![0xc0],
         ]);
-        let fields = KeyPositionRecordedFields {
-            identifier: Identifier::from_bytes([1; 32]),
-            heads,
-            contested_since: Some(0x100),
-            presented: Vec::new(),
-            pending_since: None,
-            staged_by: None,
-        };
-        let payload = KeyPositionRecordedPayload::new(fields.clone())?;
-        assert_eq!(payload.encode(), bytes);
         assert_eq!(
-            KeyPositionRecordedPayload::decode(&bytes)?.into_fields(),
-            fields
+            KeyPositionRecordedPayload::new(fields.clone())?
+                .encode()
+                .data,
+            bytes
         );
+        assert_eq!(decode(&bytes)?.into_fields(), fields);
         Ok(())
     }
 
-    fn assert_refused(rows: Vec<(&str, Vec<u8>, KeyPositionPayloadError)>) {
-        for (name, bytes, expected) in rows {
-            assert_eq!(
-                KeyPositionRecordedPayload::decode(&bytes),
-                Err(expected),
-                "{name}"
-            );
-        }
+    /// Both edges of every integer form of `MessagePack`: 0x7f and 0x80, 0xff
+    /// and 0x100, 0xffff and `0x1_0000`, `0xffff_ffff` and `0x1_0000_0000`.
+    #[test]
+    fn integers_take_their_shortest_form_at_both_edges_of_each_form() -> TestResult {
+        let cases: [(u64, &[u8]); 8] = [
+            (0x7f, &[0x7f]),
+            (0x80, &[0xcc, 0x80]),
+            (0xff, &[0xcc, 0xff]),
+            (0x100, &[0xcd, 0x01, 0x00]),
+            (0xffff, &[0xcd, 0xff, 0xff]),
+            (0x1_0000, &[0xce, 0x00, 0x01, 0x00, 0x00]),
+            (0xffff_ffff, &[0xce, 0xff, 0xff, 0xff, 0xff]),
+            (0x1_0000_0000, &[0xcf, 0, 0, 0, 1, 0, 0, 0, 0]),
+        ];
+        let heads: Vec<HeadPair> = cases
+            .iter()
+            .zip(1u8..)
+            .map(|(&(seq, _), byte)| head(seq, byte))
+            .collect();
+        let pairs: Vec<Vec<u8>> = cases
+            .iter()
+            .zip(1u8..)
+            .map(|(&(_, form), byte)| pair(form, digest(byte)))
+            .collect();
+        let bytes = assemble(&[
+            str8(&identifier_text(1)),
+            list(&pairs),
+            vec![0xcd, 0xff, 0xff],
+            list(&[]),
+            vec![0xcc, 0xff],
+            str8(&identifier_text(2)),
+        ]);
+        let fields = KeyPositionRecordedFields {
+            identifier: Identifier::from_bytes([1; 32]),
+            heads: Heads::Contested {
+                heads,
+                since: 0xffff,
+            },
+            presented: Vec::new(),
+            staging: Some(Staging {
+                since: 0xff,
+                by: Identifier::from_bytes([2; 32]),
+            }),
+        };
+        let payload = KeyPositionRecordedPayload::new(fields.clone())?;
+        assert_eq!(payload.encode().data, bytes);
+        assert_eq!(decode(&bytes)?.into_fields(), fields);
+        Ok(())
     }
 
-    /// Each row breaks one rule of the array, the identifier, or the input's end.
+    /// Each row writes a header or an integer in a form one size wider than
+    /// its shortest, holding the largest value the shorter form holds.
+    #[test]
+    fn decode_refuses_each_header_or_integer_in_a_wider_form() {
+        use KeyPositionItem as I;
+        use KeyPositionPayloadError as E;
+        let head_seq = |seq: &[u8]| {
+            with(
+                1,
+                list(&[pair(seq, digest(0x10)), pair(&[5], digest(0x20))]),
+            )
+        };
+        let mut array16 = vec![0xdc, 0x00, 0x06];
+        array16.extend_from_slice(&assemble(&items())[1..]);
+        let mut array32 = vec![0xdd, 0x00, 0x00, 0x00, 0x06];
+        array32.extend_from_slice(&assemble(&items())[1..]);
+        let mut str16 = vec![0xda, 0x00, 0x38];
+        str16.extend_from_slice(identifier_text(1).as_bytes());
+        let mut str32 = vec![0xdb, 0x00, 0x00, 0x00, 0x38];
+        str32.extend_from_slice(identifier_text(1).as_bytes());
+        let mut bin16 = vec![0x92, 0x01, 0xc5, 0x00, 0x20];
+        bin16.extend_from_slice(&digest(0x10));
+        let mut bin32 = vec![0x92, 0x01, 0xc6, 0x00, 0x00, 0x00, 0x20];
+        bin32.extend_from_slice(&digest(0x10));
+        let second = pair(&[5], digest(0x20));
+        assert_refused(vec![
+            (
+                "an array 16 header for six items",
+                array16,
+                E::NonCanonical { item: I::Payload },
+            ),
+            (
+                "an array 32 header for six items",
+                array32,
+                E::NonCanonical { item: I::Payload },
+            ),
+            (
+                "a str 16 identifier header",
+                with(0, str16),
+                E::NonCanonical {
+                    item: I::Identifier,
+                },
+            ),
+            (
+                "a str 32 identifier header",
+                with(0, str32),
+                E::NonCanonical {
+                    item: I::Identifier,
+                },
+            ),
+            (
+                "a bin 16 digest header",
+                with(1, list(&[bin16, second.clone()])),
+                E::NonCanonical { item: I::Heads },
+            ),
+            (
+                "a bin 32 digest header",
+                with(1, list(&[bin32, second])),
+                E::NonCanonical { item: I::Heads },
+            ),
+            (
+                "a seq of 1 in the 8-bit form",
+                head_seq(&[0xcc, 0x01]),
+                E::NonCanonical { item: I::Heads },
+            ),
+            (
+                "a seq of 0x7f in the 8-bit form",
+                head_seq(&[0xcc, 0x7f]),
+                E::NonCanonical { item: I::Heads },
+            ),
+            (
+                "a seq of 0xff in the 16-bit form",
+                head_seq(&[0xcd, 0x00, 0xff]),
+                E::NonCanonical { item: I::Heads },
+            ),
+            (
+                "a seq of 0xffff in the 32-bit form",
+                head_seq(&[0xce, 0x00, 0x00, 0xff, 0xff]),
+                E::NonCanonical { item: I::Heads },
+            ),
+            (
+                "a seq of 0xffff_ffff in the 64-bit form",
+                head_seq(&[0xcf, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]),
+                E::NonCanonical { item: I::Heads },
+            ),
+            (
+                "contested_since 12 in the 16-bit form",
+                with(2, vec![0xcd, 0x00, 0x0c]),
+                E::NonCanonical {
+                    item: I::ContestedSince,
+                },
+            ),
+        ]);
+    }
+
+    /// Each row breaks one rule of the array, `identifier`, or the input's
+    /// end.
     #[test]
     fn decode_refuses_each_malformed_frame_or_identifier() {
+        use IdentifierItem as Id;
+        use KeyPositionItem as I;
         use KeyPositionPayloadError as E;
-        use PayloadItem as I;
         let mut truncated = assemble(&items());
         truncated.pop();
         let mut trailing = assemble(&items());
         trailing.push(0x00);
         let mut map_header = assemble(&items());
         map_header[0] = 0x86;
-        let mut array16_header = vec![0xdc, 0x00, 0x06];
-        array16_header.extend_from_slice(&assemble(&items())[1..]);
+        // The largest count a fixarray holds, the top of its marker range.
+        let mut fifteen_items = assemble(&items());
+        fifteen_items[0] = 0x9f;
         let mut uppercase = identifier_text(1);
         uppercase.replace_range(5..6, &uppercase[5..6].to_uppercase());
         let mut seven_items = items().to_vec();
@@ -747,8 +1045,6 @@ mod tests {
         // took 56 bytes would read a valid payload.
         let mut short_header = vec![0xd9, 0x37];
         short_header.extend_from_slice(identifier_text(1).as_bytes());
-        let mut str16 = vec![0xda, 0x00, 0x38];
-        str16.extend_from_slice(identifier_text(1).as_bytes());
         let mut bin_identifier = vec![0xc4, 0x38];
         bin_identifier.extend_from_slice(identifier_text(1).as_bytes());
         assert_refused(vec![
@@ -761,9 +1057,9 @@ mod tests {
                 },
             ),
             (
-                "an array 16 header for six items",
-                array16_header,
-                E::NonCanonical { item: I::Payload },
+                "a fixarray header of fifteen items",
+                fifteen_items,
+                E::ItemCount { count: 15 },
             ),
             (
                 "five items",
@@ -779,28 +1075,21 @@ mod tests {
                 "an identifier header one byte short",
                 with(0, short_header),
                 E::Identifier {
-                    item: I::Identifier,
-                },
-            ),
-            (
-                "an identifier under a str 16 header",
-                with(0, str16),
-                E::NonCanonical {
-                    item: I::Identifier,
+                    item: Id::Identifier,
                 },
             ),
             (
                 "a 55-byte identifier",
                 with(0, str8(&identifier_text(1)[..55])),
                 E::Identifier {
-                    item: I::Identifier,
+                    item: Id::Identifier,
                 },
             ),
             (
                 "an identifier with an uppercase letter",
                 with(0, str8(&uppercase)),
                 E::Identifier {
-                    item: I::Identifier,
+                    item: Id::Identifier,
                 },
             ),
             (
@@ -824,87 +1113,18 @@ mod tests {
         ]);
     }
 
-    /// Each row breaks one rule of a pair list (its count, a pair's length, a
-    /// digest or a seq) or the type or form of an optional item.
+    /// Each row breaks one rule of an optional item: its type, or the form of
+    /// `staged_by`.
     #[test]
-    fn decode_refuses_each_malformed_pair_list_or_optional_item() {
+    fn decode_refuses_each_malformed_optional_item() {
+        use IdentifierItem as Id;
+        use KeyPositionItem as I;
         use KeyPositionPayloadError as E;
-        use PayloadItem as I;
-        let mut three_items = pair(&[1], digest(0x10));
-        three_items[0] = 0x93;
-        three_items.push(0x00);
-        let mut short_digest = vec![0x92, 0x01, 0xc4, 0x1f];
-        short_digest.extend_from_slice(&[0x10; 31]);
-        let mut bin16_digest = vec![0x92, 0x01, 0xc5, 0x00, 0x20];
-        bin16_digest.extend_from_slice(&digest(0x10));
         assert_refused(vec![
-            ("no head", with(1, list(&[])), E::HeadCount { count: 0 }),
             (
-                "nine heads",
-                with(1, nine_pairs()),
-                E::HeadCount { count: 9 },
-            ),
-            (
-                "heads stating 2^32 - 1 pairs",
-                with(1, vec![0xdd, 0xff, 0xff, 0xff, 0xff]),
-                E::HeadCount { count: 0xffff_ffff },
-            ),
-            (
-                "nine presented tips",
-                with(3, nine_pairs()),
-                E::PresentedCount { count: 9 },
-            ),
-            (
-                "presented stating 2^32 - 1 pairs",
-                with(3, vec![0xdd, 0xff, 0xff, 0xff, 0xff]),
-                E::PresentedCount { count: 0xffff_ffff },
-            ),
-            (
-                "a pair of three items",
-                with(1, list(&[three_items, pair(&[5], digest(0x20))])),
-                E::PairLength {
-                    item: I::Heads,
-                    count: 3,
-                },
-            ),
-            (
-                "a 31-byte digest",
-                with(1, list(&[short_digest, pair(&[5], digest(0x20))])),
-                E::DigestLength {
-                    item: I::Heads,
-                    len: 31,
-                },
-            ),
-            (
-                "a digest under a bin 16 header",
-                with(1, list(&[bin16_digest, pair(&[5], digest(0x20))])),
-                E::NonCanonical { item: I::Heads },
-            ),
-            (
-                "a seq of 1 in the 8-bit form",
-                with(
-                    1,
-                    list(&[pair(&[0xcc, 0x01], digest(0x10)), pair(&[5], digest(0x20))]),
-                ),
-                E::NonCanonical { item: I::Heads },
-            ),
-            (
-                "a signed seq",
-                with(
-                    1,
-                    list(&[pair(&[0xd0, 0x01], digest(0x10)), pair(&[5], digest(0x20))]),
-                ),
-                E::WrongType {
-                    item: I::Heads,
-                    marker: 0xd0,
-                },
-            ),
-            (
-                "contested_since 12 in the 16-bit form",
-                with(2, vec![0xcd, 0x00, 0x0c]),
-                E::NonCanonical {
-                    item: I::ContestedSince,
-                },
+                "a 55-byte staged_by",
+                with(5, str8(&identifier_text(2)[..55])),
+                E::Identifier { item: Id::StagedBy },
             ),
             (
                 "pending_since as an array",
@@ -925,11 +1145,91 @@ mod tests {
         ]);
     }
 
+    /// Each row breaks one rule of a pair list: its count, a pair's length, a
+    /// digest's length, or a seq's type.
+    #[test]
+    fn decode_refuses_each_malformed_pair_list() {
+        use KeyPositionPayloadError as E;
+        use PairList as L;
+        let mut three_items = pair(&[1], digest(0x10));
+        three_items[0] = 0x93;
+        three_items.push(0x00);
+        let mut short_digest = vec![0x92, 0x01, 0xc4, 0x1f];
+        short_digest.extend_from_slice(&[0x10; 31]);
+        let second = pair(&[5], digest(0x20));
+        assert_refused(vec![
+            (
+                "no head",
+                with(1, list(&[])),
+                E::ListCount {
+                    list: L::Heads,
+                    count: 0,
+                },
+            ),
+            (
+                "nine heads",
+                with(1, nine_pairs()),
+                E::ListCount {
+                    list: L::Heads,
+                    count: 9,
+                },
+            ),
+            (
+                "heads stating 2^32 - 1 pairs",
+                with(1, vec![0xdd, 0xff, 0xff, 0xff, 0xff]),
+                E::ListCount {
+                    list: L::Heads,
+                    count: 0xffff_ffff,
+                },
+            ),
+            (
+                "nine presented tips",
+                with(3, nine_pairs()),
+                E::ListCount {
+                    list: L::Presented,
+                    count: 9,
+                },
+            ),
+            (
+                "presented stating 2^32 - 1 pairs",
+                with(3, vec![0xdd, 0xff, 0xff, 0xff, 0xff]),
+                E::ListCount {
+                    list: L::Presented,
+                    count: 0xffff_ffff,
+                },
+            ),
+            (
+                "a pair of three items",
+                with(1, list(&[three_items, second.clone()])),
+                E::PairLength {
+                    list: L::Heads,
+                    count: 3,
+                },
+            ),
+            (
+                "a 31-byte digest",
+                with(1, list(&[short_digest, second.clone()])),
+                E::DigestLength {
+                    list: L::Heads,
+                    len: 31,
+                },
+            ),
+            (
+                "a signed seq",
+                with(1, list(&[pair(&[0xd0, 0x01], digest(0x10)), second])),
+                E::WrongType {
+                    item: KeyPositionItem::Heads,
+                    marker: 0xd0,
+                },
+            ),
+        ]);
+    }
+
     /// Each row breaks one rule that reads the decoded items together.
     #[test]
     fn decode_refuses_items_that_break_a_rule_across_items() {
         use KeyPositionPayloadError as E;
-        use PayloadItem as I;
+        use PairList as L;
         assert_refused(vec![
             (
                 "heads in descending digest order",
@@ -937,7 +1237,7 @@ mod tests {
                     1,
                     list(&[pair(&[5], digest(0x20)), pair(&[1], digest(0x10))]),
                 ),
-                E::Order { item: I::Heads },
+                E::Order { list: L::Heads },
             ),
             (
                 "two heads with one digest",
@@ -945,7 +1245,7 @@ mod tests {
                     1,
                     list(&[pair(&[1], digest(0x10)), pair(&[5], digest(0x10))]),
                 ),
-                E::Order { item: I::Heads },
+                E::Order { list: L::Heads },
             ),
             (
                 "presented in descending digest order",
@@ -953,7 +1253,7 @@ mod tests {
                     3,
                     list(&[pair(&[2], digest(0x40)), pair(&[3], digest(0x30))]),
                 ),
-                E::Order { item: I::Presented },
+                E::Order { list: L::Presented },
             ),
             (
                 "two heads and no contested_since",
@@ -990,11 +1290,13 @@ mod tests {
         ]);
     }
 
-    /// No input panics the decoder, and every input it accepts is the one
-    /// encoding of what it read. The inputs are a valid payload with up to
-    /// four bytes changed, inserted or removed, from a fixed seed.
+    /// No input panics the decoder, and every input it accepts re-encodes to
+    /// the same bytes. The inputs are a valid payload with one to four bytes
+    /// changed, inserted or removed, from a fixed seed; the wide-form rows of
+    /// `decode_refuses_each_header_or_integer_in_a_wider_form` cover forms
+    /// four edits cannot reach.
     #[test]
-    fn decode_never_panics_and_accepts_only_canonical_bytes() {
+    fn decode_never_panics_and_re_encodes_each_accepted_input_within_four_edits() {
         use rand::{Rng, SeedableRng};
         let base = assemble(&items());
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x5c9_401);
@@ -1012,9 +1314,9 @@ mod tests {
                     _ => {}
                 }
             }
-            if let Ok(payload) = KeyPositionRecordedPayload::decode(&bytes) {
+            if let Ok(payload) = decode(&bytes) {
                 accepted += 1;
-                assert_eq!(payload.encode(), bytes);
+                assert_eq!(payload.encode().data, bytes);
             }
         }
         // Changes inside a digest or a seq keep the payload valid, so the
@@ -1022,29 +1324,70 @@ mod tests {
         assert!(accepted > 0);
     }
 
+    /// `new` given heads and tips in descending digest order writes the
+    /// payload in ascending order.
+    #[test]
+    fn new_puts_heads_and_presented_in_ascending_digest_order() -> TestResult {
+        let mut reversed = fields();
+        reversed.heads = Heads::Contested {
+            heads: vec![head(5, 0x20), head(1, 0x10)],
+            since: 12,
+        };
+        reversed.presented = vec![head(3, 0x40), head(2, 0x30)];
+        let mut items = items();
+        items[3] = list(&[pair(&[2], digest(0x30)), pair(&[3], digest(0x40))]);
+        let payload = KeyPositionRecordedPayload::new(reversed)?;
+        assert_eq!(payload.encode().data, assemble(&items));
+        assert_eq!(payload.heads().pairs(), &[head(1, 0x10), head(5, 0x20)][..]);
+        assert_eq!(payload.presented(), &[head(2, 0x30), head(3, 0x40)][..]);
+        Ok(())
+    }
+
+    #[test]
+    fn new_refuses_a_repeated_digest_in_each_list() {
+        let mut heads = fields();
+        heads.heads = Heads::Contested {
+            heads: vec![head(1, 0x10), head(5, 0x10)],
+            since: 12,
+        };
+        let mut presented = fields();
+        presented.presented = vec![head(2, 0x30), head(3, 0x30)];
+        for (fields, list) in [(heads, PairList::Heads), (presented, PairList::Presented)] {
+            assert_eq!(
+                KeyPositionRecordedPayload::new(fields),
+                Err(KeyPositionFieldsError::DuplicateDigest { list })
+            );
+        }
+    }
+
     #[test]
     fn new_refuses_fields_outside_the_count_bounds() {
-        let pairs = |count: u8| -> Vec<HeadPair> {
-            (1..=count)
-                .map(|byte| HeadPair {
-                    seq: 1,
-                    event_digest: digest(byte),
-                })
-                .collect()
+        let pairs =
+            |count: u8| -> Vec<HeadPair> { (1..=count).map(|byte| head(1, byte)).collect() };
+        let mut one_contested = fields();
+        one_contested.heads = Heads::Contested {
+            heads: pairs(1),
+            since: 12,
         };
-        let mut no_head = fields();
-        no_head.heads = Vec::new();
-        no_head.contested_since = None;
-        let mut nine_heads = fields();
-        nine_heads.heads = pairs(9);
+        let mut nine_contested = fields();
+        nine_contested.heads = Heads::Contested {
+            heads: pairs(9),
+            since: 12,
+        };
         let mut nine_presented = fields();
         nine_presented.presented = pairs(9);
         for (fields, expected) in [
-            (no_head, KeyPositionPayloadError::HeadCount { count: 0 }),
-            (nine_heads, KeyPositionPayloadError::HeadCount { count: 9 }),
+            (
+                one_contested,
+                KeyPositionFieldsError::ContestedHeadCount { count: 1 },
+            ),
+            (
+                nine_contested,
+                KeyPositionFieldsError::ContestedHeadCount { count: 9 },
+            ),
             (
                 nine_presented,
-                KeyPositionPayloadError::PresentedCount { count: 9 },
+                KeyPositionFieldsError::PresentedCount { count: 9 },
             ),
         ] {
             assert_eq!(KeyPositionRecordedPayload::new(fields), Err(expected));
@@ -1054,25 +1397,23 @@ mod tests {
     #[test]
     fn eight_heads_and_eight_presented_tips_are_accepted() -> TestResult {
         let pairs = |from: u8| -> Vec<HeadPair> {
-            (from..from + 8)
-                .map(|byte| HeadPair {
-                    seq: u64::MAX,
-                    event_digest: digest(byte),
-                })
-                .collect()
+            (from..from + 8).map(|byte| head(u64::MAX, byte)).collect()
         };
         let mut largest = fields();
-        largest.heads = pairs(1);
+        largest.heads = Heads::Contested {
+            heads: pairs(1),
+            since: u64::MAX,
+        };
         largest.presented = pairs(0x40);
-        largest.contested_since = Some(u64::MAX);
-        largest.pending_since = Some(u64::MAX);
-        let payload = KeyPositionRecordedPayload::new(largest.clone())?;
-        let bytes = payload.encode();
-        assert_eq!(bytes.len(), 841);
-        assert_eq!(
-            KeyPositionRecordedPayload::decode(&bytes)?.into_fields(),
-            largest
-        );
+        largest.staging = Some(Staging {
+            since: u64::MAX,
+            by: Identifier::from_bytes([2; 32]),
+        });
+        let bytes = KeyPositionRecordedPayload::new(largest.clone())?
+            .encode()
+            .data;
+        assert_eq!(bytes.len(), MAX_PAYLOAD_LEN);
+        assert_eq!(decode(&bytes)?.into_fields(), largest);
         Ok(())
     }
 }

@@ -644,8 +644,8 @@ fn context_leaf_vector_matches_spec() {
 
 use scp_did::Identifier;
 use scp_event_log::payload::{
-    HeadPair, KeyPositionPayloadError, KeyPositionRecordedFields, KeyPositionRecordedPayload,
-    PayloadItem,
+    HeadPair, Heads, KeyPositionPayloadError, KeyPositionRecordedFields,
+    KeyPositionRecordedPayload, PairList, Staging,
 };
 
 /// Vector 80's text, from its heading to the next section.
@@ -736,25 +736,35 @@ fn position_fields(name: &str) -> KeyPositionRecordedFields {
             })
             .collect()
     };
+    let head_pairs = pairs(&element[1]);
+    let heads = match element[2].as_u64() {
+        None => Heads::Linear(head_pairs[0]),
+        Some(since) => Heads::Contested {
+            heads: head_pairs,
+            since,
+        },
+    };
     KeyPositionRecordedFields {
         identifier: identifier(&element[0]),
-        heads: pairs(&element[1]),
-        contested_since: element[2].as_u64(),
+        heads,
         presented: pairs(&element[3]),
-        pending_since: element[4].as_u64(),
-        staged_by: element[5].as_str().map(|_| identifier(&element[5])),
+        staging: element[4].as_u64().map(|since| Staging {
+            since,
+            by: identifier(&element[5]),
+        }),
     }
+}
+
+fn decode(bytes: &[u8]) -> Result<KeyPositionRecordedPayload, KeyPositionPayloadError> {
+    KeyPositionRecordedPayload::decode(&EventPayload {
+        data: bytes.to_vec(),
+    })
 }
 
 fn assert_payload(fields: &KeyPositionRecordedFields, bytes: &[u8]) {
     let payload = KeyPositionRecordedPayload::new(fields.clone()).unwrap();
-    assert_eq!(payload.encode(), bytes);
-    assert_eq!(
-        KeyPositionRecordedPayload::decode(bytes)
-            .unwrap()
-            .into_fields(),
-        *fields
-    );
+    assert_eq!(payload.encode().data, bytes);
+    assert_eq!(decode(bytes).unwrap().into_fields(), *fields);
 }
 
 #[test]
@@ -773,6 +783,7 @@ fn vector_80_contested_payload_matches_spec() {
     assert_eq!(
         fields
             .heads
+            .pairs()
             .iter()
             .map(|head| (head.seq, head.event_digest))
             .collect::<Vec<_>>(),
@@ -800,13 +811,15 @@ fn vector_80_contested_payload_with_descending_heads_is_refused() {
     swapped[heads_at + pair_len..heads_at + 2 * pair_len]
         .copy_from_slice(&bytes[heads_at..heads_at + pair_len]);
     assert_eq!(
-        KeyPositionRecordedPayload::decode(&swapped),
+        decode(&swapped),
         Err(KeyPositionPayloadError::Order {
-            item: PayloadItem::Heads
+            list: PairList::Heads
         })
     );
 }
 
+/// The heads in `seq` order go to `new`, which writes them in digest order:
+/// the bytes Vector 80 prints.
 #[test]
 fn vector_80_uneven_payload_lists_heads_by_digest_not_seq() {
     let identifier = fixture_identifier("key position uneven");
@@ -820,27 +833,27 @@ fn vector_80_uneven_payload_lists_heads_by_digest_not_seq() {
         event_digest: fixture_digest("key position uneven head b"),
     };
     assert!(head_b.event_digest < head_a.event_digest);
-    let fields = KeyPositionRecordedFields {
-        identifier,
-        heads: vec![head_b, head_a],
-        contested_since: Some(14),
-        presented: Vec::new(),
-        pending_since: None,
-        staged_by: None,
-    };
     let bytes = vector_80_hex("**Two heads whose digest order is not their `seq` order.**");
-    assert_payload(&fields, &bytes);
-
     let by_seq = KeyPositionRecordedFields {
-        heads: vec![head_a, head_b],
-        ..fields
+        identifier,
+        heads: Heads::Contested {
+            heads: vec![head_a, head_b],
+            since: 14,
+        },
+        presented: Vec::new(),
+        staging: None,
     };
-    assert_eq!(
-        KeyPositionRecordedPayload::new(by_seq),
-        Err(KeyPositionPayloadError::Order {
-            item: PayloadItem::Heads
-        })
-    );
+    let payload = KeyPositionRecordedPayload::new(by_seq.clone()).unwrap();
+    assert_eq!(payload.encode().data, bytes);
+    assert_eq!(payload.heads().pairs(), &[head_b, head_a][..]);
+    let by_digest = KeyPositionRecordedFields {
+        heads: Heads::Contested {
+            heads: vec![head_b, head_a],
+            since: 14,
+        },
+        ..by_seq
+    };
+    assert_payload(&by_digest, &bytes);
 }
 
 /// The largest payload and the largest leaf, whose lengths fix the bound of
@@ -853,26 +866,30 @@ fn vector_80_largest_payload_and_leaf_match_spec() {
         let line = block[at..].lines().nth(1).unwrap();
         hex::decode(line.trim().trim_start_matches("0x")).unwrap()
     };
+    // In label order, not digest order: `new` puts them in digest order.
     let pairs = |kind: &str| -> Vec<HeadPair> {
-        let mut pairs: Vec<HeadPair> = (0..8)
+        (0..8)
             .map(|index| HeadPair {
                 seq: u64::MAX,
                 event_digest: fixture_digest(&format!("key position largest {kind} {index}")),
             })
-            .collect();
-        pairs.sort_by_key(|pair| pair.event_digest);
-        pairs
+            .collect()
     };
     let payload = KeyPositionRecordedPayload::new(KeyPositionRecordedFields {
         identifier: fixture_identifier("key position largest"),
-        heads: pairs("head"),
-        contested_since: Some(u64::MAX),
+        heads: Heads::Contested {
+            heads: pairs("head"),
+            since: u64::MAX,
+        },
         presented: pairs("tip"),
-        pending_since: Some(u64::MAX),
-        staged_by: Some(fixture_identifier("key position largest stager")),
+        staging: Some(Staging {
+            since: u64::MAX,
+            by: fixture_identifier("key position largest stager"),
+        }),
     })
     .unwrap()
-    .encode();
+    .encode()
+    .data;
     assert!(block.contains(&format!("payload ({} bytes), SHA-256:", payload.len())));
     assert_eq!(
         Sha256::digest(&payload).to_vec(),
@@ -914,6 +931,6 @@ fn vector_80_largest_payload_and_leaf_match_spec() {
     // carry decodes.
     let received = leaf::ReceivedLeaf::decode(&leaf).unwrap();
     assert_eq!(received.event_type(), EventType::KeyPositionRecorded);
-    let decoded = KeyPositionRecordedPayload::decode(&received.payload().data).unwrap();
-    assert_eq!(decoded.encode(), payload);
+    let decoded = KeyPositionRecordedPayload::decode(received.payload()).unwrap();
+    assert_eq!(decoded.encode().data, payload);
 }
