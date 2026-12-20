@@ -834,10 +834,14 @@ def emit_signing_vectors() -> None:
     sign_and_emit(
         "vector_8",
         canonical_preimage(
-            "SCP-RESET-REQUEST-V1:",
+            "SCP-RESET-REQUEST-V2:",
             var_field("sync-test-context"),
             var_field(ID_SYNC_MEMBER),
             u64(42),
+            u64(3),  # reset_counter
+            u64(7),  # member_since
+            fixed_field(sha256(b"SCP test vector reset key package")),
+            fixed_field(sha256(b"SCP test vector reset replaced leaf key")),
             var_field("extended offline (8 days)"),
             fixed_field(RESET_NONCE),
             u64(1_700_000_000),

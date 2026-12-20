@@ -70,7 +70,7 @@ use scp_protocol::trust::challenge::{
     challenge_response_signing_digest, challenge_suite_digest, challenge_verification_id,
     challenge_verification_signing_digest,
 };
-use scp_runtime_types::sync::weeks_offline::{ResetReason, ResetRequest};
+use scp_runtime_types::sync::weeks_offline::ResetRequest;
 
 // ---------------------------------------------------------------------------
 // §25.2 Reference key material
@@ -394,35 +394,67 @@ fn vector_7_vote_signature() {
 
 #[test]
 fn vector_8_reset_request() {
+    use scp_protocol::context::governance::wire::ResetReason;
+
     let request = ResetRequest {
         context_id: "sync-test-context".to_owned(),
         member_did: DID::from(ID_SYNC_MEMBER),
         last_known_epoch: 42,
-        reason: ResetReason::ExtendedOffline {
-            offline_duration_secs: 691_200,
-        },
+        reset_counter: 3,
+        member_since: 7,
+        key_package_hash: Sha256::digest(b"SCP test vector reset key package").into(),
+        replaced_leaf_key_hash: Sha256::digest(b"SCP test vector reset replaced leaf key").into(),
+        reason: ResetReason::extended_offline(691_200),
         nonce: unhex("01020304050607080910111213141516")
             .try_into()
             .unwrap(),
         timestamp: 1_700_000_000,
         signature: Vec::new(),
     };
+    assert_eq!(request.reason.to_string(), "extended offline (8 days)");
     let hash = request.canonical_hash().unwrap();
     assert_eq!(
         hex::encode(hash),
-        "1c0dc57c74a1b6f1072d65aa87c8d2de3ed3ed921c22d6754e5d6f8137ae8b6e"
+        "297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e"
     );
     assert_spec_preimage(
         "vector 8",
-        "5343502d52455345542d524551554553542d56313a0000001173796e632d746573742d636f6e74657874000000387363703a7566766561646a6779677770756a66656e7365337a3665366a777468786d756732366f777668726a6e767a64666a6b6a72713571000000000000002a00000019657874656e646564206f66666c696e6520283820646179732901020304050607080910111213141516000000006553f100",
-        163,
+        "5343502d52455345542d524551554553542d56323a0000001173796e632d746573742d636f6e74657874000000387363703a7566766561646a6779677770756a66656e7365337a3665366a777468786d756732366f777668726a6e767a64666a6b6a72713571000000000000002a000000000000000300000000000000079359dcb9b37147e0c119e478f4d8b8c475c4fa31243e94027ca1077b1e71e8cbfb1e9bac7f42f1a3fe85d081ae5c5f32f1fc95ca63cb90b64fb2c5dd10c4748c00000019657874656e646564206f66666c696e6520283820646179732901020304050607080910111213141516000000006553f100",
+        243,
         &hash,
     );
     assert_reference_signature(
         "vector 8",
         &hash,
-        "adfb7ae6be806d4e7bef5f97a7e996d5b071e31d488ca331b144928119cd137a21071a52305eea42a704daef9cc498e09eec8dec0720ab76bcdb7d88f85dfed2",
+        "03864b3a13df44faf45bdc8d9a62b8cf0e93a4be819819809af5b5b121dad2782e7279246680d0a71411d0fa2c60563557d5e5c11747f67961456b79ccd81310",
     );
+    // Each field the preimage covers changes the hash, and so the signature.
+    let edits: [fn(&mut ResetRequest); 10] = [
+        |r| r.context_id.push('x'),
+        |r| r.member_did = DID::from(ID_PROPOSER),
+        |r| r.last_known_epoch += 1,
+        |r| r.reset_counter += 1,
+        |r| r.member_since += 1,
+        |r| r.key_package_hash[0] ^= 1,
+        |r| r.replaced_leaf_key_hash[0] ^= 1,
+        |r| r.reason = ResetReason::extended_offline(9 * 86_400),
+        |r| r.nonce[0] ^= 1,
+        |r| r.timestamp += 1,
+    ];
+    let key = reference_key();
+    let signature = sign_prehash_rfc6979(&key, &hash).unwrap();
+    for (i, edit) in edits.into_iter().enumerate() {
+        let mut changed = request.clone();
+        edit(&mut changed);
+        let changed_hash = changed.canonical_hash().unwrap();
+        assert_ne!(changed_hash, hash, "field {}", i + 1);
+        assert_ne!(
+            sign_prehash_rfc6979(&key, &changed_hash).unwrap(),
+            signature,
+            "field {}",
+            i + 1
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1981,7 +2013,7 @@ fn domain_separators_are_all_unique() {
     let hash_domains = [
         "SCP-INNER-ENVELOPE-V1:",
         "SCP-VOTE-V1:",
-        "SCP-RESET-REQUEST-V1:",
+        "SCP-RESET-REQUEST-V2:",
         "SCP-KEY-CONTINUITY-V1:",
         "SCP-PROPOSAL-V1:",
         "SCP-ATTESTATION-V1:",
