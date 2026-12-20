@@ -12,27 +12,28 @@ use crate::test_kel::{TestResult, incept, key};
 
 const GENESIS: [u8; 32] = [0x6e; 32];
 
-/// A change to one field of an `ad`.
-type BreakAd = fn(&mut SubmitAd);
+type Result<T = ()> = std::result::Result<T, SubmissionError>;
 
-fn ad(side: &[u8], sender_seq: u64) -> SubmitAd {
-    SubmitAd {
-        kind: SubmissionKind::ApplicationMessage,
-        class: 0,
+/// A change to one field of an `ad`, given kind 0x03 as an `ad` names it.
+type BreakAd = fn(&mut SubmitAd, AdKind);
+
+fn ad(side: &[u8], sender_seq: u64) -> Result<SubmitAd> {
+    Ok(SubmitAd {
+        kind: AdKind::try_from(SubmissionKind::ApplicationMessage)?,
         head_position: 3,
         head_entry_digest: [0x44; 32],
         sender_seq,
         side_hash: Sha256::digest(side).into(),
-    }
+    })
 }
 
-fn envelope(side: &[u8]) -> SubscriberEnvelope {
-    SubscriberEnvelope {
-        ad: ad(side, 5),
+fn envelope(side: &[u8]) -> Result<SubscriberEnvelope> {
+    Ok(SubscriberEnvelope {
+        ad: ad(side, 5)?,
         key_state_head: [0x77; 32],
         signature: [0x88; 64],
         payload: b"payload".to_vec(),
-    }
+    })
 }
 
 /// `ad ‖ key_state_head ‖ signature ‖ BE32(len(payload)) ‖ payload`,
@@ -50,22 +51,21 @@ fn envelope_wire(envelope: &SubscriberEnvelope) -> Vec<u8> {
     out
 }
 
-fn subscriber_submission(side: &[u8]) -> Submission {
-    Submission {
+fn subscriber_submission(side: &[u8]) -> Result<Submission> {
+    Ok(Submission {
         kind: SubmissionKind::ApplicationMessage,
-        class: 0,
         genesis_hash: GENESIS,
         sender: Identifier::from_bytes([0x5b; 32]),
         leaf_index: 0,
         sender_seq: 5,
         side: side.to_vec(),
-        mls: envelope_wire(&envelope(side)),
-    }
+        mls: envelope_wire(&envelope(side)?),
+    })
 }
 
 #[test]
-fn subscriber_envelope_decodes_its_fields_and_encodes_back() -> Result<(), SubmissionError> {
-    let expected = envelope(b"side");
+fn subscriber_envelope_decodes_its_fields_and_encodes_back() -> Result {
+    let expected = envelope(b"side")?;
     let bytes = envelope_wire(&expected);
     assert_eq!(bytes.len(), 99 + 32 + 64 + 4 + 7);
     assert_eq!(SubscriberEnvelope::decode(&bytes)?, expected);
@@ -74,8 +74,8 @@ fn subscriber_envelope_decodes_its_fields_and_encodes_back() -> Result<(), Submi
 }
 
 #[test]
-fn subscriber_envelope_truncated_in_each_field_names_it() {
-    let bytes = envelope_wire(&envelope(b"side"));
+fn subscriber_envelope_truncated_in_each_field_names_it() -> Result {
+    let bytes = envelope_wire(&envelope(b"side")?);
     let fields = [
         (99, SubmissionField::Ad),
         (131, SubmissionField::KeyStateHead),
@@ -100,11 +100,12 @@ fn subscriber_envelope_truncated_in_each_field_names_it() {
         SubscriberEnvelope::decode(&long),
         Err(SubmissionError::TrailingBytes(1))
     );
+    Ok(())
 }
 
 #[test]
-fn subscriber_envelope_with_bad_ad_rejected() {
-    let mut bytes = envelope_wire(&envelope(b"side"));
+fn subscriber_envelope_with_bad_ad_rejected() -> Result {
+    let mut bytes = envelope_wire(&envelope(b"side")?);
     bytes[17] = 0x04;
     assert_eq!(
         SubscriberEnvelope::decode(&bytes),
@@ -112,13 +113,14 @@ fn subscriber_envelope_with_bad_ad_rejected() {
             SubmissionKind::ReseatRequest
         ))
     );
+    Ok(())
 }
 
 /// `subscriber_digest` is SHA-256 over the separator, `genesis_hash`,
 /// `sender`, `key_state_head`, `ad` and SHA-256(`payload`), in that order.
 #[test]
-fn subscriber_digest_covers_each_field_in_order() {
-    let envelope = envelope(b"side");
+fn subscriber_digest_covers_each_field_in_order() -> Result {
+    let envelope = envelope(b"side")?;
     let sender = Identifier::from_bytes([0x5b; 32]);
     let mut preimage = b"SCP-SUBSCRIBER-SUBMIT-V1:".to_vec();
     preimage.extend_from_slice(&GENESIS);
@@ -128,26 +130,27 @@ fn subscriber_digest_covers_each_field_in_order() {
     preimage.extend_from_slice(&Sha256::digest(b"payload"));
     let expected: [u8; 32] = Sha256::digest(&preimage).into();
     assert_eq!(envelope.digest(&GENESIS, &sender), expected);
+    Ok(())
 }
 
 #[test]
-fn subscriber_submission_passes_its_header_checks() -> Result<(), SubmissionError> {
+fn subscriber_submission_passes_its_header_checks() -> Result {
     assert_eq!(
-        subscriber_submission(b"side").check_subscriber()?,
-        envelope(b"side")
+        subscriber_submission(b"side")?.check_subscriber()?,
+        envelope(b"side")?
     );
     Ok(())
 }
 
 #[test]
-fn subscriber_submission_of_kind_other_than_0x02_refused_malformed() {
+fn subscriber_submission_of_kind_other_than_0x02_refused_malformed() -> Result {
     for kind in [
-        SubmissionKind::Commit,
+        SubmissionKind::Commit(CommitClass::Rejoin),
         SubmissionKind::Governance,
         SubmissionKind::ReseatRequest,
         SubmissionKind::Resubmission,
     ] {
-        let mut submission = subscriber_submission(b"side");
+        let mut submission = subscriber_submission(b"side")?;
         submission.kind = kind;
         let error = submission.check_subscriber();
         assert_eq!(error, Err(SubmissionError::SubscriberKind(kind)));
@@ -157,45 +160,59 @@ fn subscriber_submission_of_kind_other_than_0x02_refused_malformed() {
             "{kind:?}"
         );
     }
+    Ok(())
+}
+
+/// A subscriber submission of class 1 whose envelope's `ad` also names
+/// class 1 is refused at decoding, the submission and the envelope each.
+#[test]
+fn subscriber_submission_with_non_zero_class_refused() -> Result {
+    let submission = subscriber_submission(b"side")?;
+    let mut envelope = submission.mls.clone();
+    envelope[SUBMIT_AD_TAG.len() + 1] = 1;
+    let mut bytes = Submission {
+        mls: envelope.clone(),
+        ..submission
+    }
+    .encode()
+    .unwrap_or_default();
+    bytes[2] = 1;
+    let class_1 = SubmissionError::KindClass {
+        kind: 0x02,
+        class: 1,
+    };
+    assert_eq!(Submission::decode(&bytes), Err(class_1.clone()));
+    assert_eq!(SubscriberEnvelope::decode(&envelope), Err(class_1));
+    Ok(())
 }
 
 #[test]
-fn subscriber_submission_with_non_zero_class_refused() {
-    let mut submission = subscriber_submission(b"side");
-    submission.class = 1;
-    assert_eq!(
-        submission.check_subscriber(),
-        Err(SubmissionError::ClassOutOfRange {
-            kind_byte: 0x02,
-            class: 1
-        })
-    );
-}
-
-#[test]
-fn subscriber_submission_with_non_zero_leaf_index_refused() {
-    let mut submission = subscriber_submission(b"side");
+fn subscriber_submission_with_non_zero_leaf_index_refused() -> Result {
+    let mut submission = subscriber_submission(b"side")?;
     submission.leaf_index = 1;
     assert_eq!(
         submission.check_subscriber(),
         Err(SubmissionError::SubscriberLeafIndex(1))
     );
+    Ok(())
 }
 
 /// "A running context and every member reject a subscriber item whose `ad`
 /// fields differ from its header", one field at a time.
 #[test]
-fn subscriber_envelope_rejects_ad_mismatch() {
-    let cases: [(BreakAd, HeaderField); 4] = [
-        (|ad| ad.kind = SubmissionKind::Governance, HeaderField::Kind),
-        (|ad| ad.class = 1, HeaderField::Class),
-        (|ad| ad.sender_seq = 6, HeaderField::SenderSeq),
-        (|ad| ad.side_hash = [0; 32], HeaderField::SideHash),
+fn subscriber_envelope_rejects_ad_mismatch() -> Result {
+    let cases: [(BreakAd, HeaderField); 3] = [
+        (|ad, governance| ad.kind = governance, HeaderField::Kind),
+        (|ad, _| ad.sender_seq = 6, HeaderField::SenderSeq),
+        (|ad, _| ad.side_hash = [0; 32], HeaderField::SideHash),
     ];
     for (breaks, field) in cases {
-        let mut submission = subscriber_submission(b"side");
-        let mut envelope = envelope(b"side");
-        breaks(&mut envelope.ad);
+        let mut submission = subscriber_submission(b"side")?;
+        let mut envelope = envelope(b"side")?;
+        breaks(
+            &mut envelope.ad,
+            AdKind::try_from(SubmissionKind::Governance)?,
+        );
         submission.mls = envelope_wire(&envelope);
         assert_eq!(
             submission.check_subscriber(),
@@ -203,6 +220,7 @@ fn subscriber_envelope_rejects_ad_mismatch() {
             "{field:?}"
         );
     }
+    Ok(())
 }
 
 /// Log-anchored verification: the key `Current` at `key_state_head`
@@ -214,7 +232,7 @@ fn subscriber_envelope_verifies_log_anchored() -> TestResult {
     let identity = incept(0x01, 0x02, 0x03)?;
     let sender = identity.identifier;
     let first_head = identity.head;
-    let mut signed = envelope(b"side");
+    let mut signed = envelope(b"side")?;
     signed.key_state_head = first_head;
     signed.signature = sign_prehash_rfc6979(&key(0x02), &signed.digest(&GENESIS, &sender))?;
     let identity = identity.rotate(0x04)?;
@@ -263,21 +281,15 @@ fn subscriber_envelope_verifies_log_anchored() -> TestResult {
 
 fn submit_ad() -> impl Strategy<Value = SubmitAd> {
     (
-        prop_oneof![
-            Just(SubmissionKind::Commit),
-            Just(SubmissionKind::ApplicationMessage),
-            Just(SubmissionKind::Governance),
-        ],
-        any::<u8>(),
+        super::tests::ad_kind(),
         any::<u64>(),
         any::<[u8; 32]>(),
         any::<u64>(),
         any::<[u8; 32]>(),
     )
         .prop_map(
-            |(kind, class, head_position, head_entry_digest, sender_seq, side_hash)| SubmitAd {
+            |(kind, head_position, head_entry_digest, sender_seq, side_hash)| SubmitAd {
                 kind,
-                class,
                 head_position,
                 head_entry_digest,
                 sender_seq,
