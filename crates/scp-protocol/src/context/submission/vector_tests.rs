@@ -235,7 +235,10 @@ fn subscriber_digest_matches_vector_116() -> TestResult {
     assert_eq!(
         submission.check(CheckInput {
             genesis: &held()?,
-            sender_role: SenderRole::Subscriber { key_state: &other },
+            sender_role: SenderRole::Subscriber {
+                key_state: &other,
+                first_seen: FirstSeen::Unrecorded,
+            },
         }),
         Err(SubmissionError::SubscriberSignature(
             SubscriberSignatureError::Key(AnchoredKeyError::IdentityMismatch)
