@@ -793,3 +793,40 @@ fn open_refuses_unregistered_kind() -> TestResult {
     ));
     Ok(())
 }
+
+/// `close` folds the write-ahead log into the database file and closes the
+/// file's last connection, so `SQLite` removes the `-wal` file; a reopen
+/// reads every write made before the close.
+#[test]
+fn close_removes_wal_and_keeps_writes() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+    let wal = PathBuf::from(format!("{}-wal", fixture.path.display()));
+    assert!(
+        wal.exists(),
+        "an open store in WAL mode keeps its -wal file"
+    );
+
+    store.close()?;
+    assert!(
+        !wal.exists(),
+        "closing the last connection removes the -wal file"
+    );
+
+    let opener = TestOpener::with(&[(fixture.wrap0, fixture.key0)]);
+    let reopened = tokio_test_block_on(ContextSealedStorage::open(
+        OpenStoreConfig {
+            path: &fixture.path,
+            genesis_hash: GENESIS,
+        },
+        &opener,
+    ))??;
+    assert_eq!(
+        reopened
+            .get(ObjectKind::Chain, "entry/0")?
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"zero".as_slice())
+    );
+    Ok(())
+}

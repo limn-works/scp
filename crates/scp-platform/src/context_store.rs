@@ -990,6 +990,28 @@ impl ContextSealedStorage {
         self.write_count
     }
 
+    /// Closes the store: truncates the write-ahead log into the database file
+    /// and closes the connection. The storage key and the id key are wiped as
+    /// the store drops.
+    ///
+    /// Every write already committed in its own transaction, so a close
+    /// loses no write. When this was the file's last connection, `SQLite`
+    /// removes the `-wal` and `-shm` files.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::Sqlite`] when the checkpoint or the close fails.
+    /// A store whose close fails still drops its connection and its keys.
+    pub fn close(self) -> Result<(), ContextStoreError> {
+        self.truncate_wal()?;
+        let Self { conn, .. } = self;
+        conn.close()
+            .map_err(|(_unclosed, source)| ContextStoreError::Sqlite {
+                operation: "close",
+                source,
+            })
+    }
+
     /// The count after `seals` more seals, or
     /// [`ContextStoreError::WriteBoundReached`] when it would reach 2^32.
     fn count_after(&self, seals: u64) -> Result<u64, ContextStoreError> {
