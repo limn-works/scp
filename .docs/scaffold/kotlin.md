@@ -231,7 +231,6 @@ class SCP internal constructor(private val core: Scp) {
 | A context's node address, read-only: `url` and optional `bridge` | `NodeAddress` |
 | The accepted node list, read-only: `entries` and `nodeListSequence` | `AcceptedNodeList` |
 | Read the accepted node list, `null` where the instance holds none | `scp.identityNodeList()` |
-| Witness choice, name-bound | `WitnessChoice.CommunityDefault`, `WitnessChoice.Designated(witnesses)`, `WitnessChoice.NoWitness` |
 | One identity's handle, returned by `scp.identityCreate` (as `Created.identity`) and `scp.identityLoad` | `Identity` |
 
 ## Resource Management

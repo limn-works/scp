@@ -18,8 +18,6 @@ SCP.Identity.create(
   rootThreshold: Int,
   nextSet: [CustodyType],        // one pre-rotation key per entry, committed by digest
   nextThreshold: Int,
-  witnessSet: [Identifier],      // relay operators that cosign the head
-  witnessingInterval: Duration,
   deviceAttestation: DeviceAttestation?
 ) → Identity {
   identifier: [UInt8; 32],
