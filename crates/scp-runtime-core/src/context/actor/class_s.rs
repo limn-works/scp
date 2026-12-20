@@ -1762,8 +1762,8 @@ impl<'a> ClassCSplit<'a> {
         // `GovernanceClassCMut`'s own `..`) are NEVER bound `&mut` — they fall into
         // the `..` rest here and inside `GovernanceClassCMut::new`. `role_state` is
         // wrapped in the field-granular `RoleStateClassCMut` (downward-auth
-        // `ceiling` / `suspended_capabilities` exposed read-only / shrink-only, NO
-        // GROW); `membership` is narrowed to a shared `&`.
+        // `ceiling` / `suspended_capabilities` exposed read-only, NO GROW);
+        // `membership` is narrowed to a shared `&`.
         let PerContextState {
             governance,
             role_state,
