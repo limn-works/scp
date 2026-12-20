@@ -129,7 +129,7 @@ mod tests {
             "rate_limit_publish": 100,
             "rate_limit_subscribe": 50,
             "economic": {
-                "currency": [85, 83, 68, 0],
+                "currency": "USD",
                 "per_publish": "10",
                 "per_byte_stored": "1",
                 "payment_adapters": ["x402", "lightning"],
@@ -165,7 +165,7 @@ mod tests {
 
         let economic = relay_economic_config(&doc).expect("economic config should be present");
 
-        assert_eq!(economic.currency, CurrencyCode::from("USD"));
+        assert_eq!(economic.currency, CurrencyCode::from_code("USD").unwrap());
         assert_eq!(economic.per_publish, Some(Amount::new(10)));
         assert_eq!(economic.per_byte_stored, Some(Amount::new(1)));
         assert_eq!(economic.payment_adapters, vec!["x402", "lightning"]);
@@ -241,7 +241,7 @@ mod tests {
                 transports: None,
                 webpush_vapid_key: None,
                 economic: Some(RelayEconomicConfig {
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                     per_publish: Some(Amount::new(10)),
                     per_byte_stored: None,
                     payment_adapters: vec!["x402".to_owned()],
@@ -271,7 +271,7 @@ mod tests {
                     transports: None,
                     webpush_vapid_key: None,
                     economic: Some(RelayEconomicConfig {
-                        currency: CurrencyCode::from("USD"),
+                        currency: CurrencyCode::from_code("USD").unwrap(),
                         per_publish: Some(Amount::new(10)),
                         per_byte_stored: None,
                         payment_adapters: vec!["x402".to_owned()],
@@ -294,7 +294,7 @@ mod tests {
                 transports: None,
                 webpush_vapid_key: None,
                 economic: Some(RelayEconomicConfig {
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                     per_publish: Some(Amount::new(10)),
                     per_byte_stored: None,
                     payment_adapters: vec!["x402".to_owned()],

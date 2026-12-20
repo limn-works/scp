@@ -529,7 +529,7 @@ mod tests {
     // --- Helpers ---
 
     fn usd() -> CurrencyCode {
-        CurrencyCode::from("USD")
+        CurrencyCode::from_code("USD").unwrap()
     }
 
     fn payee() -> DID {

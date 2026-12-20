@@ -46,7 +46,7 @@ mod tests {
 
     fn sample_economic_config() -> RelayEconomicConfig {
         RelayEconomicConfig {
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             per_publish: Some(Amount::new(10)),
             per_byte_stored: Some(Amount::new(1)),
             payment_adapters: vec!["x402".to_owned(), "lightning".to_owned()],
@@ -68,7 +68,7 @@ mod tests {
     #[test]
     fn per_publish_cost_returns_zero_when_per_publish_absent() {
         let config = RelayEconomicConfig {
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             per_publish: None,
             per_byte_stored: Some(Amount::new(1)),
             payment_adapters: vec![],
@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn relay_economic_config_fields_match_spec() {
         let config = sample_economic_config();
-        assert_eq!(config.currency, CurrencyCode::from("USD"));
+        assert_eq!(config.currency, CurrencyCode::from_code("USD").unwrap());
         assert_eq!(config.per_publish, Some(Amount::new(10)));
         assert_eq!(config.per_byte_stored, Some(Amount::new(1)));
         assert_eq!(config.payment_adapters, vec!["x402", "lightning"]);

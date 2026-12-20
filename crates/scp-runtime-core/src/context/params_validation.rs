@@ -234,11 +234,18 @@ pub mod failing {
         ContextMode, ContextParams, GovernanceModel, MemoryScope, PseudonymRotationPolicy,
     };
     use scp_protocol::economy::{
-        Amount, Coefficient, CostSchedule, CurrencyCode, EconomicPolicy, PricingFormula,
-        PricingMetric, PricingVariable,
+        Amount, Coefficient, CostSchedule, CurrencyCode, CurrencyCodeError, EconomicPolicy,
+        PricingFormula, PricingMetric, PricingVariable,
     };
     use scp_protocol::trust::consequence::{
         ConsequenceAction, ConsequenceRule, ConsequenceTrigger, EnforcementSeverity,
+    };
+
+    /// `USD`, checked when this crate compiles: [`CurrencyCode::from_code`] is
+    /// `const`, so a code §19.15.1 refuses fails the build.
+    const USD: CurrencyCode = match CurrencyCode::from_code("USD") {
+        Ok(code) => code,
+        Err(CurrencyCodeError::Length(_) | CurrencyCodeError::Character) => unreachable!(),
     };
 
     scp_runtime_types::pub_under_testing! {
@@ -360,7 +367,7 @@ pub mod failing {
                 economic_policy: Some(EconomicPolicy {
                     locked: false,
                     cost_schedule: CostSchedule {
-                        currency: CurrencyCode::from("USD"),
+                        currency: USD,
                         per_message: None,
                         per_outlet_call: None,
                         per_join: None,

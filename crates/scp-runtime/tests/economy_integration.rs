@@ -93,7 +93,7 @@ impl PaymentAdapter for TestAdapter {
 
     fn capabilities(&self) -> AdapterCapabilities {
         AdapterCapabilities {
-            supported_currencies: vec![CurrencyCode::from("USD")],
+            supported_currencies: vec![CurrencyCode::from_code("USD").unwrap()],
             supports_streaming: false,
             supports_batch_auth: false,
             supports_single_step: false,
@@ -160,7 +160,7 @@ impl PaymentAdapter for TestAdapter {
             valid: true,
             adapter_id: self.id.to_owned(),
             verified_amount: Amount(0),
-            verified_currency: CurrencyCode::from("USD"),
+            verified_currency: CurrencyCode::from_code("USD").unwrap(),
             verification_timestamp: 1_000_002,
         })
     }
@@ -178,7 +178,7 @@ impl PaymentAdapter for TestAdapter {
             refund_id: [3u8; 32],
             original_receipt_id: [2u8; 32],
             refunded_amount: Amount(0),
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             adapter_proof: vec![],
         })
     }
@@ -189,7 +189,7 @@ impl PaymentAdapter for TestAdapter {
 // ===========================================================================
 
 fn usd() -> CurrencyCode {
-    CurrencyCode::from("USD")
+    CurrencyCode::from_code("USD").unwrap()
 }
 
 fn payer_did() -> DID {
@@ -275,9 +275,9 @@ fn make_spending_ucan(cap: &SpendingCapability, scope_uri: &str) -> UcanToken {
 /// Creates a spending capability with test parameters.
 fn test_spending_capability() -> SpendingCapability {
     SpendingCapability {
-        max_per_action: scp_protocol::crypto::ucan::spending::Amount(1000),
-        max_total: scp_protocol::crypto::ucan::spending::Amount(10_000),
-        currency: scp_protocol::crypto::ucan::spending::CurrencyCode::from_code("USD").unwrap(),
+        max_per_action: scp_protocol::economy::types::Amount(1000),
+        max_total: scp_protocol::economy::types::Amount(10_000),
+        currency: scp_protocol::economy::types::CurrencyCode::from_code("USD").unwrap(),
         time_window: Duration::from_hours(24),
         allowed_adapters: vec!["test".to_owned()],
     }
@@ -466,7 +466,7 @@ fn invariant_2_paid_action_without_spending_ucan_rejected() {
     let _now = scp_clock::SystemClock.now_secs();
 
     // Action cost is 10 (non-zero), but no spending UCAN provided.
-    let cost = scp_protocol::crypto::ucan::spending::Amount(10);
+    let cost = scp_protocol::economy::types::Amount(10);
     let result = check_spending_capability(
         None, // No spending UCAN
         cost,
@@ -500,7 +500,7 @@ fn invariant_2_paid_action_with_spending_ucan_succeeds() {
     let spending_ucan = make_spending_ucan(&cap, "scp:spending:ctx-econ-test");
 
     // Check spending capability with valid spending UCAN.
-    let cost = scp_protocol::crypto::ucan::spending::Amount(10);
+    let cost = scp_protocol::economy::types::Amount(10);
     let result = check_spending_capability(Some(&spending_ucan), cost, "send message");
     assert!(
         result.is_ok(),
@@ -555,7 +555,7 @@ fn invariant_2_spending_capability_paid_action_rejected_without_ucan() {
     use scp_protocol::crypto::ucan::spending::check_spending_capability;
 
     // Free action (cost=0) with no spending UCAN — should succeed.
-    let cost_zero = scp_protocol::crypto::ucan::spending::Amount(0);
+    let cost_zero = scp_protocol::economy::types::Amount(0);
     let result_free = check_spending_capability(None, cost_zero, "any action");
     assert!(
         result_free.is_ok(),
@@ -563,7 +563,7 @@ fn invariant_2_spending_capability_paid_action_rejected_without_ucan() {
     );
 
     // Paid action (cost>0) with no spending UCAN — should fail.
-    let cost_paid = scp_protocol::crypto::ucan::spending::Amount(100);
+    let cost_paid = scp_protocol::economy::types::Amount(100);
     let result_paid = check_spending_capability(None, cost_paid, "paid action");
     assert!(
         result_paid.is_err(),
@@ -1611,11 +1611,11 @@ fn integration_budget_tracker_limits() {
     let cap = test_spending_capability();
     let mut tracker = BudgetTracker::new(cap);
     let now_secs = 1_000_000u64;
-    let currency = scp_protocol::crypto::ucan::spending::CurrencyCode::from_code("USD").unwrap();
+    let currency = scp_protocol::economy::types::CurrencyCode::from_code("USD").unwrap();
 
     // Record some spending within limits.
     let result = tracker.check_and_record(
-        scp_protocol::crypto::ucan::spending::Amount(100),
+        scp_protocol::economy::types::Amount(100),
         currency,
         now_secs,
         "test",
@@ -1624,7 +1624,7 @@ fn integration_budget_tracker_limits() {
 
     // Record more spending within limits.
     let result = tracker.check_and_record(
-        scp_protocol::crypto::ucan::spending::Amount(500),
+        scp_protocol::economy::types::Amount(500),
         currency,
         now_secs,
         "test",
@@ -1633,7 +1633,7 @@ fn integration_budget_tracker_limits() {
 
     // Check current total.
     let total = tracker.current_total(now_secs);
-    assert_eq!(total, scp_protocol::crypto::ucan::spending::Amount(600));
+    assert_eq!(total, scp_protocol::economy::types::Amount(600));
 }
 
 /// Budget tracker rejects spending that exceeds per-action limit.
@@ -1642,11 +1642,11 @@ fn integration_budget_tracker_per_action_limit() {
     let cap = test_spending_capability(); // max_per_action = 1000
     let mut tracker = BudgetTracker::new(cap);
     let now_secs = 1_000_000u64;
-    let currency = scp_protocol::crypto::ucan::spending::CurrencyCode::from_code("USD").unwrap();
+    let currency = scp_protocol::economy::types::CurrencyCode::from_code("USD").unwrap();
 
     // Exceeds max_per_action (1000).
     let result = tracker.check_and_record(
-        scp_protocol::crypto::ucan::spending::Amount(1001),
+        scp_protocol::economy::types::Amount(1001),
         currency,
         now_secs,
         "test",

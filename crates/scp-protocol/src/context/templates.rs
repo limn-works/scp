@@ -1723,7 +1723,7 @@ mod tests {
         crate::economy::EconomicPolicy {
             locked: false,
             cost_schedule: crate::economy::CostSchedule {
-                currency: crate::economy::CurrencyCode::from("USD"),
+                currency: crate::economy::CurrencyCode::from_code("USD").unwrap(),
                 per_message: None,
                 per_outlet_call: Some(crate::economy::Amount(100)),
                 per_join: None,
@@ -1741,14 +1741,14 @@ mod tests {
         crate::economy::EconomicPolicy {
             locked: false,
             cost_schedule: crate::economy::CostSchedule {
-                currency: crate::economy::CurrencyCode::from("USD"),
+                currency: crate::economy::CurrencyCode::from_code("USD").unwrap(),
                 per_message: None,
                 per_outlet_call: None,
                 per_join: None,
                 per_period: Some(crate::economy::SubscriptionCost {
                     amount: crate::economy::Amount(999),
                     period: crate::economy::SubscriptionPeriod::Monthly,
-                    currency: crate::economy::CurrencyCode::from("USD"),
+                    currency: crate::economy::CurrencyCode::from_code("USD").unwrap(),
                 }),
                 per_byte_stored: None,
             },

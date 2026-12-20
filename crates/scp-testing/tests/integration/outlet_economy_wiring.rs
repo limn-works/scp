@@ -255,7 +255,7 @@ fn priced_policy(per_outlet_call: u64) -> EconomicPolicy {
     EconomicPolicy {
         locked: false,
         cost_schedule: CostSchedule {
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             per_message: Some(Amount::new(1)),
             per_outlet_call: Some(Amount::new(per_outlet_call)),
             per_join: Some(Amount::new(1)),
@@ -300,17 +300,15 @@ fn echo_outlet() -> OutletRegistration {
 fn signed_spending_ucan_for(actor_did: &DID) -> scp_core::crypto::ucan::UcanToken {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use scp_core::crypto::ucan::spending::{
-        Amount as SpendAmount, CurrencyCode as SpendCurrency, SpendingCapability,
-    };
+    use scp_core::crypto::ucan::spending::SpendingCapability;
     use scp_core::crypto::ucan::{
         Attenuation, UcanHeader, UcanPayload, UcanToken, nonce::generate_nonce,
     };
 
     let cap = SpendingCapability {
-        max_per_action: SpendAmount(u64::MAX),
-        max_total: SpendAmount(u64::MAX),
-        currency: SpendCurrency::from_code("USD").unwrap_or(SpendCurrency(*b"USD\0")),
+        max_per_action: Amount(u64::MAX),
+        max_total: Amount(u64::MAX),
+        currency: CurrencyCode::from_code("USD").unwrap(),
         time_window: std::time::Duration::from_hours(1),
         allowed_adapters: vec![],
     };

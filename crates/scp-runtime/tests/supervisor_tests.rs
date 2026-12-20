@@ -6867,7 +6867,7 @@ async fn import_repins_observed_at_so_backdated_pending_change_is_not_effective(
     let policy = EconomicPolicy {
         locked: false,
         cost_schedule: CostSchedule {
-            currency: CurrencyCode(*b"USD\0"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             per_message: Some(Amount(1)),
             per_outlet_call: None,
             per_join: None,
@@ -22901,7 +22901,7 @@ fn build_prepared_a_fields_with_escrow_for_test()
     let policy = scp_protocol::economy::types::EconomicPolicy {
         locked: false,
         cost_schedule: CostSchedule {
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             per_message: None,
             per_outlet_call: Some(Amount(50)),
             per_join: None,
@@ -22921,7 +22921,7 @@ fn build_prepared_a_fields_with_escrow_for_test()
                 &invoker,
                 &payee,
                 Amount(50),
-                CurrencyCode::from("USD"),
+                CurrencyCode::from_code("USD").unwrap(),
             )),
             payload: Vec::new(),
         },

@@ -225,41 +225,156 @@ impl<'de> Deserialize<'de> for Amount {
 // CurrencyCode
 // ---------------------------------------------------------------------------
 
+/// Why a string or a 4-byte value is not a currency code (§19.15.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CurrencyCodeError {
+    /// The code is not 3 or 4 characters long.
+    #[error("a currency code holds 3 or 4 characters, got {0} bytes")]
+    Length(usize),
+    /// A character is not printable ASCII, or a 4-byte value holds a NUL
+    /// other than one padding byte at its end.
+    #[error("a currency code holds printable ASCII characters only, NUL-padded to 4 bytes")]
+    Character,
+}
+
 /// ISO 4217 currency code (USD, EUR) or protocol-defined code (BTC, SAT, SOL,
-/// USDC). Stored as a 3-4 character code, null-padded to 4 bytes.
+/// USDC): 3 or 4 printable ASCII characters, NUL-padded to 4 bytes
+/// (`19-economic-governance.md` §19.15.1).
 ///
-/// See spec section 19.1.1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct CurrencyCode(pub [u8; 4]);
+/// [`CurrencyCode::from_code`], [`CurrencyCode::from_padded`] and the decoder
+/// are the only constructors, and each checks the code, so every value holds a
+/// code §19.15.1 admits.
+///
+/// Wire form (§19.15.1): the trimmed string in human-readable encodings (JSON
+/// `"USD"`, no NUL padding) and `bin 8` holding the 4 padded bytes in binary
+/// encodings (`MessagePack` `c4 04 55 53 44 00`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CurrencyCode([u8; 4]);
 
 impl CurrencyCode {
-    /// Creates a `CurrencyCode` from a byte array.
-    #[must_use]
-    pub const fn new(bytes: [u8; 4]) -> Self {
-        Self(bytes)
+    /// The code `code` names: 3 or 4 printable ASCII characters.
+    ///
+    /// # Errors
+    ///
+    /// [`CurrencyCodeError::Length`] for any other length, and
+    /// [`CurrencyCodeError::Character`] for a byte outside printable ASCII.
+    pub const fn from_code(code: &str) -> Result<Self, CurrencyCodeError> {
+        let bytes = code.as_bytes();
+        if bytes.len() < 3 || bytes.len() > 4 {
+            return Err(CurrencyCodeError::Length(bytes.len()));
+        }
+        let mut padded = [0u8; 4];
+        let mut i = 0;
+        while i < bytes.len() {
+            if !bytes[i].is_ascii_graphic() {
+                return Err(CurrencyCodeError::Character);
+            }
+            padded[i] = bytes[i];
+            i += 1;
+        }
+        Ok(Self(padded))
     }
 
-    /// Returns the code as a string, trimming null bytes.
+    /// The code the 4 padded bytes `bytes` hold: 3 printable ASCII bytes and a
+    /// NUL, or 4 printable ASCII bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`CurrencyCodeError::Character`] for any other 4 bytes.
+    pub const fn from_padded(bytes: [u8; 4]) -> Result<Self, CurrencyCodeError> {
+        let len = if bytes[3] == 0 { 3 } else { 4 };
+        let mut i = 0;
+        while i < len {
+            if !bytes[i].is_ascii_graphic() {
+                return Err(CurrencyCodeError::Character);
+            }
+            i += 1;
+        }
+        Ok(Self(bytes))
+    }
+
+    /// The 4 NUL-padded bytes, the `bin 8` payload of the binary form.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 4] {
+        &self.0
+    }
+
+    /// The code without its NUL padding.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        let len = self.0.iter().position(|&b| b == 0).unwrap_or(4);
-        // SAFETY: CurrencyCode is only constructed from valid ASCII via
-        // From<&str>, so this is always valid UTF-8. For codes constructed
-        // directly from bytes, callers are responsible for ensuring ASCII.
-        // We use from_utf8 which returns a Result, and fall back to empty.
+        let len = if self.0[3] == 0 { 3 } else { 4 };
+        // Every constructor admits printable ASCII only, so these bytes are
+        // UTF-8 and the empty fallback is never taken.
         std::str::from_utf8(&self.0[..len]).unwrap_or("")
     }
 }
 
-impl From<&str> for CurrencyCode {
-    /// Creates a `CurrencyCode` from a string slice. The string is truncated
-    /// to 4 bytes and null-padded if shorter.
-    fn from(s: &str) -> Self {
-        let bytes = s.as_bytes();
-        let mut code = [0u8; 4];
-        let len = bytes.len().min(4);
-        code[..len].copy_from_slice(&bytes[..len]);
-        Self(code)
+impl Serialize for CurrencyCode {
+    /// The trimmed string in human-readable formats and the 4 padded bytes as
+    /// a binary value otherwise (§19.15.1).
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(self.as_str())
+        } else {
+            serializer.serialize_bytes(&self.0)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CurrencyCode {
+    /// A string in human-readable formats and exactly 4 bytes otherwise, each
+    /// through a checked constructor (§19.15.1).
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        /// The human-readable form: a string only.
+        struct CurrencyCodeText;
+
+        impl Visitor<'_> for CurrencyCodeText {
+            type Value = CurrencyCode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a currency code: a string of 3 or 4 printable ASCII characters")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<CurrencyCode, E>
+            where
+                E: de::Error,
+            {
+                CurrencyCode::from_code(value).map_err(E::custom)
+            }
+        }
+
+        /// The binary form: exactly 4 NUL-padded bytes only.
+        struct CurrencyCodeBytes;
+
+        impl Visitor<'_> for CurrencyCodeBytes {
+            type Value = CurrencyCode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a currency code: 4 NUL-padded bytes")
+            }
+
+            fn visit_bytes<E>(self, value: &[u8]) -> Result<CurrencyCode, E>
+            where
+                E: de::Error,
+            {
+                let padded: [u8; 4] = value
+                    .try_into()
+                    .map_err(|_| E::invalid_length(value.len(), &self))?;
+                CurrencyCode::from_padded(padded).map_err(E::custom)
+            }
+        }
+
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_str(CurrencyCodeText)
+        } else {
+            deserializer.deserialize_bytes(CurrencyCodeBytes)
+        }
     }
 }
 
@@ -769,45 +884,116 @@ mod tests {
         assert_eq!(format!("{}", Coefficient(0)), "0.000000");
     }
 
-    // --- CurrencyCode string roundtrip ---
+    // --- CurrencyCode (§19.15.1) ---
 
     #[test]
-    fn currency_code_from_str_3char() {
-        let code = CurrencyCode::from("USD");
-        assert_eq!(code.as_str(), "USD");
-        assert_eq!(code.0, [b'U', b'S', b'D', 0]);
+    fn currency_code_from_code_pads_three_and_keeps_four() {
+        let usd = CurrencyCode::from_code("USD").unwrap();
+        assert_eq!(usd.as_str(), "USD");
+        assert_eq!(usd.as_bytes(), &[b'U', b'S', b'D', 0]);
+        let usdc = CurrencyCode::from_code("USDC").unwrap();
+        assert_eq!(usdc.as_str(), "USDC");
+        assert_eq!(usdc.as_bytes(), b"USDC");
+        assert_eq!(format!("{usd}"), "USD");
     }
 
     #[test]
-    fn currency_code_from_str_4char() {
-        let code = CurrencyCode::from("USDC");
-        assert_eq!(code.as_str(), "USDC");
-        assert_eq!(code.0, [b'U', b'S', b'D', b'C']);
+    fn currency_code_from_code_refuses_every_other_length() {
+        for (code, len) in [("", 0), ("U", 1), ("US", 2), ("USDCX", 5)] {
+            assert_eq!(
+                CurrencyCode::from_code(code),
+                Err(CurrencyCodeError::Length(len))
+            );
+        }
     }
 
     #[test]
-    fn currency_code_from_str_truncates() {
-        let code = CurrencyCode::from("ABCDE");
-        assert_eq!(code.as_str(), "ABCD");
+    fn currency_code_from_code_refuses_non_printable_ascii() {
+        for code in ["\u{e9}UR", "U D", "US\0", "\u{20ac}"] {
+            assert!(CurrencyCode::from_code(code).is_err(), "{code:?}");
+        }
     }
 
     #[test]
-    fn currency_code_from_str_empty() {
-        let code = CurrencyCode::from("");
-        assert_eq!(code.as_str(), "");
-        assert_eq!(code.0, [0, 0, 0, 0]);
+    fn currency_code_from_padded_takes_one_trailing_nul_only() {
+        assert_eq!(
+            CurrencyCode::from_padded(*b"USD\0"),
+            CurrencyCode::from_code("USD")
+        );
+        assert_eq!(
+            CurrencyCode::from_padded(*b"USDC"),
+            CurrencyCode::from_code("USDC")
+        );
+        for bad in [
+            *b"US\0\0",
+            *b"\0USD",
+            *b"U\0SD",
+            [0; 4],
+            [b'U', b'S', 0xc3, 0],
+        ] {
+            assert_eq!(
+                CurrencyCode::from_padded(bad),
+                Err(CurrencyCodeError::Character),
+                "{bad:?}"
+            );
+        }
     }
 
+    /// §19.15.1: the trimmed string in JSON and `bin 8` of length 4 in
+    /// `MessagePack`, each byte written out.
     #[test]
-    fn currency_code_display() {
-        let code = CurrencyCode::from("BTC");
-        assert_eq!(format!("{code}"), "BTC");
+    fn currency_code_encodes_as_spec_19_fixes_it() {
+        let usd = CurrencyCode::from_code("USD").unwrap();
+        assert_eq!(serde_json::to_string(&usd).unwrap(), "\"USD\"");
+        assert_eq!(
+            rmp_serde::to_vec(&usd).unwrap(),
+            [0xc4, 0x04, 0x55, 0x53, 0x44, 0x00]
+        );
+        let usdc = CurrencyCode::from_code("USDC").unwrap();
+        assert_eq!(serde_json::to_string(&usdc).unwrap(), "\"USDC\"");
+        assert_eq!(
+            rmp_serde::to_vec(&usdc).unwrap(),
+            [0xc4, 0x04, 0x55, 0x53, 0x44, 0x43]
+        );
+        assert_eq!(
+            serde_json::from_str::<CurrencyCode>("\"USD\"").unwrap(),
+            usd
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<CurrencyCode>(&[0xc4, 0x04, 0x55, 0x53, 0x44, 0x00]).unwrap(),
+            usd
+        );
     }
 
+    /// The old derived form (a 4-integer array), a NUL-padded JSON string, a
+    /// wrong length and a non-ASCII code are each refused by the decoder.
     #[test]
-    fn currency_code_equality() {
-        assert_eq!(CurrencyCode::from("USD"), CurrencyCode::from("USD"));
-        assert_ne!(CurrencyCode::from("USD"), CurrencyCode::from("EUR"));
+    fn currency_code_decoder_refuses_every_other_form() {
+        for json in [
+            "[85,83,68,0]",
+            "\"US\"",
+            "\"USDCX\"",
+            "\"\\u00e9UR\"",
+            "\"USD\\u0000\"",
+            "21",
+        ] {
+            assert!(
+                serde_json::from_str::<CurrencyCode>(json).is_err(),
+                "{json}"
+            );
+        }
+        for msgpack in [
+            &[0x94, 0x55, 0x53, 0x44, 0x00][..],
+            &[0xa3, 0x55, 0x53, 0x44][..],
+            &[0xc4, 0x03, 0x55, 0x53, 0x44][..],
+            &[0xc4, 0x05, 0x55, 0x53, 0x44, 0x43, 0x58][..],
+            &[0xc4, 0x04, 0x55, 0x53, 0x00, 0x00][..],
+        ] {
+            assert!(
+                rmp_serde::from_slice::<CurrencyCode>(msgpack).is_err(),
+                "{msgpack:02x?}"
+            );
+        }
     }
 
     // --- Serde roundtrip tests ---
@@ -818,14 +1004,6 @@ mod tests {
         let json = serde_json::to_string(&amount).unwrap();
         let deserialized: Amount = serde_json::from_str(&json).unwrap();
         assert_eq!(amount, deserialized);
-    }
-
-    #[test]
-    fn currency_code_serde_roundtrip() {
-        let code = CurrencyCode::from("USD");
-        let json = serde_json::to_string(&code).unwrap();
-        let deserialized: CurrencyCode = serde_json::from_str(&json).unwrap();
-        assert_eq!(code, deserialized);
     }
 
     #[test]
@@ -873,14 +1051,14 @@ mod tests {
         let policy = EconomicPolicy {
             locked: false,
             cost_schedule: CostSchedule {
-                currency: CurrencyCode::from("USD"),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 per_message: Some(Amount(1)),
                 per_outlet_call: Some(Amount(10)),
                 per_join: Some(Amount(100)),
                 per_period: Some(SubscriptionCost {
                     amount: Amount(999),
                     period: SubscriptionPeriod::Monthly,
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                 }),
                 per_byte_stored: Some(Amount(1)),
             },
@@ -913,7 +1091,7 @@ mod tests {
         let policy = EconomicPolicy {
             locked: true,
             cost_schedule: CostSchedule {
-                currency: CurrencyCode::from("BTC"),
+                currency: CurrencyCode::from_code("BTC").unwrap(),
                 per_message: None,
                 per_outlet_call: None,
                 per_join: None,
