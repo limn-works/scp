@@ -3547,6 +3547,8 @@ Submissions to Vector 101's context, whose `genesis_hash` the generator takes fr
 
 The application message is kind 0x02, class 0, from the member operator's leaf 1 at `sender_seq` 0, with an empty `side`, so `side_hash` is SHA-256 of no bytes. Its `mls` is an RFC 9420 `PrivateMessage` (version 1, wire format 2) in Vector 112's group, epoch 1, `content_type` application (1), whose `authenticated_data` is `ad` alone (99 bytes, under the two-byte size 0x4063). Its two encrypted fields are fixed bytes, as in Vector 112: `encrypted_sender_data` is the fixture "submission encrypted sender data" and the content ciphertext is SHA-256(`SCP test vector submission ciphertext`) twice. `submission_hash` is SHA-256 of the submission bytes.
 
+The resubmission is kind 0x05 (`05-contexts.md` §5.16.5): the admin operator's leaf 0 resubmits the application message, with `class` and `sender_seq` 0, an empty `mls`, and the application message's submission bytes whole as its `side`. A refusal of it names its own `submission_hash`; a receipt names the inner one, the application message's `submission_hash`.
+
 The Commit is kind 0x01, class 3, `sender_seq` 1. Its `side` carries the 23-byte ASCII `welcome` `SCP test vector welcome`, an empty `reseat_request` and an empty `rejoin_proofs`.
 
 ```
@@ -3570,6 +3572,18 @@ application message submission (333 bytes):
   9e848d3aa1cd662b77a1ae404059a925b71b227d22142cfad486b68adbed5c2e628c345ef33f34c8b211ce268359a925b71b227d22142cfad486b68adbed5c2e
   628c345ef33f34c8b211ce2683
 application message submission_hash:
+  0x0900dc08cce7ea381cea7d415dcc3299432ac18c0074f77e64073f4b8e7a8010
+resubmission (420 bytes):
+  0105001d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f6
+  5d23910000000000000000000000000000014d0102001d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7142516f4db11b332ec8b
+  26c5c241726e66993f9e473589bcd0bfff073143cd4000000001000000000000000000000000000000f60001000220790c1b078b3404ac66ee4ae3f496b15af8
+  fa2742f42fe4672e52f2c2fe422c7900000000000000010140635343502d5355424d49542d41442d56313a0200000000000000000263f17911181dfb60f9dc80
+  475018164d8645729d67e26c3dac98251d4283f5350000000000000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855208fc5
+  dbcb5c0697551aea259361686cf8d73de06a699e848d3aa1cd662b77a1ae404059a925b71b227d22142cfad486b68adbed5c2e628c345ef33f34c8b211ce2683
+  59a925b71b227d22142cfad486b68adbed5c2e628c345ef33f34c8b211ce268300000000
+resubmission submission_hash, which a refusal names:
+  0xce24256f13adef81dad027db25c2c20b62badb5012c0390989cb93127b1d0528
+inner submission_hash, which a receipt names:
   0x0900dc08cce7ea381cea7d415dcc3299432ac18c0074f77e64073f4b8e7a8010
 Commit side (35 bytes):
   00000017534350207465737420766563746f722077656c636f6d650000000000000000
