@@ -19,7 +19,7 @@ use scp_mls::{
     ScpCredential, add_member_with_convergent_timestamp, create_group,
     encode_convergent_timestamp_aad, generate_key_package,
 };
-use scp_protocol::context::{MlsContentType, MlsWireFormat, read_mls_message_header};
+use scp_protocol::context::{MlsContentType, MlsMessageHeader, MlsWireFormat};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -72,7 +72,7 @@ fn mls_header_reads_openmls_bytes() -> TestResult {
     let commit = serialize_mls_message(&added.commit)?;
     let message = serialize_ciphertext(&encrypt(&mut a, b"after the commit")?)?;
 
-    let commit_header = read_mls_message_header(&commit)?;
+    let commit_header = MlsMessageHeader::decode(&commit)?;
     let (ct, group_id, epoch, aad) = openmls_reads(&commit)?;
     assert_eq!(commit_header.wire_format, MlsWireFormat::PrivateMessage);
     assert_eq!(content_type(commit_header.content_type), ct);
@@ -82,7 +82,7 @@ fn mls_header_reads_openmls_bytes() -> TestResult {
     assert_eq!(commit_header.authenticated_data, aad.as_slice());
     assert_eq!(aad, encode_convergent_timestamp_aad(timestamp));
 
-    let message_header = read_mls_message_header(&message)?;
+    let message_header = MlsMessageHeader::decode(&message)?;
     let (ct, group_id, message_epoch, aad) = openmls_reads(&message)?;
     assert_eq!(message_header.wire_format, MlsWireFormat::PrivateMessage);
     assert_eq!(content_type(message_header.content_type), ct);

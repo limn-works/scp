@@ -162,7 +162,7 @@ fn submission_matches_vector_115() -> TestResult {
         return Err("Vector 115's message checks as a message".into());
     };
     assert_eq!(ad.encode().to_vec(), bytes(MESSAGE_AD)?);
-    let header = read_mls_message_header(&submission.mls)?;
+    let header = MlsMessageHeader::decode(&submission.mls)?;
     assert_eq!(header.authenticated_data, bytes(MESSAGE_AD)?.as_slice());
     assert_eq!(header.epoch, 1);
     Ok(())
