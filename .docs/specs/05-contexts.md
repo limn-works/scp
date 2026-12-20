@@ -2749,7 +2749,7 @@ signer_digest = SHA-256("SCP-CONTEXT-RECORD-SIG-V1:" ‖ record_digest ‖ opera
 record_sig    = operator ‖ host_key ‖ key_state_head ‖ Sign(host_key, signer_digest)        // 161 bytes
 ```
 
-`record_digest` is an `entry_digest`, `receipt_digest`, `refusal_digest`, `address_digest`, `baseline_digest`, `move_record_digest`, a `link_digest`, a `peer_link_digest` (§5.16.7), or a cross-context receipt or divergence marker digest (`06-cross-context-communication.md` §6.2.4, §6.2.5). A running context signs each record it finalizes with host keys of its operators, each named in that operator's assignment in force at that record's position, which for a start, host-change or move record is the assignment "Acceptance" checks that record's signature against. A record signature verifies as log-anchored evidence for attribution and under acceptance (below) for a live record.
+`record_digest` is an `entry_digest`, `receipt_digest`, `refusal_digest`, `address_digest`, `baseline_digest`, `move_record_digest`, a `link_digest`, a `peer_link_digest` (§5.16.7), a `node_list_digest` (`09-security-model.md` §9.6.3), or a cross-context receipt or divergence marker digest (`06-cross-context-communication.md` §6.2.4, §6.2.5). A running context signs each record it finalizes with host keys of its operators, each named in that operator's assignment in force at that record's position, which for a start, host-change or move record is the assignment "Acceptance" checks that record's signature against. A record signature verifies as log-anchored evidence for attribution and under acceptance (below) for a live record.
 
 **Receipt and refusal.**
 
