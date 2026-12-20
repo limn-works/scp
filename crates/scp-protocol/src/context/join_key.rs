@@ -33,6 +33,7 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use hkdf::Hkdf;
 use rand::RngCore;
 use rand::rngs::OsRng;
+use scp_did::Identifier;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -206,21 +207,48 @@ pub enum JoinKeyError {
     GrantKeyMismatch,
 }
 
-/// `info = "SCP-CONTEXT-JOIN-KEY-GRANT-V1:" ‖ genesis_hash ‖ BE64(p_add) ‖ joiner`.
-const fn grant_info(
-    genesis_hash: &[u8; 32],
-    p_add: u64,
-    joiner: &[u8; 32],
-) -> [u8; GRANT_INFO_LEN] {
-    let mut info = [0u8; GRANT_INFO_LEN];
-    let (separator, rest) = info.split_at_mut(GRANT_INFO_SEPARATOR.len());
-    separator.copy_from_slice(GRANT_INFO_SEPARATOR);
-    let (hash, rest) = rest.split_at_mut(32);
-    hash.copy_from_slice(genesis_hash);
-    let (position, identifier) = rest.split_at_mut(8);
-    position.copy_from_slice(&p_add.to_be_bytes());
-    identifier.copy_from_slice(joiner);
-    info
+/// What a join-key grant binds: the context, the Add that placed the joiner,
+/// and the joiner (`05-contexts.md` §5.16.6, "Join-time key").
+///
+/// `joiner` is an [`Identifier`], so it cannot take `genesis_hash`'s place:
+///
+/// ```compile_fail,E0308
+/// use scp_protocol::context::join_key::JoinKeyGrantInfo;
+/// fn swapped(genesis_hash: [u8; 32], joiner: [u8; 32]) -> JoinKeyGrantInfo {
+///     JoinKeyGrantInfo { genesis_hash: joiner, p_add: 3, joiner: genesis_hash }
+/// }
+/// ```
+///
+/// ```
+/// use scp_did::Identifier;
+/// use scp_protocol::context::join_key::JoinKeyGrantInfo;
+/// fn info(genesis_hash: [u8; 32], joiner: Identifier) -> JoinKeyGrantInfo {
+///     JoinKeyGrantInfo { genesis_hash, p_add: 3, joiner }
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinKeyGrantInfo {
+    /// The context's `genesis_hash`.
+    pub genesis_hash: [u8; 32],
+    /// The chain position of the Add that placed the joiner's leaf.
+    pub p_add: u64,
+    /// The joiner's identifier.
+    pub joiner: Identifier,
+}
+
+impl JoinKeyGrantInfo {
+    /// `info = "SCP-CONTEXT-JOIN-KEY-GRANT-V1:" ‖ genesis_hash ‖ BE64(p_add) ‖ joiner`.
+    const fn hpke_info(&self) -> [u8; GRANT_INFO_LEN] {
+        let mut info = [0u8; GRANT_INFO_LEN];
+        let (separator, rest) = info.split_at_mut(GRANT_INFO_SEPARATOR.len());
+        separator.copy_from_slice(GRANT_INFO_SEPARATOR);
+        let (hash, rest) = rest.split_at_mut(32);
+        hash.copy_from_slice(&self.genesis_hash);
+        let (position, identifier) = rest.split_at_mut(8);
+        position.copy_from_slice(&self.p_add.to_be_bytes());
+        identifier.copy_from_slice(self.joiner.as_bytes());
+        info
+    }
 }
 
 /// Seals `key` to a joiner: `join_key_seal = enc (65) ‖ ct (48)`, HPKE Base
@@ -232,25 +260,21 @@ const fn grant_info(
 /// [`JoinKeyError::GrantSeal`] when HPKE refuses to seal.
 pub fn seal_join_key_grant(
     recipient: &P256Point,
-    genesis_hash: &[u8; 32],
-    p_add: u64,
-    joiner: &[u8; 32],
+    info: &JoinKeyGrantInfo,
     key: &JoinKey,
 ) -> Result<[u8; JOIN_KEY_GRANT_LEN], JoinKeyError> {
-    seal_grant_with(recipient, genesis_hash, p_add, joiner, key, hpke_p256::seal)
+    seal_grant_with(recipient, info, key, hpke_p256::seal)
 }
 
 /// The grant under a given HPKE seal: [`hpke_p256::seal`] in production, a
 /// fixed-ephemeral seal in the vector test.
 fn seal_grant_with(
     recipient: &P256Point,
-    genesis_hash: &[u8; 32],
-    p_add: u64,
-    joiner: &[u8; 32],
+    info: &JoinKeyGrantInfo,
     key: &JoinKey,
     hpke_seal: impl FnOnce(&P256Point, &[u8], &[u8], &[u8]) -> Result<(P256Point, Vec<u8>), HpkeError>,
 ) -> Result<[u8; JOIN_KEY_GRANT_LEN], JoinKeyError> {
-    let info = grant_info(genesis_hash, p_add, joiner);
+    let info = info.hpke_info();
     let (enc, ct) =
         hpke_seal(recipient, &info, b"", key.0.as_ref()).map_err(|_| JoinKeyError::GrantSeal)?;
     let mut grant = [0u8; JOIN_KEY_GRANT_LEN];
@@ -312,19 +336,17 @@ pub fn join_key_grant_enc(grant: &[u8]) -> Result<ValidatedEnc, JoinKeyError> {
 /// [`JoinKeyError::GrantLength`] for a seal of another length,
 /// [`JoinKeyError::GrantKey`] for an invalid `enc` or scalar,
 /// [`JoinKeyError::GrantOpen`] for a seal that does not open under this
-/// recipient, `genesis_hash`, `p_add` and `joiner`, and
+/// recipient and `info`, and
 /// [`JoinKeyError::GrantKeyMismatch`] for a key that fails check 8.
 pub fn open_join_key_grant(
     grant: &[u8],
     recipient: GrantRecipient<'_>,
-    genesis_hash: &[u8; 32],
-    p_add: u64,
-    joiner: &[u8; 32],
+    info: &JoinKeyGrantInfo,
     join_key_hash: &[u8; 32],
 ) -> Result<JoinKey, JoinKeyError> {
     let enc = join_key_grant_enc(grant)?;
     let ct = &grant[hpke_p256::ENC_LEN..];
-    let info = grant_info(genesis_hash, p_add, joiner);
+    let info = info.hpke_info();
     let opened = match recipient {
         GrantRecipient::Software(secret) => hpke_p256::open(secret, enc.as_bytes(), &info, b"", ct)
             .map_err(|e| match e {
@@ -616,24 +638,26 @@ mod tests {
 
     const P_ADD: u64 = 3;
 
-    fn grant_inputs() -> ([u8; 32], [u8; 32]) {
-        (fixture("grant genesis"), fixture("grant joiner"))
+    fn grant_inputs() -> JoinKeyGrantInfo {
+        JoinKeyGrantInfo {
+            genesis_hash: fixture("grant genesis"),
+            p_add: P_ADD,
+            joiner: Identifier::from_bytes(fixture("grant joiner")),
+        }
     }
 
     #[test]
     fn grant_is_113_bytes() -> TestResult {
         let joiner = joiner_key()?;
         let key = fixture_key();
-        let (genesis_hash, id) = grant_inputs();
-        let grant = seal_join_key_grant(&joiner.point, &genesis_hash, P_ADD, &id, &key)?;
+        let info = grant_inputs();
+        let grant = seal_join_key_grant(&joiner.point, &info, &key)?;
         assert_eq!(grant.len(), 113);
         assert_eq!(grant[0], 0x04);
         let opened = open_join_key_grant(
             &grant,
             GrantRecipient::Software(&joiner.secret),
-            &genesis_hash,
-            P_ADD,
-            &id,
+            &info,
             &key.hash(),
         )?;
         assert_eq!(*opened.0, *key.0);
@@ -644,8 +668,8 @@ mod tests {
     fn grant_opens_through_a_custody_dh() -> TestResult {
         let joiner = joiner_key()?;
         let key = fixture_key();
-        let (genesis_hash, id) = grant_inputs();
-        let grant = seal_join_key_grant(&joiner.point, &genesis_hash, P_ADD, &id, &key)?;
+        let info = grant_inputs();
+        let grant = seal_join_key_grant(&joiner.point, &info, &key)?;
         let enc = join_key_grant_enc(&grant)?;
         let sk = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&joiner.secret)?;
         let dh = scp_crypto::p256::ecdh_p256(&sk, enc.point());
@@ -655,9 +679,7 @@ mod tests {
                 dh: &dh,
                 public_key: joiner.point.as_bytes(),
             },
-            &genesis_hash,
-            P_ADD,
-            &id,
+            &info,
             &key.hash(),
         )?;
         assert_eq!(*opened.0, *key.0);
@@ -668,8 +690,8 @@ mod tests {
     fn grant_rejects_other_length() -> TestResult {
         let joiner = joiner_key()?;
         let key = fixture_key();
-        let (genesis_hash, id) = grant_inputs();
-        let grant = seal_join_key_grant(&joiner.point, &genesis_hash, P_ADD, &id, &key)?;
+        let info = grant_inputs();
+        let grant = seal_join_key_grant(&joiner.point, &info, &key)?;
         let mut longer = grant.to_vec();
         longer.push(0);
         for (bytes, len) in [(&grant[..112], 112), (&longer[..], 114)] {
@@ -677,9 +699,7 @@ mod tests {
                 open_join_key_grant(
                     bytes,
                     GrantRecipient::Software(&joiner.secret),
-                    &genesis_hash,
-                    P_ADD,
-                    &id,
+                    &info,
                     &key.hash()
                 )
                 .map(|_| ()),
@@ -689,23 +709,16 @@ mod tests {
         Ok(())
     }
 
-    /// Opens a grant sealed under `grant_inputs` and `P_ADD` with one input
-    /// changed, and returns the open's result.
-    fn open_changed(
-        genesis_hash: [u8; 32],
-        p_add: u64,
-        id: [u8; 32],
-    ) -> TestResult<Result<(), JoinKeyError>> {
+    /// Opens a grant sealed under `grant_inputs` with `opened` in place of
+    /// them, and returns the open's result.
+    fn open_changed(opened: &JoinKeyGrantInfo) -> TestResult<Result<(), JoinKeyError>> {
         let joiner = joiner_key()?;
         let key = fixture_key();
-        let (sealed_genesis, sealed_id) = grant_inputs();
-        let grant = seal_join_key_grant(&joiner.point, &sealed_genesis, P_ADD, &sealed_id, &key)?;
+        let grant = seal_join_key_grant(&joiner.point, &grant_inputs(), &key)?;
         Ok(open_join_key_grant(
             &grant,
             GrantRecipient::Software(&joiner.secret),
-            &genesis_hash,
-            p_add,
-            &id,
+            opened,
             &key.hash(),
         )
         .map(|_| ()))
@@ -713,9 +726,11 @@ mod tests {
 
     #[test]
     fn grant_rejects_other_genesis_hash() -> TestResult {
-        let (_, id) = grant_inputs();
         assert_eq!(
-            open_changed(fixture("another genesis"), P_ADD, id)?,
+            open_changed(&JoinKeyGrantInfo {
+                genesis_hash: fixture("another genesis"),
+                ..grant_inputs()
+            })?,
             Err(JoinKeyError::GrantOpen)
         );
         Ok(())
@@ -723,9 +738,11 @@ mod tests {
 
     #[test]
     fn grant_rejects_other_p_add() -> TestResult {
-        let (genesis_hash, id) = grant_inputs();
         assert_eq!(
-            open_changed(genesis_hash, P_ADD + 1, id)?,
+            open_changed(&JoinKeyGrantInfo {
+                p_add: P_ADD + 1,
+                ..grant_inputs()
+            })?,
             Err(JoinKeyError::GrantOpen)
         );
         Ok(())
@@ -733,9 +750,11 @@ mod tests {
 
     #[test]
     fn grant_rejects_other_joiner() -> TestResult {
-        let (genesis_hash, _) = grant_inputs();
         assert_eq!(
-            open_changed(genesis_hash, P_ADD, fixture("another joiner"))?,
+            open_changed(&JoinKeyGrantInfo {
+                joiner: Identifier::from_bytes(fixture("another joiner")),
+                ..grant_inputs()
+            })?,
             Err(JoinKeyError::GrantOpen)
         );
         Ok(())
@@ -745,8 +764,8 @@ mod tests {
     fn grant_rejects_an_enc_that_is_not_a_p256_point() -> TestResult {
         let joiner = joiner_key()?;
         let key = fixture_key();
-        let (genesis_hash, id) = grant_inputs();
-        let mut grant = seal_join_key_grant(&joiner.point, &genesis_hash, P_ADD, &id, &key)?;
+        let info = grant_inputs();
+        let mut grant = seal_join_key_grant(&joiner.point, &info, &key)?;
         grant[1..65].fill(0);
         assert_eq!(
             join_key_grant_enc(&grant).map(|_| ()),
@@ -756,9 +775,7 @@ mod tests {
             open_join_key_grant(
                 &grant,
                 GrantRecipient::Software(&joiner.secret),
-                &genesis_hash,
-                P_ADD,
-                &id,
+                &info,
                 &key.hash()
             )
             .map(|_| ()),
@@ -774,15 +791,13 @@ mod tests {
         let joiner = joiner_key()?;
         let real = fixture_key();
         let forged = JoinKey::from_secret(Zeroizing::new(fixture("forged join key")));
-        let (genesis_hash, id) = grant_inputs();
-        let grant = seal_join_key_grant(&joiner.point, &genesis_hash, P_ADD, &id, &forged)?;
+        let info = grant_inputs();
+        let grant = seal_join_key_grant(&joiner.point, &info, &forged)?;
         assert_eq!(
             open_join_key_grant(
                 &grant,
                 GrantRecipient::Software(&joiner.secret),
-                &genesis_hash,
-                P_ADD,
-                &id,
+                &info,
                 &real.hash()
             )
             .map(|_| ()),
@@ -889,23 +904,23 @@ mod tests {
             .map_err(|_| "scalar is not 32 bytes")?;
         let ephemeral = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&ephemeral_bytes)?;
         let genesis_hash = vector_101_genesis_hash()?;
-        let id: [u8; 32] =
+        let joiner_id: [u8; 32] =
             hex::decode("142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40")?
                 .try_into()
                 .map_err(|_| "joiner is not 32 bytes")?;
+        let info = JoinKeyGrantInfo {
+            genesis_hash,
+            p_add: 3,
+            joiner: Identifier::from_bytes(joiner_id),
+        };
         assert_eq!(
-            hex::encode(grant_info(&genesis_hash, 3, &id)),
+            hex::encode(info.hpke_info()),
             "5343502d434f4e544558542d4a4f494e2d4b45592d4752414e542d56313a1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb70000000000000003142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40"
         );
         let key = fixture_key();
-        let grant = seal_grant_with(
-            &joiner.point,
-            &genesis_hash,
-            3,
-            &id,
-            &key,
-            |pk, info, aad, pt| hpke_p256::seal_with_fixed_ephemeral(&ephemeral, pk, info, aad, pt),
-        )?;
+        let grant = seal_grant_with(&joiner.point, &info, &key, |pk, info, aad, pt| {
+            hpke_p256::seal_with_fixed_ephemeral(&ephemeral, pk, info, aad, pt)
+        })?;
         assert_eq!(
             hex::encode(grant),
             "0423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da6\
@@ -914,9 +929,7 @@ mod tests {
         let opened = open_join_key_grant(
             &grant,
             GrantRecipient::Software(&joiner.secret),
-            &genesis_hash,
-            3,
-            &id,
+            &info,
             &key.hash(),
         )?;
         assert_eq!(*opened.0, *key.0);

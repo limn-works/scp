@@ -1072,6 +1072,7 @@ mod tests {
 
     use super::testing::{PassingCheck, PlainSeal};
     use super::*;
+    use crate::context::evidence::{FoundingCondition, FoundingEvidenceFields};
     use crate::test_kel::TestResult;
 
     fn fixture(label: &str) -> [u8; 32] {
@@ -1135,18 +1136,18 @@ mod tests {
     /// bytes. A `filler` of 260,844 makes it 261,121 bytes, one past one
     /// chunk.
     fn evidence(head: &[[u8; 32]; 5], filler: usize) -> TestResult<FoundingEvidence> {
-        Ok(FoundingEvidence::new(
-            head[0].to_vec(),
-            head[1].to_vec(),
-            head[2].to_vec(),
-            head[3].to_vec(),
-            head[4].to_vec(),
-            vec![
-                (1, fixture("carrier governance state").to_vec()),
-                (7, fixture("carrier host assignments").to_vec()),
-                (8, vec![0x6f; filler]),
-            ],
-        )?)
+        Ok(FoundingEvidence::new(FoundingEvidenceFields {
+            g: head[0].to_vec(),
+            c: head[1].to_vec(),
+            si: head[2].to_vec(),
+            se: head[3].to_vec(),
+            bh: head[4].to_vec(),
+            condition: FoundingCondition::OperatorSet {
+                governance_state: fixture("carrier governance state").to_vec(),
+                host_assignments: fixture("carrier host assignments").to_vec(),
+                operator_set: vec![0x6f; filler],
+            },
+        })?)
     }
 
     fn evidence_record(head: &[[u8; 32]; 5], filler: usize) -> TestResult<Vec<u8>> {
@@ -1454,18 +1455,18 @@ mod tests {
             (MAX_RECORD_HEAD_BYTES - others + 1, true),
         ] {
             let head = evidence_head();
-            let evidence = FoundingEvidence::new(
-                vec![0x61; g_len],
-                head[1].to_vec(),
-                head[2].to_vec(),
-                head[3].to_vec(),
-                head[4].to_vec(),
-                vec![
-                    (1, head[0].to_vec()),
-                    (7, head[0].to_vec()),
-                    (8, vec![0x6f; MAX_RECORD_CHUNK_BYTES]),
-                ],
-            )?;
+            let evidence = FoundingEvidence::new(FoundingEvidenceFields {
+                g: vec![0x61; g_len],
+                c: head[1].to_vec(),
+                si: head[2].to_vec(),
+                se: head[3].to_vec(),
+                bh: head[4].to_vec(),
+                condition: FoundingCondition::OperatorSet {
+                    governance_state: head[0].to_vec(),
+                    host_assignments: head[0].to_vec(),
+                    operator_set: vec![0x6f; MAX_RECORD_CHUNK_BYTES],
+                },
+            })?;
             let posted = CarrierRecord::FoundingEvidence {
                 evidence: &evidence,
                 seal: &PlainSeal,
@@ -1861,18 +1862,18 @@ mod tests {
         let g = hex::decode(spec_block("genesis record (g, 469 bytes):")?)?;
         let c = spec_block("c (2253 bytes):")?.into_bytes();
         assert_eq!((g.len(), c.len()), (469, 2253));
-        Ok(FoundingEvidence::new(
+        Ok(FoundingEvidence::new(FoundingEvidenceFields {
             g,
             c,
-            fixture("carrier start item").to_vec(),
-            fixture("carrier start entry").to_vec(),
-            fixture("carrier baseline hash form").to_vec(),
-            vec![
-                (1, fixture("carrier governance state").to_vec()),
-                (7, fixture("carrier host assignments").to_vec()),
-                (8, vec![0x6f; 258_186]),
-            ],
-        )?)
+            si: fixture("carrier start item").to_vec(),
+            se: fixture("carrier start entry").to_vec(),
+            bh: fixture("carrier baseline hash form").to_vec(),
+            condition: FoundingCondition::OperatorSet {
+                governance_state: fixture("carrier governance state").to_vec(),
+                host_assignments: fixture("carrier host assignments").to_vec(),
+                operator_set: vec![0x6f; 258_186],
+            },
+        })?)
     }
 
     /// Spec 25 Vector 120: founding evidence one byte past one chunk, posted

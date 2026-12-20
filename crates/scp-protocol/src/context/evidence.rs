@@ -36,7 +36,7 @@ const RECORD_SIG_LEN: usize = 161;
 
 /// The baseline field indices founding evidence's second condition reads:
 /// `governance_state`, `host_assignments` and `operator_set`.
-pub const OPERATOR_SET_CONDITION_INDICES: [u32; 3] = [1, 7, 8];
+const OPERATOR_SET_CONDITION_INDICES: [u32; 3] = [1, 7, 8];
 
 /// `evidence_hash = SHA-256("SCP-CONTEXT-EVIDENCE-V1:" ‖ evidence)` over
 /// evidence bytes; [`Evidence::hash`] is its one public caller, so only
@@ -81,26 +81,66 @@ pub enum EvidenceError {
     FieldTooLong,
 }
 
-/// One baseline field that founding evidence's `v` carries: its index in the
-/// baseline's field order, counted from 0, and its bytes.
+/// Which of founding evidence's two conditions (`09-security-model.md`
+/// §9.9.3 step 1) the evidence proves, with the baseline fields `v` carries
+/// for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BaselineFieldValue {
-    index: u32,
-    value: Vec<u8>,
+pub enum FoundingCondition {
+    /// First condition: `bh`'s `p_add` is 2 and a field hash `bh` holds
+    /// differs from the founding region's value. `v` holds no field.
+    FoundingRegion,
+    /// Second condition: `operator_set` lists an identity `governance_state`
+    /// lists as no member. `v` holds the baseline fields at indices 1, 7 and
+    /// 8.
+    OperatorSet {
+        /// Baseline field 1, `governance_state`.
+        governance_state: Vec<u8>,
+        /// Baseline field 7, `host_assignments`.
+        host_assignments: Vec<u8>,
+        /// Baseline field 8, `operator_set`.
+        operator_set: Vec<u8>,
+    },
 }
 
-impl BaselineFieldValue {
-    /// The field's index in the baseline's field order.
-    #[must_use]
-    pub const fn index(&self) -> u32 {
-        self.index
+impl FoundingCondition {
+    /// The fields `v` carries, in ascending order of index.
+    fn v_fields(&self) -> Vec<(u32, &[u8])> {
+        match self {
+            Self::FoundingRegion => Vec::new(),
+            Self::OperatorSet {
+                governance_state,
+                host_assignments,
+                operator_set,
+            } => OPERATOR_SET_CONDITION_INDICES
+                .into_iter()
+                .zip([
+                    governance_state.as_slice(),
+                    host_assignments.as_slice(),
+                    operator_set.as_slice(),
+                ])
+                .collect(),
+        }
     }
+}
 
-    /// The field's bytes.
-    #[must_use]
-    pub fn value(&self) -> &[u8] {
-        &self.value
-    }
+/// The fields founding evidence is built from (`09-security-model.md`
+/// §9.9.3 step 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundingEvidenceFields {
+    /// The genesis record `g`.
+    pub g: Vec<u8>,
+    /// The RFC 8785 bytes `c` of the genesis `ContextParams`.
+    pub c: Vec<u8>,
+    /// The start record item `si`; empty is allowed for the second
+    /// condition.
+    pub si: Vec<u8>,
+    /// The start record's chain entry `se` at position 1; empty is allowed
+    /// for the second condition.
+    pub se: Vec<u8>,
+    /// The hash form `bh` of a baseline.
+    pub bh: Vec<u8>,
+    /// The condition the evidence proves, with the baseline fields it reads.
+    pub condition: FoundingCondition,
 }
 
 /// Founding evidence, tag 0x04 (`09-security-model.md` §9.9.3 step 1).
@@ -111,44 +151,37 @@ pub struct FoundingEvidence {
     si: Vec<u8>,
     se: Vec<u8>,
     bh: Vec<u8>,
-    v: Vec<BaselineFieldValue>,
+    condition: FoundingCondition,
 }
 
 impl FoundingEvidence {
-    /// Builds founding evidence from its six fields. `v` is empty for the
-    /// first condition, or holds the fields at indices 1, 7 and 8 in that
-    /// order for the second.
+    /// Builds founding evidence from its named fields.
     ///
     /// # Errors
     ///
-    /// [`EvidenceError::BaselineFieldSet`] when `v`'s indices are neither none
-    /// nor 1, 7 and 8 in order, and [`EvidenceError::FieldTooLong`] when a
-    /// field exceeds a `BE32` length.
-    pub fn new(
-        g: Vec<u8>,
-        c: Vec<u8>,
-        si: Vec<u8>,
-        se: Vec<u8>,
-        bh: Vec<u8>,
-        v: Vec<(u32, Vec<u8>)>,
-    ) -> Result<Self, EvidenceError> {
-        let indices: Vec<u32> = v.iter().map(|(index, _)| *index).collect();
-        if !indices.is_empty() && indices != OPERATOR_SET_CONDITION_INDICES {
-            return Err(EvidenceError::BaselineFieldSet);
-        }
-        let v = v
-            .into_iter()
-            .map(|(index, value)| BaselineFieldValue { index, value })
-            .collect();
+    /// [`EvidenceError::FieldTooLong`] when a field, or `v`, exceeds a
+    /// `BE32` length.
+    pub fn new(fields: FoundingEvidenceFields) -> Result<Self, EvidenceError> {
+        let FoundingEvidenceFields {
+            g,
+            c,
+            si,
+            se,
+            bh,
+            condition,
+        } = fields;
         let evidence = Self {
             g,
             c,
             si,
             se,
             bh,
-            v,
+            condition,
         };
-        evidence.encode()?;
+        evidence.v_len()?;
+        for field in evidence.head_fields() {
+            be32(field.len())?;
+        }
         Ok(evidence)
     }
 
@@ -182,10 +215,11 @@ impl FoundingEvidence {
         &self.bh
     }
 
-    /// The baseline fields `v`, in ascending order of index.
+    /// The condition the evidence proves, with the baseline fields `v`
+    /// carries.
     #[must_use]
-    pub fn v(&self) -> &[BaselineFieldValue] {
-        &self.v
+    pub const fn condition(&self) -> &FoundingCondition {
+        &self.condition
     }
 
     /// `A` for the record carrier (`05-contexts.md` §5.16.7, "Records larger
@@ -195,18 +229,73 @@ impl FoundingEvidence {
         [&self.g, &self.c, &self.si, &self.se, &self.bh]
     }
 
+    /// `len(v)`, `BE32(r) ‖ r × (BE32(i) ‖ BE32(len(f)) ‖ f)`, when it fits a
+    /// `BE32` length.
+    fn v_len(&self) -> Result<usize, EvidenceError> {
+        let mut len: usize = 4;
+        for (_, field) in self.condition.v_fields() {
+            be32(field.len())?;
+            len = len
+                .checked_add(8 + field.len())
+                .ok_or(EvidenceError::FieldTooLong)?;
+        }
+        be32(len)?;
+        Ok(len)
+    }
+
     /// The tag-0x04 evidence bytes, `R` of the record carrier.
     pub(crate) fn encode(&self) -> Result<Vec<u8>, EvidenceError> {
-        let mut v = be32(self.v.len())?.to_vec();
-        for field in &self.v {
-            v.extend_from_slice(&field.index.to_be_bytes());
-            push_field(&mut v, &field.value)?;
+        let v_fields = self.condition.v_fields();
+        let mut v = Vec::with_capacity(self.v_len()?);
+        v.extend_from_slice(&be32(v_fields.len())?);
+        for (index, field) in v_fields {
+            v.extend_from_slice(&index.to_be_bytes());
+            push_field(&mut v, field)?;
         }
         let mut out = vec![EvidenceTag::FoundingContradiction as u8];
         for field in [&self.g, &self.c, &self.si, &self.se, &self.bh, &v] {
             push_field(&mut out, field)?;
         }
         Ok(out)
+    }
+}
+
+/// Two chain entries at one position with different `entry_digest`, `e1`'s
+/// first.
+///
+/// Only [`Evidence::equivocation`] and [`Evidence::decode`] build one,
+/// so its entries are always chain entries in ascending order:
+///
+/// ```compile_fail,E0451
+/// use scp_protocol::context::evidence::Equivocation;
+/// fn unordered(e1: Vec<u8>, e2: Vec<u8>) -> Equivocation {
+///     Equivocation { e1, e2 }
+/// }
+/// ```
+///
+/// ```
+/// use scp_protocol::context::evidence::{Evidence, EvidenceError};
+/// fn ordered(a: Vec<u8>, b: Vec<u8>) -> Result<Evidence, EvidenceError> {
+///     Evidence::equivocation(a, b)
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Equivocation {
+    e1: Vec<u8>,
+    e2: Vec<u8>,
+}
+
+impl Equivocation {
+    /// The chain entry whose `entry_digest` sorts first.
+    #[must_use]
+    pub fn e1(&self) -> &[u8] {
+        &self.e1
+    }
+
+    /// The other chain entry.
+    #[must_use]
+    pub fn e2(&self) -> &[u8] {
+        &self.e2
     }
 }
 
@@ -228,12 +317,7 @@ pub enum EvidenceTag {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Evidence {
     /// Tag 0x01: `e1` and `e2`, `e1`'s `entry_digest` first.
-    Equivocation {
-        /// The chain entry whose `entry_digest` sorts first.
-        e1: Vec<u8>,
-        /// The other chain entry.
-        e2: Vec<u8>,
-    },
+    Equivocation(Equivocation),
     /// Tag 0x02: a Receipt frame body `r`, a chain entry `e` at the position
     /// `r` names, and the member submission `s` whose SHA-256 `r` names.
     Drop {
@@ -265,21 +349,22 @@ impl Evidence {
     /// and [`EvidenceError::EquivocationOutOfOrder`] when both have one
     /// `entry_digest`.
     pub fn equivocation(a: Vec<u8>, b: Vec<u8>) -> Result<Self, EvidenceError> {
+        be32(a.len())?;
+        be32(b.len())?;
         let (da, db) = (entry_digest(&a)?, entry_digest(&b)?);
-        let evidence = match da.cmp(&db) {
-            std::cmp::Ordering::Less => Self::Equivocation { e1: a, e2: b },
-            std::cmp::Ordering::Greater => Self::Equivocation { e1: b, e2: a },
+        let (e1, e2) = match da.cmp(&db) {
+            std::cmp::Ordering::Less => (a, b),
+            std::cmp::Ordering::Greater => (b, a),
             std::cmp::Ordering::Equal => return Err(EvidenceError::EquivocationOutOfOrder),
         };
-        evidence.encode()?;
-        Ok(evidence)
+        Ok(Self::Equivocation(Equivocation { e1, e2 }))
     }
 
     /// The tag this evidence encodes with.
     #[must_use]
     pub const fn tag(&self) -> EvidenceTag {
         match self {
-            Self::Equivocation { .. } => EvidenceTag::Equivocation,
+            Self::Equivocation(_) => EvidenceTag::Equivocation,
             Self::Drop { .. } => EvidenceTag::Drop,
             Self::Observation { .. } => EvidenceTag::Observation,
             Self::Founding(_) => EvidenceTag::FoundingContradiction,
@@ -291,15 +376,10 @@ impl Evidence {
     ///
     /// # Errors
     ///
-    /// [`EvidenceError::FieldTooLong`] when a field exceeds a `BE32` length,
-    /// and the error [`Self::decode`] gives for an equivocation whose entries
-    /// are not chain entries in ascending order of `entry_digest`.
+    /// [`EvidenceError::FieldTooLong`] when a field exceeds a `BE32` length.
     pub fn encode(&self) -> Result<Vec<u8>, EvidenceError> {
         let fields: Vec<&[u8]> = match self {
-            Self::Equivocation { e1, e2 } => {
-                check_equivocation_order(e1, e2)?;
-                vec![e1, e2]
-            }
+            Self::Equivocation(Equivocation { e1, e2 }) => vec![e1, e2],
             Self::Drop { r, e, s } => vec![r, e, s],
             Self::Observation { e, i } => vec![e, i],
             Self::Founding(founding) => return founding.encode(),
@@ -335,7 +415,7 @@ impl Evidence {
                 let e2 = reader.field()?.to_vec();
                 reader.finish()?;
                 check_equivocation_order(&e1, &e2)?;
-                Self::Equivocation { e1, e2 }
+                Self::Equivocation(Equivocation { e1, e2 })
             }
             0x02 => {
                 let r = reader.field()?.to_vec();
@@ -374,25 +454,29 @@ fn decode_founding(reader: &mut Reader<'_>) -> Result<FoundingEvidence, Evidence
         3 => &OPERATOR_SET_CONDITION_INDICES,
         _ => return Err(EvidenceError::BaselineFieldSet),
     };
-    let mut v = Vec::new();
+    let mut v = Vec::with_capacity(expected.len());
     for &want in expected {
-        let index = v_reader.be32()?;
-        if index != want {
+        if v_reader.be32()? != want {
             return Err(EvidenceError::BaselineFieldSet);
         }
-        v.push(BaselineFieldValue {
-            index,
-            value: v_reader.field()?.to_vec(),
-        });
+        v.push(v_reader.field()?.to_vec());
     }
     v_reader.finish()?;
+    let condition = match <[Vec<u8>; 3]>::try_from(v) {
+        Ok([governance_state, host_assignments, operator_set]) => FoundingCondition::OperatorSet {
+            governance_state,
+            host_assignments,
+            operator_set,
+        },
+        Err(_) => FoundingCondition::FoundingRegion,
+    };
     Ok(FoundingEvidence {
         g,
         c,
         si,
         se,
         bh,
-        v,
+        condition,
     })
 }
 
@@ -538,13 +622,10 @@ mod tests {
         let bytes = framed(0x01, &[&e1, &e2])?;
         assert_eq!(bytes.len(), 869);
         let evidence = Evidence::decode(&bytes)?;
-        assert_eq!(
-            evidence,
-            Evidence::Equivocation {
-                e1: e1.clone(),
-                e2: e2.clone()
-            }
-        );
+        let Evidence::Equivocation(read) = &evidence else {
+            return Err("tag 0x01 decoded as another tag".into());
+        };
+        assert_eq!((read.e1(), read.e2()), (e1.as_slice(), e2.as_slice()));
         assert_eq!(evidence.encode()?, bytes);
         assert_eq!(Evidence::equivocation(e2, e1)?, evidence);
         Ok(())
@@ -632,7 +713,7 @@ mod tests {
             founding.head_fields(),
             [&b"g"[..], b"c", b"si", b"se", b"bh"]
         );
-        assert!(founding.v().is_empty());
+        assert_eq!(founding.condition(), &FoundingCondition::FoundingRegion);
         assert_eq!(Evidence::Founding(founding).encode()?, first);
 
         let second_v = v_bytes(&[(1, b"state"), (7, b"assignments"), (8, b"set")])?;
@@ -640,13 +721,24 @@ mod tests {
         let Evidence::Founding(founding) = Evidence::decode(&second)? else {
             return Err("tag 0x04 decoded as another tag".into());
         };
-        let read: Vec<(u32, &[u8])> = founding
-            .v()
-            .iter()
-            .map(|field| (field.index(), field.value()))
-            .collect();
-        assert_eq!(read, [(1, &b"state"[..]), (7, b"assignments"), (8, b"set")]);
-        assert_eq!(Evidence::Founding(founding).encode()?, second);
+        assert_eq!(
+            founding.condition(),
+            &FoundingCondition::OperatorSet {
+                governance_state: b"state".to_vec(),
+                host_assignments: b"assignments".to_vec(),
+                operator_set: b"set".to_vec(),
+            }
+        );
+        assert_eq!(Evidence::Founding(founding.clone()).encode()?, second);
+        let built = FoundingEvidence::new(FoundingEvidenceFields {
+            g: b"g".to_vec(),
+            c: b"c".to_vec(),
+            si: vec![],
+            se: vec![],
+            bh: b"bh".to_vec(),
+            condition: founding.condition().clone(),
+        })?;
+        assert_eq!(built, founding);
         Ok(())
     }
 
@@ -663,17 +755,6 @@ mod tests {
                 Err(EvidenceError::BaselineFieldSet)
             );
         }
-        assert_eq!(
-            FoundingEvidence::new(
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![(7, vec![]), (1, vec![]), (8, vec![])]
-            ),
-            Err(EvidenceError::BaselineFieldSet)
-        );
         Ok(())
     }
 
