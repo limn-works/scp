@@ -944,9 +944,10 @@ class TestGovernanceExtendTtl:
         ``ExtendTtl`` executes in the same call and lands one ``TtlExtended``
         leaf. The SDK reads no deadline: the event log projects no
         ``TtlExtended`` payload field, so the test asserts the outcome, the
-        leaf's presence, its actor and its timestamp."""
+        leaf's presence and its actor. The leaf's timestamp is the convergent
+        time the protocol assigns, not the wall clock, so the test does not
+        bound it by the clock."""
         alice = await create_in_memory_identity(scp)
-        before_secs = int(time.time())
         ctx = await scp.context_create(
             alice.did,
             {
@@ -962,7 +963,6 @@ class TestGovernanceExtendTtl:
                 ctx, alice.did, json.dumps({"ExtendTtl": {"additional_secs": 1800}})
             )
         )
-        after_secs = int(time.time())
 
         assert response["status"] == "Approved", response
         assert response["execution_result"] == "TtlExtended", response
@@ -971,7 +971,6 @@ class TestGovernanceExtendTtl:
         ]
         assert len(extended) == 1, extended
         assert extended[0].actor_did == alice.did
-        assert before_secs <= extended[0].timestamp <= after_secs
 
 
 # ---------------------------------------------------------------------------
