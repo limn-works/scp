@@ -112,7 +112,14 @@ ENV CARGO_NET_OFFLINE=true
 # command naming both unifies their features: `scp-transport/webpush`, which only
 # `scp-node` enables, would then compile into `scp-relay` too, and
 # `scripts/check-shipped-feature-graph.sh` excludes that feature from `scp-relay` and
-# holds every cargo line of this file to one package.
+# holds every cargo line of this file that compiles code to exactly one package.
+#
+# Why one stage builds one binary after the other, measured on a 4-core CI runner on
+# 2026-11-02 with no cook layer cached: this order took 211 s of cook and 399 s of
+# build. Two builder stages that cooked and built at the same time took 815 s, and one
+# cook of scp-node's dependencies followed by both builds at the same time took 674 s,
+# because rustc spreads each crate's code generation over every core. Only more cores,
+# one runner per binary, would cut the time.
 RUN cargo chef cook --release --offline --recipe-path recipe.json -p scp-relay
 RUN cargo chef cook --release --offline --recipe-path recipe.json -p scp-node
 COPY . .
