@@ -443,28 +443,32 @@
       "files": [
         "crates/scp-protocol/src/context/submission.rs",
         "crates/scp-protocol/src/context/mod.rs",
-        "crates/scp-mls/src/governance_leaf_block.rs",
-        "crates/scp-mls/src/group.rs",
-        "crates/scp-mls/src/ratchet.rs"
+        "crates/scp-protocol/src/context/submission/mls_header.rs",
+        "crates/scp-protocol/src/context/submission/side.rs",
+        "crates/scp-protocol/src/context/submission/subscriber.rs",
+        "crates/scp-mls/tests/submission_header.rs",
+        "fuzz/fuzz_targets/fuzz_context_submission.rs",
+        "fuzz/Cargo.toml",
+        "fuzz/README.md",
+        "fuzz/dicts/fuzz_context_submission.dict",
+        ".github/workflows/fuzz.yml",
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py"
       ],
-      "description": "`05-contexts.md` §5.16.5 \"Submission\": every submission's `authenticated_data` begins with the 99-byte header `ad` under `\"SCP-SUBMIT-AD-V1:\"`, so a running context reads `kind` and `class` before it decrypts. Kinds 0x01 to 0x05, 0x10 and 0x11 each pair with one content type. A Commit's `side` is `welcome ‖ reseat_request ‖ rejoin_proofs`. A member Commit's `authenticated_data` is `ad` followed by its governance leaf block (32,904 bytes); a context-leaf Commit carries the block alone (32,805 bytes). A broadcast subscriber submits in its own envelope. SCP-328 builds the block and places it alone in a context-leaf Commit; this story is the header codec, and it gives the member Commit builders the `ad` parameter and the `ad ‖ block` placement, which SCP-328 does not build because no committer has a submission header before this story. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.5 \"Submission\": the `mls` of a kind 0x01, 0x02 or 0x03 submission is an MLSMessage whose `authenticated_data` begins with the 99-byte header `ad` under `\"SCP-SUBMIT-AD-V1:\"`, so a running context reads `kind` and `class` before it decrypts. Kinds 0x01 and 0x10 carry an MLSMessage whose `content_type` is `commit`, and kinds 0x02 and 0x03 one whose `content_type` is `application`. A kind-0x04 submission carries no `mls`, a kind-0x11 item is a context record, and a subscriber submission is kind 0x02 and carries a subscriber envelope in place of `mls`. A kind-0x02 or 0x03 submission's `authenticated_data` is `ad` alone (99 bytes). A Commit's `side` is `welcome ‖ reseat_request ‖ rejoin_proofs`. A member Commit's `authenticated_data` is `ad` followed by its governance leaf block (32,904 bytes); a context-leaf Commit carries the block alone (32,805 bytes). A broadcast subscriber submits in its own envelope. SCP-328 places the block in the Commit; this story is the header codec. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "`ad` is 99 bytes under `\"SCP-SUBMIT-AD-V1:\"`, and a vector fixes it.",
-        "Kinds 0x01, 0x02, 0x03, 0x04, 0x05, 0x10 and 0x11 decode, every other kind is rejected, and each kind pairs with its content type.",
-        "`side` = `welcome ‖ reseat_request ‖ rejoin_proofs`, its bound holds, and any other form is refused with reason 11.",
-        "A member Commit's `authenticated_data` is `ad ‖ block` (32,904 bytes) and a context-leaf Commit's is the block alone (32,805 bytes), and a reader rejects any other length.",
+        "Kinds 0x01 to 0x05, 0x10 and 0x11 decode and every other kind byte is rejected. Kinds 0x01 and 0x10 carry an MLSMessage whose `content_type` is `commit`, and kinds 0x02 and 0x03 one whose `content_type` is `application`. A kind-0x04 submission carries no `mls`. A subscriber submission is kind 0x02 and carries a subscriber envelope in place of `mls`. Any other pairing is refused with reason 11, one test per kind.",
+        "A Commit's `side` is `BE32(len(welcome)) ‖ welcome ‖ BE32(len(reseat_request)) ‖ reseat_request ‖ BE32(len(rejoin_proofs)) ‖ rejoin_proofs` with no byte after it; a non-empty `reseat_request` decodes under §5.12.3.4; `rejoin_proofs` is `BE32(n) ‖ n × (BE32(len(proof)) ‖ proof)` with each proof `BE64(leaf_index) ‖ BE64(tree_size) ‖ BE8(m) ‖ m × 32 bytes`; the reader checks every length against the bytes present before it reads; any other form is refused with reason 11, one test per rule.",
+        "A member Commit's `authenticated_data` is `ad ‖ block` (32,904 bytes), a context-leaf Commit's is the block alone (32,805 bytes), and a kind-0x02 or 0x03 message's is `ad` alone (99 bytes), and a reader rejects any other length.",
         "The kind-0x04 header comparison and the `side_hash` comparison reject a mismatch.",
-        "The subscriber envelope (`\"SCP-SUBSCRIBER-SUBMIT-V1:\"`) round-trips.",
-        "Decoding fails closed with a typed error when `len(authenticated_data)` is other than 99 + 21 + `ciphertext_len` (32,904 bytes, the 99-byte submission header `ad` followed by the block) for every Commit whose committer is not the context leaf, with the block read as the last 32,805 bytes, one test (moved from SCP-328 criterion 4).",
-        "The member Commit builders (`add_member`, `remove_member`, `reset_member`, `propose_update`, `propose_update_with_wrapping_key`, `seal_commit_block`) take the submission header `ad` and emit `ad ‖ block` as `authenticated_data`, and the context-leaf builder emits the block alone (`05-contexts.md` §5.16.5 \"Submission\", `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Canonical encoding\"), one test per builder (moved from SCP-328)."
+        "The subscriber envelope (`\"SCP-SUBSCRIBER-SUBMIT-V1:\"`) round-trips."
       ],
       "actionItems": [
         "Add the submission header codec, kinds, `side` and subscriber envelope.",
-        "Give the member Commit builders the `ad` parameter and emit `ad ‖ block`; emit the block alone from the context-leaf builder; decode both placements.",
         "Add the vectors and tests the criteria name."
       ],
       "blockedBy": [
-        "RCTX-004",
         "SCP-328"
       ],
       "sources": [
@@ -522,6 +526,7 @@
       "severity": "critical",
       "status": "pending",
       "files": [
+        "crates/scp-protocol/src/context/refusal_reason.rs",
         "crates/scp-protocol/src/context/mod.rs"
       ],
       "description": "`05-contexts.md` §5.16.5 \"Receipt and refusal\" and \"Address record\": a running context answers each submission with a receipt (`\"SCP-CONTEXT-RECEIPT-V2:\"`) or a refusal (`\"SCP-CONTEXT-REFUSAL-V2:\"`) carrying a reason code, and publishes address records (`\"SCP-CONTEXT-ADDRESS-V3:\"`) that name its `NodeAddress` with an optional `bridge`. A reader selects among address records as §5.16.5 states, and rejects one without a valid host-assignment signature chain. Module and file locations named here are indicators.",
@@ -1051,7 +1056,9 @@
         "A second Commit for an appended epoch is refused (`second_commit_in_epoch_refused`).",
         "A member Commit that removes the context leaf or changes context-owned `0xFF02` fields is refused.",
         "The running context persists each entry before signing, and signs no position at or below a member head it read without matching entries.",
-        "On `Resume` and `Import` it rebuilds from members' verified chain copies before signing, and `pipeline_wiring.rs` asserts the actor's ordering step."
+        "On `Resume` and `Import` it rebuilds from members' verified chain copies before signing, and `pipeline_wiring.rs` asserts the actor's ordering step.",
+        "A Commit whose `welcome` is empty while it adds a leaf, or non-empty while it adds none, is refused with reason 11, one test each (`commit_adding_leaf_with_empty_welcome_refused_malformed`, `commit_adding_no_leaf_with_welcome_refused_malformed`).",
+        "A class-2 Commit into a successor that is not a re-seat carries one `rejoin_proofs` entry per Add in Add order, each an RFC 6962 inclusion proof of that Add's joiner's identifier under the successor's `predecessor_root`, and every other Commit carries empty `rejoin_proofs`; a Commit that breaks either rule is refused with reason 11, one test per rule (`rejoin_proof_failing_predecessor_root_refused_malformed`)."
       ],
       "actionItems": [
         "Add the actor's ordering step: class order over queued submissions, one Commit per epoch, the refusals.",
@@ -1070,6 +1077,10 @@
         {
           "file": ".docs/specs/07-trust-validation-and-capabilities.md",
           "section": "##### Commit order"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
         }
       ],
       "details": {}
