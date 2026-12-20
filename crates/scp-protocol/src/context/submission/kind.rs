@@ -10,14 +10,37 @@
 use super::{MlsContentType, SubmissionError};
 
 /// Defines a kind enum from one row per kind: its variant, the class type a
-/// Commit kind carries, its byte and its pairing. The bytes form a
-/// `code_enum!` tag, so two rows with one byte do not compile (E0081), and
-/// the enum's variants come from the same rows, so no variant lacks a row.
+/// Commit kind carries, its byte and, for a table that reads one, its
+/// pairing. The bytes form a `code_enum!` tag, so two rows with one byte do
+/// not compile (E0081), and the enum's variants come from the same rows, so
+/// no variant lacks a row.
 macro_rules! kind_enum {
     (
         $(#[$meta:meta])*
         pub enum $name:ident(tag $tag:ident, pairing $pairing:ty) {
             $( $(#[$variant_meta:meta])* $variant:ident $(($class:ty))? = $code:literal => $row:expr, )+
+        }
+    ) => {
+        kind_enum! {
+            $(#[$meta])*
+            pub enum $name(tag $tag) {
+                $( $(#[$variant_meta])* $variant $(($class))? = $code, )+
+            }
+        }
+
+        impl $name {
+            /// What an item of this kind carries.
+            pub(super) const fn pairing(self) -> $pairing {
+                match self.tag() {
+                    $( $tag::$variant => $row, )+
+                }
+            }
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident(tag $tag:ident) {
+            $( $(#[$variant_meta:meta])* $variant:ident $(($class:ty))? = $code:literal, )+
         }
     ) => {
         crate::code_enum! {
@@ -44,13 +67,6 @@ macro_rules! kind_enum {
             #[must_use]
             pub const fn byte(self) -> u8 {
                 self.tag().code()
-            }
-
-            /// What an item of this kind carries.
-            pub(super) const fn pairing(self) -> $pairing {
-                match self.tag() {
-                    $( $tag::$variant => $row, )+
-                }
             }
 
             /// The kind whose row gives `kind`, read with its `class` byte:
@@ -123,19 +139,6 @@ impl SubmissionPairing {
     }
 }
 
-/// What a context leaf's item of one kind carries (§5.16.5 "Submission").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ItemPairing {
-    /// An `MLSMessage` of `content_type` whose `authenticated_data` is the
-    /// governance leaf block alone, and whose `side` is a Commit side.
-    ContextLeafCommit {
-        /// The content type the `MLSMessage` carries.
-        content_type: MlsContentType,
-    },
-    /// A context record; no `MLSMessage`.
-    Record,
-}
-
 kind_enum! {
     /// The kind of a submission a member client sends (§5.16.5
     /// "Submission"). A Commit carries its class; every other kind's class
@@ -159,13 +162,19 @@ kind_enum! {
 
 kind_enum! {
     /// The kind of an item a context leaf authors (§5.16.5 "Submission").
-    pub enum ItemKind(tag ItemKindTag, pairing ItemPairing) {
-        /// 0x10: a context Commit.
-        ContextCommit = 0x10
-            => ItemPairing::ContextLeafCommit { content_type: MlsContentType::Commit },
-        /// 0x11: a context record.
-        ContextRecord = 0x11 => ItemPairing::Record,
+    pub enum ItemKind(tag ItemKindTag) {
+        /// 0x10: a context Commit, an `MLSMessage` of `content_type`
+        /// `commit` whose `authenticated_data` is the governance leaf block
+        /// alone and whose `side` is a Commit side.
+        ContextCommit = 0x10,
+        /// 0x11: a context record; no `MLSMessage`.
+        ContextRecord = 0x11,
     }
+}
+
+impl ItemKind {
+    /// The content type of a context Commit's `MLSMessage`.
+    pub(super) const CONTEXT_COMMIT_CONTENT: MlsContentType = MlsContentType::Commit;
 }
 
 impl SubmissionKind {
