@@ -3207,6 +3207,17 @@ pub fn external_ip_from_relay_url(relay_url: &str) -> Option<std::net::IpAddr> {
 mod tests {
     use super::*;
 
+    /// An absolute directory on the platform running the test. `Path::is_absolute`
+    /// needs a drive prefix on Windows, where `/home/op` is relative.
+    #[cfg(windows)]
+    const ABSOLUTE_ROOT: &str = r"C:\scp-test";
+    #[cfg(not(windows))]
+    const ABSOLUTE_ROOT: &str = "/scp-test";
+
+    fn absolute(name: &str) -> PathBuf {
+        Path::new(ABSOLUTE_ROOT).join(name)
+    }
+
     /// An unset, empty or relative `HOME` that the lookup reaches is refused
     /// with a variant naming it; `PathBuf::from("").join(".local")` is the
     /// relative `.local`, which lands under the working directory.
@@ -3228,8 +3239,12 @@ mod tests {
             })
         );
         assert_eq!(
-            default_storage_path(None, Some(OsStr::new("/home/op"))),
-            Ok(PathBuf::from("/home/op/.local/share/scp/node"))
+            default_storage_path(None, Some(absolute("op").as_os_str())),
+            Ok(absolute("op")
+                .join(".local")
+                .join("share")
+                .join("scp")
+                .join("node"))
         );
     }
 
@@ -3239,7 +3254,8 @@ mod tests {
     #[test]
     fn default_storage_path_refuses_an_empty_or_relative_xdg_data_home() {
         use std::ffi::OsStr;
-        let home = Some(OsStr::new("/home/op"));
+        let home_dir = absolute("op");
+        let home = Some(home_dir.as_os_str());
         assert_eq!(
             default_storage_path(Some(OsStr::new("")), home),
             Err(StorageLocationError::XdgDataHomeEmpty)
@@ -3251,8 +3267,8 @@ mod tests {
             })
         );
         assert_eq!(
-            default_storage_path(Some(OsStr::new("/data")), None),
-            Ok(PathBuf::from("/data/scp/node"))
+            default_storage_path(Some(absolute("data").as_os_str()), None),
+            Ok(absolute("data").join("scp").join("node"))
         );
     }
 
@@ -3260,7 +3276,7 @@ mod tests {
     /// explicit path is kept as given (the deployment guide passes `./data`).
     #[test]
     fn resolve_storage_path_prefers_an_explicit_path() {
-        for explicit in [PathBuf::from("/srv/scp"), PathBuf::from("./data")] {
+        for explicit in [absolute("srv"), PathBuf::from("./data")] {
             assert_eq!(
                 resolve_storage_path(Some(&explicit)).expect("explicit path"),
                 explicit
