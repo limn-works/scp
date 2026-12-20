@@ -14625,7 +14625,7 @@
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-kel/src/lib.rs",
         "crates/scp-kel/src/event.rs",
