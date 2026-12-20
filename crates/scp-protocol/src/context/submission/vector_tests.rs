@@ -117,24 +117,25 @@ fn member() -> Identifier {
 
 #[test]
 fn submit_ad_matches_vector_115() -> TestResult {
-    let message_ad = SubmitAd {
+    let message_ad = SubmitAd::new(SubmitAdFields {
         kind: AdKind::try_from(SubmissionKind::ApplicationMessage)?,
         head_position: 2,
         head_entry_digest: array(HEAD_ENTRY_DIGEST)?,
         sender_seq: 0,
-        side_hash: Sha256::digest(b"").into(),
-    };
+        side: b"",
+    });
     assert_eq!(message_ad.encode().to_vec(), bytes(MESSAGE_AD)?);
-    assert_eq!(SubmitAd::decode(&bytes(MESSAGE_AD)?)?, message_ad);
-    let commit_ad = SubmitAd {
+    assert_eq!(SubmitAd::decode(&array(MESSAGE_AD)?)?, message_ad);
+    let commit_ad = SubmitAd::new(SubmitAdFields {
         kind: AdKind::try_from(SubmissionKind::Commit(CommitClass::Arrival))?,
         head_position: 2,
         head_entry_digest: array(HEAD_ENTRY_DIGEST)?,
         sender_seq: 1,
-        side_hash: array(COMMIT_SIDE_HASH)?,
-    };
+        side: &bytes(COMMIT_SIDE)?,
+    });
+    assert_eq!(commit_ad.side_hash(), &array::<32>(COMMIT_SIDE_HASH)?);
     assert_eq!(commit_ad.encode().to_vec(), bytes(COMMIT_AD)?);
-    assert_eq!(SubmitAd::decode(&bytes(COMMIT_AD)?)?, commit_ad);
+    assert_eq!(SubmitAd::decode(&array(COMMIT_AD)?)?, commit_ad);
     Ok(())
 }
 

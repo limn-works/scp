@@ -5,6 +5,7 @@
 
 use proptest::prelude::*;
 use scp_did::Identifier;
+use sha2::{Digest, Sha256};
 
 use super::*;
 
@@ -30,7 +31,7 @@ fn wire(kind: u8, class: u8, leaf_index: u32, sender_seq: u64, side: &[u8], mls:
 /// `"SCP-SUBMIT-AD-V1:" ‖ BE8(kind) ‖ BE8(class) ‖ BE64(head_position)
 /// ‖ head_entry_digest ‖ BE64(sender_seq) ‖ side_hash`, written out from
 /// §5.16.5.
-fn ad_wire(kind: u8, class: u8, head_position: u64, sender_seq: u64) -> Vec<u8> {
+fn ad_wire(kind: u8, class: u8, head_position: u64, sender_seq: u64) -> [u8; SUBMIT_AD_LEN] {
     let mut out = b"SCP-SUBMIT-AD-V1:".to_vec();
     out.push(kind);
     out.push(class);
@@ -38,7 +39,7 @@ fn ad_wire(kind: u8, class: u8, head_position: u64, sender_seq: u64) -> Vec<u8> 
     out.extend_from_slice(&[0xd1; 32]);
     out.extend_from_slice(&sender_seq.to_be_bytes());
     out.extend_from_slice(&[0x5e; 32]);
-    out
+    out.try_into().unwrap_or([0; SUBMIT_AD_LEN])
 }
 
 /// The kind and class a (kind, class) byte pair decodes to under §5.16.5,
@@ -209,41 +210,54 @@ fn submission_version_other_than_1_rejected() {
 #[test]
 fn ad_decodes_its_fields_and_encodes_back() -> Result<(), SubmissionError> {
     let bytes = ad_wire(0x01, 2, 0x0a0b_0c0d, 0x1122_3344);
-    assert_eq!(bytes.len(), 99);
     let ad = SubmitAd::decode(&bytes)?;
     assert_eq!(
-        ad,
-        SubmitAd {
-            kind: AdKind::try_from(SubmissionKind::Commit(CommitClass::Rejoin))?,
-            head_position: 0x0a0b_0c0d,
-            head_entry_digest: [0xd1; 32],
-            sender_seq: 0x1122_3344,
-            side_hash: [0x5e; 32],
-        }
+        ad.kind().kind(),
+        SubmissionKind::Commit(CommitClass::Rejoin)
     );
-    assert_eq!(ad.encode().as_slice(), bytes.as_slice());
+    assert_eq!(ad.head_position(), 0x0a0b_0c0d);
+    assert_eq!(ad.head_entry_digest(), &[0xd1; 32]);
+    assert_eq!(ad.sender_seq(), 0x1122_3344);
+    assert_eq!(ad.side_hash(), &[0x5e; 32]);
+    assert_eq!(ad.encode(), bytes);
     Ok(())
 }
 
-/// `ad` one byte short or one byte long is rejected with its length.
-#[test]
-fn ad_of_98_or_100_bytes_rejected() {
-    let bytes = ad_wire(0x02, 0, 1, 1);
-    assert_eq!(
-        SubmitAd::decode(&bytes[..98]),
-        Err(SubmissionError::AdLength(98))
-    );
-    let mut long = bytes;
-    long.push(0);
-    assert_eq!(SubmitAd::decode(&long), Err(SubmissionError::AdLength(100)));
-}
-
-/// `ad` under another separator is rejected.
+/// `ad` under another separator is rejected, whichever of the separator's
+/// 17 bytes differs.
 #[test]
 fn ad_with_other_tag_rejected() {
-    let mut bytes = ad_wire(0x02, 0, 1, 1);
-    bytes[15] = b'2';
-    assert_eq!(SubmitAd::decode(&bytes), Err(SubmissionError::AdTag));
+    for at in 0..SUBMIT_AD_TAG.len() {
+        let mut bytes = ad_wire(0x02, 0, 1, 1);
+        bytes[at] ^= 0x01;
+        assert_eq!(
+            SubmitAd::decode(&bytes),
+            Err(SubmissionError::AdTag),
+            "byte {at}"
+        );
+    }
+}
+
+/// `SubmitAd::new` computes `side_hash` from the `side` it is given, so an
+/// `ad` built over a `side` equals the `ad` written out over that `side`.
+#[test]
+fn ad_built_by_new_hashes_its_side() -> Result<(), SubmissionError> {
+    let side = b"the side";
+    let ad = SubmitAd::new(SubmitAdFields {
+        kind: AdKind::try_from(SubmissionKind::Governance)?,
+        head_position: 4,
+        head_entry_digest: [0x0f; 32],
+        sender_seq: 8,
+        side,
+    });
+    let mut wire = SUBMIT_AD_TAG.to_vec();
+    wire.extend_from_slice(&[0x03, 0]);
+    wire.extend_from_slice(&4u64.to_be_bytes());
+    wire.extend_from_slice(&[0x0f; 32]);
+    wire.extend_from_slice(&8u64.to_be_bytes());
+    wire.extend_from_slice(&Sha256::digest(side));
+    assert_eq!(ad.encode().as_slice(), wire.as_slice());
+    Ok(())
 }
 
 /// `ad` naming kind 0x04 or 0x05, which carry no `ad`, or an item kind, is
@@ -339,24 +353,31 @@ pub(super) fn patterned(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Each form accepts exactly its one length (§5.16.5: 32,904, 32,805 and 99
-/// bytes) and refuses one byte fewer and one byte more, naming the form and
-/// the length it got.
+/// Each form's reader accepts exactly its one length (§5.16.5: 32,904,
+/// 32,805 and 99 bytes) and refuses every other form's length and one byte
+/// fewer or more, naming the form and the length it got.
 #[test]
-fn every_aad_form_accepts_only_its_length() {
+fn each_aad_reader_accepts_only_its_length() {
+    let lengths = [32_904, 32_805, 99];
     for (form, len) in [
         (AadForm::MemberCommit, 32_904),
         (AadForm::ContextLeafCommit, 32_805),
-        (AadForm::MemberApplication, 99),
+        (AadForm::Message, 99),
     ] {
         assert_eq!(form.aad_len(), len, "{form:?}");
-        assert!(
-            split_authenticated_data(form, &patterned(len)).is_ok(),
-            "{form:?}"
-        );
-        for wrong in [len - 1, len + 1] {
+        let read = |aad: &[u8]| match form {
+            AadForm::MemberCommit => MemberCommitAad::read(aad).map(|_| ()),
+            AadForm::ContextLeafCommit => ContextLeafCommitAad::read(aad).map(|_| ()),
+            AadForm::Message => MessageAad::read(aad).map(|_| ()),
+        };
+        assert_eq!(read(&patterned(len)), Ok(()), "{form:?}");
+        for wrong in lengths
+            .into_iter()
+            .filter(|other| *other != len)
+            .chain([0, len - 1, len + 1])
+        {
             assert_eq!(
-                split_authenticated_data(form, &patterned(wrong)),
+                read(&patterned(wrong)),
                 Err(SubmissionError::AadLength { form, len: wrong }),
                 "{form:?} at {wrong}"
             );
@@ -366,25 +387,20 @@ fn every_aad_form_accepts_only_its_length() {
 
 /// A member Commit's `ad` is the first 99 bytes and its block the last
 /// 32,805 (`07-trust-validation-and-capabilities.md` §7.3.1.1 "Wire
-/// placement"); the other forms return their whole input as their one
-/// part.
+/// placement"); the other readers return their whole input.
 #[test]
 fn member_commit_block_is_last_32805_bytes() -> Result<(), SubmissionError> {
     let aad = patterned(32_904);
-    let parts = split_authenticated_data(AadForm::MemberCommit, &aad)?;
-    assert_eq!(parts.ad().map(<[u8; 99]>::as_slice), Some(&aad[..99]));
-    assert_eq!(parts.block().map(<[u8; 32805]>::as_slice), Some(&aad[99..]));
+    let read = MemberCommitAad::read(&aad)?;
+    assert_eq!(read.ad.as_slice(), &aad[..99]);
+    assert_eq!(read.block.as_slice(), &aad[99..]);
     let block = patterned(32_805);
-    let parts = split_authenticated_data(AadForm::ContextLeafCommit, &block)?;
-    assert_eq!(parts.ad(), None);
     assert_eq!(
-        parts.block().map(<[u8; 32805]>::as_slice),
-        Some(block.as_slice())
+        ContextLeafCommitAad::read(&block)?.block.as_slice(),
+        block.as_slice()
     );
     let ad = patterned(99);
-    let parts = split_authenticated_data(AadForm::MemberApplication, &ad)?;
-    assert_eq!(parts.ad().map(<[u8; 99]>::as_slice), Some(ad.as_slice()));
-    assert_eq!(parts.block(), None);
+    assert_eq!(MessageAad::read(&ad)?.ad.as_slice(), ad.as_slice());
     Ok(())
 }
 
