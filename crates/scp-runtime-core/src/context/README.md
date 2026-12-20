@@ -100,6 +100,19 @@ MLS commit-broadcast retry queue (§9 fail-closed, see
 `src/crypto/mls/README.md`) lives in `governance_helpers.rs` +
 `state.rs`.
 
+### `host/` — a node's context host
+
+The runtime of a node's context host (`05-contexts.md` §5.16.1 and §5.16.2
+"Start"). `ContextHostSupervisor` registers one `RunningContextActor` per
+running context, keyed by `genesis_hash`; the actor owns its open sealed store
+(`store.rs`) by move and dispatches `Start` and `Stop` to
+`RunningContextDomain`, which `scp-runtime-lifecycle`'s
+`RunningContextHandler` implements. It holds no `Supervisor`, `ActorDeps`,
+`KeyResolver`, transport, `KeyPackage` store or `OwnedIdentityDid`, so no
+member operation reaches it. A crashed running-context actor is reported as
+`HostEvent::ActorExited` and not respawned; `drain` stops every running
+context at node shutdown.
+
 ### Supporting modules
 
 - `config.rs` — `ContextConfig` / `ContextCreation`, the flat options object
