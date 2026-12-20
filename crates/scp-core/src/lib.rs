@@ -225,9 +225,6 @@ pub mod context {
     pub use scp_runtime_core::context::export_import;
     pub use scp_runtime_core::context::providers;
     pub use scp_runtime_core::context::ttl;
-    pub use scp_runtime_core::context::ttl::{
-        ExtensionConsentMode, TtlExtensionProposal, consent_mode_for_member_count,
-    };
     pub use scp_runtime_types::context::invitation_helpers;
     pub use scp_runtime_types::context::policy;
     // Key runtime types re-exported at this level.

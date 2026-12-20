@@ -1897,7 +1897,6 @@ impl PerContextState {
             access,
             ttl: TtlState {
                 timer: crate::context::ttl::TtlTimer::with_clock(Arc::clone(&deps.clock)),
-                extension: None,
             },
             routing,
             relay_urls,
