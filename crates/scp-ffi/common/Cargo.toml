@@ -179,6 +179,9 @@ scp-relay-client = { path = "../../scp-relay-client" }
 scp-testing = { path = "../../scp-testing" }
 # Unique, self-removing directories for the custody-file tests.
 tempfile = "3"
+# The `bridge_instance` tests open SQLCipher storage under a connection fence
+# whether or not `server`, which carries the optional edge, is on.
+scp-sqlite-pools = { path = "../../scp-sqlite-pools" }
 
 [lints]
 workspace = true
