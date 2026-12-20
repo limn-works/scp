@@ -26,6 +26,7 @@ pub mod pseudonym;
 pub mod refusal_reason;
 pub mod roles;
 pub mod state_machine;
+pub mod submission;
 pub mod templates;
 // Running-context codecs (05-contexts.md §5.16.7).
 pub mod evidence;
@@ -81,6 +82,10 @@ pub use roles::{
     validate_role_definition,
 };
 pub use state_machine::transition;
+pub use submission::{
+    ItemKind, SUBMISSION_VERSION, SUBMIT_AD_LEN, SUBMIT_AD_TAG, Submission, SubmissionError,
+    SubmissionField, SubmissionKind, SubmitAd,
+};
 pub use templates::{TemplateError, template_params, validate_against_template};
 
 /// Hashes an arbitrary label to a deterministic 32-byte array using SHA-256.
