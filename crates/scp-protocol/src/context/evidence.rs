@@ -605,11 +605,11 @@ mod tests {
     fn entry_digest_matches_vector_109() -> TestResult {
         assert_eq!(
             hex::encode(entry_digest(&chain_entry("equivocation item b", 2)?)?),
-            "0eb22aeae2b7f2cfbef87a704950ca3009ff315c5051b1c404d373b2ba7c5bde"
+            "8650df20f16e1422c289c52f67e4605cd97d75fc12d90dd338c6d4c870362f27"
         );
         assert_eq!(
             hex::encode(entry_digest(&chain_entry("equivocation item a", 2)?)?),
-            "7f0df16f39f50e2a02b2fb77790131a6d56fc0fe50575a177373ab882080cfa4"
+            "b5bc81f1a4f0b44ca1e58171e9f5b6a564baa655742066f0516a9b476a82fd9e"
         );
         Ok(())
     }
