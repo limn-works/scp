@@ -1,5 +1,5 @@
-//! A connection from `open` or `open_in_memory` serves nothing from `SQLite`'s
-//! lookaside pool, even after the key statement and an insert with bound
+//! A connection from `open`, at a file location or in memory, serves nothing
+//! from `SQLite`'s lookaside pool, even after the key statement and an insert with bound
 //! values, the statements whose text and values a lookaside slot would keep
 //! (spec §17.6, `SQLCipher` configuration).
 

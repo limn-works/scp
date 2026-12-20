@@ -128,6 +128,6 @@ pub fn assert_refused_before_open(
             control,
             Err(scp_sqlite_pools::PoolsError::PageCacheBufferUsed { high_water: h }) if h >= high_water
         ),
-        "scp_sqlite_pools::open_in_memory must refuse the same buffer, got {control:?}"
+        "scp_sqlite_pools::open at Location::Memory must refuse the same buffer, got {control:?}"
     );
 }

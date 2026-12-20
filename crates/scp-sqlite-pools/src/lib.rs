@@ -13,8 +13,8 @@
 //!   or cache shrink dropped (`pcache1InitBulk` and `pcache1FreePage` in
 //!   `sqlite3.c`).
 //!
-//! [`open`] and [`open_in_memory`] turn both off before the connection's
-//! first statement:
+//! [`open`] turns both off before the connection's first statement, for a
+//! file and for an in-memory database:
 //!
 //! - **Page-cache bulk block.** When `SQLite` starts, `pcache1Init` copies the
 //!   page count of its global page-cache configuration into `nInitPage`, and
