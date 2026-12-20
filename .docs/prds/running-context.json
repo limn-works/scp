@@ -1393,7 +1393,7 @@
       ],
       "description": "`05-contexts.md` §5.16.7 \"What it keeps\" and ADR-071 decision 7: a member's SDK reaches its context through a member client that keeps its own leaf's MLS group state, a verified copy of its context's chain from its join onward, the operator set, its sender keys, its join-time key and its unfinalized submissions, and nothing of other members' state. `MemberClient::new` takes a flat config (ADR-052) whose ports are required fields. `scp-client` depends on no `scp-runtime*` crate and no `scp-node`. This is the root of every member path (AGENTS.md checklist item 1). Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "`MemberClient::new(MemberClientConfig { … })` takes `MemberSigner`, `MemberStore`, `ContextLink`, `KeyStateSource` and `Clock` as required fields (ADR-052 flat config).",
+        "`MemberClient::new(MemberClientConfig { … })` takes `MemberSigner`, `MemberStore`, `ContextLink`, `SigningAnchorSource` and `Clock` as required fields (ADR-052 flat config); `SigningAnchorSource` returns the identifier, the `key_state_head` and the signing key that `09-security-model.md` §9.7.4.2 R10's signing-anchor sentence names.",
         "The member client keeps its own leaf state, its verified chain copy, the operator set, its sender keys, its join-time key and its unfinalized submissions, and nothing of other members' state.",
         "`scp-client` depends on no `scp-runtime*` crate and no `scp-node`, asserted by a `cargo tree` test.",
         "No constructor builds a port from a test-only type outside `testing`."
