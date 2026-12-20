@@ -33,6 +33,16 @@ fn key_of(byte: u8) -> StorageKey {
     StorageKey::from_bytes(Zeroizing::new([byte; 32]))
 }
 
+/// Whether the store file in `dir` holds no wrap: an open of it refuses
+/// with `NoStorageKeyWrap`. A create whose wrap failed leaves the file so.
+fn holds_no_wrap(dir: &tempfile::TempDir) -> Result<bool, Box<dyn std::error::Error>> {
+    let fence = ConnectionFence::new()?;
+    Ok(matches!(
+        SealedStore::open_file(&fence, &dir.path().join("context.db")),
+        Err(ContextStoreError::NoStorageKeyWrap)
+    ))
+}
+
 /// A config for a store file in `dir`, under a fence of its own.
 fn config_in(dir: &tempfile::TempDir) -> Result<ContextStoreConfig, scp_sqlite_pools::PoolsError> {
     Ok(ContextStoreConfig {
@@ -46,9 +56,10 @@ impl ContextSealedStorage {
     /// The current storage key's bytes, so a test compares keys across
     /// stores and rotations.
     fn storage_key_bytes_for_test(&self) -> Option<[u8; 32]> {
-        self.body
-            .as_deref()
-            .map(super::sealed::SealedStore::storage_key_bytes_for_test)
+        match &self.body {
+            Body::Open(body) => Some(body.storage_key_bytes_for_test()),
+            Body::Closed | Body::Lost => None,
+        }
     }
 }
 
@@ -136,7 +147,7 @@ async fn wrap_is_opened_before_it_is_returned() -> TestResult {
         ),
         "{result:?}"
     );
-    assert!(!dir.path().join("context.db").exists());
+    assert!(holds_no_wrap(&dir)?, "the refused wrap was kept");
     // Positive control: the same call with a correct DH creates the store.
     create_context_store(&host, config_in(&dir)?).await?;
     Ok(())
@@ -161,7 +172,8 @@ async fn open_refuses_handle_custody_does_not_hold() -> TestResult {
 }
 
 /// A custody that never answers is one typed timeout on create, open and
-/// rotate, and none of them changes the store file.
+/// rotate: the create leaves no wrap, and the rotation and open change no
+/// stored value.
 #[tokio::test(start_paused = true)]
 async fn custody_timeout_is_one_typed_error() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -176,7 +188,7 @@ async fn custody_timeout_is_one_typed_error() -> TestResult {
         created.as_ref().is_err_and(is_custody_timeout),
         "{created:?}"
     );
-    assert!(!dir.path().join("context.db").exists());
+    assert!(holds_no_wrap(&dir)?, "the timed-out create kept a wrap");
 
     custody.set_dh_hang(false);
     let mut store = create_context_store(&host, config_in(&dir)?).await?;
@@ -338,7 +350,7 @@ async fn dropped_operation_leaves_store_usable() -> TestResult {
     }));
     assert!(futures::poll!(put.as_mut()).is_pending());
     drop(put);
-    assert!(store.in_flight.is_some() && store.body.is_none());
+    assert!(store.in_flight.is_some() && matches!(store.body, Body::Lost));
 
     // A get dropped while it waits for that task keeps the task too.
     let mut waiting = Box::pin(store.get(ObjectKind::Chain, "entry/0"));
@@ -558,5 +570,163 @@ async fn closed_store_refuses_every_operation() -> TestResult {
         Some(b"zero".to_vec())
     );
     drop(store);
+    Ok(())
+}
+
+/// A successful close drops the body, so the handle holds no key: the
+/// handle is `Closed`, a second close returns `Ok` and leaves it `Closed`,
+/// and an operation returns `StoreClosed`.
+#[tokio::test]
+async fn close_drops_the_body() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let mut store = create_context_store(&host, config_in(&dir)?).await?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
+    // Positive control: an open store holds its body.
+    assert!(matches!(store.body, Body::Open(_)));
+
+    store.close().await?;
+    assert!(
+        matches!(store.body, Body::Closed),
+        "the close kept the body"
+    );
+    assert!(store.storage_key_bytes_for_test().is_none());
+    store.close().await?;
+    assert!(matches!(store.body, Body::Closed));
+    assert!(is_closed(&store.get(ObjectKind::Chain, "entry/0").await));
+    Ok(())
+}
+
+/// A close whose future is dropped after one poll still drops the body when
+/// its blocking task succeeds: once the handle takes the task's state back,
+/// it is `Closed`, not open with its keys.
+#[tokio::test]
+async fn dropped_close_drops_the_body() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let mut store = create_context_store(&host, config_in(&dir)?).await?;
+
+    let mut close = Box::pin(store.close());
+    let first = futures::poll!(close.as_mut());
+    drop(close);
+    if let std::task::Poll::Ready(result) = first {
+        result?;
+    }
+    store.take_back().await?;
+    assert!(
+        matches!(store.body, Body::Closed),
+        "the dropped close kept the body"
+    );
+    assert!(is_closed(&store.get(ObjectKind::Chain, "entry/0").await));
+    Ok(())
+}
+
+/// A close that fails keeps the body: the handle stays `Open`, reads the
+/// value it held, and a later close succeeds.
+#[tokio::test]
+async fn failed_close_keeps_the_store() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let mut store = create_context_store(&host, config_in(&dir)?).await?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
+
+    let failed = store
+        .close_with(|_| {
+            Err(ContextStoreError::WalNotTruncated {
+                busy: 1,
+                log: 2,
+                checkpointed: 0,
+            })
+        })
+        .await;
+    assert!(
+        matches!(failed, Err(ContextStoreError::WalNotTruncated { .. })),
+        "{failed:?}"
+    );
+    assert!(
+        matches!(store.body, Body::Open(_)),
+        "a failed close dropped the body"
+    );
+    assert_eq!(
+        store
+            .get(ObjectKind::Chain, "entry/0")
+            .await?
+            .map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
+    store.close().await?;
+    assert!(matches!(store.body, Body::Closed));
+    Ok(())
+}
+
+/// No driver calls custody for a store that will refuse: a rotation of a
+/// closed, a lost and a fenced store, and a create under a fence that has
+/// begun exit, each return `StoreClosed` with no DH agreement, so no wrap
+/// is sealed.
+#[tokio::test]
+async fn refused_drivers_call_no_custody() -> TestResult {
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+
+    // Positive control: a rotation of an open store seals a wrap.
+    let open_dir = tempfile::tempdir()?;
+    let mut open = create_context_store(&host, config_in(&open_dir)?).await?;
+    let before = custody.dh_calls();
+    rotate_context_store(&mut open, &host).await?;
+    assert!(custody.dh_calls() > before, "a rotation seals a wrap");
+
+    let closed_dir = tempfile::tempdir()?;
+    let mut closed = create_context_store(&host, config_in(&closed_dir)?).await?;
+    closed.close().await?;
+    let before = custody.dh_calls();
+    assert!(is_closed(&rotate_context_store(&mut closed, &host).await));
+    assert_eq!(custody.dh_calls(), before, "closed store");
+
+    let lost_dir = tempfile::tempdir()?;
+    let mut lost = create_context_store(&host, config_in(&lost_dir)?).await?;
+    let panicked = lost
+        .on_blocking_pool(|_| -> Result<(), ContextStoreError> {
+            std::panic::resume_unwind(Box::new("an operation's task panics"))
+        })
+        .await;
+    assert!(matches!(
+        panicked,
+        Err(ContextStoreError::BlockingTaskFailed(_))
+    ));
+    assert!(matches!(lost.body, Body::Lost));
+    let before = custody.dh_calls();
+    assert!(is_closed(&rotate_context_store(&mut lost, &host).await));
+    assert_eq!(custody.dh_calls(), before, "lost store");
+
+    let fenced_dir = tempfile::tempdir()?;
+    let config = config_in(&fenced_dir)?;
+    let mut fenced = create_context_store(&host, config.clone()).await?;
+    scp_sqlite_pools::fence_for_testing(&config.fence)?;
+    let before = custody.dh_calls();
+    assert!(is_closed(&rotate_context_store(&mut fenced, &host).await));
+    assert_eq!(custody.dh_calls(), before, "fenced store");
+
+    let created = create_context_store(
+        &host,
+        ContextStoreConfig {
+            path: fenced_dir.path().join("other.db"),
+            genesis_hash: GENESIS,
+            fence: config.fence.clone(),
+        },
+    )
+    .await;
+    assert!(is_closed(&created));
+    assert_eq!(custody.dh_calls(), before, "create under a fenced fence");
     Ok(())
 }

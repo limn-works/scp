@@ -99,7 +99,12 @@ fn fresh_store() -> Result<(Fixture, SealedStore), Box<dyn std::error::Error>> {
     let (key, key0) = random_key();
     let wrap0 = random_wrap();
     let fence = ConnectionFence::new()?;
-    let store = SealedStore::create(&fence, &path, GENESIS, key, wrap0)?;
+    let store = SealedStore::create(
+        SealedStore::create_file(&fence, &path)?,
+        GENESIS,
+        key,
+        wrap0,
+    )?;
     Ok((
         Fixture {
             _dir: dir,
@@ -682,18 +687,12 @@ fn storage_key_debug_redacts() {
     assert!(!printed.contains("ab"));
 }
 
-/// `create` refuses a file that already holds a wrap.
+/// `create_file` refuses a file that already holds a wrap.
 #[test]
 fn create_refuses_existing_store() -> TestResult {
     let (fixture, store) = fresh_store()?;
     drop(store);
-    let result = SealedStore::create(
-        &fixture.fence,
-        &fixture.path,
-        GENESIS,
-        random_key().0,
-        random_wrap(),
-    );
+    let result = SealedStore::create_file(&fixture.fence, &fixture.path);
     assert!(matches!(
         result,
         Err(ContextStoreError::StoreExists { state_key_seq: 0 })
@@ -952,13 +951,7 @@ fn second_open_of_store_file_is_refused() -> TestResult {
         Err(ContextStoreError::StoreInUse)
     ));
     assert!(matches!(
-        SealedStore::create(
-            &fixture.fence,
-            &fixture.path,
-            GENESIS,
-            random_key().0,
-            random_wrap()
-        ),
+        SealedStore::create_file(&fixture.fence, &fixture.path),
         Err(ContextStoreError::StoreInUse)
     ));
     let guarded = raw(&fixture.path)?;
@@ -1404,5 +1397,40 @@ fn changes_refuses_a_parameter_count_mismatch() -> TestResult {
         1
     );
     assert_eq!(changes(&*store.conn.lock()?, sql, params![0_u64])?, 1);
+    Ok(())
+}
+
+/// The body's own close closes its connection through the guard: while the
+/// closed body is still alive, every operation returns `StoreClosed`, a
+/// second close returns `Ok`, and the file's lock is released, so the file
+/// opens again.
+#[test]
+fn close_closes_the_connection() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+    store.close()?;
+
+    let closed = |result: Result<(), ContextStoreError>| {
+        matches!(result, Err(ContextStoreError::StoreClosed))
+    };
+    assert!(closed(store.put(ObjectKind::Chain, "entry/1", b"one")));
+    assert!(closed(store.get(ObjectKind::Chain, "entry/0").map(drop)));
+    assert!(closed(store.delete(ObjectKind::Chain, "entry/0").map(drop)));
+    assert!(closed(
+        store.delete_prefix(ObjectKind::Chain, "entry/").map(drop)
+    ));
+    assert!(closed(store.list_names(ObjectKind::Chain, "").map(drop)));
+    let (new_key, new_wrap, _) = rotation();
+    assert!(closed(store.rotate(new_key, new_wrap).map(drop)));
+    store.close()?;
+
+    let (_, reopened) = reopen(&fixture.path, &[(fixture.wrap0, fixture.key0)])?;
+    assert_eq!(
+        reopened
+            .get(ObjectKind::Chain, "entry/0")?
+            .map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
+    drop(store);
     Ok(())
 }

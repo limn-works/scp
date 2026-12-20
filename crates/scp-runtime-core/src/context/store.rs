@@ -271,21 +271,48 @@ fn wrap_error(error: StateWrapError) -> ContextStoreError {
 ///
 /// The body, which holds the storage key and the id key inline, is boxed, so
 /// a move to or from the blocking pool copies a pointer and leaves no key
-/// bytes on a stack.
+/// bytes on a stack. A successful [`Self::close`] drops the body, so both
+/// keys wipe at the close and not when the owner drops the handle.
 pub struct ContextSealedStorage {
-    body: Option<Box<SealedStore>>,
+    body: Body,
     /// The blocking task of an operation whose future was dropped; it
-    /// returns the body when its work ends.
-    in_flight: Option<JoinHandle<Box<SealedStore>>>,
+    /// returns the handle's next state when its work ends: the body, or
+    /// [`Body::Closed`] after a close that succeeded.
+    in_flight: Option<JoinHandle<Body>>,
     genesis_hash: [u8; 32],
     state_key_seq: u64,
     write_count: u64,
 }
 
+/// What a [`ContextSealedStorage`] holds.
+enum Body {
+    /// Open, with the store's body, which holds its keys and connection.
+    Open(Box<SealedStore>),
+    /// Closed by [`ContextSealedStorage::close`]; the body, with its keys,
+    /// dropped on the blocking pool when the close succeeded, whether or not
+    /// the close's future was still awaited.
+    Closed,
+    /// The body is on a blocking task, or was lost with one that panicked
+    /// or was cancelled, which reported [`ContextStoreError::BlockingTaskFailed`]
+    /// once.
+    Lost,
+}
+
+impl Body {
+    /// The state's name, for `Debug`.
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Open(_) => "open",
+            Self::Closed => "closed",
+            Self::Lost => "lost",
+        }
+    }
+}
+
 impl std::fmt::Debug for ContextSealedStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContextSealedStorage")
-            .field("open", &self.body.is_some())
+            .field("body", &self.body.name())
             .field("in_flight", &self.in_flight.is_some())
             .field("state_key_seq", &self.state_key_seq)
             .field("write_count", &self.write_count)
@@ -308,36 +335,50 @@ impl ContextSealedStorage {
             genesis_hash: *body.genesis_hash(),
             state_key_seq: body.state_key_seq(),
             write_count: body.write_count(),
-            body: Some(body),
+            body: Body::Open(body),
             in_flight: None,
         }
     }
 
-    /// Keeps `body` and the seq and count it holds.
-    fn adopt(&mut self, body: Box<SealedStore>) {
-        self.state_key_seq = body.state_key_seq();
-        self.write_count = body.write_count();
-        self.body = Some(body);
+    /// Keeps `body`, and the seq and count an open body holds.
+    fn adopt(&mut self, body: Body) {
+        if let Body::Open(open) = &body {
+            self.state_key_seq = open.state_key_seq();
+            self.write_count = open.write_count();
+        }
+        self.body = body;
     }
 
-    /// The body, after taking it back from the task of an operation whose
+    /// Takes the handle's state back from the task of an operation whose
     /// future was dropped. Dropping this future while it awaits that task
     /// keeps the task, so a later call awaits it again.
     ///
     /// # Errors
     ///
-    /// [`ContextStoreError::BlockingTaskFailed`] when that task panicked,
-    /// which drops the body, and [`ContextStoreError::StoreClosed`] on every
-    /// call after it.
-    async fn settle(&mut self) -> Result<&mut SealedStore, ContextStoreError> {
+    /// [`ContextStoreError::BlockingTaskFailed`] when that task panicked or
+    /// was cancelled, which leaves the handle [`Body::Lost`].
+    async fn take_back(&mut self) -> Result<(), ContextStoreError> {
         if let Some(task) = self.in_flight.as_mut() {
             let joined = task.await;
             self.in_flight = None;
             self.adopt(joined.map_err(ContextStoreError::BlockingTaskFailed)?);
         }
-        self.body
-            .as_deref_mut()
-            .ok_or(ContextStoreError::StoreClosed)
+        Ok(())
+    }
+
+    /// The body, after [`Self::take_back`].
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::BlockingTaskFailed`] as [`Self::take_back`]
+    /// reports it, and [`ContextStoreError::StoreClosed`] on a closed or lost
+    /// handle.
+    async fn settle(&mut self) -> Result<&mut SealedStore, ContextStoreError> {
+        self.take_back().await?;
+        match &mut self.body {
+            Body::Open(body) => Ok(body),
+            Body::Closed | Body::Lost => Err(ContextStoreError::StoreClosed),
+        }
     }
 
     /// Moves the body onto the blocking pool, runs `work` on it there, and
@@ -350,16 +391,39 @@ impl ContextSealedStorage {
         &mut self,
         work: impl FnOnce(&mut SealedStore) -> Result<T, ContextStoreError> + Send + 'static,
     ) -> Result<T, ContextStoreError> {
+        self.hand_off(move |mut body| {
+            let result = work(&mut body);
+            (Body::Open(body), result)
+        })
+        .await
+    }
+
+    /// Moves the body onto the blocking pool and runs `work` there, which
+    /// consumes it and returns the handle's next state with its result; the
+    /// handle adopts that state when the task ends, whether or not this
+    /// future is still awaited.
+    async fn hand_off<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(Box<SealedStore>) -> (Body, Result<T, ContextStoreError>) + Send + 'static,
+    ) -> Result<T, ContextStoreError> {
         self.settle().await?;
-        let mut body = self.body.take().ok_or(ContextStoreError::StoreClosed)?;
+        // Until the task returns the body, the handle holds none.
+        let body = match std::mem::replace(&mut self.body, Body::Lost) {
+            Body::Open(body) => body,
+            other => {
+                self.body = other;
+                return Err(ContextStoreError::StoreClosed);
+            }
+        };
         let (sender, mut receiver) = oneshot::channel();
         let task = self.in_flight.insert(tokio::task::spawn_blocking(move || {
             // A send fails only when the operation's future was dropped, and
             // that operation's result then has no reader.
-            if sender.send(work(&mut body)).is_err() {
+            let (next, result) = work(body);
+            if sender.send(result).is_err() {
                 tracing::debug!("context store operation finished after its caller dropped it");
             }
-            body
+            next
         }));
         let joined = task.await;
         self.in_flight = None;
@@ -468,20 +532,39 @@ impl ContextSealedStorage {
     }
 
     /// Truncates the write-ahead log and closes the store's connection, so
-    /// its connection fence stops tracking it; every later operation returns
-    /// [`ContextStoreError::StoreClosed`]. It never fences the fence: only
-    /// process exit does (`17-persistence-and-storage.md` §17.6). A close of
-    /// a closed store returns `Ok`.
+    /// its connection fence stops tracking it, then drops the store's body,
+    /// so its storage key and id key wipe here. Every later operation
+    /// returns [`ContextStoreError::StoreClosed`]. It never fences the
+    /// fence: only process exit does (`17-persistence-and-storage.md`
+    /// §17.6). A close of a closed store returns `Ok`.
     ///
     /// # Errors
     ///
     /// [`ContextStoreError::WalNotTruncated`] and the `SQLite` errors of the
-    /// truncate, after which the store stays open;
-    /// [`ContextStoreError::Connection`] when `SQLite` refuses the close;
-    /// [`ContextStoreError::StoreClosed`] after a panicked operation; and
-    /// [`ContextStoreError::BlockingTaskFailed`].
+    /// truncate, and [`ContextStoreError::Connection`] when `SQLite` refuses
+    /// the close, after each of which the store stays open with its body;
+    /// [`ContextStoreError::StoreClosed`] on a handle a panicked or
+    /// cancelled operation lost; and [`ContextStoreError::BlockingTaskFailed`].
     pub async fn close(&mut self) -> Result<(), ContextStoreError> {
-        self.on_blocking_pool(|body| body.close()).await
+        self.close_with(|body| body.close()).await
+    }
+
+    /// [`Self::close`], with `close` closing the body's connection. On its
+    /// success the body drops on the blocking pool and the handle becomes
+    /// [`Body::Closed`]; on its failure the handle keeps the body.
+    async fn close_with(
+        &mut self,
+        close: impl FnOnce(&mut SealedStore) -> Result<(), ContextStoreError> + Send + 'static,
+    ) -> Result<(), ContextStoreError> {
+        self.take_back().await?;
+        if matches!(self.body, Body::Closed) {
+            return Ok(());
+        }
+        self.hand_off(move |mut body| match close(&mut body) {
+            Ok(()) => (Body::Closed, Ok(())),
+            Err(error) => (Body::Open(body), Err(error)),
+        })
+        .await
     }
 
     /// Deletes every name of `kind` that starts with `prefix`, in one
@@ -507,9 +590,13 @@ impl ContextSealedStorage {
 /// Creates the store of `config.genesis_hash` at `config.path`, under a new
 /// storage key wrapped to `host`'s host wrapping key at `state_key_seq` 0.
 ///
-/// If the returned future is dropped while the file work runs, that work
-/// finishes: the file then holds a store whose wrap opens through `host`,
-/// which [`open_context_store`] opens.
+/// The file opens before custody seals the wrap, so a fence that has begun
+/// exit, a file that holds a store, and a file open elsewhere each refuse
+/// with no custody call. A wrap that fails, or a future dropped before the
+/// store is written, leaves the file with no wrap, which a later create
+/// takes. If the returned future is dropped while the last file work runs,
+/// that work finishes: the file then holds a store whose wrap opens through
+/// `host`, which [`open_context_store`] opens.
 ///
 /// # Errors
 ///
@@ -526,17 +613,19 @@ pub async fn create_context_store(
     host: &HostWrapping<'_>,
     config: ContextStoreConfig,
 ) -> Result<ContextSealedStorage, ContextStoreError> {
-    let storage_key = StorageKey::random();
-    let wrap = host.wrap(&config.genesis_hash, 0, &storage_key).await?;
     let ContextStoreConfig {
         path,
         genesis_hash,
         fence,
     } = config;
-    let store = blocking(move || {
-        SealedStore::create(&fence, &path, genesis_hash, storage_key, wrap).map(Box::new)
-    })
-    .await?;
+    // The file opens, and a fence that has begun exit or a file that holds a
+    // store refuses, before custody seals a wrap.
+    let file = blocking(move || SealedStore::create_file(&fence, &path)).await?;
+    let storage_key = StorageKey::random();
+    let wrap = host.wrap(&genesis_hash, 0, &storage_key).await?;
+    let store =
+        blocking(move || SealedStore::create(file, genesis_hash, storage_key, wrap).map(Box::new))
+            .await?;
     Ok(ContextSealedStorage::new(store))
 }
 
@@ -586,13 +675,16 @@ pub async fn open_context_store(
 /// which the store is unchanged; [`ContextStoreError::OldSeqNotDeleted`]
 /// when the rotation committed but the cleanup of older seqs failed, after
 /// which the store works at the new seq and returns no [`FreshStorageKey`];
-/// [`ContextStoreError::StoreClosed`]; and
-/// [`ContextStoreError::BlockingTaskFailed`].
+/// [`ContextStoreError::StoreClosed`] on a closed, lost or fenced store,
+/// before any custody call; and [`ContextStoreError::BlockingTaskFailed`].
 pub async fn rotate_context_store(
     store: &mut ContextSealedStorage,
     host: &HostWrapping<'_>,
 ) -> Result<FreshStorageKey, ContextStoreError> {
-    let new_seq = store.settle().await?.next_seq();
+    // A closed, lost or fenced store refuses before custody seals a wrap.
+    let body = store.settle().await?;
+    body.ensure_open()?;
+    let new_seq = body.next_seq();
     let new_key = StorageKey::random();
     let new_wrap = host.wrap(&store.genesis_hash, new_seq, &new_key).await?;
     // `&mut store` is held from reading the next seq to the rotation's end,

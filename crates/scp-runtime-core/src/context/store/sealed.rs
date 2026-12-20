@@ -858,8 +858,15 @@ impl SealedStore {
     }
 
     /// Refuses with [`ContextStoreError::StoreClosed`] when the store is
-    /// closed, as every operation on the file does; it runs no statement.
-    fn ensure_open(&self) -> Result<(), ContextStoreError> {
+    /// closed or its fence has begun the process's exit, as every operation
+    /// on the file does; it runs no statement.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::StoreClosed`], and
+    /// [`ContextStoreError::Connection`] when the connection's lock was
+    /// poisoned.
+    pub(super) fn ensure_open(&self) -> Result<(), ContextStoreError> {
         self.guard().map(drop)
     }
 
@@ -886,31 +893,47 @@ impl SealedStore {
         self.conn.close().map_err(pools)
     }
 
-    /// Creates a store at `state_key_seq` 0 in a file that holds no wrap,
-    /// under `storage_key`, whose wrap `wrap` the caller opened through
-    /// custody.
+    /// Opens the file at `path` under `fence` for a new store and refuses a
+    /// file that already holds a wrap. The caller seals the new store's wrap
+    /// through custody only after this succeeds, so a file that will refuse
+    /// costs no custody call; [`Self::create`] then writes the store.
     ///
     /// # Errors
     ///
-    /// [`ContextStoreError::StoreExists`] when the file already holds a wrap;
-    /// [`ContextStoreError::StoreInUse`] when the file is open as a store
-    /// elsewhere; [`ContextStoreError::Connection`] or
+    /// [`ContextStoreError::StoreClosed`] once the fence has begun the
+    /// process's exit; [`ContextStoreError::StoreExists`] when the file
+    /// already holds a wrap; [`ContextStoreError::StoreInUse`] when the file
+    /// is open as a store elsewhere; [`ContextStoreError::Connection`] or
     /// [`ContextStoreError::Sqlite`] when the file does not open or a
     /// statement fails.
-    pub(super) fn create(
+    pub(super) fn create_file(
         fence: &ConnectionFence,
         path: &Path,
+    ) -> Result<EmptyStoreFile, ContextStoreError> {
+        let conn = Self::connect(fence, path)?;
+        let highest = Self::highest_wrap(&*conn.lock().map_err(pools)?)?;
+        if let Some((state_key_seq, _)) = highest {
+            return Err(ContextStoreError::StoreExists { state_key_seq });
+        }
+        Ok(EmptyStoreFile { conn })
+    }
+
+    /// Creates a store at `state_key_seq` 0 in `file`, under `storage_key`,
+    /// whose wrap `wrap` the caller opened through custody.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::StoreClosed`] once the fence has begun the
+    /// process's exit, and [`ContextStoreError::Sqlite`] when a statement
+    /// fails.
+    pub(super) fn create(
+        file: EmptyStoreFile,
         genesis_hash: [u8; 32],
         storage_key: StorageKey,
         wrap: StoredWrap,
     ) -> Result<Self, ContextStoreError> {
-        let guarded = Self::connect(fence, path)?;
-        let highest = Self::highest_wrap(&*guarded.lock().map_err(pools)?)?;
-        if let Some((state_key_seq, _)) = highest {
-            return Err(ContextStoreError::StoreExists { state_key_seq });
-        }
         let mut store = Self {
-            conn: guarded,
+            conn: file.conn,
             genesis_hash,
             state_key_seq: 0,
             keys: Keys::new(storage_key),
@@ -1444,6 +1467,12 @@ impl SealedStore {
         self.index = resealed.index;
         self.write_count = resealed.write_count;
     }
+}
+
+/// A file opened for a new store, holding no wrap, before its wrap is
+/// sealed.
+pub(super) struct EmptyStoreFile {
+    conn: GuardedConnection,
 }
 
 /// A store file opened and its highest wrap read, before that wrap opens.
