@@ -4532,6 +4532,9 @@ def emit_context_leaf_commits() -> None:
     entries.sort()
     for op in order:
         emit_hex(f"vector_109.host_key_{ops[op][0]}", hosts[op].compressed)
+        # The private scalar, so a test signs record signatures under this
+        # host key without a seed label scp-crypto's `SeedLabel` lacks.
+        emit_hex(f"vector_109.host_scalar_{ops[op][0]}", hosts[op].d.to_bytes(32, "big"))
     for i, (digest, entry) in enumerate(entries, 1):
         emit_hex(f"vector_109.entry_digest_{i}", digest)
         emit(f"vector_109.chain_entry_{i}_len", len(entry))
