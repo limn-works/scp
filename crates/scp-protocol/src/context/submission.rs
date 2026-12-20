@@ -27,11 +27,13 @@ use super::refusal_reason::RefusalReason;
 
 mod mls_header;
 mod side;
+mod subscriber;
 
 pub use mls_header::{
     MlsContentType, MlsHeaderError, MlsMessageHeader, MlsWireFormat, read_mls_message_header,
 };
 pub use side::{CommitSide, RejoinProof, ReseatRequest, SideError, SideField};
+pub use subscriber::{SUBSCRIBER_SUBMIT_TAG, SubscriberEnvelope, SubscriberSignatureError};
 
 /// The domain separator that opens `ad`.
 pub const SUBMIT_AD_TAG: &[u8; 17] = b"SCP-SUBMIT-AD-V1:";
@@ -303,6 +305,16 @@ pub enum SubmissionField {
     MlsLength,
     /// `mls`.
     Mls,
+    /// A subscriber envelope's `ad`.
+    Ad,
+    /// A subscriber envelope's `key_state_head`.
+    KeyStateHead,
+    /// A subscriber envelope's `signature`.
+    Signature,
+    /// A subscriber envelope's `BE32(len(payload))`.
+    PayloadLength,
+    /// A subscriber envelope's `payload`.
+    Payload,
 }
 
 /// Why bytes are not a well-formed submission, or why a submission's fields
@@ -382,6 +394,12 @@ pub enum SubmissionError {
     /// 0x02 or 0x03.
     #[error("a resubmission carries an inner submission of kind {0:?}")]
     InnerKind(SubmissionKind),
+    /// A subscriber submission is of a kind other than 0x02.
+    #[error("a subscriber submission is kind {0:?}, not 0x02")]
+    SubscriberKind(SubmissionKind),
+    /// A subscriber submission names a leaf index other than 0.
+    #[error("a subscriber submission names leaf index {0}, not 0")]
+    SubscriberLeafIndex(u32),
     /// A resubmission's inner submission is malformed.
     #[error("inner submission: {0}")]
     Inner(Box<Self>),
@@ -935,3 +953,6 @@ mod tests;
 
 #[cfg(test)]
 mod check_tests;
+
+#[cfg(test)]
+mod subscriber_tests;
