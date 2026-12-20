@@ -238,9 +238,10 @@ Fold `HostSiteOptions` into `HostSiteConfig`:
 
 ```
 HostSiteConfig {
-    reach: Reach,        // required
-    tls: TlsMode,        // folds the `plaintext` bool (M1); the same enum as NodeConfig.tls
-    dht: DhtMode,        // M2
+    reach: Reach,            // required
+    fence: ConnectionFence,  // required; the fence `run_executable` passes to the executable's body
+    tls: TlsMode,            // folds the `plaintext` bool (M1); the same enum as NodeConfig.tls
+    dht: DhtMode,            // M2
     site_dir, port, storage_path, …
 }
 ```
@@ -248,6 +249,8 @@ HostSiteConfig {
 > **Why `HostSiteConfig`, not `SiteConfig`.** The bare name `SiteConfig` is already taken by the FFI-exported `crates/scp-node/src/projection.rs` `SiteConfig` (the virtual-host deploy-limits type: hostname / index path / max assets / retention / CSP), which the three bridges export and the SDK capability matrix tracks. Renaming that type is a bridge-parity hazard out of scope here, so the construction host config takes the distinct name `HostSiteConfig` — a compiler-level constraint, the one legitimate reason to deviate from the otherwise-`<Thing>Config` naming.
 
 `HostSiteConfig` carries **both** a `tls: TlsMode` and a `dht: DhtMode`, and inherits the **same M2 DHT-publish rule as `NodeConfig`**: `dht: DhtMode` defaults to the fail-safe `DhtMode::Disabled` (no publish), and `DhtMode::Production` is the explicit opt-in that discloses the address. `DhtMode::Disabled` is **always valid for every `Reach`** here too — including a publishing-capable `Reach` like `NatTraversal` (the reachable-but-unpublished self-host case) — because `Disabled` never discloses. (The former `DhtMode::Memory` default is now test-harness-only — its in-memory client is a §17.17.3 resolve nullifier; `Disabled` is the shipped no-publish value, ADR-062 §Decision 1.) M2's Site-DHT axis is satisfied by the default direction and the explicit-opt-in requirement for `Production`, exactly as for `NodeConfig`; there is no "publishing `Reach` + `Disabled` ⇒ error" rule. The Site-TLS axis is the orthogonal, genuinely-contradictory check that *does* fire: omitting TLS never silently serves plaintext on a public reach.
+
+`fence` is required and has no default, so `HostSiteConfig::defaults(reach, fence)` takes it beside `reach` (M4). `host_site` opens every SQLCipher store of the site under that fence and closes the stores itself when the site stops; it never fences the fence, because a fence enters its fenced state only when the process is ending, in its exit handler or at the end of `run_executable` (persistence spec §17.6, Connections at Process Exit). An executable writes its `main` as `scp_node::run_executable(|fence| async move { .. })` and passes that `fence` on; `scp-node` re-exports `ConnectionFence` and `run_executable`, so the executable needs no other dependency for them.
 
 `host_site` (today `host_site(opts: HostSiteConfig)`, `crates/scp-node/src/self_host.rs`) remains the fail-safe **sugar** tier: it constructs a full `HostSiteConfig` and delegates to `Node::start` — never a parallel construction path (matches `start_local` / `start_in_memory`).
 
