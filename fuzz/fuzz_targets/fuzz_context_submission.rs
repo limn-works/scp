@@ -18,8 +18,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use scp_protocol::context::{
-    AadForm, CheckedHeader, CommitSide, ContextCommitItem, ReseatRequest, Submission,
-    SubscriberEnvelope, SubmitAd, read_mls_message_header, split_authenticated_data,
+    AadForm, CheckedHeader, CommitSide, ContextCommitItem, MlsMessageHeader, ReseatRequest, Submission,
+    SubscriberEnvelope, SubmitAd, split_authenticated_data,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -46,7 +46,7 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(item.encode().unwrap(), data);
         let _ = item.check_header();
     }
-    if let Ok(header) = read_mls_message_header(data) {
+    if let Ok(header) = MlsMessageHeader::decode(data) {
         assert!(header.authenticated_data.len() <= data.len());
     }
     for form in [

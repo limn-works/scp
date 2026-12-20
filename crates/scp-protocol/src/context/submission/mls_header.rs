@@ -127,55 +127,57 @@ fn read_content_type(reader: &mut Reader<'_>) -> Result<MlsContentType, MlsHeade
     }
 }
 
-/// Reads the clear header of `mls`: `version`, `wire_format`, `group_id`,
-/// `epoch`, `content_type` and `authenticated_data`, in the order each
-/// framing places them (RFC 9420 §6).
-///
-/// # Errors
-///
-/// [`MlsHeaderError`] names the first field that fails.
-pub fn read_mls_message_header(mls: &[u8]) -> Result<MlsMessageHeader<'_>, MlsHeaderError> {
-    let mut reader = Reader::new(mls);
-    let version = reader
-        .array()
-        .map(u16::from_be_bytes)
-        .ok_or(MlsHeaderError::Truncated)?;
-    if version != MLS10 {
-        return Err(MlsHeaderError::UnsupportedVersion(version));
-    }
-    let wire_format = match reader
-        .array()
-        .map(u16::from_be_bytes)
-        .ok_or(MlsHeaderError::Truncated)?
-    {
-        1 => MlsWireFormat::PublicMessage,
-        2 => MlsWireFormat::PrivateMessage,
-        other => return Err(MlsHeaderError::UnsupportedWireFormat(other)),
-    };
-    let group_id = read_opaque(&mut reader)?;
-    let epoch = reader.u64().ok_or(MlsHeaderError::Truncated)?;
-    let (content_type, authenticated_data) = match wire_format {
-        MlsWireFormat::PublicMessage => {
-            match reader.u8().ok_or(MlsHeaderError::Truncated)? {
-                1 | 2 => {
-                    reader.u32().ok_or(MlsHeaderError::Truncated)?;
+impl MlsMessageHeader<'_> {
+    /// Reads the clear header of `mls`: `version`, `wire_format`,
+    /// `group_id`, `epoch`, `content_type` and `authenticated_data`, in the
+    /// order each framing places them (RFC 9420 §6).
+    ///
+    /// # Errors
+    ///
+    /// [`MlsHeaderError`] names the first field that fails.
+    pub fn decode(mls: &[u8]) -> Result<MlsMessageHeader<'_>, MlsHeaderError> {
+        let mut reader = Reader::new(mls);
+        let version = reader
+            .array()
+            .map(u16::from_be_bytes)
+            .ok_or(MlsHeaderError::Truncated)?;
+        if version != MLS10 {
+            return Err(MlsHeaderError::UnsupportedVersion(version));
+        }
+        let wire_format = match reader
+            .array()
+            .map(u16::from_be_bytes)
+            .ok_or(MlsHeaderError::Truncated)?
+        {
+            1 => MlsWireFormat::PublicMessage,
+            2 => MlsWireFormat::PrivateMessage,
+            other => return Err(MlsHeaderError::UnsupportedWireFormat(other)),
+        };
+        let group_id = read_opaque(&mut reader)?;
+        let epoch = reader.u64().ok_or(MlsHeaderError::Truncated)?;
+        let (content_type, authenticated_data) = match wire_format {
+            MlsWireFormat::PublicMessage => {
+                match reader.u8().ok_or(MlsHeaderError::Truncated)? {
+                    1 | 2 => {
+                        reader.u32().ok_or(MlsHeaderError::Truncated)?;
+                    }
+                    3 | 4 => {}
+                    other => return Err(MlsHeaderError::UnknownSenderType(other)),
                 }
-                3 | 4 => {}
-                other => return Err(MlsHeaderError::UnknownSenderType(other)),
+                let authenticated_data = read_opaque(&mut reader)?;
+                (read_content_type(&mut reader)?, authenticated_data)
             }
-            let authenticated_data = read_opaque(&mut reader)?;
-            (read_content_type(&mut reader)?, authenticated_data)
-        }
-        MlsWireFormat::PrivateMessage => {
-            let content_type = read_content_type(&mut reader)?;
-            (content_type, read_opaque(&mut reader)?)
-        }
-    };
-    Ok(MlsMessageHeader {
-        wire_format,
-        group_id,
-        epoch,
-        content_type,
-        authenticated_data,
-    })
+            MlsWireFormat::PrivateMessage => {
+                let content_type = read_content_type(&mut reader)?;
+                (content_type, read_opaque(&mut reader)?)
+            }
+        };
+        Ok(MlsMessageHeader {
+            wire_format,
+            group_id,
+            epoch,
+            content_type,
+            authenticated_data,
+        })
+    }
 }
