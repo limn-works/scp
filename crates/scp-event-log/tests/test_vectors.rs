@@ -543,3 +543,96 @@ async fn vector_33_checkpoint_root_equals_tree_root() {
     verify_prehash_strict(&public, &prehash(&canonical), &cp.signature)
         .expect("checkpoint signature must verify over the §23.16.1 canonical hash");
 }
+
+// ---------------------------------------------------------------------------
+// §25.37 Vector 124: one context-leaf leaf
+//
+// `scp_event_log::leaf::Event::context_leaf` builds the leaf from the inputs
+// spec 25 prints, and its preimage, canonical hash, bytes and leaf hash must
+// equal the values spec 25 prints, which `scripts/gen-test-vectors-p256.py`
+// produces with a hand-written MessagePack encoder. The test reads every value
+// from `.docs/specs/25-test-vectors.md`, so the spec and this test cannot
+// drift apart.
+// ---------------------------------------------------------------------------
+
+use scp_event_log::leaf::{self, Actor, ContextLeafInputs, KeyId};
+
+const SPEC_25: &str = include_str!("../../../.docs/specs/25-test-vectors.md");
+
+/// Returns the values of Vector 124's code block, keyed by label. A label
+/// line is `label: value` or `label (N bytes):`, and each indented line after
+/// it continues the value; a `0x` prefix is dropped.
+fn vector_124_values() -> std::collections::HashMap<String, String> {
+    let start = SPEC_25
+        .find("### Vector 124:")
+        .expect("spec 25 prints Vector 124");
+    let section = &SPEC_25[start..];
+    let open = section.find("```\n").expect("Vector 124 has a code block") + 4;
+    let close = open + section[open..].find("```").expect("code block closes");
+    let mut values = std::collections::HashMap::new();
+    let mut current: Option<String> = None;
+    for line in section[open..close].lines() {
+        if let Some(continued) = line.strip_prefix("  ") {
+            let key = current.as_ref().expect("a value line follows a label");
+            values
+                .get_mut(key)
+                .map(|v: &mut String| v.push_str(continued.trim().trim_start_matches("0x")))
+                .expect("label inserted");
+            continue;
+        }
+        let (label, inline) = line.split_once(':').expect("label line");
+        let key = label.split(" (").next().unwrap().trim().to_owned();
+        values.insert(key.clone(), inline.trim().to_owned());
+        current = Some(key);
+    }
+    values
+}
+
+fn spec_hex(values: &std::collections::HashMap<String, String>, key: &str) -> Vec<u8> {
+    hex::decode(&values[key]).unwrap_or_else(|e| panic!("Vector 124 {key}: {e}"))
+}
+
+#[test]
+fn context_leaf_vector_matches_spec() {
+    let values = vector_124_values();
+    let actor_text = &values["actor_did"];
+    let payload = spec_hex(&values, "payload");
+    let prev_hash: [u8; 32] = spec_hex(&values, "prev_hash").try_into().unwrap();
+
+    // The payload is `MembershipChangePayload` [actor_did, "member"].
+    assert_eq!(
+        enc(&payload::MembershipChangePayload {
+            subject_did: actor_text.clone(),
+            role_name: "member".to_owned(),
+        }),
+        payload
+    );
+
+    let inputs = ContextLeafInputs {
+        event_type: EventType::MemberJoined,
+        actor_did: Actor::parse(actor_text).unwrap(),
+        timestamp: 1_700_000_000,
+        sequence: 2,
+        payload: EventPayload { data: payload },
+        prev_hash,
+    };
+    let leaf = leaf::Event::context_leaf(inputs.clone()).unwrap();
+    assert_eq!(leaf.signing_key_id(), KeyId::Ctx);
+    assert_eq!(leaf.preimage(), spec_hex(&values, "preimage"));
+    assert_eq!(
+        leaf.canonical_hash().to_vec(),
+        spec_hex(&values, "canonical_hash")
+    );
+    let bytes = spec_hex(&values, "leaf");
+    assert_eq!(leaf.encode().unwrap(), bytes);
+    assert_eq!(
+        leaf.leaf_hash().unwrap().to_vec(),
+        spec_hex(&values, "leaf_hash")
+    );
+
+    // A receiver decodes the printed bytes to the same leaf and verifies it by
+    // derivation from the same inputs.
+    let received = leaf::Event::decode(&bytes).unwrap();
+    assert_eq!(received, leaf);
+    assert_eq!(received.verify_context_leaf(&inputs), Ok(()));
+}
