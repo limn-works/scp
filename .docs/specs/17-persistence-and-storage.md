@@ -482,7 +482,7 @@ The seal mechanism uses a `pub(crate)` supertrait (`Sealed`) that external code 
 | `EncryptingAdapter<S>` | Wraps any `Storage` | Per-value AES-256-GCM — for backends without native encryption |
 | `Arc<T: EncryptedStorage>` | Blanket impl | Enables shared ownership via `Arc` |
 
-`ContextSealedStorage` (`scp-platform/src/context_store.rs`) seals a running context's store per object with AES-256-GCM under `05-contexts.md` §5.16.2 item 8. Its object ids are keyed and its names are sealed. It implements no `Storage`: a running context writes an object by its object kind and its name, so `ContextSealedStorage` is not in the table above.
+`ContextSealedStorage` (`scp-runtime-core/src/context/store.rs`, behind `scp-runtime-core`'s `context-store` feature) seals a running context's store per object with AES-256-GCM under `05-contexts.md` §5.16.2 item 8. Its object ids are keyed and its names are sealed. It implements no `Storage`: a running context writes an object by its object kind and its name, so `ContextSealedStorage` is not in the table above.
 
 ### EncryptingAdapter — Per-Value AES-256-GCM Wrapper
 
