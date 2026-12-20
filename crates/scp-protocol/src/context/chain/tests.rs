@@ -394,7 +394,11 @@ fn chain_entry_two_sigs_of_one_operator_rejected() -> TestResult {
 
 /// Bytes cut inside each field name that field, a byte after the last
 /// record signature is refused, a host key that is no point is refused, and
-/// a whole entry reads back to its bytes.
+/// a whole entry of two record signatures re-encodes from its fields to its
+/// bytes.
+///
+/// Mutant (run, then restored): `ReceivedChainEntry::encode` writes the
+/// signatures in reverse order.
 #[test]
 fn chain_entry_truncated_in_each_field_names_it() -> TestResult {
     let whole = wire(1, &[1]);
@@ -424,8 +428,9 @@ fn chain_entry_truncated_in_each_field_names_it() -> TestResult {
         Err(ChainError::RecordSig(RecordSigError::NotAPoint))
     );
     let read = ReceivedChainEntry::decode(&whole)?;
-    assert_eq!(read.encode(), whole.as_slice());
     assert_eq!(read.signatures()[0].encode().as_slice(), &whole[108..]);
+    let two = wire(2, &[1, 2]);
+    assert_eq!(ReceivedChainEntry::decode(&two)?.encode(), two);
     Ok(())
 }
 

@@ -355,15 +355,24 @@ impl ChainEntry {
     /// The entry's bytes: header, `BE32(k)` and the `k` record signatures.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(CHAIN_ENTRY_HEADER_LEN + 4 + self.signatures.len() * RECORD_SIG_LEN);
-        self.fields.write(&mut out);
-        out.extend_from_slice(&self.count().to_be_bytes());
-        for sig in &self.signatures {
-            out.extend_from_slice(&sig.encode());
-        }
-        out
+        encode_entry(&self.fields, self.signatures.iter().map(RecordSig::encode))
     }
+}
+
+/// A chain entry's bytes: `fields`, `BE32(k)` and the `k` record signatures
+/// `sigs` in the order given. Both entry types hold at most
+/// [`MAX_OPERATORS`] signatures, so `k` fits a `BE32`.
+fn encode_entry(
+    fields: &ChainEntryFields,
+    sigs: impl ExactSizeIterator<Item = [u8; RECORD_SIG_LEN]>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CHAIN_ENTRY_HEADER_LEN + 4 + sigs.len() * RECORD_SIG_LEN);
+    fields.write(&mut out);
+    out.extend_from_slice(&u32::try_from(sigs.len()).unwrap_or(u32::MAX).to_be_bytes());
+    for sig in sigs {
+        out.extend_from_slice(&sig);
+    }
+    out
 }
 
 /// A chain entry read from bytes; each record signature still has to verify
@@ -372,7 +381,6 @@ impl ChainEntry {
 pub struct ReceivedChainEntry {
     fields: ChainEntryFields,
     signatures: Vec<ReceivedRecordSig>,
-    bytes: Vec<u8>,
 }
 
 impl ReceivedChainEntry {
@@ -427,11 +435,7 @@ impl ReceivedChainEntry {
             return Err(ChainError::TrailingBytes(reader.remaining()));
         }
         fields.check_founding()?;
-        Ok(Self {
-            fields,
-            signatures,
-            bytes: bytes.to_vec(),
-        })
+        Ok(Self { fields, signatures })
     }
 
     /// The entry's header.
@@ -452,10 +456,15 @@ impl ReceivedChainEntry {
         self.fields.entry_digest()
     }
 
-    /// The bytes the entry was read from.
+    /// The entry's bytes, written from its fields and record signatures:
+    /// the bytes it was read from, because the decoder accepts one encoding
+    /// of each entry.
     #[must_use]
-    pub fn encode(&self) -> &[u8] {
-        &self.bytes
+    pub fn encode(&self) -> Vec<u8> {
+        encode_entry(
+            &self.fields,
+            self.signatures.iter().map(ReceivedRecordSig::encode),
+        )
     }
 }
 

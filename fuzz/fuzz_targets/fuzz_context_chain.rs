@@ -37,7 +37,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     if let Ok(entry) = ReceivedChainEntry::decode(data) {
-        assert_eq!(entry.encode(), data);
+        assert_eq!(entry.encode().as_slice(), data);
         let signatures = entry.signatures();
         assert!(signatures.len() <= usize::try_from(MAX_OPERATORS).unwrap());
         for pair in signatures.windows(2) {
