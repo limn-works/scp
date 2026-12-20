@@ -1,0 +1,19 @@
+# Host assignments, chain entries and record signatures
+# (05-contexts.md §5.16.5). The four domain separators the records' digests use:
+"SCP-CONTEXT-HOST-ASSIGN-V1:"
+"SCP-CONTEXT-CHAIN-V2:"
+"SCP-CONTEXT-ITEM-V1:"
+"SCP-CONTEXT-RECORD-SIG-V1:"
+# BE32(k) record-signature counts around MAX_OPERATORS (16).
+"\x00\x00\x00\x00"
+"\x00\x00\x00\x01"
+"\x00\x00\x00\x02"
+"\x00\x00\x00\x10"
+"\x00\x00\x00\x11"
+# BE64(position) 0, the founding entry.
+"\x00\x00\x00\x00\x00\x00\x00\x00"
+# SEC1 compressed point prefixes.
+"\x02"
+"\x03"
+# SHA-256(0x00), the founding entry's previous_hash.
+"\x6e\x34\x0b\x9c\xff\xb3\x7a\x98\x9c\xa5\x44\xe6\xbb\x78\x0a\x2c\x78\x90\x1d\x3f\xb3\x37\x38\x76\x85\x11\xa3\x06\x17\xaf\xa0\x1d"

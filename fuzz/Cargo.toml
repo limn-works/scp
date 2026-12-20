@@ -95,6 +95,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_context_chain"
+path = "fuzz_targets/fuzz_context_chain.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_sender_key_dist"
 path = "fuzz_targets/fuzz_sender_key_dist.rs"
 test = false
