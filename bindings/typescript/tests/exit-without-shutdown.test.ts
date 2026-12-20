@@ -9,7 +9,7 @@
  * when its environment tears down at exit, whether or not a call still uses
  * it, so each in-flight call runs on state it owns: every async export clones
  * what it reads on the JS thread before it spawns its future. The instance's
- * connection pool fences every connection before SQLCipher's and libcrypto's
+ * connection fence fences every connection before SQLCipher's and libcrypto's
  * exit teardown. So every child exits 0. A child that dies of a signal
  * reports a null exit code and the signal.
  *

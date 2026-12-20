@@ -94,6 +94,13 @@
     /// `ScpError` as its error type, and UniFFI panics on the Rust side when a
     /// callback throws a type the callback does not declare.
     ///
+    /// No connection fence covers this actor's connection: it opens on the
+    /// SQLCipher copy the Swift SDK links into the application, and a thread
+    /// that runs a statement on it while the process exits can read memory
+    /// SQLCipher's exit teardown freed. Finish or cancel every call before the
+    /// application exits (persistence spec §17.6, Connections at Process Exit,
+    /// Limits).
+    ///
     /// Usage:
     /// ```swift
     /// let storage = try AppleStorage.open()
