@@ -2664,7 +2664,7 @@ A running context founds its context's MLS group with a leaf of its own, its con
                               ‖ BE32(m) ‖ m × assignment_digest (32))
   ```
 
-  Its operator set is the one in force at a position, and each `assignment_digest` (§5.16.5) is that of the assignment in force there for one operator, the one that the last start, host-change or move record at or before that position carries for it (§5.16.5, "Acceptance"). `m` equals `n`, and the digests follow the operators' ascending byte order. `set_digest` stays the digest that an operator claim and an outlet interface carry.
+  Its operator set is the one in force at a position, and each `assignment_digest` (§5.16.5) is that of the assignment in force there for one operator, the one that the last start, host-change or move record at or before that position carries for it (§5.16.5, "Acceptance"). `m` equals `n`, and the digests follow the operators' ascending byte order. `set_digest` stays the digest that an operator claim and an outlet interface carry, and a genesis record's `genesis_hash` commits to it (§5.16.6).
 - **Operators are members.** Every operator is a member of its context from position 2 onward. A running context refuses a Remove of an identity that is still an operator. An operator change that drops that identity finalizes first, and one governance action may carry both, with its operator change applied first within one Commit.
 - **Operator change.** An operator change is a governance action (§5.9) that a running context verifies before it executes it. An operator change names a new operator set. For each added operator it carries an operator claim and a host assignment (§5.16.5), and, for an added operator that holds no leaf, a KeyPackage. An added operator's `#active` key signs its claim. A running context accepts a claim only when its signing key is `Current` in that operator's `#active` role at `key_state_head` and at that context's latest adopted state for that operator. A member verifies a claim in its chain as log-anchored evidence at `key_state_head` (`09-security-model.md` §9.7.1):
 
@@ -2809,40 +2809,41 @@ A member verifies a genesis record, every operator change, and every record sign
 A genesis record founds a context. Its operators sign it before a running context starts, and it sits at chain position 0.
 
 ```text
-genesis_body =
-  "SCP-CONTEXT-GENESIS-V2:"
-  ‖ params_hash (32)
-  ‖ BE32(operator_threshold)
-  ‖ BE32(n) ‖ n × (operator (32) ‖ key_state_head (32) ‖ BE8(len(role)) ‖ role)
-  ‖ leaf_operator (32)
-  ‖ creator (32)
-  ‖ pair_digest (32)
-  ‖ BE8(has_predecessor) ‖ [predecessor (136)]
-  ‖ BE64(created_at_secs)
-  ‖ nonce (32)
-genesis_hash   = SHA-256(genesis_body)
+operator_set   = BE32(operator_threshold) ‖ BE32(n) ‖ n × operator (32) ‖ leaf_operator (32)
+genesis_rest   = params_hash (32)
+                 ‖ n × (key_state_head (32) ‖ BE8(len(role)) ‖ role)
+                 ‖ creator (32)
+                 ‖ pair_digest (32)
+                 ‖ BE8(has_predecessor) ‖ [predecessor (136)]
+                 ‖ BE64(created_at_secs)
+                 ‖ nonce (32)
+set_digest     = SHA-256("SCP-CONTEXT-OPERATOR-SET-V1:" ‖ operator_set)                  (§5.16.4)
+rest_digest    = SHA-256("SCP-CONTEXT-GENESIS-REST-V1:" ‖ genesis_rest)
+genesis_hash   = SHA-256("SCP-CONTEXT-GENESIS-V3:" ‖ set_digest ‖ rest_digest)
 context_id     = "ctx-" ‖ lowercase_hex(SHA-256("SCP-CONTEXT-ID-V1:" ‖ genesis_hash))
-genesis_record = genesis_body ‖ n × signature (64) ‖ [key_state_head (32) ‖ consent (64)]
+genesis_record = operator_set ‖ genesis_rest ‖ n × signature (64) ‖ [key_state_head (32) ‖ consent (64)]
 ```
 
 | Field | Content |
 |---|---|
-| `params_hash` | SHA-256(`c`), where `c` is the RFC 8785 form of a context's legible genesis `ContextParams` that §5.12.3.5 fixes. Genesis `ContextParams` carry no `genesis_hash` and no `context_id`. |
 | `operator_threshold` | Record signatures a record needs (§5.16.5), from 1 to `n`. |
-| `n`, `operator`, `key_state_head`, `role` | Each operator's identifier, that operator's key-state head at signing, and its role, a 1-to-64-byte UTF-8 role name of the genesis `ContextParams` `roles`, in ascending byte order of identifiers with no identifier repeated. `n` is 1 to 16. The `BE8` length prefix separates each role from the next operator's identifier. |
+| `n`, `operator` | Each operator's identifier in `operator_set`, in ascending byte order with no identifier repeated. `n` is 1 to 16. |
 | `leaf_operator` | One of `n` operators, whose host key attests a context leaf (§5.16.3). |
+| `params_hash` | SHA-256(`c`), where `c` is the RFC 8785 form of a context's legible genesis `ContextParams` that §5.12.3.5 fixes. Genesis `ContextParams` carry no `genesis_hash` and no `context_id`. |
+| `key_state_head`, `role` | In `genesis_rest`, the i-th pair belongs to the i-th operator of `operator_set`: that operator's key-state head at signing, and its role, a 1-to-64-byte UTF-8 role name of the genesis `ContextParams` `roles`. The `BE8` length prefix separates each role from the next key-state head. |
 | `creator` | One of `n` operators, the creator and first `admin` (§5.5.1), whose role is `admin`. |
 | `pair_digest` | For a standing pair (§5.12.6), `SHA-256("SCP-STANDING-PAIR-V1:" ‖ id_lo ‖ id_hi)` over both members' identifiers in ascending byte order; otherwise 32 zero bytes. |
 | `has_predecessor`, `predecessor` | `has_predecessor` is 1 when a genesis record re-founds an older context, and `predecessor` follows it; `has_predecessor` is 0 otherwise, and `predecessor` is absent. `predecessor` is `old_genesis_hash (32) ‖ BE64(last_position) ‖ last_entry_digest (32) ‖ evidence_hash (32) ‖ carried_root (32)`: an old context's genesis hash, a last position and entry digest that a re-founder verified, a hash of evidence (§5.16.5, "Attribution") that justifies re-founding, and an RFC 6962 root over that old chain's item hashes from position 0 to `last_position`. |
 | `created_at_secs` | Unix seconds at which operators built a genesis record. |
-| `nonce` | 32 random bytes. |
+| `nonce` | 32 bytes the creator draws from a CSPRNG for each genesis record. Only the genesis record carries it, and no public record carries `genesis_rest`, so `rest_digest` discloses no field of `genesis_rest` to a party that searches over that field's possible values. |
 | `signature` | One per operator, in operator order: a signature over `genesis_hash` by that operator's `#active` key at its `key_state_head`. |
 | `key_state_head`, `consent` | Present only for a standing pair whose operators do not include `id_lo` (below). |
 
 - **Who signs.** Every operator a genesis record lists signs it, because naming an identity as an operator needs that identity's act. Until `00-open-questions.md` "Creation API for a multi-operator genesis" is settled, no `create_context` call founds a context whose genesis record names more than one operator, because the exchange that gathers their signatures is undefined. A verifier checks each signature as log-anchored evidence (`09-security-model.md` §9.7.1): under a key that operator's key-event log lists `Current` in an `#active` role at a position its `key_state_head` names.
-- **Strict parsing.** A reader rejects a `has_predecessor` other than 0 or 1, and rejects bytes after a genesis record's last signature or, when present, its consent.
+- **Strict parsing.** A reader parses `operator_set`, then `genesis_rest` with `n` from `operator_set`, then `n` signatures, then, when present, the 96-byte consent tail. It rejects a `has_predecessor` other than 0 or 1, and rejects bytes after a genesis record's last signature other than a 96-byte consent tail.
 - **No host key.** A genesis record names no host key, because a host key carries no per-context scope (§5.16.5).
 - **Context identifier.** A genesis hash determines a context's identifier, so two genesis records never share an identifier.
+- **Public commitment.** A party that holds `operator_set` and `rest_digest` recomputes `genesis_hash`, and so checks a context's operators, `operator_threshold` and `leaf_operator` without reading `genesis_rest` (`09-security-model.md` §9.10.12, `scp:cad:`). A record that is public carries `operator_set` and `rest_digest`, never `genesis_rest`.
 - **Standing pair.** When `pair_digest` is not zero, a genesis record is valid for its pair only when `id_lo` is one of its operators, or when `genesis_record` ends with `key_state_head (32) ‖ consent (64)`. Here `consent` is `id_lo`'s `#active` signature over `SHA-256("SCP-STANDING-CONSENT-V1:" ‖ genesis_hash ‖ id_lo (32) ‖ key_state_head (32))`, verified as log-anchored evidence. Every operator of a pair's genesis is `id_lo` or `id_hi`. Each party accepts a first valid genesis for its pair that it joins.
 
 **Join bundle.** After it finalizes a joiner's Add at position `p_add`, a running context delivers to that joiner its genesis record, its latest address record with its assignments, that Add's chain entry and item, whose `side` carries the Welcome that adds the joiner (§5.16.5, "Submission"), a baseline record, its join-time key sealed to that joiner (§5.16.7, "Join-time key"), and, when `p_add` exceeds 2, every founding confirmation (§5.16.7, "Founding confirmation") it holds, as `BE32(c) ‖ c × founding_confirmation` in ascending byte order of operators. Every join bundle, a re-seat's and a reset's included, also carries the `ContextStateSnapshot` its running context stored beside the latest `Checkpoint` leaf at or before `p_add` (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 3), and that leaf and every leaf after it through `p_add`, each with an RFC 6962 inclusion proof against the Merkle root of the Welcome's `scp_event_log_head` body. When no `Checkpoint` leaf lies at or before `p_add`, it carries no snapshot and every leaf from sequence 0 with such proofs. In a broadcast context's authors group it also carries the full `read_bans` set whose Merkle root and count that snapshot holds (`07-trust-validation-and-capabilities.md` §7.3.1.1). The member adopts that snapshot under §5.3.2 item 7 and `07-trust-validation-and-capabilities.md` §7.3.1.1, "The members a Commit adds", and a member whose bundle lacks the snapshot or a leaf this sentence names grants no right in the context (ADR-066 decision 7). The joiner computes, from that snapshot and those leaves, the governance state in force at `p_add`. It rejects the bundle when any of the baseline's `governance_state`, `governance_policy`, `capability_ceiling`, `economic_policy`, `key_positions` and `open_proposals` differs from the value it computed. It installs the baseline's fields, and from its computation installs only `member_since`, `change_seq`, `reset_counter_floor`, the executed-proposal set, `recorded_proposals` and `read_bans`, which the baseline does not carry. A baseline record carries a context's state in force at `p_add` as nine fields, in this order: `genesis_record`, `governance_state`, `governance_policy`, `capability_ceiling`, `economic_policy`, `key_positions`, `open_proposals`, `host_assignments`, and `operator_set`. `genesis_record` is its raw bytes, `host_assignments` is `BE32(m) ‖ m × assignment` in ascending byte order of operators, `operator_set` is `BE32(operator_threshold) ‖ BE32(n) ‖ n × operator ‖ leaf_operator`, and every other field is its RFC 8785 form, which §5.13.3 hashes for each field that `0xFF02` commits. Its operators sign it as a record:
@@ -2857,7 +2858,7 @@ Each baseline field holds its value in force after the Commit at `p_add` applies
 
 **Checks before joining.** A prospective member reads a context's genesis `ContextParams` and operator set before it joins. Before it installs anything from a Welcome, a joiner checks that:
 1. the bundle's `context_params` bytes `c` pass §5.12.3.5's acceptance rule, and SHA-256(`c`) equals `params_hash`;
-2. `SHA-256(genesis_body)` equals a `genesis_hash` that its Welcome's group context commits, and its Welcome's group ID equals SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ that `genesis_hash` ‖ the `context_metadata_key` of the `ContextParams` check 1 verified);
+2. the `genesis_hash` its genesis record determines equals a `genesis_hash` that its Welcome's group context commits, and its Welcome's group ID equals SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ that `genesis_hash` ‖ the `context_metadata_key` of the `ContextParams` check 1 verified);
 3. operators appear in ascending order with no repeat, `n` lies between 1 and 16, `operator_threshold` lies between 1 and `n`, and `leaf_operator` and `creator` are among them; each role is 1 to 64 bytes and names a built-in role of §5.5.1 or a role of the genesis `c`'s `roles`, and `creator`'s role is `admin`; under `SingleAdmin`, `admin_did` is `creator`; under `Threshold`, every signer is an operator whose role grants `GovernanceVote`, and `threshold` is at most the number of signers;
 4. every operator's signature verifies as log-anchored evidence, and a standing pair's genesis meets its validity rule (above);
 5. its Welcome is the `welcome` of its Add item's `side`, that Welcome's group identifier and epoch match its Add's Commit, and that Add's chain entry passes acceptance (§5.16.5) under its baseline's operator set and host assignments;
@@ -2876,7 +2877,7 @@ A genesis operator that passes check 9 posts its founding confirmation, and one 
 
 **Founding region.** Positions 0 to 2 of every chain and the event-log leaves at sequences 0 to F − 1 have one shape, which the genesis record, its `ContextParams`, the start record, and each genesis operator's key-event log up to its genesis `key_state_head` fix:
 - Position 0 holds the genesis record, and position 1 the start record (§5.16.5). Position 2 holds the founding Commit, its context's first Commit. Its context leaf authors that Commit, which creates epoch 1 and Adds one leaf per genesis operator in ascending order.
-- Before any Commit, a running context appends `ContextCreated [genesis_hash]` at sequence 0, then one `OutletRegistered [header]` per outlet of the genesis `ContextParams`, in ascending `outlet_id` order. The founding Commit carries `MemberJoined [O, role]` for each genesis operator O, in ascending order, with the role `genesis_body` gives O. F is 1 plus the number of genesis outlets plus `n`.
+- Before any Commit, a running context appends `ContextCreated [genesis_hash]` at sequence 0, then one `OutletRegistered [header]` per outlet of the genesis `ContextParams`, in ascending `outlet_id` order. The founding Commit carries `MemberJoined [O, role]` for each genesis operator O, in ascending order, with the role `genesis_rest` gives O. F is 1 plus the number of genesis outlets plus `n`.
 - Every one of those F leaves carries `timestamp` `created_at_secs`, `signing_key_id` `"#ctx"`, 32 zero bytes as `key_state_head` and 64 zero bytes as `signature`. Its `prev_hash` is the preceding leaf's hash, or 32 zero bytes at sequence 0. Its `actor_did` is `creator` for a leaf before the founding Commit, and O for O's `MemberJoined`.
 - The baseline fields in force at position 2 are: `genesis_record`, the genesis record; `governance_state`, the genesis operators as members with their genesis roles and the role definitions of the genesis `c`'s `roles`, the voters, the genesis `c`'s `outlet_registration_policy`, `outlets`, `pseudonym_rotation` and `memory_scope`, `ttl_deadline`, a number equal to `created_at_secs` plus `ttl`, or `null`, and an empty `ucan_revocations`, in §5.13.3's form; `governance_policy`, `capability_ceiling` and `economic_policy`, the genesis values; `key_positions`, `node_list_sequence` 0 and, for each genesis operator O, one position whose `heads` is the one pair of the event whose digest is O's genesis `key_state_head`, whose `recovered_at` is `[1, seq, digest]` of the latest `RootRecovery` on O's chain at or below that event or `null` when there is none, whose `reseat` is `null`, and whose other fields are `null` or empty, and no other position; `open_proposals`, `[]`; `host_assignments`, the start record's assignments; and `operator_set`, the genesis operators, `operator_threshold` and `leaf_operator`.
 - The epoch-1 `0xFF02` extension is the one §5.13.3 gives for that state, with `context_leaf_index` 0, `binding_epoch` 0, `governance_epoch` 0, `governance_actor` `null`, `context_update_run` 0, and `log_head_hash` computed from the F leaves; its `join_key_hash` and `context_leaf_key` are the ones its running context drew and attested, which checks 7 and 8 decide.
