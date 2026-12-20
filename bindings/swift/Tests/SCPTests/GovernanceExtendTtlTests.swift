@@ -24,10 +24,11 @@ final class GovernanceExtendTtlTests: XCTestCase {
     /// `ExtendTtl` executes in the same call and lands one `TtlExtended`
     /// leaf. The SDK reads no deadline (the event log projects no
     /// `TtlExtended` payload field), so the test asserts the outcome, the
-    /// leaf's presence, its actor and its timestamp.
+    /// leaf's presence and its actor. The leaf's timestamp is the convergent
+    /// time the protocol assigns, not the wall clock, so the test does not
+    /// bound it by the clock.
     func testAnExtendTtlInAOneMemberContextExecutesAtProposal() async throws {
         let admin = try await createInMemoryIdentity(scp)
-        let beforeSecs = UInt64(Date().timeIntervalSince1970)
         let context = try await scp.contextCreate(identity: admin, params: ContextParams(
             mode: .encrypted,
             ceiling: ["messages:read", "governance:propose"],
@@ -52,7 +53,6 @@ final class GovernanceExtendTtlTests: XCTestCase {
             proposerDid: admin.did(),
             actionJson: #"{"ExtendTtl":{"additional_secs":1800}}"#
         )
-        let afterSecs = UInt64(Date().timeIntervalSince1970)
         let decoded = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: Any]
         )
@@ -64,6 +64,5 @@ final class GovernanceExtendTtlTests: XCTestCase {
         XCTAssertEqual(extended.count, 1)
         let leaf = try XCTUnwrap(extended.first)
         XCTAssertEqual(leaf.actorDid, admin.did())
-        XCTAssertTrue((beforeSecs ... afterSecs).contains(leaf.timestamp), "\(leaf.timestamp)")
     }
 }

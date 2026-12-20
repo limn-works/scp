@@ -1352,10 +1352,11 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     // approval, so the ExtendTtl executes in the same call and lands one
     // TtlExtended leaf. The SDK reads no deadline (the event log projects no
     // TtlExtended payload field), so the test asserts the outcome, the leaf's
-    // presence, its actor and its timestamp.
+    // presence and its actor. The leaf's timestamp is the convergent time the
+    // protocol assigns, not the wall clock, so the test does not bound it by
+    // the clock.
     test("an ExtendTtl in a one-member context executes at proposal", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const beforeSecs = Math.floor(Date.now() / 1000);
       const ctx = await napi.contextCreate(
         admin,
         JSON.stringify({
@@ -1373,7 +1374,6 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
           admin.did,
         ),
       ) as { status: string; execution_result: string | null };
-      const afterSecs = Math.floor(Date.now() / 1000);
 
       expect(response.status).toBe("Approved");
       expect(response.execution_result).toBe("TtlExtended");
@@ -1381,13 +1381,10 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         (await scpInstance.eventLogQuery(context)) as ReadonlyArray<{
           eventType: string;
           actorDid: string;
-          timestamp: number;
         }>
       ).filter((e) => e.eventType === "TtlExtended");
       expect(extended.length).toBe(1);
       expect(extended[0]?.actorDid).toBe(admin.did);
-      expect(extended[0]?.timestamp ?? 0).toBeGreaterThanOrEqual(beforeSecs);
-      expect(extended[0]?.timestamp ?? 0).toBeLessThanOrEqual(afterSecs);
     });
   });
 
