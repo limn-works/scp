@@ -26,6 +26,7 @@
 
 mod advance;
 mod apply;
+mod classes;
 mod error;
 mod position;
 
@@ -37,6 +38,7 @@ use scp_kel::ValidatedChain;
 use sha2::{Digest, Sha256};
 
 pub use advance::KeyHistoryAdvance;
+pub use classes::{CommitClassError, CommitContents, Forbidden, check_key_position_class};
 pub use error::{KeyAdvanceError, PositionsHashError};
 pub use position::{KeyPosition, PositionShape, RecoveredAt, Reseat};
 
