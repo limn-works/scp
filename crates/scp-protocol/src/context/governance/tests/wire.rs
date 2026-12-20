@@ -958,11 +958,14 @@ const V104_PROPOSAL_ID: &str = "1ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c421
 const V104_LEAF_KEY_HASH: &str = "77a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d63";
 /// Vector 104's "SCP-VOTE-V2:" canonical hash.
 const V104_VOTE_HASH: &str = "302a6dab8e2e96571784080d0c9daac91e1e9433599c0e1ed9e9888f066c505e";
-/// SHA-256 of the 163-byte "SCP-GOVERNANCE-PROPOSAL-V1:" preimage over
-/// Vector 104's context, its proposal ID and its `leaf_key_hash`, computed
-/// with Python's hashlib from the §9.5.2 field list.
+/// Vector 104's proposer `leaf_key_hash`.
+const V104_PROPOSER_LEAF_KEY_HASH: &str =
+    "ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86";
+/// Vector 104's 163-byte "SCP-GOVERNANCE-PROPOSAL-V1:" preimage.
+const V104_GOVERNANCE_PROPOSAL_PREIMAGE: &str = "5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d633866316437383930363338313537386538313835313739316364393231626630373531393932653466313964333465353261393661373235623862373866631ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86";
+/// Vector 104's "SCP-GOVERNANCE-PROPOSAL-V1:" canonical hash.
 const V104_GOVERNANCE_PROPOSAL_HASH: &str =
-    "525d538ec3ae3078987ba19a270ddf41f7c6fd986e6513d29c3f7c8ab1c837d3";
+    "6a69f393ae575c39325970247b6ea465736f75e29482ac14f779550e7b7cde1e";
 /// SHA-256 of Vector 8's 243-byte "SCP-RESET-REQUEST-V2:" preimage.
 const V8_RESET_HASH: &str = "297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e";
 
@@ -1005,13 +1008,17 @@ fn proposal_id_changes_with_each_field() -> TestResult {
 }
 
 #[test]
-fn governance_proposal_digest_matches_fixed_vector() -> TestResult {
+fn governance_proposal_digest_matches_vector_104() -> TestResult {
+    let preimage = unhex(V104_GOVERNANCE_PROPOSAL_PREIMAGE)?;
+    assert_eq!(preimage.len(), 163);
+    let expected = arr32(V104_GOVERNANCE_PROPOSAL_HASH)?;
+    assert_eq!(<[u8; 32]>::from(Sha256::digest(&preimage)), expected);
     let digest = governance_proposal_digest(
         V104_CONTEXT,
         &arr32(V104_PROPOSAL_ID)?,
-        &arr32(V104_LEAF_KEY_HASH)?,
+        &arr32(V104_PROPOSER_LEAF_KEY_HASH)?,
     )?;
-    assert_eq!(digest, arr32(V104_GOVERNANCE_PROPOSAL_HASH)?);
+    assert_eq!(digest, expected);
     Ok(())
 }
 

@@ -768,11 +768,9 @@ An implementation that concatenates the caller's own block first computes two di
 
 ## 25.11 Proposal ID Vectors (§9.5.2)
 
-Domain: `"SCP-PROPOSAL-V1:"`
+Domain: `"SCP-PROPOSAL-V2:"`
 
 ### Vector 23: Governance Proposal ID
-
-**V1 vector.** This vector shows the `"SCP-PROPOSAL-V1:"` preimage that the code still implements, with the proposer-chosen `timestamp` in field 4. `09-security-model.md` §9.5.2 retires that form for `"SCP-PROPOSAL-V2:"`, which takes `anchor_seq` in field 4, and SCP-331 replaces this vector with the V2 form when it changes the code.
 
 ```
 Input:
@@ -783,28 +781,31 @@ Input:
                 (96 bytes — the compact JSON of GovernanceAction::AddMember, whose
                  "did" is the fixture identifier new member, §25.1)
                 hex: 0x7b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d
-  timestamp:    1700000000
+  anchor_seq:    4
+  expires_epoch: 7
 
 Canonical hash input (per §9.5.2 GovernanceProposal ID):
-  "SCP-PROPOSAL-V1:"                           (16 bytes)
+  "SCP-PROPOSAL-V2:"                           (16 bytes)
   || BE32(20) || "gov-proposal-context"         (4 + 20 = 24 bytes)
   || BE32(56) || proposer_did                  (4 + 56 = 60 bytes)
   || BE32(96) || action_bytes                   (4 + 96 = 100 bytes, length-prefixed)
-  || BE64(1700000000)                           (8 bytes)
+  || BE64(4)                                    (8 bytes — anchor_seq)
+  || BE64(7)                                    (8 bytes — expires_epoch)
 
-Total: 16 + 24 + 60 + 100 + 8 = 208 bytes
+Total: 16 + 24 + 60 + 100 + 8 + 8 = 216 bytes
 
-Preimage (hex, 208 bytes):
-  5343502d50524f504f53414c2d56313a00000014676f762d70726f706f73616c2d636f6e74657874000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d000000006553f100
+Preimage (hex, 216 bytes):
+  5343502d50524f504f53414c2d56323a00000014676f762d70726f706f73616c2d636f6e74657874000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d00000000000000040000000000000007
 
 Proposal ID:
-  0x15ff55609885bc70e5c7828697ce978af7c09b8d12d058fee276822d1d34e7f6
+  0x2c837cf662a1f1c96736d6f5474d335156c85ff9cef56f458de7f54578873d1f
 
 Note: action_bytes is the canonical JSON serialization of the GovernanceAction
 enum (compact, no whitespace — equivalent to serde_json::to_vec in Rust or
 json.dumps(separators=(',', ':')) in Python). JSON is used rather than
 MessagePack for cross-implementation determinism (see §9.5.2). Field order
-matches code: context_id, proposer_did, action_bytes, timestamp.
+matches §9.5.2: context_id, proposer_did, action_bytes, anchor_seq,
+expires_epoch.
 ```
 
 Before 2026-09-10 this vector carried `0xdeadbeef01020304` labelled a placeholder, together with a note telling a later author to substitute real JSON. Those eight bytes are not a JSON serialization of any `GovernanceAction`, so the vector pinned no proposal ID and its stated 85-byte total measured a preimage no conforming producer builds. The `AddMember` action above is a real variant of the enum §9.5.2 names, stated literally, so this vector now derives from its own printed inputs. The domain separator is 16 ASCII bytes, not the 17 the vector previously stated.
@@ -3138,7 +3139,7 @@ founding_confirmation (160 bytes):
 
 ### Vector 104: a proposal ID with `expires_epoch`, and a vote that approves it
 
-The proposal is Vector 23's `AddMember` action by the fixture proposer, in Vector 101's context, with `anchor_seq` 4 and `expires_epoch` 7. The fixture voter approves it with `expires_epoch` 7 under a leaf whose `signature_key` is the §25.2 secondary key, which signs.
+The proposal is Vector 23's `AddMember` action by the fixture proposer, in Vector 101's context, with `anchor_seq` 4 and `expires_epoch` 7. The proposer signs its proposal record under a leaf whose `signature_key` is the §25.2 tertiary key, over the `"SCP-GOVERNANCE-PROPOSAL-V1:"` preimage. The fixture voter approves it with `expires_epoch` 7 under a leaf whose `signature_key` is the §25.2 secondary key, which signs.
 
 ```
 "SCP-PROPOSAL-V2:" preimage (264 bytes):
@@ -3149,6 +3150,16 @@ The proposal is Vector 23's `AddMember` action by the fixture proposer, in Vecto
   0000000000000007
 proposal_id:
   0x1ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5
+proposer leaf_key_hash:
+  0xac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86
+"SCP-GOVERNANCE-PROPOSAL-V1:" preimage (163 bytes):
+  5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d6338663164373839303633383135373865383138353137393163643932
+  31626630373531393932653466313964333465353261393661373235623862373866631ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b533
+  3ec5a5ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86
+canonical hash:
+  0x6a69f393ae575c39325970247b6ea465736f75e29482ac14f779550e7b7cde1e
+signature:
+  0xa05b142daf80e030189ff181f1127779535e95c1561f9a676a03e9ce77c51ec466e7d924dfde7b28246a1efcdb37d5881ee7d2588535c3a7fdc4d66ac95d2f91
 leaf_key_hash:
   0x77a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d63
 "SCP-VOTE-V2:" preimage (217 bytes):
