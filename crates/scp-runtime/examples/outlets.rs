@@ -12,9 +12,29 @@ use scp_protocol::context::outlets::registry::{
     OutletRegistration, OutletRegistry, OutletSchema, register_outlet,
 };
 use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
-use scp_protocol::context::{ContextParams, ContextState};
+use scp_protocol::context::{ContextMode, ContextParams, ContextState};
 use scp_runtime_core::context::ContextHandle;
 use scp_runtime_core::context::outlets::invoke::invoke_outlet_aggregating;
+
+/// The role state of an encrypted context whose ceiling holds the outlet
+/// capabilities, with `creator` as its admin.
+fn outlet_role_state(creator: &str) -> Result<ContextRoleState, String> {
+    let ceiling = CapabilityCeiling::new([
+        Capability::OutletRegister,
+        Capability::OutletCallAll,
+        Capability::MessagesRead,
+        Capability::MessagesWrite,
+    ]);
+    ContextRoleState::new(
+        "outlet-demo",
+        creator,
+        ContextMode::Encrypted,
+        ceiling,
+        vec![],
+        &scp_clock::SystemClock,
+    )
+    .map_err(|e| e.to_string())
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,20 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     handle.transition_to(&ContextState::Active)?;
 
     // 2. Build role state with outlet capabilities in the ceiling.
-    let ceiling = CapabilityCeiling::new([
-        Capability::OutletRegister,
-        Capability::OutletCallAll,
-        Capability::MessagesRead,
-        Capability::MessagesWrite,
-    ]);
-    let role_state = ContextRoleState::new(
-        "outlet-demo",
-        &*creator,
-        ceiling,
-        vec![],
-        &scp_clock::SystemClock,
-    )
-    .map_err(|e| e.to_string())?;
+    let role_state = outlet_role_state(&creator)?;
 
     // 3. Create a outlet registry and register a calculator outlet.
     let mut registry = OutletRegistry::new();

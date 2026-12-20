@@ -295,6 +295,7 @@ async fn phase2_end_to_end_integration() {
     let mut role_state = ContextRoleState::new(
         context_id,
         alice_did.to_string(),
+        scp_protocol::context::ContextMode::Encrypted,
         ceiling.clone(),
         vec![],
         &scp_clock::SystemClock,

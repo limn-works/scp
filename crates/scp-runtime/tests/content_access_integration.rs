@@ -738,19 +738,21 @@ async fn tier2_global_block_propagation() {
 }
 
 // =========================================================================
-// Test 3: Tier 3 governance write revocation in broadcast
+// Test 3: Tier 3 governance write revocation
 // =========================================================================
 
-/// Tier 3 governance-gated content access control in broadcast context.
+/// Tier 3 governance-gated write access control in an encrypted context.
 ///
-/// Creates a context with Author as a member.
+/// Creates a context with Author as a member holding the built-in `member`
+/// role, which gives `messages:write`. An encrypted context has no `author`
+/// role (spec 05 §5.5.1).
 /// - Governance `Revoke { access: AccessScope::Both }` on Author.
 /// - Verify Author cannot publish new messages.
 /// - `RestoreAccess { access: AccessScope::Write }` -> Author can publish again (forward-only).
 #[tokio::test]
-async fn tier3_governance_revoke_write_access_broadcast() {
+async fn tier3_governance_revoke_write_access() {
     let manager = new_manager();
-    let ctx_id = "ctx-tier3-broadcast";
+    let ctx_id = "ctx-tier3-write";
 
     let params = ContextParams {
         ceiling: governance_ceiling(),
@@ -782,7 +784,7 @@ async fn tier3_governance_revoke_write_access_broadcast() {
             &alice(),
             GovernanceAction::AddMember {
                 did: author_did(),
-                role: "author".into(),
+                role: "member".into(),
             },
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )

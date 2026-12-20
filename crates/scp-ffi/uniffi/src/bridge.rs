@@ -30553,6 +30553,7 @@ mod tests {
         let role_state = scp_core::context::roles::ContextRoleState::new(
             "ctx-no-handle",
             "did:dht:z6MkAgent",
+            scp_core::context::ContextMode::Encrypted,
             scp_core::context::roles::default_ceiling(),
             vec![],
             &scp_clock::SystemClock,

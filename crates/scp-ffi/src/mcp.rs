@@ -2882,6 +2882,7 @@ mod tests {
         scp_core::context::roles::ContextRoleState::new(
             ctx_id,
             creator_did,
+            scp_core::context::ContextMode::Encrypted,
             scp_core::context::roles::default_ceiling(),
             vec![],
             &scp_clock::SystemClock,

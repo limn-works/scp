@@ -122,11 +122,22 @@ const CAP_MEMBER_BAN: &str = "member:ban";
 // Template definitions
 // ---------------------------------------------------------------------------
 
-/// Returns the messaging-only ceiling: `messages:read` + `messages:write`.
+/// Returns the paid-broadcast ceiling: `messages:read` + `messages:write` +
+/// the creator's `member:invite`, `role:assign` and `context:close`.
 ///
-/// Used by broadcast templates where `member:ban` is not applicable.
-fn messaging_ceiling() -> Vec<Capability> {
-    vec![Capability::MessagesRead, Capability::MessagesWrite]
+/// Used by the paid-broadcast template (spec 05 §5.12.1), where `member:ban`
+/// is not applicable. The creator holds `admin`, whose capabilities are the
+/// ceiling, so the ceiling holds the creator's right to add an author
+/// (`member:invite`), assign a role (`role:assign`) and close the context
+/// (`context:close`).
+fn broadcast_messaging_ceiling() -> Vec<Capability> {
+    vec![
+        Capability::MessagesRead,
+        Capability::MessagesWrite,
+        Capability::MemberInvite,
+        Capability::RoleAssign,
+        Capability::ContextClose,
+    ]
 }
 
 /// Returns the messaging ceiling with ban: `messages:read` + `messages:write`
@@ -159,19 +170,26 @@ fn messaging_outlet_call_ban_ceiling() -> Vec<Capability> {
     ]
 }
 
-/// Returns the messaging + full outlets ceiling: messaging +
-/// `outlet:query:*` + `outlet:call:*` + `outlet:register`.
+/// Returns the public- and gated-broadcast ceiling: messaging +
+/// `outlet:query:*` + `outlet:call:*` + `outlet:register` + the creator's
+/// `member:invite`, `role:assign` and `context:close`.
 ///
-/// Used by broadcast templates (spec section 5.12.1) where participants can
-/// both invoke and register outlets. Does NOT include `member:ban` —
-/// broadcast contexts do not support member banning.
-fn messaging_outlets_ceiling() -> Vec<Capability> {
+/// Used by the public-broadcast and gated-broadcast templates (spec 05
+/// §5.12.1), where participants can both invoke and register outlets. Does
+/// NOT include `member:ban` — broadcast contexts do not support member
+/// banning. The creator holds `admin`, whose capabilities are the ceiling, so
+/// the ceiling holds the creator's right to add an author (`member:invite`),
+/// assign a role (`role:assign`) and close the context (`context:close`).
+fn broadcast_messaging_outlets_ceiling() -> Vec<Capability> {
     vec![
         Capability::MessagesRead,
         Capability::MessagesWrite,
         Capability::OutletQueryAll,
         Capability::OutletCallAll,
         Capability::OutletRegister,
+        Capability::MemberInvite,
+        Capability::RoleAssign,
+        Capability::ContextClose,
     ]
 }
 
@@ -403,7 +421,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
         },
         TemplateId::PublicBroadcast => ContextParams {
             mode: ContextMode::Broadcast,
-            ceiling: messaging_outlets_ceiling(),
+            ceiling: broadcast_messaging_outlets_ceiling(),
             ceiling_policy: CeilingPolicy::Immutable,
             promotion_policy: PromotionPolicy::NoPromotion,
             roles: Vec::new(),
@@ -435,7 +453,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
         },
         TemplateId::GatedBroadcast => ContextParams {
             mode: ContextMode::Broadcast,
-            ceiling: messaging_outlets_ceiling(),
+            ceiling: broadcast_messaging_outlets_ceiling(),
             ceiling_policy: CeilingPolicy::Immutable,
             promotion_policy: PromotionPolicy::NoPromotion,
             roles: Vec::new(),
@@ -529,7 +547,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
         // subscriber admission. economic_policy is caller-provided.
         TemplateId::PaidBroadcast => ContextParams {
             mode: ContextMode::Broadcast,
-            ceiling: messaging_ceiling(),
+            ceiling: broadcast_messaging_ceiling(),
             ceiling_policy: CeilingPolicy::Immutable,
             promotion_policy: PromotionPolicy::NoPromotion,
             roles: Vec::new(),
@@ -1055,7 +1073,7 @@ mod tests {
     fn public_broadcast_params_have_correct_fields() {
         let params = template_params(&TemplateId::PublicBroadcast);
         assert_eq!(params.mode, ContextMode::Broadcast);
-        assert_eq!(params.ceiling.len(), 5);
+        assert_eq!(params.ceiling.len(), 8);
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MESSAGES_READ));
         assert!(
             params
@@ -1107,7 +1125,7 @@ mod tests {
     fn gated_broadcast_params_have_correct_fields() {
         let params = template_params(&TemplateId::GatedBroadcast);
         assert_eq!(params.mode, ContextMode::Broadcast);
-        assert_eq!(params.ceiling.len(), 5);
+        assert_eq!(params.ceiling.len(), 8);
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MESSAGES_READ));
         assert!(
             params
@@ -1615,7 +1633,7 @@ mod tests {
     fn from_template_public_broadcast_produces_valid_params() {
         let params = ContextParams::from_template(TemplateId::PublicBroadcast);
         assert_eq!(params.mode, ContextMode::Broadcast);
-        assert_eq!(params.ceiling.len(), 5);
+        assert_eq!(params.ceiling.len(), 8);
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(params.template_id, Some(TemplateId::PublicBroadcast));
     }
@@ -1624,7 +1642,7 @@ mod tests {
     fn from_template_gated_broadcast_produces_valid_params() {
         let params = ContextParams::from_template(TemplateId::GatedBroadcast);
         assert_eq!(params.mode, ContextMode::Broadcast);
-        assert_eq!(params.ceiling.len(), 5);
+        assert_eq!(params.ceiling.len(), 8);
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(params.template_id, Some(TemplateId::GatedBroadcast));
     }
@@ -1815,7 +1833,7 @@ mod tests {
     fn paid_broadcast_params_have_correct_fields() {
         let params = template_params(&TemplateId::PaidBroadcast);
         assert_eq!(params.mode, ContextMode::Broadcast);
-        assert_eq!(params.ceiling.len(), 2);
+        assert_eq!(params.ceiling.len(), 5);
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MESSAGES_READ));
         assert!(
             params
@@ -1909,6 +1927,82 @@ mod tests {
         let mut params = template_params(&TemplateId::PaidBroadcast);
         params.economic_policy = Some(paid_broadcast_policy());
         assert!(validate_against_template(&params).is_ok());
+    }
+
+    /// The creator rights spec 05 §5.12.1 puts in each broadcast template's
+    /// ceiling: adding an author, assigning a role and closing the context.
+    const CREATOR_RIGHTS: [Capability; 3] = [
+        Capability::MemberInvite,
+        Capability::RoleAssign,
+        Capability::ContextClose,
+    ];
+
+    /// The parameters of broadcast template `id`, with the economic policy
+    /// the paid-broadcast template requires.
+    fn broadcast_template_params(id: TemplateId) -> ContextParams {
+        let mut params = template_params(&id);
+        if id == TemplateId::PaidBroadcast {
+            params.economic_policy = Some(paid_broadcast_policy());
+        }
+        params
+    }
+
+    /// Spec 05 §5.12.1: each broadcast template's ceiling holds the creator's
+    /// invite, role-assign and close rights, the template validates, and the
+    /// creator's `admin` role gives each right in a context that has the
+    /// built-in `author`.
+    #[test]
+    fn broadcast_templates_validate_with_creator_rights_in_ceiling() {
+        for id in [
+            TemplateId::PublicBroadcast,
+            TemplateId::GatedBroadcast,
+            TemplateId::PaidBroadcast,
+        ] {
+            let params = broadcast_template_params(id);
+            assert_eq!(params.mode, ContextMode::Broadcast, "{id:?}");
+            validate_against_template(&params).unwrap();
+            let state = crate::context::roles::ContextRoleState::from_genesis(
+                "ctx-broadcast",
+                "did:dht:creator",
+                &params,
+                &scp_clock::SystemClock,
+            )
+            .unwrap();
+            for cap in &CREATOR_RIGHTS {
+                assert!(params.ceiling.contains(cap), "{id:?} ceiling lacks {cap}");
+                assert!(
+                    state.member_has_capability("did:dht:creator", cap),
+                    "{id:?}: the creator's admin role lacks {cap}"
+                );
+            }
+            assert!(state.role_definition("author").is_some(), "{id:?}");
+        }
+    }
+
+    /// A broadcast template's ceiling without the three creator rights, the
+    /// ceiling the templates held before spec 05 §5.12.1 added them, fails
+    /// the template check on its ceiling.
+    #[test]
+    fn broadcast_template_old_ceiling_is_rejected() {
+        for id in [
+            TemplateId::PublicBroadcast,
+            TemplateId::GatedBroadcast,
+            TemplateId::PaidBroadcast,
+        ] {
+            let mut params = broadcast_template_params(id);
+            params.ceiling.retain(|cap| !CREATOR_RIGHTS.contains(cap));
+            let err = validate_against_template(&params).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TemplateError::Mismatch {
+                        field: "ceiling",
+                        ..
+                    }
+                ),
+                "{id:?}: got {err}"
+            );
+        }
     }
 
     #[test]
@@ -2044,7 +2138,7 @@ mod tests {
     fn from_template_paid_broadcast_produces_valid_params() {
         let params = ContextParams::from_template(TemplateId::PaidBroadcast);
         assert_eq!(params.mode, ContextMode::Broadcast);
-        assert_eq!(params.ceiling.len(), 2);
+        assert_eq!(params.ceiling.len(), 5);
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
         assert_eq!(params.governance, GovernanceModel::SingleAdmin);

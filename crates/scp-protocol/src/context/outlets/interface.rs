@@ -1981,6 +1981,7 @@ mod tests {
         ContextRoleState::new(
             context_id,
             creator_did,
+            crate::context::ContextMode::Encrypted,
             test_ceiling(),
             vec![],
             &scp_clock::SystemClock,

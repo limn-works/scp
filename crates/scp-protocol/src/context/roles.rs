@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use scp_clock::Clock;
 
 use super::ContextError;
-use super::params::{CeilingPolicy, ContextParams, GovernanceModel};
+use super::params::{CeilingPolicy, ContextMode, ContextParams, GovernanceModel};
 use crate::crypto::ucan::nonce::generate_nonce;
 
 // ---------------------------------------------------------------------------
@@ -1406,7 +1406,8 @@ pub fn builtin_observer(ceiling: &CapabilityCeiling) -> RoleDefinition {
     RoleDefinition::new_unchecked("observer", capabilities)
 }
 
-/// Returns the `author` broadcast-specific role definition.
+/// Returns the `author` role definition, a built-in role of a broadcast
+/// context only (spec 05 §5.5.1).
 ///
 /// Authors can write and read messages and invoke any registered Query or
 /// Action outlet. Designed for one-to-many publishing scenarios
@@ -1428,12 +1429,12 @@ pub fn builtin_author(ceiling: &CapabilityCeiling) -> RoleDefinition {
     RoleDefinition::new_unchecked("author", capabilities)
 }
 
-/// Returns the `subscriber` broadcast-specific role definition.
+/// Returns the `subscriber` role definition of a broadcast context.
 ///
-/// Subscribers can only read messages. Designed for broadcast contexts
-/// (spec section 5.14). The capability is intersected with the ceiling.
-///
-/// See ADR-009 acceptance criterion 2.
+/// Subscribers can only read messages. The capability is intersected with the
+/// ceiling.
+// Stub — see SCP-227: a subscriber holds no role (spec 05 §5.6.1); this
+// built-in exists while the shipped subscribe path assigns it.
 #[must_use]
 pub fn builtin_subscriber(ceiling: &CapabilityCeiling) -> RoleDefinition {
     let desired = HashSet::from([Capability::MessagesRead]);
@@ -1457,9 +1458,11 @@ pub fn builtin_roles(ceiling: &CapabilityCeiling) -> Vec<RoleDefinition> {
     ]
 }
 
-/// Returns all broadcast-specific built-in role definitions for a given ceiling.
+/// Returns the built-in roles of a broadcast context beyond [`builtin_roles`].
 ///
-/// Includes `author` and `subscriber`.
+/// They are `author` (spec 05 §5.5.1) and `subscriber`, which
+/// [`builtin_subscriber`] keeps under its stub, each over `ceiling`. An
+/// encrypted context holds neither.
 #[must_use]
 pub fn builtin_broadcast_roles(ceiling: &CapabilityCeiling) -> Vec<RoleDefinition> {
     vec![builtin_author(ceiling), builtin_subscriber(ceiling)]
@@ -1555,10 +1558,18 @@ pub enum RoleError {
     #[error("member \"{0}\" is not in the context")]
     MemberNotInContext(String),
 
-    /// A custom role name is invalid (empty, too long, uses reserved name,
-    /// or contains invalid characters).
+    /// A custom role name is invalid (empty, too long, or contains invalid
+    /// characters).
     #[error("invalid role name: {0}")]
     InvalidRoleName(String),
+
+    /// A custom role takes the name of a built-in role, which spec 05
+    /// §5.12.3.5 reserves in either mode.
+    #[error("'{name}' is a reserved built-in role name")]
+    ReservedRoleName {
+        /// The reserved name the custom role took.
+        name: String,
+    },
 
     /// A context lifecycle error occurred during role assignment.
     #[error("context error: {0}")]
@@ -1968,11 +1979,13 @@ impl HeldCapabilities<'_> {
     }
 }
 
-/// The role definitions a context with genesis ceiling `ceiling` and genesis
-/// custom roles `custom_roles` holds: the built-in and built-in broadcast roles
-/// over `ceiling`, then each custom role, which must have a valid name and lie
-/// within `ceiling`.
+/// The role definitions a context of `mode` with genesis ceiling `ceiling`
+/// and genesis custom roles `custom_roles` holds: the built-in roles of `mode`
+/// over `ceiling` (spec 05 §5.5.1: [`builtin_roles`], and in a broadcast
+/// context [`builtin_broadcast_roles`] too), then each custom role, which must
+/// have a valid name and lie within `ceiling`.
 fn genesis_role_definitions(
+    mode: ContextMode,
     ceiling: &CapabilityCeiling,
     custom_roles: Vec<RoleDefinition>,
 ) -> Result<HashMap<String, RoleDefinition>, RoleError> {
@@ -1983,9 +1996,13 @@ fn genesis_role_definitions(
         validate_role_name(&role.name)?;
         validate_role_definition(role, ceiling)?;
     }
+    let mode_roles = match mode {
+        ContextMode::Encrypted => Vec::new(),
+        ContextMode::Broadcast => builtin_broadcast_roles(ceiling),
+    };
     Ok(builtin_roles(ceiling)
         .into_iter()
-        .chain(builtin_broadcast_roles(ceiling))
+        .chain(mode_roles)
         .chain(custom_roles)
         .map(|role| (role.name.clone(), role))
         .collect())
@@ -1994,7 +2011,8 @@ fn genesis_role_definitions(
 impl ContextRoleState {
     /// Creates a new `ContextRoleState` with an empty signer set.
     ///
-    /// Built-in roles are automatically added to the role definitions.
+    /// The built-in roles of `mode` are automatically added to the role
+    /// definitions.
     /// The creator is automatically assigned the `admin` role. Production
     /// creation goes through [`Self::from_genesis`], which also seeds the
     /// signer set.
@@ -2002,18 +2020,20 @@ impl ContextRoleState {
     /// # Errors
     ///
     /// Returns [`RoleError::InvalidCeilingCategory`] for a malformed ceiling
-    /// entry, [`RoleError::InvalidRoleName`] for a bad custom role name, and
-    /// [`RoleError::CapabilityOutsideCeiling`] if any custom role definition
-    /// includes capabilities outside the ceiling.
+    /// entry, [`RoleError::InvalidRoleName`] for a bad custom role name,
+    /// [`RoleError::ReservedRoleName`] for a custom role named for a built-in
+    /// role, and [`RoleError::CapabilityOutsideCeiling`] if any custom role
+    /// definition includes capabilities outside the ceiling.
     pub fn new(
         context_id: impl Into<String>,
         creator_did: impl Into<String>,
+        mode: ContextMode,
         ceiling: CapabilityCeiling,
         custom_roles: Vec<RoleDefinition>,
         clock: &dyn Clock,
     ) -> Result<Self, RoleError> {
         let creator_did = creator_did.into();
-        let role_definitions = genesis_role_definitions(&ceiling, custom_roles)?;
+        let role_definitions = genesis_role_definitions(mode, &ceiling, custom_roles)?;
         let mut state = Self {
             context_id: context_id.into(),
             creator_did: creator_did.clone(),
@@ -2035,8 +2055,8 @@ impl ContextRoleState {
     }
 
     /// The role state a context holds at genesis: [`Self::new`] over the
-    /// genesis ceiling and custom `roles` of `params`, with the signer set
-    /// that its `Threshold` model names. Context creation and Welcome join
+    /// mode, the genesis ceiling and the custom `roles` of `params`, with the
+    /// signer set that its `Threshold` model names. Context creation and Welcome join
     /// both build their role state here, so a decoded record's derived
     /// definitions equal what creation built.
     ///
@@ -2060,6 +2080,7 @@ impl ContextRoleState {
         let mut state = Self::new(
             context_id,
             creator_did,
+            params.mode,
             ceiling,
             params.roles.clone(),
             clock,
@@ -2130,8 +2151,9 @@ impl ContextRoleState {
             .validate_entries()
             .map_err(|e| RoleStateError::CeilingMalformed(e.to_string()))?;
         let genesis_ceiling = CapabilityCeiling::new(params.ceiling.iter().cloned());
-        let role_definitions = genesis_role_definitions(&genesis_ceiling, params.roles.clone())
-            .map_err(|e| RoleStateError::GenesisRolesInvalid(e.to_string()))?;
+        let role_definitions =
+            genesis_role_definitions(params.mode, &genesis_ceiling, params.roles.clone())
+                .map_err(|e| RoleStateError::GenesisRolesInvalid(e.to_string()))?;
         for (key, assignment) in &record.assignments {
             if *key != assignment.member_did {
                 return Err(RoleStateError::AssignmentKeyMismatch {
@@ -2189,10 +2211,12 @@ impl ContextRoleState {
     ///
     /// # Errors
     ///
-    /// [`RoleError::InvalidCeilingCategory`], [`RoleError::InvalidRoleName`]
-    /// or [`RoleError::CapabilityOutsideCeiling`].
+    /// [`RoleError::InvalidCeilingCategory`], [`RoleError::InvalidRoleName`],
+    /// [`RoleError::ReservedRoleName`] or
+    /// [`RoleError::CapabilityOutsideCeiling`].
     pub fn check_genesis_roles(params: &ContextParams) -> Result<(), RoleError> {
         genesis_role_definitions(
+            params.mode,
             &CapabilityCeiling::new(params.ceiling.iter().cloned()),
             params.roles.clone(),
         )
@@ -3191,17 +3215,20 @@ pub fn system_assign_role(
 /// unbounded growth.
 pub const MAX_ROLE_NAME_LENGTH: usize = 64;
 
-/// Built-in role names that custom roles MUST NOT shadow.
+/// Built-in role names that custom roles MUST NOT shadow, in either mode.
 ///
-/// These are the protocol-defined role names from §5.5 and §5.14. Custom
-/// roles using these names would collide with built-in role constructors,
-/// causing ambiguous role resolution.
+/// Spec 05 §5.12.3.5 reserves `admin`, `moderator`, `member`, `observer` and
+/// `author`: the built-in roles of both modes (§5.5.1). Custom roles using
+/// these names would collide with built-in role constructors, causing
+/// ambiguous role resolution.
 const RESERVED_ROLE_NAMES: &[&str] = &[
     "admin",
     "moderator",
     "member",
     "observer",
     "author",
+    // Stub — see SCP-227: a subscriber holds no role (spec 05 §5.6.1); this
+    // built-in exists while the shipped subscribe path assigns it.
     "subscriber",
 ];
 
@@ -3216,7 +3243,8 @@ const RESERVED_ROLE_NAMES: &[&str] = &[
 ///
 /// # Errors
 ///
-/// Returns [`RoleError::InvalidRoleName`] on validation failure.
+/// Returns [`RoleError::ReservedRoleName`] for a reserved name and
+/// [`RoleError::InvalidRoleName`] for every other validation failure.
 pub fn validate_role_name(name: &str) -> Result<(), RoleError> {
     if name.is_empty() {
         return Err(RoleError::InvalidRoleName(
@@ -3232,9 +3260,9 @@ pub fn validate_role_name(name: &str) -> Result<(), RoleError> {
     }
 
     if RESERVED_ROLE_NAMES.contains(&name) {
-        return Err(RoleError::InvalidRoleName(format!(
-            "'{name}' is a reserved built-in role name"
-        )));
+        return Err(RoleError::ReservedRoleName {
+            name: name.to_owned(),
+        });
     }
 
     // Format: lowercase ASCII letters, digits, hyphens, underscores.
@@ -3830,6 +3858,7 @@ mod tests {
         let state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -3843,12 +3872,101 @@ mod tests {
         let assignment = state.assignments.get("did:dht:creator").unwrap();
         assert_eq!(assignment.role_name, "admin");
 
-        // Built-in roles are available.
+        // The built-in roles of an encrypted context are available.
         assert!(state.role_definitions.contains_key("admin"));
+        assert!(state.role_definitions.contains_key("moderator"));
         assert!(state.role_definitions.contains_key("member"));
         assert!(state.role_definitions.contains_key("observer"));
-        assert!(state.role_definitions.contains_key("author"));
-        assert!(state.role_definitions.contains_key("subscriber"));
+    }
+
+    /// The role state creation and a Welcome join build for a context of
+    /// `mode` over [`test_ceiling`] with no custom role.
+    fn mode_genesis_state(mode: ContextMode) -> ContextRoleState {
+        let params = ContextParams {
+            mode,
+            ceiling: test_ceiling().iter().cloned().collect(),
+            ..ContextParams::default()
+        };
+        ContextRoleState::from_genesis(
+            "ctx-mode",
+            "did:dht:creator",
+            &params,
+            &scp_clock::SystemClock,
+        )
+        .unwrap()
+    }
+
+    /// Spec 05 §5.5.1: an encrypted context has the four built-in roles and
+    /// no `author`, so assigning `author` fails as for any undefined role.
+    #[test]
+    fn encrypted_context_has_no_author_role() {
+        let mut state = mode_genesis_state(ContextMode::Encrypted);
+        let mut names: Vec<&str> = state.role_definitions().map(|r| r.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["admin", "member", "moderator", "observer"]);
+        assert!(state.role_definition("subscriber").is_none());
+        let err = state
+            .system_assign_role("did:dht:creator", "author", &scp_clock::SystemClock)
+            .unwrap_err();
+        assert!(
+            matches!(&err, RoleError::RoleNotFound(name) if name == "author"),
+            "got {err}"
+        );
+    }
+
+    /// Spec 05 §5.5.1: a broadcast context has the four built-in roles and
+    /// `author`, whose capabilities are its row's within the ceiling.
+    #[test]
+    fn broadcast_context_has_author_role() {
+        let mut state = mode_genesis_state(ContextMode::Broadcast);
+        let author = state.role_definition("author").expect("author is built in");
+        assert_eq!(
+            author.capabilities,
+            HashSet::from([
+                Capability::MessagesWrite,
+                Capability::MessagesRead,
+                Capability::OutletCallAll,
+            ]),
+            "the author row intersected with a ceiling that holds no OutletQueryAll"
+        );
+        for name in ["admin", "moderator", "member", "observer"] {
+            assert!(state.role_definition(name).is_some(), "{name}");
+        }
+        state
+            .system_assign_role("did:dht:creator", "author", &scp_clock::SystemClock)
+            .expect("a broadcast context defines author");
+    }
+
+    /// Spec 05 §5.12.3.5: a custom role named for a built-in role is
+    /// rejected with `ReservedRoleName` in either mode, by the genesis check
+    /// creation and a Welcome join run.
+    #[test]
+    fn roles_rejects_builtin_name() {
+        for mode in [ContextMode::Encrypted, ContextMode::Broadcast] {
+            for name in [
+                "admin",
+                "moderator",
+                "member",
+                "observer",
+                "author",
+                "subscriber",
+            ] {
+                let params = ContextParams {
+                    mode,
+                    ceiling: test_ceiling().iter().cloned().collect(),
+                    roles: vec![RoleDefinition::new_unchecked(
+                        name,
+                        HashSet::from([Capability::MessagesRead]),
+                    )],
+                    ..ContextParams::default()
+                };
+                let err = ContextRoleState::check_genesis_roles(&params).unwrap_err();
+                assert!(
+                    matches!(&err, RoleError::ReservedRoleName { name: n } if n == name),
+                    "{mode:?} {name}: got {err}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3868,6 +3986,7 @@ mod tests {
         let state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![custom],
             &scp_clock::SystemClock,
@@ -3889,6 +4008,7 @@ mod tests {
         let result = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![bad_custom],
             &scp_clock::SystemClock,
@@ -3902,6 +4022,7 @@ mod tests {
         let state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling.clone(),
             vec![],
             &scp_clock::SystemClock,
@@ -3922,6 +4043,7 @@ mod tests {
         let state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -3941,6 +4063,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -3982,6 +4105,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4035,6 +4159,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4077,6 +4202,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4118,6 +4244,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4144,6 +4271,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4172,6 +4300,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4216,6 +4345,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-b5-prune",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4274,6 +4404,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-b5-retain",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4330,6 +4461,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-b5-mixed",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4381,6 +4513,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4416,6 +4549,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling.clone(),
             vec![],
             &scp_clock::SystemClock,
@@ -4461,6 +4595,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![custom],
             &scp_clock::SystemClock,
@@ -4493,6 +4628,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-b2-precise",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4536,6 +4672,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-b2-custom",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4586,6 +4723,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-b2-mixed",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -4636,6 +4774,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-b2-restore",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -5600,7 +5739,14 @@ mod tests {
             Capability::MessagesRead,
             Capability::Custom("payments".to_owned()),
         ]);
-        let result = ContextRoleState::new("ctx-1", "did:scp:creator", ceiling, vec![], &clock);
+        let result = ContextRoleState::new(
+            "ctx-1",
+            "did:scp:creator",
+            ContextMode::Encrypted,
+            ceiling,
+            vec![],
+            &clock,
+        );
         assert!(matches!(
             result,
             Err(RoleError::InvalidCeilingCategory(
@@ -5618,7 +5764,15 @@ mod tests {
             Capability::Custom("billing:*".to_owned()),
             Capability::OutletCall("calc".to_owned()),
         ]);
-        ContextRoleState::new("ctx-1", "did:scp:creator", ceiling, vec![], &clock).unwrap();
+        ContextRoleState::new(
+            "ctx-1",
+            "did:scp:creator",
+            ContextMode::Encrypted,
+            ceiling,
+            vec![],
+            &clock,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -5631,9 +5785,15 @@ mod tests {
             Capability::MessagesRead,
             Capability::Custom("payments:approve".to_owned()),
         ]);
-        let mut state =
-            ContextRoleState::new("ctx-1", "did:scp:creator", initial.clone(), vec![], &clock)
-                .unwrap();
+        let mut state = ContextRoleState::new(
+            "ctx-1",
+            "did:scp:creator",
+            ContextMode::Encrypted,
+            initial.clone(),
+            vec![],
+            &clock,
+        )
+        .unwrap();
 
         for malformed in [
             Capability::Custom("payments".to_owned()), // no colon
@@ -5656,8 +5816,15 @@ mod tests {
     fn set_ceiling_accepts_wellformed_replacement() {
         let clock = scp_clock::SystemClock;
         let initial = CapabilityCeiling::new([Capability::MessagesRead]);
-        let mut state =
-            ContextRoleState::new("ctx-1", "did:scp:creator", initial, vec![], &clock).unwrap();
+        let mut state = ContextRoleState::new(
+            "ctx-1",
+            "did:scp:creator",
+            ContextMode::Encrypted,
+            initial,
+            vec![],
+            &clock,
+        )
+        .unwrap();
 
         let replacement = CapabilityCeiling::new([
             Capability::MessagesRead,
@@ -5801,6 +5968,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:scp:creator",
+            ContextMode::Encrypted,
             CapabilityCeiling::new([Capability::MessagesRead]),
             vec![],
             &clock,
@@ -5823,6 +5991,7 @@ mod tests {
         let good = ContextRoleState::new(
             "ctx-1",
             "did:scp:creator",
+            ContextMode::Encrypted,
             CapabilityCeiling::new([
                 Capability::MessagesRead,
                 Capability::Custom("payments:approve".to_owned()),
@@ -5842,6 +6011,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -5897,6 +6067,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![custom],
             &scp_clock::SystemClock,
@@ -5977,7 +6148,7 @@ mod tests {
         ] {
             let err = validate_role_name(name).unwrap_err();
             assert!(
-                matches!(&err, RoleError::InvalidRoleName(msg) if msg.contains("reserved")),
+                matches!(&err, RoleError::ReservedRoleName { name: n } if n == name),
                 "expected reserved name error for '{name}', got: {err}"
             );
         }
@@ -6013,7 +6184,7 @@ mod tests {
         let caps = HashSet::from([Capability::MessagesRead]);
         let err = RoleDefinition::new("admin", caps, &ceiling).unwrap_err();
         assert!(
-            matches!(&err, RoleError::InvalidRoleName(msg) if msg.contains("reserved")),
+            matches!(&err, RoleError::ReservedRoleName { .. }),
             "expected reserved name error, got: {err}"
         );
     }
@@ -6026,13 +6197,14 @@ mod tests {
         let err = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![custom],
             &scp_clock::SystemClock,
         )
         .unwrap_err();
         assert!(
-            matches!(&err, RoleError::InvalidRoleName(msg) if msg.contains("reserved")),
+            matches!(&err, RoleError::ReservedRoleName { .. }),
             "expected reserved name error, got: {err}"
         );
     }
@@ -6236,6 +6408,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-suspend-membership",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -6312,6 +6485,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-governance-suspension",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -6363,6 +6537,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -6419,6 +6594,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -6443,6 +6619,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-1",
             "did:dht:creator",
+            ContextMode::Encrypted,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -6779,6 +6956,7 @@ mod tests {
         let mut state = ContextRoleState::new(
             "ctx-ceiling",
             "did:dht:creator",
+            ContextMode::Encrypted,
             test_ceiling(),
             vec![],
             &scp_clock::SystemClock,
@@ -7520,7 +7698,7 @@ mod tests {
     // --- Property test: the invariant after every public operation ----------
 
     const DIDS: [&str; 3] = ["did:dht:creator", "did:dht:alice", "did:dht:bob"];
-    const ROLES: [&str; 5] = ["admin", "member", "observer", "custom", "ghost"];
+    const ROLES: [&str; 6] = ["admin", "member", "observer", "author", "custom", "ghost"];
 
     fn universe() -> Vec<Capability> {
         vec![
@@ -7854,6 +8032,7 @@ mod tests {
         /// field-granular seam agrees, and no role definition has changed.
         #[test]
         fn held_capabilities_match_independent_model(
+            broadcast in proptest::bool::ANY,
             start in proptest::collection::vec(0..universe().len(), 0..6),
             ops in proptest::collection::vec(op(), 1..40)
         ) {
@@ -7868,12 +8047,20 @@ mod tests {
                 &CapabilityCeiling::new(universe()),
             )
             .unwrap();
-            let params = threshold_params(
-                universe(),
-                &[DIDS[1]],
-                CeilingPolicy::Governed,
-                vec![custom.clone()],
-            );
+            let mode = if broadcast {
+                ContextMode::Broadcast
+            } else {
+                ContextMode::Encrypted
+            };
+            let params = ContextParams {
+                mode,
+                ..threshold_params(
+                    universe(),
+                    &[DIDS[1]],
+                    CeilingPolicy::Governed,
+                    vec![custom.clone()],
+                )
+            };
             let mut state = ContextRoleState::from_genesis(
                 "ctx-prop",
                 DIDS[0],
@@ -7890,10 +8077,13 @@ mod tests {
             let mut roles: HashMap<String, HashSet<Capability>> = HashMap::from([
                 ("custom".to_owned(), custom.capabilities),
             ]);
-            for role in builtin_roles(&CapabilityCeiling::new(universe()))
-                .into_iter()
-                .chain(builtin_broadcast_roles(&CapabilityCeiling::new(universe())))
-            {
+            // The model's built-in roles follow spec 05 §5.5.1: a broadcast
+            // context also holds `author`, and an encrypted one does not.
+            let mut builtins = builtin_roles(&CapabilityCeiling::new(universe()));
+            if broadcast {
+                builtins.extend(builtin_broadcast_roles(&CapabilityCeiling::new(universe())));
+            }
+            for role in builtins {
                 roles.insert(role.name, role.capabilities);
             }
             let mut model = Model {
