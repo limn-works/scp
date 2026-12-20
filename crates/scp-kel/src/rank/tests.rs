@@ -16,10 +16,12 @@ use proptest::prelude::*;
 use scp_did::KeyCondition;
 
 use self::chain_support::{
-    Base, Error, Key, Recovery, Ring, Wire, fixes, group, key_state_on, sha256, signed, unit,
-    unit_of, v41, v41_changed, v41_next, v41_v54, v41_v55, v42,
+    Base, Error, Key, Recovery, Ring, Wire, fixes, group, key_state_on, rotated, sha256, signed,
+    unit, unit_of, v41, v41_next, v41_v54, v41_v55, v42,
 };
-use self::fixtures::{TestResult, V41_DIGEST, V42_AUTHENTICATOR_DATA, V54_DIGEST, V55_DIGEST};
+use self::fixtures::{
+    TestResult, V41_DIGEST, V42_AUTHENTICATOR_DATA, V54_DIGEST, V55_DIGEST, v41_snapshot,
+};
 use super::holder::{AcceptedChainHolder, HoldError, HoldOutcome};
 use super::{
     Admission, ChainPairing, Divergence, ForkRank, Rerank, ResolveError, SetResolution, TieClass,
@@ -178,7 +180,7 @@ impl Branch {
             unit_lens: vec![u64::try_from(unit_len)?],
             chain,
             base,
-            snapshot: v41_changed()?,
+            snapshot: v41_snapshot()?,
             next: v41_next()?,
             kinds: Vec::new(),
             ids: Vec::new(),
@@ -209,20 +211,18 @@ impl Branch {
         Ok(())
     }
 
-    /// Appends one event of `kind`, built by `owner`: every label and
-    /// interval names the owner and the position, so two owners never build
-    /// one event.
+    /// Appends one event of `kind`, built by `owner`: every label names the
+    /// owner and the position, so two owners never build one event.
     fn push(&mut self, keys: &mut Keys, kind: Kind, owner: u32) -> TestResult {
         let position = u32::try_from(self.ids.len())? + 1;
         let label = |role: &str| format!("rank-{owner}-{position}-{role}");
         match kind {
             Kind::KeyState => {
-                let mut snapshot = self.snapshot.clone();
-                snapshot.witnessing_interval = 10_000 + 100 * owner + position;
+                let snapshot = rotated(&self.snapshot, &label("active"));
                 let preimage = key_state_on(&self.base, snapshot.clone());
                 let unit = keys.sign(&self.base, &preimage)?;
                 self.append(&preimage, unit, self.base.root.clone())?;
-                self.snapshot = snapshot;
+                self.snapshot = current_only(&snapshot);
             }
             Kind::Reveal => {
                 let fresh = keys.point(&label("next"));
@@ -931,8 +931,7 @@ fn base64url(bytes: &[u8]) -> String {
 /// origin, so the units differ in bytes and length and share the digest.
 fn assertion_copies(keys: &Keys) -> Result<(EventPreimage, Vec<u8>, Vec<u8>), Error> {
     let base = v41()?;
-    let mut snapshot = v41_changed()?;
-    snapshot.witnessing_interval = 7_300;
+    let snapshot = rotated(&v41_snapshot()?, "rank-assertion-active");
     let mut preimage = key_state_on(&base, snapshot);
     let root = preimage.signer_groups.first_mut().ok_or("a root group")?;
     root.forms = vec![SignatureForm::WebAuthnAssertion];
@@ -975,9 +974,8 @@ fn extension_keeps_the_held_copy_of_a_shared_event() -> TestResult {
     let fields = Wire::of(&preimage).fields();
     let held = v41.then(&fields, first.clone(), v41.root.clone());
     let copied = v41.then(&fields, second, v41.root.clone());
-    let mut later = v41_changed()?;
-    later.witnessing_interval = 7_400;
-    let next = key_state_on(&copied, later);
+    let held_snapshot = preimage.key_state.as_ref().ok_or("a KeyState's snapshot")?;
+    let next = key_state_on(&copied, rotated(held_snapshot, "rank-extension-active"));
     let next_unit = keys.sign(&copied, &next)?;
     let next_len = next_unit.len();
     let extension = copied.then(&Wire::of(&next).fields(), next_unit, v41.root);
@@ -1044,18 +1042,25 @@ mod retention;
 
 mod verdict;
 
-/// Vector 41 extended by `count` `KeyState` events, each changing only the
-/// witnessing interval, to `base_interval + i` at the i-th.
-fn key_state_run(keys: &Keys, from: &Base, count: u32, base_interval: u32) -> Result<Base, Error> {
+/// `from`, whose head snapshot is `head`, extended by `count` `KeyState`
+/// events, the i-th rotating `#active` to the key `"{label}-{i}"` seeds,
+/// with the head snapshot the run ends on.
+fn key_state_run(
+    keys: &Keys,
+    from: &Base,
+    head: &KeyStateSnapshot,
+    count: u32,
+    label: &str,
+) -> Result<(Base, KeyStateSnapshot), Error> {
     let mut base = from.clone();
+    let mut snapshot = head.clone();
     for step in 1..=count {
-        let mut changed = v41_changed()?;
-        changed.witnessing_interval = base_interval + step;
-        let preimage = key_state_on(&base, changed);
+        snapshot = rotated(&snapshot, &format!("{label}-{step}"));
+        let preimage = key_state_on(&base, snapshot.clone());
         let unit = keys.sign(&base, &preimage)?;
         base = base.then(&Wire::of(&preimage).fields(), unit, base.root.clone());
     }
-    Ok(base)
+    Ok((base, snapshot))
 }
 
 /// The units of `base` from position `from` on.
@@ -1118,7 +1123,7 @@ fn retained_log_refuses_frames_frame_admission_refuses() -> TestResult {
     use crate::{FrameRefusal, RetainedChain, RetainedLog};
 
     let keys = Keys::new()?;
-    let run = key_state_run(&keys, &v41()?, 2, 7_200)?;
+    let (run, _) = key_state_run(&keys, &v41()?, &v41_snapshot()?, 2, "rank-run")?;
     let mut log = RetainedLog::new(run.identifier);
     let empty: [&[u8]; 0] = [];
     assert_eq!(log.admit(&empty), Err(FrameRefusal::Empty));
@@ -1164,10 +1169,10 @@ fn retained_log_refuses_a_unit_that_does_not_extend_the_one_before() -> TestResu
     use crate::{EventDefect, FrameRefusal, RetainedChain, RetainedLog};
 
     let keys = Keys::new()?;
-    let e4 = key_state_run(&keys, &v41()?, 4, 7_200)?;
-    let e5 = key_state_run(&keys, &e4, 1, 8_000)?;
-    let f5 = key_state_run(&keys, &e4, 1, 9_000)?;
-    let g6 = key_state_run(&keys, &e5, 1, 10_000)?;
+    let (e4, e4_head) = key_state_run(&keys, &v41()?, &v41_snapshot()?, 4, "rank-e")?;
+    let (e5, e5_head) = key_state_run(&keys, &e4, &e4_head, 1, "rank-e5")?;
+    let (f5, _) = key_state_run(&keys, &e4, &e4_head, 1, "rank-f5")?;
+    let (g6, _) = key_state_run(&keys, &e5, &e5_head, 1, "rank-g6")?;
     let mut log = RetainedLog::new(e5.identifier);
     assert_eq!(log.admit(&units_from(&e5, 0))?, first_held());
 

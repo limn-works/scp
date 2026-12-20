@@ -13,7 +13,6 @@ mod error;
 mod event;
 mod event_codec;
 mod key_event_signer;
-mod node_id;
 mod preimage;
 mod rank;
 pub mod recovery_store;
@@ -45,7 +44,6 @@ pub use key_event_signer::{
     CUSTODY_PROBE_CHALLENGE_LEN, CustodyProbe, KeyEventSignError, KeyEventSigner, MaybeSend,
     ProbeNonceError, ProbeSignature,
 };
-pub use node_id::{NodeKeyError, derive_node_id, parse_node_key};
 pub use preimage::{
     EncodedPreimage, decode_preimage, derive_identifier, encode_preimage, key_event_seal,
     prerotation_commitment,
@@ -74,6 +72,6 @@ pub use validate::{
     key_state_at, replay, validate_entry, validate_inception,
 };
 pub use verdict::{
-    Classification, ClassifyError, InconclusiveCause, OperatorProof, ResolutionInput,
-    ResolutionVerdict, ResolvedState, SequenceRange, SourceExhaustion, SourceRead, classify,
+    Classification, ClassifyError, InconclusiveCause, ResolutionInput, ResolutionVerdict,
+    ResolvedState, SequenceRange, SourceExhaustion, SourceListing, SourceRead, classify,
 };

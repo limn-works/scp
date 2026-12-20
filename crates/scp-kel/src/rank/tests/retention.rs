@@ -26,7 +26,7 @@ use super::{
     Branch, Error, Keys, Kind, TestResult, Wire, assertion_copies, chain_of, first_held,
     key_state_on, v41_digest,
 };
-use super::{v41, v41_changed};
+use super::{rotated, v41};
 use crate::ValidatedChain;
 
 /// The accepted basis: Vector 41, then owner 0's `KeyState`.
@@ -303,9 +303,8 @@ fn byte_different_copy_served_second_never_displaces_the_held_copy() -> TestResu
     let fields = Wire::of(&preimage).fields();
     let held = v41.then(&fields, first.clone(), v41.root.clone());
     let copied = v41.then(&fields, second.clone(), v41.root.clone());
-    let mut later = v41_changed()?;
-    later.witnessing_interval = 7_400;
-    let next = key_state_on(&copied, later);
+    let held_snapshot = preimage.key_state.as_ref().ok_or("a KeyState's snapshot")?;
+    let next = key_state_on(&copied, rotated(held_snapshot, "rank-extension-active"));
     let next_unit = keys.sign(&copied, &next)?;
     let extension = copied.then(&Wire::of(&next).fields(), next_unit, v41.root);
 
@@ -341,9 +340,8 @@ fn moved_basis_keeps_the_held_copy() -> TestResult {
     let fields = Wire::of(&preimage).fields();
     let held = v41.then(&fields, first.clone(), v41.root.clone());
     let copied = v41.then(&fields, second.clone(), v41.root.clone());
-    let mut later = v41_changed()?;
-    later.witnessing_interval = 7_400;
-    let next = key_state_on(&copied, later);
+    let held_snapshot = preimage.key_state.as_ref().ok_or("a KeyState's snapshot")?;
+    let next = key_state_on(&copied, rotated(held_snapshot, "rank-extension-active"));
     let next_unit = keys.sign(&copied, &next)?;
     let extension = copied.then(&Wire::of(&next).fields(), next_unit, v41.root);
 

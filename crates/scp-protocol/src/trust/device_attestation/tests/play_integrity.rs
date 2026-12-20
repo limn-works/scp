@@ -20,9 +20,9 @@ use scp_did::{
     KeyCondition, KeyEntry, KeyRole,
 };
 use scp_kel::{
-    Continuation, EventPreimage, InceptionFields, KeyStateSnapshot, OperatorProof, ResolutionInput,
-    ResolutionVerdict, ResolvedState, SignatureForm, SignerGroup, SourceExhaustion, SourceRead,
-    classify, encode_preimage, prerotation_commitment,
+    Continuation, EventPreimage, InceptionFields, KeyStateSnapshot, ResolutionInput,
+    ResolutionVerdict, ResolvedState, SignatureForm, SignerGroup, SourceExhaustion, SourceListing,
+    SourceRead, classify, encode_preimage, prerotation_commitment,
 };
 use sha2::{Digest, Sha256};
 
@@ -207,18 +207,16 @@ impl Identity {
     }
 
     /// The key state a first-contact resolution at `resolved_at` since the
-    /// epoch accepts: two sources, read to the end under two distinct proven
-    /// operator keys, serve the log (R11's floor).
+    /// epoch accepts: three listed sources, each read to the end, serve the
+    /// log (R11's floor).
     fn resolved_at(&self, resolved_at: Duration) -> BoxResult<ResolvedState> {
-        let source = |name: &str, operator: u8| SourceRead {
+        let source = |name: &str| SourceRead {
             name: name.to_owned(),
             units: self.units.clone(),
             exhaustion: SourceExhaustion::Exhausted,
-            proof: OperatorProof::Verified {
-                operator_key: [operator; 33],
-            },
+            listing: SourceListing::Listed,
         };
-        let reads = [source("relay-a", 0x02), source("relay-b", 0x03)];
+        let reads = [source("node-a"), source("node-b"), source("node-c")];
         let classification = classify(ResolutionInput {
             identifier: self.identifier,
             held: None,
@@ -268,8 +266,6 @@ fn reference_active_state(root_seed: [u8; 32], active_seed: [u8; 32]) -> BoxResu
                 entry(root_seed, EntryRole::RootMember),
                 entry(active_seed, EntryRole::Active),
             ],
-            witnesses: vec![Identifier::from_bytes([0x77; 32])],
-            witnessing_interval: 3600,
             service_key_role: KeyRole::Active,
             delegator: Identifier::ZERO,
         },

@@ -58,8 +58,12 @@ pub const MAX_EVENTS_PER_FRAME: u32 = 16;
 /// §3.10.13).
 pub const MAX_SERVICE_RECORD_ENTRIES: u32 = 64;
 
-/// The most witnesses a key-state snapshot may name (§9.18.17).
-pub const MAX_WITNESS_SET_SIZE: u32 = 32;
+/// R11's first-contact floor (§9.18.17; §9.7.4.2 R11).
+///
+/// A verifier holding no accepted baseline reads at least this many distinct
+/// listed URLs to exhaustion, each serving a valid chain, before it adopts a
+/// head. Sync policy may raise it, never lower it.
+pub const FIRST_CONTACT_FLOOR: u32 = 3;
 
 /// The fewest bytes an assertion's `authenticatorData` may carry: the
 /// 32-byte `rpIdHash`, the flags byte at byte 32, and the 4-byte counter
@@ -77,25 +81,12 @@ pub const MAX_CLIENT_DATA_JSON_BYTES: u32 = 512;
 /// forms carry (§9.5; §9.7.4.2, "Signature form").
 pub const RAW_SIGNATURE_BYTES: u32 = 64;
 
-/// The shortest witnessing interval a key-state snapshot may carry, in
-/// seconds (§9.18.17).
-pub const MIN_WITNESSING_INTERVAL: u32 = 300;
-
-/// The longest witnessing interval a key-state snapshot may carry, in
-/// seconds (§9.18.17).
-pub const MAX_WITNESSING_INTERVAL: u32 = 604_800;
-
 /// The encoded width of a `HeldHeadMarker` (§9.18.17).
 ///
 /// The 32-byte identifier, the 8-byte big-endian sequence, the 32-byte preimage digest of the head a
 /// device holding a key-event member last adopted, and the 1-byte mode,
 /// `0x00` for `Any` and `0x01` for `RevealOnly` (§9.18.17; §9.7.4.2 R10).
 pub const HELD_HEAD_MARKER_BYTES: u32 = 73;
-
-/// The witnessing interval, in seconds, the SDK writes into a new identity's
-/// first key-state snapshot (§9.18.17; §9.7.4.3, the SDK's default witness
-/// set).
-pub const DEFAULT_WITNESSING_INTERVAL: u32 = 3_600;
 
 /// The encoded width of a `KeptComposition` (§9.18.17).
 ///
@@ -110,12 +101,6 @@ pub const KEPT_COMPOSITION_BYTES: u32 = 72;
 /// 32-byte preimage digest of an event a device signed and has not adopted
 /// (§9.7.4.2 R10's signing rule).
 pub const PENDING_SIGNATURE_RECORD_BYTES: u32 = 72;
-
-// §9.18.17 bounds the default interval by the registered range.
-const _: () = assert!(
-    DEFAULT_WITNESSING_INTERVAL >= MIN_WITNESSING_INTERVAL
-        && DEFAULT_WITNESSING_INTERVAL <= MAX_WITNESSING_INTERVAL
-);
 
 /// Prefixes an event's preimage digest in the `WebAuthn` challenge of an
 /// assertion-form indexed signature (§9.7.4.2 definitions; §9.18.2). It is
@@ -155,25 +140,12 @@ pub(crate) const PREROTATION_SEPARATOR: &[u8] = b"SCP-PREROTATION-COMMITMENT-V1:
 /// stored under (§9.7.4.2 R13). Its one public path is `routing_id`.
 pub(crate) const KEY_EVENTS_ROUTING_SEPARATOR: &[u8] = b"scp:did:";
 
-/// Prefixes an identifier in the routing identifier its cosigned heads are
-/// stored under (§9.7.4.2 R13; §9.18.2). Its one public path is `routing_id`.
-pub(crate) const COSIGNED_HEADS_ROUTING_SEPARATOR: &[u8] = b"scp:wit:";
-
-/// Prefixes an identifier in the routing identifier its witnesses' conflict
-/// statements are stored under (§9.7.4.2 R13; §9.18.2). Its one public path
-/// is `routing_id`.
-pub(crate) const CONFLICT_STATEMENTS_ROUTING_SEPARATOR: &[u8] = b"scp:wcf:";
-
 /// Prefixes an identifier in the routing identifier its service record is
 /// stored under (§9.7.4.2 R13; §9.18.2; `03-identity.md` §3.10.13). Its one
 /// public path is `routing_id`.
 pub(crate) const SERVICE_RECORD_ROUTING_SEPARATOR: &[u8] = b"scp:svc:";
 
-/// Prefixes a node-list context's identifier in the routing identifier its
-/// `NodeListRecord`s are stored under (§9.6.3 "The fetch"; §9.18.2). Its one
+/// Prefixes a node-list context's genesis hash in the routing identifier its
+/// node-list records are stored under (§9.6.3 "The fetch"; §9.18.2). Its one
 /// public path is `node_list_routing_id`.
 pub(crate) const NODE_LIST_ROUTING_SEPARATOR: &[u8] = b"scp:nls:";
-
-/// Prefixes a node key in its `NodeId` (§9.7.4.2 definitions; §9.18.2). Its
-/// one public path is `derive_node_id`.
-pub(crate) const NODE_ID_SEPARATOR: &[u8] = b"SCP-NODE-ID-V1:";

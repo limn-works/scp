@@ -1443,66 +1443,54 @@ Verification vector:
 
 A software signer under RFC 6979 reproduces these exact signature bytes on every run; a hardware signer or a platform signer (§9.5) produces different bytes and is checked against the verification vector instead (§25.4). Note the extension body omits the domain separator (present only in the signed preimage) and shares the ten fields byte-for-byte with the preimage's post-domain portion.
 
-### Vector 80: key positions, `KeyHistoryAdvance` bodies and `KeyPositionRecorded` (§9.7.1, §9.10.12; §5.13.3 "Key positions")
+### Vector 80: key positions, a `KeyHistoryAdvance` body and `KeyPositionRecorded` (§9.7.1, §9.10.12; §5.13.3 "Key positions")
 
-**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
-
-Every value comes from `scripts/gen-test-vectors-p256.py`, which builds it from the §9.7.1, §9.10.12 and §5.13.3 tables. The fixture identity is Vector 41's inception, `scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq`. Its two branch events are Vector 53's `CommitmentRollover` and Vector 54's `RootRecovery{CoSigns}`, both at `seq` 1 after the inception, signed as Vectors 53 and 54 sign them. Under R6 each carries a root signature under the root standing at the fork point, so both rank 1 and a position that holds both is Contested.
+Every value comes from `scripts/gen-test-vectors-p256.py`, which builds it from the §9.7.1, §9.10.12 and §5.13.3 tables. The fixture identity is Vector 41's inception, `scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq`. Its two branch events are Vector 53's `CommitmentRollover` and Vector 54's `RootRecovery{CoSigns}`, both at `seq` 1 after the inception, signed as Vectors 53 and 54 sign them. Under R6 each carries a root signature under the root standing at the fork point, so both rank 1 and a position that holds both is Contested.
 
 ```
-fork point (Vector 41 inception) digest: 0xfcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
-rollover branch digest d1:  0x95c08ab437ecd8ec02999d65aa65accb3a021a13905ee74e1b3392556fe3b7f8
-recovery branch digest d2:  0xdef5c651f10869551388b2386814a85361211d296348171e3384f950daaa9c38
+fork point (Vector 41 inception) digest: 0xc339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e08
+rollover branch digest d1:  0xef16305eec79190d222190053ce048cc5f004e94bba8485d3aa513f08ff7e82e
+recovery branch digest d2:  0x1435293a636258f073fef1d099fc93579bc35590692410007cdebce8a21a32aa
 
 Key-event frame (§9.10.12) of the rollover, 388 bytes:
   version 0x02 || identifier (32) || BE64(1) || BE64(1) || BE32(1) || BE32(len(preimage)) || preimage || 2 × 64-byte signatures
-  0x02d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb30000000000000001000000000000000100000001000000cb5343502d4b454c2d4556454e542d56313a03d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb30000000000000001fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a76300000000010000000001000000000101000000010100000001026fc6523b7b1e22ff3fbce8740cfbb7cbc816501864bf40f683db69c860d1a6700000000000000000000000000100000001bf945a74e57e4b861cdba9a78df32004adc443e983e957b9aa9749ade24be4bd010100000001b9d4c7fda9d729d46cec50231a28f04c039963007ae5782810ceca6d5876b7231c3829fbb118d4705a75008325dbdc0b6778b4be50b8b85a338cd6fe6eb89b6821c8199381fa3f983ec7dfe1fc1c876c31983bb4ee53aa7c9b625b556d099afc4b0bc382ec2712be91acdce76b36b878dfa3cb146e899ffd71675c7a05a3942b
+  0x02ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f0000000000000001000000000000000100000001000000cb5343502d4b454c2d4556454e542d56313a03ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f0000000000000001c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e0800000000010000000001000000000101000000010100000001026fc6523b7b1e22ff3fbce8740cfbb7cbc816501864bf40f683db69c860d1a6700000000000000000000000000100000001bf945a74e57e4b861cdba9a78df32004adc443e983e957b9aa9749ade24be4bd0101000000014fda49685512e50f027dcca8426c9c78d8f73d3d624fc83a4eb3417ed1a0c48b75b455318897dcbb100c74729cabde09988bcd9978c02021228f964cffd0d87e604699d1f84362d750b02e5a6c397d567c6ba19ed251a0891c1c165fb48fad756974d72d978908245d619355f7764924d5758c1048142b2a6c6568756aa75d98
 
-Key-event frame of the recovery, 756 bytes (3 × 64-byte signatures):
-  0x02d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb30000000000000001000000000000000100000001000001fb5343502d4b454c2d4556454e542d56313a04d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb30000000000000001fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a7630100000001000000000100000000010000000001010000000101000000010100000001026fc6523b7b1e22ff3fbce8740cfbb7cbc816501864bf40f683db69c860d1a67000000001034c3e84e8da62f05b0a280d5a0426e24bde13c6fa023c567333bece3bc1497c53000000010000000100000004034c3e84e8da62f05b0a280d5a0426e24bde13c6fa023c567333bece3bc1497c53010100000000000000000101026188be77992cb98024f995da162f844f534e4a7f8fca8dc7b1d0cb4b54ce4c64020100000000000000000101033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f30270102000000000000000001010223702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aea02020000000000000000010100000001575d27a9d81af87b505b07f00c00031382c4ca1f3b9bf03e874f25179e21bcae00000e1002000000000000000000000000000000000000000000000000000000000000000000000000010000000141def207e7438655edf2766aa2fe0c96ef5f898233fb5ba16c56a3f7765aa8bd0101000000013ae8d98da909527445761e7eeee8068d1568ee197c71289234f17d5ce108d2081457e23f7ba0d97a5bd86f2c96812bc493010f18d513e2589e533f2d3c008e96225f97e673654105abfd3730019960b5200cc01cb95746e0ab7cfcb4ffbce2860c5dc26b9e49120cfcc9d481b87c0541f5dcf43e108bdd6e42e7e19ae0b433ae442e7b7634e870dbcc45233d27d82927237e1e8a99864b1a3317a98f8c129d0941188b5791e4b9e54cc23937b06b3d35cbe16db9f2c41189167c9d6a1bfb88bf
+Key-event frame of the recovery, 716 bytes (3 × 64-byte signatures):
+  0x02ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f0000000000000001000000000000000100000001000001d35343502d4b454c2d4556454e542d56313a04ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f0000000000000001c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e080100000001000000000100000000010000000001010000000101000000010100000001026fc6523b7b1e22ff3fbce8740cfbb7cbc816501864bf40f683db69c860d1a67000000001034c3e84e8da62f05b0a280d5a0426e24bde13c6fa023c567333bece3bc1497c53000000010000000100000004034c3e84e8da62f05b0a280d5a0426e24bde13c6fa023c567333bece3bc1497c53010100000000000000000101026188be77992cb98024f995da162f844f534e4a7f8fca8dc7b1d0cb4b54ce4c64020100000000000000000101033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f30270102000000000000000001010223702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aea02020000000000000000010102000000000000000000000000000000000000000000000000000000000000000000000000010000000141def207e7438655edf2766aa2fe0c96ef5f898233fb5ba16c56a3f7765aa8bd0101000000015f9fa7fae82dfbfce83ff79e0aa55515825f95b934be3e8116b0ceffe9b8a00c60687affb344e491604c5c7c3c9cbb0525b4968a02098b6cb6067712553c26b8091d998f4779e52e2b80803dd6539a150aabb3919146fcef6f758badecf32fa60f825eb890fd326acc65a4d7e1ad5b58762b8ac930e0dd9ff4c3135fb9b8094e9853f4b6fc7575984c18e4d7b8e803137c596476351abd737595774fc479949a61c4abb2b5cd9c9c195aab49a109b479bb94818122d429b579a0f7ab945203ae
 ```
 
-**A `KeyHistoryAdvance` with a frame and an empty confirmation.** The body is BE32(388) || the rollover frame || BE32(0), 396 bytes, with SHA-256 `a1c9e0c43d6fe8e3340932c4ce21d50a0511857eb1751f2be893b5be0e75b0fe`.
+**A `KeyHistoryAdvance`.** The body is its one field, BE32(388) || the rollover frame, 392 bytes, with SHA-256 `680b2ef9106d6ef313f43cb23ada5c85694034a1519629fc8c762c7876086de7`.
 
-**A `KeyHistoryAdvance` with an empty frame and a `FallbackConfirmation`.** The confirmation confirms the recovery tip d2. Its fixtures:
-- `list_record` is a node-list record (§9.6.3) at `sequence` 3, with Vector 49's `context_id` and entries, this vector's identity as `governor`, and Vector 41's preimage digest as `signing_key_state_head`. Its canonical hash is `5a4e9c64f3c5e5a38e035e1e694dedac63fe51aaa3eb5ac13e61cdef42b46dcb`, and its signature under the §25.2 secondary key is `5de7f4875963b4829604e49c68af4e57d9ef8f6ab961fb52da12c44f24e7550e76f0e7494ae66440e61a86122eab0f1c0b66f5f21c1beae4c08740999765e3b8`. Its bytes are the record's RFC 8785 form, 1782 bytes, with SHA-256 `e8bfe67b0fe13614345c34460da175817d534c120de83247c947309276ac16fa`.
-- The serving node is Vector 49's entry 0, whose node key is the §25.2 reference key, so the confirmation's second field is that key's `NodeId` (Vector 90), `e77d53354271e4c1c3c319cf7b5cfcc23be431c2ec795d5b6ecf549355f15610`, and `service_record` is empty.
-- `response` holds one blob, the recovery frame above. Under §9.5.1's repeated-field rule its `value_digest` is `9762ccc1e7d800f5ede39f61fab3c5d53584c8ea17514964b36202ab5825330a`.
-- `node_proof` names the serving node's `NodeId`, has the proof `nonce` `5a5054e04186dcdb137484414cc26f7a0b4100126689b5fee53f290d72b6eb9b`, the routing ID SHA-256("scp:did:" || identifier), and `observed_at` from Vector 44, and is signed under the reference key: `e77d53354271e4c1c3c319cf7b5cfcc23be431c2ec795d5b6ecf549355f156105a5054e04186dcdb137484414cc26f7a0b4100126689b5fee53f290d72b6eb9b4102ed70d1c4b106466149a7d129630c11a20554683ae012fdffa56341d1c3239762ccc1e7d800f5ede39f61fab3c5d53584c8ea17514964b36202ab5825330a000000006553f10019ccb6fb372c14165c1774324b3c9e96a0fff3ee18a60047b980404deaa949cf7f8615dfa625481895765838b261f38d8c39b8c7bc80f37fed3931a6ff2f80f8` (200 bytes).
-
-The confirmation is 2786 bytes, with SHA-256 `9019e84d1db0c49bfebd81c97cbe9bbdb0dc80f5971d9839dc16e8ec29c24994`. The body is BE32(0) || BE32(2786) || the confirmation, 2794 bytes, with SHA-256 `23fcb000df708bb1da13eaee8223455613e28ba204a610e0f8543f5fffe472c4`.
-
-**`key_positions_hash` over four positions at `node_list_sequence` 3.** The fixture positions:
+**`key_positions_hash` over three positions.** The fixture positions:
 - The Contested position of this vector's identity, with heads d1 and d2 in ascending digest order and `contested_since` 12. It recorded the recovery at epoch 5, while it was Linear, and the contest recorded at epoch 12 left `recovered_at` unchanged at [5, 1, d2].
 - A Linear held position whose chain holds a fixture `RootRecovery`, with `recovered_at` [9, 1, d].
 - An unheld position with two `presented` tips, `pending_since` 10, and `staged_by` carol.
-- A Linear position with `displaced_at` 3 and `displaced_top` 7.
 
-The four other identifiers are fixture identifiers (§25.1) of the labels "key position linear", "key position unheld" and "key position displaced". Each digest other than d1 and d2 is SHA-256("SCP test vector " || label).
-
-```
-contested: ["scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq",[[1,"95c08ab437ecd8ec02999d65aa65accb3a021a13905ee74e1b3392556fe3b7f8"],[1,"def5c651f10869551388b2386814a85361211d296348171e3384f950daaa9c38"]],12,[],null,null,null,null,null,[5,1,"def5c651f10869551388b2386814a85361211d296348171e3384f950daaa9c38"],null]
-linear:    ["scp:enj27ejbilkxpwnnr33gqabqefwajgjsoltnfgl464kdwnt67tha",[[2,"dfe2fcbda22289e6a431b91dc065ff2842235cefa3b69b6436ac18ff51246539"]],null,[],null,null,null,null,null,[9,1,"e917a900d4403397bc6eaa58d6e6f5e060dc8efb2936029c48cb07c1208ea423"],null]
-unheld:    ["scp:xncveguwtk6mo346wk5u6zt7qa6q2cs7b2ckym2kfm3qdydl4oaa",[[4,"11c8d8b1f08012b935f36393ff0682eee6fecc096213d672ddb8c3323e6dcea0"]],null,[[6,"dc2505b691c7b68758895d6593ae40a535c8112aef683cb5cadc9b430a9ea492"],[7,"e6ce988be7bc8910621c96d1ebc01a4d418e65d9f6a7135dca00beec2fdd9f22"]],10,null,"scp:mu3leerpopwlqi4da5g65wgpv5cp4lmvxfpebotmnyugveds37qa",null,null,null,null]
-displaced: ["scp:srqv6kid3drptyipn3xmqbqhgzahlsjmregupzyhghxzrwbh5ydq",[[8,"7e7af8b38b56e420bf3ed0c8c907d24aac40971c5f67bb24c311a31330635963"]],null,[],null,null,null,3,7,null,null]
-
-order by the UTF-8 bytes of the identifier: contested,linear,displaced,unheld
-key_positions_hash = SHA-256(JCS([3, positions])):
-  0xc6a3656dfc3b2ffda7a20f24148946788a4808be235d6fa2a9fb4e94eb9d5d2f
-```
-
-**The `KeyPositionRecorded` payload of the unheld position.** The positional `rmp_serde` array of nine items, without `recovered_at`, with `presented` in ascending digest order and `staged_by` present, 232 bytes:
+The two other identifiers are fixture identifiers (§25.1) of the labels "key position linear" and "key position unheld". Each digest other than d1 and d2 is SHA-256("SCP test vector " || label).
 
 ```
-0x99d9387363703a786e637665677577746b366d6f333436776b3575367a743771613671326373376232636b796d326b666d33716479646c346f6161919204c42011c8d8b1f08012b935f36393ff0682eee6fecc096213d672ddb8c3323e6dcea0c0929206c420dc2505b691c7b68758895d6593ae40a535c8112aef683cb5cadc9b430a9ea4929207c420e6ce988be7bc8910621c96d1ebc01a4d418e65d9f6a7135dca00beec2fdd9f220ac0d9387363703a6d75336c656572706f70776c71693464613567363577677076356370346c6d7678667065626f746d6e7975677665647333377161c0c0
+contested: ["scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq",[[1,"1435293a636258f073fef1d099fc93579bc35590692410007cdebce8a21a32aa"],[1,"ef16305eec79190d222190053ce048cc5f004e94bba8485d3aa513f08ff7e82e"]],12,[],null,null,[5,1,"1435293a636258f073fef1d099fc93579bc35590692410007cdebce8a21a32aa"],null]
+linear:    ["scp:enj27ejbilkxpwnnr33gqabqefwajgjsoltnfgl464kdwnt67tha",[[2,"dfe2fcbda22289e6a431b91dc065ff2842235cefa3b69b6436ac18ff51246539"]],null,[],null,null,[9,1,"e917a900d4403397bc6eaa58d6e6f5e060dc8efb2936029c48cb07c1208ea423"],null]
+unheld:    ["scp:xncveguwtk6mo346wk5u6zt7qa6q2cs7b2ckym2kfm3qdydl4oaa",[[4,"11c8d8b1f08012b935f36393ff0682eee6fecc096213d672ddb8c3323e6dcea0"]],null,[[6,"dc2505b691c7b68758895d6593ae40a535c8112aef683cb5cadc9b430a9ea492"],[7,"e6ce988be7bc8910621c96d1ebc01a4d418e65d9f6a7135dca00beec2fdd9f22"]],10,"scp:mu3leerpopwlqi4da5g65wgpv5cp4lmvxfpebotmnyugveds37qa",null,null]
+
+order by the UTF-8 bytes of the identifier: contested,linear,unheld
+key_positions_hash = SHA-256(JCS(positions)):
+  0xb1837fbf04f94c85b64ceb74e75e4eb51afb69f13378a2daeac46d286f5a0d27
+```
+
+**The `KeyPositionRecorded` payload of the unheld position.** The positional `rmp_serde` array of six items, `[identifier, heads, contested_since, presented, pending_since, staged_by]`, with `presented` in ascending digest order and `staged_by` present, 229 bytes:
+
+```
+0x96d9387363703a786e637665677577746b366d6f333436776b3575367a743771613671326373376232636b796d326b666d33716479646c346f6161919204c42011c8d8b1f08012b935f36393ff0682eee6fecc096213d672ddb8c3323e6dcea0c0929206c420dc2505b691c7b68758895d6593ae40a535c8112aef683cb5cadc9b430a9ea4929207c420e6ce988be7bc8910621c96d1ebc01a4d418e65d9f6a7135dca00beec2fdd9f220ad9387363703a6d75336c656572706f70776c71693464613567363577677076356370346c6d7678667065626f746d6e7975677665647333377161
 ```
 
 **A contest that resolves to a chain with no recovery.** A later advance extends the rollover branch and the position becomes Linear on it. That chain holds no `RootRecovery`, so `recovered_at` becomes `null`, and `contested_since` clears. An implementation that keeps the [5, 1, d2] the contest left gives a different hash.
 
 ```
-resolved:  ["scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq",[[1,"95c08ab437ecd8ec02999d65aa65accb3a021a13905ee74e1b3392556fe3b7f8"]],null,[],null,null,null,null,null,null,null]
+resolved:  ["scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq",[[1,"ef16305eec79190d222190053ce048cc5f004e94bba8485d3aa513f08ff7e82e"]],null,[],null,null,null,null]
 key_positions_hash with the resolved position in place of the contested one:
-  0x70303c5b60b3c93b05435ec0f86b33742f0cd401f4fcf33b31ee5fb06c8126fc
+  0xe45360a74ee0a7266c96af846ce1bcf02754d6a940cdf76eb7455c8f5b6486a5
 ```
 
 ## 25.24 Outlet Registration V2 Vectors (§5.4.1)
@@ -1588,11 +1576,9 @@ The regenerator is `#[ignore]` by default so the default `cargo test` run does n
 
 ## 25.26 Key-Event Preimage and Indexed-Signature Vectors (§9.7.4.2 definitions, §9.5)
 
-**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+**What these vectors pin.** §9.7.4.2's definitions fix the key-event preimage's field order, so these vectors pin an inception event's own bytes, the digest of those bytes, the identifier that digest derives, and the two routing ids that identifier derives under `09-security-model.md` §9.7.4.2 R13, then the indexed signature each of the two forms produces over the same event.
 
-**What these vectors pin.** §9.7.4.2's definitions fix the key-event preimage's field order, so these vectors pin an inception event's own bytes, the digest of those bytes, the identifier that digest derives, and the four routing ids that identifier derives under `09-security-model.md` §9.7.4.2 R13, then the indexed signature each of the two forms produces over the same event.
-
-**The vector identity.** A one-member root set holding §25.2's reference key, one `#active` key which is §25.2's secondary key, a one-member next set whose pre-rotation key is §25.2's tertiary key, one designated witness, and a witnessing interval of 3600 seconds. Every key carries `KeyAlgorithm` `0x01` and `CustodyType` `Passkey` (`0x01`). The key-state snapshot is 171 bytes and the preimage is 364 bytes.
+**The vector identity.** A one-member root set holding §25.2's reference key, one `#active` key which is §25.2's secondary key, and a one-member next set whose pre-rotation key is §25.2's tertiary key. Every key carries `KeyAlgorithm` `0x01` and `CustodyType` `Passkey` (`0x01`). The key-state snapshot is 131 bytes and the preimage is 324 bytes.
 
 **The inception carries all twelve fields**, three as the sentinel §9.7.4.2's definitions fix: `standing_root` as one `0x00` byte, the revealed keys and the key-event seals as `BE32(0)` each. The committed member's custody type and key algorithm sit in the continuation, so the snapshot carries no next-set entry.
 
@@ -1602,14 +1588,12 @@ Pre-rotation public key (33-byte SEC1 compressed):
   70
 Pre-rotation commitment, SHA-256("SCP-PREROTATION-COMMITMENT-V1:" || that point):
   421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb
-Designated witness, the NodeId of §25.2's secondary key (Vector 90):
-  575d27a9d81af87b505b07f00c00031382c4ca1f3b9bf03e874f25179e21bcae
 ```
 
 ### Vector 41: an inception whose one root signature takes the raw form (`form = 0x01`)
 
 ```
-Preimage (364 bytes), in §9.7.4.2's field order:
+Preimage (324 bytes), in §9.7.4.2's field order:
   5343502d4b454c2d4556454e542d56313a010000000000000000000000000000
   0000000000000000000000000000000000000000000000000000000000000000
   0000000000000000000000000000000000000000000000000000000000000100
@@ -1617,24 +1601,19 @@ Preimage (364 bytes), in §9.7.4.2's field order:
   1b69649c2295b1517883d47f3027000000010000000100000002033b1cac23f4
   5cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f30270101000000
   000000000001010223702a648232f2d00713de9289753c2fbd4c4efa7e1e3390
-  5e3723a412b20aea02010000000000000000010100000001575d27a9d81af87b
-  505b07f00c00031382c4ca1f3b9bf03e874f25179e21bcae00000e1002000000
-  0000000000000000000000000000000000000000000000000000000000000000
-  000100000001421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a51
-  5de80a3e43eb010100000001
+  5e3723a412b20aea020100000000000000000101020000000000000000000000
+  000000000000000000000000000000000000000000000000000100000001421b
+  e508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb0101
+  00000001
 
 Preimage digest D:
-  fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
+  c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e08
 Identifier, SHA-256("SCP-KEL-ID-V1:" || preimage):
-  d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3
+  ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f
 Routing id, SHA-256("scp:did:" || identifier):
-  4102ed70d1c4b106466149a7d129630c11a20554683ae012fdffa56341d1c323
-Cosigned-head routing id, SHA-256("scp:wit:" || identifier):
-  9657e71d4386119cea08ca7633e0ebf1a3e0accb144ac5647e6b55e8d76fd7e2
-Conflict-statement routing id, SHA-256("scp:wcf:" || identifier):
-  e80d6af5d9d96d80a1fb45e46201be77d6b9742f4beb250b85418db0cd9e7e71
+  94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a
 Service-record routing id, SHA-256("scp:svc:" || identifier) (Vector 48's address):
-  933ebf03763a5098fcf7424eec522b574753d08ad7bd4d660adfbe683e2a012c
+  c8ca542aacb0f03d558db14b461bf9f529814da927bf034c1330f3fa8c0b86c6
 
 Root-set member 0, 33-byte SEC1 compressed point:
   033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f30
@@ -1643,8 +1622,8 @@ Root-set member 0, 33-byte SEC1 compressed point:
 Signature form: 0x01
 Indexed signature length: 64 bytes
 Indexed signature:
-  0f53fa982d5dedc4e0f7b0c0216098ee17e8fa0e0c42609a976c4b1d444a9ba1
-  5f6fe6f9cbc80d4f37cf39e620b9ae7ff4e022e3810beab421655170ec4ddd07
+  8d5c42a8f3082785c0edf45ab32a83281a6aab252cbad008388a6ea7bf52da05
+  35819066579126c5f4f369fbbe38e8c1a7be35abc913219e517265455a0e9f59
 ```
 
 ### Vector 42: an inception whose one root signature takes the WebAuthn assertion form (`form = 0x02`)
@@ -1652,7 +1631,7 @@ Indexed signature:
 **The preimage differs from Vector 41's in one byte**, the signature-form list's entry, so the two events carry different digests and different identifiers.
 
 ```
-Preimage (364 bytes):
+Preimage (324 bytes):
   5343502d4b454c2d4556454e542d56313a010000000000000000000000000000
   0000000000000000000000000000000000000000000000000000000000000000
   0000000000000000000000000000000000000000000000000000000000000100
@@ -1660,22 +1639,21 @@ Preimage (364 bytes):
   1b69649c2295b1517883d47f3027000000010000000100000002033b1cac23f4
   5cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f30270101000000
   000000000001010223702a648232f2d00713de9289753c2fbd4c4efa7e1e3390
-  5e3723a412b20aea02010000000000000000010100000001575d27a9d81af87b
-  505b07f00c00031382c4ca1f3b9bf03e874f25179e21bcae00000e1002000000
-  0000000000000000000000000000000000000000000000000000000000000000
-  000100000001421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a51
-  5de80a3e43eb010100000001
+  5e3723a412b20aea020100000000000000000101020000000000000000000000
+  000000000000000000000000000000000000000000000000000100000001421b
+  e508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb0101
+  00000001
 
 Preimage digest D:
-  386f6c642383574c5a6cb2910158aa41619e2c91a0058b5125f9c70b7079dadc
+  bddbda8dc903dd5a11a9db956b04a74c0d5bc6ad1ad7f6b6c4ff1ada88479621
 Identifier:
-  43394f9e8833f2a4dac9604f929c2a6bb13219e5f451d9addedc335d3545820c
+  e87a6e5cfe776c9337f22cb176f52e1a74839e52fd4591c297de4f533ad1205a
 
 Challenge (49 bytes), "SCP-KEY-EVENT-V1:" || D:
-  5343502d4b45592d4556454e542d56313a386f6c642383574c5a6cb2910158aa
-  41619e2c91a0058b5125f9c70b7079dadc
+  5343502d4b45592d4556454e542d56313abddbda8dc903dd5a11a9db956b04a7
+  4c0d5bc6ad1ad7f6b6c4ff1ada88479621
 Challenge, unpadded base64url as clientDataJSON carries it:
-  U0NQLUtFWS1FVkVOVC1WMTo4b2xkI4NXTFpsspEBWKpBYZ4skaAFi1El-ccLcHna3A
+  U0NQLUtFWS1FVkVOVC1WMTq929qNyQPdWhGp25VrBKdMDVvGrRrX9rbE_xraiEeWIQ
 
 rpIdHash, SHA-256("ctx.network"):
   aee39d05bf6e1cbe288aedd7ead156f1d67399382d7a110e8f6c495d11689d76
@@ -1683,24 +1661,24 @@ authenticatorData (37 bytes) = rpIdHash || flags 0x05 || signCount 0:
   aee39d05bf6e1cbe288aedd7ead156f1d67399382d7a110e8f6c495d11689d76
   0500000000
 clientDataJSON (155 bytes):
-  {"type":"webauthn.get","challenge":"U0NQLUtFWS1FVkVOVC1WMTo4b2xkI4NXTFpsspEBWKpBYZ4skaAFi1El-ccLcHna3A","origin":"https://ctx.network","crossOrigin":false}
+  {"type":"webauthn.get","challenge":"U0NQLUtFWS1FVkVOVC1WMTq929qNyQPdWhGp25VrBKdMDVvGrRrX9rbE_xraiEeWIQ","origin":"https://ctx.network","crossOrigin":false}
 clientDataJSON bytes:
   7b2274797065223a22776562617574686e2e676574222c226368616c6c656e67
-  65223a2255304e514c55744657533146566b564f564331574d546f346232786b
-  49344e585446707373704542574b7042595a34736b6141466931456c2d63634c
-  63486e613341222c226f726967696e223a2268747470733a2f2f6374782e6e65
+  65223a2255304e514c55744657533146566b564f564331574d5471393239714e
+  795150645768477032355672424b644d4456764772527258397262455f787261
+  694565574951222c226f726967696e223a2268747470733a2f2f6374782e6e65
   74776f726b222c2263726f73734f726967696e223a66616c73657d
 SHA-256(clientDataJSON):
-  035e3fb00ac00e96b7003f45c4acb263d0d751d76e1ee9a5d146f21168627420
+  954673a88759289561e0e9152c64aed1666233e25961ada15be51a397e0594fe
 Signed message, authenticatorData || SHA-256(clientDataJSON):
   aee39d05bf6e1cbe288aedd7ead156f1d67399382d7a110e8f6c495d11689d76
-  0500000000035e3fb00ac00e96b7003f45c4acb263d0d751d76e1ee9a5d146f2
-  1168627420
+  0500000000954673a88759289561e0e9152c64aed1666233e25961ada15be51a
+  397e0594fe
 ECDSA message digest, SHA-256(signed message):
-  201ce67c1b0826ae8a57b5649b8893bc1ff95e49ba532baba6e6ae9d106b5bce
+  afd3f466546cddcfbf34deff180070f3a12436e2b31bf18f5752f17d6758f074
 Signature (64 raw bytes, low-s normalized):
-  56594bcea202cce44d7a4587ad15f5e2629a42a11b2f68b99c7833c33ac5143a
-  739f7439120872390466883124368fa5200b86df15e25155f9746492320f3225
+  f3741ea8d610913ac86871f7fb17fb5b7cae2b637ca628306d9685133aa46314
+  3c6821b6b93f2423b675494314d353d2cc7541f6c59c1aa0622145880b2530b5
 
 Signature form: 0x02
 Indexed signature length: 264 bytes
@@ -1708,62 +1686,63 @@ Indexed signature, BE32(len(authenticatorData)) || authenticatorData || BE32(len
   00000025aee39d05bf6e1cbe288aedd7ead156f1d67399382d7a110e8f6c495d
   11689d7605000000000000009b7b2274797065223a22776562617574686e2e67
   6574222c226368616c6c656e6765223a2255304e514c55744657533146566b56
-  4f564331574d546f346232786b49344e585446707373704542574b7042595a34
-  736b6141466931456c2d63634c63486e613341222c226f726967696e223a2268
+  4f564331574d5471393239714e795150645768477032355672424b644d445676
+  4772527258397262455f787261694565574951222c226f726967696e223a2268
   747470733a2f2f6374782e6e6574776f726b222c2263726f73734f726967696e
-  223a66616c73657d56594bcea202cce44d7a4587ad15f5e2629a42a11b2f68b9
-  9c7833c33ac5143a739f7439120872390466883124368fa5200b86df15e25155
-  f9746492320f3225
+  223a66616c73657df3741ea8d610913ac86871f7fb17fb5b7cae2b637ca62830
+  6d9685133aa463143c6821b6b93f2423b675494314d353d2cc7541f6c59c1aa0
+  622145880b2530b5
 ```
 
-**Conformance procedure.** Rebuild the preimage from the field order §9.7.4.2's definitions state and compare it byte for byte, recompute the digest, the identifier and the four routing ids, then run against Vector 42's indexed signature every assertion-signature check those same definitions state.
+**Conformance procedure.** Rebuild the preimage from the field order §9.7.4.2's definitions state and compare it byte for byte, recompute the digest, the identifier and the two routing ids, then run against Vector 42's indexed signature every assertion-signature check those same definitions state.
 
 
 ### Vector 50: a `KeyState` that pins both composite absent-field sentinels
 
-Vectors 41 and 42 carry an `Inception`, which carries fields 9 and 12 in substance, so neither pins the sentinel either composite field takes when a kind does not carry it. This `KeyState` sits at sequence 1 of Vector 41's identity, changes the witnessing interval to 7200 seconds and nothing else, and carries one key-event seal. Its field 9 and its field 12 each carry the four-byte composite sentinel `09-security-model.md` §9.7.4.2's definitions state, and the bytes below are what pin them.
+Vectors 41 and 42 carry an `Inception`, which carries fields 9 and 12 in substance, so neither pins the sentinel either composite field takes when a kind does not carry it. This `KeyState` sits at sequence 1 of Vector 41's identity, rotates `#active` to a fresh key and lists §25.2's secondary key, the `#active` it replaces, as `Superseded`, and carries one key-event seal. The fresh key's scalar derives from the seed `SHA-256("scp-25-key-state-active")` under the §25.2 seed-to-scalar rule. Its field 9 and its field 12 each carry the four-byte composite sentinel `09-security-model.md` §9.7.4.2's definitions state, and the bytes below are what pin them.
 
 ```
 kind:                 0x02  (KeyState)
 sequence:             1
-identifier:           d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3
-predecessor_digest:   fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763   (Vector 41's preimage digest)
-witnessing_interval:  7200
+identifier:           ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f
+predecessor_digest:   c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e08   (Vector 41's preimage digest)
+new #active key:      03735562d55f046d492378b4befda62446f1ee5cc38e75e707a10965d1a4527236
 sealed event digest:  1c7f9fb5d17d8773900e072f0fea733baf4fc5e2ce240107df69072646e775a2
 key-event seal:       caf80a0c2332b8a2e1454c355f84142f34d24e92b45db3c0948d90adbd762488
 field 9 sentinel:     00000000   (4 bytes)
 field 12 sentinel:    00000000   (4 bytes)
-key_state_bytes:      171
-preimage_len:         320
+key_state_bytes:      176
+preimage_len:         325
 ```
 
-**Preimage (320 bytes), including the `"SCP-KEL-EVENT-V1:"` separator:**
+**Preimage (325 bytes), including the `"SCP-KEL-EVENT-V1:"` separator:**
 
 ```
-  5343502d4b454c2d4556454e542d56313a02d5adb473c01283dc9a7e7e998c1d
-  312b3a353acf4863c13fe77efe304ad38bb30000000000000001fcd42118a686
-  64c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763000000000100
-  000000010100000000000000000000000100000002033b1cac23f45cf1cdfdf0
+  5343502d4b454c2d4556454e542d56313a02ebc1e8772eea5bd4c8c6e7a6f4e7
+  41f1e944a585fd40f9bae2e14749355c7e1f0000000000000001c339ba3c070f
+  c055d1d5818108d2d246097338f745991112a2a170e6d7845e08000000000100
+  000000010100000000000000000000000100000003033b1cac23f45cf1cdfdf0
   b32f8f777b99166c1b69649c2295b1517883d47f302701010000000000000000
-  01010223702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412
-  b20aea02010000000000000000010100000001575d27a9d81af87b505b07f00c
-  00031382c4ca1f3b9bf03e874f25179e21bcae00001c20020000000000000000
-  00000000000000000000000000000000000000000000000000000001caf80a0c
-  2332b8a2e1454c355f84142f34d24e92b45db3c0948d90adbd76248800000000
+  010103735562d55f046d492378b4befda62446f1ee5cc38e75e707a10965d1a4
+  5272360201000000000000000001010223702a648232f2d00713de9289753c2f
+  bd4c4efa7e1e33905e3723a412b20aea02020000000000000000010102000000
+  0000000000000000000000000000000000000000000000000000000000000000
+  01caf80a0c2332b8a2e1454c355f84142f34d24e92b45db3c0948d90adbd7624
+  8800000000
 ```
 
 ```
-preimage_digest:                   e611d466860ac8a09de2b4ce6b608c9c5b9d624429e8b250babbb7506004738e
-indexed signature (raw form, 64):  0a596e82f96824f07c0189c11f6967d158eb5dadb71752ba57f79c7649392fad0dfd431fbbda2e184f741318e5d4bc17b52648159d0f3c4e56a0d9f22aaa4b7a
+preimage_digest:                   57b6749b7ac3d82303b6bbd246428f7940b9d8fa1313b67ccca095c3b80a8612
+indexed signature (raw form, 64):  ebdfe6b86a66e18e03e9b9e95939a6af37520df2c64c7151357d8c48538f914874afaea7c871530b5622ce7f5a07a36fcc019c6a23365c3f455afbcbc6286673
 ```
 
 **Conformance procedure.** Rebuild the preimage from the field order and the sentinel rule §9.7.4.2's definitions state, compare it byte for byte, and recompute the digest. An implementation that writes field 9's sentinel as eight bytes, or field 12's as the one byte `0x00`, produces a different digest here and a different `predecessor_digest` at every later event.
 
 ### Vector 51: a `KeyState` whose key entries carry every registered `CustodyType` value
 
-Every other one-byte discriminator of the key-event preimage is registered with its value, and `CustodyType`'s nine are too (`09-security-model.md` §9.7.4.2 definitions). The byte rides at offset 43 of every key entry of the key-state snapshot, so it sits inside the inception preimage the identifier digests: two bindings numbering the nine differently derive two identifiers for one identity, and R2 then makes each binding reject every identity the other created. **This fixture identity carries a 1-of-8 root and one `#active` key, so its snapshot's nine key entries carry the nine registered values, one each, and pin every byte.** Vector 41's identity carries a 1-of-1 root and pins one value, `Passkey` `0x01`.
+Every other one-byte discriminator of the key-event preimage is registered with its value, and `CustodyType`'s nine are too (`09-security-model.md` §9.7.4.2 definitions). The byte rides at offset 43 of every key entry of the key-state snapshot, so it sits inside the inception preimage the identifier digests: two bindings numbering the nine differently derive two identifiers for one identity, and R2 then makes each binding reject every identity the other created. **This fixture identity carries a 1-of-8 root and one `#active` key, so its snapshot's nine key entries carry the nine registered values, one each, and pin every byte.** The `KeyState` rotates `#active` to a fresh key in the same `Software` custody and lists the inception's `#active` `Superseded` after it, so its snapshot carries ten entries. Vector 41's identity carries a 1-of-1 root and pins one value, `Passkey` `0x01`.
 
-Its private scalars are a fixture's, derived from the seeds `SHA-256("scp-25-custody-root-" ‖ index)` for the eight root members, the index being one byte, `0x00` through `0x07`, and never an ASCII digit, `SHA-256("scp-25-custody-active")` for the `#active` key, and `SHA-256("scp-25-custody-prerotation")` for the pre-rotation key, each run through the §25.2 seed-to-scalar rule.
+Its private scalars are a fixture's, derived from the seeds `SHA-256("scp-25-custody-root-" ‖ index)` for the eight root members, the index being one byte, `0x00` through `0x07`, and never an ASCII digit, `SHA-256("scp-25-custody-active")` for the `#active` key, `SHA-256("scp-25-custody-prerotation")` for the pre-rotation key, and `SHA-256("scp-25-custody-next-active")` for the `#active` key the `KeyState` rotates to, each run through the §25.2 seed-to-scalar rule.
 
 | Variant | Byte | Key (33-byte SEC1 compressed) | Role |
 |---|---|---|---|
@@ -1781,19 +1760,18 @@ Its private scalars are a fixture's, derived from the seeds `SHA-256("scp-25-cus
 kind:                 0x02  (KeyState)
 sequence:             1
 root threshold:       1 of 8
-inception digest:     5d23919df0fa99fb5076951e9b98aba559d7fb0dcab48cb0bbc40fe5df4ff568
-identifier:           ccf037a6ebea7cc7bbe5f45f1390916a32f6658db9ee918dae9782dae760fcba
-routing_id:           52bdf6be43c50e63600032a63e5485671333af3ca412171a65e5130afb296127
+inception digest:     adfcbe859765b4b27e5c7668675f5faddc25955c90a45e197b3363800517ce0e
+identifier:           5d3fdf3a3d5321c3c46174053754e3671819d1904ce045c53e8d17d5fc0b6fff
+routing_id:           050115cd02ad436a43c13bab597480de6519bf3ea7395ce3617ab6b87c8be8fc
 prerotation key:      03f559598152c9e3b313ce1f8c4c606ba94de210265c85490239af871bbadfd52c
-witness NodeId:       e77d53354271e4c1c3c319cf7b5cfcc23be431c2ec795d5b6ecf549355f15610   (Vector 90)
-witnessing_interval:  7200   (the inception's is 3600, so the snapshots differ)
+rotated #active key:  034dc2de000c5168d8edc6ecea70b3dccfc5a7607dbc7cb7a96810b9a58b336dbd   (the inception's #active is listed Superseded after it, so the snapshots differ)
 field 9 sentinel:     00000000   (4 bytes)
 field 12 sentinel:    00000000   (4 bytes)
-key_state_bytes:      486
-preimage_len:         603
+key_state_bytes:      491
+preimage_len:         608
 ```
 
-**Inception preimage (910 bytes), including the `"SCP-KEL-EVENT-V1:"` separator.** `inception digest` above is its SHA-256 and `identifier` its R13 derivation. Its witnessing interval is 3600, and its continuation fixes one commitment, `SHA-256("SCP-PREROTATION-COMMITMENT-V1:" ‖ prerotation key)`, with custody type `Passkey` `0x01`, key algorithm `EcdsaP256Sha256` `0x01` and next threshold 1:
+**Inception preimage (870 bytes), including the `"SCP-KEL-EVENT-V1:"` separator.** `inception digest` above is its SHA-256 and `identifier` its R13 derivation. Its continuation fixes one commitment, `SHA-256("SCP-PREROTATION-COMMITMENT-V1:" ‖ prerotation key)`, with custody type `Passkey` `0x01`, key algorithm `EcdsaP256Sha256` `0x01` and next threshold 1:
 
 ```
   5343502d4b454c2d4556454e542d56313a010000000000000000000000000000
@@ -1820,26 +1798,25 @@ preimage_len:         603
   39ef2c3c2b50c48aeb0ee954c2b96635010100000000000000000701026656df
   eb9ed86ebd1e0b2740d52e9a8f4d69fef61d4157f254dce2fbcd3d2144010100
   00000000000000080102db931079de36ba5f17d6450a9e26378b05fc89704c32
-  e6f9bc2ea14597fee28202010000000000000000090100000001e77d53354271
-  e4c1c3c319cf7b5cfcc23be431c2ec795d5b6ecf549355f1561000000e100200
-  0000000000000000000000000000000000000000000000000000000000000000
-  00000001000000016644cc0e3ef3eae7dd1274d305e48fb593acce69ed4e4cef
-  a9c63683174ed0ac010100000001
+  e6f9bc2ea14597fee28202010000000000000000090102000000000000000000
+  0000000000000000000000000000000000000000000000000000000100000001
+  6644cc0e3ef3eae7dd1274d305e48fb593acce69ed4e4cefa9c63683174ed0ac
+  010100000001
 ```
 
 **The inception's root group names root member 0 in the raw form**, so its signature field is one 64-byte indexed signature over `inception digest`, by root member 0's key under RFC 6979 with a low `s`:
 
 ```
-inception indexed signature (raw form, 64):  335b62a56c8a0b2c5da1e467bf074138cdf829115e7aeb50a0725fcb394a797b460d3e8a0d48d189c881befb4338e546459a8b89c7d0015b1967f62bbfbcb00f
+inception indexed signature (raw form, 64):  f2d571fa56405cbe5ef24c0a42d03edb9b51aec4aa68f3721a575f7b2ca3e5121f058caf3d39bc65944ce2c8366f97e120aa673cb04205993dbf93c1efb132a9
 ```
 
-**Preimage (603 bytes), including the `"SCP-KEL-EVENT-V1:"` separator:**
+**Preimage (608 bytes), including the `"SCP-KEL-EVENT-V1:"` separator:**
 
 ```
-  5343502d4b454c2d4556454e542d56313a02ccf037a6ebea7cc7bbe5f45f1390
-  916a32f6658db9ee918dae9782dae760fcba00000000000000015d23919df0fa
-  99fb5076951e9b98aba559d7fb0dcab48cb0bbc40fe5df4ff568000000000100
-  00000001010000000000000000000000010000000902b86554ca49a9bb429e55
+  5343502d4b454c2d4556454e542d56313a025d3fdf3a3d5321c3c46174053754
+  e3671819d1904ce045c53e8d17d5fc0b6fff0000000000000001adfcbe859765
+  b4b27e5c7668675f5faddc25955c90a45e197b3363800517ce0e000000000100
+  00000001010000000000000000000000010000000a02b86554ca49a9bb429e55
   5454b0e81c69242defbed440f7dde65e3fd8aabdf33d01010000000000000000
   010102f0c2c400b1a26dc597eba50c752ba083ee6f3add7cdbf8049e3024b6c3
   851e8701010000000000000000020102c3d4e2a5c319b9869bef14077411afe3
@@ -1850,37 +1827,36 @@ inception indexed signature (raw form, 64):  335b62a56c8a0b2c5da1e467bf074138cdf
   2bc75f5561eeed6fc4ee8787400ac6ce9daed756203614010100000000000000
   00060103b8d687792d2f1ccbe5cca25609a949fa39ef2c3c2b50c48aeb0ee954
   c2b96635010100000000000000000701026656dfeb9ed86ebd1e0b2740d52e9a
-  8f4d69fef61d4157f254dce2fbcd3d214401010000000000000000080102db93
-  1079de36ba5f17d6450a9e26378b05fc89704c32e6f9bc2ea14597fee2820201
-  0000000000000000090100000001e77d53354271e4c1c3c319cf7b5cfcc23be4
-  31c2ec795d5b6ecf549355f1561000001c200200000000000000000000000000
-  000000000000000000000000000000000000000000000000000000
+  8f4d69fef61d4157f254dce2fbcd3d2144010100000000000000000801034dc2
+  de000c5168d8edc6ecea70b3dccfc5a7607dbc7cb7a96810b9a58b336dbd0201
+  0000000000000000090102db931079de36ba5f17d6450a9e26378b05fc89704c
+  32e6f9bc2ea14597fee282020200000000000000000901020000000000000000
+  0000000000000000000000000000000000000000000000000000000000000000
 ```
 
 ```
-preimage_digest:                   4c41e671344680f1bbc389346617366f56d67c3c3a4461a40bb964b92ffb98cb
-indexed signature (raw form, 64):  e06a292f1bb82840708833e72107fee5e97c7344feb53fd37e0a963351c87e9d7de07af8245b601ad02ef7543bb55769cb281609cc4d63270c7570535c1bb747
+preimage_digest:                   8a363be926b70756dd8175cce51580db888e00a75666ec53c5b2b67c521ae226
+indexed signature (raw form, 64):  c5b370911b378937e14552c11c7e01f1204fdc4a4fb750c4fe6f87d988ca71d66a3481fd9add96215603d226ad8cb07b88dd208a9e1efd076c25f3197380b8f3
 ```
 
 **Conformance procedure.** Rebuild the snapshot from the key-entry order §9.7.4.2's definitions state, read byte 43 of each key entry, and compare the nine values against the table above. An implementation that numbers `CustodyType` from `0x00`, or that orders the nine variants differently, produces a different snapshot, a different preimage, a different digest, and a different identifier.
 
 ### Vector 114: a `KeyState` whose snapshot lists two `Host` entries
 
-Every other vector's key entries are 45 bytes, so none pins the `Host` entry `09-security-model.md` §9.7.4.2's definitions state: 78 bytes, the role byte `0x03`, and the 33-byte `host_wrap_key` after `key_algorithm`. This `KeyState` is Vector 50's event with two host keys added. It sits at sequence 1 of Vector 41's identity, keeps Vector 41's root member and `#active` `Current`, and installs two host keys `Current`, so it also shows an identity listing several keys `Current` in the `Host` role at once. Its host keys are Vector 109's and its host wrapping keys Vector 111's.
+Every other vector's key entries are 45 bytes, so none pins the `Host` entry `09-security-model.md` §9.7.4.2's definitions state: 78 bytes, the role byte `0x03`, and the 33-byte `host_wrap_key` after `key_algorithm`. This `KeyState` is Vector 50's event with Vector 41's snapshot plus two host keys in place of Vector 50's rotation. It sits at sequence 1 of Vector 41's identity, keeps Vector 41's root member and `#active` `Current`, and installs two host keys `Current`, so it also shows an identity listing several keys `Current` in the `Host` role at once. Its host keys are Vector 109's and its host wrapping keys Vector 111's.
 
 ```
 kind:                       0x02  (KeyState)
 sequence:                   1
-identifier:                 d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3
-predecessor_digest:         fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763   (Vector 41's preimage digest)
-witnessing_interval:        7200
+identifier:                 ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f
+predecessor_digest:         c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e08   (Vector 41's preimage digest)
 key count:                  4   (root member, #active, two Host entries, in that order)
 host key (admin):           03c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e
 host wrapping key (admin):  03fdeba79445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d6
 host key (member):          03ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c9
 host wrapping key (member): 026a67d189fe170b3b647b4102d77cddcafeacd1a3f56b8a24f6a3297c8966e55b
-key_state_bytes:            327   (Vector 50's 171 plus 2 × 78)
-preimage_len:               476
+key_state_bytes:            287   (Vector 41's 131 plus 2 × 78)
+preimage_len:               436
 ```
 
 **The admin `Host` entry (78 bytes):** key (33) ‖ role `0x03` ‖ condition `0x01` (`Current`) ‖ `compromised_from` `BE64(0)` ‖ custody type `0x01` ‖ key algorithm `0x01` ‖ `host_wrap_key` (33).
@@ -1889,12 +1865,12 @@ preimage_len:               476
   03c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e03010000000000000000010103fdeba79445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d6
 ```
 
-**Preimage (476 bytes), including the `"SCP-KEL-EVENT-V1:"` separator:**
+**Preimage (436 bytes), including the `"SCP-KEL-EVENT-V1:"` separator:**
 
 ```
-  5343502d4b454c2d4556454e542d56313a02d5adb473c01283dc9a7e7e998c1d
-  312b3a353acf4863c13fe77efe304ad38bb30000000000000001fcd42118a686
-  64c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763000000000100
+  5343502d4b454c2d4556454e542d56313a02ebc1e8772eea5bd4c8c6e7a6f4e7
+  41f1e944a585fd40f9bae2e14749355c7e1f0000000000000001c339ba3c070f
+  c055d1d5818108d2d246097338f745991112a2a170e6d7845e08000000000100
   000000010100000000000000000000000100000004033b1cac23f45cf1cdfdf0
   b32f8f777b99166c1b69649c2295b1517883d47f302701010000000000000000
   01010223702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412
@@ -1903,15 +1879,14 @@ preimage_len:               476
   9445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d603ccb2
   36e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c90301
   00000000000000000101026a67d189fe170b3b647b4102d77cddcafeacd1a3f5
-  6b8a24f6a3297c8966e55b00000001575d27a9d81af87b505b07f00c00031382
-  c4ca1f3b9bf03e874f25179e21bcae00001c2002000000000000000000000000
-  000000000000000000000000000000000000000000000001caf80a0c2332b8a2
-  e1454c355f84142f34d24e92b45db3c0948d90adbd76248800000000
+  6b8a24f6a3297c8966e55b020000000000000000000000000000000000000000
+  00000000000000000000000000000001caf80a0c2332b8a2e1454c355f84142f
+  34d24e92b45db3c0948d90adbd76248800000000
 ```
 
 ```
-preimage_digest:                   badd07369c7ba60481cfe022655fc8cb7d61918372e305c3ab2e282855f6e394
-indexed signature (raw form, 64):  a4019804cb0447f3bcdce281022550e04e7b887905077047c6b8bac68e0e58490db7e507646047f78a02a0e746e9a1dc121683a0a3ee549bfd727b6d9417f9e4
+preimage_digest:                   9bcad22894e8c0aae0d5e2061ab6555789ae2030a90ea2ea3f9902eb88b3bf29
+indexed signature (raw form, 64):  d644ad2ee22e236b9d7de30c5bec98e5dc59b8220842d12703e950f9bab10b560c32d74ff2ffca8caba2cedd3b3d9f215ba7c2e64a0779479e9fedc1c32fe807
 ```
 
 **Conformance procedure.** Rebuild the snapshot from the key-entry order §9.7.4.2's definitions state, compare the preimage byte for byte, recompute the digest, and verify the signature under Vector 41's root member. An implementation that writes a `Host` entry in 45 bytes, puts the wrapping key anywhere but after `key_algorithm`, or reads a wrapping key for a role other than `Host`, produces a different snapshot and a different digest.
@@ -1920,241 +1895,11 @@ indexed signature (raw form, 64):  a4019804cb0447f3bcdce281022550e04e7b887905077
 
 **This vector is gone and this heading records why.** A member's SDK exports and imports no context state (`05-contexts.md` §5.16.7, "What it keeps"; ADR-071, "What not to build"), so the `SCP-CONTEXT-EXPORT-V3:` preimage this vector pinned belongs to no construct. A running context moves by the move export of `05-contexts.md` §5.16.2, "Move". That export is an HPKE Auth seal with info `"SCP-CONTEXT-MOVE-V1:" ‖ genesis_hash ‖ new_host_key` and signs no preimage, so this vector cannot pin it. The number 52 is not reused.
 
-## 25.27 Witness-Layer and Node Vectors (§9.6.3, §9.7.4.2 definitions, §9.7.4.3, §9.18.2)
+## 25.27 Node-List Vectors (§9.6.3)
 
-**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+**Vectors 43 to 46, 90 and 91 are withdrawn, and their numbers are not reused.** Vector 43 pinned a witness's cosigned head, Vector 44 a node proof of control, Vector 45 a witness's conflict statement, Vector 46 the two-heads fault proof, Vector 90 the node identifier derived from a node key, and Vector 91 the node binding. A node holds no key and signs nothing, and no witness signs (`09-security-model.md` §9.7.4.2 definitions, §9.7.4.3), so none of these objects exists and no vector can pin one. A `NodeId` is `SHA-256("SCP-NODE-URL-ID-V1:" || canonical URL)` (`09-security-model.md` §9.18.2).
 
-The witness objects below name Vector 41's identity as their subject and Vector 41's event as the event a witness seeded at. **No witness object or node proof below names a position in a signer's own key state**: a witness is a listed node, and a node signs with its node key (§9.7.4.3), which never rotates and has no position to name. A verifier reads a node key from the node's list entry, which Vector 49 pins. The node binding and the node-list record do name positions, the operator's and the governor's.
-
-### Vector 43: a witness's first cosigned head after a seed
-
-`previous_cosigned_digest` names the event the witness seeded at, which is Vector 41's inception event, the latest event whose key state names this witness. **It is never the all-zero placeholder** (§9.7.4.3). **`seed_event` names that same event and `seed_observed_at` equals this head's own `observed_at`**, because this head sets the seed. **`seed` carries `0x01`**, because this is the first head the witness cosigned for this subject after its designation; a head carrying `0x01` makes no fault proof.
-
-```
-witness:                    575d27a9d81af87b505b07f00c00031382c4ca1f3b9bf03e874f25179e21bcae
-subject:                    d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3
-sequence:                   0
-event_digest:               fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
-previous_cosigned_digest:   fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
-seed_event:                 fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
-seed_observed_at:           1700000000
-seed:                       0x01
-observed_at:                1700000000
-
-Preimage (206 bytes = 21-byte separator + 185 field bytes):
-  5343502d434f5349474e45442d484541442d56313a575d27a9d81af87b505b07
-  f00c00031382c4ca1f3b9bf03e874f25179e21bcaed5adb473c01283dc9a7e7e
-  998c1d312b3a353acf4863c13fe77efe304ad38bb30000000000000000fcd421
-  18a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763fcd421
-  18a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763fcd421
-  18a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763000000
-  006553f10001000000006553f100
-Canonical hash:
-  1030a629cb913796e0e479707a1ac64beeb5bd8969dd6535361a74219e262d3e
-Signature, secondary key (249 bytes on the wire):
-  61001bead553cafbe247647d2d1e3b4910e04ba3e4ca3a5d26687569d8089a8f
-  7a8a9e208cfaa650727e0f33d52f38e0854db43bb879f3c2301dab5b56cd12ea
-```
-
-### Vector 44: a node proof of control over a served QUERY response
-
-The serving node is named by its `NodeId` (Vector 90), the `NodeId` of §25.2's reference key, and the reference key signs. **The object carries no key-state position**, because a node key never rotates and has no position to name. **`value_digest` is length-prefixed**: a 4-byte blob count, then each blob under §9.5.1's variable-length rule, so one digest names one split of the served bytes into blobs.
-
-```
-node_id:       e77d53354271e4c1c3c319cf7b5cfcc23be431c2ec795d5b6ecf549355f15610   (Vector 90)
-nonce:         8c10b9bc0b5acdcfb85432747587fbbd8894bbad69f35de6dff46093513daac8
-routing_id:    4102ed70d1c4b106466149a7d129630c11a20554683ae012fdffa56341d1c323   (Vector 41's routing id)
-Served blobs, concatenated for display ("scp-25-served-blob-a", "scp-25-served-blob-bb"):
-  7363702d32352d7365727665642d626c6f622d617363702d32352d7365727665
-  642d626c6f622d6262
-value_digest = SHA-256(BE32(2) || BE32(len(A)) || A || BE32(len(B)) || B):
-  ebbf1905dedb60f162f2cc5190ae0a8cd0adc66bb34e0ea45469bc4957405115
-observed_at:   1700000000
-
-Preimage (154 bytes = 18-byte separator + 136 field bytes):
-  5343502d4e4f44452d50524f4f462d56313ae77d53354271e4c1c3c319cf7b5c
-  fcc23be431c2ec795d5b6ecf549355f156108c10b9bc0b5acdcfb85432747587
-  fbbd8894bbad69f35de6dff46093513daac84102ed70d1c4b106466149a7d129
-  630c11a20554683ae012fdffa56341d1c323ebbf1905dedb60f162f2cc5190ae
-  0a8cd0adc66bb34e0ea45469bc4957405115000000006553f100
-Canonical hash:
-  576f5707e3f53d47e9dbf92e376cf28032dfba602087803c93451326318d0952
-Signature, reference key (200 bytes on the wire):
-  e3181283bee0dfc05c16d114441e110743ebe830078d42380c68e520e8655855
-  7e2ddfbebb87ab89de8c16432122da3f5e8e230eecb8424359d35c816a8c03ab
-```
-
-A conforming implementation verifies this proof against the reference key's 33-byte form and refuses it against the secondary key, whose `NodeId` differs from `node_id`. It refuses the proof after any one byte of the 200 changes.
-
-### Vector 45: the conflict statement a witness emits when its one check fails
-
-```
-held_sequence:      7
-held_digest:        9494a351a50e07b1d806cd1ac9c876fa9090cf31943bc894398d3a285c94e06f
-offered_sequence:   7
-offered_digest:     d57ac1967c8c6f17313209b43fd8513ac04d66a606f7d591ef65c7308abf0bcf
-
-Preimage (176 bytes = 24-byte separator + 152 field bytes):
-  5343502d5749544e4553532d434f4e464c4943542d56313a575d27a9d81af87b
-  505b07f00c00031382c4ca1f3b9bf03e874f25179e21bcaed5adb473c01283dc
-  9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb30000000000000007
-  9494a351a50e07b1d806cd1ac9c876fa9090cf31943bc894398d3a285c94e06f
-  0000000000000007d57ac1967c8c6f17313209b43fd8513ac04d66a606f7d591
-  ef65c7308abf0bcf000000006553f100
-Canonical hash:
-  6444bc57a18d55f28fe952c8df333817d1d9e7780ed8ca2e7254779c61e4138e
-Signature, secondary key (216 bytes on the wire):
-  1024cea4501c21b4977e54a3192d85f776df401fa1abb70bb61913e50f59a11f
-  68dd2c73a3765fa6cf769492cec5049284f32a359c30fcaa1651b58697a8468a
-```
-
-### Vector 46: the two-heads fault proof
-
-Two cosigned heads of one witness, over one subject, carrying one shared `previous_cosigned_digest`, two different `event_digest` values, and `seed` clear on both. Both heads carry one seed, an equal `seed_event` and `seed_observed_at`, so the sixth condition holds too. **Those six conditions are the fault proof §9.7.4.3 defines**, and a relay keys its cosigned-head store on (subject, witness, `event_digest`) so that both survive at one address (`03-identity.md` §3.10.2). A conforming implementation assembles the pair, verifies both signatures against the witness's P-256 key, §25.2's secondary key, and reports a valid fault proof. **Substituting Vector 43, whose `seed` carries `0x01`, for either head yields no proof**, which is how a declared re-seed stays outside the predicate.
-
-```
-Shared previous_cosigned_digest:
-  5ec440e45bc301ca80bda9c235036ef19f3fbf833eb5f09960cfac1f1098af54
-Shared seed: seed_event, seed_observed_at 1700000000
-  fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
-
-46a — event_digest: 3dacf98cadc7a299e6f0b25f83aec640c34d5c16a2ba2252d1efcf246aebf0a0
-      sequence: 21, seed: 0x00, observed_at: 1700000000
-      preimage (206 bytes):
-      5343502d434f5349474e45442d484541442d56313a575d27a9d81af87b505b07
-      f00c00031382c4ca1f3b9bf03e874f25179e21bcaed5adb473c01283dc9a7e7e
-      998c1d312b3a353acf4863c13fe77efe304ad38bb300000000000000153dacf9
-      8cadc7a299e6f0b25f83aec640c34d5c16a2ba2252d1efcf246aebf0a05ec440
-      e45bc301ca80bda9c235036ef19f3fbf833eb5f09960cfac1f1098af54fcd421
-      18a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763000000
-      006553f10000000000006553f100
-      canonical hash:
-  68ff02d2a4b0447e0e990899fbd4a9dffc8d8a72e407beb9e3d74192ad076e51
-      signature:
-  d056cbe99bdda065c553d2d3fe0d8f1d271439cafc6069ce2d70951657cf79bc
-  7c9b7e8adee0d285d2e298553c1ba79281e2de6d71cb24435e671a7a568b7bde
-
-46b — event_digest: 53adb5551ff17eb6349a13afc7155a42b0496a7b9889e268eabe6d0c5f60f8a6
-      sequence: 21, seed: 0x00, observed_at: 1700000001
-      preimage (206 bytes):
-      5343502d434f5349474e45442d484541442d56313a575d27a9d81af87b505b07
-      f00c00031382c4ca1f3b9bf03e874f25179e21bcaed5adb473c01283dc9a7e7e
-      998c1d312b3a353acf4863c13fe77efe304ad38bb3000000000000001553adb5
-      551ff17eb6349a13afc7155a42b0496a7b9889e268eabe6d0c5f60f8a65ec440
-      e45bc301ca80bda9c235036ef19f3fbf833eb5f09960cfac1f1098af54fcd421
-      18a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763000000
-      006553f10000000000006553f101
-      canonical hash:
-  03884ba7ec0eb98c9160b87fd458413f105b319ae598c80855a67aa825b60cc9
-      signature:
-  a362edd9e9581bcd580745dd934e00abd1a02f43fecbb44fbec1c642e81aa3f8
-  0909cb1ef347a9ceb2d60e2dfe147eb55d40f6603857f2ce77cf6491c58deb26
-```
-
-### Vector 90: the node identifier
-
-`NodeId = SHA-256("SCP-NODE-ID-V1:" || node_key)` over the 33-byte compressed SEC1 key (§9.7.4.2 definitions). The separator is an identifier-derivation prefix, and the key follows it raw. A derivation refuses a key that is not 33 bytes, a key whose first byte is not `0x02` or `0x03` (the 65-byte uncompressed form among them), and 33 bytes that decode to no point on P-256, and it computes no digest over any of them.
-
-```
-node_key = §25.2's reference key, compressed:
-  033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027
-Preimage (48 bytes = 15-byte separator + 33-byte key):
-  5343502d4e4f44452d49442d56313a033b1cac23f45cf1cdfdf0b32f8f777b99
-  166c1b69649c2295b1517883d47f3027
-NodeId:
-  e77d53354271e4c1c3c319cf7b5cfcc23be431c2ec795d5b6ecf549355f15610
-NodeId of §25.2's secondary key:
-  575d27a9d81af87b505b07f00c00031382c4ca1f3b9bf03e874f25179e21bcae
-```
-
-### Vector 91: the node binding
-
-The binding of Vector 49's entry 0 (§9.6.3). The operator is Vector 41's identity and `key_state_head` is Vector 41's inception digest, so a reader reads the operator's `#active` from Vector 41's log at that position (§9.7.1 log-anchored class): §25.2's secondary key, which signs `operator_sig`. The node key is §25.2's reference key, which signs `possession_sig`. Every field of `P` is fixed width, so none carries a length prefix.
-
-```
-operator = Vector 41's identifier:
-  d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3
-node_key = §25.2's reference key:
-  033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027
-url:            wss://node-a.example.com/scp/v1
-url_hash = SHA-256(url):
-  0e9d09b337c5fc0be71b0688d6397b804369509fb9cd9b656276e5953fb7ad98
-key_state_head = Vector 41's inception digest:
-  fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
-
-P preimage (146 bytes = 17-byte separator + 129 field bytes):
-  5343502d4e4f44452d42494e442d56313ad5adb473c01283dc9a7e7e998c1d31
-  2b3a353acf4863c13fe77efe304ad38bb3033b1cac23f45cf1cdfdf0b32f8f77
-  7b99166c1b69649c2295b1517883d47f30270e9d09b337c5fc0be71b0688d639
-  7b804369509fb9cd9b656276e5953fb7ad98fcd42118a68664c30ff6b44a74aa
-  21fcee2e248e863b973dcad7c75dead5a763
-P:
-  21d77bb1c8bb2799c0ba94064e338b698de499c39b7d9f8e052376e541f0d202
-operator_sig, secondary key (the operator's #active at key_state_head):
-  77c19022c3b69482fb133ddd1d01f11988bdc733a910390e8b5c494e63d66ef1
-  0b7b039f1cab5c00efabbb7b7cd1020cc9505cdbea2d866b7a5b8ba649366397
-possession_sig, reference key (the node key):
-  52d92cfbef55246e511e354cadb35f71ec8105cfc909ce9b2b1e23e061535d8e
-  794028c9eb1a344f2521f2dfa6caea45e77ebacbf0ece4e561d2f524dafba02d
-```
-
-A conforming implementation accepts the binding against Vector 41's log, under the `#active` that log holds at `key_state_head`. It refuses the binding after any one of the six fields changes, against another identity's log, at a `key_state_head` that log does not hold, and signed by any other key.
-
-### Vector 49: the node-list record
-
-The record of §9.6.3 at sequence 1, carrying two entries. **The two entries are a fixture and never the node list Limn curates.** Entry 0 is Vector 91's binding. Entry 1's operator and `key_state_head` are again Vector 41's identifier and inception digest, so its `operator_sig` is again by §25.2's secondary key, and its node key is §25.2's tertiary key. No node key is the operator's `#active`, so no entry's two signatures are the same bytes. The context id is the lowercase hexadecimal of `SHA-256("scp-25-node-list-context")`, a 64-character string. The governor is Vector 41's identity, whose `#active` is §25.2's secondary key at Vector 41's inception event, so `signing_key_state_head` is Vector 41's preimage digest. A node key that appears anywhere in this corpus MUST NOT appear in a node list a governor serves.
-
-The record's RFC 8785 form below follows §9.6.3 "The record's JSON".
-
-```
-entry 1:  operator       = d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3
-          node_key       = §25.2's tertiary key
-          url            = wss://node-b.example.com/scp/v1
-          url_hash       = fa2f2df6d37f5691e35046764de6d6a65257da441fe53d427c18c6f4e166174d
-          key_state_head = fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
-          free           = false
-          operator_sig, secondary key:
-            25a05afd2c1f2ad360e22c8ec169a09acf989d3522384bfcd8e882ade990c33e
-            60afdc10b0ee280f0efb15346a2caa07c5f174608367b1d631609848de80324b
-          possession_sig, tertiary key:
-            441aced9a76dd0c653388ac554bb8a17448d085d3c0d166952c4bee0ed647a36
-            7d01bc2af588042d25e812f7f216d76ef40c4cc5f331429328d91d2b7931a610
-
-Entry array, RFC 8785 (1362 bytes), SHA-256:
-  4f09885c65c8abab8b548f6ed1849c889a0b06f353d39531fe68f27c5c54d1cc
-
-context_id:              97f678456b525ee215759c254e3ce5248249cf62dff666963caa5f25411354ce
-sequence:                1
-governor = Vector 41's identifier:
-  d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3
-signing_key_state_head = Vector 41's preimage digest:
-  fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
-
-Preimage (189 bytes = 17-byte separator + BE32 length + 64-byte context_id + 104 field bytes):
-  5343502d4e4f44452d4c4953542d56313a000000403937663637383435366235
-  3235656532313537353963323534653363653532343832343963663632646666
-  3636363936336361613566323534313133353463650000000000000001d5adb4
-  73c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3fcd421
-  18a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a7634f0988
-  5c65c8abab8b548f6ed1849c889a0b06f353d39531fe68f27c5c54d1cc
-Canonical hash:
-  3c3deb5f3a7651c0801acfcb8dcce2759a547af6f44a41e09af8938a0dbadf46
-Signature, secondary key (the governor's #active):
-  05b95e41b015d94253187d1f38e776bd044b5c6e08fc2e92d5ec8b201a916eee
-  28fb61bd0a14ea126f3ce2c6e2d8ba02db4771d49ebe8403b5b696537accd49f
-
-Record, RFC 8785 (1782 bytes):
-{"context_id":"97f678456b525ee215759c254e3ce5248249cf62dff666963caa5f25411354ce","entries":[{"binding":{"key_state_head":"fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763","node_key":"033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027","operator":"d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3","operator_sig":"77c19022c3b69482fb133ddd1d01f11988bdc733a910390e8b5c494e63d66ef10b7b039f1cab5c00efabbb7b7cd1020cc9505cdbea2d866b7a5b8ba649366397","possession_sig":"52d92cfbef55246e511e354cadb35f71ec8105cfc909ce9b2b1e23e061535d8e794028c9eb1a344f2521f2dfa6caea45e77ebacbf0ece4e561d2f524dafba02d","url_hash":"0e9d09b337c5fc0be71b0688d6397b804369509fb9cd9b656276e5953fb7ad98"},"free":true,"url":"wss://node-a.example.com/scp/v1"},{"binding":{"key_state_head":"fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763","node_key":"026fc6523b7b1e22ff3fbce8740cfbb7cbc816501864bf40f683db69c860d1a670","operator":"d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3","operator_sig":"25a05afd2c1f2ad360e22c8ec169a09acf989d3522384bfcd8e882ade990c33e60afdc10b0ee280f0efb15346a2caa07c5f174608367b1d631609848de80324b","possession_sig":"441aced9a76dd0c653388ac554bb8a17448d085d3c0d166952c4bee0ed647a367d01bc2af588042d25e812f7f216d76ef40c4cc5f331429328d91d2b7931a610","url_hash":"fa2f2df6d37f5691e35046764de6d6a65257da441fe53d427c18c6f4e166174d"},"free":false,"url":"wss://node-b.example.com/scp/v1"}],"governor":"d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3","sequence":"1","signature":"05b95e41b015d94253187d1f38e776bd044b5c6e08fc2e92d5ec8b201a916eee28fb61bd0a14ea126f3ce2c6e2d8ba02db4771d49ebe8403b5b696537accd49f","signing_key_state_head":"fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763"}
-SHA-256 over the record:
-  c7fc9810c282d0b44d0c55348cde9597eb20b59c539c4f9d67771a59e0832d06
-
-Routing id = SHA-256("scp:nls:" || context_id):
-  e949d5a827c14f541cf388ce78193aeac04b893af96b472055ad595c14823fc6
-Frame = 0x06 || governor || record (1815 bytes), SHA-256:
-  456401835740d44056b9c511eb37dc9d4792601134b0876f9ad4dd8e4a9460e3
-```
-
-A conforming implementation reproduces the record bytes from the fields, decodes them back to the same fields, verifies the signature with the secondary key, verifies each entry's binding against Vector 41's log, and refuses the signature after any one of the five record fields changes. It refuses the frame after its first byte changes, after its `governor` changes, and after one space enters the record.
+**Vector 49, the node-list record, is withdrawn until it is re-derived for the §9.6.3 layout.** Its entries carried node bindings, which §9.6.3 no longer defines, and its governor was Vector 41's identity, whose bytes changed when the key state lost its witness fields.
 
 ## 25.28 Pre-Rotation Commitment and Service Record Vectors (§9.7.4.2 definitions, `03-identity.md` §3.10.13)
 
@@ -2186,12 +1931,10 @@ The commitment is `SHA-256("SCP-PREROTATION-COMMITMENT-V1:" || pre_rotation_publ
 
 ### Vector 48: a service record signed by the designated operational key
 
-**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
-
 A service record is `(identifier, sequence, entries)`, and `03-identity.md` §3.10.13 states its preimage. The signer is the operational key Vector 41's key state designates for the service-record role, which is §25.2's secondary key. The record's sequence is its own and is unrelated to the key-event log's. Entry 3 is a tier 3 bridge entry (`18-addressability-and-deployment.md` §18.2.1) whose `bridgeTarget` is the identity routing ID of `10-infrastructure-and-self-hosting.md` §10.12.4.1 over Vector 41's identifier, and whose `wrappingKey` is the 33-byte SEC1 compressed public key of a fixture keypair, derived from the seed `SHA-256("scp-25-service-record-wrapping-key")` under the §25.2 seed-to-scalar rule. Vector 41's key state carries no wrapping-key entry, so this vector pins the entry's bytes and no key-state lookup. Entries 0 and 1 are `SCPRelay` entries carrying no `bridgeTarget` and no `wrappingKey`, so each signs the absent value `SHA-256(0x00)` bare for the target and under a 4-byte length for the key. Entry 2 is an `IdentityPrivateState` entry, which signs three strings and no further bytes.
 
 ```
-identifier:    d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3
+identifier:    ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f
 sequence:      4
 entry_count:   4
   entry 0:  id "#scp-relay-1", type "SCPRelay", serviceEndpoint "wss://relay.example.com/scp/v1"
@@ -2207,7 +1950,7 @@ entry_count:   4
   entry 2:  id "#private-state-1", type "IdentityPrivateState", serviceEndpoint "wss://relay.example.com/scp/v1"
   entry 3:  id "#scp-relay-3", type "SCPRelay", serviceEndpoint "wss://bridge.example.com/scp/v1"
             bridgeTarget (SHA-256("scp:did:" || identifier)):
-              4102ed70d1c4b106466149a7d129630c11a20554683ae012fdffa56341d1c323
+              94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a
             wrappingKey (33-byte compressed key under BE32(33)):
               0205de7df5512de2c640fb2dce84659ae7bbae26e7add7fb557d02b00a809ce0ae
 
@@ -2227,16 +1970,16 @@ its wrappingKey under the variable-length rule:
   144964656e746974795072697661746553746174650000001e7773733a2f2f72
   656c61792e6578616d706c652e636f6d2f7363702f76310000000c237363702d
   72656c61792d330000000853435052656c61790000001f7773733a2f2f627269
-  6467652e6578616d706c652e636f6d2f7363702f76314102ed70d1c4b1064661
-  49a7d129630c11a20554683ae012fdffa56341d1c323000000210205de7df551
+  6467652e6578616d706c652e636f6d2f7363702f763194eb996a4f3a053fe478
+  587b4e2360352f1151a0698e660e1287953aeb57a34a000000210205de7df551
   2de2c640fb2dce84659ae7bbae26e7add7fb557d02b00a809ce0ae
 
 Address, SHA-256("scp:svc:" || identifier):
-  933ebf03763a5098fcf7424eec522b574753d08ad7bd4d660adfbe683e2a012c
+  c8ca542aacb0f03d558db14b461bf9f529814da927bf034c1330f3fa8c0b86c6
 
 Preimage (537 bytes = 22-byte separator + 515 field bytes):
-  5343502d534552564943452d5245434f52442d56313ad5adb473c01283dc9a7e
-  7e998c1d312b3a353acf4863c13fe77efe304ad38bb300000000000000040000
+  5343502d534552564943452d5245434f52442d56313aebc1e8772eea5bd4c8c6
+  e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f00000000000000040000
   00040000000c237363702d72656c61792d310000000853435052656c61790000
   001e7773733a2f2f72656c61792e6578616d706c652e636f6d2f7363702f7631
   6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
@@ -2249,19 +1992,17 @@ Preimage (537 bytes = 22-byte separator + 515 field bytes):
   64656e746974795072697661746553746174650000001e7773733a2f2f72656c
   61792e6578616d706c652e636f6d2f7363702f76310000000c237363702d7265
   6c61792d330000000853435052656c61790000001f7773733a2f2f6272696467
-  652e6578616d706c652e636f6d2f7363702f76314102ed70d1c4b106466149a7
-  d129630c11a20554683ae012fdffa56341d1c323000000210205de7df5512de2
+  652e6578616d706c652e636f6d2f7363702f763194eb996a4f3a053fe478587b
+  4e2360352f1151a0698e660e1287953aeb57a34a000000210205de7df5512de2
   c640fb2dce84659ae7bbae26e7add7fb557d02b00a809ce0ae
 Canonical hash:
-  02c7f01f8116ebbee17eefa1f38539770799bc12c46a5419a70183f32702a0bd
+  00068f72ac9651a85a642ba8c5e6cb28f5fd70d3aa2c461737e47e601acf137b
 Signature, secondary key (579 bytes on the wire):
-  6d3fced20eb964a1190e226d9d7960022669bc931b7c0061c3bdd264f1808306
-  7d20f6e9e6317bdbb0c5474e5f3c3bdee7b8d85cac21ec5ebca9550e5744e4ee
+  5f7275e7f77dc20517e42627eb82d57e845052a45a972f4ef379913cc188e804
+  3e7778cb2adb208e93abcceb5f27396d81f06ba2a72d5778ac9bed6ddf065f33
 ```
 
 ### Vector 70: push signing bytes and push routing IDs
-
-**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
 
 `09-security-model.md` §9.5.2 states the `PushRegistration` and `PushDeregistration` signature preimages, and §9.18.2 states the two push routing ID derivations. A signer signs, and a relay verifies, the SHA-256 of a preimage. The registrant is the §25.1 sender fixture in its 56-byte `scp:` text form. The token is the 8 bytes `0123456789abcdef`. The registration carries the two routing IDs `SHA-256("SCP test vector push routing id 1")` and `SHA-256("SCP test vector push routing id 2")`, platform APNs (`0x01`) and timestamp 1700000000; the deregistration carries platform FCM (`0x02`) and timestamp 1700000300. Each preimage ends with the canonical relay URL under a 4-byte length and then `bridge_target`, 32 bare bytes.
 
@@ -2309,7 +2050,7 @@ Relays A and B are reached at their `"scp-push-registration"` IDs, so each of th
 
 70c — Vector 48's entry 3, "wss://bridge.example.com/scp/v1"
       bridgeTarget:
-      4102ed70d1c4b106466149a7d129630c11a20554683ae012fdffa56341d1c323
+      94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a
       PushRegistration preimage (237 bytes):
       5343502d505553482d52454749535445522d56313a000000387363703a687636
       61337066733471636962746868336b61656b7a68666f327878716c666e696537
@@ -2317,21 +2058,21 @@ Relays A and B are reached at their `"scp-push-registration"` IDs, so each of th
       0002f8f7da66a5b0f0d9466a2e1d8145fc72717465bb5e95638084d956dabd1e
       f6607c6b6cbf3a3930e627c126cfe0d79a6014853588f8aa56cfef59b6ef2725
       356e000000006553f1000000001f7773733a2f2f6272696467652e6578616d70
-      6c652e636f6d2f7363702f76314102ed70d1c4b106466149a7d129630c11a205
-      54683ae012fdffa56341d1c323
+      6c652e636f6d2f7363702f763194eb996a4f3a053fe478587b4e2360352f1151
+      a0698e660e1287953aeb57a34a
       PushDeregistration preimage (171 bytes):
       5343502d505553482d444552454749535445522d56313a000000387363703a68
       763661337066733471636962746868336b61656b7a68666f327878716c666e69
       6537757073366876637371736d6b6970796c6102000000080123456789abcdef
       000000006553f22c0000001f7773733a2f2f6272696467652e6578616d706c65
-      2e636f6d2f7363702f76314102ed70d1c4b106466149a7d129630c11a2055468
-      3ae012fdffa56341d1c323
+      2e636f6d2f7363702f763194eb996a4f3a053fe478587b4e2360352f1151a069
+      8e660e1287953aeb57a34a
       tier 3 routing preimage (79 bytes = 16-byte prefix + 31-byte URL + 32-byte target):
       7363702d707573682d6272696467653a7773733a2f2f6272696467652e657861
-      6d706c652e636f6d2f7363702f76314102ed70d1c4b106466149a7d129630c11
-      a20554683ae012fdffa56341d1c323
+      6d706c652e636f6d2f7363702f763194eb996a4f3a053fe478587b4e2360352f
+      1151a0698e660e1287953aeb57a34a
       tier 3 push routing ID:
-      b01dcde6d4e3d24f807acbc4ddadf3dd2bb8103f24f8f099ec08e4c476e7d9ec
+      c2dfbc3abb9778b00d92a9af594818575c37dc177f497877c955c3f0af3de703
       the bridge relay's own push routing ID, SHA-256("scp-push-registration" || url):
       e47cce36c946ac50a2ee3dbc40f0416d7012bf82344c8f24a756c0f62242eea1
 ```
@@ -2339,8 +2080,6 @@ Relays A and B are reached at their `"scp-push-registration"` IDs, so each of th
 **Conformance procedure.** An implementation that omits `bridge_target` produces preimages 32 bytes shorter: 193 bytes for relay A's registration and 127 for its deregistration. One that signs the absent value for the bridge entry produces 70c's preimages with their last 32 bytes replaced by `SHA-256(0x00)`, and a relay holding that entry rejects the signature with `4060`. One that appends the target to the `"scp-push-registration"` form produces `SHA-256("scp-push-registration" || url || target)`, which differs from 70c's tier 3 ID, and when the target is 32 printable ASCII bytes it equals the `"scp-push-registration"` ID of a longer URL.
 
 ## 25.29 Reveal-Authorized Event, Ranking and Identifier Text-Form Vectors (§9.7.4.2 definitions, R3, R6, `03-identity.md` §3.1)
-
-**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
 
 Vectors 53 through 55, 68 and 69 each extend Vector 41's identity at sequence 1, so each reveal consumes the commitment Vector 41's inception fixed over §25.2's tertiary key, and the standing root at each event's predecessor is Vector 41's one-member root, §25.2's reference key. Every indexed signature takes the raw form, and each vector prints the signature field as the concatenation of its groups' indexed signatures in the kind's group order (§9.7.4.2 R3). The generator derives each fresh key from `SHA-256` of the ASCII seed string it names, under §25.2's test-vector key label.
 
@@ -2352,9 +2091,9 @@ The reveal group names next-set member 0 and the standing-root group names root 
 
 ```
 identifier:            (Vector 41)
-  d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3
+  ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f
 predecessor_digest:    (Vector 41's preimage digest)
-  fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
+  c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e08
 consumed commitment:
   421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb
 revealed key (§25.2 tertiary):
@@ -2367,27 +2106,27 @@ next commitment:
   bf945a74e57e4b861cdba9a78df32004adc443e983e957b9aa9749ade24be4bd
 
 Preimage (203 bytes):
-  5343502d4b454c2d4556454e542d56313a03d5adb473c01283dc9a7e7e998c1d
-  312b3a353acf4863c13fe77efe304ad38bb30000000000000001fcd42118a686
-  64c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763000000000100
+  5343502d4b454c2d4556454e542d56313a03ebc1e8772eea5bd4c8c6e7a6f4e7
+  41f1e944a585fd40f9bae2e14749355c7e1f0000000000000001c339ba3c070f
+  c055d1d5818108d2d246097338f745991112a2a170e6d7845e08000000000100
   00000001000000000101000000010100000001026fc6523b7b1e22ff3fbce874
   0cfbb7cbc816501864bf40f683db69c860d1a670000000000000000000000000
   0100000001bf945a74e57e4b861cdba9a78df32004adc443e983e957b9aa9749
   ade24be4bd010100000001
 Preimage digest:
-  95c08ab437ecd8ec02999d65aa65accb3a021a13905ee74e1b3392556fe3b7f8
+  ef16305eec79190d222190053ce048cc5f004e94bba8485d3aa513f08ff7e82e
 
 Reveal group, member 0, signed by the revealed key:
-  b9d4c7fda9d729d46cec50231a28f04c039963007ae5782810ceca6d5876b723
-  1c3829fbb118d4705a75008325dbdc0b6778b4be50b8b85a338cd6fe6eb89b68
+  4fda49685512e50f027dcca8426c9c78d8f73d3d624fc83a4eb3417ed1a0c48b
+  75b455318897dcbb100c74729cabde09988bcd9978c02021228f964cffd0d87e
 Standing-root group, member 0, signed by §25.2's reference key:
-  21c8199381fa3f983ec7dfe1fc1c876c31983bb4ee53aa7c9b625b556d099afc
-  4b0bc382ec2712be91acdce76b36b878dfa3cb146e899ffd71675c7a05a3942b
+  604699d1f84362d750b02e5a6c397d567c6ba19ed251a0891c1c165fb48fad75
+  6974d72d978908245d619355f7764924d5758c1048142b2a6c6568756aa75d98
 Signature field (128 bytes):
-  b9d4c7fda9d729d46cec50231a28f04c039963007ae5782810ceca6d5876b723
-  1c3829fbb118d4705a75008325dbdc0b6778b4be50b8b85a338cd6fe6eb89b68
-  21c8199381fa3f983ec7dfe1fc1c876c31983bb4ee53aa7c9b625b556d099afc
-  4b0bc382ec2712be91acdce76b36b878dfa3cb146e899ffd71675c7a05a3942b
+  4fda49685512e50f027dcca8426c9c78d8f73d3d624fc83a4eb3417ed1a0c48b
+  75b455318897dcbb100c74729cabde09988bcd9978c02021228f964cffd0d87e
+  604699d1f84362d750b02e5a6c397d567c6ba19ed251a0891c1c165fb48fad75
+  6974d72d978908245d619355f7764924d5758c1048142b2a6c6568756aa75d98
 ```
 
 ### Vector 54: a `RootRecovery{CoSigns}` group layout
@@ -2409,9 +2148,9 @@ next commitment:
 key-state snapshot: 261 bytes
 
 Preimage (507 bytes):
-  5343502d4b454c2d4556454e542d56313a04d5adb473c01283dc9a7e7e998c1d
-  312b3a353acf4863c13fe77efe304ad38bb30000000000000001fcd42118a686
-  64c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763010000000100
+  5343502d4b454c2d4556454e542d56313a04ebc1e8772eea5bd4c8c6e7a6f4e7
+  41f1e944a585fd40f9bae2e14749355c7e1f0000000000000001c339ba3c070f
+  c055d1d5818108d2d246097338f745991112a2a170e6d7845e08010000000100
   0000000100000000010000000001010000000101000000010100000001026fc6
   523b7b1e22ff3fbce8740cfbb7cbc816501864bf40f683db69c860d1a6700000
   0001034c3e84e8da62f05b0a280d5a0426e24bde13c6fa023c567333bece3bc1
@@ -2421,29 +2160,28 @@ Preimage (507 bytes):
   000000000000000101033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c
   2295b1517883d47f30270102000000000000000001010223702a648232f2d007
   13de9289753c2fbd4c4efa7e1e33905e3723a412b20aea020200000000000000
-  00010100000001575d27a9d81af87b505b07f00c00031382c4ca1f3b9bf03e87
-  4f25179e21bcae00000e10020000000000000000000000000000000000000000
-  00000000000000000000000000000000010000000141def207e7438655edf276
-  6aa2fe0c96ef5f898233fb5ba16c56a3f7765aa8bd010100000001
+  0001010200000000000000000000000000000000000000000000000000000000
+  0000000000000000010000000141def207e7438655edf2766aa2fe0c96ef5f89
+  8233fb5ba16c56a3f7765aa8bd010100000001
 Preimage digest:
-  def5c651f10869551388b2386814a85361211d296348171e3384f950daaa9c38
+  1435293a636258f073fef1d099fc93579bc35590692410007cdebce8a21a32aa
 
 Reveal group, signed by the revealed key:
-  3ae8d98da909527445761e7eeee8068d1568ee197c71289234f17d5ce108d208
-  1457e23f7ba0d97a5bd86f2c96812bc493010f18d513e2589e533f2d3c008e96
+  5f9fa7fae82dfbfce83ff79e0aa55515825f95b934be3e8116b0ceffe9b8a00c
+  60687affb344e491604c5c7c3c9cbb0525b4968a02098b6cb6067712553c26b8
 K' group, signed by the installed member:
-  225f97e673654105abfd3730019960b5200cc01cb95746e0ab7cfcb4ffbce286
-  0c5dc26b9e49120cfcc9d481b87c0541f5dcf43e108bdd6e42e7e19ae0b433ae
+  091d998f4779e52e2b80803dd6539a150aabb3919146fcef6f758badecf32fa6
+  0f825eb890fd326acc65a4d7e1ad5b58762b8ac930e0dd9ff4c3135fb9b8094e
 Standing-root group, signed by §25.2's reference key:
-  442e7b7634e870dbcc45233d27d82927237e1e8a99864b1a3317a98f8c129d09
-  41188b5791e4b9e54cc23937b06b3d35cbe16db9f2c41189167c9d6a1bfb88bf
+  9853f4b6fc7575984c18e4d7b8e803137c596476351abd737595774fc479949a
+  61c4abb2b5cd9c9c195aab49a109b479bb94818122d429b579a0f7ab945203ae
 Signature field (192 bytes):
-  3ae8d98da909527445761e7eeee8068d1568ee197c71289234f17d5ce108d208
-  1457e23f7ba0d97a5bd86f2c96812bc493010f18d513e2589e533f2d3c008e96
-  225f97e673654105abfd3730019960b5200cc01cb95746e0ab7cfcb4ffbce286
-  0c5dc26b9e49120cfcc9d481b87c0541f5dcf43e108bdd6e42e7e19ae0b433ae
-  442e7b7634e870dbcc45233d27d82927237e1e8a99864b1a3317a98f8c129d09
-  41188b5791e4b9e54cc23937b06b3d35cbe16db9f2c41189167c9d6a1bfb88bf
+  5f9fa7fae82dfbfce83ff79e0aa55515825f95b934be3e8116b0ceffe9b8a00c
+  60687affb344e491604c5c7c3c9cbb0525b4968a02098b6cb6067712553c26b8
+  091d998f4779e52e2b80803dd6539a150aabb3919146fcef6f758badecf32fa6
+  0f825eb890fd326acc65a4d7e1ad5b58762b8ac930e0dd9ff4c3135fb9b8094e
+  9853f4b6fc7575984c18e4d7b8e803137c596476351abd737595774fc479949a
+  61c4abb2b5cd9c9c195aab49a109b479bb94818122d429b579a0f7ab945203ae
 ```
 
 ### Vector 55: a `RootRecovery{Lost}` group layout
@@ -2464,9 +2202,9 @@ next commitment:
   cb05862aec3a89bd73c5e2d10a61d6483d945c72036bdf62dd880a9ff7d4d6f0
 
 Preimage (497 bytes):
-  5343502d4b454c2d4556454e542d56313a04d5adb473c01283dc9a7e7e998c1d
-  312b3a353acf4863c13fe77efe304ad38bb30000000000000001fcd42118a686
-  64c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763020000000100
+  5343502d4b454c2d4556454e542d56313a04ebc1e8772eea5bd4c8c6e7a6f4e7
+  41f1e944a585fd40f9bae2e14749355c7e1f0000000000000001c339ba3c070f
+  c055d1d5818108d2d246097338f745991112a2a170e6d7845e08020000000100
   00000001000000000101000000010100000001026fc6523b7b1e22ff3fbce874
   0cfbb7cbc816501864bf40f683db69c860d1a67000000001026bf1355bb40ab8
   6b1f3d2e776e08da67e754a5dfeeb706b67d7483d09451c4ce00000001000000
@@ -2475,25 +2213,24 @@ Preimage (497 bytes):
   6157ae327b7769f2823ca829077110f05fb4a502010000000000000000010103
   3b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027
   0102000000000000000001010223702a648232f2d00713de9289753c2fbd4c4e
-  fa7e1e33905e3723a412b20aea02020000000000000000010100000001575d27
-  a9d81af87b505b07f00c00031382c4ca1f3b9bf03e874f25179e21bcae00000e
-  1002000000000000000000000000000000000000000000000000000000000000
-  0000000000000100000001cb05862aec3a89bd73c5e2d10a61d6483d945c7203
-  6bdf62dd880a9ff7d4d6f0010100000001
+  fa7e1e33905e3723a412b20aea02020000000000000000010102000000000000
+  0000000000000000000000000000000000000000000000000000000000000100
+  000001cb05862aec3a89bd73c5e2d10a61d6483d945c72036bdf62dd880a9ff7
+  d4d6f0010100000001
 Preimage digest:
-  e73390a905e9675c3b39deea4a90b6ddc7cafb15e05c576a999dd46d176f0857
+  02bdc9202642a73df918210f8236c7609cbe0ffd2b1f909ba14d4e2ca3db69ad
 
 Reveal group, signed by the revealed key:
-  0afa8c4cc4b76f2b9ae4804169e52becdde501b9f5773f5e41b23d371c70e2c2
-  0e404b8a208a90f456959beca8d4b780bb026f5c80edc8233fc83c16dbdae9f7
+  9a4a671c018b358aaa38ed03679599a92742c2ffeec6cb80f424aa13fce42f2d
+  28ac61a8ca9508812ab4ed13df39f771899b4ccc39da65adfa12c2d5ea80465f
 K' group, signed by the installed member:
-  45752f12ecdd906b572a9c3b2971589860d3bd681756dc9b8d0a0876cb38b01c
-  39b32960177e369f0c5ce0edbe9c90c0c55293d4f6f75321b8093bbe8c965cda
+  a50bb861091e32b49a4ab915f92ffa4e31ebb3005d43512ec91009beb3c37d08
+  05d20bb0c46e4550264e24080515691d128cafe9f42429c2cce43bd63a2aec38
 Signature field (128 bytes):
-  0afa8c4cc4b76f2b9ae4804169e52becdde501b9f5773f5e41b23d371c70e2c2
-  0e404b8a208a90f456959beca8d4b780bb026f5c80edc8233fc83c16dbdae9f7
-  45752f12ecdd906b572a9c3b2971589860d3bd681756dc9b8d0a0876cb38b01c
-  39b32960177e369f0c5ce0edbe9c90c0c55293d4f6f75321b8093bbe8c965cda
+  9a4a671c018b358aaa38ed03679599a92742c2ffeec6cb80f424aa13fce42f2d
+  28ac61a8ca9508812ab4ed13df39f771899b4ccc39da65adfa12c2d5ea80465f
+  a50bb861091e32b49a4ab915f92ffa4e31ebb3005d43512ec91009beb3c37d08
+  05d20bb0c46e4550264e24080515691d128cafe9f42429c2cce43bd63a2aec38
 ```
 
 ### Vector 56: R6 ranks a rank-1 suffix above a rank-2 suffix
@@ -2502,17 +2239,17 @@ A verifier holding Vector 41's inception event receives Vector 54 and Vector 55,
 
 ```
 shared prefix head:
-  fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763
+  c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e08
 standing commitment at the shared prefix:
   421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb
 suffix A head (Vector 54):
-  def5c651f10869551388b2386814a85361211d296348171e3384f950daaa9c38
+  1435293a636258f073fef1d099fc93579bc35590692410007cdebce8a21a32aa
 suffix A rank: 1
 suffix B head (Vector 55):
-  e73390a905e9675c3b39deea4a90b6ddc7cafb15e05c576a999dd46d176f0857
+  02bdc9202642a73df918210f8236c7609cbe0ffd2b1f909ba14d4e2ca3db69ad
 suffix B rank: 2
 winner:
-  def5c651f10869551388b2386814a85361211d296348171e3384f950daaa9c38
+  1435293a636258f073fef1d099fc93579bc35590692410007cdebce8a21a32aa
 ```
 
 ### Vector 57: the identifier's text form
@@ -2521,13 +2258,13 @@ winner:
 
 ```
 identifier (Vector 41):
-  d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3
+  ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f
 text form (56 characters):
-  scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq
+  scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq
 rejected, uppercase:
-  scp:2WW3I46ACKB5ZGT6P2MYYHJRFM5DKOWPJBR4CP7HP37DASWTROZQ
+  scp:5PA6Q5ZO5JN5JSGG46TPJZ2B6HUUJJMF7VAPTOXC4FDUSNK4PYPQ
 rejected, padded:
-  scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq====
+  scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq====
 ```
 
 ### Vector 68: a root-co-signed `CommitmentRollover` that abandons
@@ -2540,26 +2277,26 @@ consumed commitment:
   421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb
 
 Preimage (161 bytes):
-  5343502d4b454c2d4556454e542d56313a03d5adb473c01283dc9a7e7e998c1d
-  312b3a353acf4863c13fe77efe304ad38bb30000000000000001fcd42118a686
-  64c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763000000000100
+  5343502d4b454c2d4556454e542d56313a03ebc1e8772eea5bd4c8c6e7a6f4e7
+  41f1e944a585fd40f9bae2e14749355c7e1f0000000000000001c339ba3c070f
+  c055d1d5818108d2d246097338f745991112a2a170e6d7845e08000000000100
   00000001000000000101000000010100000001026fc6523b7b1e22ff3fbce874
   0cfbb7cbc816501864bf40f683db69c860d1a670000000000000000000000000
   00
 Preimage digest:
-  94957e48500142f337a8e91476e95b5cefbc0c5fe830848971417b67282ef582
+  d93c6225f2f078a1d83d511e4f274b8d7339f08fc81b67064967192fd89920df
 
 Reveal group, member 0, signed by the revealed key:
-  d784e57af2600d34e29d5cfdb1bf3c3ff49286588997dc01b7875fd5a2d66a4e
-  1c9b29985ed8b296943698fd802d61b7ef30ca129a7dc45431ee058ab62ff7b0
+  be2fb618e5b9cf5afdbb5304a5d15bc387820dcbe1077463e4afbaf4b7468466
+  422f840334cb2958638c448747f349e8691e5dfdd165d11e3e34fb798894cbc5
 Standing-root group, member 0, signed by §25.2's reference key:
-  c11b36fd78eff5615c9f50510a1d06e0881aa38d42dc95d9cb774461683cb790
-  69436c753a77d6e51b82afa7b91429fa26c393c6e2d3172f895bc62ad203599f
+  4eb5109e3dfde3c6e39b33d73a5a75003f93d11a282a9ecb4c4d0a7afc679e91
+  06d6fa1ac35c3abe09923ed3854c44a26386fde31324090ee99bd212a6bac2e3
 Signature field (128 bytes):
-  d784e57af2600d34e29d5cfdb1bf3c3ff49286588997dc01b7875fd5a2d66a4e
-  1c9b29985ed8b296943698fd802d61b7ef30ca129a7dc45431ee058ab62ff7b0
-  c11b36fd78eff5615c9f50510a1d06e0881aa38d42dc95d9cb774461683cb790
-  69436c753a77d6e51b82afa7b91429fa26c393c6e2d3172f895bc62ad203599f
+  be2fb618e5b9cf5afdbb5304a5d15bc387820dcbe1077463e4afbaf4b7468466
+  422f840334cb2958638c448747f349e8691e5dfdd165d11e3e34fb798894cbc5
+  4eb5109e3dfde3c6e39b33d73a5a75003f93d11a282a9ecb4c4d0a7afc679e91
+  06d6fa1ac35c3abe09923ed3854c44a26386fde31324090ee99bd212a6bac2e3
 ```
 
 **Conformance procedure.** A chain of Vector 41 then Vector 68 is valid and terminal: R4 discards any event whose predecessor chain contains Vector 68. An implementation that writes field 12's abandonment as `BE32(0)`, the absent-field sentinel, produces a 164-byte preimage and a different digest.
@@ -2580,23 +2317,22 @@ key_state_bytes:       216
 key entries:           root member 0 Current; new #active Current; old #active Compromised
 
 Preimage (333 bytes):
-  5343502d4b454c2d4556454e542d56313a02d5adb473c01283dc9a7e7e998c1d
-  312b3a353acf4863c13fe77efe304ad38bb30000000000000001fcd42118a686
-  64c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763000000000100
+  5343502d4b454c2d4556454e542d56313a02ebc1e8772eea5bd4c8c6e7a6f4e7
+  41f1e944a585fd40f9bae2e14749355c7e1f0000000000000001c339ba3c070f
+  c055d1d5818108d2d246097338f745991112a2a170e6d7845e08000000000100
   000000010100000000000000000000000100000003033b1cac23f45cf1cdfdf0
   b32f8f777b99166c1b69649c2295b1517883d47f302701010000000000000000
   010103111dadf2081befb113b3e43ce763df7d1c34b64f01778fb108087894ac
   ae761c0201000000000000000001010223702a648232f2d00713de9289753c2f
-  bd4c4efa7e1e33905e3723a412b20aea02040000000000000001010100000001
-  575d27a9d81af87b505b07f00c00031382c4ca1f3b9bf03e874f25179e21bcae
-  00000e1002000000000000000000000000000000000000000000000000000000
-  00000000000000000000000000
+  bd4c4efa7e1e33905e3723a412b20aea02040000000000000001010102000000
+  0000000000000000000000000000000000000000000000000000000000000000
+  0000000000
 Preimage digest:
-  a0aa6350c98715abc80bad900de1c7149504158114ba5ef53b6563a8b5c209d5
+  016f858deec84336cfc39009a5d6657615aed581b71f1ceedec97e567961a465
 
 Root group, member 0, signed by §25.2's reference key:
-  7bb039c6433e786100e5b63a0f4843f0e0c46d688b8a16f707baf5c7e402847b
-  5025e6c36e9824e5b680158a67a2fdad943653246a419f506ae425c6a8f4353a
+  62915cb894ecd2ce91e6012d99eb314be6a1cf39f2615089d2caf0d0feb12ed4
+  1c2dde3bc7f07bc943467982d68cf0c9521f49257e30ce89c4eec29bc64def21
 ```
 
 **Conformance procedure.** Replaying Vector 41 then Vector 69 yields the third entry with condition `Compromised` and `compromised_from` 1. An implementation that drops the entry on replay, or that writes `compromised_from` as zero, loses the record the log-anchored evidence class of `09-security-model.md` §9.7.1 reads.
@@ -3169,15 +2905,13 @@ genesis_record: 469 bytes, SHA-256
 
 ### Vector 102: the founding key positions
 
-**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
-
-Each genesis operator's position at position 2 has its genesis `key_state_head` as its one head: the member operator's at `seq` 0 and the admin operator's at `seq` 3. Neither chain holds a `RootRecovery`, so `recovered_at` and `reseat` are `null`. `node_list_sequence` is 0.
+Each genesis operator's position at position 2 has its genesis `key_state_head` as its one head: the member operator's at `seq` 0 and the admin operator's at `seq` 3. Neither chain holds a `RootRecovery`, so `recovered_at` and `reseat` are `null`.
 
 ```
-member: ["scp:cqsrn5g3cgztf3ele3c4eqlsnztjsp46i42ytpgqx77qomkdzvaa",[[0,"7baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08"]],null,[],null,null,null,null,null,null,null]
-admin:  ["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq",[[3,"9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1"]],null,[],null,null,null,null,null,null,null]
-key_positions_hash = SHA-256(JCS([0, positions])):
-  0xc32ecfd905718ecb7701ecc865b99e5065173e87b72ea6b42b11dc93f16214d4
+member: ["scp:cqsrn5g3cgztf3ele3c4eqlsnztjsp46i42ytpgqx77qomkdzvaa",[[0,"7baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08"]],null,[],null,null,null,null]
+admin:  ["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq",[[3,"9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1"]],null,[],null,null,null,null]
+key_positions_hash = SHA-256(JCS(positions)):
+  0x900f94a039fc9a7fa2e267e68d3a40b4137a44f74663e83a549925bcdad89c2b
 ```
 
 ### Vector 103: a founding confirmation
@@ -3319,8 +3053,6 @@ K5, K5:              K5 accepted run=1; K5 rejected run=1
 
 ### Vector 111: the founding region
 
-**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
-
 Vector 101's context, founded with one genesis outlet. Its genesis `ContextParams` are the RFC 8785 form `c` below (2253 bytes), whose 38 members `05-contexts.md` §5.12.3.5 fixes, and `params_hash` is SHA-256(`c`), so this vector exercises `05-contexts.md` §5.16.6 check 1. The values the founding region reads from `c` are: `ttl` 3600, so `ttl_deadline` is 1700003600; `promotion_policy` 0, `context_mode` 0, `ceiling_policy` 0; no economic policy and no parent; the ceiling `governance:propose`, `governance:vote`, `member:invite`, `member:remove`, `messages:read`, `messages:write`, `metadata:edit`, `outlet:call:*`, `outlet:query:*`, `role:assign`; `roles` `[]`, so the context has the four built-in roles of §5.5.1 and no custom role; voters the admin operator, whose `admin` role holds `governance:vote`; `outlet_registration_policy` `{"rules":[]}`; `memory_scope` `"Full"`; `pseudonym_rotation` `null`; and one outlet, whose header `outlets` lists. `context_metadata_key` is the fixture "context metadata key", and every other field holds its §9.18.B default or its empty value.
 
 The outlet's `OutletRegistrationHeader` (§5.4.1) has `outlet_id` `kat-outlet`, kind Query (0), `reads_context` 0x01, no declared capabilities, `name` `KAT outlet`, `description_hash` SHA-256(`KAT outlet description`), `operator_did` the admin operator, `schema_hash` and `implementation_hash` the fixtures "outlet schema" and "outlet implementation", `test_vectors_hash` and `catalog_hash` SHA-256(0x90), no `cost`, `registered_at` 1700000000, and `key_state_head` the admin operator's genesis head. The §25.2 reference key signs its V3 digest.
@@ -3442,25 +3174,23 @@ The epoch-1 `0xFF02` extension, with `context_leaf_key` the admin operator's hos
   36ac2d78acc339464f950703b8c019892f982b90b","genesis_hash":"1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7","go
   vernance_actor":null,"governance_epoch":0,"governance_policy_hash":"c7c7eb6c74707da2fbac54a4aaed6cffa852e796d455ca7557bf427d2d53
   feb5","governance_state_hash":"05792f3f1328a11fd33d7382a5ca58a599732baf07ae058c44c644bed44cdbef","join_key_hash":"4750d291653b40
-  8c99b4756f40259f135136235180855a9ddfa181252f734b0c","key_positions_hash":"c32ecfd905718ecb7701ecc865b99e5065173e87b72ea6b42b11dc
-  93f16214d4","log_head_hash":"1f09f51ee1813e8665062b0795f10a7677029e84cef406474557439ef7313f33","operator_set_hash":"c79b1ee3f51e
+  8c99b4756f40259f135136235180855a9ddfa181252f734b0c","key_positions_hash":"900f94a039fc9a7fa2e267e68d3a40b4137a44f74663e83a549925
+  bcdad89c2b","log_head_hash":"1f09f51ee1813e8665062b0795f10a7677029e84cef406474557439ef7313f33","operator_set_hash":"c79b1ee3f51e
   3aa0512c8e825e3a2727967d022d4c9f92e9d66e243c64db310a","parent_context_ids":[],"parent_governance_hash":null,"promotion_policy":0
   ,"ttl_secs":3600}
-SHA-256: 0xda90439f2db0543966ea153f8cd7facc003353561391f6f8abaa90190c12e434
+SHA-256: 0xc9476e39e72769a591fc453ca6da9f6f51912e5bdf3062334cb1d4162d090eb1
 ```
 
 The position-2 baseline carries the 9 fields "Founding region" gives, with `economic_policy` `null` and `open_proposals` `[]`, under both operators' record signatures:
 
 ```
 baseline_digest:
-  0x4f33cf5912ff2b2546b0619524a03250614e7894767e32d47905998c4db8133b
+  0x8ca55090e565af298d67c6287325db3a69205d1803fca69cad6ece26c905d6cc
 Baseline frame body: 3101 bytes, SHA-256
-  0xeb40e39a1d79b9e44a6296f6320ae4f817de8f80d3a74ef65a5eb321018a329c
+  0x7bd163b09a1223444847454b92a8ca37a61cfc417ffc06638c7a156a3b626601
 ```
 
 ### Vector 112: a close notice
-
-**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
 
 Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key the first 16 bytes of SHA-256(`SCP test vector governance leaf key`) in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The seal's salt is the fixture "close notice seal salt".
 
@@ -3496,8 +3226,6 @@ sealed notice: 33889 bytes, SHA-256
 
 ### Vector 113: founding evidence over an off-shape baseline
 
-**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
-
 Founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) against Vector 111's context. `g` is Vector 101's genesis record and `c` Vector 111's. `si` is the start record item `0x01 ‖ BE32(2) ‖` both of Vector 111's host assignments, and `se` its chain entry at position 1: `genesis_hash`, position 1, the item hash of `si` under kind 0x11, the `entry_digest` of position 0, whose item hash is `genesis_hash` and whose previous-entry digest is SHA-256(0x00) (`05-contexts.md` §5.16.5), and both operators' record signatures. The off-shape baseline differs from Vector 111's only in `capability_ceiling`, which adds `media:voice`, and both operators sign it. `bh` is its hash form: `p_add` 2, `entry_digest_2`, `BE32(9)`, the nine field hashes, and both record signatures; `v` is `BE32(0)`, because the first condition compares hashes and reads no field. The evidence proves misconduct: `bh`'s `p_add` is 2, and its hash at index 3, `capability_ceiling`, differs from SHA-256 of `c`'s `ceiling` in the form `05-contexts.md` §5.13.3 rule 4 gives. It names both operators, because `bh` carries both record signatures. The honest negative takes Vector 111's baseline in the same hash form; every hash it holds equals the one "Founding region" gives, so it proves no misconduct. Both evidences have one length, because the hash form holds only fixed-width hashes.
 
 ```
@@ -3506,11 +3234,11 @@ entry_digest, position 1:
 se: SHA-256
   0x4c3427939faa023d548f589c02aafb5cad7daec69d0b88ccc99e64908e1fe0f6
 off-shape baseline_digest:
-  0x7c4fb17928c1f948628f0437156fe0c45dc8504e8d6de8524c613be285a58a4d
+  0x097abcbcbf95dc5b8ecc0671b2bb47e41db94f81b07ffc7904c0a3d4c2a5a055
 evidence (off-shape, misconduct): 4248 bytes; evidence_hash
-  0x081e78baa0f360a31b1a15fee5512c3f7c604dce0884861c27f25a6c4c853857
+  0x068ce6144a3d0ceef6a39aeb7eca9d7eaf26bb8521e8fbb4efa985dbddffb5c3
 evidence (honest, no misconduct): 4248 bytes; evidence_hash
-  0x3144cbbd36102ab2bd6dd58bfc8d1017c8ad6b33eed0e7b706b1cdb0158c6824
+  0xf3366b441f297e6b0c6cfa523830eaa97463461c6a6ec1667c7b25036c1090fc
 ```
 
 ### Vector 124: one context-leaf leaf

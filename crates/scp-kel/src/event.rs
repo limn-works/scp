@@ -150,10 +150,6 @@ pub struct KeyStateSnapshot {
     /// existing order, then the keys the event installs in the order the
     /// snapshot itself lists them, then the entries the event drops.
     pub keys: Vec<KeyEntry>,
-    /// The designated witnesses' operator identifiers.
-    pub witnesses: Vec<Identifier>,
-    /// The cadence in seconds at which each witness cosigns the head.
-    pub witnessing_interval: u32,
     /// The role whose `Current` key signs the service record.
     pub service_key_role: KeyRole,
     /// The delegating identity, [`Identifier::ZERO`] where undelegated.
@@ -197,16 +193,12 @@ impl KeyStateSnapshot {
         let Self {
             root_threshold,
             keys,
-            witnesses,
-            witnessing_interval,
             service_key_role,
             delegator,
         } = self;
         KeyState {
             root_threshold,
             keys,
-            witnesses,
-            witnessing_interval,
             service_key_role,
             delegator,
             standing_commitment,

@@ -1364,7 +1364,7 @@ mod tests {
     const BRIDGE_URL: &str = "wss://bridge.example.com/scp/v1";
     /// Entry 3's `bridgeTarget` in Vector 48 of `25-test-vectors.md` §25.28.
     const BRIDGE_TARGET_HEX: &str =
-        "4102ed70d1c4b106466149a7d129630c11a20554683ae012fdffa56341d1c323";
+        "94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a";
 
     fn target(bytes: [u8; 32]) -> BridgeTarget {
         BridgeTarget::new(bytes).unwrap()
@@ -1393,7 +1393,7 @@ mod tests {
         let bridge = bridge_entry(BRIDGE_URL, vector_target());
         assert_eq!(
             hex::encode(relay_service_push_routing_id(&bridge)),
-            "b01dcde6d4e3d24f807acbc4ddadf3dd2bb8103f24f8f099ec08e4c476e7d9ec"
+            "c2dfbc3abb9778b00d92a9af594818575c37dc177f497877c955c3f0af3de703"
         );
         assert_eq!(
             relay_service_push_routing_id(&bridge),

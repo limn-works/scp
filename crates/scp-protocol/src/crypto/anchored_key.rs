@@ -3,7 +3,7 @@
 //! store retains it.
 //!
 //! Sources: `09-security-model.md` §9.7.1 log-anchored and current-key rows;
-//! §9.7.4.2 R8; §9.6.3 "The binding" and "The record"; `03-identity.md`
+//! §9.7.4.2 R8; §9.6.3 "The record"; `03-identity.md`
 //! §3.10.10 `ResolvedState`, `RetainedLog` and `RetainedChain`; §9.10.12.
 //!
 //! A verifier that takes a bare key trusts its caller to have read the key
@@ -17,6 +17,18 @@
 //! points take a `RetainedChain` and return types no party consumer accepts
 //! (`03-identity.md` §3.10.10). The identity check and the head-on-chain
 //! refusal are the same for both.
+//!
+//! No production caller reads these functions yet: the node binding and the
+//! governor-signed node-list record that called them are deleted, and RCTX-001
+//! keeps the read for the log-anchored verifiers still to come (SCP-399's
+//! node-list record among them). Only this module's tests call them until then.
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no production caller until the log-anchored verifiers land; RCTX-001 keeps the read"
+    )
+)]
 
 use scp_crypto::p256::P256PublicKey;
 use scp_did::{EntryRole, Identifier, KeyCondition, KeyEntry, KeyState};

@@ -90,7 +90,7 @@ fn decode(bytes: &[u8], signing: Signing) -> EventUnit {
 fn bind_inception(
     raw: &RawSignedPreimage,
     served: Option<Identifier>,
-) -> Result<Identifier, InceptionFailure> {
+) -> Result<(), InceptionFailure> {
     let recomputed = raw.identifier();
     if served.is_some_and(|served| served != recomputed) {
         return Err(InceptionFailure::Discard(EventDefect::IdentifierMismatch {
@@ -98,8 +98,7 @@ fn bind_inception(
         }));
     }
     raw.inception_zero_checks()
-        .map_err(|defect| InceptionFailure::Invalid(InceptionDefect::ZeroCheck(defect)))?;
-    Ok(recomputed)
+        .map_err(|defect| InceptionFailure::Invalid(InceptionDefect::ZeroCheck(defect)))
 }
 
 /// Runs the check order at position zero: steps 1, 2 and 3, then 5, 6, 7
@@ -121,18 +120,13 @@ pub(super) fn check_inception(
         }
         EventUnit::Read(read) => read,
     };
-    let identifier = bind_inception(read.raw(), served)?;
+    bind_inception(read.raw(), served)?;
     let digest = read.raw().event_digest();
     let preimage = read.preimage().map_err(|error| {
         InceptionFailure::Invalid(InceptionDefect::Content(ContentDefect::Body(error.clone())))
     })?;
-    let applied = check_content(
-        Position::Inception { identifier },
-        read.header(),
-        preimage,
-        digest,
-    )
-    .map_err(|defect| InceptionFailure::Invalid(InceptionDefect::Content(defect)))?;
+    let applied = check_content(Position::Inception, read.header(), preimage, digest)
+        .map_err(|defect| InceptionFailure::Invalid(InceptionDefect::Content(defect)))?;
 
     // Steps 7 and 9 verify the root group against the set the inception's
     // own field 9 installs. Step 3's second half already ran.
@@ -399,15 +393,22 @@ mod tests {
         }
     }
 
-    fn snapshot(witnessing_interval: u32) -> KeyStateSnapshot {
+    /// Root `point(1)` and `#active` `point(active)`; a rotation from
+    /// `point(2)` lists that key `Superseded` after the new one.
+    fn snapshot(active: u8) -> KeyStateSnapshot {
+        let mut keys = vec![
+            current(point(1), EntryRole::RootMember),
+            current(point(active), EntryRole::Active),
+        ];
+        if active != 2 {
+            keys.push(KeyEntry {
+                condition: KeyCondition::Superseded,
+                ..current(point(2), EntryRole::Active)
+            });
+        }
         KeyStateSnapshot {
             root_threshold: 1,
-            keys: vec![
-                current(point(1), EntryRole::RootMember),
-                current(point(2), EntryRole::Active),
-            ],
-            witnesses: vec![Identifier::from_bytes([9; 32])],
-            witnessing_interval,
+            keys,
             service_key_role: KeyRole::Active,
             delegator: Identifier::ZERO,
         }
@@ -438,7 +439,7 @@ mod tests {
     fn step_9_reuses_every_verdict_7b_reached() -> TestResult {
         let inception = encode_preimage(&EventPreimage::inception(InceptionFields {
             root_group: root_group(),
-            key_state: snapshot(3600),
+            key_state: snapshot(2),
             continuation: Continuation::FixesCommitment(FixedCommitment {
                 commitments: vec![CommitmentEntry {
                     commitment: prerotation_commitment(&point(3)),
@@ -465,7 +466,7 @@ mod tests {
             sequence: 1,
             predecessor_digest: chain.head_digest(),
             root_group: root_group(),
-            key_state: snapshot(7200),
+            key_state: snapshot(4),
             seals: Vec::new(),
         }))?;
         let mut counting = Counting(0);

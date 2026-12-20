@@ -45,11 +45,11 @@ pub fn system_clock() -> ClockFn {
 /// How long a node keeps a blob (`09-security-model.md` §9.10.12).
 ///
 /// A blob under the shared TTL expires `ttl` seconds after it is stored. A
-/// record of the five retained kinds (`scp:did:`, `scp:svc:`, `scp:wit:`,
-/// `scp:wcf:`, `scp:nls:`) carries no TTL: TTL purge never removes it, and
-/// only the node's public-record selection drops it. It carries the node's
-/// admission counter instead, which every backend persists with it
-/// (§9.10.12 "Held earliest is admission order").
+/// record of the retained kinds (`scp:did:`, `scp:svc:`, `scp:nls:`) carries
+/// no TTL: TTL purge never removes it, and only the node's public-record
+/// selection drops it. It carries the node's admission counter instead, which
+/// every backend persists with it (§9.10.12 "Held earliest is admission
+/// order").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StoredLifetime {
     /// Expires this many seconds after `stored_at`.

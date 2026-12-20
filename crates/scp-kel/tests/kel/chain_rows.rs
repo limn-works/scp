@@ -20,15 +20,14 @@ use scp_kel::{
 use super::chain_support::{
     Base, ENTRY_ALGORITHM, ENTRY_CONDITION, ENTRY_CUSTODY, ENTRY_ROLE, Error, KIND_AT, NOT_A_POINT,
     Recovery, Ring, STANDING_ROOT_AT, SentinelCase, UNKNOWN_BYTE, Wire, current, digest_of, entry,
-    entry_at, f1, f2, f2_inception, f3, f3_inception, fixes, fx, group, key_state_on, point,
-    reference, service_role_at, set_snapshot, sign_on, sign_wire, signed, signed_of, tertiary,
-    unit, v41, v41_changed, v41_next, v41_v50, v41_v53, v41_v55, v41_v68, v42, v53_with, v54_with,
-    v55_with, vector,
+    entry_at, f1, f2, f2_inception, f3, f3_inception, fixes, fx, group, host, key_state_on, point,
+    reference, rotated, service_role_at, set_snapshot, sign_on, sign_wire, signed, signed_of,
+    tertiary, unit, v41, v41_changed, v41_next, v41_v50, v41_v53, v41_v55, v41_v68, v42, v53_with,
+    v54_with, v55_with, vector,
 };
 use super::chain_valid::{chain_of, valid};
 use super::fixtures::{
-    TestResult, V41_ACTIVE, V41_IDENTIFIER, V41_ROOT, V42_IDENTIFIER, V54_PREIMAGE, array,
-    identifier, v41_snapshot,
+    TestResult, V41_ACTIVE, V41_ROOT, V42_IDENTIFIER, V54_PREIMAGE, array, identifier, v41_snapshot,
 };
 
 /// What a row's `Discarded` carries.
@@ -231,7 +230,7 @@ fn key_state(
 }
 
 /// A `KeyState` on Vector 41 whose snapshot `edit_snapshot` changes from
-/// Vector 41's, at interval 7200.
+/// Vector 50's.
 fn v41_key_state(
     ring: &Ring,
     edit_snapshot: impl FnOnce(&mut KeyStateSnapshot) -> Result<(), Error>,
@@ -306,8 +305,8 @@ fn key_state_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let base = v41()?;
     let mut rows = Vec::new();
 
-    let mut one_index = f3_inception()?.key_state.ok_or("F3 carries a snapshot")?;
-    one_index.witnessing_interval = 7200;
+    let f3_snapshot = f3_inception().key_state.ok_or("F3 carries a snapshot")?;
+    let one_index = rotated(&f3_snapshot, "f3-one-index-active");
     let f3 = f3(ring)?;
     let named_one = key_state(ring, &f3, one_index, |preimage| {
         preimage.signer_groups = vec![group(&[0])];
@@ -315,8 +314,7 @@ fn key_state_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     rows.push(row("A1/C9", f3.clone(), named_one, Expect::NamedCount));
     // A repeated index counts once toward the 2-of-3 root's threshold, so
     // 7a fails before 7b reads either signature.
-    let mut twice = f3_inception()?.key_state.ok_or("F3 carries a snapshot")?;
-    twice.witnessing_interval = 7200;
+    let twice = rotated(&f3_snapshot, "f3-twice-active");
     let named_twice = key_state(ring, &f3, twice, |preimage| {
         preimage.signer_groups = vec![group(&[0, 0])];
     })?;
@@ -697,58 +695,10 @@ fn key_state_snapshot_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         })?,
         content(ContentDefect::ServiceRoleUnresolved),
     )?);
-    for interval in [299, 604_801] {
-        rows.push(v41_row(
-            if interval == 299 { "A22a" } else { "A22b" },
-            v41_key_state(ring, |s| {
-                s.witnessing_interval = interval;
-                Ok(())
-            })?,
-            content(ContentDefect::WitnessIntervalOutOfRange { interval }),
-        )?);
-    }
-    rows.push(v41_row(
-        "A23a",
-        v41_key_state(ring, |s| {
-            s.witnesses = (0..33_u8)
-                .map(|n| Identifier::from_bytes([n; 32]))
-                .collect();
-            Ok(())
-        })?,
-        Expect::Body(|e| {
-            matches!(
-                e,
-                BodyError::CountOverMax {
-                    list: BodyList::Witnesses,
-                    count: 33,
-                    max: 32
-                }
-            )
-        }),
-    )?);
-    rows.push(v41_row(
-        "A23b",
-        v41_key_state(ring, |s| {
-            let witness = *s.witnesses.first().ok_or("no witness")?;
-            s.witnesses.push(witness);
-            Ok(())
-        })?,
-        content(ContentDefect::NotDistinct {
-            list: DistinctList::Witnesses,
-        }),
-    )?);
     rows.push(v41_row(
         "A24",
-        key_state(ring, &base, v41_snapshot(3600)?, |_| {})?,
+        key_state(ring, &base, v41_snapshot()?, |_| {})?,
         content(ContentDefect::SnapshotUnchanged),
-    )?);
-    rows.push(v41_row(
-        "A25",
-        v41_key_state(ring, |s| {
-            s.witnesses = vec![identifier(V41_IDENTIFIER)?];
-            Ok(())
-        })?,
-        content(ContentDefect::WitnessNamesSubject),
     )?);
     rows.push(v41_row(
         "A26/C16-on-V41",
@@ -1455,7 +1405,7 @@ fn chained_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
 
     // A27: a key revealed by Vector 53 installed as `#active`.
     let base = v41_v53()?;
-    let mut installs_revealed = v41_snapshot(3600)?;
+    let mut installs_revealed = v41_snapshot()?;
     installs_revealed.keys = vec![
         root,
         current(ter, EntryRole::Active),
@@ -1520,7 +1470,7 @@ fn chained_reinstall_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     // A35: a key a first `KeyState` dropped is installed again.
     let v41 = v41()?;
     let new_active = point("pr3-active-2");
-    let mut swap = v41_snapshot(3600)?;
+    let mut swap = v41_snapshot()?;
     swap.keys = vec![
         root,
         current(new_active, EntryRole::Active),
@@ -1568,7 +1518,7 @@ fn chained_reinstall_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
 
     // Criterion 16: a `KeyState` installing an unrevealed member of the
     // standing next set as `#active`.
-    let mut installs_next = v41_snapshot(3600)?;
+    let mut installs_next = v41_snapshot()?;
     installs_next.keys = vec![
         root,
         current(ter, EntryRole::Active),
@@ -1588,7 +1538,7 @@ fn chained_f1_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let mut rows = Vec::new();
     // Criterion 16 on F1, whose next set holds two members at threshold 1.
     let f1 = f1(ring)?;
-    let f1_snapshot = super::chain_support::f1_inception()?
+    let f1_snapshot = super::chain_support::f1_inception()
         .key_state
         .ok_or("F1 carries a snapshot")?;
     let next_0 = point("pr3-next-0");
@@ -1655,7 +1605,7 @@ fn chained_f2_fx_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     // A40: a `{Lost}` whose reveal meets the threshold it fixes, 1, and not
     // F2's standing next threshold, 2.
     let f2 = f2(ring)?;
-    let f2_snapshot = f2_inception()?.key_state.ok_or("F2 carries a snapshot")?;
+    let f2_snapshot = f2_inception().key_state.ok_or("F2 carries a snapshot")?;
     let lost = Recovery {
         base: &f2,
         previous: &f2_snapshot,
@@ -1797,10 +1747,20 @@ fn a_recovery_that_keeps_active_is_valid() -> TestResult {
 
 /// The `KeyState` units on Vector 41 one seal over and exactly at
 /// `MAX_EVENT_BYTES`: the encoded length is the signed preimage plus 64
-/// bytes for the one raw root index.
+/// bytes for the one raw root index. The event keeps Vector 41's keys and
+/// installs twelve `Host` keys, the legal snapshot whose length leaves a
+/// whole number of 32-byte seals of room.
 pub fn seal_bound(ring: &Ring) -> Result<(Vec<u8>, Vec<u8>), Error> {
     let base = v41()?;
-    let empty = key_state_on(&base, v41_changed()?);
+    let mut bound = v41_snapshot()?;
+    bound.keys.extend((0..12).map(|n| {
+        host(
+            point(&format!("seal-bound-host-{n}")),
+            point(&format!("seal-bound-wrap-{n}")),
+            KeyCondition::Current,
+        )
+    }));
+    let empty = key_state_on(&base, bound);
     let empty_len = signed(&Wire::of(&empty).fields()).len() + 64;
     let room = 65_536 - empty_len;
     if !room.is_multiple_of(32) {

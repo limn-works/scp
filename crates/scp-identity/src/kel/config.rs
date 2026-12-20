@@ -7,7 +7,6 @@ use scp_did::CustodyProfile;
 use scp_platform::EncryptedStorage;
 
 use super::slot::{KeyCustodySlot, NextSetCustodySlot};
-use super::witness::WitnessChoice;
 
 /// The config the KERI identity operations take.
 ///
@@ -25,7 +24,7 @@ use super::witness::WitnessChoice;
 ///
 /// ```compile_fail,E0063
 /// use scp_did::CustodyProfile;
-/// use scp_identity::{IdentityConfig, KeyCustodySlot, RecordLock, WitnessChoice};
+/// use scp_identity::{IdentityConfig, KeyCustodySlot, RecordLock};
 /// use scp_platform::EncryptedStorage;
 ///
 /// fn config<S: EncryptedStorage + Clone>(
@@ -36,16 +35,14 @@ use super::witness::WitnessChoice;
 ///         custody,
 ///         persistence,
 ///         profile: CustodyProfile::Desktop,
-///         witnesses: WitnessChoice::NoWitness,
 ///         record_lock: RecordLock::new(),
 ///     }
 /// }
 /// ```
 ///
-/// Nor does one without its witness choice, which has no default
-/// (`09-security-model.md` §9.7.4.3):
+/// The positive control:
 ///
-/// ```compile_fail,E0063
+/// ```
 /// use scp_did::CustodyProfile;
 /// use scp_identity::{IdentityConfig, KeyCustodySlot, NextSetCustodySlot, RecordLock};
 /// use scp_platform::EncryptedStorage;
@@ -64,29 +61,6 @@ use super::witness::WitnessChoice;
 ///     }
 /// }
 /// ```
-///
-/// The positive control:
-///
-/// ```
-/// use scp_did::CustodyProfile;
-/// use scp_identity::{IdentityConfig, KeyCustodySlot, NextSetCustodySlot, RecordLock, WitnessChoice};
-/// use scp_platform::EncryptedStorage;
-///
-/// fn config<S: EncryptedStorage + Clone>(
-///     custody: KeyCustodySlot,
-///     next_set_custody: NextSetCustodySlot,
-///     persistence: S,
-/// ) -> IdentityConfig<S> {
-///     IdentityConfig {
-///         custody,
-///         next_set_custody,
-///         persistence,
-///         profile: CustodyProfile::Desktop,
-///         witnesses: WitnessChoice::NoWitness,
-///         record_lock: RecordLock::new(),
-///     }
-/// }
-/// ```
 #[derive(Clone)]
 pub struct IdentityConfig<S: EncryptedStorage + Clone> {
     /// Holds the root members and `#active`.
@@ -101,9 +75,6 @@ pub struct IdentityConfig<S: EncryptedStorage + Clone> {
     /// The `CustodyProfile` `09-security-model.md` §9.7.4.1 states, against
     /// which `create` checks the next-set custody's method.
     pub profile: CustodyProfile,
-    /// The witness set `create` installs in the inception
-    /// (`09-security-model.md` §9.7.4.3).
-    pub witnesses: WitnessChoice,
     /// Serializes this process's read-modify-writes of the device and
     /// creation records (`17-persistence-and-storage.md` §17.3). Two configs
     /// over one store share it by copying it.

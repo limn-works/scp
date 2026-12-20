@@ -11,21 +11,21 @@ use scp_kel::{
 
 use crate::fixtures::{
     TestResult, V41_ACTIVE, V41_DIGEST, V41_IDENTIFIER, V41_PREIMAGE, V41_ROOT, V41_ROUTING_DID,
-    V41_ROUTING_SVC, V41_ROUTING_WCF, V41_ROUTING_WIT, V41_SIGNATURE, V42_DIGEST, V42_IDENTIFIER,
-    V42_PREIMAGE, V47A_COMMITMENT, V47A_POINT, V47B_COMMITMENT, V47B_POINT, V48_ADDRESS,
-    V48_IDENTIFIER, V50_DIGEST, V50_PREIMAGE, V50_SEAL, V50_SEALED_DIGEST, V51_DIGEST,
-    V51_IDENTIFIER, V51_INCEPTION_DIGEST, V51_INCEPTION_PREIMAGE, V51_INCEPTION_SIGNATURE,
-    V51_KEYS, V51_PREIMAGE, V51_ROUTING_DID, V68_DIGEST, V68_PREIMAGE, V68_REVEAL_SIGNATURE,
-    V68_ROOT_SIGNATURE, V69_DIGEST, V69_PREIMAGE, V69_ROOT_SIGNATURE, V114_DIGEST, V114_HOST_ADMIN,
-    V114_HOST_MEMBER, V114_HOST_WRAP_ADMIN, V114_HOST_WRAP_MEMBER, V114_PREIMAGE, V114_SIGNATURE,
-    array, assert_signature, assert_vector, bytes, event_unit, fields, identifier, v41_inception,
-    v50_key_state, v51_inception, v51_key_state, v68_rollover, v69_key_state, v114_key_state,
+    V41_ROUTING_SVC, V41_SIGNATURE, V42_DIGEST, V42_IDENTIFIER, V42_PREIMAGE, V47A_COMMITMENT,
+    V47A_POINT, V47B_COMMITMENT, V47B_POINT, V48_ADDRESS, V48_IDENTIFIER, V50_DIGEST, V50_PREIMAGE,
+    V50_SEAL, V50_SEALED_DIGEST, V51_DIGEST, V51_IDENTIFIER, V51_INCEPTION_DIGEST,
+    V51_INCEPTION_PREIMAGE, V51_INCEPTION_SIGNATURE, V51_KEYS, V51_PREIMAGE, V51_ROUTING_DID,
+    V68_DIGEST, V68_PREIMAGE, V68_REVEAL_SIGNATURE, V68_ROOT_SIGNATURE, V69_DIGEST, V69_PREIMAGE,
+    V69_ROOT_SIGNATURE, V114_DIGEST, V114_HOST_ADMIN, V114_HOST_MEMBER, V114_HOST_WRAP_ADMIN,
+    V114_HOST_WRAP_MEMBER, V114_PREIMAGE, V114_SIGNATURE, array, assert_signature, assert_vector,
+    bytes, event_unit, fields, identifier, v41_inception, v50_key_state, v51_inception,
+    v51_key_state, v68_rollover, v69_key_state, v114_key_state,
 };
 
 #[test]
 fn vector_41_preimage_digest_and_identifier() -> TestResult {
     let preimage = v41_inception(SignatureForm::Raw)?;
-    assert_eq!(bytes(V41_PREIMAGE)?.len(), 364);
+    assert_eq!(bytes(V41_PREIMAGE)?.len(), 324);
     assert_vector(&preimage, V41_PREIMAGE, V41_DIGEST)?;
     assert_eq!(derive_identifier(&preimage)?, identifier(V41_IDENTIFIER)?);
     // The bytes a verifier received derive the same identifier with no
@@ -48,10 +48,10 @@ fn vector_42_preimage_digest_and_identifier() -> TestResult {
 #[test]
 fn vector_50_key_state_pins_both_composite_sentinels() -> TestResult {
     let preimage = v50_key_state()?;
-    assert_eq!(bytes(V50_PREIMAGE)?.len(), 320);
+    assert_eq!(bytes(V50_PREIMAGE)?.len(), 325);
     assert_vector(&preimage, V50_PREIMAGE, V50_DIGEST)?;
     // The last four bytes are field 12's sentinel, never the one byte 0x00.
-    assert_eq!(bytes(V50_PREIMAGE)?.get(316..), Some(&[0u8; 4][..]));
+    assert_eq!(bytes(V50_PREIMAGE)?.get(321..), Some(&[0u8; 4][..]));
     // A non-inception event derives no identifier: its field 2 is the
     // identifier it claims, which only the preimage's field reports.
     let encoded = encode_preimage(&preimage)?;
@@ -77,7 +77,7 @@ fn vector_50_key_event_seal() -> TestResult {
 #[test]
 fn vector_114_key_state_lists_two_host_entries() -> TestResult {
     let preimage = v114_key_state()?;
-    assert_eq!(bytes(V114_PREIMAGE)?.len(), 476);
+    assert_eq!(bytes(V114_PREIMAGE)?.len(), 436);
     assert_vector(&preimage, V114_PREIMAGE, V114_DIGEST)?;
     let snapshot = decode_preimage(&fields(V114_PREIMAGE)?)?
         .into_preimage()
@@ -119,14 +119,14 @@ fn vector_114_key_state_lists_two_host_entries() -> TestResult {
 #[test]
 fn vector_51_key_state_carries_every_custody_type() -> TestResult {
     let preimage = v51_key_state()?;
-    assert_eq!(bytes(V51_PREIMAGE)?.len(), 603);
+    assert_eq!(bytes(V51_PREIMAGE)?.len(), 608);
     assert_vector(&preimage, V51_PREIMAGE, V51_DIGEST)
 }
 
 #[test]
 fn vector_51_inception_preimage_digest_and_identifier() -> TestResult {
     let inception = v51_inception()?;
-    assert_eq!(bytes(V51_INCEPTION_PREIMAGE)?.len(), 910);
+    assert_eq!(bytes(V51_INCEPTION_PREIMAGE)?.len(), 870);
     assert_vector(&inception, V51_INCEPTION_PREIMAGE, V51_INCEPTION_DIGEST)?;
     assert_eq!(derive_identifier(&inception)?, identifier(V51_IDENTIFIER)?);
     // Field 9 is the snapshot's eight root members, installed 1-of-8.
@@ -166,7 +166,7 @@ fn vector_68_abandoning_rollover_preimage_digest_and_signatures() -> TestResult 
 #[test]
 fn vector_69_compromised_key_state_preimage_digest_and_signature() -> TestResult {
     let preimage = v69_key_state()?;
-    assert_eq!(bytes(V69_PREIMAGE)?.len(), 333);
+    assert_eq!(bytes(V69_PREIMAGE)?.len(), 293);
     assert_vector(&preimage, V69_PREIMAGE, V69_DIGEST)?;
     let snapshot = decode_preimage(&fields(V69_PREIMAGE)?)?
         .into_preimage()
@@ -180,19 +180,11 @@ fn vector_69_compromised_key_state_preimage_digest_and_signature() -> TestResult
 }
 
 #[test]
-fn vector_41_routing_ids_for_all_four_kinds() -> TestResult {
+fn vector_41_routing_ids_for_both_kinds() -> TestResult {
     let id = identifier(V41_IDENTIFIER)?;
     assert_eq!(
         routing_id(RoutingKind::KeyEvents, &id),
         array::<32>(V41_ROUTING_DID)?
-    );
-    assert_eq!(
-        routing_id(RoutingKind::CosignedHeads, &id),
-        array::<32>(V41_ROUTING_WIT)?
-    );
-    assert_eq!(
-        routing_id(RoutingKind::ConflictStatements, &id),
-        array::<32>(V41_ROUTING_WCF)?
     );
     assert_eq!(
         routing_id(RoutingKind::ServiceRecord, &id),
