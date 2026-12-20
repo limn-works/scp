@@ -71,7 +71,19 @@ runs:
         [[ -f $warm_file ]] || { echo "::error::$warm_file is not checked out, so this step cannot tell whether that workflow writes group $CACHE_GROUP"; exit 1; }
         key="${digest:0:16}"
         if grep -Eq "^[[:space:]]+shared-key:[[:space:]]+${CACHE_GROUP}[[:space:]]*$" "$warm_file"; then
-          key="${key}-$(shasum -a 256 "$warm_file" | cut -c1-16)"
+          # Git Bash on the Windows runners has no shasum, and a call to it exits
+          # 127; manifest-digest.sh above already hashes there with sha256sum.
+          # Both tools print the same hex digest, so a group's key does not
+          # depend on which one the runner has.
+          if command -v sha256sum >/dev/null 2>&1; then
+            warm_digest="$(sha256sum < "$warm_file")"
+          elif command -v shasum >/dev/null 2>&1; then
+            warm_digest="$(shasum -a 256 < "$warm_file")"
+          else
+            echo "::error::neither sha256sum nor shasum is installed, so this step cannot key group $CACHE_GROUP on $warm_file"
+            exit 1
+          fi
+          key="${key}-${warm_digest:0:16}"
         fi
         # Each target is one line of the input, so none holds a newline, and each
         # holds a `/`, so none equals the delimiter.
