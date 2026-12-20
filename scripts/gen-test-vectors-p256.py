@@ -4532,7 +4532,7 @@ def vector_101_genesis() -> dict:
     genesis_rest += fixture_digest("genesis nonce")
     set_digest = sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", operator_set)
     rest_digest = sha256(b"SCP-CONTEXT-GENESIS-REST-V1:", genesis_rest)
-    genesis_hash = sha256(b"SCP-CONTEXT-GENESIS-V3:", set_digest, rest_digest)
+    genesis_hash = sha256(b"SCP-CONTEXT-GENESIS-V2:", set_digest, rest_digest)
     context_id = "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", genesis_hash).hex()
     signatures = b""
     for op in order:
@@ -4550,7 +4550,7 @@ def vector_101_genesis() -> dict:
     assert read_set == operator_set and read_rest == genesis_rest
     assert len(record) - len(read_set) - len(read_rest) == 64 * n
     assert genesis_hash == sha256(
-        b"SCP-CONTEXT-GENESIS-V3:",
+        b"SCP-CONTEXT-GENESIS-V2:",
         sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", read_set),
         sha256(b"SCP-CONTEXT-GENESIS-REST-V1:", read_rest),
     )

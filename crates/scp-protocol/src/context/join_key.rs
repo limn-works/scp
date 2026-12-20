@@ -833,7 +833,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(key.head_route(&vector_101_genesis_hash()?)),
-            "9401dec367a1e54ccecb8f93ba04b0fa187c9c1d893700b4c4c9d5cb3c35192b"
+            "f60d744028c5d2acda1cb45d24163ef451eb0a862ccacbe786a51009ef936bf9"
         );
         Ok(())
     }
@@ -850,37 +850,37 @@ mod tests {
                 SealLabel::Head,
                 "head",
                 "06138b730d4f3fc38337ce3dd3a74a484c621ca6499067fd0c60252254a1886b",
-                "6c2b0c25be1497968669f010247d891bd07e84fe1260e35646a6f70be463b64d701fdc13970d277d7fba64d12ee19d387e3f7c3f2e37622ab550fc1cbc46fe6e41367ce27f2517fff48365f58d",
+                "6c2b0c25be1497968669f010247d891bd07e84fe1260e35646a6f70be463b64d701fdc13970d277d7fba64d12ee19d387e3f7c3f2e37622ab550fc1cbcb7f20889ee02941a8414533bbfe8dca8",
             ),
             (
                 SealLabel::Divergence,
                 "divergence",
                 "469fcf431e32b3d275292c343733a32b54eb03e7836e56f1f80b5b0b541be57c",
-                "6ff8e3caaeda0a33c42385077d73951770d5cc7d4bdf323c269a7193d7eabcda53fe1d8dddac25367b5beffb0a81ee67ab6dd7f0bb4662d54806a93013058b0de57ccbe78797f870fb24a7587f",
+                "6ff8e3caaeda0a33c42385077d73951770d5cc7d4bdf323c269a7193d7eabcda53fe1d8dddac25367b5beffb0a81ee67ab6dd7f0bb4662d54806a9301341fc6d9cb96092912092d4c5502fc924",
             ),
             (
                 SealLabel::Resubmit,
                 "resubmit",
                 "8f5a267f6317a396f0c025e3147292f053291f3b65eee1fc3e37f5790b871290",
-                "f7a5a2dcaae768941a8d089f2fab05825d1d3d5096656085956dc67cecc547f170c05cd98a2de92d2cc22c5773c15998d930a1bf163da53a2ebc8bb478ac9a85c49498de8b89bc813dad32e79e",
+                "f7a5a2dcaae768941a8d089f2fab05825d1d3d5096656085956dc67cecc547f170c05cd98a2de92d2cc22c5773c15998d930a1bf163da53a2ebc8bb478fcdf318a57229275928d55f33fd654aa",
             ),
             (
                 SealLabel::Evidence,
                 "evidence",
                 "5c841a42617a68ee75282dcf6b8382aac04a0d56d9bd8c68530e43c561c1b88c",
-                "57ddfa9b1870c8a14b60d0a7e6f07e0d3163edc5bb04da68a62b07c17c43b6d2fc264f01c0fe2a162693fca9d504476b27964b21ea0c3387fa52f7f1411dc82b999abf7a69c7c865e077a1e8f7",
+                "57ddfa9b1870c8a14b60d0a7e6f07e0d3163edc5bb04da68a62b07c17c43b6d2fc264f01c0fe2a162693fca9d504476b27964b21ea0c3387fa52f7f14176fc77fabe482957279494d5a9da6c49",
             ),
             (
                 SealLabel::Founding,
                 "founding",
                 "e059a7ef194b24c94c296be49095bc726694d80edc81d1a77edbd50d9e2f7161",
-                "ee06afe91446aa39001da645028b480582f13aef07570a493a15eb12ca3edaf0b28326d8c83392a43a7d1ba6d8b0c8bc19c60bcf1b3b3b8eae6a6b90251b91efeb71a2e523475f9f2945cc0d4c",
+                "ee06afe91446aa39001da645028b480582f13aef07570a493a15eb12ca3edaf0b28326d8c83392a43a7d1ba6d8b0c8bc19c60bcf1b3b3b8eae6a6b9025ef8b9e0c62124d1bcc66b65e97ebe583",
             ),
             (
                 SealLabel::Close,
                 "close",
                 "88c1f4c1a06c5b6367a31d76e9a3b9fdebc71e1da7677a9582903013979d8ff6",
-                "456cb8d548295b12a6573af22381f7d504f7bf0c44be01dcbf98dab11b0ab3fc1734b1e5f9ceaa278e5e26e500b06de36afa73bf0f244ebe1da33f68685c304c53b9c52927670f3cf2a351e682",
+                "456cb8d548295b12a6573af22381f7d504f7bf0c44be01dcbf98dab11b0ab3fc1734b1e5f9ceaa278e5e26e500b06de36afa73bf0f244ebe1da33f6868168f608663bf6fbd411e1e7235bebf30",
             ),
         ];
         assert_eq!(expected.map(|(label, ..)| label), LABELS);
@@ -923,7 +923,7 @@ mod tests {
         };
         assert_eq!(
             hex::encode(info.hpke_info()),
-            "5343502d434f4e544558542d4a4f494e2d4b45592d4752414e542d56313afcea0b3e10bb210c7650b4f0817506bd158d891120500851deb05593f653a30d0000000000000003142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40"
+            "5343502d434f4e544558542d4a4f494e2d4b45592d4752414e542d56313a4bbfd140a3f83afb6f90f34df857da064d0ea7dce997a584a5de5a3795fb31ca0000000000000003142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40"
         );
         let key = fixture_key();
         let grant = seal_grant_with(&joiner.point, &info, &key, |pk, info, aad, pt| {
@@ -932,7 +932,7 @@ mod tests {
         assert_eq!(
             hex::encode(grant),
             "0423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da6\
-             5a4e4f151bd6e9a1023267c23349d02c0f9d51e29e8752888d4b92302fa06186f201a7d1345dd32a04feec6c863eb88a"
+             adc9551fd08048a60bb65de7a074605e06922be319611754d6dbae651a9865a12a7be30dd317f26d00eb8c62199ba1c4"
         );
         let opened = open_join_key_grant(
             &grant,

@@ -2834,7 +2834,7 @@ genesis_rest   = params_hash (32)
                  ‖ nonce (32)
 set_digest     = SHA-256("SCP-CONTEXT-OPERATOR-SET-V1:" ‖ operator_set)                  (§5.16.4)
 rest_digest    = SHA-256("SCP-CONTEXT-GENESIS-REST-V1:" ‖ genesis_rest)
-genesis_hash   = SHA-256("SCP-CONTEXT-GENESIS-V3:" ‖ set_digest ‖ rest_digest)
+genesis_hash   = SHA-256("SCP-CONTEXT-GENESIS-V2:" ‖ set_digest ‖ rest_digest)
 context_id     = "ctx-" ‖ lowercase_hex(SHA-256("SCP-CONTEXT-ID-V1:" ‖ genesis_hash))
 genesis_record = operator_set ‖ genesis_rest ‖ n × signature (64) ‖ [key_state_head (32) ‖ consent (64)]
 ```
