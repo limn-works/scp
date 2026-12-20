@@ -111,12 +111,6 @@ runs:
         CACHE_TARGETS: ${{ steps.manifest.outputs.targets }}
       run: |
         set -euo pipefail
-        # pyo3 records `<base_prefix>\libs` on Windows, never sysconfig LIBDIR, so
-        # the comparison below would delete every run there.
-        if [[ ${RUNNER_OS:-} == Windows ]]; then
-          echo "::error::the pyo3 purge step in .github/actions/rust-cache compares lib_dir with sysconfig LIBDIR, which pyo3 does not record on Windows"
-          exit 1
-        fi
         # The runner's escaping for a workflow command's data.
         escape() {
           local s="$1"
@@ -144,6 +138,14 @@ runs:
         done <<< "$CACHE_TARGETS"
         if (( ${#candidates[@]} == 0 )); then
           exit 0
+        fi
+        # pyo3 records `<base_prefix>\libs` on Windows, never sysconfig LIBDIR, so
+        # the comparison below would delete every run there. A Windows group whose
+        # restored targets hold no pyo3 build configuration has nothing to compare
+        # and passed the check above.
+        if [[ ${RUNNER_OS:-} == Windows ]]; then
+          echo "::error::the pyo3 purge step in .github/actions/rust-cache compares lib_dir with sysconfig LIBDIR, which pyo3 does not record on Windows, and a restored target holds a pyo3 build configuration"
+          exit 1
         fi
         interpreter="${PYO3_PYTHON:-python3}"
         if ! libdir="$("$interpreter" -I -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))' 2> /dev/null)" \

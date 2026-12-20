@@ -5377,7 +5377,9 @@ def pyo3_purge_behavior_gaps(manifest_step: dict, purge_step: dict) -> list[str]
       CR or LF followed by a command, and for a `lib_dir` holding one;
     - reads the target directory a `workspaces` line names after `->`;
     - exits 0 and deletes nothing when PYO3_PYTHON names no command or nothing was
-      restored, and exits non-zero and deletes nothing on Windows.
+      restored, exits non-zero and deletes nothing on Windows when a restored
+      target holds a pyo3 build configuration, and exits 0 on Windows when none
+      does.
     """
     import sysconfig
 
@@ -5506,6 +5508,11 @@ def pyo3_purge_behavior_gaps(manifest_step: dict, purge_step: dict) -> list[str]
         code, out = run_pyo3_purge_step(purge_step, Path(scratch), "./target", sys.executable)
         if code != 0:
             gaps.append(f"exits {code} when no target directory was restored: {out}")
+        code, out = run_pyo3_purge_step(
+            purge_step, Path(scratch), "./target", sys.executable, runner_os="Windows"
+        )
+        if code != 0:
+            gaps.append(f"on Windows, exits {code} when no pyo3 run was restored: {out}")
     return gaps
 
 
