@@ -1,4 +1,7 @@
-other_crate::wrap! {
-    #[napi]
-    pub async fn export() {}
+fn wrapped() {
+    assert!({
+        #[napi]
+        pub async fn export() {}
+        true
+    });
 }

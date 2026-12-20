@@ -1,3 +1,6 @@
-other_crate::wrap! {
-    #![napi]
+fn wrapped() {
+    assert!({
+        #![napi]
+        true
+    });
 }

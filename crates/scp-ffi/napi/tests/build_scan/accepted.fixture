@@ -14,9 +14,13 @@ impl Handle {
     pub async fn inner(&self) {}
 }
 
+#[cfg_attr(test, allow(dead_code))]
 mod inner {
-    #[path = "../../../sibling.rs"]
-    mod sibling;
+    #[tokio::test]
+    async fn runs() {
+        tracing::info!("ran");
+        assert_eq!(1, 1);
+    }
 }
 
 macro_rules! count {

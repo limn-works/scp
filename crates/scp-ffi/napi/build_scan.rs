@@ -2,25 +2,87 @@
 // `tests/build_scan.rs` includes the same code and runs it on committed
 // fixtures. `build.rs` states why the scan exists.
 //
-// What it refuses, in every `.rs` file under `src/`:
+// The scan reads source and never sees what a macro expands to or what a
+// file outside `src/` holds, so it states what it accepts and refuses
+// everything else. In every `.rs` file under `src/` it refuses:
+// - an attribute on an item, or a file's inner attribute, whose path is not
+//   on `ITEM_ATTRIBUTES`. The attributes inside a `#[cfg_attr(..)]` are
+//   checked the same way, and a `cfg_attr` whose list does not parse is
+//   refused. An attribute macro that could expand to `#[napi]` is therefore
+//   refused, as is every `#[path]`, which could name a file outside `src/`;
+// - a macro invocation in item or statement position whose path is not on
+//   `ITEM_MACROS`;
+// - `include!` in every position, since the file it reads is outside the
+//   scan; `include_str!` and `include_bytes!` produce no items;
 // - an `async fn`, free or in an `impl`, that carries `#[napi]` under any
 //   path ending in `napi`, directly or inside `#[cfg_attr(...)]`;
 // - a `use` that renames `napi`, which would let the attribute appear under
 //   another name;
-// - a `macro_rules!` whose body names `napi` anywhere, because the scan reads
-//   source and never sees what a macro expands to;
-// - a macro invocation whose tokens hold an attribute naming `napi`, for the
-//   same reason, when the macro comes from outside this crate;
-// - a `#[path]` on a module, directly or inside `#[cfg_attr(...)]`, that
-//   resolves outside `src/`, since the scan reads `src/` only. The check is
-//   lexical: it follows `..` and never reads the file system;
+// - a `macro_rules!` whose body names `napi` anywhere;
+// - a macro invocation whose tokens hold an attribute naming `napi`;
+// - an item `syn` reads only as unparsed tokens;
 // - a file that does not parse, or a directory or file it cannot read.
 
 use std::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
+
+/// Every attribute path an item under `src/` may carry. Each is a built-in
+/// attribute or one whose expansion this crate reads:
+/// - `allow`, `cfg`, `cfg_attr`, `derive`, `doc`, `inline`, `macro_export`,
+///   `must_use`, `should_panic` and `test` are built into the compiler and
+///   expand to no item;
+/// - `napi` is the export attribute itself, refused on an `async fn`;
+/// - `async_trait` and `async_trait::async_trait` rewrite each `async fn` of
+///   a trait or `impl` into a boxed future and add no attribute;
+/// - `tokio::test` wraps a test function in a runtime and adds no attribute.
+const ITEM_ATTRIBUTES: &[&str] = &[
+    "allow",
+    "async_trait",
+    "async_trait::async_trait",
+    "cfg",
+    "cfg_attr",
+    "derive",
+    "doc",
+    "inline",
+    "macro_export",
+    "must_use",
+    "napi",
+    "should_panic",
+    "test",
+    "tokio::test",
+];
+
+/// Every macro an item or statement under `src/` may invoke. Each is a
+/// standard or third-party macro that expands to no exported item, or a
+/// `macro_rules!` macro this crate defines, whose body the scan reads:
+/// - `macro_rules` defines a macro; its body is refused when it names `napi`;
+/// - `host_outcome_with_value` and `crate::napi_check_handle` are this
+///   crate's `macro_rules!` macros;
+/// - `assert`, `assert_eq`, `assert_ne` and `panic` are the standard
+///   library's and expand to an expression;
+/// - `tokio::pin` and `tokio::select` expand to local bindings and an
+///   expression;
+/// - `tracing::debug`, `tracing::error`, `tracing::info`, `tracing::trace`
+///   and `tracing::warn` expand to a logging expression.
+const ITEM_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "crate::napi_check_handle",
+    "host_outcome_with_value",
+    "macro_rules",
+    "panic",
+    "tokio::pin",
+    "tokio::select",
+    "tracing::debug",
+    "tracing::error",
+    "tracing::info",
+    "tracing::trace",
+    "tracing::warn",
+];
 
 /// Every reason the scan refused the crate's sources.
 struct Refusals(Vec<String>);
@@ -66,8 +128,7 @@ fn scan_source(relative: &Path, source: &str) -> Vec<String> {
         Ok(parsed) => {
             let mut scan = Scan {
                 file: &shown,
-                relative,
-                inline_modules: Vec::new(),
+                in_position: false,
                 refusals: &mut refusals,
             };
             scan.visit_file(&parsed);
@@ -106,9 +167,9 @@ fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>, refusals: &mut Vec<S
 
 struct Scan<'a> {
     file: &'a str,
-    relative: &'a Path,
-    /// The inline `mod name { .. }` blocks around the item being visited.
-    inline_modules: Vec<String>,
+    /// Whether the macro `visit_macro` meets next is invoked in item or
+    /// statement position.
+    in_position: bool,
     refusals: &'a mut Vec<String>,
 }
 
@@ -124,64 +185,96 @@ impl Scan<'_> {
         }
     }
 
-    /// The directory, under `src/`, that a `#[path]` on a module declared
-    /// here resolves against: the file's directory, then, inside an inline
-    /// module of a file other than `mod.rs`, `lib.rs` or `main.rs`, the
-    /// file's stem, then each enclosing inline module.
-    fn path_base(&self) -> Vec<String> {
-        let mut base: Vec<String> = self
-            .relative
-            .parent()
-            .map(|parent| {
-                parent
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !self.inline_modules.is_empty() {
-            let stem = self
-                .relative
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if !matches!(stem.as_str(), "mod" | "lib" | "main") {
-                base.push(stem);
-            }
-            base.extend(self.inline_modules.iter().cloned());
-        }
-        base
-    }
-
-    fn check_path(&mut self, line: usize, value: &str) {
-        let mut resolved = self.path_base();
-        let mut leaves = false;
-        for component in Path::new(value).components() {
-            match component {
-                Component::Normal(part) => resolved.push(part.to_string_lossy().into_owned()),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if resolved.pop().is_none() {
-                        leaves = true;
-                        break;
-                    }
-                }
-                Component::RootDir | Component::Prefix(_) => {
-                    leaves = true;
-                    break;
+    /// Refuses each attribute in `attrs` whose path, or the path of an
+    /// attribute inside its `cfg_attr`, is not on [`ITEM_ATTRIBUTES`].
+    fn check_attributes(&mut self, attrs: &[syn::Attribute]) {
+        for attr in attrs {
+            let line = attr.pound_token.span.start().line;
+            for path in attribute_paths(&attr.meta) {
+                match path {
+                    Some(path) if ITEM_ATTRIBUTES.contains(&path.as_str()) => {}
+                    Some(path) => self.refuse(
+                        line,
+                        &format!("`#[{path}]` is not on the scan's attribute list"),
+                    ),
+                    None => self.refuse(line, "a `#[cfg_attr]` whose attribute list does not parse"),
                 }
             }
-        }
-        if leaves {
-            self.refuse(
-                line,
-                &format!("`#[path = \"{value}\"]` names a file outside `src/`, which the scan does not read"),
-            );
         }
     }
 }
 
 impl<'ast> Visit<'ast> for Scan<'_> {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        self.check_attributes(&file.attrs);
+        syn::visit::visit_file(self, file);
+    }
+
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        match item_attributes(item) {
+            Some(attrs) => self.check_attributes(attrs),
+            None => self.refuse(
+                item_line(item),
+                "an item `syn` reads only as unparsed tokens",
+            ),
+        }
+        self.in_position = matches!(item, syn::Item::Macro(_));
+        syn::visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        let attrs: &[syn::Attribute] = match item {
+            syn::ImplItem::Const(item) => &item.attrs,
+            syn::ImplItem::Fn(item) => &item.attrs,
+            syn::ImplItem::Type(item) => &item.attrs,
+            syn::ImplItem::Macro(item) => &item.attrs,
+            _ => {
+                self.refuse(0, "an `impl` item `syn` reads only as unparsed tokens");
+                &[]
+            }
+        };
+        self.check_attributes(attrs);
+        self.in_position = matches!(item, syn::ImplItem::Macro(_));
+        syn::visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        let attrs: &[syn::Attribute] = match item {
+            syn::TraitItem::Const(item) => &item.attrs,
+            syn::TraitItem::Fn(item) => &item.attrs,
+            syn::TraitItem::Type(item) => &item.attrs,
+            syn::TraitItem::Macro(item) => &item.attrs,
+            _ => {
+                self.refuse(0, "a trait item `syn` reads only as unparsed tokens");
+                &[]
+            }
+        };
+        self.check_attributes(attrs);
+        self.in_position = matches!(item, syn::TraitItem::Macro(_));
+        syn::visit::visit_trait_item(self, item);
+    }
+
+    fn visit_foreign_item(&mut self, item: &'ast syn::ForeignItem) {
+        let attrs: &[syn::Attribute] = match item {
+            syn::ForeignItem::Fn(item) => &item.attrs,
+            syn::ForeignItem::Static(item) => &item.attrs,
+            syn::ForeignItem::Type(item) => &item.attrs,
+            syn::ForeignItem::Macro(item) => &item.attrs,
+            _ => {
+                self.refuse(0, "a foreign item `syn` reads only as unparsed tokens");
+                &[]
+            }
+        };
+        self.check_attributes(attrs);
+        self.in_position = matches!(item, syn::ForeignItem::Macro(_));
+        syn::visit::visit_foreign_item(self, item);
+    }
+
+    fn visit_stmt_macro(&mut self, stmt: &'ast syn::StmtMacro) {
+        self.in_position = true;
+        syn::visit::visit_stmt_macro(self, stmt);
+    }
+
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         self.check(&item.attrs, &item.sig);
         syn::visit::visit_item_fn(self, item);
@@ -200,29 +293,22 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         syn::visit::visit_use_rename(self, rename);
     }
 
-    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        for (line, value) in path_attribute_values(&item.attrs) {
-            match value {
-                Some(value) => self.check_path(line, &value),
-                None => self.refuse(line, "a `#[path]` whose value is not a string literal"),
-            }
-        }
-        if item.content.is_some() {
-            self.inline_modules.push(item.ident.to_string());
-            syn::visit::visit_item_mod(self, item);
-            self.inline_modules.pop();
-        } else {
-            syn::visit::visit_item_mod(self, item);
-        }
-    }
-
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let in_position = std::mem::take(&mut self.in_position);
         let line = mac
             .path
             .segments
             .last()
             .map_or(0, |segment| segment.ident.span().start().line);
-        if mac.path.is_ident("macro_rules") {
+        let path = path_string(&mac.path);
+        if mac.path.segments.last().is_some_and(|segment| segment.ident == "include") {
+            self.refuse(line, "`include!` reads a file the scan does not read");
+        } else if in_position && !ITEM_MACROS.contains(&path.as_str()) {
+            self.refuse(
+                line,
+                &format!("`{path}!` in item or statement position is not on the scan's macro list"),
+            );
+        } else if mac.path.is_ident("macro_rules") {
             if names_napi(mac.tokens.clone()) {
                 self.refuse(line, "a `macro_rules!` body names `napi`");
             }
@@ -230,6 +316,79 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             self.refuse(line, "a macro invocation's tokens hold an attribute naming `napi`");
         }
         syn::visit::visit_macro(self, mac);
+    }
+}
+
+/// The attributes of `item`, or `None` for an item `syn` could not parse.
+fn item_attributes(item: &syn::Item) -> Option<&[syn::Attribute]> {
+    Some(match item {
+        syn::Item::Const(item) => &item.attrs,
+        syn::Item::Enum(item) => &item.attrs,
+        syn::Item::ExternCrate(item) => &item.attrs,
+        syn::Item::Fn(item) => &item.attrs,
+        syn::Item::ForeignMod(item) => &item.attrs,
+        syn::Item::Impl(item) => &item.attrs,
+        syn::Item::Macro(item) => &item.attrs,
+        syn::Item::Mod(item) => &item.attrs,
+        syn::Item::Static(item) => &item.attrs,
+        syn::Item::Struct(item) => &item.attrs,
+        syn::Item::Trait(item) => &item.attrs,
+        syn::Item::TraitAlias(item) => &item.attrs,
+        syn::Item::Type(item) => &item.attrs,
+        syn::Item::Union(item) => &item.attrs,
+        syn::Item::Use(item) => &item.attrs,
+        _ => return None,
+    })
+}
+
+/// The line an unparsed item starts on.
+fn item_line(item: &syn::Item) -> usize {
+    match item {
+        syn::Item::Verbatim(tokens) => tokens
+            .clone()
+            .into_iter()
+            .next()
+            .map_or(0, |tree| tree.span().start().line),
+        _ => 0,
+    }
+}
+
+/// The path of the attribute `meta`, and for a `cfg_attr`, the paths of the
+/// attributes in its list after the predicate, recursively. `None` stands
+/// for a `cfg_attr` list that does not parse.
+fn attribute_paths(meta: &syn::Meta) -> Vec<Option<String>> {
+    let mut paths = vec![Some(path_string(meta.path()))];
+    if meta.path().is_ident("cfg_attr") {
+        let parsed = match meta {
+            syn::Meta::List(list) => list
+                .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+                .ok(),
+            _ => None,
+        };
+        match parsed {
+            Some(metas) => {
+                for inner in metas.iter().skip(1) {
+                    paths.extend(attribute_paths(inner));
+                }
+            }
+            None => paths.push(None),
+        }
+    }
+    paths
+}
+
+/// `path` as written, its segments joined by `::`, with a leading `::` kept.
+fn path_string(path: &syn::Path) -> String {
+    let segments: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    let joined = segments.join("::");
+    if path.leading_colon.is_some() {
+        format!("::{joined}")
+    } else {
+        joined
     }
 }
 
@@ -254,45 +413,6 @@ fn path_is_napi(path: &syn::Path) -> bool {
     path.segments
         .last()
         .is_some_and(|segment| segment.ident == "napi")
-}
-
-/// Each `#[path = ..]` among `attrs`, directly or inside a `cfg_attr`, with
-/// its line and its string value (`None` when the value is not a string
-/// literal or the `cfg_attr` list does not parse).
-fn path_attribute_values(attrs: &[syn::Attribute]) -> Vec<(usize, Option<String>)> {
-    let mut found = Vec::new();
-    for attr in attrs {
-        let line = attr.pound_token.span.start().line;
-        if attr.path().is_ident("path") {
-            found.push((line, meta_string(&attr.meta)));
-        } else if attr.path().is_ident("cfg_attr") {
-            match attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated) {
-                Ok(metas) => {
-                    for meta in metas.iter().skip(1) {
-                        if meta.path().is_ident("path") {
-                            found.push((line, meta_string(meta)));
-                        }
-                    }
-                }
-                Err(_) => found.push((line, None)),
-            }
-        }
-    }
-    found
-}
-
-fn meta_string(meta: &syn::Meta) -> Option<String> {
-    match meta {
-        syn::Meta::NameValue(syn::MetaNameValue {
-            value:
-                syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(value),
-                    ..
-                }),
-            ..
-        }) => Some(value.value()),
-        _ => None,
-    }
 }
 
 /// Whether `tokens` hold the identifier `napi` at any depth.
