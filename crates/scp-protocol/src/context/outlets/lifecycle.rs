@@ -357,7 +357,7 @@ const fn default_zero_manifest_hash() -> [u8; 32] {
 ///
 /// [`OutletError::CanonicalizationFailed`](super::OutletError::CanonicalizationFailed)
 /// when the value carries a number beyond 2^53, whose canonical bytes would
-/// also stand for another number ([`crate::jcs::require_i_json`]).
+/// also stand for another number (`jcs::require_i_json`).
 pub fn sha256_json(value: &serde_json::Value) -> Result<String, super::OutletError> {
     use sha2::{Digest, Sha256};
 

@@ -1278,7 +1278,7 @@ pub fn check_threshold_attestation(
 /// signature over one validly covers the other, and the substitution is
 /// undetectable. This function therefore rejects a claim that carries, at any
 /// depth, an integer of magnitude above 2^53 or a non-finite number
-/// ([`crate::jcs::require_i_json`]); string-encode larger identifiers
+/// (`jcs::require_i_json`); string-encode larger identifiers
 /// (snowflake IDs, u64 counters). Signing and verification both build this
 /// preimage, so such a claim can be neither signed nor verified.
 ///
