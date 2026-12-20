@@ -26,11 +26,17 @@ use std::str::FromStr;
 use scp_did::{DID, Identifier, IdentifierError};
 use sha2::{Digest, Sha256};
 
-use super::{GovernanceAction, GovernanceReconfigAction, ProposalId};
-use crate::context::params::{ContextParams, GovernanceModel};
+use super::{DeadlockJustification, GovernanceAction, GovernanceReconfigAction, ProposalId};
+use crate::context::outlets::OutletRegistration;
+use crate::context::outlets::interface::{OutboundPolicy, OutletInterface, PerCallerRateLimit};
+use crate::context::outlets::registry::OutletCost;
+use crate::context::params::{
+    ContextParams, GovernanceModel, ProjectionOverride, ProjectionPolicy,
+};
 use crate::crypto::canonical::{CanonicalError, CanonicalField, canonical_hash};
+use crate::economy::types::EconomicPolicy;
 use crate::jcs::{self, IJsonViolation, IntegerBound};
-use crate::trust::consequence::{ConsequenceAction, EnforcementSeverity};
+use crate::trust::consequence::{ConsequenceAction, ConsequenceRule, EnforcementSeverity};
 
 // ---------------------------------------------------------------------------
 // Limits and separators
@@ -217,8 +223,7 @@ pub enum GovernanceWireError {
         count: usize,
     },
     /// A record's array holds another number of items than its layout. A
-    /// proposal record holds six items, or seven exactly when its action is a
-    /// `CreateChildContext`.
+    /// proposal record holds six or seven items.
     #[error("a {record} holds {found} items")]
     ItemCount {
         /// The record.
@@ -298,6 +303,17 @@ pub enum GovernanceWireError {
         /// [`MAX_CHILD_PARAMS_BYTES`].
         max: usize,
     },
+    /// A proposal record carries `child_params` for an action other than
+    /// `CreateChildContext`, or carries none for a `CreateChildContext`
+    /// (`05-contexts.md` §5.9.1, "Proposal record").
+    #[error(
+        "child_params are present exactly for a CreateChildContext action; this action is {}a CreateChildContext",
+        if *create_child_context { "" } else { "not " }
+    )]
+    ChildParamsMismatch {
+        /// Whether the record's action is a `CreateChildContext`.
+        create_child_context: bool,
+    },
     /// A reset `reason` longer than [`MAX_RESET_REASON_BYTES`].
     #[error("reason takes {size} bytes, above {max}")]
     ResetReasonTooLong {
@@ -306,6 +322,10 @@ pub enum GovernanceWireError {
         /// [`MAX_RESET_REASON_BYTES`].
         max: usize,
     },
+    /// A reset `reason` of at most [`MAX_RESET_REASON_BYTES`] that is not one
+    /// of the two text forms of `09-security-model.md` §9.5.2.
+    #[error("reason is not a reset reason's text form: {0}")]
+    InvalidReason(ResetReasonError),
     /// A body with a nil proposal carries vote records.
     #[error("a body with a nil proposal carries votes")]
     VotesWithoutProposal,
@@ -332,9 +352,15 @@ pub enum GovernanceWireError {
         /// [`MAX_GOVERNANCE_BODY_BYTES`].
         max: usize,
     },
-    /// `action_bytes` do not decode as one `GovernanceAction`.
-    #[error("action_bytes do not decode as a GovernanceAction: {0}")]
-    ActionUndecodable(String),
+    /// `action_bytes` do not decode as one `GovernanceAction`. The error keeps
+    /// only where the decoder stopped, never text from the bytes.
+    #[error("action_bytes do not decode as a GovernanceAction (line {line}, column {column})")]
+    ActionUndecodable {
+        /// The 1-based line where decoding stopped.
+        line: usize,
+        /// The 1-based column where decoding stopped.
+        column: usize,
+    },
     /// A `GovernanceAction` cannot be serialized to JSON.
     #[error("the action does not serialize: {0}")]
     ActionUnserializable(String),
@@ -416,91 +442,118 @@ impl TryFrom<u64> for VoteChoice {
 // Preimages (09-security-model.md §9.5.2)
 // ---------------------------------------------------------------------------
 
-/// The `"SCP-PROPOSAL-V2:"` proposal ID over the context, the proposer, the
-/// action, `anchor_seq` and `expires_epoch` (`09-security-model.md` §9.5.2
-/// `GovernanceProposal ID`).
+/// The fields a proposer signs (`09-security-model.md` §9.5.2), from which
+/// both proposal hashes follow.
 ///
-/// # Errors
-///
-/// [`GovernanceWireError::ActionTooLarge`] when `action_bytes` exceed
-/// [`MAX_GOVERNANCE_ACTION_BYTES`]; [`GovernanceWireError::Canonical`] when
-/// `context_id` exceeds the 4-byte length prefix.
-pub fn proposal_id(
-    context_id: &str,
-    proposer_did: &Identifier,
-    action_bytes: &[u8],
-    anchor_seq: u64,
-    expires_epoch: u64,
-) -> Result<ProposalId, GovernanceWireError> {
-    check_action_len(action_bytes.len())?;
-    let proposer = proposer_did.to_string();
-    Ok(canonical_hash(
-        PROPOSAL_ID_SEPARATOR,
-        &[
-            CanonicalField::VarBytes(context_id.as_bytes()),
-            CanonicalField::VarBytes(proposer.as_bytes()),
-            CanonicalField::VarBytes(action_bytes),
-            CanonicalField::U64(anchor_seq),
-            CanonicalField::U64(expires_epoch),
-        ],
-    )?)
+/// [`proposal_id`](Self::proposal_id) is the `"SCP-PROPOSAL-V2:"` proposal ID
+/// over the context, the proposer, the action, `anchor_seq` and
+/// `expires_epoch` (`GovernanceProposal ID`). [`digest`](Self::digest) is the
+/// `"SCP-GOVERNANCE-PROPOSAL-V1:"` hash the proposer's MLS leaf key signs, over
+/// the context, that proposal ID and `leaf_key_hash` (`GovernanceProposal`).
+/// A caller never passes a proposal ID, so no caller can pass one that does
+/// not follow from the other fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProposalPreimage<'a> {
+    /// The context the proposal is for. A receiver supplies it from its own
+    /// state.
+    pub context_id: &'a str,
+    /// The proposer.
+    pub proposer_did: &'a Identifier,
+    /// The action, as the bytes [`encode_action`] or [`decode_action`]
+    /// produced.
+    pub action: &'a ActionBytes,
+    /// The commit-ordered leaf count the proposer held.
+    pub anchor_seq: u64,
+    /// The last `governance_epoch` whose Commit may execute the proposal.
+    pub expires_epoch: u64,
+    /// SHA-256 of the proposer's leaf `signature_key` ([`leaf_key_hash`]).
+    pub leaf_key_hash: &'a [u8; 32],
 }
 
-/// The canonical hash a proposer's MLS leaf key signs.
-///
-/// It is the `"SCP-GOVERNANCE-PROPOSAL-V1:"` preimage over the context, the
-/// proposal ID and the proposer's `leaf_key_hash` (`09-security-model.md`
-/// §9.5.2 `GovernanceProposal`).
-///
-/// # Errors
-///
-/// [`GovernanceWireError::Canonical`] when `context_id` exceeds the 4-byte
-/// length prefix.
-pub fn governance_proposal_digest(
-    context_id: &str,
-    proposal_id: &ProposalId,
-    leaf_key_hash: &[u8; 32],
-) -> Result<[u8; 32], GovernanceWireError> {
-    Ok(canonical_hash(
-        GOVERNANCE_PROPOSAL_SEPARATOR,
-        &[
-            CanonicalField::VarBytes(context_id.as_bytes()),
-            CanonicalField::Fixed32(proposal_id),
-            CanonicalField::Fixed32(leaf_key_hash),
-        ],
-    )?)
+impl ProposalPreimage<'_> {
+    /// The `"SCP-PROPOSAL-V2:"` proposal ID.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceWireError::Canonical`] when `context_id` exceeds the 4-byte
+    /// length prefix.
+    pub fn proposal_id(&self) -> Result<ProposalId, GovernanceWireError> {
+        let proposer = self.proposer_did.to_string();
+        Ok(canonical_hash(
+            PROPOSAL_ID_SEPARATOR,
+            &[
+                CanonicalField::VarBytes(self.context_id.as_bytes()),
+                CanonicalField::VarBytes(proposer.as_bytes()),
+                CanonicalField::VarBytes(self.action.as_bytes()),
+                CanonicalField::U64(self.anchor_seq),
+                CanonicalField::U64(self.expires_epoch),
+            ],
+        )?)
+    }
+
+    /// The `"SCP-GOVERNANCE-PROPOSAL-V1:"` hash the proposer's MLS leaf key
+    /// signs.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceWireError::Canonical`] when `context_id` exceeds the 4-byte
+    /// length prefix.
+    pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
+        let proposal_id = self.proposal_id()?;
+        Ok(canonical_hash(
+            GOVERNANCE_PROPOSAL_SEPARATOR,
+            &[
+                CanonicalField::VarBytes(self.context_id.as_bytes()),
+                CanonicalField::Fixed32(&proposal_id),
+                CanonicalField::Fixed32(self.leaf_key_hash),
+            ],
+        )?)
+    }
 }
 
-/// The canonical hash a voter's MLS leaf key signs.
-///
-/// It is the `"SCP-VOTE-V2:"` preimage over the context, the proposal ID, the
-/// choice, the voter, the voter's `leaf_key_hash` and `expires_epoch`
+/// The six fields of the `"SCP-VOTE-V2:"` preimage, in its order
 /// (`09-security-model.md` §9.5.2 `SignedVote`).
 ///
-/// # Errors
-///
-/// [`GovernanceWireError::Canonical`] when `context_id` exceeds the 4-byte
-/// length prefix.
-pub fn vote_digest(
-    context_id: &str,
-    proposal_id: &ProposalId,
-    vote: VoteChoice,
-    voter_did: &Identifier,
-    leaf_key_hash: &[u8; 32],
-    expires_epoch: u64,
-) -> Result<[u8; 32], GovernanceWireError> {
-    let voter = voter_did.to_string();
-    Ok(canonical_hash(
-        VOTE_SEPARATOR,
-        &[
-            CanonicalField::VarBytes(context_id.as_bytes()),
-            CanonicalField::Fixed32(proposal_id),
-            CanonicalField::U8(vote.as_byte()),
-            CanonicalField::VarBytes(voter.as_bytes()),
-            CanonicalField::Fixed32(leaf_key_hash),
-            CanonicalField::U64(expires_epoch),
-        ],
-    )?)
+/// A verifier takes `proposal_id` from the proposal it holds, never from the
+/// vote (§9.5.2 `SignedVote` note).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VotePreimage<'a> {
+    /// The context the vote is for. A receiver supplies it from its own
+    /// state.
+    pub context_id: &'a str,
+    /// The proposal the vote is for.
+    pub proposal_id: &'a ProposalId,
+    /// The choice.
+    pub vote: VoteChoice,
+    /// The voter.
+    pub voter_did: &'a Identifier,
+    /// SHA-256 of the voter's leaf `signature_key` ([`leaf_key_hash`]).
+    pub leaf_key_hash: &'a [u8; 32],
+    /// The last `governance_epoch` whose Commit may carry the vote.
+    pub expires_epoch: u64,
+}
+
+impl VotePreimage<'_> {
+    /// The canonical hash the voter's MLS leaf key signs.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceWireError::Canonical`] when `context_id` exceeds the 4-byte
+    /// length prefix.
+    pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
+        let voter = self.voter_did.to_string();
+        Ok(canonical_hash(
+            VOTE_SEPARATOR,
+            &[
+                CanonicalField::VarBytes(self.context_id.as_bytes()),
+                CanonicalField::Fixed32(self.proposal_id),
+                CanonicalField::U8(self.vote.as_byte()),
+                CanonicalField::VarBytes(voter.as_bytes()),
+                CanonicalField::Fixed32(self.leaf_key_hash),
+                CanonicalField::U64(self.expires_epoch),
+            ],
+        )?)
+    }
 }
 
 /// The ten fields of the `"SCP-RESET-REQUEST-V2:"` preimage, in its order
@@ -524,8 +577,9 @@ pub struct ResetRequestPreimage<'a> {
     pub key_package_hash: &'a [u8; 32],
     /// SHA-256 of the removed leaf's `signature_key`, or `SHA-256(0x00)`.
     pub replaced_leaf_key_hash: &'a [u8; 32],
-    /// The reason's text form, at most [`MAX_RESET_REASON_BYTES`] bytes.
-    pub reason: &'a str,
+    /// The reason, signed as its text form. Every text form is at most 75
+    /// bytes, so no reason reaches [`MAX_RESET_REASON_BYTES`].
+    pub reason: ResetReason,
     /// 16 random bytes from the CSPRNG.
     pub nonce: &'a [u8; 16],
     /// Unix seconds.
@@ -537,13 +591,11 @@ impl ResetRequestPreimage<'_> {
     ///
     /// # Errors
     ///
-    /// [`GovernanceWireError::ResetReasonTooLong`] when `reason` exceeds
-    /// [`MAX_RESET_REASON_BYTES`], because a member never signs such a
-    /// reason; [`GovernanceWireError::Canonical`] when `context_id` exceeds
-    /// the 4-byte length prefix.
+    /// [`GovernanceWireError::Canonical`] when `context_id` exceeds the 4-byte
+    /// length prefix.
     pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
-        check_reason_len(self.reason.len())?;
         let member = self.member_did.to_string();
+        let reason = self.reason.to_string();
         Ok(canonical_hash(
             RESET_REQUEST_SEPARATOR,
             &[
@@ -554,7 +606,7 @@ impl ResetRequestPreimage<'_> {
                 CanonicalField::U64(self.member_since),
                 CanonicalField::Fixed32(self.key_package_hash),
                 CanonicalField::Fixed32(self.replaced_leaf_key_hash),
-                CanonicalField::VarBytes(self.reason.as_bytes()),
+                CanonicalField::VarBytes(reason.as_bytes()),
                 CanonicalField::RawBytes(self.nonce),
                 CanonicalField::U64(self.timestamp),
             ],
@@ -566,12 +618,62 @@ impl ResetRequestPreimage<'_> {
 // GovernanceAction bytes (05-contexts.md §5.9.1 check 3)
 // ---------------------------------------------------------------------------
 
-/// The RFC 8785 `action_bytes` of `action`, after the checks of
-/// `05-contexts.md` §5.9.1 check 3.
+/// The RFC 8785 `action_bytes` of one `GovernanceAction` that passed the
+/// checks of `05-contexts.md` §5.9.1 check 3.
 ///
-/// Every identifier field holds a 56-byte text-form identifier, every number
-/// lies in −(2^53 − 1) to 2^53 − 1, and the bytes are at most
-/// [`MAX_GOVERNANCE_ACTION_BYTES`].
+/// Only [`encode_action`] and [`decode_action`] produce one, so a proposal
+/// record and every V2 preimage that takes an `ActionBytes` hold bytes in
+/// which every identifier field is a 56-byte text-form identifier, every
+/// number lies in −(2^53 − 1) to 2^53 − 1, the length is at most
+/// [`MAX_GOVERNANCE_ACTION_BYTES`], and the bytes are the one RFC 8785 form of
+/// the action they decode to.
+#[derive(Debug, Clone)]
+pub struct ActionBytes {
+    bytes: Vec<u8>,
+    action: GovernanceAction,
+}
+
+impl ActionBytes {
+    /// The RFC 8785 bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The action the bytes encode.
+    #[must_use]
+    pub const fn action(&self) -> &GovernanceAction {
+        &self.action
+    }
+
+    /// The action the bytes encode, by value.
+    #[must_use]
+    pub fn into_action(self) -> GovernanceAction {
+        self.action
+    }
+
+    /// Whether the action is a `CreateChildContext`, the one action whose
+    /// proposal record carries `child_params`.
+    #[must_use]
+    pub const fn is_create_child_context(&self) -> bool {
+        matches!(self.action, GovernanceAction::CreateChildContext { .. })
+    }
+}
+
+/// Two `ActionBytes` are equal when their bytes are: each holds the one RFC
+/// 8785 form of its action, so equal bytes hold equal actions.
+/// `GovernanceAction` has no `Eq` of its own, because some actions hold a
+/// float.
+impl PartialEq for ActionBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for ActionBytes {}
+
+/// The [`ActionBytes`] of `action`, after the checks of `05-contexts.md`
+/// §5.9.1 check 3.
 ///
 /// # Errors
 ///
@@ -579,15 +681,9 @@ impl ResetRequestPreimage<'_> {
 /// [`GovernanceWireError::ActionNotIJson`],
 /// [`GovernanceWireError::ActionTooLarge`], or
 /// [`GovernanceWireError::ActionUnserializable`].
-pub fn encode_action(action: &GovernanceAction) -> Result<Vec<u8>, GovernanceWireError> {
-    check_action_identifiers(action)?;
-    let value = serde_json::to_value(action)
-        .map_err(|e| GovernanceWireError::ActionUnserializable(e.to_string()))?;
-    jcs::require_i_json_within(&value, ACTION_INTEGER_BOUND)
-        .map_err(GovernanceWireError::ActionNotIJson)?;
-    let bytes = jcs::to_vec(&value).map_err(GovernanceWireError::ActionUnserializable)?;
-    check_action_len(bytes.len())?;
-    Ok(bytes)
+pub fn encode_action(action: GovernanceAction) -> Result<ActionBytes, GovernanceWireError> {
+    let bytes = canonical_action_bytes(&action)?;
+    Ok(ActionBytes { bytes, action })
 }
 
 /// Decodes `action_bytes` as one `GovernanceAction` and accepts them only when
@@ -600,14 +696,34 @@ pub fn encode_action(action: &GovernanceAction) -> Result<Vec<u8>, GovernanceWir
 /// [`GovernanceWireError::ActionUndecodable`],
 /// [`GovernanceWireError::ActionNotCanonical`], or an error of
 /// [`encode_action`].
-pub fn decode_action(action_bytes: &[u8]) -> Result<GovernanceAction, GovernanceWireError> {
+pub fn decode_action(action_bytes: &[u8]) -> Result<ActionBytes, GovernanceWireError> {
     check_action_len(action_bytes.len())?;
-    let action: GovernanceAction = serde_json::from_slice(action_bytes)
-        .map_err(|e| GovernanceWireError::ActionUndecodable(e.to_string()))?;
-    if encode_action(&action)? != action_bytes {
+    let action: GovernanceAction = serde_json::from_slice(action_bytes).map_err(|e| {
+        GovernanceWireError::ActionUndecodable {
+            line: e.line(),
+            column: e.column(),
+        }
+    })?;
+    if canonical_action_bytes(&action)? != action_bytes {
         return Err(GovernanceWireError::ActionNotCanonical);
     }
-    Ok(action)
+    Ok(ActionBytes {
+        bytes: action_bytes.to_vec(),
+        action,
+    })
+}
+
+/// The checks of §5.9.1 check 3 on `action`, and its RFC 8785 bytes.
+fn canonical_action_bytes(action: &GovernanceAction) -> Result<Vec<u8>, GovernanceWireError> {
+    check_action_identifiers(action)?;
+    let value = serde_json::to_value(action)
+        .map_err(|e| GovernanceWireError::ActionUnserializable(e.to_string()))?;
+    jcs::require_i_json(&value, ACTION_INTEGER_BOUND)
+        .map_err(GovernanceWireError::ActionNotIJson)?;
+    let bytes = jcs::to_vec(&value, ACTION_INTEGER_BOUND)
+        .map_err(GovernanceWireError::ActionUnserializable)?;
+    check_action_len(bytes.len())?;
+    Ok(bytes)
 }
 
 /// Fails unless every identifier field of `action` holds an identifier in its
@@ -617,13 +733,18 @@ pub fn decode_action(action_bytes: &[u8]) -> Result<GovernanceAction, Governance
 /// `action_bytes`" say "Every identifier a `GovernanceAction` holds".
 ///
 /// The fields are every `DID`-typed field the action holds, nested ones
-/// included: the subject (`did`, `new_admin`, `spender`), an outlet
-/// registration's `operator_did`, an economic policy's `payee`, a deadlock
-/// recovery's signers, an outlet interface's `allowed_callers`, and in a
-/// `ContextParams` its governance signers or voters, projection overrides,
-/// outlets, economic policy and consequence rules.
-/// `ModifyCapabilityRequirements` holds `CanonicalIdentifier`s, a type whose
-/// own parser already refuses any other form.
+/// included: the subject (`did`, `new_admin`, `spender`); an outlet
+/// registration's `operator_did` and its cost's `payee`; an economic policy's
+/// `payee`; an outlet interface's `allowed_callers` and the keys of its
+/// per-caller rate limit's `callers`; a deadlock recovery's removed signer,
+/// `unavailable_dids` and `missed_windows`; and in a `ContextParams` its
+/// governance `signers` or `eligible_voters`, its projection overrides, its
+/// outlets, its economic policy and its consequence rules. Each struct the
+/// walk enters is destructured with every field named and no `..` rest, so a
+/// field added to one of them does not compile until it is given a row or a
+/// `_`. `ModifyCapabilityRequirements` holds `CanonicalIdentifier`s and a
+/// sybil policy holds an `Identifier`, types whose own parsers already refuse
+/// any other form.
 ///
 /// # Errors
 ///
@@ -642,117 +763,247 @@ fn check_action_identifiers(action: &GovernanceAction) -> Result<(), GovernanceW
 /// A `DID`-typed field found in an action, with its JSON member name.
 type Found<'a> = Vec<(&'static str, &'a DID)>;
 
-/// Every identifier field of `action`. Each match lists every variant with no
-/// wildcard arm, so a new variant does not compile until it is given a row.
+/// Every identifier field of `action`. The match lists every variant with
+/// every field and no wildcard arm or `..` rest, so a new variant or field
+/// does not compile until it is given a row or a `_`.
 fn action_identifiers<'a>(action: &'a GovernanceAction, out: &mut Found<'a>) {
     use GovernanceAction as A;
     match action {
-        A::AddMember { did, .. }
-        | A::RemoveMember { did, .. }
-        | A::ChangeRole { did, .. }
-        | A::SuspendCapability { did, .. }
+        A::AddMember { did, role: _ }
+        | A::RemoveMember { did, reason: _ }
+        | A::ChangeRole { did, new_role: _ }
+        | A::SuspendCapability {
+            did,
+            capabilities: _,
+        }
         | A::SuspendAccess { did }
-        | A::RevokeAccess { did, .. }
-        | A::RestoreAccess { did, .. }
+        | A::RevokeAccess { did, access: _ }
+        | A::RestoreAccess {
+            did,
+            capabilities: _,
+        }
         | A::AddSigner { did }
         | A::RemoveSigner { did }
-        | A::ResetMember { did, .. } => out.push(("did", did)),
+        | A::ResetMember { did, reason: _ } => out.push(("did", did)),
         A::TransferAdmin { new_admin } => out.push(("new_admin", new_admin)),
-        A::ApproveSpend { spender, .. } => out.push(("spender", spender)),
-        A::RegisterOutlet { registration } => {
-            out.push(("operator_did", &registration.operator_did));
-        }
-        A::SetEconomicPolicy { policy } => out.push(("payee", &policy.payee)),
-        A::EstablishOutletInterface { interface } => {
-            if let Some(policy) = &interface.outbound_policy {
-                out.extend(
-                    policy
-                        .allowed_callers
-                        .iter()
-                        .map(|did| ("allowed_callers", did)),
-                );
-            }
-        }
+        A::ApproveSpend {
+            spender,
+            amount: _,
+            purpose: _,
+        } => out.push(("spender", spender)),
+        A::RegisterOutlet { registration } => registration_identifiers(registration, out),
+        A::SetEconomicPolicy { policy } => economic_policy_identifiers(policy, out),
+        A::EstablishOutletInterface { interface } => interface_identifiers(interface, out),
         A::CreateChildContext { params } => params_identifiers(params, out),
         A::ProposeContextMigration {
-            new_context_params, ..
+            new_context_params,
+            reason: _,
+            grace_period_secs: _,
+            auto_invite: _,
         } => params_identifiers(new_context_params, out),
         A::ReconfigureGovernance {
             changes,
-            justification,
+            justification:
+                DeadlockJustification {
+                    unavailable_dids,
+                    missed_windows,
+                    detected_at: _,
+                },
         } => {
             for change in changes {
                 match change {
                     GovernanceReconfigAction::RemoveInactiveSigner { did } => {
                         out.push(("did", did));
                     }
-                    GovernanceReconfigAction::ReduceThreshold { .. } => {}
+                    GovernanceReconfigAction::ReduceThreshold { new_threshold: _ } => {}
                 }
             }
+            out.extend(unavailable_dids.iter().map(|did| ("unavailable_dids", did)));
             out.extend(
-                justification
-                    .unavailable_dids
-                    .iter()
-                    .map(|did| ("unavailable_dids", did)),
-            );
-            out.extend(
-                justification
-                    .missed_windows
+                missed_windows
                     .iter()
                     .map(|(did, _)| ("missed_windows", did)),
             );
         }
-        A::RemoveOutlet { .. }
-        | A::ModifyCeiling { .. }
-        | A::CloseContext { .. }
-        | A::ExtendTtl { .. }
-        | A::ModifyPruningPolicy { .. }
-        | A::ModifyThreshold { .. }
-        | A::ResolveConflict { .. }
+        A::RemoveOutlet { outlet_id: _ }
+        | A::ModifyCeiling { new_ceiling: _ }
+        | A::CloseContext { reason: _ }
+        | A::ExtendTtl { additional_secs: _ }
+        | A::ModifyPruningPolicy { new_policy: _ }
+        | A::ModifyThreshold { new_threshold: _ }
+        | A::ResolveConflict {
+            proposal_a: _,
+            proposal_b: _,
+            resolution: _,
+        }
         | A::PromoteContext
-        | A::RotateContentKeys { .. }
+        | A::RotateContentKeys { reason: _ }
         | A::LockEconomicPolicy
         | A::CancelContextMigration
-        | A::ModifyHardRateLimit { .. }
-        | A::ModifyCapabilityRequirements { .. }
-        | A::ModifyPseudonymRotationPolicy { .. } => {}
+        | A::ModifyHardRateLimit { new_config: _ }
+        | A::ModifyCapabilityRequirements { requirements: _ }
+        | A::ModifyPseudonymRotationPolicy { new_policy: _ } => {}
+    }
+}
+
+/// The identifier fields of an outlet registration: its `operator_did` and
+/// its cost's `payee`.
+fn registration_identifiers<'a>(registration: &'a OutletRegistration, out: &mut Found<'a>) {
+    let OutletRegistration {
+        outlet_id: _,
+        kind: _,
+        name: _,
+        description: _,
+        schema: _,
+        implementation_hash: _,
+        test_vectors: _,
+        operator_did,
+        cost,
+        message_catalog: _,
+        registered_at: _,
+        signature: _,
+    } = registration;
+    out.push(("operator_did", operator_did));
+    if let Some(OutletCost {
+        amount: _,
+        currency: _,
+        payee,
+        cost_formula: _,
+    }) = cost
+    {
+        out.push(("payee", payee));
+    }
+}
+
+/// The identifier field of an economic policy: its `payee`.
+fn economic_policy_identifiers<'a>(policy: &'a EconomicPolicy, out: &mut Found<'a>) {
+    let EconomicPolicy {
+        locked: _,
+        cost_schedule: _,
+        payment_adapters: _,
+        pricing_formula: _,
+        payee,
+    } = policy;
+    out.push(("payee", payee));
+}
+
+/// The identifier fields of an outlet interface: its outbound policy's
+/// `allowed_callers` and the keys of its per-caller rate limit's `callers`.
+fn interface_identifiers<'a>(interface: &'a OutletInterface, out: &mut Found<'a>) {
+    let OutletInterface {
+        source_context: _,
+        target_context: _,
+        outlet_id: _,
+        rate_limit: _,
+        inbound_rate_limit: _,
+        per_caller_rate_limit,
+        approved_by_source: _,
+        approved_by_target: _,
+        outbound_policy,
+        inbound_policy: _,
+    } = interface;
+    if let Some(OutboundPolicy {
+        allowed_callers,
+        max_calls_per_minute: _,
+        max_payload_bytes: _,
+        require_provenance: _,
+    }) = outbound_policy
+    {
+        out.extend(allowed_callers.iter().map(|did| ("allowed_callers", did)));
+    }
+    if let Some(PerCallerRateLimit {
+        max_calls_per_caller: _,
+        window: _,
+        burst_allowance: _,
+        burst_window: _,
+        callers,
+    }) = per_caller_rate_limit
+    {
+        out.extend(callers.keys().map(|did| ("callers", did)));
     }
 }
 
 /// Every identifier field of a `ContextParams` an action carries.
 fn params_identifiers<'a>(params: &'a ContextParams, out: &mut Found<'a>) {
-    match &params.governance {
+    let ContextParams {
+        mode: _,
+        ceiling: _,
+        ceiling_policy: _,
+        promotion_policy: _,
+        roles: _,
+        outlets,
+        ttl: _,
+        memory_scope: _,
+        governance,
+        template_id: _,
+        economic_policy,
+        metadata_visibility: _,
+        projection_policy,
+        discoverable: _,
+        max_chain_depth: _,
+        max_nesting_depth: _,
+        session_cap: _,
+        counterparty_policy: _,
+        participation_requirements: _,
+        capability_requirements: _,
+        incomplete_verification_policy: _,
+        min_protocol_version: _,
+        migration_source: _,
+        consequence_rules,
+        consequence_config: _,
+        sybil_policy: _,
+        stream_window_default: _,
+        stream_credit_stall_secs: _,
+        stream_cancel_ack_secs: _,
+        stream_ucan_recheck_secs: _,
+        max_concurrent_inbound_streams_per_invoker: _,
+        max_concurrent_inbound_streams_per_origin_invoker: _,
+        max_concurrent_inbound_streams_per_outlet: _,
+        pseudonym_rotation: _,
+    } = params;
+    match governance {
         GovernanceModel::SingleAdmin => {}
-        GovernanceModel::Threshold { signers, .. } => {
-            out.extend(signers.iter().map(|did| ("signers", did)));
-        }
+        GovernanceModel::Threshold {
+            threshold: _,
+            signers,
+        } => out.extend(signers.iter().map(|did| ("signers", did))),
         GovernanceModel::Majority { eligible_voters }
         | GovernanceModel::Unanimity { eligible_voters } => {
             out.extend(eligible_voters.iter().map(|did| ("eligible_voters", did)));
         }
     }
-    if let Some(projection) = &params.projection_policy {
-        out.extend(projection.overrides.iter().map(|o| ("did", &o.did)));
+    if let Some(ProjectionPolicy {
+        default_rule: _,
+        overrides,
+    }) = projection_policy
+    {
+        for ProjectionOverride { did, rule: _ } in overrides {
+            out.push(("did", did));
+        }
     }
-    out.extend(
-        params
-            .outlets
-            .iter()
-            .map(|o| ("operator_did", &o.operator_did)),
-    );
-    if let Some(policy) = &params.economic_policy {
-        out.push(("payee", &policy.payee));
+    for registration in outlets {
+        registration_identifiers(registration, out);
     }
-    for rule in &params.consequence_rules {
-        match &rule.action {
+    if let Some(policy) = economic_policy {
+        economic_policy_identifiers(policy, out);
+    }
+    for ConsequenceRule {
+        trigger: _,
+        action,
+        threshold: _,
+        window: _,
+    } in consequence_rules
+    {
+        match action {
             ConsequenceAction::Enforcement(
-                EnforcementSeverity::RevokeAccess { did, .. }
-                | EnforcementSeverity::RemoveMember { did, .. },
+                EnforcementSeverity::RevokeAccess { did, access: _ }
+                | EnforcementSeverity::RemoveMember { did, reason: _ },
             ) => out.push(("did", did)),
             ConsequenceAction::Enforcement(
-                EnforcementSeverity::SuspendCapability { .. } | EnforcementSeverity::SuspendAccess,
+                EnforcementSeverity::SuspendCapability { capabilities: _ }
+                | EnforcementSeverity::SuspendAccess,
             )
-            | ConsequenceAction::AssignRole { .. } => {}
+            | ConsequenceAction::AssignRole { to_role: _ } => {}
         }
     }
 }
@@ -797,7 +1048,10 @@ const fn check_child_params_len(size: usize) -> Result<(), GovernanceWireError> 
 pub enum CatchUpSource {
     /// §23.4.1 source 1, running-context catch-up; text name `relay-backfill`.
     RunningContextCatchUp,
-    /// §23.4.1 source 2; text name `peer-request`.
+    /// The name of the deleted §23.4.1 source 2, peer request, which the text
+    /// form still admits (`23-sync-and-offline-strategy.md` §23.16.7) until
+    /// `00-open-questions.md` "`ResetRequest` delivery" settles the text forms;
+    /// text name `peer-request`.
     PeerRequest,
     /// §23.4.1 source 3, Welcome-based fast-forward; text name
     /// `welcome-fast-forward`.
@@ -873,7 +1127,9 @@ impl CatchUpSources {
     }
 }
 
-/// Whole days offline: seconds divided by 86,400, rounded down.
+/// Whole days offline: seconds divided by 86,400, rounded down. A reason
+/// carries the days, not the seconds, because its text form holds only the
+/// days (`23-sync-and-offline-strategy.md` §23.16.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OfflineDays(u64);
 
@@ -963,11 +1219,12 @@ pub enum ResetReasonError {
     /// leading zeros.
     #[error("the reason is neither text form")]
     NotATextForm,
-    /// `D` is larger than any number of seconds gives.
-    #[error("{days} days exceed the {max} days a u64 of seconds holds")]
+    /// `D` is larger than any number of seconds gives
+    /// (`09-security-model.md` §9.5.2: at most 213,503,982,334,601).
+    #[error("a {digits}-digit day count exceeds the {max} days a u64 of seconds holds")]
     OfflineDaysOutOfRange {
-        /// The days the text names.
-        days: String,
+        /// How many decimal digits the day count has.
+        digits: usize,
         /// [`OfflineDays::MAX`].
         max: u64,
     },
@@ -975,10 +1232,10 @@ pub enum ResetReasonError {
     #[error("the reason names no catch-up source")]
     NoSources,
     /// A name that is not one of the three source names.
-    #[error("{name:?} is not a catch-up source name")]
+    #[error("source name {position} is not a catch-up source name")]
     UnknownSource {
-        /// The name found.
-        name: String,
+        /// The 0-based position of the name in the reason's source list.
+        position: usize,
     },
     /// A source appears twice.
     #[error("{catch_up_source:?} appears twice")]
@@ -1021,7 +1278,7 @@ fn parse_offline_days(days: &str) -> Result<OfflineDays, ResetReasonError> {
         return Err(ResetReasonError::NotATextForm);
     }
     let out_of_range = || ResetReasonError::OfflineDaysOutOfRange {
-        days: days.to_owned(),
+        digits: days.len(),
         max: OfflineDays::MAX,
     };
     let value: u64 = days.parse().map_err(|_| out_of_range())?;
@@ -1036,13 +1293,11 @@ fn parse_sources(names: &str) -> Result<CatchUpSources, ResetReasonError> {
         return Err(ResetReasonError::NoSources);
     }
     let mut tried = Vec::with_capacity(CatchUpSource::ALL.len());
-    for name in names.split(SOURCE_SEPARATOR) {
+    for (position, name) in names.split(SOURCE_SEPARATOR).enumerate() {
         let catch_up_source = CatchUpSource::ALL
             .into_iter()
             .find(|s| s.text_name() == name)
-            .ok_or_else(|| ResetReasonError::UnknownSource {
-                name: name.to_owned(),
-            })?;
+            .ok_or(ResetReasonError::UnknownSource { position })?;
         if tried.contains(&catch_up_source) {
             return Err(ResetReasonError::RepeatedSource { catch_up_source });
         }
@@ -1309,15 +1564,15 @@ impl<'a> Reader<'a> {
 pub struct ProposalRecord {
     /// The proposer's identifier.
     pub proposer_did: Identifier,
-    /// The RFC 8785 bytes of the `GovernanceAction`.
-    pub action_bytes: Vec<u8>,
+    /// The action and its RFC 8785 bytes.
+    pub action: ActionBytes,
     /// The commit-ordered leaf count the proposer held.
     pub anchor_seq: u64,
     /// The last `governance_epoch` whose Commit may execute the proposal.
     pub expires_epoch: u64,
     /// SHA-256 of the proposer's leaf `signature_key` ([`leaf_key_hash`]).
     pub leaf_key_hash: [u8; 32],
-    /// The `r ‖ s` P-256 signature over [`governance_proposal_digest`].
+    /// The `r ‖ s` P-256 signature over [`ProposalPreimage::digest`].
     pub signature: [u8; 64],
     /// The child's genesis parameters and founding operators, present exactly
     /// when the action is a `CreateChildContext`.
@@ -1325,21 +1580,34 @@ pub struct ProposalRecord {
 }
 
 impl ProposalRecord {
+    /// The preimage this record's signature covers, with the receiver's
+    /// `context_id`.
+    #[must_use]
+    pub const fn preimage<'a>(&'a self, context_id: &'a str) -> ProposalPreimage<'a> {
+        ProposalPreimage {
+            context_id,
+            proposer_did: &self.proposer_did,
+            action: &self.action,
+            anchor_seq: self.anchor_seq,
+            expires_epoch: self.expires_epoch,
+            leaf_key_hash: &self.leaf_key_hash,
+        }
+    }
+
     /// The record's bytes.
     ///
     /// # Errors
     ///
-    /// The errors [`decode`](Self::decode) returns for the same fields:
-    /// `action_bytes` that [`decode_action`] refuses, oversize
-    /// `child_params`, or `child_params` present for an action other than
-    /// `CreateChildContext` or absent for one
-    /// ([`GovernanceWireError::ItemCount`]).
+    /// [`GovernanceWireError::ChildParamsMismatch`] when `child_params` is
+    /// present for an action other than `CreateChildContext` or absent for
+    /// one, and [`GovernanceWireError::ChildParamsTooLarge`] for oversize
+    /// `child_params`.
     pub fn encode(&self) -> Result<Vec<u8>, GovernanceWireError> {
-        let items = self.check_shape()?;
-        let mut out = Vec::with_capacity(180 + self.action_bytes.len());
+        let items = self.check_child_params()?;
+        let mut out = Vec::with_capacity(180 + self.action.as_bytes().len());
         put_array_header(&mut out, items)?;
         put_str(&mut out, &self.proposer_did.to_string())?;
-        put_bin(&mut out, &self.action_bytes)?;
+        put_bin(&mut out, self.action.as_bytes())?;
         put_uint(&mut out, self.anchor_seq);
         put_uint(&mut out, self.expires_epoch);
         put_bin(&mut out, &self.leaf_key_hash)?;
@@ -1371,11 +1639,10 @@ impl ProposalRecord {
             });
         }
         let proposer_did = reader.identifier(Field::ProposerDid)?;
-        let action_bytes = reader.bin()?;
-        check_action_len(action_bytes.len())?;
+        let action = decode_action(reader.bin()?)?;
         let record = Self {
             proposer_did,
-            action_bytes: action_bytes.to_vec(),
+            action,
             anchor_seq: reader.uint()?,
             expires_epoch: reader.uint()?,
             leaf_key_hash: reader.fixed(Field::LeafKeyHash)?,
@@ -1388,26 +1655,27 @@ impl ProposalRecord {
                 None
             },
         };
-        record.check_shape()?;
+        record.check_child_params()?;
         Ok(record)
     }
 
-    /// Checks the action and the `child_params` it needs, and returns the
-    /// record's item count.
-    fn check_shape(&self) -> Result<usize, GovernanceWireError> {
-        let action = decode_action(&self.action_bytes)?;
-        let items = if self.child_params.is_some() { 7 } else { 6 };
-        if let Some(child_params) = &self.child_params {
-            check_child_params_len(child_params.len())?;
-        }
-        let is_child = matches!(action, GovernanceAction::CreateChildContext { .. });
-        if is_child != self.child_params.is_some() {
-            return Err(GovernanceWireError::ItemCount {
-                record: Record::Proposal,
-                found: items,
+    /// Checks that `child_params` is present exactly for a
+    /// `CreateChildContext` and within its limit, and returns the record's
+    /// item count.
+    fn check_child_params(&self) -> Result<usize, GovernanceWireError> {
+        let create_child_context = self.action.is_create_child_context();
+        if create_child_context != self.child_params.is_some() {
+            return Err(GovernanceWireError::ChildParamsMismatch {
+                create_child_context,
             });
         }
-        Ok(items)
+        match &self.child_params {
+            Some(child_params) => {
+                check_child_params_len(child_params.len())?;
+                Ok(7)
+            }
+            None => Ok(6),
+        }
     }
 
     /// The block proposal record a Commit that executes or records this
@@ -1442,6 +1710,24 @@ pub struct BlockProposalRecord {
 }
 
 impl BlockProposalRecord {
+    /// The preimage this record's signature covers, with the receiver's
+    /// `context_id` and the action the Commit's leaf carries.
+    #[must_use]
+    pub const fn preimage<'a>(
+        &'a self,
+        context_id: &'a str,
+        action: &'a ActionBytes,
+    ) -> ProposalPreimage<'a> {
+        ProposalPreimage {
+            context_id,
+            proposer_did: &self.proposer_did,
+            action,
+            anchor_seq: self.anchor_seq,
+            expires_epoch: self.expires_epoch,
+            leaf_key_hash: &self.leaf_key_hash,
+        }
+    }
+
     fn write(&self, out: &mut Vec<u8>) -> Result<(), GovernanceWireError> {
         put_array_header(out, 5)?;
         put_str(out, &self.proposer_did.to_string())?;
@@ -1474,11 +1760,29 @@ pub struct VoteRecord {
     pub leaf_key_hash: [u8; 32],
     /// The last `governance_epoch` whose Commit may carry the vote.
     pub expires_epoch: u64,
-    /// The `r ‖ s` P-256 signature over [`vote_digest`].
+    /// The `r ‖ s` P-256 signature over [`VotePreimage::digest`].
     pub signature: [u8; 64],
 }
 
 impl VoteRecord {
+    /// The preimage this record's signature covers, with the receiver's
+    /// `context_id` and the ID of the proposal the receiver holds.
+    #[must_use]
+    pub const fn preimage<'a>(
+        &'a self,
+        context_id: &'a str,
+        proposal_id: &'a ProposalId,
+    ) -> VotePreimage<'a> {
+        VotePreimage {
+            context_id,
+            proposal_id,
+            vote: self.vote,
+            voter_did: &self.voter_did,
+            leaf_key_hash: &self.leaf_key_hash,
+            expires_epoch: self.expires_epoch,
+        }
+    }
+
     fn write(&self, out: &mut Vec<u8>) -> Result<(), GovernanceWireError> {
         put_array_header(out, 5)?;
         put_str(out, &self.voter_did.to_string())?;
@@ -1497,6 +1801,75 @@ impl VoteRecord {
             expires_epoch: reader.uint()?,
             signature: reader.fixed(Field::Signature)?,
         })
+    }
+}
+
+/// A vote record whose choice is `Approve`, the only vote a body carries
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Body" item 2). It
+/// encodes as a vote record with choice `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApprovalRecord {
+    /// The voter's identifier.
+    pub voter_did: Identifier,
+    /// SHA-256 of the voter's leaf `signature_key`.
+    pub leaf_key_hash: [u8; 32],
+    /// The last `governance_epoch` whose Commit may carry the vote.
+    pub expires_epoch: u64,
+    /// The `r ‖ s` P-256 signature over [`VotePreimage::digest`] with the
+    /// choice `Approve`.
+    pub signature: [u8; 64],
+}
+
+impl ApprovalRecord {
+    /// The preimage this record's signature covers, with the receiver's
+    /// `context_id` and the ID of the proposal the receiver holds.
+    #[must_use]
+    pub const fn preimage<'a>(
+        &'a self,
+        context_id: &'a str,
+        proposal_id: &'a ProposalId,
+    ) -> VotePreimage<'a> {
+        VotePreimage {
+            context_id,
+            proposal_id,
+            vote: VoteChoice::Approve,
+            voter_did: &self.voter_did,
+            leaf_key_hash: &self.leaf_key_hash,
+            expires_epoch: self.expires_epoch,
+        }
+    }
+}
+
+impl From<ApprovalRecord> for VoteRecord {
+    fn from(approval: ApprovalRecord) -> Self {
+        Self {
+            voter_did: approval.voter_did,
+            vote: VoteChoice::Approve,
+            leaf_key_hash: approval.leaf_key_hash,
+            expires_epoch: approval.expires_epoch,
+            signature: approval.signature,
+        }
+    }
+}
+
+impl TryFrom<VoteRecord> for ApprovalRecord {
+    type Error = GovernanceWireError;
+
+    /// # Errors
+    ///
+    /// [`GovernanceWireError::VoteNotApprove`] for a `Reject` or `Withdraw`.
+    fn try_from(vote: VoteRecord) -> Result<Self, Self::Error> {
+        match vote.vote {
+            VoteChoice::Approve => Ok(Self {
+                voter_did: vote.voter_did,
+                leaf_key_hash: vote.leaf_key_hash,
+                expires_epoch: vote.expires_epoch,
+                signature: vote.signature,
+            }),
+            choice @ (VoteChoice::Reject | VoteChoice::Withdraw) => {
+                Err(GovernanceWireError::VoteNotApprove { choice })
+            }
+        }
     }
 }
 
@@ -1545,13 +1918,14 @@ impl VoteMessage {
 /// A reset-request record (`07-trust-validation-and-capabilities.md`
 /// §7.3.1.1, "Reset-request record").
 ///
-/// It holds the fields of the `"SCP-RESET-REQUEST-V2:"` preimage except
-/// `context_id`, and the member's signature.
+/// It is the one type of a member's reset request (`09-security-model.md`
+/// §9.5.2 `ResetRequest`, `23-sync-and-offline-strategy.md` §23.16.7).
 ///
-/// `reason` is the text the member signed, at most
-/// [`MAX_RESET_REASON_BYTES`] bytes. Whether it is one of the two
-/// [`ResetReason`] text forms is a receiver check (§7.3.1.1 step 1.7).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// It holds the fields of the `"SCP-RESET-REQUEST-V2:"` preimage except
+/// `context_id`, which a receiver supplies from its own state, and the
+/// member's signature. The reason is a [`ResetReason`], so a record holds one
+/// of the two §9.5.2 text forms and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResetRequestRecord {
     /// The reset member.
     pub member_did: Identifier,
@@ -1565,9 +1939,10 @@ pub struct ResetRequestRecord {
     pub key_package_hash: [u8; 32],
     /// SHA-256 of the removed leaf's `signature_key`, or `SHA-256(0x00)`.
     pub replaced_leaf_key_hash: [u8; 32],
-    /// The reason's text.
-    pub reason: String,
-    /// The request's nonce.
+    /// The reason.
+    pub reason: ResetReason,
+    /// 16 random bytes from the CSPRNG, which a receiver checks for
+    /// uniqueness.
     pub nonce: [u8; 16],
     /// Unix seconds.
     pub timestamp: u64,
@@ -1579,7 +1954,7 @@ impl ResetRequestRecord {
     /// The preimage this record's signature covers, with the receiver's
     /// `context_id`.
     #[must_use]
-    pub fn preimage<'a>(&'a self, context_id: &'a str) -> ResetRequestPreimage<'a> {
+    pub const fn preimage<'a>(&'a self, context_id: &'a str) -> ResetRequestPreimage<'a> {
         ResetRequestPreimage {
             context_id,
             member_did: &self.member_did,
@@ -1588,14 +1963,37 @@ impl ResetRequestRecord {
             member_since: self.member_since,
             key_package_hash: &self.key_package_hash,
             replaced_leaf_key_hash: &self.replaced_leaf_key_hash,
-            reason: &self.reason,
+            reason: self.reason,
             nonce: &self.nonce,
             timestamp: self.timestamp,
         }
     }
 
+    /// The record's bytes.
+    ///
+    /// # Errors
+    ///
+    /// Only [`GovernanceWireError::Canonical`], which no field of the record
+    /// reaches.
+    pub fn encode(&self) -> Result<Vec<u8>, GovernanceWireError> {
+        let mut out = Vec::new();
+        self.write(&mut out)?;
+        Ok(out)
+    }
+
+    /// Decodes one reset-request record and refuses trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// A [`GovernanceWireError`] naming the first rule the bytes break.
+    pub fn decode(bytes: &[u8]) -> Result<Self, GovernanceWireError> {
+        let mut reader = Reader::new(bytes);
+        let record = Self::read(&mut reader)?;
+        reader.finish(Record::ResetRequest)?;
+        Ok(record)
+    }
+
     fn write(&self, out: &mut Vec<u8>) -> Result<(), GovernanceWireError> {
-        check_reason_len(self.reason.len())?;
         put_array_header(out, 10)?;
         put_str(out, &self.member_did.to_string())?;
         put_uint(out, self.last_known_epoch);
@@ -1603,7 +2001,7 @@ impl ResetRequestRecord {
         put_uint(out, self.member_since);
         put_bin(out, &self.key_package_hash)?;
         put_bin(out, &self.replaced_leaf_key_hash)?;
-        put_str(out, &self.reason)?;
+        put_str(out, &self.reason.to_string())?;
         put_bin(out, &self.nonce)?;
         put_uint(out, self.timestamp);
         put_bin(out, &self.signature)
@@ -1621,7 +2019,7 @@ impl ResetRequestRecord {
             reason: {
                 let reason = reader.str(Field::Reason)?;
                 check_reason_len(reason.len())?;
-                reason.to_owned()
+                reason.parse().map_err(GovernanceWireError::InvalidReason)?
             },
             nonce: reader.fixed(Field::Nonce)?,
             timestamp: reader.uint()?,
@@ -1633,24 +2031,43 @@ impl ResetRequestRecord {
 /// The body of a governance leaf block
 /// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Body").
 ///
-/// It is a four-item array of the block proposal record or nil, the vote
-/// records, the leaves, and the reset-request records.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct GovernanceBody {
-    /// The block proposal record, or `None` for nil.
-    pub proposal: Option<BlockProposalRecord>,
-    /// At most [`MAX_GOVERNANCE_APPROVALS`] vote records, each an `Approve`;
-    /// none when `proposal` is `None`.
-    pub votes: Vec<VoteRecord>,
-    /// At most [`MAX_GOVERNANCE_LEAVES_PER_COMMIT`] leaves, each the exact
-    /// `rmp_serde(Event)` bytes of one leaf, in append order, whose array
-    /// encodes in at most [`MAX_GOVERNANCE_LEAF_BYTES`] bytes.
-    pub leaves: Vec<Vec<u8>>,
-    /// The reset-request records; none when `proposal` is `Some`.
-    pub reset_requests: Vec<ResetRequestRecord>,
+/// It encodes as a four-item array of the block proposal record or nil, the
+/// vote records, the leaves, and the reset-request records. The two variants
+/// are the bodies the section admits: votes only beside a proposal, every
+/// vote an `Approve`, and reset requests only without a proposal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GovernanceBody {
+    /// A body whose Commit executes or records a proposal.
+    Proposal {
+        /// The block proposal record.
+        proposal: BlockProposalRecord,
+        /// At most [`MAX_GOVERNANCE_APPROVALS`] approvals.
+        approvals: Vec<ApprovalRecord>,
+        /// At most [`MAX_GOVERNANCE_LEAVES_PER_COMMIT`] leaves, each the exact
+        /// `rmp_serde(Event)` bytes of one leaf, in append order, whose array
+        /// encodes in at most [`MAX_GOVERNANCE_LEAF_BYTES`] bytes.
+        leaves: Vec<Vec<u8>>,
+    },
+    /// A body with a nil proposal. At least one of its two lists is not empty:
+    /// a Commit with nothing to carry carries an empty block instead.
+    NoProposal {
+        /// The leaves, under the same limits as in
+        /// [`Proposal`](Self::Proposal).
+        leaves: Vec<Vec<u8>>,
+        /// The reset-request records.
+        reset_requests: Vec<ResetRequestRecord>,
+    },
 }
 
 impl GovernanceBody {
+    /// The leaves the body carries.
+    #[must_use]
+    pub fn leaves(&self) -> &[Vec<u8>] {
+        match self {
+            Self::Proposal { leaves, .. } | Self::NoProposal { leaves, .. } => leaves,
+        }
+    }
+
     /// The body's canonical bytes.
     ///
     /// # Errors
@@ -1658,39 +2075,42 @@ impl GovernanceBody {
     /// [`GovernanceWireError::EmptyBody`] for a body with nothing in it,
     /// which is never sent; [`GovernanceWireError::BodyTooLarge`] naming
     /// [`MAX_GOVERNANCE_BODY_BYTES`] for a body above it; and every error
-    /// [`decode`](Self::decode) returns for a field that breaks a limit.
+    /// [`decode`](Self::decode) returns for a list that breaks a limit.
     pub fn encode(&self) -> Result<Vec<u8>, GovernanceWireError> {
-        if self.proposal.is_none()
-            && self.votes.is_empty()
-            && self.leaves.is_empty()
-            && self.reset_requests.is_empty()
-        {
-            return Err(GovernanceWireError::EmptyBody);
-        }
-        check_votes(self.proposal.is_some(), self.votes.len())?;
-        self.votes.iter().try_for_each(check_approve)?;
-        check_leaf_count(self.leaves.len())?;
-        check_reset_requests(self.proposal.is_some(), self.reset_requests.len())?;
-
         let mut out = Vec::with_capacity(MAX_GOVERNANCE_BODY_BYTES);
         put_array_header(&mut out, 4)?;
-        match &self.proposal {
-            Some(proposal) => proposal.write(&mut out)?,
-            None => out.push(NIL),
-        }
-        put_array_header(&mut out, self.votes.len())?;
-        for vote in &self.votes {
-            vote.write(&mut out)?;
-        }
-        let leaves_start = out.len();
-        put_array_header(&mut out, self.leaves.len())?;
-        for leaf in &self.leaves {
-            put_bin(&mut out, leaf)?;
-        }
-        check_leaf_bytes(out.len() - leaves_start)?;
-        put_array_header(&mut out, self.reset_requests.len())?;
-        for request in &self.reset_requests {
-            request.write(&mut out)?;
+        match self {
+            Self::Proposal {
+                proposal,
+                approvals,
+                leaves,
+            } => {
+                check_votes(true, approvals.len())?;
+                check_leaf_count(leaves.len())?;
+                proposal.write(&mut out)?;
+                put_array_header(&mut out, approvals.len())?;
+                for approval in approvals {
+                    VoteRecord::from(*approval).write(&mut out)?;
+                }
+                write_leaves(&mut out, leaves)?;
+                put_array_header(&mut out, 0)?;
+            }
+            Self::NoProposal {
+                leaves,
+                reset_requests,
+            } => {
+                if leaves.is_empty() && reset_requests.is_empty() {
+                    return Err(GovernanceWireError::EmptyBody);
+                }
+                check_leaf_count(leaves.len())?;
+                out.push(NIL);
+                put_array_header(&mut out, 0)?;
+                write_leaves(&mut out, leaves)?;
+                put_array_header(&mut out, reset_requests.len())?;
+                for request in reset_requests {
+                    request.write(&mut out)?;
+                }
+            }
         }
         check_body_len(out.len())?;
         Ok(out)
@@ -1715,12 +2135,8 @@ impl GovernanceBody {
 
         let vote_count = reader.array()?;
         check_votes(proposal.is_some(), vote_count)?;
-        let votes = (0..vote_count)
-            .map(|_| {
-                let vote = VoteRecord::read(&mut reader)?;
-                check_approve(&vote)?;
-                Ok(vote)
-            })
+        let approvals = (0..vote_count)
+            .map(|_| ApprovalRecord::try_from(VoteRecord::read(&mut reader)?))
             .collect::<Result<Vec<_>, GovernanceWireError>>()?;
 
         let leaves_start = reader.pos;
@@ -1738,17 +2154,31 @@ impl GovernanceBody {
             .collect::<Result<Vec<_>, _>>()?;
 
         reader.finish(Record::Body)?;
-        let body = Self {
-            proposal,
-            votes,
-            leaves,
-            reset_requests,
-        };
-        if body == Self::default() {
-            return Err(GovernanceWireError::EmptyBody);
+        match proposal {
+            Some(proposal) => Ok(Self::Proposal {
+                proposal,
+                approvals,
+                leaves,
+            }),
+            None if leaves.is_empty() && reset_requests.is_empty() => {
+                Err(GovernanceWireError::EmptyBody)
+            }
+            None => Ok(Self::NoProposal {
+                leaves,
+                reset_requests,
+            }),
         }
-        Ok(body)
     }
+}
+
+/// Writes the leaves array and checks its encoded size.
+fn write_leaves(out: &mut Vec<u8>, leaves: &[Vec<u8>]) -> Result<(), GovernanceWireError> {
+    let leaves_start = out.len();
+    put_array_header(out, leaves.len())?;
+    for leaf in leaves {
+        put_bin(out, leaf)?;
+    }
+    check_leaf_bytes(out.len() - leaves_start)
 }
 
 const fn check_votes(has_proposal: bool, count: usize) -> Result<(), GovernanceWireError> {
@@ -1762,15 +2192,6 @@ const fn check_votes(has_proposal: bool, count: usize) -> Result<(), GovernanceW
         return Err(GovernanceWireError::VotesWithoutProposal);
     }
     Ok(())
-}
-
-const fn check_approve(vote: &VoteRecord) -> Result<(), GovernanceWireError> {
-    match vote.vote {
-        VoteChoice::Approve => Ok(()),
-        choice @ (VoteChoice::Reject | VoteChoice::Withdraw) => {
-            Err(GovernanceWireError::VoteNotApprove { choice })
-        }
-    }
 }
 
 const fn check_leaf_count(count: usize) -> Result<(), GovernanceWireError> {

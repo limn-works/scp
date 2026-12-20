@@ -1119,7 +1119,8 @@ async fn executed_proposals_survive_restart_and_accumulate() {
     // `proposal_id` — prove it independently rather than trusting the runtime:
     // the id is `compute_proposal_id(ctx, proposer, JCS(action), timestamp)`.
     let replay_action_bytes =
-        scp_core::jcs::to_vec(&first_action).expect("JCS-encode the replayed action");
+        scp_core::jcs::to_vec(&first_action, scp_core::jcs::IntegerBound::Exact)
+            .expect("JCS-encode the replayed action");
     let recomputed_id =
         compute_proposal_id(ctx_id, &creator, &replay_action_bytes, clock.now_secs());
     assert_eq!(

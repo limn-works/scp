@@ -343,11 +343,11 @@ impl ContextExport {
     /// cannot be canonicalized to JCS (e.g. a non-string, non-hex map key).
     /// This cannot occur for a well-formed snapshot.
     pub fn canonical_snapshot_hash(&self) -> Result<[u8; 32], ContextError> {
-        let snapshot_json = scp_protocol::jcs::to_vec(&self.snapshot).map_err(|e| {
-            ContextError::SnapshotSignatureInvalid {
-                reason: format!("snapshot canonical-JSON (JCS) serialization failed: {e}"),
-            }
-        })?;
+        let snapshot_json =
+            scp_protocol::jcs::to_vec(&self.snapshot, scp_protocol::jcs::IntegerBound::Exact)
+                .map_err(|e| ContextError::SnapshotSignatureInvalid {
+                    reason: format!("snapshot canonical-JSON (JCS) serialization failed: {e}"),
+                })?;
         let mut hasher = Sha256::new();
         hasher.update(CONTEXT_EXPORT_DOMAIN_SEPARATOR.as_bytes());
         // Bind the export scope discriminant into the signed preimage
@@ -1955,8 +1955,11 @@ mod tests {
         // tag byte, then exactly these JCS bytes. The two prefix values do not
         // depend on set ordering, so asserting on the JCS bytes asserts on the
         // ordering the digest commits to.
-        let jcs = String::from_utf8(scp_protocol::jcs::to_vec(&snapshot).expect("JCS"))
-            .expect("JCS output is UTF-8");
+        let jcs = String::from_utf8(
+            scp_protocol::jcs::to_vec(&snapshot, scp_protocol::jcs::IntegerBound::Exact)
+                .expect("JCS"),
+        )
+        .expect("JCS output is UTF-8");
 
         for field in ["banned_subscribers", "block_list"] {
             let start = jcs
@@ -3203,7 +3206,9 @@ mod tests {
 
         // Recompute over the same JCS bytes with the EXPORT separator and the
         // scope tag byte (§23.16.8, ADR-050) — must match.
-        let snapshot_json = scp_protocol::jcs::to_vec(&export.snapshot).unwrap();
+        let snapshot_json =
+            scp_protocol::jcs::to_vec(&export.snapshot, scp_protocol::jcs::IntegerBound::Exact)
+                .unwrap();
         let with_export_domain = {
             let mut hasher = Sha256::new();
             hasher.update(CONTEXT_EXPORT_DOMAIN_SEPARATOR.as_bytes());
@@ -3242,7 +3247,8 @@ mod tests {
         let mut snapshot = test_snapshot("ctx-creation-ts-roundtrip");
         snapshot.creation_timestamp_secs = 1_711_000_000;
 
-        let json = scp_protocol::jcs::to_vec(&snapshot).expect("JCS serialize");
+        let json = scp_protocol::jcs::to_vec(&snapshot, scp_protocol::jcs::IntegerBound::Exact)
+            .expect("JCS serialize");
         let restored: ContextSnapshot =
             serde_json::from_slice(&json).expect("deserialize JCS bytes");
 

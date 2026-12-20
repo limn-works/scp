@@ -361,7 +361,7 @@ const fn default_zero_manifest_hash() -> [u8; 32] {
 pub fn sha256_json(value: &serde_json::Value) -> Result<String, super::OutletError> {
     use sha2::{Digest, Sha256};
 
-    let bytes = crate::jcs::to_vec(value)
+    let bytes = crate::jcs::to_vec(value, crate::jcs::IntegerBound::Exact)
         .map_err(|reason| super::OutletError::CanonicalizationFailed { reason })?;
     Ok(hex::encode(Sha256::digest(&bytes)))
 }

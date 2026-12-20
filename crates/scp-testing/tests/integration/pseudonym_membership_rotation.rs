@@ -134,8 +134,8 @@ async fn rotate(node: &FullStackNode, ctx: &str, epoch: u64, rid: [u8; 32]) -> T
 ///
 /// The shipped proposal ID still hashes the proposer, the action and the
 /// proposal time in whole seconds (`SCP-PROPOSAL-V1`, which spec 09 §9.5.2
-/// retires for the `anchor_seq` preimage; story RCTX-043 moves the engine to
-/// it). Re-adding a DID
+/// retires for the `anchor_seq` preimage; story RCTX-043 deletes it, and
+/// SCP-332 is the V2 intake). Re-adding a DID
 /// within the second of its first add proposes the same ID, and the
 /// governance engine refuses it as a duplicate, so a re-add calls this first.
 async fn leave_this_second() {

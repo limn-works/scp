@@ -1318,16 +1318,15 @@ pub fn canonical_attestation_bytes(attestation: &Attestation) -> Result<Vec<u8>,
     // that compact form with deterministic (sorted) key ordering — the same
     // implementation of the same spec phrase as `compute_proposal_id`
     // (`action_bytes`) and `vote_signing_digest` (`vote_type`).
-    crate::jcs::require_i_json(&attestation.claim).map_err(|v| {
-        TrustError::CanonicalizationFailed {
+    crate::jcs::require_i_json(&attestation.claim, crate::jcs::IntegerBound::Exact).map_err(
+        |v| TrustError::CanonicalizationFailed {
             reason: format!("claim: {v}"),
-        }
-    })?;
-    let claim_bytes = crate::jcs::to_vec(&attestation.claim).map_err(|err| {
-        TrustError::CanonicalizationFailed {
+        },
+    )?;
+    let claim_bytes = crate::jcs::to_vec(&attestation.claim, crate::jcs::IntegerBound::Exact)
+        .map_err(|err| TrustError::CanonicalizationFailed {
             reason: format!("claim serialization failed: {err}"),
-        }
-    })?;
+        })?;
     Ok(canonical_hash(
         "SCP-ATTESTATION-V1:",
         &[

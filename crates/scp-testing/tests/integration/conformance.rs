@@ -196,7 +196,8 @@ fn conf_004_agent_binding_attestation() {
 
     let claim = serde_json::json!({"platform": "agent-binding"});
     // Claim is compact JSON (RFC 8785 JCS) per §9.5.2 Attestation row 5.
-    let claim_bytes = scp_core::jcs::to_vec(&claim).expect("claim compact-JSON serialization");
+    let claim_bytes = scp_core::jcs::to_vec(&claim, scp_core::jcs::IntegerBound::Exact)
+        .expect("claim compact-JSON serialization");
 
     print_step(1, "Create identity attestation binding agent to human");
     // RevocationStatus::Active serialized as MessagePack (named keys).
