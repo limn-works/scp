@@ -94,7 +94,7 @@ cargo fuzz list
 
 ## Target Inventory
 
-All 31 targets, grouped by tier and trust boundary.
+All 36 targets, grouped by tier and trust boundary.
 
 **Trust boundaries:**
 - **B1** — Relay wire protocol (any unauthenticated TCP connection)
@@ -135,6 +135,7 @@ Highest priority. Raw bytes + dictionary. Any of these panicking is a P0 securit
 | `fuzz_governance_leaf_block` | B2 | Raw block bytes, the same bytes XOR-ed over a valid block, and the same bytes as a Commit frame (I1, I2: only the sealed block opens) | none | 64 KiB |
 | `fuzz_kel_client_data` | B3 | Raw bytes, differential against `serde_json` | `client_data_json.dict` | 600 |
 | `fuzz_kel_decode_event` | B3 | Raw bytes, a run of key-event units, re-encoded | `kel_event.dict` | 65,540 |
+| `fuzz_key_position_payload` | B2 | Raw bytes, a `KeyPositionRecorded` payload, re-encoded | `key_position_payload.dict` | 1,024 |
 
 ### Tier 3 — Invariant & Differential Targets
 
