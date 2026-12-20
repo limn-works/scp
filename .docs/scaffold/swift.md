@@ -236,7 +236,7 @@ cd bindings/swift
 swift package --allow-writing-to-directory docs generate-documentation --target SCP --output-path docs
 ```
 
-The plugin runs in a sandbox that refuses writes outside the package directory unless `--allow-writing-to-directory` names the output directory. The CI step uploads the output, archived, as a `docs-swift` artifact. No job consumes it: the `publish-docs` job in `docs.yml` downloads only its own run's `docs-*` artifacts, so GitHub Pages carries no Swift docs.
+The plugin runs in a sandbox that refuses writes outside the package directory unless `--allow-writing-to-directory` names the output directory. The `swift-xcframework` job of `build-matrix.yml` uploads the output, archived, as a `docs-swift` artifact, and spec 21 §21.10.7 has the documentation site collect it. No job consumes it today: the `publish-docs` job in `docs.yml` downloads only its own run's `docs-*` artifacts, so GitHub Pages carries no Swift docs.
 
 ## SPM Distribution
 

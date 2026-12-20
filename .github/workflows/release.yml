@@ -354,9 +354,9 @@ jobs:
           path: repo
 
       # The two directories arrive from independent build-matrix.yml jobs
-      # (rust and cbindgen), and the guard requires a DLL in each one, so a
-      # rust leg that regresses to .lib and .pdb output cannot hide behind a
-      # healthy cbindgen leg.
+      # (rust-build and cbindgen), and the guard requires a DLL in each one, so
+      # a rust-build leg that regresses to .lib and .pdb output cannot hide
+      # behind a healthy cbindgen leg.
       - name: Assert both Windows build legs produced DLLs to sign
         shell: bash
         run: bash repo/scripts/assert-nonempty-signing-set.sh --name '*.dll' windows-artifacts windows-cbindgen

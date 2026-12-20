@@ -9,8 +9,10 @@ description: >-
   vcpkg port pins, exports OPENSSL_DIR for later steps, and puts its `bin` directory on
   PATH, from which test binaries load `libcrypto-3-x64.dll`. Elsewhere it does nothing:
   the x86_64 Linux image ships libssl-dev, and on macOS SQLCipher uses CommonCrypto.
-  A step that builds a client artifact must run before this action, because
-  OPENSSL_DIR stays set for every later step of the job.
+  OPENSSL_DIR has no effect on a client build: with `vendored-openssl` on,
+  openssl-sys builds OpenSSL from source whatever OPENSSL_DIR names. In job
+  rust-build this action still runs after the Windows DLLs are uploaded, because
+  no later step may overwrite the uploaded DLLs.
 runs:
   using: composite
   steps:

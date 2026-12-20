@@ -62,7 +62,7 @@ DocC generates documentation from a resolved Swift package. The `SCP` package de
 
 The `swift-xcframework` job in `build-matrix.yml` already performs this full cross-compilation. DocC runs as a post-step after the XCFramework is built, when SPM can resolve successfully. Running DocC standalone in `docs.yml` would require duplicating the entire Rust cross-compilation pipeline.
 
-The `swift-xcframework` job uploads the DocC output as the `docs-swift` artifact, one `swift-docs.tar.gz` archive, because DocC writes file names containing `:`, which upload-artifact refuses. Nothing consumes that artifact: the `publish-docs` job in `docs.yml` downloads `docs-*` from its own run only, and `build-matrix.yml` is a different run, so the published site carries no Swift docs.
+The `swift-xcframework` job uploads the DocC output as the `docs-swift` artifact, one `swift-docs.tar.gz` archive, because DocC writes file names containing `:`, which upload-artifact refuses. Spec 21 §21.10.7 has the documentation site collect it with the other languages' docs. Nothing consumes that artifact today: the `publish-docs` job in `docs.yml` downloads `docs-*` from its own run only, and `build-matrix.yml` is a different run, so the published site carries no Swift docs.
 
 ### Runner pinning
 
@@ -114,15 +114,20 @@ The `build-matrix.yml` workflow builds release artifacts for all SDK targets:
 
 | Job | What it builds | Platforms |
 |-----|---------------|-----------|
-| `rust` | `libscp_core`, `libscp_ffi` | Linux (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64) |
+| `rust-build` | The `default-members` crates in release mode; on Windows also the npm addon and uniffi DLLs (`rust-x86_64-pc-windows-msvc`) that `release.yml` signs | Linux (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64) |
+| `rust` | Builds nothing it uploads: runs the release-profile workspace tests | Linux (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64) |
 | `python-wheels` | maturin-built wheels, one per CPython minor 3.10-3.13 | macOS universal2 (one wheel for x86_64 and aarch64), Windows (x86_64) |
 | `python-wheels-linux` | The same wheels, built in the pypa manylinux_2_28 image pinned by digest | Linux (x86_64, aarch64) |
 | `python-sdist` | Source distribution | Platform-independent |
 | `typescript-napi` | napi-rs native addon | Linux (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64) |
 | `swift-xcframework` | XCFramework + DocC docs | macOS universal2, iOS arm64, iOS Simulator |
 | `kotlin-aar` | AAR with bundled `.so` | Android (arm64, armv7, x86_64, x86) |
-| `cbindgen` | C ABI shared library | Linux, macOS, Windows (same as Rust) |
+| `cbindgen` | C ABI shared library, plus the static archive on macOS only | Linux, macOS, Windows (same as Rust) |
 | `aggregate` | Combined release bundle | All of the above |
+
+Every job that uploads a client library (`rust-build` on Windows, `python-wheels`, `python-wheels-linux`, `typescript-napi`, `swift-xcframework`, `kotlin-aar`, `cbindgen`) uploads it through `.github/actions/upload-client-artifact`. That action runs `scripts/assert-no-dynamic-libcrypto.sh` on exactly the files it then uploads, opening each wheel, AAR and JAR, and fails unless every library's dependencies are on its platform's list and it neither imports nor exports an OpenSSL symbol. `scripts/tests/ci-gate/ci_gate_selftest.py` fails a direct `actions/upload-artifact` step of any other artifact name in `build-matrix.yml`. `.docs/standards/sdk-common.md` §OpenSSL in Prebuilt Client Artifacts states the rule.
+
+The `cbindgen` job uploads `libscp_ffi_uniffi.a` for the two macOS targets only. On Linux and Windows the archive would carry the OpenSSL it embeds as global symbols, which collide with a linking program's own OpenSSL, and no document names a static C ABI archive for those platforms, so those legs upload the shared library alone.
 
 On a pull request that changes Rust or `bindings/python/`, `ci.yml` job `python-wheel-build` builds a debug wheel for CPython 3.10 and 3.12 on Linux x86_64 from the same `[tool.maturin]` table, installs it, imports every `scp_sdk` module, and fails when the extension links libcrypto or libssl dynamically.
 

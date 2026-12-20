@@ -638,12 +638,14 @@ jobs:
       #
       # uniffi-bindgen writes three files named after the UniFFI namespace: the Swift
       # bindings, the C header and a module map naming that header. The step writes them
-      # outside the package and copies each to the path `bindings/swift/build-xcframework.sh`
-      # gives it: the bindings over the tracked `Sources/SCP/Internal/ScpBindings.swift`,
+      # outside the package and copies each into it: the bindings over the tracked `Sources/SCP/Internal/ScpBindings.swift`,
       # because a second copy under `Sources/SCP` declares every type twice and fails the
-      # DocC compile below; the header and module map into `bindings/swift/Headers`, the
+      # DocC compile below; the header, under the name uniffi gave it (`scpFFI.h`), and
+      # uniffi's module map, as `module.modulemap`, into `bindings/swift/Headers`, the
       # directory the XCFramework takes its headers from, so the `scpFFI` module that
-      # `ScpBindings.swift` imports ships inside it.
+      # `ScpBindings.swift` imports ships inside it. `bindings/swift/build-xcframework.sh`
+      # differs: it renames the header `ScpFFI.h` and writes a module map of its own when
+      # uniffi wrote none.
       - name: Generate UniFFI Swift bindings
         shell: bash
         run: |

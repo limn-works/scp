@@ -80,7 +80,7 @@ sqlite = ["dep:scp-sqlite-pools", "dep:argon2", "dep:rand", "dep:libsqlite3-sys"
 # Jobs `python-wheels`, `python-wheels-linux`, `typescript-napi`, `kotlin-aar`,
 # `swift-xcframework` and `cbindgen` of `.github/workflows/build-matrix.yml` build
 # them. `scripts/check-vendored-openssl-scope.sh` fails when `openssl-src` is absent
-# from one of those configurations or present in any other. Job `rust` builds the
+# from one of those configurations or present in any other. Job `rust-build` builds the
 # Windows npm addon and uniffi DLLs that `.github/workflows/release.yml` signs in the
 # same configurations as jobs `typescript-napi` and `cbindgen`.
 #
