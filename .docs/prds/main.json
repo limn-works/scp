@@ -11382,7 +11382,7 @@
       ],
       "actionItems": [
         "Add `PreRotationCustodyKind::IndependentPrincipalBackend`, declaring `CustodyType::Hsm`, and the `RestorePurpose` argument of `NextSetCustody::restore`.",
-        "Add `scp_did::check_headless_next_set` and `CustodyType::headless_floor_role`.",
+        "Add `scp_did::check_headless_next_set`, which applies the quorum-overlap rule over the next threshold and then the floor rule.",
         "Call the floor rule from `Identity::create`'s offer check on `Headless`.",
         "Write the tests the acceptance criteria name."
       ],
