@@ -12,6 +12,7 @@
 //! `RootRecovery{Lost}` ranks 2.
 
 mod advance;
+mod classes;
 mod pending;
 mod structural;
 mod vectors;
