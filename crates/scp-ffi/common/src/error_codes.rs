@@ -716,6 +716,14 @@ pub const CTX_2144: &str = "SCP-CTX-2144";
 ///
 /// Maps from `ContextError::RoleStateRejected`.
 pub const CTX_2145: &str = "SCP-CTX-2145";
+/// `Majority` proposal below the approval floor.
+///
+/// A proposal decided under the `Majority` model was refused at execution
+/// because its approvals from the members holding `GovernanceVote` number
+/// fewer than `floor(eligible / 2) + 1` (spec 07 §7.3.1.1).
+///
+/// Maps from `ContextError::MajorityFloorNotMet`.
+pub const CTX_2146: &str = "SCP-CTX-2146";
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.

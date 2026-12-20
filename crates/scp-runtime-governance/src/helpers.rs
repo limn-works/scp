@@ -6193,6 +6193,11 @@ pub async fn execute_governance_action(
         ));
     }
 
+    // A `Majority` proposal executes only at `floor(eligible / 2) + 1`
+    // approvals (spec 07 §7.3.1.1), whichever path resolved it `Approved`: the
+    // refusal reads only, so the proposal stays as the engine resolved it.
+    check_majority_floor_of(cell, proposal)?;
+
     // The `GovernanceActionExecuted` leaf's payload, built before the replay
     // marker and the dispatch: a proposal whose action bytes do not hash to its
     // own id is refused here, so no effect lands for an action the leaf could
@@ -6335,6 +6340,29 @@ pub async fn execute_governance_action(
 /// on it and the context admits it (spec 07 §7.3.1.1, the approvals table and
 /// step 1.6). The members are read now, and may differ from the ones the
 /// engine approved under. Every other action passes.
+/// The `Majority` row of spec 07 §7.3.1.1 over the state `proposal` executes
+/// against: `eligible` is every member holding `GovernanceVote` now, so a
+/// voter that left or lost the capability counts for nothing.
+fn check_majority_floor_of(
+    cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
+    proposal: &GovernanceProposal,
+) -> Result<(), ContextError> {
+    let eligible: Vec<DID> = cell
+        .membership
+        .member_dids()
+        .filter(|did| {
+            cell.role_state
+                .member_has_capability(did.as_ref(), &Capability::GovernanceVote)
+        })
+        .cloned()
+        .collect();
+    proposal.action.check_majority_floor(
+        &cell.handle.params().governance,
+        &eligible,
+        &proposal.approvals,
+    )
+}
+
 fn check_every_member_still_approves(
     cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,

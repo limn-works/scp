@@ -521,6 +521,24 @@ pub enum ContextError {
         model: &'static str,
     },
 
+    /// A proposal decided under the `Majority` model was refused at execution
+    /// because its approvals from the eligible voters number fewer than
+    /// `floor(eligible / 2) + 1`
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1, the `Majority`
+    /// row). `eligible` counts the members that hold `GovernanceVote` in the
+    /// state the action executes against.
+    #[error(
+        "a Majority proposal needs {required} approvals from its {eligible} eligible voters and holds {approvals}"
+    )]
+    MajorityFloorNotMet {
+        /// Approvals from distinct eligible voters.
+        approvals: usize,
+        /// `floor(eligible / 2) + 1`.
+        required: usize,
+        /// Members holding `GovernanceVote`.
+        eligible: usize,
+    },
+
     /// A snapshot's role state breaks a rule its genesis params and its
     /// governance model set, so import or restore refused it before any
     /// state was built from it (`05-contexts.md` §5.3.2 step 8,

@@ -129,6 +129,15 @@ pub fn outcome_error_sketch(err: &ContextError) -> ContextError {
         ContextError::GovernanceModelForbidsAction { action, model } => {
             ContextError::GovernanceModelForbidsAction { action, model }
         }
+        ContextError::MajorityFloorNotMet {
+            approvals,
+            required,
+            eligible,
+        } => ContextError::MajorityFloorNotMet {
+            approvals: *approvals,
+            required: *required,
+            eligible: *eligible,
+        },
         ContextError::RoleStateRejected(err) => ContextError::RoleStateRejected(err.clone()),
         ContextError::InvalidState(msg) => ContextError::InvalidState(msg.clone()),
         ContextError::NotImplemented(msg) => ContextError::NotImplemented(msg.clone()),
@@ -285,6 +294,11 @@ mod outcome_sketch_tests {
             ContextError::GovernanceModelForbidsAction {
                 action: "AddSigner",
                 model: "SingleAdmin",
+            },
+            ContextError::MajorityFloorNotMet {
+                approvals: 2,
+                required: 3,
+                eligible: 5,
             },
             ContextError::RoleStateRejected(
                 scp_protocol::context::roles::RoleStateError::AssignmentRoleUndefined {

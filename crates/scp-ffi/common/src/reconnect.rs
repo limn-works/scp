@@ -1548,6 +1548,7 @@ pub const fn delivery_reached_verdict(error: &ContextError) -> bool {
         | ContextError::ProposalIdMismatch { .. }
         | ContextError::CeilingExcludesSignerCapability
         | ContextError::GovernanceModelForbidsAction { .. }
+        | ContextError::MajorityFloorNotMet { .. }
         | ContextError::RoleStateRejected(_)
         | ContextError::CreationFailed(_)
         | ContextError::VersionIncompatible { .. }
