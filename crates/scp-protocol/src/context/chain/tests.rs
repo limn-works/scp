@@ -6,7 +6,9 @@ use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
 use scp_did::KeyCondition;
 
 use super::*;
-use crate::context::host_assignment::HostAssignment;
+use crate::context::host_assignment::{
+    CurrentAssignment, HostAssignment, VoidCause, current_assignment,
+};
 use crate::context::submission::{CheckInput, HeldGenesis, SenderRole, Submission, SubmissionKind};
 use crate::context::test_fixtures::{
     VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_MEMBER_ASSIGNMENT, VECTOR_115_MESSAGE_SUBMISSION_HASH,
@@ -587,5 +589,166 @@ fn push_signature_takes_a_record_sig() -> TestResult {
     let sig: RecordSig = filler_sig(1);
     entry.push_signature(sig)?;
     assert_eq!(entry.signatures(), &[sig]);
+    Ok(())
+}
+
+/// The context the record-signature requests below are made in.
+const CONTEXT: [u8; 32] = [0x6c; 32];
+/// The `#active` key a rotation installs.
+const ROTATED: u8 = 0x26;
+/// A second host pair a later `KeyState` adds.
+const HOST_2: (u8, u8) = (0x27, 0x28);
+
+/// `id`'s current assignment of `HOST` in `context`, signed by its
+/// `#active` key at its head and accepted there.
+fn assigned(id: &Identity, context: [u8; 32]) -> TestResult<CurrentAssignment> {
+    let mut assignment = HostAssignment {
+        operator: id.identifier,
+        assign_seq: 0,
+        host_key: point(HOST.0),
+        host_wrap_key: point(HOST.1),
+        key_state_head: id.head,
+        signature: [0; 64],
+    };
+    assignment.signature =
+        sign_prehash_rfc6979(&key(ACTIVE), &assignment.assignment_digest(&context))?;
+    let state = id.resolved()?;
+    let verified = assignment.accept_current(&HeldGenesis::for_testing(context), &state)?;
+    Ok(current_assignment(&[verified], &state)?)
+}
+
+/// A request over [`RECORD`] in [`CONTEXT`] under `assignment`, at `at`'s
+/// head.
+fn request(
+    assignment: &CurrentAssignment,
+    at: &Identity,
+) -> TestResult<Result<RecordSigRequest, RecordSigRequestError>> {
+    Ok(RecordSigRequest::new(RecordSigRequestConfig {
+        genesis: &HeldGenesis::for_testing(CONTEXT),
+        assignment,
+        operator_state: &at.resolved()?,
+        record_digest: RECORD,
+    }))
+}
+
+/// RCTX-008 criteria 3 and 5: a request's signature, made by the host key
+/// over `digest()`, is a `RecordSig` that a receiver counts as log-anchored
+/// evidence. `digest()` is `signer_digest` over the record digest, the
+/// operator, the host key and the head; a later `KeyState` that adds a
+/// host key moves the head the request names. The test is also the
+/// positive control of `RecordSig`'s `compile_fail` doctest.
+///
+/// Mutant (run, then restored): the assignment's `key_state_head` named in
+/// place of the operator's head.
+#[test]
+fn signed_record_sig_verifies_log_anchored() -> TestResult {
+    let id = operator()?;
+    let assignment = assigned(&id, CONTEXT)?;
+    let later = id.install_hosts(&[HOST_2])?;
+    let request = request(&assignment, &later)??;
+    assert_eq!(request.operator(), &later.identifier);
+    assert_eq!(request.host_key(), &point(HOST.0));
+    assert_eq!(request.host_wrap_key(), &point(HOST.1));
+    assert_eq!(request.key_state_head(), &later.head);
+    assert_eq!(
+        request.digest(),
+        signer_digest(&RECORD, &later.identifier, &point(HOST.0), &later.head)
+    );
+    let signature = sign_prehash_rfc6979(&key(HOST.0), &request.digest())?;
+    let sig = request.signed(signature)?;
+    let counted = ReceivedRecordSig::decode(&sig.encode())?
+        .verify_log_anchored(&RECORD, &later.resolved()?)?;
+    assert_eq!(counted.standing(), HostKeyStanding::Uncompromised);
+    assert_eq!(counted.sig().encode(), sig.encode());
+    Ok(())
+}
+
+/// A signature by a key other than the host key, and the high-S twin of the
+/// host key's own signature, build no `RecordSig`.
+///
+/// Mutant (run, then restored): the verification in `signed` deleted.
+#[test]
+fn record_sig_request_signed_refuses_other_key() -> TestResult {
+    let id = operator()?;
+    let assignment = assigned(&id, CONTEXT)?;
+    let other = request(&assignment, &id)??;
+    let by_active = sign_prehash_rfc6979(&key(ACTIVE), &other.digest())?;
+    assert_eq!(
+        other.signed(by_active),
+        Err(RecordSigError::Signature(P256Error::VerificationFailed))
+    );
+    let twin = request(&assignment, &id)??;
+    let low = sign_prehash_rfc6979(&key(HOST.0), &twin.digest())?;
+    assert_eq!(
+        twin.signed(high_s(&low)),
+        Err(RecordSigError::Signature(P256Error::HighS))
+    );
+    Ok(())
+}
+
+/// Another identity's key state, which lists the same host pair, builds no
+/// request for the operator.
+///
+/// Mutant (run, then restored): the identity comparison deleted.
+#[test]
+fn record_sig_request_rejects_other_operators_state() -> TestResult {
+    let assignment = assigned(&operator()?, CONTEXT)?;
+    let other = incept(0x31, 0x32, 0x33)?.install_hosts(&[HOST])?;
+    assert_eq!(
+        request(&assignment, &other)?,
+        Err(RecordSigRequestError::OperatorMismatch)
+    );
+    Ok(())
+}
+
+/// An assignment accepted for another context assigns no host key in this
+/// one.
+///
+/// Mutant (run, then restored): the context comparison deleted.
+#[test]
+fn record_sig_request_rejects_key_not_assigned() -> TestResult {
+    let id = operator()?;
+    let elsewhere = assigned(&id, [0x6d; 32])?;
+    assert_eq!(
+        request(&elsewhere, &id)?,
+        Err(RecordSigRequestError::KeyNotAssigned)
+    );
+    Ok(())
+}
+
+/// A `KeyState` that retires the host key leaves the assignment valid and
+/// the host key not `Current` at the head.
+///
+/// Mutant (run, then restored): the host key read at the assignment's
+/// `key_state_head` in place of the head.
+#[test]
+fn record_sig_request_stale_after_host_key_drop() -> TestResult {
+    let id = operator()?;
+    let assignment = assigned(&id, CONTEXT)?;
+    let retired = id.drop_host(HOST.0, KeyCondition::Retired)?;
+    assert_eq!(
+        request(&assignment, &retired)?,
+        Err(RecordSigRequestError::Stale(HostAssignmentError::Key(
+            AnchoredKeyError::HostKeyNotCurrent
+        )))
+    );
+    Ok(())
+}
+
+/// An `#active` rotation voids the assignment while the host key stays
+/// `Current`.
+///
+/// Mutant (run, then restored): the void test deleted.
+#[test]
+fn record_sig_request_stale_after_active_rotation() -> TestResult {
+    let id = operator()?;
+    let assignment = assigned(&id, CONTEXT)?;
+    let rotated = id.rotate(ROTATED)?;
+    assert_eq!(
+        request(&assignment, &rotated)?,
+        Err(RecordSigRequestError::Stale(HostAssignmentError::Void(
+            VoidCause::ActiveKeyDropped { at: 2 }
+        )))
+    );
     Ok(())
 }
