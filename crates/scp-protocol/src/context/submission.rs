@@ -481,12 +481,6 @@ impl CheckedSubmission {
             | CheckedKind::Subscriber { .. } => ReceiptSubject::Hash(self.submission_hash),
         }
     }
-
-    /// The submission, consuming the checked value.
-    #[must_use]
-    pub fn into_submission(self) -> Submission {
-        self.submission
-    }
 }
 
 /// A context leaf's Commit item whose checks passed, with its `side`.
