@@ -33,6 +33,7 @@
         "RCTX-015",
         "RCTX-016",
         "RCTX-017",
+        "RCTX-060",
         "RCTX-018",
         "RCTX-019",
         "RCTX-020",
@@ -766,17 +767,7 @@
         "crates/scp-runtime-lifecycle/src/handler.rs",
         "crates/scp-runtime-lifecycle/src/helpers.rs",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs",
-        "crates/scp-runtime/tests/test_vectors.rs",
-        "crates/scp-event-log/src/leaf.rs",
-        "crates/scp-event-log/src/lib.rs",
-        "crates/scp-event-log/src/test_helpers.rs",
-        "crates/scp-event-log/tests/test_vectors.rs",
-        "crates/scp-mls/src/group.rs",
-        "crates/scp-mls/src/keypackage_attestation.rs",
-        "crates/scp-runtime-core/src/context/host/",
-        "crates/scp-runtime-lifecycle/src/running/",
-        ".docs/specs/25-test-vectors.md",
-        "scripts/gen-test-vectors-p256.py"
+        "crates/scp-runtime/tests/test_vectors.rs"
       ],
       "description": "`05-contexts.md` §5.16.3 and §5.16.6 \"Founding region\": a `Found` start creates the MLS group under the derived group ID with the context leaf at index 0, attested under `\"#host\"`, and appends genesis, start record and founding Commit at positions 0, 1 and 2. The founding Commit Adds one leaf per genesis operator in ascending order and carries `MemberJoined` with the genesis roles; leaves 0 to F−1 carry `\"#ctx\"` author fields. The epoch-1 `0xFF02` extension takes the §5.16.6 value, and the join-time key is drawn and its hash committed. `09-security-model.md` §9.7.1 states the context-leaf attestation and spec 25 §25.37 the founding vectors, which this story generates from Rust. The founding step is internal to `context_start`, so no FFI, SDK or matrix item applies. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
@@ -785,9 +776,7 @@
         "The founding Commit Adds one leaf per genesis operator in ascending order and carries `MemberJoined` with the genesis roles.",
         "The epoch-1 extension equals the §5.16.6 value, and the join-time key is drawn and its hash committed.",
         "Rust generates the MLS messages, Welcome and GroupInfo for spec 25 Vectors 111 and 112, the founding item at position 2 replaces Vector 103's fixture, and a TTL-close notice vector comes from a real context-leaf Commit.",
-        "`pipeline_wiring.rs` asserts that the lifecycle domain's `found` step runs on a `Found` start.",
-        "A running context's event-log leaf is an `scp_event_log::leaf::Event` whose preimage is the `\"SCP-EVENT-V2:\"` preimage of `09-security-model.md` §9.5.2, ending with `signing_key_id` and `key_state_head`, and the signature covers every field but itself (`event_v2_signature_covers_every_field`).",
-        "A context-leaf leaf carries `\"#ctx\"`, 32 zero bytes and 64 zero bytes, and verifies by derivation, not signature (`context_leaf_leaf_verifies_by_derivation`)."
+        "`pipeline_wiring.rs` asserts that the lifecycle domain's `found` step runs on a `Found` start."
       ],
       "actionItems": [
         "Add the lifecycle domain's `found` step: group creation, context leaf, founding region and founding Commit.",
@@ -795,15 +784,12 @@
         "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
       ],
       "blockedBy": [
-        "RCTX-004",
-        "RCTX-006",
         "RCTX-010",
         "RCTX-012",
         "RCTX-014",
         "RCTX-016",
-        "SCP-335",
-        "SCP-338",
-        "SCP-382"
+        "RCTX-060",
+        "SCP-335"
       ],
       "sources": [
         {
@@ -2571,6 +2557,54 @@
         {
           "file": ".docs/specs/07-trust-validation-and-capabilities.md",
           "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-060",
+      "title": "The event-log leaf of spec 09 §9.5.2, its context-leaf form, and the received-leaf type",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-event-log/src/leaf.rs",
+        "crates/scp-event-log/src/lib.rs",
+        "crates/scp-event-log/src/tree.rs",
+        "crates/scp-event-log/tests/test_vectors.rs",
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py"
+      ],
+      "description": "`09-security-model.md` §9.5.2 \"Event\" and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"The leaf bound\" and step 1.6: `scp_event_log::leaf::Event` is the event-log leaf a running context appends, whose preimage is the `\"SCP-EVENT-V2:\"` preimage ending with `signing_key_id` and `key_state_head` (ADR-066 decisions 23 and 27), and whose wire form is the 9-element array. A leaf a context leaf authors carries `\"#ctx\"`, a zero `key_state_head` and a zero signature, and a party accepts it only by derivation or by inclusion under a committed log head. Received bytes decode to `leaf::ReceivedLeaf`, which becomes an `Event` only through a verification that consumes it; this story adds the derivation check, and SCP-335 adds `Event::member` and the member-leaf verification. Spec 25 §25.37 Vector 124 prints one context-leaf leaf. The leaf type is internal to the event log, so no FFI, SDK or matrix item applies. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "A running context's event-log leaf is an `scp_event_log::leaf::Event` whose preimage is the `\"SCP-EVENT-V2:\"` preimage of `09-security-model.md` §9.5.2, ending with `signing_key_id` and `key_state_head`, and the signature covers every field but itself (`event_v2_signature_covers_every_field`, `event_preimage_matches_spec_layout`); `encode` returns the leaf's bytes and `leaf_hash` returns SHA-256(0x00 ‖ those bytes), and neither returns a `Result` (`leaf_hash_prefixes_zero_byte`).",
+        "A context-leaf leaf carries `SigningKeyId::Ctx` (`\"#ctx\"`), 32 zero bytes and 64 zero bytes, and verifies by derivation, not signature (`context_leaf_leaf_verifies_by_derivation`).",
+        "`leaf::Event::decode` returns a `leaf::ReceivedLeaf`, which is not an `Event`, and a decoded leaf becomes an `Event` only through a verification that consumes it, `ReceivedLeaf::verify_context_leaf` in this story (`received_leaf_becomes_event_only_through_verification`, and the `compile_fail` doctest on `leaf::Event` that passes a decoded leaf where an `Event` is required).",
+        "Spec 25 Vector 124 prints the preimage, canonical hash, bytes and leaf hash that `leaf::Event::context_leaf` produces from the inputs it prints (`context_leaf_vector_matches_spec`)."
+      ],
+      "actionItems": [
+        "Add `leaf::Event`, `leaf::ReceivedLeaf`, `Event::context_leaf` and `ReceivedLeaf::verify_context_leaf`.",
+        "Print Vector 124 from the generator and check it from Rust.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.5.2 Signed Structure Definitions"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
+        },
+        {
+          "file": ".docs/adrs/phase-6.md",
+          "section": "## ADR-066: Governance Leaves Ride the MLS Commit"
+        },
+        {
+          "file": ".docs/specs/25-test-vectors.md",
+          "section": "## 25.37 Commits a Context Leaf Authors (`05-contexts.md` §5.12.3.5, §5.13.3, §5.16.4 to §5.16.7; `07-trust-validation-and-capabilities.md` §7.3.1.1; `09-security-model.md` §9.5.2, §9.9.3)"
         }
       ],
       "details": {}
