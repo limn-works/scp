@@ -50,6 +50,26 @@
             0xDE, 0x73, 0x7D, 0x56, 0xD3, 0x8B, 0xCF, 0x42, 0x79, 0xDC, 0xE5, 0x61, 0x7E, 0x31, 0x92, 0xA8
         ]
 
+        /// Generates an HPKE P-256 key through `bridge`, agrees it with its
+        /// own public key twice and with another key's once, checks the
+        /// self-agreement is 32 bytes, repeatable, and not the other
+        /// agreement, and destroys both keys.
+        static func expectSelfAgreement(_ bridge: TestingCallbackCustody) async throws {
+            let keyId = try await bridge.generateKeypair(keyType: .hpkeP256)
+            let own = try await bridge.publicKey(keyId: keyId)
+            #expect(own.count == 65)
+            let first = try await bridge.dhAgree(keyId: keyId, peerPublic: own)
+            let second = try await bridge.dhAgree(keyId: keyId, peerPublic: own)
+            #expect(first.count == 32)
+            #expect(first == second, "a self-agreement is deterministic")
+            let other = try await bridge.generateKeypair(keyType: .hpkeP256)
+            let otherPublic = try await bridge.publicKey(keyId: other)
+            let withOther = try await bridge.dhAgree(keyId: keyId, peerPublic: otherPublic)
+            #expect(first != withOther, "a self-agreement is the agreement with the key's own point")
+            try await bridge.destroyKey(keyId: keyId)
+            try await bridge.destroyKey(keyId: other)
+        }
+
         static func isLowS(_ signature: Data) -> Bool {
             let sValue = [UInt8](signature.suffix(32))
             return sValue.lexicographicallyPrecedes(halfOrder) || sValue == halfOrder
@@ -244,6 +264,17 @@
             #expect(shared.count == 32)
             #expect(shared == expected)
             try await bridge.destroyKey(keyId: keyId)
+        }
+
+        /// An HPKE P-256 key agrees through the bridge with its own public
+        /// key: the self-agreement that wraps a running context's storage key
+        /// (spec 05 §5.16.2 item 8). The result is 32 bytes, the same on a
+        /// second call, and not the key's agreement with another point.
+        @Test("an HPKE P-256 key agrees through the bridge with its own public key")
+        func hpkeKeyAgreesWithItsOwnPublicKey() async throws {
+            let store = SoftwareP256KeyStore()
+            let bridge = TestingCallbackCustody(provider: keyIds.p256Adapter(store))
+            try await P256Fixture.expectSelfAgreement(bridge)
         }
 
         /// A peer point off the curve is refused by the adapter itself before
@@ -541,6 +572,23 @@
                 #expect(!KeyIdRecorder.companionExists(keyId), "no companion may remain for \(keyId)")
                 #expect(!KeyIdRecorder.keyItemExists(keyId), "no key item may remain for \(keyId)")
             }
+        }
+
+        /// The self-agreement of `hpkeKeyAgreesWithItsOwnPublicKey` through
+        /// the production Keychain store, on each backing. An unsigned
+        /// `swift test` binary reaches neither the Secure Enclave nor the
+        /// data-protection keychain, so the test runs only where the enclave
+        /// probe mints a key.
+        @Test(
+            "an HPKE P-256 key in the production store agrees with its own public key",
+            .enabled(if: secureEnclaveAvailable),
+            arguments: [P256Backing.secureEnclave, .software]
+        )
+        func productionHpkeKeyAgreesWithItsOwnPublicKey(backing: P256Backing) async throws {
+            let custody = keyIds.custody(enclaveAvailable: backing == .secureEnclave) { backing in
+                KeychainP256KeyStore(backing: backing, accessGroup: nil)
+            }
+            try await P256Fixture.expectSelfAgreement(TestingCallbackCustody(provider: custody))
         }
 
         /// ADR-025 criterion 7's round trip on a host that has an enclave and

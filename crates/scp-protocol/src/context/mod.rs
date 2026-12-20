@@ -26,6 +26,7 @@ pub mod pseudonym;
 pub mod refusal_reason;
 pub mod roles;
 pub mod state_machine;
+pub mod state_wrap;
 pub mod submission;
 pub mod templates;
 // Running-context codecs (05-contexts.md §5.16.7).

@@ -13,6 +13,11 @@
 //! any `KeyCustody` (test fakes included) reaches the supervisor through that
 //! adapter. A bridge hands the supervisor a [`WrappingCustodySource`] that
 //! finds an identity's custody by DID.
+//!
+//! [`KeyAgreementCustody`] is the narrower slice a running context's storage
+//! key wrap needs: a key's public point and its DH agreement, and no way to
+//! generate or destroy a key. It is a supertrait of [`WrappingCustody`], so a
+//! `&dyn WrappingCustody` coerces to `&dyn KeyAgreementCustody`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -33,20 +38,16 @@ use crate::context::actor::signer::custody_timed_out;
 pub type WrappingCustodyFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 mod sealed {
-    /// Seals [`super::WrappingCustody`]: only this module implements it.
+    /// Seals [`super::KeyAgreementCustody`] and its subtrait
+    /// [`super::WrappingCustody`]: only this module implements them.
     pub trait Sealed {}
 }
 
-/// The object-safe slice of `KeyCustody` the identity wrapping key uses.
+/// The object-safe slice of `KeyCustody` that agrees with a key it holds:
+/// the key's public point and its P-256 ECDH.
 ///
-/// Sealed: [`ErasedCustody`] is the only implementation, so every wrapping
-/// key the supervisor holds goes through that adapter over some `KeyCustody`.
-/// The seal says nothing about which `KeyCustody`: the adapter's field is
-/// public and accepts any implementation, test custodies included.
-pub trait WrappingCustody: sealed::Sealed + Send + Sync {
-    /// Generates a [`KeyType::HpkeP256`] key in the operational role.
-    fn generate_hpke_p256(&self) -> WrappingCustodyFuture<'_, Result<KeyHandle, PlatformError>>;
-
+/// Sealed: [`ErasedCustody`] is the only implementation.
+pub trait KeyAgreementCustody: sealed::Sealed + Send + Sync {
     /// The public key of `handle`.
     fn public_key<'a>(
         &'a self,
@@ -59,6 +60,17 @@ pub trait WrappingCustody: sealed::Sealed + Send + Sync {
         handle: &'a KeyHandle,
         enc: &'a ValidatedEnc,
     ) -> WrappingCustodyFuture<'a, Result<Zeroizing<[u8; 32]>, PlatformError>>;
+}
+
+/// The object-safe slice of `KeyCustody` the identity wrapping key uses.
+///
+/// Sealed: [`ErasedCustody`] is the only implementation, so every wrapping
+/// key the supervisor holds goes through that adapter over some `KeyCustody`.
+/// The seal says nothing about which `KeyCustody`: the adapter's field is
+/// public and accepts any implementation, test custodies included.
+pub trait WrappingCustody: KeyAgreementCustody {
+    /// Generates a [`KeyType::HpkeP256`] key in the operational role.
+    fn generate_hpke_p256(&self) -> WrappingCustodyFuture<'_, Result<KeyHandle, PlatformError>>;
 
     /// Destroys `handle`'s key.
     fn destroy_key<'a>(
@@ -72,11 +84,7 @@ pub struct ErasedCustody<C: KeyCustody + 'static>(pub Arc<C>);
 
 impl<C: KeyCustody + 'static> sealed::Sealed for ErasedCustody<C> {}
 
-impl<C: KeyCustody + 'static> WrappingCustody for ErasedCustody<C> {
-    fn generate_hpke_p256(&self) -> WrappingCustodyFuture<'_, Result<KeyHandle, PlatformError>> {
-        Box::pin(self.0.generate_keypair(KeyType::HpkeP256))
-    }
-
+impl<C: KeyCustody + 'static> KeyAgreementCustody for ErasedCustody<C> {
     fn public_key<'a>(
         &'a self,
         handle: &'a KeyHandle,
@@ -93,6 +101,12 @@ impl<C: KeyCustody + 'static> WrappingCustody for ErasedCustody<C> {
             let shared = self.0.dh_agree(handle, enc.as_bytes()).await?;
             Ok(Zeroizing::new(*shared.as_bytes()))
         })
+    }
+}
+
+impl<C: KeyCustody + 'static> WrappingCustody for ErasedCustody<C> {
+    fn generate_hpke_p256(&self) -> WrappingCustodyFuture<'_, Result<KeyHandle, PlatformError>> {
+        Box::pin(self.0.generate_keypair(KeyType::HpkeP256))
     }
 
     fn destroy_key<'a>(

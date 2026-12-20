@@ -4,7 +4,7 @@
 //! callback flows in `scp_ffi_common::callback_custody`, driven by the
 //! software `FakeHost` and backed by a custody record store. Each bridge's
 //! `CallbackKeyCustody` is these flows with one closure per host callback, so
-//! the 24 tests cover the rules every bridge shares, the key-event key's
+//! the 25 tests cover the rules every bridge shares, the key-event key's
 //! (SCP-345) included. The `create_unwind` tests check, over the same flows,
 //! that a create whose identity entry fails to persist destroys the keys it
 //! minted (spec §17.3).

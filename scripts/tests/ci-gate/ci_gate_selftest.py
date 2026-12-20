@@ -9528,6 +9528,7 @@ def push_writer_gaps(doc: dict, warm: dict | None = None) -> list[str]:
 TRANSPORT_FEATURES = "quic,http3,udp,coap,nostr,webrtc"
 APPLE_FEATURES = "apple,sync,sqlite,filesystem,file,encrypting,testing"
 DOC_FEATURES = (
+    "scp-runtime-core/context-store,"
     "scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,"
     "scp-runtime/testing,scp-runtime/saga-witness-test-mint,"
     "scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,"
@@ -9572,8 +9573,8 @@ RUST_TEST_SHARDS = (
         "scp-runtime/saga-witness-test-mint,scp-core/outlet-capability-test-grant,"
         "serde_json/raw_value,serde_json/unbounded_depth,tracing/log,"
         "scp-runtime/outlet-capability-test-grant,scp-dht/production-dht,"
-        "scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,tokio-util/codec,"
-        "tokio-util/io"
+        "scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,"
+        "scp-runtime-core/context-store,tokio-util/codec,tokio-util/io"
     ),
     (
         f"{NEXTEST} -p scp-testing -p scp-platform --features openmls_basic_credential/test-utils,"
@@ -9658,6 +9659,10 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
                 "-- -D warnings"
             ),
             "cargo clippy -p scp-testing --features sync,combined --all-targets -- -D warnings",
+            (
+                "cargo clippy -p scp-runtime-core --features context-store,testing --all-targets "
+                "-- -D warnings"
+            ),
             (
                 "cargo clippy -p scp-transport --features "
                 "sqlite-blob,redb-blob,postgres-blob,s3-blob,startup --all-targets -- -D warnings"

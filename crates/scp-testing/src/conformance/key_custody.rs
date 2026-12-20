@@ -57,10 +57,15 @@
 //!     digest
 //! 24. `destroyed_key_event_handle_refuses_sign_change` — after a destroy,
 //!     `sign_change` and `sign_probe` are `MemberNotFound`
+//! 25. `dh_agree_accepts_own_public_key` — an HPKE P-256 key agrees with its
+//!     own public key, returning the same 32 bytes on every call and bytes
+//!     other than its agreement with another key: the self-agreement that
+//!     wraps a running context's storage key (`05-contexts.md` §5.16.2
+//!     item 8)
 //!
 //! See ADR-006 in `.docs/adrs/phase-1.md` for the platform adapter design.
 
-/// Generates 24 conformance tests for a `KeyCustody` implementation.
+/// Generates 25 conformance tests for a `KeyCustody` implementation.
 ///
 /// # Arguments
 ///
@@ -522,6 +527,49 @@ macro_rules! key_custody_conformance {
                     shared.as_bytes(),
                     &expected,
                     "dh_agree must equal ecdh_p256 computed from the peer side"
+                );
+            }
+
+            #[tokio::test]
+            async fn dh_agree_accepts_own_public_key() {
+                let custody = $factory;
+                let handle = custody
+                    .generate_keypair(KeyType::HpkeP256)
+                    .await
+                    .expect("generate_keypair(HpkeP256) should succeed");
+                let own = custody
+                    .public_key(&handle)
+                    .await
+                    .expect("public_key should succeed");
+                let first = custody
+                    .dh_agree(&handle, own.as_bytes())
+                    .await
+                    .expect("dh_agree with the key's own public key must succeed");
+                let second = custody
+                    .dh_agree(&handle, own.as_bytes())
+                    .await
+                    .expect("a repeated self-agreement must succeed");
+                assert_eq!(
+                    first.as_bytes(),
+                    second.as_bytes(),
+                    "a self-agreement is deterministic"
+                );
+                let other = custody
+                    .generate_keypair(KeyType::HpkeP256)
+                    .await
+                    .expect("generate_keypair(HpkeP256) should succeed");
+                let other_public = custody
+                    .public_key(&other)
+                    .await
+                    .expect("public_key should succeed");
+                let with_other = custody
+                    .dh_agree(&handle, other_public.as_bytes())
+                    .await
+                    .expect("dh_agree with another key should succeed");
+                assert_ne!(
+                    first.as_bytes(),
+                    with_other.as_bytes(),
+                    "a self-agreement is the agreement with the key's own point"
                 );
             }
 

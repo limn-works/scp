@@ -1,6 +1,6 @@
 //! File-backed key-custody conformance tests.
 //!
-//! Expands `key_custody_conformance!()` — 24 tests for
+//! Expands `key_custody_conformance!()` — 25 tests for
 //! `scp_platform::KeyCustody` — against `FileKeyCustody`. ADR-006
 //! (`.docs/adrs/phase-1.md`, platform abstraction) requires every adapter, not
 //! only its in-memory reference, to satisfy one contract; spec §16.15.1 of
@@ -19,7 +19,7 @@ use scp_platform::file::FileKeyCustody;
 
 /// Builds a custody instance over a temporary key file.
 ///
-/// Each call gets its own directory, so all four generated tests share no key
+/// Each call gets its own directory, so the generated tests share no key
 /// material. `Box::leak` keeps that directory alive for this process, matching
 /// `crates/scp-platform/tests/conformance_sqlite.rs`, because
 /// `key_custody_conformance!` binds its factory expression inside each test

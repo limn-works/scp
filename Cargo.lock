@@ -915,6 +915,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdd35008169921d80bc60d3d0ab416eecb028c4cd653352907921d95084790be"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -1551,6 +1552,7 @@ dependencies = [
  "const-oid 0.10.2",
  "crypto-common 0.2.1",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -3977,6 +3979,7 @@ dependencies = [
  "cpufeatures 0.2.17",
  "opaque-debug",
  "universal-hash 0.5.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -5577,6 +5580,8 @@ dependencies = [
 name = "scp-runtime-core"
 version = "0.1.0-beta.2"
 dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
  "arc-swap",
  "async-trait",
  "bs58",
@@ -5584,9 +5589,11 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "hex",
+ "hmac 0.13.0",
  "openmls",
  "openmls_basic_credential",
  "openmls_traits",
+ "polyval 0.6.2",
  "proptest",
  "rand 0.8.8",
  "rmp-serde",
@@ -5600,12 +5607,15 @@ dependencies = [
  "scp-protocol",
  "scp-relay-client",
  "scp-runtime-types",
+ "scp-sqlite-pools",
  "serde",
  "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
+ "sha2 0.11.0",
  "static_assertions",
  "subtle",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

@@ -1,4 +1,4 @@
-//! RFC 9180 HPKE — Base-mode single-shot, hand-implemented.
+//! RFC 9180 HPKE — Base-mode and Auth-mode single-shot, hand-implemented.
 //!
 //! This is the single, authoritative HPKE core for all SCP key-distribution
 //! paths (sender keys §9.16.2, access keys §9.17.1, broadcast keys §5.14.2,
@@ -12,11 +12,14 @@
 //! It is the only suite: every caller, the invitation seal and the PSK
 //! recovery wrap included, seals to a P-256 key.
 //!
-//! Only the **single-shot Base mode** is implemented: each seal generates a
-//! fresh ephemeral keypair, the HPKE context performs exactly one `Seal`
-//! (sequence number 0), so the AEAD nonce is always `base_nonce` (no sequence
-//! counter, no `ComputeNonce` increment is ever exercised). This matches the
-//! protocol: every key-distribution operation creates a fresh HPKE context.
+//! Only **single-shot** Base mode and Auth mode are implemented: each seal
+//! generates a fresh ephemeral keypair, the HPKE context performs exactly one
+//! `Seal` (sequence number 0), so the AEAD nonce is always `base_nonce` (no
+//! sequence counter, no `ComputeNonce` increment is ever exercised). This
+//! matches the protocol: every key-distribution operation creates a fresh HPKE
+//! context. Auth mode (RFC 9180 §5.1.3) serves the running context's storage
+//! key wrap (`05-contexts.md` §5.16.2 item 8), whose sender key is held in
+//! custody, so [`p256::auth`] takes both DH outputs from its caller.
 //!
 //! # Why hand-implemented
 //!
@@ -199,10 +202,12 @@ fn labeled_expand(
 /// `shared_secret = LabeledExpand(eae_prk, "shared_secret", kem_context, Nsecret)`.
 ///
 /// `kem_suite_id` is the suite's **KEM** suite id. `Nsecret` is 32 bytes for
-/// DHKEM(P-256, HKDF-SHA256), and `dh` is the 32-byte P-256 x-coordinate.
+/// DHKEM(P-256, HKDF-SHA256). `dh` is one 32-byte P-256 x-coordinate in Base
+/// mode and the 64-byte `DH(skE, pkR) || DH(skS, pkR)` in Auth mode (RFC 9180
+/// §4.1 `AuthEncap`).
 fn dhkem_extract_and_expand(
     kem_suite_id: [u8; 5],
-    dh: &[u8; 32],
+    dh: &[u8],
     kem_context: &[u8],
 ) -> Result<Zeroizing<[u8; HPKE_NSECRET]>, HpkeError> {
     let eae_prk = labeled_extract(b"", &kem_suite_id, b"eae_prk", dh);
@@ -218,8 +223,29 @@ fn dhkem_extract_and_expand(
 }
 
 // ---------------------------------------------------------------------------
-// KeySchedule (RFC 9180 §5.1, mode_base)
+// KeySchedule (RFC 9180 §5.1, mode_base and mode_auth)
 // ---------------------------------------------------------------------------
+
+/// The HPKE modes this module implements (RFC 9180 §5, Table 1). The mode
+/// byte opens `key_schedule_context`, so a Base-mode ciphertext never opens
+/// in Auth mode, or the reverse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HpkeMode {
+    /// `mode_base`, `0x00`.
+    Base,
+    /// `mode_auth`, `0x02`.
+    Auth,
+}
+
+impl HpkeMode {
+    /// The RFC 9180 Table 1 mode byte.
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Base => 0x00,
+            Self::Auth => 0x02,
+        }
+    }
+}
 
 /// AEAD material derived from `KeySchedule_base`.
 struct KeyScheduleOutput {
@@ -227,43 +253,45 @@ struct KeyScheduleOutput {
     base_nonce: Zeroizing<[u8; HPKE_AEAD_NONCE_LEN]>,
 }
 
-/// `key_schedule_context = mode_base || psk_id_hash || info_hash`
+/// `key_schedule_context = mode || psk_id_hash || info_hash`
 /// (RFC 9180 §5.1, `psk_id = ""`). `hpke_suite_id` is the suite's **HPKE**
 /// suite id.
-fn key_schedule_context_base(hpke_suite_id: &[u8; 10], info: &[u8]) -> Vec<u8> {
+fn key_schedule_context(mode: HpkeMode, hpke_suite_id: &[u8; 10], info: &[u8]) -> Vec<u8> {
     // psk_id_hash = LabeledExtract("", "psk_id_hash", default_psk_id="")
     let psk_id_hash = labeled_extract(b"", hpke_suite_id, b"psk_id_hash", b"");
     // info_hash = LabeledExtract("", "info_hash", info)
     let info_hash = labeled_extract(b"", hpke_suite_id, b"info_hash", info);
 
     let mut ks_context = Vec::with_capacity(1 + psk_id_hash.len() + info_hash.len());
-    ks_context.push(0x00); // mode_base
+    ks_context.push(mode.byte());
     ks_context.extend_from_slice(psk_id_hash.as_ref());
     ks_context.extend_from_slice(info_hash.as_ref());
     ks_context
 }
 
 /// `secret = LabeledExtract(shared_secret, "secret", default_psk="")`
-/// (RFC 9180 §5.1).
-fn key_schedule_secret_base(
+/// (RFC 9180 §5.1). The PSK is empty in both Base and Auth mode, so the
+/// secret does not depend on the mode.
+fn key_schedule_secret(
     hpke_suite_id: &[u8; 10],
     shared_secret: &[u8; HPKE_NSECRET],
 ) -> Zeroizing<[u8; 32]> {
     labeled_extract(shared_secret, hpke_suite_id, b"secret", b"")
 }
 
-/// RFC 9180 §5.1 `KeySchedule(mode_base, shared_secret, info, psk="", psk_id="")`.
+/// RFC 9180 §5.1 `KeySchedule(mode, shared_secret, info, psk="", psk_id="")`.
 ///
-/// Derives the AEAD `key` and `base_nonce`. The `mode` byte is `0x00`
-/// (`mode_base`). `hpke_suite_id` is the suite's **HPKE** suite id. The
-/// exporter secret is not derived (SCP never uses HPKE export).
-fn key_schedule_base(
+/// Derives the AEAD `key` and `base_nonce`. `hpke_suite_id` is the suite's
+/// **HPKE** suite id. The exporter secret is not derived (SCP never uses HPKE
+/// export).
+fn key_schedule(
+    mode: HpkeMode,
     hpke_suite_id: &[u8; 10],
     shared_secret: &[u8; HPKE_NSECRET],
     info: &[u8],
 ) -> Result<KeyScheduleOutput, HpkeError> {
-    let ks_context = key_schedule_context_base(hpke_suite_id, info);
-    let secret = key_schedule_secret_base(hpke_suite_id, shared_secret);
+    let ks_context = key_schedule_context(mode, hpke_suite_id, info);
+    let secret = key_schedule_secret(hpke_suite_id, shared_secret);
 
     // key = LabeledExpand(secret, "key", key_schedule_context, Nk)
     let mut key = Zeroizing::new([0u8; HPKE_AEAD_KEY_LEN]);
