@@ -556,3 +556,89 @@ proptest! {
         prop_assert_eq!(SubscriberEnvelope::decode(&bytes), Ok(envelope));
     }
 }
+
+/// An unsigned subscriber submission over `side` from `incept(0x01, 0x02,
+/// 0x03)`'s subscriber at its head, in [`GENESIS`].
+fn unsigned(side: &[u8]) -> TestResult<(UnsignedSubscriberEnvelope, crate::test_kel::Identity)> {
+    let identity = incept(0x01, 0x02, 0x03)?;
+    let unsigned = UnsignedSubscriberEnvelope::new(SubscriberEnvelopeFields {
+        genesis: &HeldGenesis::for_testing(GENESIS),
+        sender: identity.identifier,
+        sender_seq: 5,
+        head_position: 3,
+        head_entry_digest: [0x44; 32],
+        side: side.to_vec(),
+        key_state_head: identity.head,
+        payload: b"payload".to_vec(),
+    })?;
+    Ok((unsigned, identity))
+}
+
+/// RCTX-007 criterion 11: the subscriber's `#active` key signs `digest()`,
+/// and `signed` returns a kind-0x02 submission with `leaf_index` 0 that a
+/// receiver decodes and accepts with the subscriber role. The expected
+/// envelope is written out from its fields, and its digest is the one the
+/// receiver's check reads.
+///
+/// Mutants (each run, then restored): `leaf_index` 1; `digest()` over
+/// another `genesis_hash`.
+#[test]
+fn subscriber_submission_signed_passes_check() -> TestResult {
+    let (unsigned, identity) = unsigned(b"side")?;
+    let state = identity.resolved()?;
+    let signature = sign_prehash_rfc6979(&key(0x02), &unsigned.digest())?;
+    let submission = unsigned.signed(signature, &state, FirstSeen::Unrecorded)?;
+    let envelope = SubscriberEnvelope {
+        ad: ad(b"side", 5)?,
+        key_state_head: identity.head,
+        signature,
+        payload: b"payload".to_vec(),
+    };
+    assert_eq!(
+        submission,
+        Submission {
+            kind: SubmissionKind::ApplicationMessage,
+            genesis_hash: GENESIS,
+            sender: identity.identifier,
+            leaf_index: 0,
+            sender_seq: 5,
+            side: b"side".to_vec(),
+            mls: envelope_wire(&envelope),
+        }
+    );
+    let received = Submission::decode(&submission.encode()?)?;
+    let checked = subscriber(received, &state)?;
+    let CheckedKind::Subscriber { envelope: checked } = checked.kind() else {
+        return Err(format!("checked as {:?}", checked.kind()).into());
+    };
+    assert_eq!(checked, &envelope);
+    Ok(())
+}
+
+/// A signature by a key other than the subscriber's `#active` key, and the
+/// subscriber's own signature over another context's digest, build no
+/// submission.
+///
+/// Mutant (run, then restored): the subscriber check in `signed` deleted.
+#[test]
+fn subscriber_submission_signed_refuses_other_key() -> TestResult {
+    let (unsigned_root, identity) = unsigned(b"side")?;
+    let state = identity.resolved()?;
+    let by_root = sign_prehash_rfc6979(&key(0x01), &unsigned_root.digest())?;
+    assert_eq!(
+        unsigned_root.signed(by_root, &state, FirstSeen::Unrecorded),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::Signature(P256Error::VerificationFailed)
+        ))
+    );
+    let (unsigned_other, _) = unsigned(b"side")?;
+    let other_context = envelope(b"side")?.digest(&[0x6f; 32], &identity.identifier);
+    let wrong_digest = sign_prehash_rfc6979(&key(0x02), &other_context)?;
+    assert_eq!(
+        unsigned_other.signed(wrong_digest, &state, FirstSeen::Unrecorded),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::Signature(P256Error::VerificationFailed)
+        ))
+    );
+    Ok(())
+}
