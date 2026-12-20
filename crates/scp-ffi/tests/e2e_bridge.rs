@@ -168,10 +168,11 @@ fn create_test_context(bi: &PyBridgeInstance, creator_did: &str) -> String {
     context_id
 }
 
-/// Sets the four registration inputs §5.4.1 makes the caller choose: an
-/// implementation hash, no read area, no declared capability and an empty
-/// message catalog.
+/// Sets the five registration inputs §5.4.1 makes the caller choose: the
+/// Action kind, an implementation hash, no read area, no declared capability
+/// and an empty message catalog.
 fn set_required_outlet_fields(py: Python<'_>, reg: &Bound<'_, PyDict>) {
+    reg.set_item("kind", "Action").unwrap();
     reg.set_item("implementation_hash", "ab".repeat(32))
         .unwrap();
     reg.set_item("reads_context", PyList::empty(py)).unwrap();
@@ -786,10 +787,13 @@ fn outlet_register_rejects_invalid_context() {
         schema.set_item("input_schema", PyDict::new(py)).unwrap();
         schema.set_item("output_schema", PyDict::new(py)).unwrap();
         reg.set_item("schema", schema).unwrap();
+        set_required_outlet_fields(py, &reg);
 
         let scp = _scp_core::scp::PyScp::new_in_memory_for_test();
         let result = scp.outlet_register(py, "nonexistent-ctx", &reg.as_borrowed());
-        assert!(result.is_err());
+        let message = result.unwrap_err().to_string();
+        // Every term is valid, so the refusal is the context layer's.
+        assert!(message.contains("SCP-CTX-"), "{message}");
     });
 }
 
@@ -810,9 +814,11 @@ fn outlet_register_rejects_empty_name() {
         schema.set_item("input_schema", PyDict::new(py)).unwrap();
         schema.set_item("output_schema", PyDict::new(py)).unwrap();
         reg.set_item("schema", schema).unwrap();
+        set_required_outlet_fields(py, &reg);
 
         let result = scp.outlet_register(py, &ctx_id, &reg.as_borrowed());
-        assert!(result.is_err());
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("name"), "{message}");
     });
 }
 

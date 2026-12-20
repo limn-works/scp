@@ -9939,7 +9939,7 @@ mod tests {
             .await
             .expect_err("a malformed definition must be refused");
         assert!(
-            malformed.to_string().contains("input_schema_json")
+            malformed.to_string().contains("invalid input_schema")
                 && !malformed
                     .to_string()
                     .contains(scp_ffi_common::CONTEXT_NOT_ACTIVE_WITHHELD),

@@ -51,8 +51,6 @@ class ConformanceStubBindings : NativeBindings {
     var contextSubscribeResult: Long = 100L
     var lastMessageCallback: MessageCallback? = null
 
-    var outletRegisterResult: String = "outlet-001"
-    var outletRegisterError: BridgeException? = null
     var outletInvokeResult: String = """{"output":"ok"}"""
     var outletInvokeError: BridgeException? = null
     var outletVerifyResult: String = """{"outlet_id":"stub","passed":true,"failures":[]}"""
@@ -318,14 +316,6 @@ class ConformanceStubBindings : NativeBindings {
             """"etag":"stub-etag","deploy_id":"stub-deploy"}],""" +
             """"deploy_id":"stub-deploy"}"""
 
-    override fun outletRegister(
-        contextHandle: Long,
-        definitionJson: String,
-    ): String {
-        outletRegisterError?.let { throw it }
-        return outletRegisterResult
-    }
-
     @Suppress("LongParameterList")
     override fun outletInvoke(
         contextHandle: Long,
@@ -556,8 +546,6 @@ class ConformanceStubBindings : NativeBindings {
         contextSendPayload = null
         contextSubscribeResult = 100L
         lastMessageCallback = null
-        outletRegisterResult = "outlet-001"
-        outletRegisterError = null
         outletInvokeResult = """{"output":"ok"}"""
         outletInvokeError = null
         outletVerifyResult = """{"outlet_id":"stub","passed":true,"failures":[]}"""

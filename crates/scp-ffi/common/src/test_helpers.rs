@@ -283,3 +283,123 @@ pub fn custody_failure(kind: scp_crypto::CustodyFailureKind) -> scp_crypto::Cust
         detail: "custody detail".to_owned(),
     }
 }
+
+/// One case of the catalog and schema hash fixture of spec 25 §25.24.5, as
+/// the fixture writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutletHashFixtureCase {
+    /// The case's name.
+    pub name: String,
+    /// The term the case pins, with the JSON text a bridge receives.
+    pub term: OutletHashFixtureTerm,
+    /// The hex SHA-256 of the term's `MessagePack` form.
+    pub hash: String,
+}
+
+/// The term an [`OutletHashFixtureCase`] pins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutletHashFixtureTerm {
+    /// A message catalog as `(key, template)` pairs, in the fixture's order.
+    Catalog(Vec<(String, String)>),
+    /// A schema as the three JSON texts a bridge receives.
+    Schema {
+        /// The input schema's text.
+        input_schema: String,
+        /// The output schema's text.
+        output_schema: String,
+        /// The aggregate schema's text, absent for none.
+        aggregate_schema: Option<String>,
+    },
+}
+
+/// The input schema a catalog case registers with: an object naming the two
+/// fields the §9.2.1 specificity floor requires.
+pub const OUTLET_HASH_FIXTURE_INPUT_SCHEMA: &str =
+    r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}"#;
+
+/// The output schema a catalog case registers with.
+pub const OUTLET_HASH_FIXTURE_OUTPUT_SCHEMA: &str = r#"{"type":"object"}"#;
+
+/// The repository root, three levels above this crate.
+fn workspace_root() -> Result<std::path::PathBuf, String> {
+    Ok(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .ok_or("scp-ffi-common sits at crates/scp-ffi/common")?
+        .to_path_buf())
+}
+
+/// The 13 cases of `tests/conformance/vectors/outlet_catalog_hash.json`:
+/// three catalogs, the non-trivial schema and nine number cases.
+///
+/// # Errors
+///
+/// Names what is wrong when the fixture is missing, holds another number of
+/// cases, or a case does not have the shape spec 25 §25.24.5 states.
+pub fn outlet_hash_fixture_cases() -> Result<Vec<OutletHashFixtureCase>, String> {
+    let text = std::fs::read_to_string(
+        workspace_root()?.join("tests/conformance/vectors/outlet_catalog_hash.json"),
+    )
+    .map_err(|e| format!("read the catalog and schema hash fixture: {e}"))?;
+    let fixture: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("fixture JSON: {e}"))?;
+    let text_of = |value: &serde_json::Value, field: &str| -> Result<String, String> {
+        value[field]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{field} is not a string in {value}"))
+    };
+    let cases = fixture["cases"]
+        .as_array()
+        .ok_or("the fixture has no cases array")?
+        .iter()
+        .map(|case| {
+            let term = match case["term"].as_str() {
+                Some("catalog") => {
+                    let entries: Vec<serde_json::Value> =
+                        serde_json::from_str(&text_of(case, "catalog")?)
+                            .map_err(|e| format!("catalog JSON: {e}"))?;
+                    OutletHashFixtureTerm::Catalog(
+                        entries
+                            .iter()
+                            .map(|entry| Ok((text_of(entry, "key")?, text_of(entry, "template")?)))
+                            .collect::<Result<_, String>>()?,
+                    )
+                }
+                Some("schema") => OutletHashFixtureTerm::Schema {
+                    input_schema: text_of(case, "input_schema")?,
+                    output_schema: text_of(case, "output_schema")?,
+                    aggregate_schema: case["aggregate_schema"].as_str().map(str::to_owned),
+                },
+                other => return Err(format!("unknown fixture term {other:?}")),
+            };
+            Ok(OutletHashFixtureCase {
+                name: text_of(case, "name")?,
+                term,
+                hash: text_of(case, "hash")?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if cases.len() == 13 {
+        Ok(cases)
+    } else {
+        Err(format!(
+            "{} cases; the fixture holds three catalogs, the non-trivial schema and nine number cases",
+            cases.len()
+        ))
+    }
+}
+
+/// The hex SHA-256 of the term `case` pins, read from the terms a bridge
+/// stored.
+#[must_use]
+pub fn outlet_hash_fixture_stored_hash(
+    case: &OutletHashFixtureCase,
+    stored: &scp_core::context::outlets::OutletRegistrationTerms,
+) -> String {
+    use scp_core::context::outlets::{catalog_hash, schema_hash};
+    hex::encode(match case.term {
+        OutletHashFixtureTerm::Catalog(_) => catalog_hash(&stored.message_catalog),
+        OutletHashFixtureTerm::Schema { .. } => schema_hash(&stored.schema),
+    })
+}

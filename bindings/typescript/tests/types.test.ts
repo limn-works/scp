@@ -132,7 +132,7 @@ describe("type definitions", () => {
     const def: OutletDefinition = {
       name: "calculator",
       description: "Simple calculator",
-      kind: "action",
+      kind: "Action",
       readsContext: new Set(),
       declaredCapabilities: [],
       messageCatalog: [],
@@ -142,7 +142,7 @@ describe("type definitions", () => {
       operator: "did:dht:z6MkTest",
     };
     expect(def.name).toBe("calculator");
-    expect(def.kind).toBe("action");
+    expect(def.kind).toBe("Action");
   });
 
   it("UcanToken has all required fields", () => {

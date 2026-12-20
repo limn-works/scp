@@ -1429,7 +1429,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       return {
         name: args.name,
         description: args.description,
-        kind: "action",
+        kind: "Action",
         readsContext: new Set(),
         declaredCapabilities: [],
         messageCatalog: [],
@@ -1459,6 +1459,25 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         }),
       );
       expect(typeof outletId).toBe("string");
+      expect(outletId.length).toBeGreaterThan(0);
+    });
+
+    it("scp.outletRegister carries test vectors the protocol type admits", async () => {
+      const identity = await createInMemoryIdentity(scp);
+      const ctx = await scp.contextCreate(
+        identity,
+        JSON.stringify({ ceiling: ["outlet:register"] }),
+      );
+      const outletId = await scp.outletRegister(ctx, {
+        ...makeOutletDef({
+          name: "scp-class-vectors",
+          description: "Carries a test vector",
+          operator: identity.did,
+        }),
+        testVectors: [
+          { input: { x: 1, mode: "double" }, expectedOutput: { y: 2 }, description: "doubles one" },
+        ],
+      });
       expect(outletId.length).toBeGreaterThan(0);
     });
 

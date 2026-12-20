@@ -3,7 +3,7 @@
   "vectors": [
     {
       "name": "non_streaming",
-      "outlet_kind": "action",
+      "outlet_kind": "Action",
       "open": {
         "request_id": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
         "outlet_id": "outlet-non-streaming",
@@ -26,7 +26,7 @@
     },
     {
       "name": "multi_chunk",
-      "outlet_kind": "query",
+      "outlet_kind": "Query",
       "open": {
         "request_id": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
         "outlet_id": "outlet-multi-chunk",
@@ -59,7 +59,7 @@
     },
     {
       "name": "cancellation",
-      "outlet_kind": "query",
+      "outlet_kind": "Query",
       "open": {
         "request_id": [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
         "outlet_id": "outlet-cancellation",
@@ -87,7 +87,7 @@
     },
     {
       "name": "error_terminal",
-      "outlet_kind": "action",
+      "outlet_kind": "Action",
       "open": {
         "request_id": [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
         "outlet_id": "outlet-error-terminal",
@@ -110,7 +110,7 @@
     },
     {
       "name": "error_recoverable",
-      "outlet_kind": "query",
+      "outlet_kind": "Query",
       "open": {
         "request_id": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
         "outlet_id": "outlet-error-recoverable",
@@ -136,7 +136,7 @@
     },
     {
       "name": "sequence_gap",
-      "outlet_kind": "query",
+      "outlet_kind": "Query",
       "open": {
         "request_id": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
         "outlet_id": "outlet-sequence-gap",
@@ -160,7 +160,7 @@
     },
     {
       "name": "credit_stall",
-      "outlet_kind": "query",
+      "outlet_kind": "Query",
       "open": {
         "request_id": [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
         "outlet_id": "outlet-credit-stall",

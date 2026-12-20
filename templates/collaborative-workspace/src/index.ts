@@ -136,7 +136,7 @@ export async function runWorkspace(
     const summarizeOutlet = defineOutletDefinition({
       name: "summarize",
       description: "Summarizes the conversation history in the workspace",
-      kind: "query",
+      kind: "Query",
       // It reads the workspace's messages, exercises no capability through
       // the invoker's handle, and has no message catalog.
       readsContext: new Set(["messages"]),
@@ -176,7 +176,7 @@ export async function runWorkspace(
     const reviewOutlet = defineOutletDefinition({
       name: "code-review",
       description: "Performs automated code review on submitted patches",
-      kind: "query",
+      kind: "Query",
       readsContext: new Set(),
       declaredCapabilities: [],
       messageCatalog: [],

@@ -581,7 +581,7 @@ class TestOutlets:
             {
                 "name": "test_outlet",
                 "description": "A test outlet",
-                "kind": "action",
+                "kind": "Action",
                 "reads_context": [],
                 "declared_capabilities": [],
                 "message_catalog": [],

@@ -80,9 +80,9 @@ use uuid::Uuid;
 use scp_core::context::membership::KeyPackage;
 
 use scp_ffi_common::validate::{
-    json_value_type_name, validate_capability_uri, validate_context_id, validate_did,
-    validate_mcp_handle, validate_outlet_id, validate_outlet_name, validate_relay_url,
-    validate_transport_mode, validate_ucan_token,
+    validate_capability_uri, validate_context_id, validate_did, validate_mcp_handle,
+    validate_outlet_id, validate_outlet_name, validate_relay_url, validate_transport_mode,
+    validate_ucan_token,
 };
 
 use crate::{decrement_handle_count, increment_handle_count, runtime};
@@ -2705,6 +2705,71 @@ pub struct OutletCostDefinition {
     pub cost_formula: Option<String>,
 }
 
+/// The registration terms `definition` defines, registered now, through the
+/// conversion all three bridges share
+/// (`scp_ffi_common::outlet_terms::outlet_terms`).
+fn outlet_definition_terms(
+    definition: OutletDefinition,
+) -> Result<scp_core::context::outlets::OutletRegistrationTerms, ScpError> {
+    use scp_ffi_common::outlet_terms::{
+        OutletCostInput, OutletInputError, OutletSchemaInput, OutletTermsInput, outlet_terms,
+        schema_from_json_text, test_vectors_from_json_text,
+    };
+    let refused = |e: OutletInputError| ScpError::Validation {
+        msg: e.message,
+        code: e.code.to_owned(),
+    };
+    let OutletDefinition {
+        name,
+        description,
+        kind,
+        reads_context,
+        declared_capabilities,
+        input_schema_json,
+        output_schema_json,
+        aggregate_schema_json,
+        operator_did,
+        test_vectors_json,
+        implementation_hash,
+        cost,
+        message_catalog,
+    } = definition;
+    let input = OutletTermsInput {
+        name,
+        description,
+        kind: kind.into(),
+        reads_context: reads_context.into_iter().fold(
+            scp_core::context::outlets::ContextReadAreas::NONE,
+            |areas, area| areas.union(area.into()),
+        ),
+        declared_capabilities,
+        input_schema: schema_from_json_text(OutletSchemaInput::Input, &input_schema_json)
+            .map_err(refused)?,
+        output_schema: schema_from_json_text(OutletSchemaInput::Output, &output_schema_json)
+            .map_err(refused)?,
+        aggregate_schema: aggregate_schema_json
+            .map(|text| schema_from_json_text(OutletSchemaInput::Aggregate, &text))
+            .transpose()
+            .map_err(refused)?,
+        implementation_hash,
+        test_vectors: test_vectors_from_json_text(test_vectors_json.as_deref()).map_err(refused)?,
+        operator_did,
+        // ADR-060: UniFFI carries the amount as a native `u64` (Swift
+        // `UInt64`, Kotlin `ULong`), the full smallest-unit range exactly.
+        cost: cost.map(|cost| OutletCostInput {
+            amount: cost.amount,
+            currency: cost.currency,
+            payee: cost.payee,
+            cost_formula: cost.cost_formula,
+        }),
+        message_catalog: message_catalog
+            .into_iter()
+            .map(|entry| (entry.key, entry.template))
+            .collect(),
+    };
+    outlet_terms(input, scp_clock::Clock::now_secs(&scp_clock::SystemClock)).map_err(refused)
+}
+
 /// Result of verifying an outlet against its test vectors.
 ///
 /// See ADR-010 (Outlet Registry).
@@ -3855,23 +3920,6 @@ impl ContextHandle {
     #[must_use]
     pub(crate) const fn instance_id(&self) -> u64 {
         self.instance_id
-    }
-
-    /// The terms `outlet_register` stored under `outlet_id` on this handle.
-    ///
-    /// Test support only, not exported: the catalog and schema hash fixture
-    /// test of spec 25 §25.24.5 reads the stored terms back to hash them.
-    #[cfg(feature = "testing")]
-    #[must_use]
-    pub fn registered_outlet_terms_for_test(
-        &self,
-        outlet_id: &str,
-    ) -> Option<scp_core::context::outlets::OutletRegistrationTerms> {
-        self.outlet_registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(outlet_id)
-            .cloned()
     }
 }
 
@@ -13914,130 +13962,7 @@ impl Scp {
         let bi = Arc::clone(&self.inner);
         runtime()
             .spawn(async move {
-                validate_outlet_name(&definition.name)?;
-
-                let input_schema: serde_json::Value =
-                    serde_json::from_str(&definition.input_schema_json).map_err(|e| {
-                        ScpError::Validation {
-                            msg: format!("invalid input_schema_json: {e}"),
-                            code: codes::VALID_7035.to_owned(),
-                        }
-                    })?;
-                if !input_schema.is_object() {
-                    return Err(ScpError::Validation {
-                        msg: format!(
-                            "invalid input_schema_json: expected a JSON object, got {}",
-                            json_value_type_name(&input_schema)
-                        ),
-                        code: codes::VALID_7035.to_owned(),
-                    });
-                }
-                let output_schema: serde_json::Value =
-                    serde_json::from_str(&definition.output_schema_json).map_err(|e| {
-                        ScpError::Validation {
-                            msg: format!("invalid output_schema_json: {e}"),
-                            code: codes::VALID_7036.to_owned(),
-                        }
-                    })?;
-                if !output_schema.is_object() {
-                    return Err(ScpError::Validation {
-                        msg: format!(
-                            "invalid output_schema_json: expected a JSON object, got {}",
-                            json_value_type_name(&output_schema)
-                        ),
-                        code: codes::VALID_7036.to_owned(),
-                    });
-                }
-
-                let test_vectors: Vec<scp_core::context::outlets::OutletTestVector> =
-                    match definition.test_vectors_json.as_deref() {
-                        None => Vec::new(),
-                        Some(json) => {
-                            serde_json::from_str(json).map_err(|e| ScpError::Validation {
-                                msg: format!("invalid test_vectors_json: {e}"),
-                                code: codes::VALID_7037.to_owned(),
-                            })?
-                        }
-                    };
-
-                let aggregate_schema: Option<serde_json::Value> = definition
-                    .aggregate_schema_json
-                    .as_deref()
-                    .map(|json| {
-                        let schema: serde_json::Value =
-                            serde_json::from_str(json).map_err(|e| ScpError::Validation {
-                                msg: format!("invalid aggregate_schema_json: {e}"),
-                                code: codes::VALID_7036.to_owned(),
-                            })?;
-                        if schema.is_object() {
-                            Ok(schema)
-                        } else {
-                            Err(ScpError::Validation {
-                                msg: format!(
-                                    "invalid aggregate_schema_json: expected a JSON object, got {}",
-                                    json_value_type_name(&schema)
-                                ),
-                                code: codes::VALID_7036.to_owned(),
-                            })
-                        }
-                    })
-                    .transpose()?;
-
-                let implementation_hash: [u8; 32] =
-                    scp_ffi_common::validate::expect_fixed_bytes::<32>(
-                        &definition.implementation_hash,
-                        "implementation_hash",
-                    )
-                    .map_err(|msg| ScpError::Validation {
-                        msg,
-                        code: codes::VALID_7038.to_owned(),
-                    })?;
-
-                let reads_context = definition.reads_context.iter().fold(
-                    scp_core::context::outlets::ContextReadAreas::NONE,
-                    |areas, area| areas.union((*area).into()),
-                );
-
-                let message_catalog = definition
-                    .message_catalog
-                    .into_iter()
-                    .map(|entry| {
-                        scp_core::context::outlets::MessageTemplate::try_new(
-                            entry.key,
-                            entry.template,
-                        )
-                        .map_err(|e| ScpError::Validation {
-                            msg: format!("invalid message_catalog entry: {e}"),
-                            code: codes::VALID_7035.to_owned(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                let outlet_id = format!(
-                    "outlet-{}",
-                    definition.name.replace(' ', "-").to_lowercase()
-                );
-
-                let cost = definition
-                    .cost
-                    .map(|c| {
-                        let currency = scp_core::economy::CurrencyCode::from_code(&c.currency)
-                            .map_err(|e| ScpError::Validation {
-                                msg: format!("invalid cost currency {:?}: {e}", c.currency),
-                                code: codes::VALID_7035.to_owned(),
-                            })?;
-                        Ok::<_, ScpError>(scp_core::context::outlets::OutletCost {
-                            // ADR-060: `OutletCost.amount` is the `Amount` newtype.
-                            // UniFFI carries it as a native `u64` (Swift `UInt64` /
-                            // Kotlin `ULong`), which represents the full
-                            // smallest-unit range exactly.
-                            amount: scp_core::economy::Amount(c.amount),
-                            currency,
-                            payee: c.payee.into(),
-                            cost_formula: c.cost_formula,
-                        })
-                    })
-                    .transpose()?;
+                let core_registration = outlet_definition_terms(definition)?;
 
                 // The input checks above refuse a malformed definition before
                 // the lifecycle gate. The gate asks the supervisor actor, never
@@ -14053,28 +13978,6 @@ impl Scp {
                         },
                     )
                     .await?;
-
-                let core_registration = scp_core::context::outlets::OutletRegistrationTerms {
-                    outlet_id,
-                    // §5.4.2: caller-supplied semantic class selects the
-                    // invocation capability stem (`outlet_query:` vs `outlet_call:`).
-                    kind: definition.kind.into(),
-                    reads_context,
-                    declared_capabilities: definition.declared_capabilities,
-                    name: definition.name,
-                    description: definition.description,
-                    schema: scp_core::context::outlets::OutletSchema {
-                        input_schema,
-                        output_schema,
-                        aggregate_schema,
-                    },
-                    implementation_hash,
-                    test_vectors,
-                    operator_did: definition.operator_did.into(),
-                    cost,
-                    message_catalog,
-                    registered_at: scp_clock::Clock::now_secs(&scp_clock::SystemClock),
-                };
 
                 // The capability check reads the supervisor's role state:
                 // its membership, roles, and ceiling. It asks whether the
@@ -27084,21 +26987,6 @@ mod tests {
         assert!(json["resolution_path"]["source_id"].is_null());
     }
 
-    // -- outlet_register validation: json_value_type_name via shared helper ------
-
-    #[test]
-    fn json_value_type_name_covers_all_variants() {
-        assert_eq!(json_value_type_name(&serde_json::Value::Null), "null");
-        assert_eq!(
-            json_value_type_name(&serde_json::Value::Bool(false)),
-            "boolean"
-        );
-        assert_eq!(json_value_type_name(&serde_json::json!(42)), "number");
-        assert_eq!(json_value_type_name(&serde_json::json!("hi")), "string");
-        assert_eq!(json_value_type_name(&serde_json::json!([])), "array");
-        assert_eq!(json_value_type_name(&serde_json::json!({})), "object");
-    }
-
     // -- outlet_register validation: schema parse errors -------------------------
 
     #[tokio::test]
@@ -27129,7 +27017,7 @@ mod tests {
             ScpError::Validation { ref code, ref msg } => {
                 assert_eq!(code, codes::VALID_7035);
                 assert!(
-                    msg.contains("invalid input_schema_json"),
+                    msg.contains("invalid input_schema:"),
                     "error should reference field name, got: {msg}"
                 );
             }
@@ -27165,7 +27053,7 @@ mod tests {
             ScpError::Validation { ref code, ref msg } => {
                 assert_eq!(code, codes::VALID_7036);
                 assert!(
-                    msg.contains("invalid output_schema_json"),
+                    msg.contains("invalid output_schema:"),
                     "error should reference field name, got: {msg}"
                 );
             }
@@ -27285,7 +27173,7 @@ mod tests {
             ScpError::Validation { ref code, ref msg } => {
                 assert_eq!(code, codes::VALID_7037);
                 assert!(
-                    msg.contains("invalid test_vectors_json"),
+                    msg.contains("invalid test_vectors:"),
                     "error should reference field name, got: {msg}"
                 );
             }
@@ -33221,6 +33109,190 @@ mod tests {
             .outlet_register(wide, definition("uniffi-wide-ceiling-probe", &operator))
             .await
             .expect("a supervisor ceiling carrying outlet:register must admit registration");
+    }
+
+    /// The terms `outlet_register` stored under `outlet_id` on `handle`.
+    fn stored_outlet_terms(
+        handle: &ContextHandle,
+        outlet_id: &str,
+    ) -> scp_core::context::outlets::OutletRegistrationTerms {
+        handle
+            .outlet_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(outlet_id)
+            .cloned()
+            .expect("stored")
+    }
+
+    /// Every term of a definition whose fields all differ from their
+    /// defaults reaches the stored `OutletRegistrationTerms` unchanged, but
+    /// for the outlet id the name derives, the capabilities sorted, and the
+    /// clock reading.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outlet_register_stores_every_term_of_the_definition() {
+        use scp_core::context::outlets::{
+            ContextReadAreas, MessageTemplate, OutletCost, OutletRegistrationTerms, OutletSchema,
+            OutletTestVector,
+        };
+        let scp = scp_test();
+        let (handle, _key) =
+            callback_context_handle(&scp, &["messages:read", "outlet:register"]).await;
+        let operator = handle.creator_did.clone();
+        let definition = OutletDefinition {
+            name: "uniffi-terms-probe".to_owned(),
+            description: "probes every stored term".to_owned(),
+            kind: OutletKind::Query,
+            reads_context: vec![OutletReadArea::Messages, OutletReadArea::OutletRegistry],
+            declared_capabilities: vec!["outlet:register".to_owned(), "messages:read".to_owned()],
+            input_schema_json:
+                r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}}}"#
+                    .to_owned(),
+            output_schema_json: r#"{"type":"object","title":"out"}"#.to_owned(),
+            aggregate_schema_json: Some(r#"{"type":"object","title":"agg"}"#.to_owned()),
+            operator_did: operator.clone(),
+            test_vectors_json: Some(
+                r#"[{"input":{"a":"x"},"expected_output":{"n":1},"description":"one"}]"#.to_owned(),
+            ),
+            implementation_hash: vec![0x5A; 32],
+            cost: Some(OutletCostDefinition {
+                amount: 0,
+                currency: "EUR".to_owned(),
+                payee: "did:dht:z6MkUniffiPayee".to_owned(),
+                cost_formula: None,
+            }),
+            message_catalog: vec![
+                OutletMessageTemplate {
+                    key: "rate.limited".to_owned(),
+                    template: "Slow down".to_owned(),
+                },
+                OutletMessageTemplate {
+                    key: "busy".to_owned(),
+                    template: "Try later".to_owned(),
+                },
+            ],
+        };
+        let outlet_id = scp
+            .outlet_register(Arc::clone(&handle), definition)
+            .await
+            .expect("outlet_register should succeed");
+        let stored = stored_outlet_terms(&handle, &outlet_id);
+        let expected = OutletRegistrationTerms {
+            outlet_id: "outlet-uniffi-terms-probe".to_owned(),
+            kind: scp_core::context::outlets::OutletKind::Query,
+            reads_context: ContextReadAreas::MESSAGES.union(ContextReadAreas::OUTLET_REGISTRY),
+            declared_capabilities: vec!["messages:read".to_owned(), "outlet:register".to_owned()],
+            name: "uniffi-terms-probe".to_owned(),
+            description: "probes every stored term".to_owned(),
+            schema: OutletSchema {
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}, "b": {"type": "number"}}
+                }),
+                output_schema: serde_json::json!({"type": "object", "title": "out"}),
+                aggregate_schema: Some(serde_json::json!({"type": "object", "title": "agg"})),
+            },
+            implementation_hash: [0x5A; 32],
+            test_vectors: vec![OutletTestVector {
+                input: serde_json::json!({"a": "x"}),
+                expected_output: serde_json::json!({"n": 1}),
+                description: "one".to_owned(),
+            }],
+            operator_did: operator.into(),
+            cost: Some(OutletCost {
+                amount: scp_core::economy::Amount(0),
+                currency: scp_core::economy::CurrencyCode::from_code("EUR").unwrap(),
+                payee: "did:dht:z6MkUniffiPayee".into(),
+                cost_formula: None,
+            }),
+            message_catalog: vec![
+                MessageTemplate::try_new("rate.limited", "Slow down").unwrap(),
+                MessageTemplate::try_new("busy", "Try later").unwrap(),
+            ],
+            registered_at: stored.registered_at,
+        };
+        assert_eq!(stored, expected);
+    }
+
+    /// The read areas a definition names reach the bit set one bit each.
+    #[test]
+    fn each_outlet_read_area_maps_to_its_own_bit() {
+        use scp_core::context::outlets::ContextReadAreas;
+        for (area, bits) in [
+            (OutletReadArea::Messages, 0x01),
+            (OutletReadArea::EventLog, 0x02),
+            (OutletReadArea::Membership, 0x04),
+            (OutletReadArea::OutletRegistry, 0x08),
+        ] {
+            assert_eq!(ContextReadAreas::from(area).bits(), bits, "{area:?}");
+        }
+    }
+
+    /// Spec 25 §25.24.5: each case of the catalog and schema hash fixture
+    /// registers through `outlet_register` with the fixture's JSON texts
+    /// unchanged, and the terms the bridge stored hash to the fixture's
+    /// `hash`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outlet_catalog_hash_fixture_crosses_the_uniffi_bridge() {
+        use scp_ffi_common::test_helpers::{
+            OUTLET_HASH_FIXTURE_INPUT_SCHEMA, OUTLET_HASH_FIXTURE_OUTPUT_SCHEMA,
+            OutletHashFixtureTerm, outlet_hash_fixture_cases, outlet_hash_fixture_stored_hash,
+        };
+        let scp = scp_test();
+        let (handle, _key) = callback_context_handle(&scp, &["outlet:register"]).await;
+        let operator = handle.creator_did.clone();
+        for (index, case) in outlet_hash_fixture_cases().unwrap().iter().enumerate() {
+            let (input_schema_json, output_schema_json, aggregate_schema_json, message_catalog) =
+                match &case.term {
+                    OutletHashFixtureTerm::Catalog(entries) => (
+                        OUTLET_HASH_FIXTURE_INPUT_SCHEMA.to_owned(),
+                        OUTLET_HASH_FIXTURE_OUTPUT_SCHEMA.to_owned(),
+                        None,
+                        entries
+                            .iter()
+                            .map(|(key, template)| OutletMessageTemplate {
+                                key: key.clone(),
+                                template: template.clone(),
+                            })
+                            .collect(),
+                    ),
+                    OutletHashFixtureTerm::Schema {
+                        input_schema,
+                        output_schema,
+                        aggregate_schema,
+                    } => (
+                        input_schema.clone(),
+                        output_schema.clone(),
+                        aggregate_schema.clone(),
+                        Vec::new(),
+                    ),
+                };
+            let definition = OutletDefinition {
+                reads_context: Vec::new(),
+                declared_capabilities: Vec::new(),
+                aggregate_schema_json,
+                message_catalog,
+                name: format!("fixture-case-{index}"),
+                description: "catalog and schema hash fixture".to_owned(),
+                kind: OutletKind::Action,
+                input_schema_json,
+                output_schema_json,
+                operator_did: operator.clone(),
+                test_vectors_json: None,
+                implementation_hash: vec![0xAB; 32],
+                cost: None,
+            };
+            let outlet_id = scp
+                .outlet_register(Arc::clone(&handle), definition)
+                .await
+                .unwrap_or_else(|e| panic!("case {} must register: {e:?}", case.name));
+            assert_eq!(
+                outlet_hash_fixture_stored_hash(case, &stored_outlet_terms(&handle, &outlet_id)),
+                case.hash,
+                "case {}",
+                case.name
+            );
+        }
     }
 
     /// `ucan_mint` must work over callback custody (production path): the minted

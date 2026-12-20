@@ -1,8 +1,9 @@
 /**
  * Outlet invocation: register an outlet with test vectors and invoke it.
  *
- * Demonstrates the OutletDefinition data class, outlet registration via the
- * CoroutineBridge, and outlet invocation. Uses the actual Kotlin SDK API surface.
+ * Builds the UniFFI `OutletDefinition` record, registers it through
+ * `SCP.outletRegister`, and invokes it through `SCP.outletInvoke`. Every
+ * term of the signed registration (spec section 5.4.1) is a required field.
  *
  * Prerequisites:
  *   implementation("works.limn:scp-kt:0.1.0")
@@ -14,69 +15,90 @@
 package works.limn.scp.examples
 
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.putJsonArray
+import uniffi.scp.CeilingPolicy
+import uniffi.scp.ContextMode
+import uniffi.scp.ContextParams
+import uniffi.scp.GovernanceModel
+import uniffi.scp.MemoryScope
+import uniffi.scp.OutletDefinition
 import uniffi.scp.OutletKind
+import uniffi.scp.StorageConfig
 import works.limn.scp.CustodyType
-import works.limn.scp.OutletDefinition
-import works.limn.scp.bridge.CoroutineBridge
+import works.limn.scp.SCP
 import java.io.File
 import java.security.MessageDigest
 
 /**
+ * @param storage Where the instance keeps its state.
  * @param implementationArtifact The artifact that implements the outlet; its
  *   SHA-256 is the registration's implementation hash (spec section 5.4.1).
  */
 fun outletInvocationExample(
-    bridge: CoroutineBridge,
+    storage: StorageConfig,
     implementationArtifact: File,
 ) = runBlocking {
-    val operatorHandle = bridge.identity.create(CustodyType.ENCRYPTED_FILE)
-    println("Operator handle: $operatorHandle")
+    val scp = SCP(storage)
+    val operator = scp.identityCreate(CustodyType.ENCRYPTED_FILE)
+    println("Operator: ${operator.did()}")
 
-    // Define a weather outlet using the typed OutletDefinition data class
-    val weatherOutlet = OutletDefinition(
-        name = "weather",
-        description = "Get current weather for a city",
-        kind = OutletKind.ACTION,
-        readsContext = emptySet(),
-        declaredCapabilities = emptyList(),
-        messageCatalog = emptyList(),
-        implementationHashHex = MessageDigest.getInstance("SHA-256").digest(implementationArtifact.readBytes()).joinToString("") { "%02x".format(it) },
-        inputSchemaJson = """{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}""",
-        outputSchemaJson = """{"type":"object","properties":{"tempC":{"type":"number"},"condition":{"type":"string"}}}""",
-        operatorDid = "did:dht:z6MkOperator",
-        testVectorsJson = """[{"input":{"city":"Berlin"},"expected":{"tempC":18,"condition":"cloudy"}}]""",
-    )
+    // A context whose ceiling admits registering and calling outlets.
+    val handle =
+        scp.contextCreate(
+            identity = operator,
+            params =
+                ContextParams(
+                    mode = ContextMode.ENCRYPTED,
+                    ceiling = listOf("messages:read", "messages:write", "outlet:call:*", "outlet:register"),
+                    ceilingPolicy = CeilingPolicy.IMMUTABLE,
+                    governance = GovernanceModel.SINGLE_ADMIN,
+                    memoryScope = MemoryScope.EPHEMERAL,
+                    ttlSeconds = 3600uL,
+                    promotable = false,
+                    minProtocolVersion = 0.toUShort(),
+                    maxChainDepth = null,
+                    maxNestingDepth = null,
+                    sessionCap = null,
+                    economicPolicy = null,
+                    consequenceRulesJson = null,
+                    consequenceConfigJson = null,
+                    capabilityRequirementsJson = null,
+                    pseudonymRotation = null,
+                ),
+        )
 
-    // Create a context with outlet capabilities
-    val paramsJson = buildJsonObject {
-        putJsonArray("ceiling") {
-            add(JsonPrimitive("messages:read"))
-            add(JsonPrimitive("messages:write"))
-            add(JsonPrimitive("outlet:call:*"))
-            add(JsonPrimitive("outlet:register"))
-        }
-    }.toString()
+    val weatherOutlet =
+        OutletDefinition(
+            name = "weather",
+            description = "Get current weather for a city",
+            kind = OutletKind.ACTION,
+            readsContext = emptyList(),
+            declaredCapabilities = emptyList(),
+            inputSchemaJson = """{"type":"object","properties":{"city":{"type":"string"},"unit":{"type":"string"}},"required":["city"]}""",
+            outputSchemaJson = """{"type":"object","properties":{"tempC":{"type":"number"},"condition":{"type":"string"}}}""",
+            aggregateSchemaJson = null,
+            operatorDid = operator.did(),
+            testVectorsJson =
+                """[{"input":{"city":"Berlin"},"expected_output":{"tempC":18,"condition":"cloudy"},"description":"Berlin"}]""",
+            implementationHash = MessageDigest.getInstance("SHA-256").digest(implementationArtifact.readBytes()),
+            cost = null,
+            messageCatalog = emptyList(),
+        )
 
-    val contextHandle = bridge.context.create(operatorHandle, paramsJson)
-    println("Context handle: $contextHandle")
-
-    // Register the outlet via the bridge (toJson() serializes the OutletDefinition)
-    val outletId = bridge.outlets.register(contextHandle, weatherOutlet.toJson())
+    val outletId = scp.outletRegister(handle = handle, definition = weatherOutlet)
     println("Registered outlet: $outletId")
 
-    // Invoke the outlet via the bridge
-    val resultJson = bridge.outlets.invoke(
-        contextHandle,
-        outletId,
-        """{"city":"Berlin"}""",
-        operatorHandle,
-        null,
-    )
+    val resultJson =
+        scp.outletInvoke(
+            handle = handle,
+            outletId = outletId,
+            inputJson = """{"city":"Berlin"}""",
+            identity = operator,
+            ucanToken = null,
+            proofTokens = null,
+            spendingUcanJwt = null,
+        )
     println("Weather result: $resultJson")
 
-    bridge.context.close(contextHandle, operatorHandle)
+    scp.contextClose(handle = handle, identity = operator)
     println("Context closed.")
 }

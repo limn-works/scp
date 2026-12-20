@@ -500,7 +500,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const outletId = await napi.outletRegister(ctx, {
         name: "echo",
         description: "Echoes input",
-        kind: "action",
+        kind: "Action",
         readsContext: new Set(),
         declaredCapabilities: [],
         messageCatalog: [],
@@ -533,7 +533,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const outletId = await napi.outletRegister(ctx, {
         name: "summarizer",
         description: "Summarizes recent messages",
-        kind: "query",
+        kind: "Query",
         readsContext: new Set(["membership", "messages"]),
         declaredCapabilities: ["messages:read"],
         messageCatalog: [
@@ -563,7 +563,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const outletId = await napi.outletRegister(ctx, {
         name: "test-outlet",
         description: "A test outlet",
-        kind: "action",
+        kind: "Action",
         readsContext: new Set(),
         declaredCapabilities: [],
         messageCatalog: [],
@@ -602,7 +602,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         const outletId = await napi.outletRegister(ctx, {
           name: `priced-outlet-${amount}`,
           description: "A outlet with a large per-invocation cost",
-          kind: "action",
+          kind: "Action",
           readsContext: new Set(),
           declaredCapabilities: [],
           messageCatalog: [],
@@ -639,7 +639,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         napi.outletRegister(ctx, {
           name: "negative-cost-outlet",
           description: "invalid",
-          kind: "action",
+          kind: "Action",
           readsContext: new Set(),
           declaredCapabilities: [],
           messageCatalog: [],
@@ -669,7 +669,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const outletId = await napi.outletRegister(ctx, {
         name: "verify-me",
         description: "Outlet for verification",
-        kind: "action",
+        kind: "Action",
         readsContext: new Set(),
         declaredCapabilities: [],
         messageCatalog: [],
@@ -1875,7 +1875,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const outletId = await napi.outletRegister(ctx, {
         name: "e2e-outlet",
         description: "End-to-end test outlet",
-        kind: "action",
+        kind: "Action",
         readsContext: new Set(),
         declaredCapabilities: [],
         messageCatalog: [],
@@ -2773,7 +2773,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         RegisterOutlet: {
           registration: {
             outlet_id: OUTLET_ID,
-            kind: "action",
+            kind: "Action",
             reads_context: 0,
             declared_capabilities: [],
             name: OUTLET_NAME,
