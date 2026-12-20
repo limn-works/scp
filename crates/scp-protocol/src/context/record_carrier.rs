@@ -29,6 +29,16 @@ use super::join_key::{self, JoinKeySeal};
 /// before its seal (`09-security-model.md` §9.18.11).
 pub const MAX_RECORD_CHUNK_BYTES: usize = 261_120;
 
+/// The longest `A` a first blob carries: half of a first blob's room
+/// (`09-security-model.md` §9.18.11).
+pub const MAX_RECORD_HEAD_BYTES: usize = 131_072;
+
+/// The most chunks of founding evidence (`09-security-model.md` §9.18.11).
+pub const MAX_EVIDENCE_CHUNKS: u32 = 4_063;
+
+/// The most chunks of an invitation bundle (`09-security-model.md` §9.18.11).
+pub const MAX_BUNDLE_CHUNKS: u32 = 4_063;
+
 /// Domain separator of `manifest_hash`.
 const MANIFEST_SEPARATOR: &[u8] = b"SCP-RECORD-MANIFEST-V1:";
 
@@ -60,6 +70,23 @@ impl CarrierKind {
             Self::FoundingEvidence => 5,
             Self::InvitationBundle => 4,
         }
+    }
+
+    /// The kind's most chunks: [`MAX_EVIDENCE_CHUNKS`] or
+    /// [`MAX_BUNDLE_CHUNKS`].
+    #[must_use]
+    pub const fn max_chunks(self) -> u32 {
+        match self {
+            Self::FoundingEvidence => MAX_EVIDENCE_CHUNKS,
+            Self::InvitationBundle => MAX_BUNDLE_CHUNKS,
+        }
+    }
+
+    /// The kind's bound on `len(R)`: its most chunks times
+    /// [`MAX_RECORD_CHUNK_BYTES`].
+    #[must_use]
+    pub const fn max_record_len(self) -> u64 {
+        self.max_chunks() as u64 * MAX_RECORD_CHUNK_BYTES as u64
     }
 }
 
@@ -144,6 +171,15 @@ pub enum CarrierError {
     /// A field or a record is longer than its length prefix can state.
     #[error("a field or record is longer than its length prefix can state")]
     FieldTooLong,
+    /// `len(A)` exceeds [`MAX_RECORD_HEAD_BYTES`].
+    #[error("A is {0} bytes, over MAX_RECORD_HEAD_BYTES")]
+    HeadTooLarge(u64),
+    /// `len(R)` exceeds the kind's bound.
+    #[error("record is {0} bytes, over its kind's bound")]
+    RecordTooLarge(u64),
+    /// `k` is below 2: a record of one chunk travels in one blob.
+    #[error("manifest names {0} chunks, fewer than 2")]
+    TooFewChunks(u32),
     /// The record's seal failed.
     #[error("record seal: {0}")]
     Seal(#[from] RecordSealError),
@@ -264,7 +300,15 @@ pub fn post(
         head.extend_from_slice(&be32(field.len())?);
         head.extend_from_slice(field);
     }
+    if head.len() > MAX_RECORD_HEAD_BYTES {
+        return Err(CarrierError::HeadTooLarge(
+            u64::try_from(head.len()).map_err(|_| CarrierError::FieldTooLong)?,
+        ));
+    }
     let record_len = u64::try_from(record.len()).map_err(|_| CarrierError::FieldTooLong)?;
+    if record_len > kind.max_record_len() {
+        return Err(CarrierError::RecordTooLarge(record_len));
+    }
     let mut sealed_chunks = Vec::new();
     for chunk in record.chunks(MAX_RECORD_CHUNK_BYTES) {
         sealed_chunks.push(seal.seal(chunk)?);
@@ -353,13 +397,25 @@ impl FirstBlob {
             None => return Err(CarrierError::Empty),
         };
         let mut reader = Reader { bytes: rest };
-        let head = reader.field()?;
+        let head_len = reader.be32()?;
+        if usize::try_from(head_len).map_or(true, |len| len > MAX_RECORD_HEAD_BYTES) {
+            return Err(CarrierError::HeadTooLarge(u64::from(head_len)));
+        }
+        let head = reader.bytes_of(head_len)?;
         let head_fields = split_head(kind, head)?;
         let record_len = reader.be64()?;
         let k = reader.be32()?;
+        if record_len > kind.max_record_len() {
+            return Err(CarrierError::RecordTooLarge(record_len));
+        }
+        // With len(R) bounded, k equal to ⌈len(R) / MAX_RECORD_CHUNK_BYTES⌉ is
+        // at most the kind's chunk bound, so the hash list below is bounded.
         let expected = chunk_count_for(record_len);
         if u64::from(k) != expected {
             return Err(CarrierError::ChunkCountMismatch { expected, found: k });
+        }
+        if k < 2 {
+            return Err(CarrierError::TooFewChunks(k));
         }
         let hashes_len = usize::try_from(k)
             .ok()
@@ -469,7 +525,13 @@ impl<'a> Reader<'a> {
 
     /// Reads `BE32(len(f)) ‖ f`, checking `len(f)` against the bytes present.
     fn field(&mut self) -> Result<&'a [u8], CarrierError> {
-        let len = usize::try_from(self.be32()?).map_err(|_| CarrierError::Truncated)?;
+        let len = self.be32()?;
+        self.bytes_of(len)
+    }
+
+    /// Reads `len` bytes, checking `len` against the bytes present.
+    fn bytes_of(&mut self, len: u32) -> Result<&'a [u8], CarrierError> {
+        let len = usize::try_from(len).map_err(|_| CarrierError::Truncated)?;
         if len > self.bytes.len() {
             return Err(CarrierError::Truncated);
         }
@@ -561,6 +623,200 @@ mod tests {
             assert_eq!(joined, record);
         }
         Ok(())
+    }
+
+    /// A first blob of `kind` with `head` as `A`'s bytes, `len(R)`, `k`, and
+    /// `hashes` 32-byte hashes, built by hand from §5.16.7's layout.
+    fn first_blob_bytes(head: &[u8], record_len: u64, k: u32, hashes: usize) -> Vec<u8> {
+        let mut out = vec![0x01];
+        out.extend_from_slice(&u32::try_from(head.len()).unwrap_or(u32::MAX).to_be_bytes());
+        out.extend_from_slice(head);
+        out.extend_from_slice(&record_len.to_be_bytes());
+        out.extend_from_slice(&k.to_be_bytes());
+        out.extend(std::iter::repeat_n(0x68, 32 * hashes));
+        out
+    }
+
+    /// `A` of `count` one-byte fields.
+    fn head_of(count: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..count {
+            out.extend_from_slice(&[0, 0, 0, 1, 0x66]);
+        }
+        out
+    }
+
+    /// The record length of two chunks, the shortest a first blob carries.
+    const TWO_CHUNKS: u64 = 261_121;
+
+    #[test]
+    fn first_blob_accepts_the_shortest_chunked_record() -> TestResult {
+        let first = FirstBlob::parse(
+            CarrierKind::FoundingEvidence,
+            &first_blob_bytes(&head_of(5), TWO_CHUNKS, 2, 2),
+        )?;
+        assert_eq!(first.chunk_count(), 2);
+        assert_eq!(first.head_fields().len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn first_blob_rejects_a_head_over_max_record_head_bytes() {
+        // A head one byte over the bound, of five fields, before a manifest
+        // that is otherwise valid.
+        let mut head = head_of(4);
+        let last = MAX_RECORD_HEAD_BYTES + 1 - head.len() - 4;
+        head.extend_from_slice(&u32::try_from(last).unwrap_or(0).to_be_bytes());
+        head.extend(std::iter::repeat_n(0x66, last));
+        assert_eq!(head.len(), MAX_RECORD_HEAD_BYTES + 1);
+        assert_eq!(
+            FirstBlob::parse(
+                CarrierKind::FoundingEvidence,
+                &first_blob_bytes(&head, TWO_CHUNKS, 2, 2)
+            ),
+            Err(CarrierError::HeadTooLarge(131_073))
+        );
+        // A head of exactly MAX_RECORD_HEAD_BYTES passes the bound.
+        let mut shorter = head_of(4);
+        let last = MAX_RECORD_HEAD_BYTES - shorter.len() - 4;
+        shorter.extend_from_slice(&u32::try_from(last).unwrap_or(0).to_be_bytes());
+        shorter.extend(std::iter::repeat_n(0x66, last));
+        assert!(
+            FirstBlob::parse(
+                CarrierKind::FoundingEvidence,
+                &first_blob_bytes(&shorter, TWO_CHUNKS, 2, 2)
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn first_blob_rejects_a_wrong_field_count() {
+        for (kind, count) in [
+            (CarrierKind::FoundingEvidence, 4),
+            (CarrierKind::FoundingEvidence, 6),
+            (CarrierKind::InvitationBundle, 5),
+        ] {
+            assert_eq!(
+                FirstBlob::parse(kind, &first_blob_bytes(&head_of(count), TWO_CHUNKS, 2, 2)),
+                Err(CarrierError::WrongFieldCount {
+                    expected: kind.head_field_count(),
+                    found: count.min(kind.head_field_count() + 1),
+                }),
+                "{kind:?} with {count} fields"
+            );
+        }
+    }
+
+    #[test]
+    fn first_blob_rejects_bytes_that_end_early() {
+        let mut bytes = first_blob_bytes(&head_of(5), TWO_CHUNKS, 2, 2);
+        bytes.pop();
+        assert_eq!(
+            FirstBlob::parse(CarrierKind::FoundingEvidence, &bytes),
+            Err(CarrierError::Truncated)
+        );
+        let mut field_cut = head_of(5);
+        field_cut.pop();
+        assert_eq!(
+            FirstBlob::parse(
+                CarrierKind::FoundingEvidence,
+                &first_blob_bytes(&field_cut, TWO_CHUNKS, 2, 2)
+            ),
+            Err(CarrierError::Truncated)
+        );
+    }
+
+    #[test]
+    fn first_blob_rejects_bytes_after_the_manifest() {
+        let mut bytes = first_blob_bytes(&head_of(5), TWO_CHUNKS, 2, 2);
+        bytes.push(0);
+        assert_eq!(
+            FirstBlob::parse(CarrierKind::FoundingEvidence, &bytes),
+            Err(CarrierError::TrailingBytes(1))
+        );
+    }
+
+    #[test]
+    fn first_blob_rejects_a_record_over_its_kinds_bound() {
+        for kind in [CarrierKind::FoundingEvidence, CarrierKind::InvitationBundle] {
+            let over = 4_063 * 261_120 + 1;
+            let bytes = first_blob_bytes(&head_of(kind.head_field_count()), over, 4_064, 4_064);
+            assert_eq!(
+                FirstBlob::parse(kind, &bytes),
+                Err(CarrierError::RecordTooLarge(1_060_930_561)),
+                "{kind:?}"
+            );
+            let at_bound =
+                first_blob_bytes(&head_of(kind.head_field_count()), over - 1, 4_063, 4_063);
+            assert!(FirstBlob::parse(kind, &at_bound).is_ok(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn first_blob_rejects_a_chunk_count_other_than_the_ceiling() {
+        assert_eq!(
+            FirstBlob::parse(
+                CarrierKind::FoundingEvidence,
+                &first_blob_bytes(&head_of(5), TWO_CHUNKS, 3, 3)
+            ),
+            Err(CarrierError::ChunkCountMismatch {
+                expected: 2,
+                found: 3
+            })
+        );
+    }
+
+    #[test]
+    fn first_blob_rejects_fewer_than_two_chunks() {
+        assert_eq!(
+            FirstBlob::parse(
+                CarrierKind::FoundingEvidence,
+                &first_blob_bytes(&head_of(5), 261_120, 1, 1)
+            ),
+            Err(CarrierError::TooFewChunks(1))
+        );
+        assert_eq!(
+            FirstBlob::parse(
+                CarrierKind::FoundingEvidence,
+                &first_blob_bytes(&head_of(5), 0, 0, 0)
+            ),
+            Err(CarrierError::TooFewChunks(0))
+        );
+    }
+
+    /// `post` refuses a record one byte past its kind's bound before it reads
+    /// any byte of it, so the zeroed allocation stays untouched.
+    #[test]
+    fn post_refuses_a_record_over_its_kinds_bound() {
+        let key = fixture_key();
+        let seal = evidence_seal(&key);
+        let record = vec![0u8; 4_063 * 261_120 + 1];
+        for kind in [CarrierKind::FoundingEvidence, CarrierKind::InvitationBundle] {
+            let fields = vec![b"field".as_slice(); kind.head_field_count()];
+            assert_eq!(
+                post(kind, &record, &fields, &seal).map(|_| ()),
+                Err(CarrierError::RecordTooLarge(1_060_930_561)),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_refuses_a_head_over_max_record_head_bytes() {
+        let key = fixture_key();
+        let seal = evidence_seal(&key);
+        let record = vec![0x72; MAX_RECORD_CHUNK_BYTES + 1];
+        // A is five 4-byte length prefixes, `big`, and 7 bytes of short fields.
+        let at_bound = vec![0x61; 131_072 - 4 * 5 - 7];
+        let fields: [&[u8]; 5] = [&at_bound, b"c", b"si", b"se", b"bh"];
+        assert!(post(CarrierKind::FoundingEvidence, &record, &fields, &seal).is_ok());
+        let over = vec![0x61; 131_072 - 4 * 5 - 7 + 1];
+        let fields: [&[u8]; 5] = [&over, b"c", b"si", b"se", b"bh"];
+        assert_eq!(
+            post(CarrierKind::FoundingEvidence, &record, &fields, &seal),
+            Err(CarrierError::HeadTooLarge(131_073))
+        );
     }
 
     #[test]
