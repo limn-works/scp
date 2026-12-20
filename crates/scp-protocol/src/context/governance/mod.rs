@@ -48,6 +48,7 @@ pub mod every_member;
 pub mod majority;
 pub mod mls_integration;
 pub mod multisig;
+pub mod state;
 pub mod unanimity;
 pub mod wire;
 
