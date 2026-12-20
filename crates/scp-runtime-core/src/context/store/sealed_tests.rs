@@ -1264,3 +1264,23 @@ fn journal_mode_other_than_wal_is_refused() {
         Err(ContextStoreError::WalUnavailable { mode }) if mode == "memory"
     ));
 }
+
+/// `changes` refuses a statement whose parameter count differs from the
+/// values given, so no parameter is left bound to NULL, and returns the
+/// rows a matching statement changed.
+#[test]
+fn changes_refuses_a_parameter_count_mismatch() -> TestResult {
+    let (_fixture, store) = fresh_store()?;
+    let sql = "DELETE FROM wraps WHERE state_key_seq = ?1";
+    assert!(matches!(
+        changes(&store.conn, sql, &[]),
+        Err(rusqlite::Error::InvalidParameterCount(0, 1))
+    ));
+    assert!(matches!(
+        changes(&store.conn, sql, rusqlite::params![7_u64, 8_u64]),
+        Err(rusqlite::Error::InvalidParameterCount(2, 1))
+    ));
+    assert_eq!(count(&store.conn, "SELECT COUNT(*) FROM wraps")?, 1);
+    assert_eq!(changes(&store.conn, sql, rusqlite::params![0_u64])?, 1);
+    Ok(())
+}
