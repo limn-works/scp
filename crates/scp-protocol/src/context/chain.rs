@@ -25,9 +25,10 @@ use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
 use super::genesis::MAX_OPERATORS;
-use super::submission::{CheckedSubmission, ItemKind, ReceiptSubject};
+use super::host_assignment::{CurrentAssignment, HostAssignmentError, void_cause};
+use super::submission::{CheckedSubmission, HeldGenesis, ItemKind, ReceiptSubject};
 use crate::bytes::Reader;
-use crate::crypto::anchored_key::{AnchoredHost, AnchoredKeyError, host_entry_at};
+use crate::crypto::anchored_key::{AnchoredHost, AnchoredKeyError, current_host, host_entry_at};
 
 /// The `previous_hash` of the entry at position 0: SHA-256 of the one byte
 /// 0x00.
@@ -433,8 +434,25 @@ const fn record_sig_bytes(
 }
 
 /// A record signature a running context made under one of its operators'
-/// host keys. It has no public constructor: a running context's record
-/// signer builds it, so no caller wraps bytes it did not sign.
+/// host keys.
+///
+/// [`RecordSigRequest::signed`] is its only constructor, and it refuses a
+/// signature that does not verify, so no caller wraps bytes the host key
+/// did not sign. A literal does not compile:
+///
+/// ```compile_fail,E0451
+/// use scp_protocol::context::RecordSig;
+/// fn forge(operator: scp_did::Identifier) -> RecordSig {
+///     RecordSig { operator, host_key: [2; 33], key_state_head: [0; 32], signature: [0; 64] }
+/// }
+/// ```
+///
+/// ```
+/// use scp_protocol::context::{RecordSig, RecordSigRequest};
+/// fn produce(request: RecordSigRequest, signature: [u8; 64]) -> Option<RecordSig> {
+///     request.signed(signature).ok()
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordSig {
     operator: Identifier,
@@ -477,6 +495,154 @@ impl RecordSig {
             &self.key_state_head,
             &self.signature,
         )
+    }
+}
+
+/// The inputs of [`RecordSigRequest::new`].
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSigRequestConfig<'a> {
+    /// The context's held `genesis_hash`.
+    pub genesis: &'a HeldGenesis,
+    /// The operator's current host assignment for that context.
+    pub assignment: &'a CurrentAssignment,
+    /// The adopted key-event log of the assigning operator; the request is
+    /// made at its head.
+    pub operator_state: &'a ResolvedState,
+    /// The `record_digest` the signature covers.
+    pub record_digest: [u8; 32],
+}
+
+/// Why no record signature can be requested under an assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RecordSigRequestError {
+    /// The key-event log handed in is another identity's than the
+    /// assignment's operator.
+    #[error("the key-event log is another operator's than the assignment's")]
+    OperatorMismatch,
+    /// The current assignment was accepted for another context, so it
+    /// assigns no host key in this one.
+    #[error("the current assignment is for another context")]
+    KeyNotAssigned,
+    /// The operator's key state no longer supports the assignment: the
+    /// assignment is void at its head, or the host key is not `Current` in
+    /// a host role there.
+    #[error("the assignment is stale: {0}")]
+    Stale(HostAssignmentError),
+}
+
+/// A request for one operator's record signature over one `record_digest`,
+/// under the host key the operator's current assignment names
+/// (`05-contexts.md` §5.16.5 "Record signature").
+///
+/// The host runtime that holds the host key signs [`Self::digest`] and
+/// hands the signature to [`Self::signed`]. The request is neither `Clone`
+/// nor `Copy`, so each signature comes from one request.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecordSigRequest {
+    operator: Identifier,
+    host_key: [u8; 33],
+    host_wrap_key: [u8; 33],
+    key_state_head: [u8; 32],
+    record_digest: [u8; 32],
+    key: P256PublicKey,
+}
+
+impl RecordSigRequest {
+    /// A request at `operator_state`'s head.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordSigRequestError::OperatorMismatch`] when `operator_state` is
+    /// another identity's, checked first;
+    /// [`RecordSigRequestError::KeyNotAssigned`] when the assignment was
+    /// accepted under another `genesis_hash`; and
+    /// [`RecordSigRequestError::Stale`] when the assignment is void at the
+    /// head ([`HostAssignmentError::Void`]) or the host key is not `Current`
+    /// in a host role there ([`HostAssignmentError::Key`]).
+    pub fn new(config: RecordSigRequestConfig<'_>) -> Result<Self, RecordSigRequestError> {
+        let RecordSigRequestConfig {
+            genesis,
+            assignment,
+            operator_state,
+            record_digest,
+        } = config;
+        if operator_state.identifier() != assignment.operator() {
+            return Err(RecordSigRequestError::OperatorMismatch);
+        }
+        if assignment.genesis_hash() != genesis.genesis_hash() {
+            return Err(RecordSigRequestError::KeyNotAssigned);
+        }
+        if let Some(cause) = void_cause(assignment.assignment(), operator_state)
+            .map_err(RecordSigRequestError::Stale)?
+        {
+            return Err(RecordSigRequestError::Stale(HostAssignmentError::Void(
+                cause,
+            )));
+        }
+        let entry = current_host(operator_state, assignment.operator(), assignment.host_key())
+            .map_err(|error| RecordSigRequestError::Stale(error.into()))?;
+        Ok(Self {
+            operator: *assignment.operator(),
+            host_key: entry.host_key,
+            host_wrap_key: *assignment.host_wrap_key(),
+            key_state_head: operator_state.head_digest(),
+            record_digest,
+            key: entry.key,
+        })
+    }
+
+    /// The operator the signature is for.
+    #[must_use]
+    pub const fn operator(&self) -> &Identifier {
+        &self.operator
+    }
+
+    /// The host key that must sign.
+    #[must_use]
+    pub const fn host_key(&self) -> &[u8; 33] {
+        &self.host_key
+    }
+
+    /// The host wrapping key listed beside the host key.
+    #[must_use]
+    pub const fn host_wrap_key(&self) -> &[u8; 33] {
+        &self.host_wrap_key
+    }
+
+    /// The operator's key-state head the signature names.
+    #[must_use]
+    pub const fn key_state_head(&self) -> &[u8; 32] {
+        &self.key_state_head
+    }
+
+    /// `signer_digest`: the bytes the host key signs, and the bytes
+    /// [`ReceivedRecordSig::verify_log_anchored`] verifies.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        signer_digest(
+            &self.record_digest,
+            &self.operator,
+            &self.host_key,
+            &self.key_state_head,
+        )
+    }
+
+    /// The record signature, when `signature` verifies over
+    /// [`Self::digest`] under the host key in low-S form, as
+    /// [`ReceivedRecordSig::verify_log_anchored`] verifies it.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordSigError::Signature`] when it does not.
+    pub fn signed(self, signature: [u8; SIGNATURE_LEN]) -> Result<RecordSig, RecordSigError> {
+        verify_prehash_strict(&self.key, &self.digest(), &signature)
+            .map_err(RecordSigError::Signature)?;
+        Ok(RecordSig {
+            operator: self.operator,
+            host_key: self.host_key,
+            key_state_head: self.key_state_head,
+            signature,
+        })
     }
 }
 
