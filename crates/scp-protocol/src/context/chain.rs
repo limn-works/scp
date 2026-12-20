@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 
 use super::genesis::MAX_OPERATORS;
 use super::host_assignment::{CurrentAssignment, HostAssignmentError, void_cause};
-use super::submission::{CheckedSubmission, HeldGenesis, ItemKind, ReceiptSubject};
+use super::submission::{CheckedSubmission, HeldGenesis, ItemBytes, ItemKind, ReceiptSubject};
 use crate::bytes::Reader;
 use crate::crypto::anchored_key::{AnchoredHost, AnchoredKeyError, current_host, host_entry_at};
 
@@ -115,8 +115,8 @@ pub enum ChainItem<'a> {
     Context {
         /// The item's kind, 0x10 or 0x11.
         kind: ItemKind,
-        /// The item's bytes.
-        item: &'a [u8],
+        /// The item's bytes, no longer than `MAX_ITEM_BYTES`.
+        item: ItemBytes<'a>,
     },
 }
 
@@ -139,7 +139,7 @@ pub fn item_hash(genesis_hash: &[u8; 32], item: ChainItem<'_>) -> Result<[u8; 32
             let mut hasher = Sha256::new();
             hasher.update(ITEM_TAG);
             hasher.update([kind.byte()]);
-            hasher.update(item);
+            hasher.update(item.as_slice());
             Ok(hasher.finalize().into())
         }
     }

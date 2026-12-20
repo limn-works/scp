@@ -266,14 +266,17 @@ fn subscriber_submission_with_non_zero_class_refused() -> Result {
         mls: envelope.clone(),
         ..submission
     }
-    .encode()
-    .unwrap_or_default();
+    .encode()?
+    .into_vec();
     bytes[2] = 1;
     let class_1 = SubmissionError::KindClass {
         kind: 0x02,
         class: 1,
     };
-    assert_eq!(Submission::decode(&bytes), Err(class_1.clone()));
+    assert_eq!(
+        Submission::decode(ItemBytes::new(&bytes)?),
+        Err(class_1.clone())
+    );
     assert_eq!(SubscriberEnvelope::decode(&envelope), Err(class_1));
     Ok(())
 }
@@ -606,7 +609,7 @@ fn subscriber_submission_signed_passes_check() -> TestResult {
             mls: envelope_wire(&envelope),
         }
     );
-    let received = Submission::decode(&submission.encode()?)?;
+    let received = Submission::decode(submission.encode()?.as_item())?;
     let checked = subscriber(received, &state)?;
     let CheckedKind::Subscriber { envelope: checked } = checked.kind() else {
         return Err(format!("checked as {:?}", checked.kind()).into());

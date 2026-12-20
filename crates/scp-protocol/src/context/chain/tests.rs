@@ -114,7 +114,7 @@ fn entry_digest_matches_vector_113_position_1() -> TestResult {
             &genesis_hash,
             ChainItem::Context {
                 kind: ItemKind::ContextRecord,
-                item: &start,
+                item: ItemBytes::new(&start)?,
             },
         )?,
         previous_hash: founding.entry_digest(),
@@ -214,7 +214,9 @@ fn checked(submission: Submission) -> TestResult<CheckedSubmission> {
 /// Mutant (run, then restored): the outer hash for kind 0x05.
 #[test]
 fn item_hash_of_resubmission_is_inner_submission_hash() -> TestResult {
-    let resubmission = checked(Submission::decode(&hex::decode(VECTOR_115_RESUBMISSION)?)?)?;
+    let resubmission = checked(Submission::decode(ItemBytes::new(&hex::decode(
+        VECTOR_115_RESUBMISSION,
+    )?)?)?)?;
     assert_eq!(
         hex::encode(item_hash(
             &vector_101_genesis_hash()?,
@@ -270,7 +272,7 @@ fn context_item_hash_binds_kind() -> TestResult {
                 &genesis_hash,
                 ChainItem::Context {
                     kind,
-                    item: b"item"
+                    item: ItemBytes::new(b"item")?
                 }
             )?,
             sha256(&preimage)
