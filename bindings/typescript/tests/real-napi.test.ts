@@ -1347,6 +1347,50 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
   // 6. Event log
   // ---------------------------------------------------------------------------
 
+  describe("Governance ExtendTtl (real NAPI)", () => {
+    // Spec 05 §5.10.1: the only member's proposal carries every member's
+    // approval, so the ExtendTtl executes in the same call and lands one
+    // TtlExtended leaf. The SDK reads no deadline (the event log projects no
+    // TtlExtended payload field), so the test asserts the outcome, the leaf's
+    // presence, its actor and its timestamp.
+    test("an ExtendTtl in a one-member context executes at proposal", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const beforeSecs = Math.floor(Date.now() / 1000);
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          ceiling: ["messages:read", "governance:propose"],
+          governance: "single_admin",
+          ttlSeconds: 3600,
+        }),
+      );
+      const context = Context._fromHandle(scpInstance, ctx, admin.did);
+
+      const response = JSON.parse(
+        await scpInstance.contextGovernancePropose(
+          context,
+          JSON.stringify({ ExtendTtl: { additional_secs: 1800 } }),
+          admin.did,
+        ),
+      ) as { status: string; execution_result: string | null };
+      const afterSecs = Math.floor(Date.now() / 1000);
+
+      expect(response.status).toBe("Approved");
+      expect(response.execution_result).toBe("TtlExtended");
+      const extended = (
+        (await scpInstance.eventLogQuery(context)) as ReadonlyArray<{
+          eventType: string;
+          actorDid: string;
+          timestamp: number;
+        }>
+      ).filter((e) => e.eventType === "TtlExtended");
+      expect(extended.length).toBe(1);
+      expect(extended[0]?.actorDid).toBe(admin.did);
+      expect(extended[0]?.timestamp ?? 0).toBeGreaterThanOrEqual(beforeSecs);
+      expect(extended[0]?.timestamp ?? 0).toBeLessThanOrEqual(afterSecs);
+    });
+  });
+
   describe("Event log (real NAPI)", () => {
     test("queries events after context creation (ContextManager Merkle entries)", async () => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
