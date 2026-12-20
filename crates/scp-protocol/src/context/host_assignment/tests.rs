@@ -9,6 +9,7 @@ use crate::context::test_fixtures::{
     VECTOR_111_MEMBER_DIGEST, high_s, vector_101_genesis_hash,
 };
 use crate::test_kel::{Identity, TestResult, incept, key, point};
+use scp_kel::ResolvedState;
 
 /// The `genesis_hash` of the context the assignments below are for.
 const GENESIS: [u8; 32] = [0x6a; 32];
@@ -282,12 +283,73 @@ fn assignment_host_key_read_in_operators_log_only() -> TestResult {
     Ok(())
 }
 
-/// The current assignment among `held` at `id`'s state.
+/// Every order of `items`.
+fn permutations(items: &[VerifiedAssignment]) -> Vec<Vec<VerifiedAssignment>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut out = Vec::new();
+    for (i, first) in items.iter().enumerate() {
+        let mut rest = items.to_vec();
+        rest.remove(i);
+        for mut tail in permutations(&rest) {
+            tail.insert(0, *first);
+            out.push(tail);
+        }
+    }
+    out
+}
+
+/// A result with an equivocating pair taken in ascending order of the
+/// pair's encodings: the pair names the assignment `current_assignment`
+/// met first, so two orders of one held set give one pair in either order.
+fn unordered(
+    result: Result<CurrentAssignment, NoCurrentAssignment>,
+) -> Result<CurrentAssignment, NoCurrentAssignment> {
+    match result {
+        Err(NoCurrentAssignment::Equivocation(pair)) => {
+            let (a, b) = *pair;
+            let pair = if a.assignment().encode() <= b.assignment().encode() {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            Err(NoCurrentAssignment::Equivocation(Box::new(pair)))
+        }
+        other => other,
+    }
+}
+
+/// `current_assignment` over every order of `held`: asserts that each order
+/// gives one result, an equivocating pair taken unordered, and returns the
+/// result of `held`'s own order.
+fn current_in_every_order(
+    genesis: &HeldGenesis,
+    held: &[VerifiedAssignment],
+    state: &ResolvedState,
+) -> Result<CurrentAssignment, NoCurrentAssignment> {
+    let first = current_assignment(genesis, held, state);
+    for order in permutations(held) {
+        assert_eq!(
+            unordered(current_assignment(genesis, &order, state)),
+            unordered(first.clone()),
+            "held in the order {:?}",
+            order
+                .iter()
+                .map(VerifiedAssignment::order)
+                .collect::<Vec<_>>()
+        );
+    }
+    first
+}
+
+/// The current assignment among `held` at `id`'s state, in every order of
+/// `held`.
 fn current(
     held: &[VerifiedAssignment],
     id: &Identity,
 ) -> TestResult<Result<CurrentAssignment, NoCurrentAssignment>> {
-    Ok(current_assignment(&genesis(), held, &id.resolved()?))
+    Ok(current_in_every_order(&genesis(), held, &id.resolved()?))
 }
 
 /// Accepts `assignment` at `id`'s state.
@@ -367,7 +429,10 @@ fn equivocation_leaves_no_current_assignment_despite_lower_valid() -> TestResult
 }
 
 /// A valid assignment of a higher order than the equivocating pair is
-/// current.
+/// current, in every order of the three.
+///
+/// Mutant (run, then restored): `rival = None` deleted when a higher order
+/// replaces `top`; the order `[a, b, higher]` keeps `b` as a rival.
 #[test]
 fn higher_order_assignment_after_equivocation_is_current() -> TestResult {
     let id = operator()?;
@@ -477,7 +542,7 @@ fn void_cause_rejects_other_operators_state() -> TestResult {
     );
     let held = accept(&at_head(&id, 0, HOST_A)?, &id)?;
     assert_eq!(
-        current_assignment(&genesis(), &[held], &other.resolved()?),
+        current_in_every_order(&genesis(), &[held], &other.resolved()?),
         Err(NoCurrentAssignment::OperatorMismatch)
     );
     Ok(())
@@ -549,7 +614,7 @@ fn same_assignment_refused_as_current_after_rotation() -> TestResult {
 fn current_assignment_takes_verified_assignments() -> TestResult {
     let id = operator()?;
     let verified: VerifiedAssignment = accept(&at_head(&id, 0, HOST_A)?, &id)?;
-    assert!(current_assignment(&genesis(), &[verified], &id.resolved()?).is_ok());
+    assert!(current_in_every_order(&genesis(), &[verified], &id.resolved()?).is_ok());
     Ok(())
 }
 
@@ -616,5 +681,28 @@ fn anchored_assignment_names_its_context() -> TestResult {
     let id = operator()?;
     let anchored = at_head(&id, 0, HOST_A)?.verify_anchored(&genesis(), &id.resolved()?)?;
     assert_eq!(anchored.genesis_hash(), &GENESIS);
+    Ok(())
+}
+
+/// RCTX-006: an assignment whose signing `#active` key a later event drops
+/// `Compromised` still verifies as log-anchored evidence at its head, and
+/// `void_cause` reports the drop; a `Compromised` drop names no other
+/// cause than a `Superseded` one.
+///
+/// Mutant (run, then restored): `verify_anchored` returns an error for
+/// `AnchoredKey::Compromised`.
+#[test]
+fn anchored_assignment_after_active_key_compromised() -> TestResult {
+    let id = operator()?;
+    let assignment = at_head(&id, 0, HOST_A)?;
+    let compromised = id.rotate_dropping(ROTATED, KeyCondition::Compromised)?;
+    let state = compromised.resolved()?;
+    let anchored = assignment.verify_anchored(&genesis(), &state)?;
+    assert_eq!(anchored.assignment(), &assignment);
+    assert_eq!(anchored.genesis_hash(), &GENESIS);
+    assert_eq!(
+        void_cause(&assignment, &state)?,
+        Some(VoidCause::ActiveKeyDropped { at: 2 })
+    );
     Ok(())
 }
