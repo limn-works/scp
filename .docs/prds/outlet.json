@@ -2637,6 +2637,7 @@
         "docs/examples/python/tools.py",
         "docs/examples/swift/Tools.swift",
         "docs/examples/typescript/tools.ts",
+        "fuzz/Cargo.lock",
         "scripts/check-test-vectors-p256.py",
         "scripts/gen-outlet-catalog-hash-fixture.py",
         "scripts/gen-test-vectors-p256.py",
