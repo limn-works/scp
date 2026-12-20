@@ -3314,6 +3314,8 @@ evidence_hash:
 
 The proof names both operators, because each signed both entries.
 
+Pending re-derivation: an equivocation proof's `evidence` ends with the assignments of `09-security-model.md` §9.9.3, which this vector's bytes and `evidence_hash` predate.
+
 ### Vector 110: `context_update_run`
 
 ```
