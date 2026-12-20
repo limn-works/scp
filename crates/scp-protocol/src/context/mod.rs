@@ -82,7 +82,7 @@ pub use submission::{
     MlsHeaderError, MlsMessageHeader, MlsWireFormat, RejoinProof, ReseatRequest,
     SUBMISSION_VERSION, SUBMIT_AD_LEN, SUBMIT_AD_TAG, SUBSCRIBER_SUBMIT_TAG, SideError, SideField,
     Submission, SubmissionError, SubmissionField, SubmissionKind, SubmitAd, SubscriberEnvelope,
-    SubscriberSignatureError, read_mls_message_header, split_authenticated_data,
+    SubscriberSignatureError, split_authenticated_data,
 };
 pub use templates::{TemplateError, template_params, validate_against_template};
 

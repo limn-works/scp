@@ -443,7 +443,7 @@ fn mls_header_reads_both_framings() -> Result<(), MlsHeaderError> {
         let aad = patterned(aad_len);
         let bytes = private_message(b"group-1", 9, 3, &aad);
         assert_eq!(
-            read_mls_message_header(&bytes)?,
+            MlsMessageHeader::decode(&bytes)?,
             MlsMessageHeader {
                 wire_format: MlsWireFormat::PrivateMessage,
                 group_id: b"group-1",
@@ -455,7 +455,7 @@ fn mls_header_reads_both_framings() -> Result<(), MlsHeaderError> {
         );
         let bytes = public_message(b"g", 0x0102_0304_0506_0708, 5, &aad, 1);
         assert_eq!(
-            read_mls_message_header(&bytes)?,
+            MlsMessageHeader::decode(&bytes)?,
             MlsMessageHeader {
                 wire_format: MlsWireFormat::PublicMessage,
                 group_id: b"g",
@@ -482,13 +482,13 @@ fn mls_header_reads_each_sender_type() -> Result<(), MlsHeaderError> {
     };
     for sender in [&[1, 0, 0, 0, 4][..], &[2, 0, 0, 0, 1], &[3], &[4]] {
         let bytes = with_sender(sender);
-        let header = read_mls_message_header(&bytes)?;
+        let header = MlsMessageHeader::decode(&bytes)?;
         assert_eq!(header.authenticated_data, &[0xaa, 0xbb]);
         assert_eq!(header.content_type, MlsContentType::Proposal);
     }
     for bad in [0, 5] {
         assert_eq!(
-            read_mls_message_header(&with_sender(&[bad])),
+            MlsMessageHeader::decode(&with_sender(&[bad])),
             Err(MlsHeaderError::UnknownSenderType(bad))
         );
     }
@@ -502,14 +502,14 @@ fn mls_header_rejects_unassigned_values() {
     let mut bytes = private_message(b"g", 1, 2, b"");
     bytes[1] = 2;
     assert_eq!(
-        read_mls_message_header(&bytes),
+        MlsMessageHeader::decode(&bytes),
         Err(MlsHeaderError::UnsupportedVersion(2))
     );
     for wire_format in [0, 3, 4, 5] {
         let mut bytes = private_message(b"g", 1, 2, b"");
         bytes[3] = wire_format;
         assert_eq!(
-            read_mls_message_header(&bytes),
+            MlsMessageHeader::decode(&bytes),
             Err(MlsHeaderError::UnsupportedWireFormat(u16::from(
                 wire_format
             )))
@@ -517,7 +517,7 @@ fn mls_header_rejects_unassigned_values() {
     }
     for content_type in [0, 4] {
         assert_eq!(
-            read_mls_message_header(&private_message(b"g", 1, content_type, b"")),
+            MlsMessageHeader::decode(&private_message(b"g", 1, content_type, b"")),
             Err(MlsHeaderError::UnknownContentType(content_type))
         );
     }
@@ -534,15 +534,15 @@ fn mls_header_rejects_invalid_and_non_minimal_sizes() {
         out
     };
     assert_eq!(
-        read_mls_message_header(&with_group_size(&[0xc0])),
+        MlsMessageHeader::decode(&with_group_size(&[0xc0])),
         Err(MlsHeaderError::InvalidLengthPrefix)
     );
     assert_eq!(
-        read_mls_message_header(&with_group_size(&[0x40, 0x3f])),
+        MlsMessageHeader::decode(&with_group_size(&[0x40, 0x3f])),
         Err(MlsHeaderError::NonMinimalLength)
     );
     assert_eq!(
-        read_mls_message_header(&with_group_size(&[0x80, 0x00, 0x3f, 0xff])),
+        MlsMessageHeader::decode(&with_group_size(&[0x80, 0x00, 0x3f, 0xff])),
         Err(MlsHeaderError::NonMinimalLength)
     );
 }
@@ -555,7 +555,7 @@ fn mls_header_truncated_anywhere_rejected() {
     let header_len = bytes.len() - 4;
     for len in 0..header_len {
         assert_eq!(
-            read_mls_message_header(&bytes[..len]),
+            MlsMessageHeader::decode(&bytes[..len]),
             Err(MlsHeaderError::Truncated),
             "cut at {len}"
         );
@@ -564,7 +564,7 @@ fn mls_header_truncated_anywhere_rejected() {
     past.extend_from_slice(&[0xbf, 0xff, 0xff, 0xff]);
     past.extend_from_slice(&[0; 12]);
     assert_eq!(
-        read_mls_message_header(&past),
+        MlsMessageHeader::decode(&past),
         Err(MlsHeaderError::Truncated)
     );
 }
