@@ -39,6 +39,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::errors::CATALOG_KEY_MAX_BYTES;
+
 /// Maximum number of entries permitted in an outlet `message_catalog`
 /// (spec §5.4.1).
 ///
@@ -98,6 +100,17 @@ pub enum MessageTemplateError {
         /// The offending template's UTF-8 byte length.
         actual: usize,
     },
+
+    /// The supplied `key` exceeds [`CATALOG_KEY_MAX_BYTES`] (256 bytes), its
+    /// segments and dots counted (§5.4.1, `09-security-model.md` §9.18.A).
+    #[error(
+        "catalog key is {actual} bytes (max {max})",
+        max = CATALOG_KEY_MAX_BYTES,
+    )]
+    KeyTooLong {
+        /// The key's length in bytes.
+        actual: usize,
+    },
 }
 
 /// A single registered message template inside an outlet `message_catalog`
@@ -126,7 +139,8 @@ pub enum MessageTemplateError {
 pub struct MessageTemplate {
     /// Catalog key — dotted-segment slug per §5.4.1.
     ///
-    /// Format: `^[a-z][a-z0-9-]{0,63}(\.[a-z][a-z0-9-]{0,63})*$`. Used both
+    /// Format: `^[a-z][a-z0-9-]{0,63}(\.[a-z][a-z0-9-]{0,63})*$`, at most
+    /// [`CATALOG_KEY_MAX_BYTES`] bytes. Used both
     /// as the lookup key in the catalog and as the input to
     /// `HMAC-SHA-256(outlet_message_key, key.as_bytes())[..32]` for the
     /// §5.4.4 wire-time `OutletError.message` field.
@@ -163,7 +177,9 @@ impl MessageTemplate {
     }
 }
 
-/// Returns `Ok(())` if `key` matches the §5.4.1 catalog-key grammar, else
+/// Returns `Ok(())` if `key` is at most [`CATALOG_KEY_MAX_BYTES`] and
+/// matches the §5.4.1 catalog-key grammar, else
+/// [`MessageTemplateError::KeyTooLong`] or
 /// [`MessageTemplateError::MalformedKey`].
 ///
 /// Implemented as a hand-rolled byte scanner rather than pulling in a regex
@@ -171,6 +187,9 @@ impl MessageTemplate {
 /// registration hot path. The behavior is byte-for-byte equivalent to
 /// `^[a-z][a-z0-9-]{0,63}(\.[a-z][a-z0-9-]{0,63})*$`.
 pub(crate) fn validate_key(key: &str) -> Result<(), MessageTemplateError> {
+    if key.len() > CATALOG_KEY_MAX_BYTES {
+        return Err(MessageTemplateError::KeyTooLong { actual: key.len() });
+    }
     // Empty keys never match the grammar (the leading-letter clause requires
     // at least one byte).
     if key.is_empty() {
@@ -306,9 +325,25 @@ mod tests {
             .collect();
         assert_eq!(segment.len(), 64);
         MessageTemplate::try_new(segment.clone(), "x").unwrap();
-        // Same segment repeated across 4 dotted parts is also valid.
-        let key = format!("{segment}.{segment}.{segment}.{segment}");
+        // Same segment repeated across 3 dotted parts is also valid.
+        let key = format!("{segment}.{segment}.{segment}");
         MessageTemplate::try_new(key, "x").unwrap();
+    }
+
+    /// A key of [`CATALOG_KEY_MAX_BYTES`] is accepted and one byte more is
+    /// refused, each made of segments the grammar admits.
+    #[test]
+    fn a_256_byte_key_is_accepted_and_257_refused() {
+        let segment = "a".repeat(64);
+        let key = |last: usize| format!("{segment}.{segment}.{segment}.{}", "b".repeat(last));
+        assert_eq!(key(61).len(), CATALOG_KEY_MAX_BYTES);
+        MessageTemplate::try_new(key(61), "x").unwrap();
+        assert_eq!(
+            MessageTemplate::try_new(key(62), "x").unwrap_err(),
+            MessageTemplateError::KeyTooLong {
+                actual: CATALOG_KEY_MAX_BYTES + 1
+            }
+        );
     }
 
     #[test]

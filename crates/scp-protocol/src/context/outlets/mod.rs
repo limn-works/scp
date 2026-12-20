@@ -90,8 +90,8 @@ pub use policy::{
 };
 pub use registration::{
     ContextReadAreas, OutletRegistration, OutletRegistrationTerms, OutletSchemaPart,
-    OutletSignatureError, RegistrationError, UnsignedOutletRegistration, capability_lists_overlap,
-    verify_outlet_registration_signature,
+    OutletSignatureError, OutletTestVectorPart, RegistrationError, UnsignedOutletRegistration,
+    capability_lists_overlap, verify_outlet_registration_signature,
 };
 pub use registry::{
     OutletCost, OutletRegistry, OutletSchema, OutletTestVector, OutletVerificationResult,
@@ -140,9 +140,15 @@ pub const MAX_OUTLET_NAME_BYTES: usize = 256;
 /// bytes (§5.4.1).
 pub const MAX_OUTLET_DESCRIPTION_BYTES: usize = 4_096;
 
-/// Longest serialized form of `schema`'s input schema and of its output
-/// schema (§5.4.1, "Max 64 KiB serialized"): the bytes of its JSON text.
+/// Longest serialized form of each of `schema`'s input, output and present
+/// aggregate schemas (§5.4.1, `09-security-model.md` §9.18.A): the bytes of
+/// its JSON text.
 pub const MAX_OUTLET_SCHEMA_BYTES: usize = 64 * 1_024;
+
+/// Longest JSON text of a test vector's `input`, and of its
+/// `expected_output`, each alone (§5.4.1, `09-security-model.md` §9.18.A):
+/// the per-schema bound, since each is an instance of a schema.
+pub const MAX_OUTLET_TEST_VECTOR_VALUE_BYTES: usize = MAX_OUTLET_SCHEMA_BYTES;
 
 /// Most entries `test_vectors` holds (§5.4.1).
 pub const MAX_OUTLET_TEST_VECTORS: usize = 100;
