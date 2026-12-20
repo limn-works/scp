@@ -12,7 +12,10 @@ categories = ["cryptography", "network-programming"]
 [features]
 # Turns on `scp-runtime-core/testing` and compiles this crate's `testing_access`
 # module, which other runtime crates' tests call. Only test builds enable it.
-testing = ["scp-runtime-core/testing", "scp-runtime-types/testing"]
+# Compiles the `running` module, the running-context domain, with
+# `scp-runtime-core`'s context host.
+context-store = ["scp-runtime-core/context-store"]
+testing = ["context-store", "scp-runtime-core/testing", "scp-runtime-types/testing"]
 
 [dependencies]
 scp-runtime-types = { workspace = true }
@@ -61,6 +64,7 @@ scp-runtime-queries = { path = "../scp-runtime-queries", features = ["testing"] 
 scp-runtime-saga = { path = "../scp-runtime-saga", features = ["testing"] }
 scp-runtime-lifecycle-control = { path = "../scp-runtime-lifecycle-control", features = ["testing"] }
 dashmap = { workspace = true }
+tempfile = "3"
 
 [lints]
 workspace = true
