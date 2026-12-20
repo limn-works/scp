@@ -60,7 +60,7 @@ pub use chain::{
     ChainEntry, ChainEntryFields, ChainError, ChainField, ChainItem, CountedRecordSig,
     ENTRY0_PREVIOUS, HostKeyStanding, RECORD_SIG_LEN, ReceivedChainEntry, ReceivedRecordSig,
     RecordSig, RecordSigError, RecordSigRequest, RecordSigRequestConfig, RecordSigRequestError,
-    entry_digest, item_hash, signer_digest,
+    SignedRecord, StaleCause, item_hash,
 };
 pub use export::{EXPORT_SCOPE_TAG_FULL, EXPORT_SCOPE_TAG_PUBLIC};
 pub use governance::{
@@ -78,7 +78,7 @@ pub use group_context_extension::{
     SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextBindingError, ScpContextExtension, ScpContextGenesis,
 };
 pub use host_assignment::{
-    AnchoredAssignment, AssignmentKeyField, CurrentAssignment, HOST_ASSIGN_TAG,
+    AnchoredAssignment, AssignmentInForce, AssignmentKeyField, CurrentAssignment, HOST_ASSIGN_TAG,
     HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError, NoCurrentAssignment,
     VerifiedAssignment, VoidCause, current_assignment, void_cause,
 };

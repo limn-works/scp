@@ -15,15 +15,14 @@
 //! to exactly its bytes, because each form is canonical: fixed-width
 //! fields, an exact signature count and no byte after the last field. An
 //! accepted chain entry carries at most `MAX_OPERATORS` record signatures
-//! in strictly ascending byte order of operators, its `entry_digest` is
-//! `entry_digest` over its header fields, and a position-0 entry names the
-//! genesis record and SHA-256(0x00).
+//! in strictly ascending byte order of operators, and a position-0 entry
+//! names the genesis record and SHA-256(0x00).
 
 use libfuzzer_sys::fuzz_target;
 use scp_protocol::context::genesis::MAX_OPERATORS;
 use scp_protocol::context::{
     ENTRY0_PREVIOUS, HOST_ASSIGNMENT_LEN, HostAssignment, RECORD_SIG_LEN, ReceivedChainEntry,
-    ReceivedRecordSig, entry_digest,
+    ReceivedRecordSig,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -46,15 +45,6 @@ fuzz_target!(|data: &[u8]| {
             assert!(pair[0].operator.as_bytes() < pair[1].operator.as_bytes());
         }
         let fields = entry.fields();
-        assert_eq!(
-            entry.entry_digest(),
-            entry_digest(
-                &fields.genesis_hash,
-                fields.position,
-                &fields.item_hash,
-                &fields.previous_hash
-            )
-        );
         if fields.position == 0 {
             assert_eq!(fields.item_hash, fields.genesis_hash);
             assert_eq!(fields.previous_hash, ENTRY0_PREVIOUS);
