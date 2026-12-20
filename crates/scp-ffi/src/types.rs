@@ -405,7 +405,12 @@ mod tests {
             let dict = PyDict::new(py);
             dict.set_item("x", py.eval(c"10**400", None, None).unwrap())
                 .unwrap();
-            assert!(py_dict_to_json(&dict).is_err());
+            let message = py_dict_to_json(&dict).unwrap_err().to_string();
+            assert!(
+                message.contains(scp_ffi_common::error_codes::VALID_7001)
+                    && message.contains("integer is beyond the range of a double"),
+                "{message}"
+            );
         });
     }
 

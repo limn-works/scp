@@ -6990,9 +6990,12 @@ mod tests {
         // Direct set always rejects — must use governance (#728).
         let json = r#"{"locked":false,"cost_schedule":{"currency":"USD","per_message":null,"per_outlet_call":"100","per_join":null,"per_period":null,"per_byte_stored":null},"payment_adapters":[],"pricing_formula":null,"payee":"did:dht:z6MkTest"}"#;
         let result = context_set_economic_policy_on(&bi, &mut handle, json.to_owned());
+        let message = result
+            .expect_err("direct set must be rejected — use governance")
+            .to_string();
         assert!(
-            result.is_err(),
-            "direct set must be rejected — use governance"
+            message.contains(codes::CTX_2013) && message.contains("must go through governance"),
+            "{message}"
         );
         // Policy should remain unchanged.
         assert!(
@@ -9939,7 +9942,8 @@ mod tests {
             .await
             .expect_err("a malformed definition must be refused");
         assert!(
-            malformed.to_string().contains("invalid input_schema")
+            malformed.to_string().contains(codes::VALID_7035)
+                && malformed.to_string().contains("invalid input_schema")
                 && !malformed
                     .to_string()
                     .contains(scp_ffi_common::CONTEXT_NOT_ACTIVE_WITHHELD),

@@ -8472,24 +8472,31 @@ mod tests {
 
     #[test]
     fn set_economic_policy_always_rejects_requires_governance() {
-        // Build a fresh `PyBridgeInstance` via `__bi()` and mint the handle
-        // off of it so the affinity check passes and the
-        // governance-rejection path is what errors (not `SCP-PERM-3030`).
-        // Phase D (#1695) deleted the process-wide default bridge, so
-        // each test must construct its own instance.
+        // Mint the handle off the instance that refuses the set, so the
+        // affinity check passes and the governance refusal is what errors
+        // (not `SCP-PERM-3030`).
+        let scp = crate::scp::PyScp::new_in_memory_for_test();
         let mut handle = PyContextHandle::new(
-            &__bi(),
+            scp.bridge_instance(),
             "ctx-econ-1".to_owned(),
             "did:test:creator".to_owned(),
             default_params(),
         );
 
         let json = r#"{"locked":false,"cost_schedule":{"currency":"USD","per_message":"1","per_outlet_call":null,"per_join":null,"per_period":null,"per_byte_stored":null},"payment_adapters":[],"pricing_formula":null,"payee":"did:dht:z6MkPayee"}"#;
-        let scp = crate::scp::PyScp::new_in_memory_for_test();
-        let result = scp.set_economic_policy(&mut handle, json);
+        let err = scp
+            .set_economic_policy(&mut handle, json)
+            .expect_err("direct set must be rejected — use governance");
+        pyo3::prepare_freethreaded_python();
+        pyo3::Python::with_gil(|py| {
+            assert!(
+                err.is_instance_of::<pyo3::exceptions::PyPermissionError>(py),
+                "{err}"
+            );
+        });
         assert!(
-            result.is_err(),
-            "direct set must be rejected — use governance"
+            err.to_string().contains("must go through governance"),
+            "{err}"
         );
         assert!(handle.params.economic_policy.is_none());
     }

@@ -790,10 +790,18 @@ fn outlet_register_rejects_invalid_context() {
         set_required_outlet_fields(py, &reg);
 
         let scp = _scp_core::scp::PyScp::new_in_memory_for_test();
+        runtime::init_context_manager_for_test(scp.bridge_instance())
+            .expect("the test supervisor initializes");
         let result = scp.outlet_register(py, "nonexistent-ctx", &reg.as_borrowed());
         let message = result.unwrap_err().to_string();
-        // Every term is valid, so the refusal is the context layer's.
-        assert!(message.contains("SCP-CTX-"), "{message}");
+        // Every term is valid and a context manager is attached, so the
+        // refusal is the unknown context id's: the text every bridge gives a
+        // context no actor serves, which withholds whether it exists.
+        assert!(
+            message.contains("SCP-OUTLET-6003")
+                && message.contains(scp_ffi_common::CONTEXT_NOT_ACTIVE_WITHHELD),
+            "{message}"
+        );
     });
 }
 
@@ -818,7 +826,10 @@ fn outlet_register_rejects_empty_name() {
 
         let result = scp.outlet_register(py, &ctx_id, &reg.as_borrowed());
         let message = result.unwrap_err().to_string();
-        assert!(message.contains("name"), "{message}");
+        assert!(
+            message.contains("SCP-VALID-7000") && message.contains("outlet name must not be empty"),
+            "{message}"
+        );
     });
 }
 

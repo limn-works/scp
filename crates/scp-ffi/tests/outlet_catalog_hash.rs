@@ -194,6 +194,29 @@ fn outlet_catalog_hash_fixture_crosses_the_pyo3_bridge() {
     });
 }
 
+/// The whole-terms test's rows: a Query, whose cost the §5.4.2 floor holds
+/// at zero with no formula, and an Action whose amount is above 2^53, so it
+/// crosses as a Python int with no rounding, and which has a formula.
+const TERMS_ROWS: [(
+    &str,
+    scp_core::context::outlets::OutletKind,
+    u64,
+    Option<&str>,
+); 2] = [
+    (
+        "pyo3_terms_probe",
+        scp_core::context::outlets::OutletKind::Query,
+        0,
+        None,
+    ),
+    (
+        "pyo3_terms_action",
+        scp_core::context::outlets::OutletKind::Action,
+        9_007_199_254_740_993,
+        Some("per_call"),
+    ),
+];
+
 /// Every term of a registration dict whose fields all differ from their
 /// defaults reaches the stored `OutletRegistrationTerms` unchanged, but for
 /// the outlet id the name derives, the capabilities sorted, and the clock
@@ -201,8 +224,8 @@ fn outlet_catalog_hash_fixture_crosses_the_pyo3_bridge() {
 #[test]
 fn outlet_register_stores_every_term_of_the_dict() {
     use scp_core::context::outlets::{
-        ContextReadAreas, MessageTemplate, OutletCost, OutletKind, OutletRegistrationTerms,
-        OutletSchema, OutletTestVector,
+        ContextReadAreas, MessageTemplate, OutletCost, OutletRegistrationTerms, OutletSchema,
+        OutletTestVector,
     };
     pyo3::prepare_freethreaded_python();
     _scp_core::init_runtime().unwrap();
@@ -213,12 +236,18 @@ fn outlet_register_stores_every_term_of_the_dict() {
         let did = create_identity(scp.bridge_instance());
         let ctx_id = create_context(scp.bridge_instance(), &did);
 
-        // Every field but the operator, from one JSON text.
-        let reg = loads(
+        for (name, kind, amount, cost_formula) in TERMS_ROWS {
+            let cost = serde_json::json!({
+                "amount": amount, "currency": "EUR", "payee": "did:dht:z6MkPyPayee",
+                "cost_formula": cost_formula,
+            })
+            .to_string();
+            // Every field but the operator, from one JSON text.
+            let reg = loads(
             py,
-            r#"{
-                "name": "pyo3_terms_probe",
-                "kind": "Query",
+            &r#"{
+                "name": "NAME",
+                "kind": "KIND",
                 "description": "probes every stored term",
                 "implementation_hash": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
                 "reads_context": ["event_log", "outlet_registry"],
@@ -228,59 +257,66 @@ fn outlet_register_stores_every_term_of_the_dict() {
                     {"key": "rate.limited", "template": "Slow down"},
                     {"key": "busy", "template": "Try later"}
                 ],
-                "cost": {"amount": 0, "currency": "EUR", "payee": "did:dht:z6MkPyPayee"},
+                "cost": COST,
                 "schema": {
                     "input_schema": {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "number"}}},
                     "output_schema": {"type": "object", "title": "out"},
                     "aggregate_schema": {"type": "object", "title": "agg"}
                 }
-            }"#,
+            }"#
+            .replace("NAME", name)
+            .replace("KIND", &format!("{kind:?}"))
+            .replace("COST", &cost),
         )
         .downcast_into::<PyDict>()
         .unwrap();
-        reg.set_item("operator_did", &did).unwrap();
+            reg.set_item("operator_did", &did).unwrap();
 
-        let outlet_id = scp
-            .outlet_register(py, &ctx_id, &reg.as_borrowed())
-            .expect("outlet_register should succeed");
-        let stored = runtime::with_context(scp.bridge_instance(), &ctx_id, |rt| {
-            Ok(rt.outlet_registry.get(&outlet_id).expect("stored").clone())
-        })
-        .unwrap();
-        let expected = OutletRegistrationTerms {
-            outlet_id: "outlet-pyo3_terms_probe".to_owned(),
-            kind: OutletKind::Query,
-            reads_context: ContextReadAreas::EVENT_LOG.union(ContextReadAreas::OUTLET_REGISTRY),
-            declared_capabilities: vec!["messages:read".to_owned(), "outlet:register".to_owned()],
-            name: "pyo3_terms_probe".to_owned(),
-            description: "probes every stored term".to_owned(),
-            schema: OutletSchema {
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {"a": {"type": "string"}, "b": {"type": "number"}}
+            let outlet_id = scp
+                .outlet_register(py, &ctx_id, &reg.as_borrowed())
+                .expect("outlet_register should succeed");
+            let stored = runtime::with_context(scp.bridge_instance(), &ctx_id, |rt| {
+                Ok(rt.outlet_registry.get(&outlet_id).expect("stored").clone())
+            })
+            .unwrap();
+            let expected = OutletRegistrationTerms {
+                outlet_id: format!("outlet-{name}"),
+                kind,
+                reads_context: ContextReadAreas::EVENT_LOG.union(ContextReadAreas::OUTLET_REGISTRY),
+                declared_capabilities: vec![
+                    "messages:read".to_owned(),
+                    "outlet:register".to_owned(),
+                ],
+                name: name.to_owned(),
+                description: "probes every stored term".to_owned(),
+                schema: OutletSchema {
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}, "b": {"type": "number"}}
+                    }),
+                    output_schema: serde_json::json!({"type": "object", "title": "out"}),
+                    aggregate_schema: Some(serde_json::json!({"type": "object", "title": "agg"})),
+                },
+                implementation_hash: [0x5a; 32],
+                test_vectors: vec![OutletTestVector {
+                    input: serde_json::json!({"a": "x"}),
+                    expected_output: serde_json::json!({"n": 1}),
+                    description: "one".to_owned(),
+                }],
+                operator_did: did.as_str().into(),
+                cost: Some(OutletCost {
+                    amount: scp_core::economy::Amount(amount),
+                    currency: scp_core::economy::CurrencyCode::from_code("EUR").unwrap(),
+                    payee: "did:dht:z6MkPyPayee".into(),
+                    cost_formula: cost_formula.map(str::to_owned),
                 }),
-                output_schema: serde_json::json!({"type": "object", "title": "out"}),
-                aggregate_schema: Some(serde_json::json!({"type": "object", "title": "agg"})),
-            },
-            implementation_hash: [0x5a; 32],
-            test_vectors: vec![OutletTestVector {
-                input: serde_json::json!({"a": "x"}),
-                expected_output: serde_json::json!({"n": 1}),
-                description: "one".to_owned(),
-            }],
-            operator_did: did.as_str().into(),
-            cost: Some(OutletCost {
-                amount: scp_core::economy::Amount(0),
-                currency: scp_core::economy::CurrencyCode::from_code("EUR").unwrap(),
-                payee: "did:dht:z6MkPyPayee".into(),
-                cost_formula: None,
-            }),
-            message_catalog: vec![
-                MessageTemplate::try_new("rate.limited", "Slow down").unwrap(),
-                MessageTemplate::try_new("busy", "Try later").unwrap(),
-            ],
-            registered_at: stored.registered_at,
-        };
-        assert_eq!(stored, expected);
+                message_catalog: vec![
+                    MessageTemplate::try_new("rate.limited", "Slow down").unwrap(),
+                    MessageTemplate::try_new("busy", "Try later").unwrap(),
+                ],
+                registered_at: stored.registered_at,
+            };
+            assert_eq!(stored, expected, "{name}");
+        }
     });
 }

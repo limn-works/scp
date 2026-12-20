@@ -26667,8 +26667,8 @@ mod tests {
         let json = r#"{"locked":false,"cost_schedule":{"currency":"USD","per_message":null,"per_outlet_call":"100","per_join":null,"per_period":null,"per_byte_stored":null},"payment_adapters":[],"pricing_formula":null,"payee":"did:dht:z6MkTest"}"#;
         let result = scp.set_economic_policy(Arc::clone(&handle), json.to_owned());
         assert!(
-            result.is_err(),
-            "direct set must be rejected — use governance"
+            matches!(&result, Err(ScpError::Permission { code, .. }) if code == codes::CTX_2013),
+            "direct set must be rejected — use governance: {result:?}"
         );
 
         // Policy should remain None.
@@ -30085,16 +30085,32 @@ mod tests {
         };
         let args = serde_json::json!({"a": 1});
 
-        for (context_id, outlet, arguments) in [
-            ("ctx-unknown", "calculator", args.clone()),
-            ("ctx-test", "nonexistent", args.clone()),
+        for (context_id, outlet, arguments, refusal) in [
+            (
+                "ctx-unknown",
+                "calculator",
+                args.clone(),
+                "context 'ctx-unknown' not found in handle registry",
+            ),
+            (
+                "ctx-test",
+                "nonexistent",
+                args.clone(),
+                "outlet 'nonexistent' not found in context 'ctx-test'",
+            ),
             // Registered, but no handler: nothing would run.
-            ("ctx-test", "calculator", args.clone()),
+            (
+                "ctx-test",
+                "calculator",
+                args.clone(),
+                "outlet 'calculator' in context 'ctx-test' has no registered handler",
+            ),
         ] {
-            assert!(
-                provider
-                    .run_outlet(context_id, outlet, arguments, authorize)
-                    .is_err()
+            assert_eq!(
+                provider.run_outlet(context_id, outlet, arguments, authorize),
+                Err(scp_mcp::server::OutletInvokeError::Failed(
+                    refusal.to_owned()
+                )),
             );
         }
         assert_eq!(asked.get(), 0, "a refused call must not spend the token");
@@ -33140,10 +33156,30 @@ mod tests {
         let (handle, _key) =
             callback_context_handle(&scp, &["messages:read", "outlet:register"]).await;
         let operator = handle.creator_did.clone();
-        let definition = OutletDefinition {
-            name: "uniffi-terms-probe".to_owned(),
+        // A Query row, whose cost the §5.4.2 floor holds at zero with no
+        // formula, and an Action row whose amount is above 2^53, so it
+        // crosses as a u64 with no rounding, and which has a formula.
+        let rows = [
+            (
+                "uniffi-terms-probe",
+                OutletKind::Query,
+                scp_core::context::outlets::OutletKind::Query,
+                0_u64,
+                None,
+            ),
+            (
+                "uniffi-terms-action",
+                OutletKind::Action,
+                scp_core::context::outlets::OutletKind::Action,
+                9_007_199_254_740_993_u64,
+                Some("per_call".to_owned()),
+            ),
+        ];
+        for (name, bridge_kind, kind, amount, cost_formula) in rows {
+            let definition = OutletDefinition {
+            name: name.to_owned(),
             description: "probes every stored term".to_owned(),
-            kind: OutletKind::Query,
+            kind: bridge_kind,
             reads_context: vec![OutletReadArea::Messages, OutletReadArea::OutletRegistry],
             declared_capabilities: vec!["outlet:register".to_owned(), "messages:read".to_owned()],
             input_schema_json:
@@ -33157,10 +33193,10 @@ mod tests {
             ),
             implementation_hash: vec![0x5A; 32],
             cost: Some(OutletCostDefinition {
-                amount: 0,
+                amount,
                 currency: "EUR".to_owned(),
                 payee: "did:dht:z6MkUniffiPayee".to_owned(),
-                cost_formula: None,
+                cost_formula: cost_formula.clone(),
             }),
             message_catalog: vec![
                 OutletMessageTemplate {
@@ -33173,46 +33209,50 @@ mod tests {
                 },
             ],
         };
-        let outlet_id = scp
-            .outlet_register(Arc::clone(&handle), definition)
-            .await
-            .expect("outlet_register should succeed");
-        let stored = stored_outlet_terms(&handle, &outlet_id);
-        let expected = OutletRegistrationTerms {
-            outlet_id: "outlet-uniffi-terms-probe".to_owned(),
-            kind: scp_core::context::outlets::OutletKind::Query,
-            reads_context: ContextReadAreas::MESSAGES.union(ContextReadAreas::OUTLET_REGISTRY),
-            declared_capabilities: vec!["messages:read".to_owned(), "outlet:register".to_owned()],
-            name: "uniffi-terms-probe".to_owned(),
-            description: "probes every stored term".to_owned(),
-            schema: OutletSchema {
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {"a": {"type": "string"}, "b": {"type": "number"}}
+            let outlet_id = scp
+                .outlet_register(Arc::clone(&handle), definition)
+                .await
+                .expect("outlet_register should succeed");
+            let stored = stored_outlet_terms(&handle, &outlet_id);
+            let expected = OutletRegistrationTerms {
+                outlet_id: format!("outlet-{name}"),
+                kind,
+                reads_context: ContextReadAreas::MESSAGES.union(ContextReadAreas::OUTLET_REGISTRY),
+                declared_capabilities: vec![
+                    "messages:read".to_owned(),
+                    "outlet:register".to_owned(),
+                ],
+                name: name.to_owned(),
+                description: "probes every stored term".to_owned(),
+                schema: OutletSchema {
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}, "b": {"type": "number"}}
+                    }),
+                    output_schema: serde_json::json!({"type": "object", "title": "out"}),
+                    aggregate_schema: Some(serde_json::json!({"type": "object", "title": "agg"})),
+                },
+                implementation_hash: [0x5A; 32],
+                test_vectors: vec![OutletTestVector {
+                    input: serde_json::json!({"a": "x"}),
+                    expected_output: serde_json::json!({"n": 1}),
+                    description: "one".to_owned(),
+                }],
+                operator_did: operator.clone().into(),
+                cost: Some(OutletCost {
+                    amount: scp_core::economy::Amount(amount),
+                    currency: scp_core::economy::CurrencyCode::from_code("EUR").unwrap(),
+                    payee: "did:dht:z6MkUniffiPayee".into(),
+                    cost_formula,
                 }),
-                output_schema: serde_json::json!({"type": "object", "title": "out"}),
-                aggregate_schema: Some(serde_json::json!({"type": "object", "title": "agg"})),
-            },
-            implementation_hash: [0x5A; 32],
-            test_vectors: vec![OutletTestVector {
-                input: serde_json::json!({"a": "x"}),
-                expected_output: serde_json::json!({"n": 1}),
-                description: "one".to_owned(),
-            }],
-            operator_did: operator.into(),
-            cost: Some(OutletCost {
-                amount: scp_core::economy::Amount(0),
-                currency: scp_core::economy::CurrencyCode::from_code("EUR").unwrap(),
-                payee: "did:dht:z6MkUniffiPayee".into(),
-                cost_formula: None,
-            }),
-            message_catalog: vec![
-                MessageTemplate::try_new("rate.limited", "Slow down").unwrap(),
-                MessageTemplate::try_new("busy", "Try later").unwrap(),
-            ],
-            registered_at: stored.registered_at,
-        };
-        assert_eq!(stored, expected);
+                message_catalog: vec![
+                    MessageTemplate::try_new("rate.limited", "Slow down").unwrap(),
+                    MessageTemplate::try_new("busy", "Try later").unwrap(),
+                ],
+                registered_at: stored.registered_at,
+            };
+            assert_eq!(stored, expected, "{name}");
+        }
     }
 
     /// The read areas a definition names reach the bit set one bit each.
