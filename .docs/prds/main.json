@@ -12579,7 +12579,8 @@
         "Leaf timestamps read no clock.",
         "A duplicate leaf that arrives through replication leaves the log unchanged, and a different leaf at a held sequence is rejected.",
         "A crash between merge and append leaves the old state or the new state, never a mix.",
-        "The running context runs the same checks before it appends."
+        "The running context runs the same checks before it appends.",
+        "`receive_commit` reads a Commit's `authenticated_data` through RCTX-007's `split_authenticated_data`, in the context-leaf form when the committer's leaf is the context leaf and in the member form otherwise, hands only the block to the block decoder, and returns a member Commit's `ad`, one test per form."
       ],
       "actionItems": [
         "Wire the SCP-335 check into the member client's chain processing and into the running context's append path.",
