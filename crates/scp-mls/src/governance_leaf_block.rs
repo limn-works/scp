@@ -963,6 +963,55 @@ mod tests {
         assert_eq!(config(&loaded), before);
     }
 
+    /// openmls clears the AAD only when a build succeeds, so
+    /// `build_own_commit` clears it on a failed build: the next message the
+    /// group sends carries no block and no padding.
+    #[test]
+    fn a_failed_commit_build_leaves_no_block_on_the_next_message() {
+        let mut f = fixture();
+        let before = config(&f.alice);
+        let block = seal_block(&f.alice, &empty()).unwrap();
+        let outcome: Result<(), MlsError> = build_own_commit(&mut f.alice, block, |_, _, _| {
+            Err(MlsError::UpdateFailed("forced".to_string()))
+        });
+        assert!(
+            matches!(outcome, Err(MlsError::UpdateFailed(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(config(&f.alice), before);
+        let message = serialize_ciphertext(&encrypt(&mut f.alice, b"after").unwrap()).unwrap();
+        assert!(parse_private(&message).authenticated_data.is_empty());
+        assert_unpadded_application(&mut f.alice);
+    }
+
+    /// `set_padding` replaces the whole configuration, so it refuses a group
+    /// whose configuration is not SCP's; the Commit is not built and the
+    /// configuration is unchanged.
+    #[test]
+    fn a_group_whose_configuration_is_not_scps_builds_no_commit() {
+        let mut f = fixture();
+        let other = MlsGroupJoinConfig::builder()
+            .max_past_epochs(5)
+            .use_ratchet_tree_extension(true)
+            .build();
+        f.alice
+            .group
+            .as_mut()
+            .unwrap()
+            .set_configuration(f.alice.provider.storage(), &other)
+            .unwrap();
+        let Err(err) = propose_update(&mut f.alice, &empty(), &SystemClock) else {
+            panic!("a group with another configuration built a Commit");
+        };
+        assert!(
+            matches!(err, MlsError::UnexpectedGroupConfiguration),
+            "{err:?}"
+        );
+        assert_eq!(f.alice.epoch().unwrap(), 2);
+        assert!(inner(&f.alice).pending_commit().is_none());
+        assert_eq!(config(&f.alice), other);
+    }
+
     // Canonical-encoding checks.
 
     /// A block around an arbitrary 32,768-byte plaintext, sealed under the
@@ -1071,6 +1120,83 @@ mod tests {
         assert!(decode(&encode(&[])).unwrap().is_empty());
     }
 
+    // Spec 25 Vector 112: a known-answer block.
+
+    fn sha256(bytes: &[u8]) -> [u8; 32] {
+        <sha2::Sha256 as sha2::Digest>::digest(bytes).into()
+    }
+
+    /// `25-test-vectors.md` Vector 112 fixes the block of a `ContextExpired`
+    /// Commit sent in epoch 1 from leaf 0: the key is the first 16 bytes of
+    /// SHA-256(`SCP test vector governance leaf key`) in place of the
+    /// exporter output, the nonce the first 12 bytes of SHA-256(`SCP test
+    /// vector governance leaf nonce`), and the 271-byte body is
+    /// `[nil, [], [leaf], []]` (§7.3.1.1 "Body") around the vector's 263-byte
+    /// leaf. The group id, the additional data, and the block's SHA-256 are
+    /// the vector's literals, so a change to the layout, the AAD's field
+    /// order, widths, or byte order, or the AEAD turns this test red.
+    #[test]
+    fn the_block_of_vector_112_matches_spec_25() {
+        let key_bytes: [u8; 16] = sha256(b"SCP test vector governance leaf key")[..16]
+            .try_into()
+            .unwrap();
+        let nonce: [u8; 12] = sha256(b"SCP test vector governance leaf nonce")[..12]
+            .try_into()
+            .unwrap();
+        let group_id =
+            hex::decode("790c1b078b3404ac66ee4ae3f496b15af8fa2742f42fe4672e52f2c2fe422c79")
+                .unwrap();
+        let leaf = hex::decode(concat!(
+                "99ae436f6e7465787445787069726564d9446374782d633866316437383930363338313537386538313835313739316364393231626630373531393932653466",
+                "31396433346535326139366137323562386237386663ce6553ff100491c40691ce6553ff10dc00203cccdfccabcc96ccc3cccacce3cccdccf464ccd6ccfc30cc",
+                "92cc98cc98cceecc9eccb70f3a6033563476ccfcccb2ccaeccdcccf4ccfac4400000000000000000000000000000000000000000000000000000000000000000",
+                "0000000000000000000000000000000000000000000000000000000000000000a423637478c42000000000000000000000000000000000000000000000000000",
+                "00000000000000",
+            ))
+        .unwrap();
+        assert_eq!(leaf.len(), 263);
+        // fixarray(4), nil, fixarray(0), fixarray(1), bin16(263), leaf, fixarray(0).
+        let mut b = vec![0x94, 0xc0, 0x90, 0x91, 0xc5, 0x01, 0x07];
+        b.extend_from_slice(&leaf);
+        b.push(0x90);
+        assert_eq!(b.len(), 271);
+        let binding = BlockBinding {
+            group_id: &group_id,
+            epoch: 1,
+            sender_leaf_index: 0,
+        };
+        assert_eq!(
+            hex::encode(additional_data(&binding).unwrap()),
+            "534350470100000020790c1b078b3404ac66ee4ae3f496b15af8fa2742f42fe4672e52f2c2fe422c79000000000000000100000000"
+        );
+
+        let provider = InMemoryMlsProvider::default();
+        let key = BlockKey::from_bytes_for_test(key_bytes);
+        let block = encode_block(provider.crypto(), &key, &nonce, &binding, &b).unwrap();
+        assert_eq!(block.len(), 32_805);
+        assert_eq!(
+            hex::encode(sha256(&block)),
+            "189f5d13ef9e51a7ef8399ed9c6ee310865213968f5138c01e8de2d25ff35330"
+        );
+        assert_eq!(
+            decode_block(provider.crypto(), &key, &binding, &block)
+                .unwrap()
+                .as_slice(),
+            b.as_slice()
+        );
+        let mut flipped = key_bytes;
+        flipped[0] ^= 1;
+        assert_eq!(
+            decode_block(
+                provider.crypto(),
+                &BlockKey::from_bytes_for_test(flipped),
+                &binding,
+                &block
+            ),
+            Err(GovernanceLeafBlockError::TagMismatch)
+        );
+    }
+
     // The additional data binds group, epoch, and sender leaf.
 
     #[test]
@@ -1167,6 +1293,38 @@ mod tests {
                 GovernanceLeafBlockError::TagMismatch
             ))
         ));
+    }
+
+    /// §7.3.1.1 "Encryption" fixes the key as
+    /// `MLS-Exporter("SCP-GOVERNANCE-LEAF-V1", UTF-8 context_id, 16)`: Bob
+    /// exports it with the literal label and the literal text id and opens
+    /// the block Alice sealed.
+    #[test]
+    fn the_block_key_is_the_v1_exporter_output_for_the_text_context_id() {
+        let f = fixture();
+        let b = body(33);
+        let sealed = seal_block(&f.alice, &with_body(&b)).unwrap();
+        let bob = inner(&f.bob);
+        let secret = bob
+            .export_secret(
+                f.bob.provider.crypto(),
+                "SCP-GOVERNANCE-LEAF-V1",
+                b"ctx-4f1c0e9a5b7d3e2f",
+                16,
+            )
+            .unwrap();
+        let key = BlockKey::from_group_export(&secret).unwrap();
+        let binding = BlockBinding {
+            group_id: bob.group_id().as_slice(),
+            epoch: 2,
+            sender_leaf_index: own_index(&f.alice),
+        };
+        assert_eq!(
+            decode_block(f.bob.provider.crypto(), &key, &binding, &sealed)
+                .unwrap()
+                .as_slice(),
+            b.as_slice()
+        );
     }
 
     #[test]
@@ -1395,6 +1553,46 @@ mod tests {
         .into_commit()
         .tls_serialize_detached()
         .unwrap()
+    }
+
+    /// §7.3.1.1 "Canonical encoding": the `authenticated_data` of a Commit
+    /// whose committer is the context leaf is the block alone, 21 +
+    /// `ciphertext_len` bytes. A signed Commit whose `authenticated_data` is a
+    /// valid block with one byte before it (from Alice), or one byte after it
+    /// (from Carol), is refused
+    /// and merges nothing; the receive reads the whole field, not its last
+    /// 32,805 bytes. With the byte before, the magic is the first check the
+    /// shifted header fails; with the byte after, the length is.
+    #[test]
+    fn a_commit_whose_authenticated_data_is_more_than_the_block_is_refused() {
+        let mut f = fixture();
+        let mut before = vec![0u8];
+        before.extend(seal_block(&f.alice, &empty()).unwrap());
+        let commit = self_update_with_aad(&mut f.alice, before);
+        let err = receive_commit(&mut f.bob, CTX, &commit).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MlsError::GovernanceLeafBlock(GovernanceLeafBlockError::WrongMagic)
+            ),
+            "{err:?}"
+        );
+        assert_eq!(f.bob.epoch().unwrap(), 2);
+
+        let mut after = seal_block(&f.carol, &empty()).unwrap();
+        after.push(0);
+        let commit = self_update_with_aad(&mut f.carol, after);
+        let err = receive_commit(&mut f.bob, CTX, &commit).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MlsError::GovernanceLeafBlock(GovernanceLeafBlockError::WrongLength {
+                    len: 32_806
+                })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(f.bob.epoch().unwrap(), 2);
     }
 
     #[test]
