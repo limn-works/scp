@@ -4789,6 +4789,17 @@ pub async fn vote_on_proposal_inner(
 /// a direct execute can run it later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalHold {
+    /// A proposal decided under `Majority` holds fewer than
+    /// `floor(eligible / 2) + 1` approvals from the members holding
+    /// `GovernanceVote` (spec 07 §7.3.1.1); it never enters conflict tracking.
+    BelowMajorityFloor {
+        /// Approvals from distinct eligible voters.
+        approvals: usize,
+        /// `floor(eligible / 2) + 1`.
+        required: usize,
+        /// Members holding `GovernanceVote`.
+        eligible: usize,
+    },
     /// The conflict detection of ADR-031 §7 made the proposal the loser.
     LostConflict,
     /// A governance freeze (ADR-031 §7) holds every execution back.
@@ -4799,17 +4810,28 @@ pub enum ApprovalHold {
 
 impl std::fmt::Display for ApprovalHold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::LostConflict => "it lost a governance conflict",
-            Self::Freeze => "a governance freeze holds it back",
-            Self::Untracked => "the engine no longer holds it",
-        })
+        match self {
+            Self::BelowMajorityFloor {
+                approvals,
+                required,
+                eligible,
+            } => write!(
+                f,
+                "it holds {approvals} of the {required} approvals the Majority floor needs from {eligible} eligible voters"
+            ),
+            Self::LostConflict => f.write_str("it lost a governance conflict"),
+            Self::Freeze => f.write_str("a governance freeze holds it back"),
+            Self::Untracked => f.write_str("the engine no longer holds it"),
+        }
     }
 }
 
 /// Runs conflict detection on the `Approved` proposal `proposal_id`, appends
 /// its conflict leaves, and returns `None` when the proposal may execute, or
-/// the [`ApprovalHold`] that holds it back.
+/// the [`ApprovalHold`] that holds it back. A `Majority` proposal below the
+/// spec 07 §7.3.1.1 floor is held back first, before conflict detection, so
+/// it never enters `approved_proposals` and never wins a conflict it cannot
+/// execute.
 ///
 /// Every path that leaves a proposal `Approved` runs this step and then
 /// `execute_governance_action` when it returns `true`: a vote that completes
@@ -4830,6 +4852,21 @@ pub async fn clear_approved_proposal(
     let Some(proposal) = cell.governance().engine.get_proposal(proposal_id).cloned() else {
         return Ok(Some(ApprovalHold::Untracked));
     };
+    match check_majority_floor_of(cell, &proposal) {
+        Ok(()) => {}
+        Err(ContextError::MajorityFloorNotMet {
+            approvals,
+            required,
+            eligible,
+        }) => {
+            return Ok(Some(ApprovalHold::BelowMajorityFloor {
+                approvals,
+                required,
+                eligible,
+            }));
+        }
+        Err(other) => return Err(other),
+    }
     let conflict_events = detect_and_handle_conflicts(cell, deps, &proposal);
 
     // Conflict detected/resolved deterministically while processing this
@@ -6363,15 +6400,17 @@ pub async fn execute_governance_action(
         .await
 }
 
-/// Checks that an `ExtendTtl` or `PromoteContext` may execute now.
+/// Checks the `Majority` row of spec 07 §7.3.1.1 over the state `proposal`
+/// executes against: `eligible` is every member holding `GovernanceVote` now,
+/// so a voter that left or lost the capability counts for nothing.
 ///
-/// Either action executes only while every current member holds an approval
-/// on it and the context admits it (spec 07 §7.3.1.1, the approvals table and
-/// step 1.6). The members are read now, and may differ from the ones the
-/// engine approved under. Every other action passes.
-/// The `Majority` row of spec 07 §7.3.1.1 over the state `proposal` executes
-/// against: `eligible` is every member holding `GovernanceVote` now, so a
-/// voter that left or lost the capability counts for nothing.
+/// The one computation of the floor: [`clear_approved_proposal`] reads it to
+/// hold a proposal below the floor back before conflict tracking, and
+/// [`execute_governance_action`] reads it again for a direct execute.
+///
+/// # Errors
+///
+/// [`ContextError::MajorityFloorNotMet`] naming the counts.
 fn check_majority_floor_of(
     cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
     proposal: &GovernanceProposal,
@@ -6392,6 +6431,12 @@ fn check_majority_floor_of(
     )
 }
 
+/// Checks that an `ExtendTtl` or `PromoteContext` may execute now.
+///
+/// Either action executes only while every current member holds an approval
+/// on it and the context admits it (spec 07 §7.3.1.1, the approvals table and
+/// step 1.6). The members are read now, and may differ from the ones the
+/// engine approved under. Every other action passes.
 fn check_every_member_still_approves(
     cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
