@@ -97,7 +97,7 @@
       "gate": "gate-rctx-6",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/operator_binding.rs",
         "crates/scp-protocol/src/context/node_address.rs",
@@ -116,7 +116,7 @@
         "CI-feature `cargo clippy` over the touched crates passes."
       ],
       "actionItems": [
-        "Delete the `operator_binding` and `node_address` modules, their declarations and their callers.",
+        "Delete the `operator_binding` module and the `ContextNodeAddress` half of `node_address` (`ContextNodeAddress`, `VerifiedContextNodeAddress`, their separator and their error variants), their declarations and their callers; keep `NodeAddress` and `NodeBridge`, which `09-security-model.md` §9.5.2 defines and whose encoding the `05-contexts.md` §5.16.5 \"Address record\" carries as its `route_field`.",
         "Remove `context_key` from `scp-protocol` context code and from the runtime context builder.",
         "Remove the deleted types' entries from the vector generator and from `crates/scp-runtime/tests/test_vectors.rs`.",
         "Run the named tests and the CI-feature clippy over the touched crates."
