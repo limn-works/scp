@@ -493,18 +493,17 @@ fn pricing_formula_form(
     }))
 }
 
-/// A `CurrencyCode` as its 3 or 4 ASCII characters (general rule 3).
+/// A `CurrencyCode` as its 3 or 4 ASCII characters (general rule 3). The
+/// characters run up to the first NUL, so a character after a NUL leaves
+/// fewer than 3 and is refused.
 fn currency_form(code: CurrencyCode) -> Result<String, EconomicPolicyFormError> {
     let bytes = code.0;
     let len = bytes
         .iter()
         .position(|&byte| byte == 0)
         .unwrap_or(bytes.len());
-    let (text, padding) = bytes.split_at(len);
-    if !(3..=4).contains(&len)
-        || !text.iter().all(u8::is_ascii_graphic)
-        || padding.iter().any(|&byte| byte != 0)
-    {
+    let text = &bytes[..len];
+    if !(3..=4).contains(&len) || !text.iter().all(u8::is_ascii_graphic) {
         return Err(EconomicPolicyFormError::CurrencyCode(bytes));
     }
     Ok(text.iter().map(|&byte| char::from(byte)).collect())
