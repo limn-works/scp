@@ -20,7 +20,9 @@
 //! [`UnsignedOutletRegistration::sign`] or where custody holds it, and
 //! [`UnsignedOutletRegistration::with_signature`] attaches that signature.
 //! [`verify_outlet_registration_signature`] checks the signature as
-//! log-anchored evidence (§9.7.1).
+//! log-anchored evidence (§9.7.1), with §9.7.1's first-seen test for a key
+//! the operator's chain lists `Compromised`, and returns a
+//! [`VerifiedOutletRegistration`], the only proof that it holds.
 
 use std::collections::HashSet;
 use std::io;
@@ -34,6 +36,7 @@ use scp_did::{DID, Identifier};
 use scp_kel::ResolvedState;
 
 use super::hash::{outlet_registration_v3_digest, outlet_registration_v3_preimage};
+use crate::context::submission::FirstSeen;
 use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
 
 use super::message_catalog::{
@@ -633,9 +636,13 @@ pub enum OutletSignatureError {
     /// `key_state_head`, or is another identity's (§9.7.1).
     #[error("the operator's key at key_state_head: {0}")]
     OperatorKey(#[from] AnchoredKeyError),
-    /// The operator's key state lists the key `Compromised{from}` (§9.7.1).
-    #[error("the operator's key is listed Compromised from position {from}")]
-    Compromised {
+    /// The operator's chain lists the signing key `Compromised{from}` and
+    /// the caller holds no first-seen record for the registration, so
+    /// §9.7.1's log-anchored row gives no guarantee and the verifier refuses.
+    #[error(
+        "the operator's chain lists the signing key Compromised from position {from}, and no first-seen record admits it"
+    )]
+    CompromisedUnrecorded {
         /// The position the `Compromised` entry names.
         from: u64,
     },
@@ -784,24 +791,66 @@ impl OutletRegistration {
     }
 }
 
-/// Verifies `registration`'s operator signature as log-anchored evidence
+/// A registration whose operator signature
+/// [`verify_outlet_registration_signature`] verified as log-anchored evidence
 /// (§5.4, §9.7.1).
 ///
-/// The key is the `#active` key `Current` in `operator`, the operator's
-/// resolved key state, at the registration's `key_state_head`.
+/// That function is its only constructor and it derives no `Deserialize`, so
+/// a decoded or attached registration cannot stand in for a verified one:
 ///
-/// A key the operator's state now lists `Superseded` or `Retired` keeps the
-/// signature valid, because the key is read at `key_state_head`. §9.7.1's
-/// first-seen rule for a later `Compromised` marking stays the caller's.
+/// ```compile_fail,E0451
+/// use scp_protocol::context::outlets::{OutletRegistration, VerifiedOutletRegistration};
+/// fn forge(registration: OutletRegistration) -> VerifiedOutletRegistration {
+///     VerifiedOutletRegistration { registration }
+/// }
+/// ```
+///
+/// The positive control reads it:
+///
+/// ```
+/// use scp_protocol::context::outlets::{OutletRegistration, VerifiedOutletRegistration};
+/// fn read(verified: &VerifiedOutletRegistration) -> &OutletRegistration {
+///     verified.registration()
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedOutletRegistration {
+    registration: OutletRegistration,
+}
+
+impl VerifiedOutletRegistration {
+    /// The verified registration.
+    #[must_use]
+    pub const fn registration(&self) -> &OutletRegistration {
+        &self.registration
+    }
+
+    /// The verified registration, by value.
+    #[must_use]
+    pub fn into_registration(self) -> OutletRegistration {
+        self.registration
+    }
+}
+
+/// Verifies `registration`'s operator signature as log-anchored evidence
+/// (§5.4, §9.7.1) and returns it as a [`VerifiedOutletRegistration`].
+///
+/// The key is the `#active` key `Current` in `operator`, the operator's
+/// resolved key state, at the registration's `key_state_head`. A key the
+/// operator's chain now lists `Superseded` or `Retired` keeps the signature
+/// valid, because the key is read at `key_state_head`. A key the chain lists
+/// `Compromised` verifies only when `first_seen` is [`FirstSeen::Recorded`],
+/// §9.7.1's sole acceptance condition for such a key.
 ///
 /// # Errors
 ///
 /// [`OutletSignatureError`] names the first check that failed, in the order
-/// operator identifier, operator key, signature.
+/// operator identifier, operator key, first-seen, signature.
 pub fn verify_outlet_registration_signature(
-    registration: &OutletRegistration,
+    registration: OutletRegistration,
     operator: &ResolvedState,
-) -> Result<(), OutletSignatureError> {
+    first_seen: FirstSeen,
+) -> Result<VerifiedOutletRegistration, OutletSignatureError> {
     let operator_did = registration.terms.operator_did.0.as_str();
     let identifier: Identifier =
         operator_did
@@ -809,14 +858,21 @@ pub fn verify_outlet_registration_signature(
             .map_err(|_| OutletSignatureError::OperatorIdentifier {
                 operator: operator_did.to_owned(),
             })?;
-    let key = match active_at(operator, &identifier, &registration.key_state_head)? {
-        AnchoredKey::Uncompromised(key) => key,
-        AnchoredKey::Compromised { from, .. } => {
-            return Err(OutletSignatureError::Compromised { from });
+    let key = match (
+        active_at(operator, &identifier, &registration.key_state_head)?,
+        first_seen,
+    ) {
+        (
+            AnchoredKey::Uncompromised(key) | AnchoredKey::Compromised { key, .. },
+            FirstSeen::Recorded,
+        )
+        | (AnchoredKey::Uncompromised(key), FirstSeen::Unrecorded) => key,
+        (AnchoredKey::Compromised { from, .. }, FirstSeen::Unrecorded) => {
+            return Err(OutletSignatureError::CompromisedUnrecorded { from });
         }
     };
     verify_prehash_strict(&key, &registration.digest(), &registration.signature)?;
-    Ok(())
+    Ok(VerifiedOutletRegistration { registration })
 }
 
 /// The flat wire form of [`OutletRegistration`], §5.4.1's field order.
@@ -1387,9 +1443,22 @@ mod signed_tests {
         buf
     }
 
+    /// [`verify_outlet_registration_signature`] for a caller with no
+    /// first-seen record, as a member checking a registration live is.
+    fn verify(
+        registration: &OutletRegistration,
+        operator: &Identity,
+    ) -> Result<VerifiedOutletRegistration, OutletSignatureError> {
+        verify_outlet_registration_signature(
+            registration.clone(),
+            &operator.resolved().unwrap(),
+            FirstSeen::Unrecorded,
+        )
+    }
+
     fn signature_refused(registration: &OutletRegistration, operator: &Identity) {
         assert_eq!(
-            verify_outlet_registration_signature(registration, &operator.resolved().unwrap()),
+            verify(registration, operator),
             Err(OutletSignatureError::Signature(
                 P256Error::VerificationFailed
             ))
@@ -1413,7 +1482,7 @@ mod signed_tests {
         let op = operator()?;
         let registration = sign(terms(&op), &op);
         assert_eq!(registration.key_state_head(), &op.head);
-        verify_outlet_registration_signature(&registration, &op.resolved()?)?;
+        verify(&registration, &op)?;
         let signed = scp_crypto::p256::verify_prehash_strict(
             &key(1).public_key(),
             &sha(&hand_preimage(registration.terms(), &op.head)),
@@ -1607,7 +1676,7 @@ mod signed_tests {
                 &op.head
             ))
         );
-        verify_outlet_registration_signature(&decoded, &op.resolved()?)?;
+        verify(&decoded, &op)?;
         let plain = sign(terms(&op), &op);
         assert_eq!(plain.digest(), sha(&hand_preimage(plain.terms(), &op.head)));
         Ok(())
@@ -1659,7 +1728,45 @@ mod signed_tests {
         let op = operator()?;
         let registration = sign(terms(&op), &op);
         let rotated = op.rotate(4)?;
-        verify_outlet_registration_signature(&registration, &rotated.resolved()?)?;
+        verify(&registration, &rotated)?;
+        Ok(())
+    }
+
+    /// §9.7.1's first-seen test: a key the operator's chain lists
+    /// `Compromised` after the operator signed verifies the registration only
+    /// for a caller that recorded first-seen for it, and the signature is
+    /// still checked for that caller.
+    #[test]
+    fn a_later_compromised_key_needs_a_first_seen_record() -> TestResult {
+        let op = operator()?;
+        let (terms, head) = (terms(&op), op.head);
+        let registration = sign(terms.clone(), &op);
+        let state = op
+            .rotate_dropping(4, scp_did::KeyCondition::Compromised)?
+            .rotate(5)?
+            .resolved()?;
+        assert_eq!(
+            verify_outlet_registration_signature(
+                registration.clone(),
+                &state,
+                FirstSeen::Unrecorded
+            ),
+            Err(OutletSignatureError::CompromisedUnrecorded { from: 1 })
+        );
+        let verified = verify_outlet_registration_signature(
+            registration.clone(),
+            &state,
+            FirstSeen::Recorded,
+        )?;
+        assert_eq!(verified.registration(), &registration);
+        assert_eq!(verified.into_registration(), registration);
+        let forged = UnsignedOutletRegistration::new(terms, head)?.sign(&key(9))?;
+        assert_eq!(
+            verify_outlet_registration_signature(forged, &state, FirstSeen::Recorded),
+            Err(OutletSignatureError::Signature(
+                P256Error::VerificationFailed
+            ))
+        );
         Ok(())
     }
 
@@ -1678,7 +1785,7 @@ mod signed_tests {
         terms.operator_did = DID::from("did:dht:operator");
         let registration = sign(terms, &op);
         assert_eq!(
-            verify_outlet_registration_signature(&registration, &op.resolved()?),
+            verify(&registration, &op),
             Err(OutletSignatureError::OperatorIdentifier {
                 operator: "did:dht:operator".to_owned()
             })
@@ -1692,7 +1799,7 @@ mod signed_tests {
         let registration = sign(terms(&op), &op);
         let other = incept(0x41, 1, 0x43)?;
         assert_eq!(
-            verify_outlet_registration_signature(&registration, &other.resolved()?),
+            verify(&registration, &other),
             Err(OutletSignatureError::OperatorKey(
                 AnchoredKeyError::IdentityMismatch
             ))
@@ -1706,7 +1813,7 @@ mod signed_tests {
         let registration =
             UnsignedOutletRegistration::new(terms(&op), [0x55; 32])?.sign(&key(1))?;
         assert_eq!(
-            verify_outlet_registration_signature(&registration, &op.resolved()?),
+            verify(&registration, &op),
             Err(OutletSignatureError::OperatorKey(
                 AnchoredKeyError::HeadNotOnChain
             ))
@@ -1742,7 +1849,7 @@ mod signed_tests {
         let signature = sign_prehash_rfc6979(&key(1), &unsigned.digest())?;
         let attached = unsigned.clone().with_signature(signature);
         assert_eq!(attached, unsigned.sign(&key(1))?);
-        verify_outlet_registration_signature(&attached, &op.resolved()?)?;
+        verify(&attached, &op)?;
         Ok(())
     }
 

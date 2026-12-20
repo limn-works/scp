@@ -372,12 +372,13 @@ pub enum SenderRole<'a> {
 }
 
 /// Whether the verifier holds `09-security-model.md` §9.7.1's first-seen
-/// record for a subscriber item.
+/// record for a log-anchored item: a subscriber item, or an outlet
+/// registration (`05-contexts.md` §5.4).
 ///
 /// A record means it verified the item against an adopted chain for the
-/// subscriber that did not list the signing key `Compromised`, and recorded
-/// it with that verification, before it adopted the event that lists the
-/// key `Compromised`. Holding the bytes earlier is not a record.
+/// signer that did not list the signing key `Compromised`, and recorded it
+/// with that verification, before it adopted the event that lists the key
+/// `Compromised`. Holding the bytes earlier is not a record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstSeen {
     /// The caller recorded the item with such a verification.
