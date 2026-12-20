@@ -4,7 +4,9 @@
 //! `tests/conformance/vectors/outlet_registration_v3.json`: 18 known-input /
 //! known-output cases for the `SCP-OUTLET-REGISTRATION-V3:` preimage of spec
 //! 05 §5.4.1, each signed under the §25.2 reference P-256 key by Vector 111's
-//! admin operator at its genesis head, with the registration header each
+//! admin operator at its genesis head for one context after genesis (the
+//! file's `context_term`), with its digest under another context's term
+//! (`other_context_term`), the registration header each
 //! vector's terms give, and a rejection corpus of each case's V1 and V2
 //! preimages.
 //!
@@ -21,6 +23,7 @@
 //!
 //! ```text
 //! "SCP-OUTLET-REGISTRATION-V3:"
+//!   || context_term (32 bytes)
 //!   || BE32(len(outlet_id)) || outlet_id
 //!   || kind_byte || reads_context_byte || capabilities_hash
 //!   || BE32(len(name)) || name || description_hash
@@ -81,6 +84,26 @@ pub const REF_OPERATOR_DID: &str = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnj
 pub const REF_KEY_STATE_HEAD: &str =
     "9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1";
 
+/// The label whose SHA-256 is the file's `context_term`, the `genesis_hash`
+/// of the context every vector registers into (§25.24).
+pub const CONTEXT_TERM_LABEL: &str = "SCP test vector outlet registration context";
+
+/// The label whose SHA-256 is the file's `other_context_term`, another
+/// context's `genesis_hash` (§25.24).
+pub const OTHER_CONTEXT_TERM_LABEL: &str = "SCP test vector outlet registration other context";
+
+/// The file's `context_term`.
+#[must_use]
+pub fn context_term() -> [u8; 32] {
+    sha256_label(CONTEXT_TERM_LABEL.as_bytes())
+}
+
+/// The file's `other_context_term`.
+#[must_use]
+pub fn other_context_term() -> [u8; 32] {
+    sha256_label(OTHER_CONTEXT_TERM_LABEL.as_bytes())
+}
+
 /// Reference timestamp pinned across vectors for determinism (§25 convention).
 pub const REF_TIMESTAMP: u64 = 1_700_000_000;
 
@@ -97,6 +120,7 @@ pub struct OutletRegistrationVector {
     pub expected_header: String,
     pub operator_did: String,
     pub operator_public_key: String,
+    pub other_context_canonical_hash: String,
 }
 
 /// One rejection-corpus entry (§25.24.2).
@@ -118,6 +142,8 @@ pub struct OutletRegistrationVectorFile {
     pub spec_section: String,
     pub story: String,
     pub domain_separator: String,
+    pub context_term: String,
+    pub other_context_term: String,
     pub rejected_separators: Vec<String>,
     pub vectors: Vec<OutletRegistrationVector>,
     pub rejection_corpus: Vec<RejectionEntry>,
@@ -726,10 +752,15 @@ fn push_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
-/// The V3 preimage, concatenated from §5.4.1's list.
+/// The V3 preimage under `context_term`, concatenated from §5.4.1's list.
 #[must_use]
-pub fn compute_v3_preimage(reg: &OutletRegistrationTerms, key_state_head: &[u8; 32]) -> Vec<u8> {
+pub fn compute_v3_preimage(
+    reg: &OutletRegistrationTerms,
+    context_term: &[u8; 32],
+    key_state_head: &[u8; 32],
+) -> Vec<u8> {
     let mut buf = b"SCP-OUTLET-REGISTRATION-V3:".to_vec();
+    buf.extend_from_slice(context_term);
     push_prefixed(&mut buf, reg.outlet_id.as_bytes());
     buf.push(match reg.kind {
         OutletKind::Query => 0x00,
@@ -879,17 +910,24 @@ pub fn build_vector_file() -> OutletRegistrationVectorFile {
     let public_key = signing_key.public_key();
     let public_key_hex = hex::encode(public_key.to_compressed());
     let head = reference_key_state_head();
+    let term = context_term();
+    let other_term = other_context_term();
 
     let mut entries = Vec::with_capacity(18);
     let mut corpus = Vec::with_capacity(18);
 
     for (name, notes, reg) in reference_registrations() {
-        let preimage = compute_v3_preimage(&reg, &head);
+        let preimage = compute_v3_preimage(&reg, &term, &head);
         let digest = sha(&preimage);
         let signature = sign_prehash_rfc6979(&signing_key, &digest)
             .unwrap_or_else(|e| panic!("vector '{name}' must sign: {e:?}"));
         verify_prehash_strict(&public_key, &digest, &signature)
             .unwrap_or_else(|e| panic!("vector '{name}' must verify: {e:?}"));
+        let other_digest = sha(&compute_v3_preimage(&reg, &other_term, &head));
+        assert!(
+            verify_prehash_strict(&public_key, &other_digest, &signature).is_err(),
+            "vector '{name}' verifies under another context's term"
+        );
 
         let v1_preimage = compute_v1_rejected_preimage(&reg);
         let v2_preimage = compute_v2_preimage(&reg);
@@ -916,6 +954,7 @@ pub fn build_vector_file() -> OutletRegistrationVectorFile {
             expected_header: hex::encode(compute_header(&reg, &head, &signature)),
             operator_did: REF_OPERATOR_DID.to_owned(),
             operator_public_key: public_key_hex.clone(),
+            other_context_canonical_hash: hex::encode(other_digest),
         });
     }
 
@@ -925,6 +964,8 @@ pub fn build_vector_file() -> OutletRegistrationVectorFile {
             .to_owned(),
         story: "SCP-OUT-040".to_owned(),
         domain_separator: "SCP-OUTLET-REGISTRATION-V3:".to_owned(),
+        context_term: hex::encode(term),
+        other_context_term: hex::encode(other_term),
         rejected_separators: vec![
             "SCP-OUTLET-REGISTRATION-V2:".to_owned(),
             "SCP-TOOL-REGISTRATION-V1:".to_owned(),

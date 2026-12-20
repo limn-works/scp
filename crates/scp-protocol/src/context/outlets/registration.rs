@@ -15,7 +15,9 @@
 //!
 //! [`OutletRegistration`] is the signed registration §5.4.1 defines: the
 //! terms, the operator's `key_state_head`, and its P-256 signature over the
-//! V3 digest. An [`UnsignedOutletRegistration`] holds checked terms and the
+//! V3 digest, which covers the term of the context the operator signed for
+//! ([`OutletContext`]); the registration does not carry the term, and a
+//! verifier supplies its own context's. An [`UnsignedOutletRegistration`] holds checked terms and the
 //! head; the operator's key signs its digest, in memory through
 //! [`UnsignedOutletRegistration::sign`] or where custody holds it, and
 //! [`UnsignedOutletRegistration::with_signature`] attaches that signature.
@@ -35,7 +37,7 @@ use scp_crypto::p256::{
 use scp_did::{DID, Identifier};
 use scp_kel::ResolvedState;
 
-use super::hash::{outlet_registration_v3_digest, outlet_registration_v3_preimage};
+use super::hash::{OutletContext, outlet_registration_v3_digest, outlet_registration_v3_preimage};
 use crate::context::submission::FirstSeen;
 use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
 
@@ -651,8 +653,9 @@ pub enum OutletSignatureError {
     Signature(#[from] P256Error),
 }
 
-/// Checked terms and the operator's `key_state_head`, waiting for the
-/// operator's signature over [`Self::digest`] (§5.4.1).
+/// Checked terms, the context they are offered in and the operator's
+/// `key_state_head`, waiting for the operator's signature over
+/// [`Self::digest`] (§5.4.1).
 ///
 /// [`Self::new`] runs [`OutletRegistrationTerms::try_new`], so no operator
 /// signs terms a decoder would refuse. The operator's `#active` P-256 key
@@ -664,12 +667,13 @@ pub enum OutletSignatureError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsignedOutletRegistration {
     terms: OutletRegistrationTerms,
+    context_term: [u8; 32],
     key_state_head: [u8; 32],
 }
 
 impl UnsignedOutletRegistration {
-    /// `terms` canonicalized and checked, to be signed at `key_state_head`,
-    /// the operator's key-state position (§9.7.1).
+    /// `terms` canonicalized and checked, to be signed for `context` at
+    /// `key_state_head`, the operator's key-state position (§5.4.1, §9.7.1).
     ///
     /// # Errors
     ///
@@ -677,10 +681,12 @@ impl UnsignedOutletRegistration {
     /// returns.
     pub fn new(
         terms: OutletRegistrationTerms,
+        context: &OutletContext,
         key_state_head: [u8; 32],
     ) -> Result<Self, RegistrationError> {
         Ok(Self {
             terms: OutletRegistrationTerms::try_new(terms)?,
+            context_term: context.term(),
             key_state_head,
         })
     }
@@ -694,13 +700,13 @@ impl UnsignedOutletRegistration {
     /// The V3 preimage (§5.4.1), the bytes whose SHA-256 the operator signs.
     #[must_use]
     pub fn preimage(&self) -> Vec<u8> {
-        outlet_registration_v3_preimage(&self.terms, &self.key_state_head)
+        outlet_registration_v3_preimage(&self.terms, &self.context_term, &self.key_state_head)
     }
 
     /// The V3 digest the operator signs as a prehash.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
-        outlet_registration_v3_digest(&self.terms, &self.key_state_head)
+        outlet_registration_v3_digest(&self.terms, &self.context_term, &self.key_state_head)
     }
 
     /// Signs [`Self::digest`] with `key`, the operator's `#active` key at
@@ -783,11 +789,12 @@ impl OutletRegistration {
         &self.signature
     }
 
-    /// The V3 digest the operator signed: SHA-256 of the V3 preimage of the
-    /// terms at `key_state_head` (§5.4.1).
+    /// The V3 digest the operator signed if it signed for `context`: SHA-256
+    /// of the V3 preimage of the terms under `context`'s term at
+    /// `key_state_head` (§5.4.1).
     #[must_use]
-    pub fn digest(&self) -> [u8; 32] {
-        outlet_registration_v3_digest(&self.terms, &self.key_state_head)
+    pub fn digest(&self, context: &OutletContext) -> [u8; 32] {
+        outlet_registration_v3_digest(&self.terms, &context.term(), &self.key_state_head)
     }
 }
 
@@ -833,9 +840,11 @@ impl VerifiedOutletRegistration {
 }
 
 /// Verifies `registration`'s operator signature as log-anchored evidence
-/// (§5.4, §9.7.1) and returns it as a [`VerifiedOutletRegistration`].
+/// (§5.4, §9.7.1) for `context`, the verifier's own context, and returns it
+/// as a [`VerifiedOutletRegistration`].
 ///
-/// The key is the `#active` key `Current` in `operator`, the operator's
+/// The digest covers `context`'s term, so a registration signed for another
+/// context fails with [`OutletSignatureError::Signature`]. The key is the `#active` key `Current` in `operator`, the operator's
 /// resolved key state, at the registration's `key_state_head`. A key the
 /// operator's chain now lists `Superseded` or `Retired` keeps the signature
 /// valid, because the key is read at `key_state_head`. A key the chain lists
@@ -848,6 +857,7 @@ impl VerifiedOutletRegistration {
 /// operator identifier, operator key, first-seen, signature.
 pub fn verify_outlet_registration_signature(
     registration: OutletRegistration,
+    context: &OutletContext,
     operator: &ResolvedState,
     first_seen: FirstSeen,
 ) -> Result<VerifiedOutletRegistration, OutletSignatureError> {
@@ -871,7 +881,7 @@ pub fn verify_outlet_registration_signature(
             return Err(OutletSignatureError::CompromisedUnrecorded { from });
         }
     };
-    verify_prehash_strict(&key, &registration.digest(), &registration.signature)?;
+    verify_prehash_strict(&key, &registration.digest(context), &registration.signature)?;
     Ok(VerifiedOutletRegistration { registration })
 }
 
@@ -1325,6 +1335,7 @@ mod signed_tests {
     };
     use crate::context::outlets::registry::register_outlet;
     use crate::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
+    use crate::context::submission::HeldGenesis;
     use crate::economy::types::{Amount, CurrencyCode};
     use crate::test_kel::{Identity, TestResult, incept, key};
 
@@ -1365,8 +1376,14 @@ mod signed_tests {
         }
     }
 
+    /// The term of the context these tests' registrations are signed for.
+    const TERM: [u8; 32] = [0x42; 32];
+
+    /// The context after genesis whose `genesis_hash` is [`TERM`].
+    const CONTEXT: OutletContext = OutletContext::Committed(HeldGenesis::for_testing(TERM));
+
     fn sign(terms: OutletRegistrationTerms, operator: &Identity) -> OutletRegistration {
-        UnsignedOutletRegistration::new(terms, operator.head)
+        UnsignedOutletRegistration::new(terms, &CONTEXT, operator.head)
             .unwrap()
             .sign(&key(1))
             .unwrap()
@@ -1426,6 +1443,7 @@ mod signed_tests {
     /// with each hashed term's bytes written out above.
     fn hand_preimage(terms: &OutletRegistrationTerms, head: &[u8; 32]) -> Vec<u8> {
         let mut buf = b"SCP-OUTLET-REGISTRATION-V3:".to_vec();
+        buf.extend_from_slice(&TERM);
         push_prefixed(&mut buf, b"search");
         buf.push(0x01);
         buf.push(0x01);
@@ -1451,6 +1469,7 @@ mod signed_tests {
     ) -> Result<VerifiedOutletRegistration, OutletSignatureError> {
         verify_outlet_registration_signature(
             registration.clone(),
+            &CONTEXT,
             &operator.resolved().unwrap(),
             FirstSeen::Unrecorded,
         )
@@ -1470,10 +1489,16 @@ mod signed_tests {
         let op = operator()?;
         let terms = terms(&op);
         let want = hand_preimage(&terms, &op.head);
-        assert_eq!(outlet_registration_v3_preimage(&terms, &op.head), want);
-        assert_eq!(outlet_registration_v3_digest(&terms, &op.head), sha(&want));
+        assert_eq!(
+            outlet_registration_v3_preimage(&terms, &TERM, &op.head),
+            want
+        );
+        assert_eq!(
+            outlet_registration_v3_digest(&terms, &TERM, &op.head),
+            sha(&want)
+        );
         let registration = sign(terms, &op);
-        assert_eq!(registration.digest(), sha(&want));
+        assert_eq!(registration.digest(&CONTEXT), sha(&want));
         Ok(())
     }
 
@@ -1504,7 +1529,7 @@ mod signed_tests {
             sha(&[0x91, 0x92, 0xa1, b'k', 0xa1, b't'])
         );
         assert_ne!(
-            outlet_registration_v3_preimage(&edited, &op.head),
+            outlet_registration_v3_preimage(&edited, &TERM, &op.head),
             hand_preimage(registration.terms(), &op.head)
         );
         signature_refused(&with_terms(&registration, edited), &op);
@@ -1523,7 +1548,7 @@ mod signed_tests {
             sha(b"Searches the web.")
         );
         assert_ne!(
-            outlet_registration_v3_preimage(&edited, &op.head),
+            outlet_registration_v3_preimage(&edited, &TERM, &op.head),
             hand_preimage(registration.terms(), &op.head)
         );
         signature_refused(&with_terms(&registration, edited), &op);
@@ -1539,8 +1564,8 @@ mod signed_tests {
         assert_eq!(schema_hash(&edited.schema), sha(&schema_bytes()));
         assert_eq!(schema_hash(&base.schema), schema_hash(&edited.schema));
         assert_ne!(
-            outlet_registration_v3_preimage(&base, &op.head),
-            outlet_registration_v3_preimage(&edited, &op.head)
+            outlet_registration_v3_preimage(&base, &TERM, &op.head),
+            outlet_registration_v3_preimage(&edited, &TERM, &op.head)
         );
         Ok(())
     }
@@ -1551,8 +1576,8 @@ mod signed_tests {
         let registration = sign(terms(&op), &op);
         let mut edited = registration.terms().clone();
         edited.reads_context = ContextReadAreas::MESSAGES.union(ContextReadAreas::MEMBERSHIP);
-        let preimage = outlet_registration_v3_preimage(&edited, &op.head);
-        let offset = b"SCP-OUTLET-REGISTRATION-V3:".len() + 4 + b"search".len() + 1;
+        let preimage = outlet_registration_v3_preimage(&edited, &TERM, &op.head);
+        let offset = b"SCP-OUTLET-REGISTRATION-V3:".len() + 32 + 4 + b"search".len() + 1;
         assert_eq!(preimage[offset], 0x05);
         assert_eq!(hand_preimage(registration.terms(), &op.head)[offset], 0x01);
         signature_refused(&with_terms(&registration, edited), &op);
@@ -1573,7 +1598,7 @@ mod signed_tests {
             sha(&capabilities_bytes())
         );
         assert_ne!(
-            outlet_registration_v3_preimage(&edited, &op.head),
+            outlet_registration_v3_preimage(&edited, &TERM, &op.head),
             hand_preimage(registration.terms(), &op.head)
         );
         signature_refused(&with_terms(&registration, edited), &op);
@@ -1644,8 +1669,8 @@ mod signed_tests {
         let decoded: OutletRegistrationTerms = rmp_serde::from_slice(&bytes)?;
         assert_eq!(decoded, full);
         assert_eq!(
-            outlet_registration_v3_preimage(&decoded, &op.head),
-            outlet_registration_v3_preimage(&full, &op.head)
+            outlet_registration_v3_preimage(&decoded, &TERM, &op.head),
+            outlet_registration_v3_preimage(&full, &TERM, &op.head)
         );
         Ok(())
     }
@@ -1670,15 +1695,19 @@ mod signed_tests {
             jcs
         );
         assert_eq!(
-            decoded.digest(),
+            decoded.digest(&CONTEXT),
             sha(&outlet_registration_v3_preimage(
                 registration.terms(),
+                &TERM,
                 &op.head
             ))
         );
         verify(&decoded, &op)?;
         let plain = sign(terms(&op), &op);
-        assert_eq!(plain.digest(), sha(&hand_preimage(plain.terms(), &op.head)));
+        assert_eq!(
+            plain.digest(&CONTEXT),
+            sha(&hand_preimage(plain.terms(), &op.head))
+        );
         Ok(())
     }
 
@@ -1748,6 +1777,7 @@ mod signed_tests {
         assert_eq!(
             verify_outlet_registration_signature(
                 registration.clone(),
+                &CONTEXT,
                 &state,
                 FirstSeen::Unrecorded
             ),
@@ -1755,14 +1785,15 @@ mod signed_tests {
         );
         let verified = verify_outlet_registration_signature(
             registration.clone(),
+            &CONTEXT,
             &state,
             FirstSeen::Recorded,
         )?;
         assert_eq!(verified.registration(), &registration);
         assert_eq!(verified.into_registration(), registration);
-        let forged = UnsignedOutletRegistration::new(terms, head)?.sign(&key(9))?;
+        let forged = UnsignedOutletRegistration::new(terms, &CONTEXT, head)?.sign(&key(9))?;
         assert_eq!(
-            verify_outlet_registration_signature(forged, &state, FirstSeen::Recorded),
+            verify_outlet_registration_signature(forged, &CONTEXT, &state, FirstSeen::Recorded),
             Err(OutletSignatureError::Signature(
                 P256Error::VerificationFailed
             ))
@@ -1770,10 +1801,58 @@ mod signed_tests {
         Ok(())
     }
 
+    /// The receiver supplies its own context's term, so a registration
+    /// signed for one context fails the signature check in every other,
+    /// after genesis and as a genesis outlet alike (§5.4.1, ADR-066 decision
+    /// 42).
+    #[test]
+    fn a_registration_signed_for_another_context_is_refused() -> TestResult {
+        let op = operator()?;
+        let registration = sign(terms(&op), &op);
+        let state = op.resolved()?;
+        for other in [
+            OutletContext::Committed(HeldGenesis::for_testing([0x43; 32])),
+            OutletContext::Genesis {
+                set_digest: [0x01; 32],
+                rest_digest_0: [0x02; 32],
+            },
+        ] {
+            assert_ne!(registration.digest(&other), registration.digest(&CONTEXT));
+            assert_eq!(
+                verify_outlet_registration_signature(
+                    registration.clone(),
+                    &other,
+                    &state,
+                    FirstSeen::Unrecorded
+                ),
+                Err(OutletSignatureError::Signature(
+                    P256Error::VerificationFailed
+                ))
+            );
+        }
+        verify(&registration, &op)?;
+        Ok(())
+    }
+
+    /// The context term sits directly after the separator, 32 bytes wide.
+    #[test]
+    fn the_context_term_follows_the_separator() -> TestResult {
+        let op = operator()?;
+        let preimage = outlet_registration_v3_preimage(&terms(&op), &TERM, &op.head);
+        let separator = b"SCP-OUTLET-REGISTRATION-V3:".len();
+        assert_eq!(preimage[separator..separator + 32], TERM);
+        let other = outlet_registration_v3_preimage(&terms(&op), &[0x43; 32], &op.head);
+        assert_eq!(preimage.len(), other.len());
+        assert_eq!(preimage[..separator], other[..separator]);
+        assert_eq!(preimage[separator + 32..], other[separator + 32..]);
+        Ok(())
+    }
+
     #[test]
     fn a_signature_by_another_key_is_refused() -> TestResult {
         let op = operator()?;
-        let registration = UnsignedOutletRegistration::new(terms(&op), op.head)?.sign(&key(9))?;
+        let registration =
+            UnsignedOutletRegistration::new(terms(&op), &CONTEXT, op.head)?.sign(&key(9))?;
         signature_refused(&registration, &op);
         Ok(())
     }
@@ -1811,7 +1890,7 @@ mod signed_tests {
     fn a_head_off_the_operators_chain_is_refused() -> TestResult {
         let op = operator()?;
         let registration =
-            UnsignedOutletRegistration::new(terms(&op), [0x55; 32])?.sign(&key(1))?;
+            UnsignedOutletRegistration::new(terms(&op), &CONTEXT, [0x55; 32])?.sign(&key(1))?;
         assert_eq!(
             verify(&registration, &op),
             Err(OutletSignatureError::OperatorKey(
@@ -1827,7 +1906,7 @@ mod signed_tests {
         let mut terms = terms(&op);
         terms.kind = OutletKind::Query;
         assert!(matches!(
-            UnsignedOutletRegistration::new(terms, op.head),
+            UnsignedOutletRegistration::new(terms, &CONTEXT, op.head),
             Err(RegistrationError::QueryCostViolation { .. })
         ));
         Ok(())
@@ -1840,7 +1919,7 @@ mod signed_tests {
     #[test]
     fn a_signature_made_elsewhere_over_the_digest_attaches_and_verifies() -> TestResult {
         let op = operator()?;
-        let unsigned = UnsignedOutletRegistration::new(terms(&op), op.head)?;
+        let unsigned = UnsignedOutletRegistration::new(terms(&op), &CONTEXT, op.head)?;
         assert_eq!(
             unsigned.preimage(),
             hand_preimage(unsigned.terms(), &op.head)
@@ -1859,7 +1938,7 @@ mod signed_tests {
         let mut unsorted = terms(&op);
         unsorted.declared_capabilities =
             vec!["outlet:register".to_owned(), "messages:read".to_owned()];
-        let unsigned = UnsignedOutletRegistration::new(unsorted, op.head)?;
+        let unsigned = UnsignedOutletRegistration::new(unsorted, &CONTEXT, op.head)?;
         assert_eq!(
             unsigned.terms().declared_capabilities,
             vec!["messages:read".to_owned(), "outlet:register".to_owned()]

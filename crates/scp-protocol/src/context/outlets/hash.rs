@@ -6,6 +6,7 @@
 //! ```text
 //! SHA-256(
 //!   "SCP-OUTLET-REGISTRATION-V3:"
+//!   || context_term                    // 32 bytes, the receiver's (OutletContext)
 //!   || BE32(len(outlet_id)) || outlet_id
 //!   || kind_byte                       // 0x00 Query, 0x01 Action
 //!   || reads_context_byte              // ContextReadAreas, 0x00..=0x0F
@@ -43,15 +44,69 @@ use sha2::{Digest, Sha256};
 use super::message_catalog::{MessageTemplate, canonical_catalog_messagepack};
 use super::registration::OutletRegistrationTerms;
 use super::registry::{OutletCost, OutletSchema, OutletTestVector};
+use crate::context::submission::HeldGenesis;
 
 /// The §9.18.2 separator of the V3 outlet-registration preimage (§5.4.1).
 pub const OUTLET_REGISTRATION_V3_DOMAIN: &[u8] = b"SCP-OUTLET-REGISTRATION-V3:";
 
+/// The §9.18.2 separator of a genesis outlet's context term (§5.4.1,
+/// "Signature scope"): a hash domain, not a signature separator.
+pub const OUTLET_GENESIS_CONTEXT_DOMAIN: &[u8] = b"SCP-OUTLET-GENESIS-CONTEXT-V1:";
+
+/// The context an outlet registration is signed for, whose 32-byte term the
+/// V3 preimage carries directly after its separator (§5.4.1, "Signature
+/// scope"; ADR-066 decision 42).
+///
+/// The header does not carry the term: a receiver supplies its own
+/// context's, so a header signed for another context fails the signature
+/// check. A receiver chooses the variant by where the header's bytes came
+/// from: [`Self::Genesis`] for bytes equal to an entry of the genesis
+/// `ContextParams` `outlets`, and [`Self::Committed`] for every other header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutletContext {
+    /// A header a Commit after genesis carries: the term is the context's
+    /// `genesis_hash` (§5.16.6).
+    Committed(HeldGenesis),
+    /// A genesis outlet, whose own signature `genesis_hash` commits: the term
+    /// is `SHA-256("SCP-OUTLET-GENESIS-CONTEXT-V1:" || set_digest ||
+    /// rest_digest_0)`.
+    Genesis {
+        /// The genesis record's `set_digest` (§5.16.6).
+        set_digest: [u8; 32],
+        /// The genesis record's `rest_digest` computed with `params_hash`
+        /// replaced by SHA-256(`c_0`), where `c_0` is the RFC 8785 form of
+        /// the genesis `ContextParams` with each `outlets` entry's
+        /// signature replaced by 64 zero bytes
+        /// ([`super::OutletRegistrationHeader::encode_with_zeroed_signature`]).
+        rest_digest_0: [u8; 32],
+    },
+}
+
+impl OutletContext {
+    /// The 32-byte context term the V3 preimage carries.
+    #[must_use]
+    pub fn term(&self) -> [u8; 32] {
+        match self {
+            Self::Committed(genesis) => *genesis.genesis_hash(),
+            Self::Genesis {
+                set_digest,
+                rest_digest_0,
+            } => Sha256::new()
+                .chain_update(OUTLET_GENESIS_CONTEXT_DOMAIN)
+                .chain_update(set_digest)
+                .chain_update(rest_digest_0)
+                .finalize()
+                .into(),
+        }
+    }
+}
+
 /// The 1-byte value whose SHA-256 is `cost_hash` when `cost` is absent.
 const COST_ABSENT_SENTINEL: u8 = 0x00;
 
-/// The V3 preimage of `terms` signed at the operator's `key_state_head`
-/// (§5.4.1): the bytes whose SHA-256 the operator signs.
+/// The V3 preimage of `terms` signed for the context whose term is
+/// `context_term`, at the operator's `key_state_head` (§5.4.1): the bytes
+/// whose SHA-256 the operator signs.
 ///
 /// A variable-length field longer than `u32::MAX` bytes saturates its length
 /// prefix (see `push_length_prefixed`); no such preimage matches a
@@ -59,9 +114,11 @@ const COST_ABSENT_SENTINEL: u8 = 0x00;
 #[must_use]
 pub(crate) fn outlet_registration_v3_preimage(
     terms: &OutletRegistrationTerms,
+    context_term: &[u8; 32],
     key_state_head: &[u8; 32],
 ) -> Vec<u8> {
     v3_preimage_from_hashes(&V3Terms {
+        context_term: *context_term,
         outlet_id: terms.outlet_id.as_bytes(),
         kind_byte: terms.kind.canonical_byte(),
         reads_context_byte: terms.reads_context.bits(),
@@ -83,14 +140,21 @@ pub(crate) fn outlet_registration_v3_preimage(
 #[must_use]
 pub(crate) fn outlet_registration_v3_digest(
     terms: &OutletRegistrationTerms,
+    context_term: &[u8; 32],
     key_state_head: &[u8; 32],
 ) -> [u8; 32] {
-    Sha256::digest(outlet_registration_v3_preimage(terms, key_state_head)).into()
+    Sha256::digest(outlet_registration_v3_preimage(
+        terms,
+        context_term,
+        key_state_head,
+    ))
+    .into()
 }
 
 /// Every term of the V3 preimage with each hash computed, the form a
 /// registration header carries (§5.4.1 "Header and V3").
 pub(crate) struct V3Terms<'a> {
+    pub(crate) context_term: [u8; 32],
     pub(crate) outlet_id: &'a [u8],
     pub(crate) kind_byte: u8,
     pub(crate) reads_context_byte: u8,
@@ -112,6 +176,7 @@ pub(crate) struct V3Terms<'a> {
 pub(crate) fn v3_preimage_from_hashes(terms: &V3Terms<'_>) -> Vec<u8> {
     let mut buf = Vec::with_capacity(
         OUTLET_REGISTRATION_V3_DOMAIN.len()
+            + 32
             + 12
             + terms.outlet_id.len()
             + terms.name.len()
@@ -122,6 +187,7 @@ pub(crate) fn v3_preimage_from_hashes(terms: &V3Terms<'_>) -> Vec<u8> {
             + 32,
     );
     buf.extend_from_slice(OUTLET_REGISTRATION_V3_DOMAIN);
+    buf.extend_from_slice(&terms.context_term);
     push_length_prefixed(&mut buf, terms.outlet_id);
     buf.push(terms.kind_byte);
     buf.push(terms.reads_context_byte);

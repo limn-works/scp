@@ -19,7 +19,7 @@ pub(crate) fn fixture_key() -> JoinKey {
 
 /// Spec 25 Vector 101's `genesis_hash`.
 pub(crate) const VECTOR_101_GENESIS_HASH: &str =
-    "4bbfd140a3f83afb6f90f34df857da064d0ea7dce997a584a5de5a3795fb31ca";
+    "36fdc5571e7567818d59a3dec5de6ba1465f22322c24af575034b61fd04be9cd";
 
 /// [`VECTOR_101_GENESIS_HASH`] as bytes.
 pub(crate) fn vector_101_genesis_hash() -> TestResult<[u8; 32]> {

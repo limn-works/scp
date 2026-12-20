@@ -71,8 +71,8 @@ pub use cross_context_saga::{
     XCTX_RECEIPT_DOMAIN, XCTX_STREAM_RECEIPT_DOMAIN,
 };
 pub use hash::{
-    OUTLET_REGISTRATION_V3_DOMAIN, catalog_hash, cost_hash, description_hash,
-    json_value_messagepack, schema_hash, test_vectors_hash,
+    OUTLET_GENESIS_CONTEXT_DOMAIN, OUTLET_REGISTRATION_V3_DOMAIN, OutletContext, catalog_hash,
+    cost_hash, description_hash, json_value_messagepack, schema_hash, test_vectors_hash,
 };
 pub use header::{OutletHeaderError, OutletHeaderField, OutletRegistrationHeader};
 pub use lifecycle::{
