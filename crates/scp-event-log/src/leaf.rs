@@ -5,9 +5,10 @@
 //! `key_state_head`, and its wire form is the 9-element array of
 //! `07-trust-validation-and-capabilities.md` §7.3.1.1 "The leaf bound".
 //!
-//! Every field of [`Event`] is private. [`Event::decode`] builds a value from
-//! received bytes and refuses bytes that are not exactly [`Event::encode`] of
-//! the value they decode to (§7.3.1.1 step 1.6, "Leaves").
+//! Every field of [`Event`] is private. [`Event::context_leaf`] builds a leaf
+//! a context leaf authors, and [`Event::decode`] builds a value from received
+//! bytes and refuses bytes that are not exactly [`Event::encode`] of the value
+//! they decode to (§7.3.1.1 step 1.6, "Leaves").
 //!
 //! The crate-root `Event` is the `"SCP-EVENT-V1:"` type, which SCP-336 deletes
 //! when it moves every construction to this type.
@@ -236,8 +237,46 @@ pub enum LeafError {
 /// An event-log leaf (`09-security-model.md` §9.5.2 "Event").
 ///
 /// Its fields are private, so a value carries a `signing_key_id` and a
-/// `key_state_head` that §9.5.2 admits: [`Event::decode`] is the way to build
-/// one from received bytes.
+/// `key_state_head` that §9.5.2 admits. [`Event::context_leaf`] builds a leaf a
+/// context leaf authors, and [`Event::decode`] builds one from received bytes.
+///
+/// A struct literal outside this module does not compile:
+///
+/// ```compile_fail,E0451
+/// use scp_event_log::leaf::{Actor, Event, KeyId};
+/// use scp_event_log::{EventPayload, EventType};
+///
+/// let _ = Event {
+///     kind: EventType::ContextCreated,
+///     actor_did: Actor::Context([0; 32]),
+///     timestamp: 0,
+///     sequence: 0,
+///     payload: EventPayload::default(),
+///     payload_len: 0,
+///     prev_hash: [0; 32],
+///     signature: [0; 64],
+///     signing_key_id: KeyId::Ctx,
+///     key_state_head: [0; 32],
+/// };
+/// ```
+///
+/// [`Event::context_leaf`] does:
+///
+/// ```
+/// use scp_event_log::leaf::{Actor, ContextLeafInputs, Event, KeyId};
+/// use scp_event_log::{EventPayload, EventType};
+///
+/// let leaf = Event::context_leaf(ContextLeafInputs {
+///     event_type: EventType::ContextCreated,
+///     actor_did: Actor::Context([0; 32]),
+///     timestamp: 0,
+///     sequence: 0,
+///     payload: EventPayload::default(),
+///     prev_hash: [0; 32],
+/// })?;
+/// assert_eq!(leaf.signing_key_id(), KeyId::Ctx);
+/// # Ok::<(), scp_event_log::leaf::LeafError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     /// `event_type`, which clippy's `struct_field_names` forbids as a field
@@ -254,6 +293,30 @@ pub struct Event {
     signature: [u8; 64],
     signing_key_id: KeyId,
     key_state_head: [u8; 32],
+}
+
+/// The six fields of a context-leaf leaf that the running context supplies.
+///
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1 step
+/// 1.6, "Author fields of a context leaf's leaves", and `05-contexts.md`
+/// §5.16.6, "Founding region", fix each one; the other three fields are the
+/// `"#ctx"` constants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextLeafInputs {
+    /// The leaf's event type.
+    pub event_type: EventType,
+    /// The identity or context whose signed act authorizes the leaf, or the
+    /// context's `creator` for a leaf before the founding Commit.
+    pub actor_did: Actor,
+    /// The leaf's timestamp, in Unix seconds: `created_at_secs` in the
+    /// founding region.
+    pub timestamp: u64,
+    /// The leaf's position in its log.
+    pub sequence: u64,
+    /// The leaf's payload.
+    pub payload: EventPayload,
+    /// The leaf hash of the preceding leaf, or 32 zero bytes at sequence 0.
+    pub prev_hash: [u8; 32],
 }
 
 /// The wire form: `07-trust-validation-and-capabilities.md` §7.3.1.1 "The
@@ -273,6 +336,59 @@ struct Wire {
 }
 
 impl Event {
+    /// Builds a leaf a context leaf authors: `signing_key_id` `"#ctx"`, 32
+    /// zero bytes as `key_state_head` and 64 zero bytes as `signature`, the
+    /// values `09-security-model.md` §9.5.2 fixes for a leaf no key signs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeafError::PayloadTooLong`] when the payload exceeds the
+    /// 4-byte length prefix of §9.5.2 field 5.
+    pub fn context_leaf(inputs: ContextLeafInputs) -> Result<Self, LeafError> {
+        let payload_len = payload_len(inputs.payload.data.len())?;
+        Ok(Self {
+            kind: inputs.event_type,
+            actor_did: inputs.actor_did,
+            timestamp: inputs.timestamp,
+            sequence: inputs.sequence,
+            payload: inputs.payload,
+            payload_len,
+            prev_hash: inputs.prev_hash,
+            signature: [0u8; 64],
+            signing_key_id: KeyId::Ctx,
+            key_state_head: [0u8; 32],
+        })
+    }
+
+    /// Verifies a leaf a context leaf authors by derivation: the leaf is a
+    /// `"#ctx"` leaf and its six other fields equal `expected`, the values the
+    /// verifier derived (`07-trust-validation-and-capabilities.md` §7.3.1.1
+    /// step 1.6). No signature is checked, because no key signs such a leaf.
+    /// A `"#ctx"` leaf's zero `signature` and `key_state_head` hold for every
+    /// value, because [`context_leaf`](Self::context_leaf) writes them and
+    /// [`decode`](Self::decode) refuses any other.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeafError::Mismatch`] naming `signing_key_id` when the leaf
+    /// is not a `"#ctx"` leaf, and otherwise the first of the six fields, in
+    /// §9.5.2 order, that differs.
+    pub fn verify_context_leaf(&self, expected: &ContextLeafInputs) -> Result<(), LeafError> {
+        let checks = [
+            (self.signing_key_id == KeyId::Ctx, LeafField::SigningKeyId),
+            (self.kind == expected.event_type, LeafField::EventType),
+            (self.actor_did == expected.actor_did, LeafField::ActorDid),
+            (self.timestamp == expected.timestamp, LeafField::Timestamp),
+            (self.sequence == expected.sequence, LeafField::Sequence),
+            (self.payload == expected.payload, LeafField::Payload),
+            (self.prev_hash == expected.prev_hash, LeafField::PrevHash),
+        ];
+        match checks.iter().find(|(equal, _)| !equal) {
+            Some(&(_, field)) => Err(LeafError::Mismatch { field }),
+            None => Ok(()),
+        }
+    }
+
     /// The leaf's event type.
     #[must_use]
     pub const fn event_type(&self) -> EventType {
@@ -903,6 +1019,129 @@ mod tests {
         let mut eight = wire_bytes(&active_fields());
         eight[0] = 0x98;
         assert_eq!(Event::decode(&eight), Err(LeafError::Malformed));
+    }
+
+    fn inputs() -> ContextLeafInputs {
+        let f = active_fields();
+        ContextLeafInputs {
+            event_type: EventType::MemberJoined,
+            actor_did: Actor::Identity(identity(0x11)),
+            timestamp: f.timestamp,
+            sequence: f.sequence,
+            payload: EventPayload { data: f.payload },
+            prev_hash: f.prev,
+        }
+    }
+
+    #[test]
+    fn context_leaf_leaf_verifies_by_derivation() {
+        let leaf = Event::context_leaf(inputs()).unwrap();
+        assert_eq!(leaf.signing_key_id(), KeyId::Ctx);
+        assert_eq!(leaf.key_state_head(), &[0u8; 32]);
+        assert_eq!(leaf.signature(), &[0u8; 64]);
+        let expected_bytes = wire_bytes(&Fields {
+            key_id: "#ctx",
+            ..active_fields()
+        });
+        assert_eq!(leaf.encode().unwrap(), expected_bytes);
+        assert_eq!(leaf.verify_context_leaf(&inputs()), Ok(()));
+
+        let changed: [(LeafField, ContextLeafInputs); 6] = [
+            (
+                LeafField::EventType,
+                ContextLeafInputs {
+                    event_type: EventType::MemberLeft,
+                    ..inputs()
+                },
+            ),
+            (
+                LeafField::ActorDid,
+                ContextLeafInputs {
+                    actor_did: Actor::Identity(identity(0x12)),
+                    ..inputs()
+                },
+            ),
+            (
+                LeafField::Timestamp,
+                ContextLeafInputs {
+                    timestamp: inputs().timestamp + 1,
+                    ..inputs()
+                },
+            ),
+            (
+                LeafField::Sequence,
+                ContextLeafInputs {
+                    sequence: inputs().sequence + 1,
+                    ..inputs()
+                },
+            ),
+            (
+                LeafField::Payload,
+                ContextLeafInputs {
+                    payload: EventPayload { data: vec![0x90] },
+                    ..inputs()
+                },
+            ),
+            (
+                LeafField::PrevHash,
+                ContextLeafInputs {
+                    prev_hash: [0xa8; 32],
+                    ..inputs()
+                },
+            ),
+        ];
+        for (field, expected) in &changed {
+            assert_eq!(
+                leaf.verify_context_leaf(expected),
+                Err(LeafError::Mismatch { field: *field }),
+                "{field:?}"
+            );
+        }
+
+        // A decoded "#active" leaf whose six other fields equal the derived
+        // ones is not a context-leaf leaf.
+        let active = decode_fields(&active_fields());
+        assert_eq!(
+            active.verify_context_leaf(&inputs()),
+            Err(LeafError::Mismatch {
+                field: LeafField::SigningKeyId
+            })
+        );
+    }
+
+    #[test]
+    fn context_leaf_size_within_leaf_bound() {
+        // §7.3.1.1 "The leaf bound": a leaf with a 56-byte identifier is at
+        // most 253 bytes plus its type name and its payload binary, a "#ctx"
+        // leaf 3 bytes less, and a 68-byte `context_id` actor adds 12.
+        let name = mp_str("MemberJoined").len();
+        let payload = vec![0x5e; 40];
+        let binary = mp_bin(&payload).len();
+        let widest = |actor_did| ContextLeafInputs {
+            event_type: EventType::MemberJoined,
+            actor_did,
+            timestamp: u64::MAX,
+            sequence: u64::MAX,
+            payload: EventPayload {
+                data: payload.clone(),
+            },
+            prev_hash: [0xff; 32],
+        };
+        let identity_leaf = Event::context_leaf(widest(Actor::Identity(identity(0x11)))).unwrap();
+        assert_eq!(identity_leaf.encode().unwrap().len(), 250 + name + binary);
+        let context_leaf = Event::context_leaf(widest(Actor::Context([0x3c; 32]))).unwrap();
+        assert_eq!(context_leaf.encode().unwrap().len(), 262 + name + binary);
+
+        let active = decode_fields(&Fields {
+            timestamp: u64::MAX,
+            sequence: u64::MAX,
+            payload: payload.clone(),
+            prev: [0xff; 32],
+            signature: vec![0x33; 64],
+            head: vec![0x5a; 32],
+            ..active_fields()
+        });
+        assert_eq!(active.encode().unwrap().len(), 253 + name + binary);
     }
 
     #[cfg(target_pointer_width = "64")]
