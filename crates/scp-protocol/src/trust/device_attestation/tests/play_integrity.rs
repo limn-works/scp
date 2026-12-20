@@ -22,8 +22,8 @@ use scp_did::{
 };
 use scp_kel::{
     Continuation, EventPreimage, InceptionFields, KeyStateSnapshot, ResolutionInput,
-    ResolutionVerdict, ResolvedState, SignatureForm, SignerGroup, SourceExhaustion, SourceOrigin,
-    SourceRead, classify, encode_preimage, prerotation_commitment,
+    ResolutionVerdict, ResolvedState, SignatureForm, SignerGroup, SourceExhaustion, SourceRead,
+    classify, encode_preimage, prerotation_commitment,
 };
 use sha2::{Digest, Sha256};
 
@@ -218,7 +218,7 @@ impl Identity {
         let reads: Vec<SourceRead> = listed
             .iter()
             .map(|url| SourceRead {
-                origin: SourceOrigin::Node(url.clone()),
+                url: url.clone(),
                 units: self.units.clone(),
                 exhaustion: SourceExhaustion::Exhausted,
             })
@@ -228,6 +228,7 @@ impl Identity {
             held: None,
             reads: &reads,
             listed: &listed,
+            own_nodes: &HashSet::new(),
             now: SystemTime::UNIX_EPOCH + resolved_at,
         })?;
         match classification.verdict {

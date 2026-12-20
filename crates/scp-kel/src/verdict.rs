@@ -134,48 +134,14 @@ pub enum SourceExhaustion {
     Failed,
 }
 
-/// Where one source's units came from (`09-security-model.md` §9.7.4.2
-/// R11; `03-identity.md` §3.10.10 step 5).
-///
-/// Both variants carry a [`NodeUrl`], whose only constructor canonicalizes,
-/// so two spellings of one node's URL are one value and R11's floor counts
-/// them once.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum SourceOrigin {
-    /// A node the verifier reached at this URL. It counts toward R11's floor
-    /// only where [`ResolutionInput::listed`] holds the URL.
-    Node(NodeUrl),
-    /// The store of the node the verifier runs itself, at that node's URL.
-    /// Its chains feed R6's ranking and it counts toward no floor, even where
-    /// the accepted list names its URL.
-    OwnStore(NodeUrl),
-}
-
-impl SourceOrigin {
-    /// The source's canonical URL, which `MissingEvents.failed_sources`
-    /// reports.
-    #[must_use]
-    pub const fn url(&self) -> &NodeUrl {
-        match self {
-            Self::Node(url) | Self::OwnStore(url) => url,
-        }
-    }
-
-    /// The URL R11's floor counts: a reached node's URL where `listed` holds
-    /// it, and nothing for the verifier's own store.
-    fn floor_url<'u>(&'u self, listed: &HashSet<NodeUrl>) -> Option<&'u NodeUrl> {
-        match self {
-            Self::Node(url) => listed.contains(url).then_some(url),
-            Self::OwnStore(_) => None,
-        }
-    }
-}
-
 /// What one source served in one resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceRead {
-    /// Where the units came from.
-    pub origin: SourceOrigin,
+    /// The node's canonical URL. [`NodeUrl::new`] is its only constructor
+    /// and canonicalizes, so two spellings of one node's URL are one value
+    /// and R11's floor counts them once. `MissingEvents.failed_sources`
+    /// reports its text.
+    pub url: NodeUrl,
     /// Every unit the source served, in served order.
     pub units: Vec<Vec<u8>>,
     /// How far the verifier read the source.
@@ -198,6 +164,13 @@ pub struct ResolutionInput<'a> {
     /// first-contact floor only where this set holds its URL ("A URL outside
     /// the list counts toward no floor").
     pub listed: &'a HashSet<NodeUrl>,
+    /// The canonical URLs of every node this verifier runs, empty where it
+    /// runs none; a set, because one store can answer under more than one
+    /// listed URL. A read at one of them feeds R6's ranking as any served
+    /// chain does and counts toward no floor, however the verifier reached
+    /// it (§9.7.4.2 R11: "A verifier that runs a node counts its own store
+    /// toward no floor").
+    pub own_nodes: &'a HashSet<NodeUrl>,
     /// The resolution instant, which a [`ResolvedState`] records.
     pub now: SystemTime,
 }
@@ -398,6 +371,7 @@ pub fn classify(input: ResolutionInput<'_>) -> Result<Classification, ClassifyEr
         held,
         reads,
         listed,
+        own_nodes,
         now,
     } = input;
     if let Some(set) = held {
@@ -426,7 +400,7 @@ pub fn classify(input: ResolutionInput<'_>) -> Result<Classification, ClassifyEr
         if exhausted.is_empty() {
             return Ok(unchanged(held, served.missing_events(held)));
         }
-        if let Some(cause) = served.below_floor(listed) {
+        if let Some(cause) = served.below_floor(listed, own_nodes) {
             return Ok(unchanged(held, ResolutionVerdict::Inconclusive { cause }));
         }
     }
@@ -550,7 +524,7 @@ impl<'r> Served<'r> {
                     .reads
                     .iter()
                     .filter(|read| read.exhaustion == SourceExhaustion::Failed)
-                    .map(|read| read.origin.url().as_str().to_owned())
+                    .map(|read| read.url.as_str().to_owned())
                     .collect(),
             },
         }
@@ -559,15 +533,21 @@ impl<'r> Served<'r> {
     /// R11's first-contact floor: the `BelowFloor` cause where fewer than
     /// [`FIRST_CONTACT_FLOOR`] distinct listed URLs were read to exhaustion
     /// and served a valid chain. An unexhausted source, a URL `listed` does
-    /// not hold and the verifier's own store count at no degree, and one
-    /// canonical URL counts once however it was spelled or often read.
-    fn below_floor(&self, listed: &HashSet<NodeUrl>) -> Option<InconclusiveCause> {
+    /// not hold and a URL in `own_nodes` count at no degree, and one
+    /// canonical URL counts once however often it was read. Each count
+    /// applies the list-and-own-node filter itself.
+    fn below_floor(
+        &self,
+        listed: &HashSet<NodeUrl>,
+        own_nodes: &HashSet<NodeUrl>,
+    ) -> Option<InconclusiveCause> {
         let exhausted: HashSet<&NodeUrl> = self
             .sources()
             .filter(|(read, chains)| {
                 read.exhaustion == SourceExhaustion::Exhausted && !chains.is_empty()
             })
-            .filter_map(|(read, _)| read.origin.floor_url(listed))
+            .map(|(read, _)| &read.url)
+            .filter(|url| listed.contains(*url) && !own_nodes.contains(*url))
             .collect();
         let exhausted = count(exhausted.len());
         if exhausted >= FIRST_CONTACT_FLOOR {
@@ -577,7 +557,8 @@ impl<'r> Served<'r> {
             .reads
             .iter()
             .filter(|read| read.exhaustion != SourceExhaustion::Failed)
-            .filter_map(|read| read.origin.floor_url(listed))
+            .map(|read| &read.url)
+            .filter(|url| listed.contains(*url) && !own_nodes.contains(*url))
             .collect();
         Some(InconclusiveCause::BelowFloor {
             exhausted,
