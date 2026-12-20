@@ -609,7 +609,11 @@
       "severity": "critical",
       "status": "pending",
       "files": [
-        "crates/scp-protocol/src/context/mod.rs"
+        "crates/scp-protocol/src/context/record_carrier.rs",
+        "crates/scp-protocol/src/context/evidence.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py"
       ],
       "description": "`05-contexts.md` §5.16.7 \"Records larger than one blob\": a record `R` that fits one blob is posted as `0x00 ‖ R`; a larger one as a `0x01` first blob holding a manifest (`\"SCP-RECORD-MANIFEST-V1:\"`) and sealed chunks (`\"SCP-RECORD-CHUNK-V1:\"`). A reader checks the form and the bounds before it fetches any chunk, runs the record kind's check on the head before fetching, hashes each sealed blob against the manifest before opening it, and fails unless the reassembled record equals `R`. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
@@ -623,7 +627,10 @@
         "Add the chunked record carrier and its reader.",
         "Add the tests the criteria name."
       ],
-      "blockedBy": [],
+      "blockedBy": [
+        "RCTX-010",
+        "RCTX-011"
+      ],
       "sources": [
         {
           "file": ".docs/specs/05-contexts.md",
@@ -640,7 +647,11 @@
       "severity": "critical",
       "status": "pending",
       "files": [
-        "crates/scp-protocol/src/context/mod.rs"
+        "crates/scp-protocol/src/context/join_key.rs",
+        "crates/scp-protocol/src/context/head_route.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py"
       ],
       "description": "`05-contexts.md` §5.16.7 \"Join-time key\", \"Heads\", \"Divergence post\", \"Founding confirmation\" and \"Close notice\": the join-time key, its hash and grant (`\"SCP-CONTEXT-JOIN-KEY-GRANT-V1:\"`), the seal labels HEAD, DIVERGENCE, RESUBMIT, EVIDENCE, FOUNDING and CLOSE, each seal with a fresh 32-byte salt, `head_route` (`\"SCP-CONTEXT-HEADS-V1:\"`), head records (`\"SCP-CONTEXT-HEAD-V1:\"`) with their appended `BE32(len(e)) ‖ e`, divergence posts (`BE32(len(e)) ‖ e`), founding confirmations (`\"SCP-CONTEXT-FOUNDING-OK-V1:\"`), and close notices. This story is the pure codec that RCTX-036 and RCTX-037 use. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
@@ -649,13 +660,16 @@
         "A head record (`\"SCP-CONTEXT-HEAD-V1:\"`) with its appended `BE32(len(e)) ‖ e` round-trips, and a `divergence_post` (`BE32(len(e)) ‖ e`) round-trips.",
         "A founding confirmation (`\"SCP-CONTEXT-FOUNDING-OK-V1:\"`) verifies as log-anchored evidence.",
         "A close notice decodes and exposes its entry, item, assignment and key.",
-        "`resubmission_seal_salt_unique` passes."
+        "`resubmission_seal_salt_unique` passes.",
+        "`seal_join_key_grant` outputs 113 bytes, `enc (65) ‖ ct (48)`, under `aad = \"\"`, and `open_join_key_grant` opens it. Opening refuses a seal of any other length, a seal opened under another `genesis_hash`, another `p_add` or another `joiner`, and a seal whose opened key fails check 8 against `join_key_hash`: a test per case, and a fixed-input test against an RFC 9180 reference computation."
       ],
       "actionItems": [
         "Add the join-time key, grant, seal, head route, head record, divergence post, founding confirmation and close notice codecs.",
         "Add the vectors and tests the criteria name."
       ],
-      "blockedBy": [],
+      "blockedBy": [
+        "RCTX-008"
+      ],
       "sources": [
         {
           "file": ".docs/specs/05-contexts.md",
