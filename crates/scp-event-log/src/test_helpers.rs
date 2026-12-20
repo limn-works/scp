@@ -143,3 +143,32 @@ pub fn build_test_log(n: u64) -> (EventLog, Vec<[u8; 32]>) {
 
     (log, leaf_hashes)
 }
+
+/// Builds a `"#ctx"` leaf at `sequence` chained to `prev_hash`.
+///
+/// The leaf comes from
+/// [`leaf::Event::context_leaf`](crate::leaf::Event::context_leaf), the
+/// constructor a running context uses: a `ContextCreated` leaf with an empty
+/// payload, `timestamp` 1700000000, and the fixed identifier of 32 `0x5c`
+/// bytes as its actor.
+///
+/// For a test that needs a leaf at a position and nothing else; the
+/// governance state tests in `scp-protocol` apply it as a leaf the state
+/// ignores.
+///
+/// # Panics
+///
+/// Never: the empty payload is within the 4-byte length prefix, the only
+/// input `context_leaf` refuses.
+#[must_use]
+pub fn context_leaf_at(sequence: u64, prev_hash: [u8; 32]) -> crate::leaf::Event {
+    crate::leaf::Event::context_leaf(crate::leaf::ContextLeafInputs {
+        event_type: EventType::ContextCreated,
+        actor_did: crate::leaf::Actor::Identity(scp_did::Identifier::from_bytes([0x5c; 32])),
+        timestamp: 1_700_000_000,
+        sequence,
+        payload: EventPayload::default(),
+        prev_hash,
+    })
+    .expect("an empty payload fits the 4-byte length prefix")
+}
