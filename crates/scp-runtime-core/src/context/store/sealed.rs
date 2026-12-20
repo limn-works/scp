@@ -39,7 +39,7 @@
 //! other seq in a second transaction and truncates the write-ahead log; a
 //! failure there is [`ContextStoreError::OldSeqNotDeleted`], after which the
 //! store keeps working at the new seq. The parent module's open opens only
-//! the highest wrap, and [`ContextSealedStorage::load`] deletes nothing until
+//! the highest wrap, and [`SealedStore::load`] deletes nothing until
 //! that wrap and every row under it open; it then runs the same cleanup on
 //! every open.
 //!
@@ -279,6 +279,17 @@ pub enum ContextStoreError {
         source: Box<Self>,
     },
 
+    /// An earlier operation's future was dropped before its file work
+    /// finished, and that work closed the store's connection when it did.
+    /// The owner reopens the store.
+    #[error("context store is closed: an earlier operation was dropped mid-flight")]
+    StoreClosed,
+
+    /// A blocking task that ran the store's file work did not complete: it
+    /// panicked, or the runtime shut down under it.
+    #[error("context store task did not complete: {0}")]
+    BlockingTaskFailed(#[source] tokio::task::JoinError),
+
     /// The store file holds no wrap.
     #[error("context store holds no storage key wrap")]
     NoStorageKeyWrap,
@@ -468,7 +479,7 @@ struct Keys {
 
 impl Keys {
     fn new(storage_key: StorageKey) -> Self {
-        let id_key = ContextSealedStorage::id_key(&storage_key);
+        let id_key = SealedStore::id_key(&storage_key);
         Self {
             storage_key,
             id_key,
@@ -491,11 +502,13 @@ struct RawRow {
     ciphertext: Vec<u8>,
 }
 
-/// A running context's sealed store (module documentation above).
+/// The synchronous body of a running context's sealed store (module
+/// documentation above). Every method blocks on `SQLite` file work, so only
+/// the parent module calls it, and only from `spawn_blocking`.
 ///
 /// Every write takes `&mut self`, so no write runs under the old storage key
 /// while a rotation runs.
-pub struct ContextSealedStorage {
+pub(super) struct SealedStore {
     conn: Connection,
     genesis_hash: [u8; 32],
     state_key_seq: u64,
@@ -505,16 +518,16 @@ pub struct ContextSealedStorage {
     index: BTreeMap<(ObjectKind, String), [u8; 32]>,
 }
 
-impl std::fmt::Debug for ContextSealedStorage {
+impl std::fmt::Debug for SealedStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ContextSealedStorage")
+        f.debug_struct("SealedStore")
             .field("state_key_seq", &self.state_key_seq)
             .field("objects", &self.index.len())
             .finish_non_exhaustive()
     }
 }
 
-impl ContextSealedStorage {
+impl SealedStore {
     /// `object_key = HKDF-Expand(storage_key, "SCP-CONTEXT-STORE-V1:" ‖
     /// BE8(object_kind) ‖ object_id, 32)`, computed as
     /// `HMAC-SHA-256(storage_key, info ‖ 0x01)`.
@@ -1012,20 +1025,20 @@ impl ContextSealedStorage {
 
     /// The current `state_key_seq`.
     #[must_use]
-    pub const fn state_key_seq(&self) -> u64 {
+    pub(super) const fn state_key_seq(&self) -> u64 {
         self.state_key_seq
     }
 
     /// The genesis hash every row's `aad` binds, which a rotation's wrap
     /// also binds.
     #[must_use]
-    pub const fn genesis_hash(&self) -> &[u8; 32] {
+    pub(super) const fn genesis_hash(&self) -> &[u8; 32] {
         &self.genesis_hash
     }
 
     /// The number of AES-256-GCM seals under the current storage key.
     #[must_use]
-    pub const fn write_count(&self) -> u64 {
+    pub(super) const fn write_count(&self) -> u64 {
         self.write_count
     }
 
@@ -1048,7 +1061,7 @@ impl ContextSealedStorage {
     /// [`ContextStoreError::NameTooLong`] for a name over 65,535 bytes,
     /// [`ContextStoreError::WriteBoundReached`] when the write's two seals
     /// would make the count reach 2^32, and the `SQLite` errors.
-    pub fn put(
+    pub(super) fn put(
         &mut self,
         kind: ObjectKind,
         name: &str,
@@ -1084,7 +1097,7 @@ impl ContextSealedStorage {
     /// [`ContextStoreError::ObjectOpenFailed`] when the row does not open,
     /// [`ContextStoreError::ObjectIdMismatch`] when it holds another name,
     /// and the `SQLite` errors.
-    pub fn get(
+    pub(super) fn get(
         &self,
         kind: ObjectKind,
         name: &str,
@@ -1128,7 +1141,11 @@ impl ContextSealedStorage {
     /// # Errors
     ///
     /// The `SQLite` errors.
-    pub fn delete(&mut self, kind: ObjectKind, name: &str) -> Result<bool, ContextStoreError> {
+    pub(super) fn delete(
+        &mut self,
+        kind: ObjectKind,
+        name: &str,
+    ) -> Result<bool, ContextStoreError> {
         let object_id = Self::object_id(&self.keys.id_key, name.as_bytes());
         let deleted = self
             .conn
@@ -1147,7 +1164,7 @@ impl ContextSealedStorage {
 
     /// Every stored name of `kind` that starts with `prefix`, in byte order.
     #[must_use]
-    pub fn list_names(&self, kind: ObjectKind, prefix: &str) -> Vec<String> {
+    pub(super) fn list_names(&self, kind: ObjectKind, prefix: &str) -> Vec<String> {
         self.index
             .range((kind, prefix.to_owned())..)
             .take_while(|((k, name), _)| *k == kind && name.starts_with(prefix))
@@ -1161,7 +1178,7 @@ impl ContextSealedStorage {
     /// # Errors
     ///
     /// The `SQLite` errors.
-    pub fn delete_prefix(
+    pub(super) fn delete_prefix(
         &mut self,
         kind: ObjectKind,
         prefix: &str,
@@ -1333,7 +1350,7 @@ pub(super) struct StoreFile {
     pub(super) wrap: StoredWrap,
 }
 
-/// What [`ContextSealedStorage::reseal_under`] committed.
+/// What [`SealedStore::reseal_under`] committed.
 struct Resealed {
     keys: Keys,
     state_key_seq: u64,

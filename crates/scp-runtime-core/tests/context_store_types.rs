@@ -20,11 +20,16 @@ use scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Compiles only for a `Send` value.
+const fn sends<T: Send>(value: T) -> T {
+    value
+}
+
 /// The public path: `HostWrapping::new` (the control for the `HostWrapping`
-/// literal's E0451), `create_context_store` (the control for the private
-/// `create`'s E0624), and `rotate_context_store`, whose `FreshStorageKey`
-/// names the new `state_key_seq` (the control for the `FreshStorageKey`
-/// literal's E0451).
+/// literal's E0451), `create_context_store`, an awaited `put` (the control
+/// for the unawaited `put`'s E0308), and `rotate_context_store`, whose
+/// `FreshStorageKey` names the new `state_key_seq` (the control for the
+/// `FreshStorageKey` literal's E0451).
 #[tokio::test]
 async fn store_path_runs_from_outside_the_crate() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -37,27 +42,29 @@ async fn store_path_runs_from_outside_the_crate() -> TestResult {
         genesis_hash: [0x47; 32],
     };
 
-    let mut store = create_context_store(&host, config.clone()).await?;
-    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+    // An actor's handler runs on a spawned task, so the store moves between
+    // threads and its operations' futures do too.
+    let mut store = sends(create_context_store(&host, config.clone()).await?);
+    sends(store.put(ObjectKind::Chain, "entry/0", b"zero")).await?;
     let fresh: FreshStorageKey = rotate_context_store(&mut store, &host).await?;
     assert_eq!(fresh.state_key_seq(), 1);
     drop(store);
 
-    let store = open_context_store(&host, config).await?;
-    // A public method resolves as a path from outside the crate, so the
-    // private `create` and `rotate` paths fail with E0624 for their privacy,
-    // not for a wrong path.
-    let state_key_seq: fn(&ContextSealedStorage) -> u64 = ContextSealedStorage::state_key_seq;
-    assert_eq!(state_key_seq(&store), 1);
+    let mut store: ContextSealedStorage = open_context_store(&host, config).await?;
+    assert_eq!(store.state_key_seq(), 1);
     assert_eq!(
-        store.get(ObjectKind::Chain, "entry/0")?.map(|v| v.to_vec()),
+        store
+            .get(ObjectKind::Chain, "entry/0")
+            .await?
+            .map(|v| v.to_vec()),
         Some(b"zero".to_vec())
     );
     Ok(())
 }
 
 /// The store's public error type imports from the path the private
-/// `StorageKey` does not, so that import fails for the key's privacy.
+/// `StorageKey` and `SealedStore` do not, so those imports fail (E0603) for
+/// their privacy, not for a wrong path.
 #[test]
 fn public_store_items_resolve() {
     let error = ContextStoreError::NoStorageKeyWrap;

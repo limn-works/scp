@@ -41,6 +41,16 @@ fn config_in(dir: &tempfile::TempDir) -> ContextStoreConfig {
     }
 }
 
+impl ContextSealedStorage {
+    /// The current storage key's bytes, so a test compares keys across
+    /// stores and rotations.
+    fn storage_key_bytes_for_test(&self) -> Option<[u8; 32]> {
+        self.body
+            .as_ref()
+            .map(super::sealed::SealedStore::storage_key_bytes_for_test)
+    }
+}
+
 /// Whether `error` is a custody timeout (`SCP-CRYPTO-4062`).
 fn is_custody_timeout(error: &ContextStoreError) -> bool {
     matches!(
@@ -169,7 +179,7 @@ async fn custody_timeout_is_one_typed_error() -> TestResult {
 
     custody.set_dh_hang(false);
     let mut store = create_context_store(&host, config_in(&dir)).await?;
-    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
 
     custody.set_dh_hang(true);
     let rotated = rotate_context_store(&mut store, &host).await;
@@ -191,10 +201,13 @@ async fn custody_timeout_is_one_typed_error() -> TestResult {
     );
 
     custody.set_dh_hang(false);
-    let store = open_context_store(&host, config_in(&dir)).await?;
+    let mut store = open_context_store(&host, config_in(&dir)).await?;
     assert_eq!(store.state_key_seq(), 0);
     assert_eq!(
-        store.get(ObjectKind::Chain, "entry/0")?.map(|v| v.to_vec()),
+        store
+            .get(ObjectKind::Chain, "entry/0")
+            .await?
+            .map(|v| v.to_vec()),
         Some(b"zero".to_vec())
     );
     Ok(())
@@ -214,7 +227,7 @@ async fn store_created_rotated_and_reopened_through_custody() -> TestResult {
     let host_b = HostWrapping::new(&erased, &handle_b).await?;
 
     let mut store = create_context_store(&host_a, config_in(&dir)).await?;
-    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
     let fresh = rotate_context_store(&mut store, &host_b).await?;
     assert_eq!(fresh.state_key_seq(), 1);
     drop(store);
@@ -223,10 +236,13 @@ async fn store_created_rotated_and_reopened_through_custody() -> TestResult {
         open_context_store(&host_a, config_in(&dir)).await,
         Err(ContextStoreError::WrapOpenFailed { state_key_seq: 1 })
     ));
-    let store = open_context_store(&host_b, config_in(&dir)).await?;
+    let mut store = open_context_store(&host_b, config_in(&dir)).await?;
     assert_eq!(store.state_key_seq(), 1);
     assert_eq!(
-        store.get(ObjectKind::Chain, "entry/0")?.map(|v| v.to_vec()),
+        store
+            .get(ObjectKind::Chain, "entry/0")
+            .await?
+            .map(|v| v.to_vec()),
         Some(b"zero".to_vec())
     );
     Ok(())
@@ -245,13 +261,109 @@ async fn rotation_and_second_store_draw_new_keys() -> TestResult {
 
     let mut store_a = create_context_store(&host, config_in(&dir_a)).await?;
     let store_b = create_context_store(&host, config_in(&dir_b)).await?;
-    let first = store_a.storage_key_bytes_for_test();
-    assert_ne!(first, store_b.storage_key_bytes_for_test());
+    let first = store_a.storage_key_bytes_for_test().ok_or("closed")?;
+    assert_ne!(first, store_b.storage_key_bytes_for_test().ok_or("closed")?);
     rotate_context_store(&mut store_a, &host).await?;
-    let second = store_a.storage_key_bytes_for_test();
+    let second = store_a.storage_key_bytes_for_test().ok_or("closed")?;
     assert_ne!(first, second);
     rotate_context_store(&mut store_a, &host).await?;
-    assert_ne!(second, store_a.storage_key_bytes_for_test());
-    assert_ne!(first, store_a.storage_key_bytes_for_test());
+    assert_ne!(
+        second,
+        store_a.storage_key_bytes_for_test().ok_or("closed")?
+    );
+    assert_ne!(first, store_a.storage_key_bytes_for_test().ok_or("closed")?);
+    Ok(())
+}
+
+/// Every operation of the async handle reaches the file (`put`, `get`,
+/// `list_names`, `delete` and `delete_prefix`), and the seq and count it
+/// reports follow each one.
+#[tokio::test]
+async fn async_operations_reach_the_file() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+
+    let mut store = create_context_store(&host, config_in(&dir)).await?;
+    assert_eq!(store.write_count(), 1);
+    for name in ["group/a", "group/b", "other"] {
+        store
+            .put(ObjectKind::MlsState, name, name.as_bytes())
+            .await?;
+    }
+    assert_eq!(store.write_count(), 7);
+    assert_eq!(
+        store.list_names(ObjectKind::MlsState, "group/")?,
+        ["group/a", "group/b"]
+    );
+    assert!(store.delete(ObjectKind::MlsState, "other").await?);
+    assert!(!store.delete(ObjectKind::MlsState, "other").await?);
+    assert_eq!(
+        store.delete_prefix(ObjectKind::MlsState, "group/").await?,
+        2
+    );
+    assert!(store.list_names(ObjectKind::MlsState, "")?.is_empty());
+    rotate_context_store(&mut store, &host).await?;
+    assert_eq!((store.state_key_seq(), store.write_count()), (1, 1));
+    drop(store);
+
+    let mut store = open_context_store(&host, config_in(&dir)).await?;
+    assert!(store.get(ObjectKind::MlsState, "group/a").await?.is_none());
+    assert_eq!(store.genesis_hash(), &GENESIS);
+    Ok(())
+}
+
+/// A put whose future is dropped after it handed its work to the blocking
+/// pool leaves that work to finish and commit, and the store refuses every
+/// later operation with `StoreClosed`; a reopen returns the value.
+#[tokio::test]
+async fn dropped_operation_closes_the_store() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+
+    let mut store = create_context_store(&host, config_in(&dir)).await?;
+    // One poll hands the work to the blocking pool, which cannot have
+    // answered yet on this single-threaded runtime.
+    let mut put = Box::pin(store.put(ObjectKind::Chain, "entry/0", b"zero"));
+    assert!(futures::poll!(put.as_mut()).is_pending());
+    drop(put);
+    assert!(matches!(
+        store.get(ObjectKind::Chain, "entry/0").await,
+        Err(ContextStoreError::StoreClosed)
+    ));
+    assert!(matches!(
+        rotate_context_store(&mut store, &host).await,
+        Err(ContextStoreError::StoreClosed)
+    ));
+    assert!(matches!(
+        store.list_names(ObjectKind::Chain, ""),
+        Err(ContextStoreError::StoreClosed)
+    ));
+    drop(store);
+
+    // The dropped put's task closes the file when it finishes; the reopen
+    // retries, for at most two seconds, while the file is still held.
+    let mut attempts = 0;
+    let mut store = loop {
+        match open_context_store(&host, config_in(&dir)).await {
+            Err(ContextStoreError::StoreInUse) if attempts < 400 => {
+                attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            other => break other?,
+        }
+    };
+    assert_eq!(
+        store
+            .get(ObjectKind::Chain, "entry/0")
+            .await?
+            .map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
     Ok(())
 }

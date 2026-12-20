@@ -56,8 +56,8 @@ fn reopen_as(
     path: &Path,
     genesis_hash: [u8; 32],
     table: &[(StoredWrap, [u8; 32])],
-) -> (Option<u64>, Result<ContextSealedStorage, ContextStoreError>) {
-    let file = match ContextSealedStorage::open_file(path) {
+) -> (Option<u64>, Result<SealedStore, ContextStoreError>) {
+    let file = match SealedStore::open_file(path) {
         Ok(file) => file,
         Err(e) => return (None, Err(e)),
     };
@@ -69,17 +69,14 @@ fn reopen_as(
         );
     };
     let key = StorageKey::from_bytes(Zeroizing::new(*bytes));
-    (
-        Some(seq),
-        ContextSealedStorage::load(file, genesis_hash, key),
-    )
+    (Some(seq), SealedStore::load(file, genesis_hash, key))
 }
 
 /// [`reopen_as`] under [`GENESIS`], which must succeed.
 fn reopen(
     path: &Path,
     table: &[(StoredWrap, [u8; 32])],
-) -> Result<(u64, ContextSealedStorage), Box<dyn std::error::Error>> {
+) -> Result<(u64, SealedStore), Box<dyn std::error::Error>> {
     let (seq, store) = reopen_as(path, GENESIS, table);
     Ok((seq.ok_or("no wrap read")?, store?))
 }
@@ -91,12 +88,12 @@ struct Fixture {
     key0: [u8; 32],
 }
 
-fn fresh_store() -> Result<(Fixture, ContextSealedStorage), Box<dyn std::error::Error>> {
+fn fresh_store() -> Result<(Fixture, SealedStore), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("context.db");
     let (key, key0) = random_key();
     let wrap0 = random_wrap();
-    let store = ContextSealedStorage::create(&path, GENESIS, key, wrap0)?;
+    let store = SealedStore::create(&path, GENESIS, key, wrap0)?;
     Ok((
         Fixture {
             _dir: dir,
@@ -171,7 +168,7 @@ fn object_key_matches_hkdf_expand() -> TestResult {
     let object_id: [u8; 32] = hex::decode(VECTOR_OBJECT_ID)?
         .try_into()
         .map_err(|_| "id length")?;
-    let object_key = ContextSealedStorage::object_key(&key, 0x03, &object_id);
+    let object_key = SealedStore::object_key(&key, 0x03, &object_id);
     assert_eq!(hex::encode(object_key.as_ref()), VECTOR_OBJECT_KEY);
     Ok(())
 }
@@ -180,9 +177,9 @@ fn object_key_matches_hkdf_expand() -> TestResult {
 /// alone of `"SCP-CONTEXT-STORE-ID-V1"`.
 #[test]
 fn object_id_matches_keyed_hmac() {
-    let id_key = ContextSealedStorage::id_key(&vector_key());
+    let id_key = SealedStore::id_key(&vector_key());
     assert_eq!(hex::encode(id_key.as_ref()), VECTOR_ID_KEY);
-    let object_id = ContextSealedStorage::object_id(&id_key, VECTOR_NAME.as_bytes());
+    let object_id = SealedStore::object_id(&id_key, VECTOR_NAME.as_bytes());
     assert_eq!(hex::encode(object_id), VECTOR_OBJECT_ID);
 }
 
@@ -250,7 +247,7 @@ fn sealed_row_aad_binds_genesis_seq_kind_id() -> TestResult {
     )?;
     let object_id: [u8; 32] = object_id.try_into().map_err(|_| "id length")?;
     let key = StorageKey::from_bytes(Zeroizing::new(fixture.key0));
-    let object_key = ContextSealedStorage::object_key(&key, 0x04, &object_id);
+    let object_key = SealedStore::object_key(&key, 0x04, &object_id);
     let cipher = Aes256Gcm::new_from_slice(object_key.as_ref())?;
     let open = |genesis: [u8; 32], seq: u64, kind: u8, id: [u8; 32]| {
         let mut aad = genesis.to_vec();
@@ -590,7 +587,7 @@ fn rotation_leaves_no_old_wrap_bytes() -> TestResult {
 // Write bound
 // ---------------------------------------------------------------------------
 
-impl ContextSealedStorage {
+impl SealedStore {
     /// Sets the stored seal count, so a test reaches the bound without 2^32
     /// writes.
     fn set_write_count_for_test(&mut self, count: u64) -> Result<(), ContextStoreError> {
@@ -655,8 +652,7 @@ fn storage_key_debug_redacts() {
 fn create_refuses_existing_store() -> TestResult {
     let (fixture, store) = fresh_store()?;
     drop(store);
-    let result =
-        ContextSealedStorage::create(&fixture.path, GENESIS, random_key().0, random_wrap());
+    let result = SealedStore::create(&fixture.path, GENESIS, random_key().0, random_wrap());
     assert!(matches!(
         result,
         Err(ContextStoreError::StoreExists { state_key_seq: 0 })
@@ -704,7 +700,7 @@ fn open_refuses_unregistered_kind() -> TestResult {
 // ---------------------------------------------------------------------------
 
 /// Number of wraps, and of rows at `seq`, over the store's own connection.
-fn wraps_and_rows(store: &ContextSealedStorage, seq: u64) -> Result<(i64, i64), rusqlite::Error> {
+fn wraps_and_rows(store: &SealedStore, seq: u64) -> Result<(i64, i64), rusqlite::Error> {
     let wraps = count(&store.conn, "SELECT COUNT(*) FROM wraps")?;
     let rows = store.conn.query_row(
         "SELECT COUNT(*) FROM objects WHERE state_key_seq = ?1",
@@ -838,11 +834,11 @@ fn planted_next_wrap_refuses_rotation() -> TestResult {
 fn second_open_of_store_file_is_refused() -> TestResult {
     let (fixture, store) = fresh_store()?;
     assert!(matches!(
-        ContextSealedStorage::open_file(&fixture.path),
+        SealedStore::open_file(&fixture.path),
         Err(ContextStoreError::StoreInUse)
     ));
     assert!(matches!(
-        ContextSealedStorage::create(&fixture.path, GENESIS, random_key().0, random_wrap()),
+        SealedStore::create(&fixture.path, GENESIS, random_key().0, random_wrap()),
         Err(ContextStoreError::StoreInUse)
     ));
     let raw_read = raw(&fixture.path).and_then(|conn| {

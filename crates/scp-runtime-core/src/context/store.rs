@@ -45,16 +45,19 @@
 //! # }
 //! ```
 //!
-//! ```compile_fail,E0624
-//! // The store's own create takes a storage key and a wrap and is private;
-//! // `create_context_store` is the only way to create a store.
-//! let create = scp_runtime_core::context::store::ContextSealedStorage::create;
+//! ```compile_fail,E0603
+//! // The synchronous body, whose create and rotate take a storage key and a
+//! // wrap and whose every method blocks on file work, is private.
+//! use scp_runtime_core::context::store::SealedStore;
 //! ```
 //!
-//! ```compile_fail,E0624
-//! // The store's own rotation takes a storage key and a wrap and is private;
-//! // `rotate_context_store` is the only rotation.
-//! let rotate = scp_runtime_core::context::store::ContextSealedStorage::rotate;
+//! ```compile_fail,E0308
+//! // A store operation is async and runs on the blocking pool; no
+//! // synchronous call returns its result.
+//! # use scp_runtime_core::context::store::{ContextSealedStorage, ContextStoreError, ObjectKind};
+//! # fn f(store: &mut ContextSealedStorage) {
+//! let written: Result<(), ContextStoreError> = store.put(ObjectKind::Chain, "entry/0", b"zero");
+//! # }
 //! ```
 //!
 //! The one path compiles (`tests/context_store_types.rs` runs it):
@@ -73,7 +76,7 @@
 //!     genesis_hash: [0x47; 32],
 //! };
 //! let mut store = create_context_store(&host, config.clone()).await?;
-//! store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+//! store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
 //! let fresh = rotate_context_store(&mut store, &host).await?;
 //! assert_eq!(fresh.state_key_seq(), 1);
 //! drop(store);
@@ -91,10 +94,8 @@ use scp_protocol::crypto::hpke::p256::auth::AuthDh;
 use scp_protocol::crypto::hpke::p256::{P256Point, ValidatedEnc};
 use zeroize::Zeroizing;
 
-pub use self::sealed::{
-    ContextSealedStorage, ContextStoreError, FreshStorageKey, ObjectKind, WRITE_BOUND,
-};
-use self::sealed::{StorageKey, StoredWrap};
+pub use self::sealed::{ContextStoreError, FreshStorageKey, ObjectKind, WRITE_BOUND};
+use self::sealed::{SealedStore, StorageKey, StoredWrap};
 use crate::crypto::wrapping::{KeyAgreementCustody, custody_bounded};
 
 mod sealed;
@@ -236,8 +237,190 @@ fn wrap_error(error: StateWrapError) -> ContextStoreError {
     }
 }
 
+/// A running context's sealed store, open on its file.
+///
+/// Every operation that touches the file or derives a key runs on tokio's
+/// blocking pool and is awaited, so no async caller blocks a worker thread
+/// on `SQLite` or AES work (`.docs/standards/rust.md`, blocking file work);
+/// the synchronous body is private to this module. Every operation takes
+/// `&mut self`: the store has one owner, which awaits one operation at a
+/// time, so no operation runs while a rotation runs and no lock is needed.
+///
+/// A running context's actor owns its store and calls
+/// `store.put(..).await`, `store.get(..).await`, `store.delete(..).await`
+/// and `store.delete_prefix(..).await` from its handlers, each to
+/// completion; no synchronous call exists. An operation whose future is
+/// dropped before its file work finishes takes the body with it: that work
+/// commits or rolls back its own transaction and then closes the
+/// connection, and every later operation returns
+/// [`ContextStoreError::StoreClosed`] until the owner reopens the store.
+pub struct ContextSealedStorage {
+    body: Option<SealedStore>,
+    genesis_hash: [u8; 32],
+    state_key_seq: u64,
+    write_count: u64,
+}
+
+impl std::fmt::Debug for ContextSealedStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContextSealedStorage")
+            .field("open", &self.body.is_some())
+            .field("state_key_seq", &self.state_key_seq)
+            .field("write_count", &self.write_count)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Runs `work` on the blocking pool and maps a task that did not complete.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ContextStoreError> + Send + 'static,
+) -> Result<T, ContextStoreError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(ContextStoreError::BlockingTaskFailed)?
+}
+
+impl ContextSealedStorage {
+    const fn new(body: SealedStore) -> Self {
+        Self {
+            genesis_hash: *body.genesis_hash(),
+            state_key_seq: body.state_key_seq(),
+            write_count: body.write_count(),
+            body: Some(body),
+        }
+    }
+
+    /// Moves the body onto the blocking pool, runs `work` on it there, and
+    /// takes it back with the seq and count it left.
+    async fn run<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&mut SealedStore) -> Result<T, ContextStoreError> + Send + 'static,
+    ) -> Result<T, ContextStoreError> {
+        let mut body = self.body.take().ok_or(ContextStoreError::StoreClosed)?;
+        let (body, result) = tokio::task::spawn_blocking(move || {
+            let result = work(&mut body);
+            (body, result)
+        })
+        .await
+        .map_err(ContextStoreError::BlockingTaskFailed)?;
+        self.state_key_seq = body.state_key_seq();
+        self.write_count = body.write_count();
+        self.body = Some(body);
+        result
+    }
+
+    /// The current `state_key_seq`.
+    #[must_use]
+    pub const fn state_key_seq(&self) -> u64 {
+        self.state_key_seq
+    }
+
+    /// The genesis hash every row's `aad` and every wrap's `info` binds.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> &[u8; 32] {
+        &self.genesis_hash
+    }
+
+    /// The number of AES-256-GCM seals under the current storage key.
+    #[must_use]
+    pub const fn write_count(&self) -> u64 {
+        self.write_count
+    }
+
+    /// Seals `value` under `name` of `kind` and replaces any earlier value of
+    /// that name, in one transaction with the meta object's rewrite.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::NameTooLong`] for a name over 65,535 bytes,
+    /// [`ContextStoreError::WriteBoundReached`] when the write's two seals
+    /// would make the count reach 2^32, [`ContextStoreError::StoreClosed`],
+    /// [`ContextStoreError::BlockingTaskFailed`], and the `SQLite` errors.
+    pub async fn put(
+        &mut self,
+        kind: ObjectKind,
+        name: &str,
+        value: &[u8],
+    ) -> Result<(), ContextStoreError> {
+        let name = name.to_owned();
+        let value = Zeroizing::new(value.to_vec());
+        self.run(move |body| body.put(kind, &name, &value)).await
+    }
+
+    /// The value stored under `name` of `kind`, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::ObjectOpenFailed`] when the row does not open,
+    /// [`ContextStoreError::StoreClosed`],
+    /// [`ContextStoreError::BlockingTaskFailed`], and the `SQLite` errors.
+    pub async fn get(
+        &mut self,
+        kind: ObjectKind,
+        name: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, ContextStoreError> {
+        let name = name.to_owned();
+        self.run(move |body| body.get(kind, &name)).await
+    }
+
+    /// Deletes `name` of `kind`, and returns whether it was stored. A delete
+    /// of an `OpenMLS` state object truncates the write-ahead log.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::WalNotTruncated`],
+    /// [`ContextStoreError::StoreClosed`],
+    /// [`ContextStoreError::BlockingTaskFailed`], and the `SQLite` errors.
+    pub async fn delete(
+        &mut self,
+        kind: ObjectKind,
+        name: &str,
+    ) -> Result<bool, ContextStoreError> {
+        let name = name.to_owned();
+        self.run(move |body| body.delete(kind, &name)).await
+    }
+
+    /// Every stored name of `kind` that starts with `prefix`, in byte order.
+    /// It reads the in-memory index and touches no file.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::StoreClosed`].
+    pub fn list_names(
+        &self,
+        kind: ObjectKind,
+        prefix: &str,
+    ) -> Result<Vec<String>, ContextStoreError> {
+        let body = self.body.as_ref().ok_or(ContextStoreError::StoreClosed)?;
+        Ok(body.list_names(kind, prefix))
+    }
+
+    /// Deletes every name of `kind` that starts with `prefix`, in one
+    /// transaction, and returns how many it deleted. A delete of `OpenMLS`
+    /// state objects truncates the write-ahead log.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::WalNotTruncated`],
+    /// [`ContextStoreError::StoreClosed`],
+    /// [`ContextStoreError::BlockingTaskFailed`], and the `SQLite` errors.
+    pub async fn delete_prefix(
+        &mut self,
+        kind: ObjectKind,
+        prefix: &str,
+    ) -> Result<u64, ContextStoreError> {
+        let prefix = prefix.to_owned();
+        self.run(move |body| body.delete_prefix(kind, &prefix))
+            .await
+    }
+}
+
 /// Creates the store of `config.genesis_hash` at `config.path`, under a new
 /// storage key wrapped to `host`'s host wrapping key at `state_key_seq` 0.
+///
+/// If the returned future is dropped while the file work runs, that work
+/// finishes: the file then holds a store whose wrap opens through `host`,
+/// which [`open_context_store`] opens.
 ///
 /// # Errors
 ///
@@ -246,14 +429,18 @@ fn wrap_error(error: StateWrapError) -> ContextStoreError {
 /// new wrap does not open through custody;
 /// [`ContextStoreError::StoreExists`] when the file already holds a store;
 /// [`ContextStoreError::StoreInUse`] when the file is open as a store
-/// elsewhere; and the connection and `SQLite` errors.
+/// elsewhere; [`ContextStoreError::BlockingTaskFailed`]; and the connection
+/// and `SQLite` errors.
 pub async fn create_context_store(
     host: &HostWrapping<'_>,
     config: ContextStoreConfig,
 ) -> Result<ContextSealedStorage, ContextStoreError> {
     let storage_key = StorageKey::random();
     let wrap = host.wrap(&config.genesis_hash, 0, &storage_key).await?;
-    ContextSealedStorage::create(&config.path, config.genesis_hash, storage_key, wrap)
+    let ContextStoreConfig { path, genesis_hash } = config;
+    let store =
+        blocking(move || SealedStore::create(&path, genesis_hash, storage_key, wrap)).await?;
+    Ok(ContextSealedStorage::new(store))
 }
 
 /// Opens the store of `config.genesis_hash` at `config.path`, opening its
@@ -267,17 +454,20 @@ pub async fn create_context_store(
 /// nothing and tried no lower `state_key_seq`;
 /// [`ContextStoreError::StoreInUse`] when the file is open as a store
 /// elsewhere; [`ContextStoreError::WalNotTruncated`] when the open's
-/// write-ahead log truncate does not complete; and every refusal of the
+/// write-ahead log truncate does not complete;
+/// [`ContextStoreError::BlockingTaskFailed`]; and every refusal of the
 /// store's open.
 pub async fn open_context_store(
     host: &HostWrapping<'_>,
     config: ContextStoreConfig,
 ) -> Result<ContextSealedStorage, ContextStoreError> {
-    let file = ContextSealedStorage::open_file(&config.path)?;
+    let ContextStoreConfig { path, genesis_hash } = config;
+    let file = blocking(move || SealedStore::open_file(&path)).await?;
     let storage_key = host
-        .open(&config.genesis_hash, file.state_key_seq, &file.wrap)
+        .open(&genesis_hash, file.state_key_seq, &file.wrap)
         .await?;
-    ContextSealedStorage::load(file, config.genesis_hash, storage_key)
+    let store = blocking(move || SealedStore::load(file, genesis_hash, storage_key)).await?;
+    Ok(ContextSealedStorage::new(store))
 }
 
 /// Rotates `store` to a new storage key at its next `state_key_seq`, wrapped
@@ -289,17 +479,25 @@ pub async fn open_context_store(
 /// [`ContextStoreError::Custody`] when custody refuses or does not answer
 /// within the custody budget; [`ContextStoreError::WrapOpenFailed`] when the
 /// new wrap does not open through custody; the re-seal's refusals, after
-/// which the store is unchanged; and [`ContextStoreError::OldSeqNotDeleted`]
+/// which the store is unchanged; [`ContextStoreError::OldSeqNotDeleted`]
 /// when the rotation committed but the cleanup of older seqs failed, after
-/// which the store works at the new seq and returns no [`FreshStorageKey`].
+/// which the store works at the new seq and returns no [`FreshStorageKey`];
+/// [`ContextStoreError::StoreClosed`]; and
+/// [`ContextStoreError::BlockingTaskFailed`].
 pub async fn rotate_context_store(
     store: &mut ContextSealedStorage,
     host: &HostWrapping<'_>,
 ) -> Result<FreshStorageKey, ContextStoreError> {
-    let new_seq = store.next_seq();
+    let new_seq = store
+        .body
+        .as_ref()
+        .ok_or(ContextStoreError::StoreClosed)?
+        .next_seq();
     let new_key = StorageKey::random();
-    let new_wrap = host.wrap(store.genesis_hash(), new_seq, &new_key).await?;
-    store.rotate(new_key, new_wrap)
+    let new_wrap = host.wrap(&store.genesis_hash, new_seq, &new_key).await?;
+    // `&mut store` is held from reading the next seq to the rotation's end,
+    // so the wrap is sealed for the seq the rotation commits.
+    store.run(move |body| body.rotate(new_key, new_wrap)).await
 }
 
 #[cfg(all(test, feature = "testing"))]
