@@ -1,0 +1,806 @@
+//! Tests of the header checks of `05-contexts.md` §5.16.5 "Submission",
+//! the Commit `side` and the §5.12.3.4 re-seat request.
+//!
+//! Each rejection test starts from a submission that passes and breaks one
+//! field, so the error it expects can come only from that field's rule.
+//! `side`, re-seat request and proof bytes are written out from the
+//! grammar, not by the encoders under test.
+
+use scp_did::Identifier;
+use sha2::{Digest, Sha256};
+
+use super::tests::{patterned, private_message};
+use super::*;
+
+const SENDER: [u8; 32] = [0x33; 32];
+const RESUBMITTER: [u8; 32] = [0x55; 32];
+
+/// The offset of `content_type` in [`mls`]'s `PrivateMessage`: version (2),
+/// wire format (2), a one-byte size and 5-byte `group_id`, and epoch (8).
+const CONTENT_TYPE_AT: usize = 18;
+
+/// `BE32(len(field)) ‖ field`.
+fn prefixed(field: &[u8]) -> Vec<u8> {
+    let mut out = u32::try_from(field.len())
+        .unwrap_or(u32::MAX)
+        .to_be_bytes()
+        .to_vec();
+    out.extend_from_slice(field);
+    out
+}
+
+/// A Commit `side`: three length-prefixed fields.
+fn side_wire(welcome: &[u8], reseat_request: &[u8], rejoin_proofs: &[u8]) -> Vec<u8> {
+    [
+        prefixed(welcome),
+        prefixed(reseat_request),
+        prefixed(rejoin_proofs),
+    ]
+    .concat()
+}
+
+/// A proof: `BE64(leaf_index) ‖ BE64(tree_size) ‖ BE8(m) ‖ m × 32`.
+fn proof_wire(leaf_index: u64, tree_size: u64, path: &[[u8; 32]]) -> Vec<u8> {
+    let mut out = leaf_index.to_be_bytes().to_vec();
+    out.extend_from_slice(&tree_size.to_be_bytes());
+    out.push(u8::try_from(path.len()).unwrap_or(u8::MAX));
+    for hash in path {
+        out.extend_from_slice(hash);
+    }
+    out
+}
+
+/// `rejoin_proofs`: `BE32(n) ‖ n × (BE32(len) ‖ proof)`.
+fn proofs_wire(proofs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = u32::try_from(proofs.len())
+        .unwrap_or(u32::MAX)
+        .to_be_bytes()
+        .to_vec();
+    for proof in proofs {
+        out.extend(prefixed(proof));
+    }
+    out
+}
+
+/// A re-seat request (§5.12.3.4) for `identifier` at `lost_leaf_index`,
+/// with a 5-byte key package.
+fn reseat_wire(identifier: [u8; 32], lost_leaf_index: u32) -> Vec<u8> {
+    let mut out = identifier.to_vec();
+    out.extend_from_slice(&lost_leaf_index.to_be_bytes());
+    out.extend_from_slice(&11u64.to_be_bytes());
+    out.extend_from_slice(&[0xad; 32]);
+    out.extend_from_slice(&2u64.to_be_bytes());
+    out.extend(prefixed(b"kpkg!"));
+    out.extend_from_slice(&[0x51; 64]);
+    out
+}
+
+/// The `ad` a submission of `kind`, `class` and `sender_seq` over `side`
+/// carries.
+fn ad_for(kind: SubmissionKind, class: u8, sender_seq: u64, side: &[u8]) -> SubmitAd {
+    SubmitAd {
+        kind,
+        class,
+        head_position: 7,
+        head_entry_digest: [0x11; 32],
+        sender_seq,
+        side_hash: Sha256::digest(side).into(),
+    }
+}
+
+/// A `PrivateMessage` of `content_type` whose `authenticated_data` is `aad`.
+fn mls(content_type: u8, aad: &[u8]) -> Vec<u8> {
+    private_message(b"group", 4, content_type, aad)
+}
+
+/// A kind-0x01 Commit of class 2 that passes every header check.
+fn commit() -> Submission {
+    let side = side_wire(b"welcome", &[], &[]);
+    let aad = [
+        ad_for(SubmissionKind::Commit, 2, 9, &side)
+            .encode()
+            .to_vec(),
+        patterned(GOVERNANCE_LEAF_BLOCK_LEN),
+    ]
+    .concat();
+    Submission {
+        kind: SubmissionKind::Commit,
+        class: 2,
+        genesis_hash: [0x22; 32],
+        sender: Identifier::from_bytes(SENDER),
+        leaf_index: 4,
+        sender_seq: 9,
+        mls: mls(3, &aad),
+        side,
+    }
+}
+
+/// A kind-0x02 or 0x03 message that passes every header check.
+fn message(kind: SubmissionKind) -> Submission {
+    let side = b"message side".to_vec();
+    Submission {
+        kind,
+        class: 0,
+        genesis_hash: [0x22; 32],
+        sender: Identifier::from_bytes(SENDER),
+        leaf_index: 4,
+        sender_seq: 10,
+        mls: mls(1, &ad_for(kind, 0, 10, &side).encode()),
+        side,
+    }
+}
+
+/// A kind-0x04 re-seat request that passes every header check.
+fn reseat() -> Submission {
+    Submission {
+        kind: SubmissionKind::ReseatRequest,
+        class: 0,
+        genesis_hash: [0x22; 32],
+        sender: Identifier::from_bytes(SENDER),
+        leaf_index: 4,
+        sender_seq: 0,
+        side: reseat_wire(SENDER, 4),
+        mls: Vec::new(),
+    }
+}
+
+/// A kind-0x05 resubmission of `inner_bytes`, from another member.
+fn resubmission(inner_bytes: Vec<u8>) -> Submission {
+    Submission {
+        kind: SubmissionKind::Resubmission,
+        class: 0,
+        genesis_hash: [0x22; 32],
+        sender: Identifier::from_bytes(RESUBMITTER),
+        leaf_index: 6,
+        sender_seq: 0,
+        side: inner_bytes,
+        mls: Vec::new(),
+    }
+}
+
+/// A kind-0x10 context Commit item that passes every header check.
+fn context_commit() -> ContextCommitItem {
+    ContextCommitItem {
+        class: 3,
+        side: side_wire(b"welcome", &[], &[]),
+        mls: mls(3, &patterned(GOVERNANCE_LEAF_BLOCK_LEN)),
+    }
+}
+
+fn encoded(submission: &Submission) -> Vec<u8> {
+    submission.encode().unwrap_or_default()
+}
+
+#[test]
+fn well_formed_submission_of_each_kind_passes() -> Result<(), SubmissionError> {
+    let checked = commit().check_header()?;
+    assert!(matches!(
+        checked,
+        CheckedHeader::Commit { ad, ref side }
+            if ad.class == 2 && side.welcome == b"welcome" && side.reseat_request.is_none()
+    ));
+    for kind in [
+        SubmissionKind::ApplicationMessage,
+        SubmissionKind::Governance,
+    ] {
+        assert!(matches!(
+            message(kind).check_header()?,
+            CheckedHeader::Message { ad } if ad.kind == kind
+        ));
+    }
+    assert!(matches!(
+        reseat().check_header()?,
+        CheckedHeader::Reseat { request } if request.lost_leaf_index == 4
+    ));
+    let inner = commit();
+    let checked = resubmission(encoded(&inner)).check_header()?;
+    assert!(matches!(
+        checked,
+        CheckedHeader::Resubmission { inner: ref got, .. } if **got == inner
+    ));
+    assert!(context_commit().check_header().is_ok());
+    Ok(())
+}
+
+/// Pairing (§5.16.5): each kind refused with the `content_type` it does
+/// not pair with, one test per kind.
+#[test]
+fn commit_carrying_application_content_refused() {
+    let mut submission = commit();
+    submission.mls[CONTENT_TYPE_AT] = 1;
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::ContentType {
+            kind_byte: 0x01,
+            content_type: MlsContentType::Application
+        })
+    );
+}
+
+#[test]
+fn application_message_carrying_commit_content_refused() {
+    let mut submission = message(SubmissionKind::ApplicationMessage);
+    submission.mls[CONTENT_TYPE_AT] = 3;
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::ContentType {
+            kind_byte: 0x02,
+            content_type: MlsContentType::Commit
+        })
+    );
+}
+
+#[test]
+fn governance_carrying_proposal_content_refused() {
+    let mut submission = message(SubmissionKind::Governance);
+    submission.mls[CONTENT_TYPE_AT] = 2;
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::ContentType {
+            kind_byte: 0x03,
+            content_type: MlsContentType::Proposal
+        })
+    );
+}
+
+#[test]
+fn reseat_request_carrying_mls_refused() {
+    let mut submission = reseat();
+    submission.mls = message(SubmissionKind::ApplicationMessage).mls;
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::MlsNotEmpty(SubmissionKind::ReseatRequest))
+    );
+}
+
+#[test]
+fn context_commit_carrying_application_content_refused() {
+    let mut item = context_commit();
+    item.mls[CONTENT_TYPE_AT] = 1;
+    assert_eq!(
+        item.check_header(),
+        Err(SubmissionError::ContentType {
+            kind_byte: 0x10,
+            content_type: MlsContentType::Application
+        })
+    );
+}
+
+/// `mls` that is not an `MLSMessage` is refused through its header error.
+#[test]
+fn commit_whose_mls_is_not_an_mls_message_refused() {
+    let mut submission = commit();
+    submission.mls = vec![0, 2, 0, 2];
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::Mls(MlsHeaderError::UnsupportedVersion(2)))
+    );
+}
+
+/// `class` is 1 to 3 on a Commit of kind 0x01 or 0x10, and 0 on kinds 0x02
+/// and 0x03.
+#[test]
+fn class_outside_its_kinds_range_refused() {
+    for class in [0, 4, 255] {
+        let mut submission = commit();
+        submission.class = class;
+        assert_eq!(
+            submission.check_header(),
+            Err(SubmissionError::ClassOutOfRange {
+                kind_byte: 0x01,
+                class
+            })
+        );
+        let mut item = context_commit();
+        item.class = class;
+        assert_eq!(
+            item.check_header(),
+            Err(SubmissionError::ClassOutOfRange {
+                kind_byte: 0x10,
+                class
+            })
+        );
+    }
+    for kind in [
+        SubmissionKind::ApplicationMessage,
+        SubmissionKind::Governance,
+    ] {
+        let mut submission = message(kind);
+        submission.class = 1;
+        assert_eq!(
+            submission.check_header(),
+            Err(SubmissionError::ClassOutOfRange {
+                kind_byte: kind.byte(),
+                class: 1
+            })
+        );
+    }
+}
+
+/// A member Commit whose `authenticated_data` is `ad` alone, and a message
+/// whose is `ad ‖ block`, are refused at the length check.
+#[test]
+fn authenticated_data_of_the_wrong_form_refused() {
+    let mut submission = commit();
+    submission.mls = mls(
+        3,
+        &ad_for(SubmissionKind::Commit, 2, 9, &submission.side).encode(),
+    );
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::AadLength {
+            form: AadForm::MemberCommit,
+            len: 99
+        })
+    );
+    let mut submission = message(SubmissionKind::ApplicationMessage);
+    submission.mls = mls(1, &patterned(MEMBER_COMMIT_AAD_LEN));
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::AadLength {
+            form: AadForm::MemberApplication,
+            len: 32_904
+        })
+    );
+    let mut item = context_commit();
+    item.mls = mls(3, &patterned(MEMBER_COMMIT_AAD_LEN));
+    assert_eq!(
+        item.check_header(),
+        Err(SubmissionError::AadLength {
+            form: AadForm::ContextLeafCommit,
+            len: 32_904
+        })
+    );
+}
+
+/// Criterion 5: each `ad` field compared with the submission's, one field
+/// broken at a time.
+#[test]
+fn ad_kind_differing_from_submission_refused() {
+    let mut submission = message(SubmissionKind::ApplicationMessage);
+    submission.mls = mls(
+        1,
+        &ad_for(SubmissionKind::Governance, 0, 10, &submission.side).encode(),
+    );
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::HeaderMismatch(HeaderField::Kind))
+    );
+}
+
+#[test]
+fn ad_class_differing_from_submission_refused() {
+    let mut submission = commit();
+    submission.class = 1;
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::HeaderMismatch(HeaderField::Class))
+    );
+}
+
+#[test]
+fn ad_sender_seq_differing_from_submission_refused() {
+    let mut submission = commit();
+    submission.sender_seq = 10;
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::HeaderMismatch(HeaderField::SenderSeq))
+    );
+}
+
+#[test]
+fn side_hash_differing_from_side_refused() {
+    let mut submission = message(SubmissionKind::Governance);
+    submission.side.push(0);
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::HeaderMismatch(HeaderField::SideHash))
+    );
+}
+
+#[test]
+fn ad_with_other_separator_in_mls_refused() {
+    let mut submission = message(SubmissionKind::ApplicationMessage);
+    let mut ad = ad_for(submission.kind, 0, 10, &submission.side).encode();
+    ad[0] = b's';
+    submission.mls = mls(1, &ad);
+    assert_eq!(submission.check_header(), Err(SubmissionError::AdTag));
+}
+
+/// Criterion 5: kind 0x04's comparisons, one field broken at a time.
+#[test]
+fn reseat_sender_differing_from_identifier_refused() {
+    let mut submission = reseat();
+    submission.sender = Identifier::from_bytes([0x34; 32]);
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::HeaderMismatch(HeaderField::Sender))
+    );
+}
+
+#[test]
+fn reseat_leaf_index_differing_from_lost_leaf_index_refused() {
+    let mut submission = reseat();
+    submission.leaf_index = 5;
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::HeaderMismatch(HeaderField::LeafIndex))
+    );
+}
+
+#[test]
+fn reseat_with_non_zero_class_refused() {
+    let mut submission = reseat();
+    submission.class = 2;
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::NotZero(HeaderField::Class))
+    );
+}
+
+#[test]
+fn reseat_with_non_zero_sender_seq_refused() {
+    let mut submission = reseat();
+    submission.sender_seq = 1;
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::NotZero(HeaderField::SenderSeq))
+    );
+}
+
+/// §5.12.3.4: a re-seat request cut inside each field names that field,
+/// and one with a byte after `signature` is rejected.
+#[test]
+fn reseat_request_truncated_or_trailing_rejected() {
+    let bytes = reseat_wire(SENDER, 4);
+    let fields = [
+        (32, SideField::Identifier),
+        (36, SideField::LostLeafIndex),
+        (44, SideField::AnchorSeq),
+        (76, SideField::AnchorDigest),
+        (84, SideField::RequestSeq),
+        (88, SideField::KeyPackageLength),
+        (93, SideField::KeyPackage),
+        (157, SideField::Signature),
+    ];
+    assert_eq!(bytes.len(), 157);
+    let mut start = 0;
+    for (end, field) in fields {
+        for len in start..end {
+            assert_eq!(
+                ReseatRequest::decode(&bytes[..len]),
+                Err(SideError::Truncated(field)),
+                "cut at {len}"
+            );
+        }
+        start = end;
+    }
+    let mut long = bytes;
+    long.push(0);
+    assert_eq!(
+        ReseatRequest::decode(&long),
+        Err(SideError::TrailingBytes {
+            after: SideField::ReseatRequest,
+            count: 1
+        })
+    );
+    let mut submission = reseat();
+    submission.side.push(0);
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::MalformedSide(SideError::TrailingBytes {
+            after: SideField::ReseatRequest,
+            count: 1
+        }))
+    );
+}
+
+/// Criterion 3: the Commit `side` grammar, one rule at a time.
+#[test]
+fn side_decodes_each_field() -> Result<(), SideError> {
+    let path = [[0x0a; 32], [0x0b; 32]];
+    let proofs = proofs_wire(&[proof_wire(3, 8, &path), proof_wire(0, 1, &[])]);
+    let side = CommitSide::decode(&side_wire(b"w", &reseat_wire(SENDER, 4), &proofs))?;
+    assert_eq!(side.welcome, b"w");
+    assert_eq!(
+        side.reseat_request.as_ref().map(|r| r.identifier),
+        Some(Identifier::from_bytes(SENDER))
+    );
+    assert_eq!(
+        side.rejoin_proofs,
+        vec![
+            RejoinProof {
+                leaf_index: 3,
+                tree_size: 8,
+                path: path.to_vec()
+            },
+            RejoinProof {
+                leaf_index: 0,
+                tree_size: 1,
+                path: Vec::new()
+            },
+        ]
+    );
+    assert_eq!(
+        CommitSide::decode(&[0; 12])?,
+        CommitSide {
+            welcome: Vec::new(),
+            reseat_request: None,
+            rejoin_proofs: Vec::new(),
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn side_cut_in_each_length_or_field_names_it() {
+    let bytes = side_wire(b"ww", b"", &proofs_wire(&[proof_wire(1, 2, &[])]));
+    let fields = [
+        (4, SideField::WelcomeLength),
+        (6, SideField::Welcome),
+        (10, SideField::ReseatRequestLength),
+        (14, SideField::RejoinProofsLength),
+        (bytes.len(), SideField::RejoinProofs),
+    ];
+    let mut start = 0;
+    for (end, field) in fields {
+        for len in start..end {
+            assert_eq!(
+                CommitSide::decode(&bytes[..len]),
+                Err(SideError::Truncated(field)),
+                "cut at {len}"
+            );
+        }
+        start = end;
+    }
+}
+
+#[test]
+fn side_with_trailing_byte_rejected() {
+    let mut bytes = side_wire(b"", b"", b"");
+    bytes.push(0);
+    assert_eq!(
+        CommitSide::decode(&bytes),
+        Err(SideError::TrailingBytes {
+            after: SideField::Side,
+            count: 1
+        })
+    );
+}
+
+#[test]
+fn side_length_prefix_past_input_rejected_before_read() {
+    let mut bytes = u32::MAX.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&[0; 8]);
+    assert_eq!(bytes.len(), 12);
+    assert_eq!(
+        CommitSide::decode(&bytes),
+        Err(SideError::Truncated(SideField::Welcome))
+    );
+    let proofs = u32::MAX.to_be_bytes();
+    assert_eq!(
+        CommitSide::decode(&side_wire(b"", b"", &proofs)),
+        Err(SideError::Truncated(SideField::ProofLength))
+    );
+}
+
+#[test]
+fn side_reseat_request_malformed_rejected() {
+    let mut request = reseat_wire(SENDER, 4);
+    request.pop();
+    assert_eq!(
+        CommitSide::decode(&side_wire(b"", &request, b"")),
+        Err(SideError::Truncated(SideField::Signature))
+    );
+}
+
+#[test]
+fn rejoin_proofs_with_count_zero_rejected() {
+    assert_eq!(
+        CommitSide::decode(&side_wire(b"", b"", &[0, 0, 0, 0])),
+        Err(SideError::ZeroProofCount)
+    );
+}
+
+#[test]
+fn rejoin_proofs_count_cut_rejected() {
+    assert_eq!(
+        CommitSide::decode(&side_wire(b"", b"", &[0, 0, 1])),
+        Err(SideError::Truncated(SideField::ProofCount))
+    );
+}
+
+#[test]
+fn rejoin_proofs_with_bytes_after_last_proof_rejected() {
+    let mut proofs = proofs_wire(&[proof_wire(1, 2, &[])]);
+    proofs.push(0);
+    assert_eq!(
+        CommitSide::decode(&side_wire(b"", b"", &proofs)),
+        Err(SideError::TrailingBytes {
+            after: SideField::RejoinProofs,
+            count: 1
+        })
+    );
+}
+
+#[test]
+fn proof_shorter_than_its_header_rejected() {
+    let proof = proof_wire(1, 2, &[]);
+    for len in 0..proof.len() {
+        assert_eq!(
+            CommitSide::decode(&side_wire(b"", b"", &proofs_wire(&[proof[..len].to_vec()]))),
+            Err(SideError::Truncated(SideField::Proof)),
+            "proof of {len} bytes"
+        );
+    }
+}
+
+#[test]
+fn proof_path_shorter_than_m_hashes_rejected() {
+    let mut proof = proof_wire(1, 2, &[[0x0c; 32]]);
+    proof[16] = 2;
+    assert_eq!(
+        CommitSide::decode(&side_wire(b"", b"", &proofs_wire(&[proof]))),
+        Err(SideError::Truncated(SideField::ProofPath))
+    );
+}
+
+#[test]
+fn proof_with_bytes_after_its_path_rejected() {
+    let mut proof = proof_wire(1, 2, &[[0x0c; 32]]);
+    proof.push(0);
+    assert_eq!(
+        CommitSide::decode(&side_wire(b"", b"", &proofs_wire(&[proof]))),
+        Err(SideError::TrailingBytes {
+            after: SideField::Proof,
+            count: 1
+        })
+    );
+}
+
+#[test]
+fn commit_with_malformed_side_refused() {
+    let mut submission = commit();
+    submission.side.push(0);
+    let ad = ad_for(SubmissionKind::Commit, 2, 9, &submission.side).encode();
+    submission.mls = mls(
+        3,
+        &[ad.to_vec(), patterned(GOVERNANCE_LEAF_BLOCK_LEN)].concat(),
+    );
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::MalformedSide(SideError::TrailingBytes {
+            after: SideField::Side,
+            count: 1
+        }))
+    );
+}
+
+#[test]
+fn malformed_side_maps_to_reason_11() {
+    let error = SubmissionError::from(SideError::ZeroProofCount);
+    assert_eq!(error.refusal_reason().code(), 11);
+}
+
+/// The encoders write the bytes the decoders read.
+#[test]
+fn side_and_reseat_request_encode_back() -> Result<(), SideError> {
+    let bytes = side_wire(
+        b"welcome",
+        &reseat_wire(SENDER, 9),
+        &proofs_wire(&[proof_wire(5, 6, &[[0x0d; 32]])]),
+    );
+    assert_eq!(CommitSide::decode(&bytes)?.encode()?, bytes);
+    let request = reseat_wire(SENDER, 9);
+    assert_eq!(ReseatRequest::decode(&request)?.encode()?, request);
+    Ok(())
+}
+
+/// Kind 0x05's form rules, one test per rule (§5.16.5).
+#[test]
+fn resubmission_with_non_zero_class_refused() {
+    let mut submission = resubmission(encoded(&commit()));
+    submission.class = 2;
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::NotZero(HeaderField::Class))
+    );
+}
+
+#[test]
+fn resubmission_with_non_zero_sender_seq_refused() {
+    let mut submission = resubmission(encoded(&commit()));
+    submission.sender_seq = 3;
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::NotZero(HeaderField::SenderSeq))
+    );
+}
+
+#[test]
+fn resubmission_with_non_empty_mls_refused() {
+    let mut submission = resubmission(encoded(&commit()));
+    submission.mls = vec![0];
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::MlsNotEmpty(SubmissionKind::Resubmission))
+    );
+}
+
+#[test]
+fn resubmission_of_a_reseat_request_refused() {
+    let submission = resubmission(encoded(&reseat()));
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::InnerKind(SubmissionKind::ReseatRequest))
+    );
+}
+
+#[test]
+fn resubmission_of_a_resubmission_refused() {
+    let submission = resubmission(encoded(&resubmission(encoded(&commit()))));
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::InnerKind(SubmissionKind::Resubmission))
+    );
+}
+
+#[test]
+fn resubmission_of_an_item_kind_refused() {
+    for item_kind in [0x10, 0x11] {
+        let mut inner = encoded(&commit());
+        inner[1] = item_kind;
+        assert_eq!(
+            resubmission(inner).check_header(),
+            Err(SubmissionError::Inner(Box::new(
+                SubmissionError::UnknownKind(item_kind)
+            )))
+        );
+    }
+}
+
+#[test]
+fn resubmission_with_bytes_after_inner_submission_refused() {
+    let mut inner = encoded(&commit());
+    inner.push(0);
+    assert_eq!(
+        resubmission(inner).check_header(),
+        Err(SubmissionError::Inner(Box::new(
+            SubmissionError::TrailingBytes(1)
+        )))
+    );
+}
+
+#[test]
+fn resubmission_of_an_inner_submission_failing_its_header_refused() {
+    let mut inner = commit();
+    inner.sender_seq = 10;
+    assert_eq!(
+        resubmission(encoded(&inner)).check_header(),
+        Err(SubmissionError::Inner(Box::new(
+            SubmissionError::HeaderMismatch(HeaderField::SenderSeq)
+        )))
+    );
+}
+
+/// A context Commit item cut in each field names it, and one with a
+/// trailing byte is rejected.
+#[test]
+fn context_commit_item_round_trips_and_rejects_bad_framing() -> Result<(), SubmissionError> {
+    let item = context_commit();
+    let mut bytes = vec![item.class];
+    bytes.extend(prefixed(&item.side));
+    bytes.extend(prefixed(&item.mls));
+    assert_eq!(item.encode()?, bytes);
+    assert_eq!(ContextCommitItem::decode(&bytes)?, item);
+    assert_eq!(
+        ContextCommitItem::decode(&bytes[..3]),
+        Err(SubmissionError::Truncated(SubmissionField::SideLength))
+    );
+    bytes.push(0);
+    assert_eq!(
+        ContextCommitItem::decode(&bytes),
+        Err(SubmissionError::TrailingBytes(1))
+    );
+    Ok(())
+}
