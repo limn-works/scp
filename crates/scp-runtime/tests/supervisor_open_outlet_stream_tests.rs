@@ -144,6 +144,7 @@ fn authorizing_role_state() -> ContextRoleState {
     let mut role_state = ContextRoleState::new(
         ctx_key(),
         &invoker().0,
+        scp_protocol::context::ContextMode::Encrypted,
         default_ceiling(),
         vec![],
         &scp_clock::TestClock::new(NOW),
