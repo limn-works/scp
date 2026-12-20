@@ -22,7 +22,7 @@ Three P-256 keypairs carry every signature in this section. Each derives from a 
 
 **Seed-to-scalar rule.** A seed becomes a private scalar by the extra-random-bits method of FIPS 186-5 Appendix A.2.1, which §9.10.4 states in full: expand the seed to 48 bytes with HKDF-Expand-SHA256 under a label, read those bytes as a big-endian integer, reduce modulo `n − 1`, and add one. P-256 carries no RFC 8032 seed expansion, so the curve ruling of 2026-09-10 required a defined step here. The label for these three fixtures is the ASCII string `"SCP-TEST-VECTOR-KEY-V1"`, which labels a test fixture and names no protocol object, so §9.18.2 registers no separator for it.
 
-Each key prints its seed, its private scalar, the 33-byte SEC1 compressed point §9.5 fixes for signature verification, and the 65-byte uncompressed point RFC 9420 §5.1.2 and RFC 9180 §7.1 fix. **These three are fixtures and their private scalars are published here**, so no key below ever signs for a real party: Vector 49's two node-list entries carry the reference and tertiary keys as node keys, and their operator is Vector 41's identity, whose `#active` at its inception digest is the secondary key, which is what makes that vector a fixture rather than a record a node-list context serves (`09-security-model.md` §9.6.3).
+Each key prints its seed, its private scalar, the 33-byte SEC1 compressed point §9.5 fixes for signature verification, and the 65-byte uncompressed point RFC 9420 §5.1.2 and RFC 9180 §7.1 fix. **These three are fixtures and their private scalars are published here**, so no key below ever signs for a real party.
 
 ```
 Reference seed:
@@ -2313,7 +2313,7 @@ Signature field (128 bytes):
 
 ### Vector 69: a `KeyState` that drops a key as `Compromised{from: N}`
 
-A `KeyState` at sequence 1, signed by the standing root alone, that keeps root member 0, installs a fresh `#active` key, and drops Vector 41's `#active` key (§25.2's secondary key) as `Compromised` from position 1. N is the event's own sequence, the largest value R8 admits on this event. Fields 5, 8, 9 and 12 carry their sentinels, field 11 is an empty list, and the witness set and witnessing interval are Vector 41's.
+A `KeyState` at sequence 1, signed by the standing root alone, that keeps root member 0, installs a fresh `#active` key, and drops Vector 41's `#active` key (§25.2's secondary key) as `Compromised` from position 1. N is the event's own sequence, the largest value R8 admits on this event. Fields 5, 8, 9 and 12 carry their sentinels, and field 11 is an empty list.
 
 ```
 installed #active key (seed "scp-25-compromise-active"):

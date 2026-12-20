@@ -1590,8 +1590,8 @@ def emit_keypackage_attestation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# §25.26 Key-event indexed signatures, the cosigned head, and the node proof
-# (§9.7.4.2 definitions, §9.7.4.3, §9.18.2)
+# §25.26 Key-event preimages and indexed signatures
+# (§9.7.4.2 definitions, §9.5, §9.18.2)
 # ---------------------------------------------------------------------------
 
 # The inception event's preimage is built here, in the field order §9.7.4.2's
@@ -1753,7 +1753,8 @@ def identifier_of(preimage: bytes) -> bytes:
     return sha256(KEL_ID_SEPARATOR + preimage)
 
 
-# Set by emit_key_event_signatures(); §25.27's objects name Vector 41's event and identifier.
+# Set by emit_key_event_signatures(); §25.28's and §25.29's emitters name Vector 41's
+# event and identifier.
 INCEPTION_DIGEST = b""
 INCEPTION_IDENTIFIER = b""
 
@@ -2148,7 +2149,9 @@ def emit_custody_registry_key_state() -> None:
     emit("vector_51.preimage_len", len(preimage))
     emit_hex("vector_51.preimage", preimage)
     emit_hex("vector_51.preimage_digest", digest)
-    # Every registered custody byte appears exactly once in the snapshot.
+    # Entry i of the snapshot carries registered custody byte i, so each of the
+    # nine appears; the rotated snapshot's tenth entry, the superseded #active,
+    # carries Software (0x09) a second time.
     snapshot = custody_key_state(rotated=True)
     for index, (_name, value) in enumerate(CUSTODY_VALUES):
         offset = 8 + index * 45 + 33 + 1 + 1 + 8
