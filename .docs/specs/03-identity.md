@@ -1201,7 +1201,7 @@ pub enum WriteProof { FirstWrite { write_key_hash: [u8; 32] }, Key { write_key: 
 
 /// The error half of this trait's ten methods, of the identity handle's
 /// dispatches and of the recovery entry points `09-security-model.md`
-/// §9.7.4.2 R10 declares. The type carries twenty-eight
+/// §9.7.4.2 R10 declares. The type carries twenty-nine
 /// variants and no others, and `SCP-IDENT-1105` is reserved and names none. A refusal the protocol mandates carries one of these
 /// variants, so four bindings mint one code rather than four and a caller tells
 /// a custody choice from a network condition. **The identity half's one refusal reaches a caller through
@@ -1341,10 +1341,17 @@ pub enum IdentityError {
     /// SCP-IDENT-1127. `dispatch_identity_load` named an identifier the
     /// instance store holds no identity for (§3.10.10).
     IdentityUnknown,
-    /// SCP-IDENT-1128. `rotate_host_key` or `retire_host_key` named a key
-    /// that the key state at this device's held head does not list `Current`
-    /// in the `Host` role, so nothing was composed or signed (§3.10.10).
+    /// SCP-IDENT-1128. `rotate_host_key` or `retire_host_key` named a key,
+    /// or `Recovery::begin` was handed a kept host key, that the key state at
+    /// this device's held head does not list `Current` in the `Host` role, so
+    /// nothing was composed or signed (§3.10.10, `09-security-model.md`
+    /// §9.7.4.2 R10).
     HostKeyNotCurrent { key: [u8; 33] },
+    /// SCP-IDENT-1129. `Recovery::begin` was handed a kept host key whose
+    /// installing event the controller's retained log does not record as the
+    /// controller's own, so nothing was composed or signed
+    /// (`09-security-model.md` §9.7.4.2 R10, §9.12 step 1).
+    HostKeyForeign { key: [u8; 33] },
 }
 
 /// The step of `09-security-model.md` §9.7.4.2 R3's check order at which an
