@@ -1,0 +1,1065 @@
+//! The governance state every member holds identically
+//! (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Governance state
+//! every member holds identically") and the leaves that change it.
+//!
+//! The commit-ordered leaves determine the state. [`GovernanceState::genesis`]
+//! builds the state a context holds before its first leaf, and
+//! [`GovernanceState::apply_leaf`] applies one leaf. Neither reads a clock or
+//! a timestamp a sender chose, so two members that apply the same leaves hold
+//! the same state.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::str::FromStr;
+
+use scp_did::{DID, Identifier};
+use scp_event_log::payload::{
+    GovernanceActionExecutedPayload, MemberResetPayload, MembershipChangePayload,
+    TtlExtendedPayload, decode_payload,
+};
+use scp_event_log::{Event, EventLogError, EventType};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use super::wire::{GovernanceWireError, decode_action};
+use super::{
+    AccessScope, GovernanceAction, GovernanceModelConfig, GovernanceReconfigAction, ProposalId,
+};
+use crate::context::params::{MemoryScope, PseudonymRotationPolicy, PseudonymRotationPolicyError};
+use crate::context::roles::{
+    Capability, CapabilityCeiling, ContextRoleState, HeldCapabilities, MemberRoster,
+    RoleDefinition, RoleError, RoleStateError, block_member, check_signer_addition,
+    check_threshold_counts, genesis_role_definitions, prune_member_suspensions, restore_member,
+    suspend_member,
+};
+use crate::economy::types::EconomicPolicy;
+
+// ---------------------------------------------------------------------------
+// Conflict keys
+// ---------------------------------------------------------------------------
+
+/// A conflict key of the conflict table of
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1, "Conflicts".
+///
+/// Each member-naming key holds the identifier of the member it names, in
+/// text form.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GovernanceConflictKey {
+    /// `role:X`, held by a `ChangeRole` for X and a `RemoveMember` for X.
+    Role(String),
+    /// `ceiling`, held by a `ModifyCeiling`.
+    Ceiling,
+    /// `read:X`, held by an action that revokes or restores X's read access.
+    Read(String),
+    /// `write:X`, held by an action that revokes or restores X's write
+    /// access.
+    Write(String),
+    /// `member:X`, held by an `AddMember` for X, a device Add for X, a
+    /// `RemoveMember` for X and X's departure. The state keeps it after X
+    /// leaves.
+    Member(String),
+}
+
+impl GovernanceConflictKey {
+    /// The identifier of the member the key names, or `None` for `ceiling`.
+    #[must_use]
+    pub fn member(&self) -> Option<&str> {
+        match self {
+            Self::Role(member)
+            | Self::Read(member)
+            | Self::Write(member)
+            | Self::Member(member) => Some(member),
+            Self::Ceiling => None,
+        }
+    }
+}
+
+/// The conflict keys `action` holds under the conflict table of
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1, "Conflicts".
+///
+/// A `RevokeAccess` holds `read:X` for a `Read` scope, `write:X` for a
+/// `Write` scope, and both for `Both`. A `RestoreAccess` restores read access
+/// when its capabilities hold `messages:read` and write access when they hold
+/// `messages:write`, and holds the matching key for each. Every action the
+/// table does not name holds none. The match names every variant, so a new
+/// variant does not compile until it takes a side.
+#[must_use]
+pub fn conflict_keys(action: &GovernanceAction) -> Vec<GovernanceConflictKey> {
+    use GovernanceConflictKey::{Ceiling, Member, Read, Role, Write};
+    let text = |did: &DID| did.as_ref().to_owned();
+    match action {
+        GovernanceAction::ChangeRole { did, .. } => vec![Role(text(did))],
+        GovernanceAction::RemoveMember { did, .. } => vec![Role(text(did)), Member(text(did))],
+        GovernanceAction::AddMember { did, .. } => vec![Member(text(did))],
+        GovernanceAction::ModifyCeiling { .. } => vec![Ceiling],
+        GovernanceAction::RevokeAccess { did, access } => match access {
+            AccessScope::Read => vec![Read(text(did))],
+            AccessScope::Write => vec![Write(text(did))],
+            AccessScope::Both => vec![Read(text(did)), Write(text(did))],
+        },
+        GovernanceAction::RestoreAccess { did, capabilities } => {
+            let mut keys = Vec::new();
+            if capabilities.contains(&Capability::MessagesRead) {
+                keys.push(Read(text(did)));
+            }
+            if capabilities.contains(&Capability::MessagesWrite) {
+                keys.push(Write(text(did)));
+            }
+            keys
+        }
+        GovernanceAction::RegisterOutlet { .. }
+        | GovernanceAction::RemoveOutlet { .. }
+        | GovernanceAction::CloseContext { .. }
+        | GovernanceAction::ExtendTtl { .. }
+        | GovernanceAction::TransferAdmin { .. }
+        | GovernanceAction::CreateChildContext { .. }
+        | GovernanceAction::SuspendCapability { .. }
+        | GovernanceAction::SuspendAccess { .. }
+        | GovernanceAction::ModifyPruningPolicy { .. }
+        | GovernanceAction::AddSigner { .. }
+        | GovernanceAction::RemoveSigner { .. }
+        | GovernanceAction::ModifyThreshold { .. }
+        | GovernanceAction::EstablishOutletInterface { .. }
+        | GovernanceAction::ResetMember { .. }
+        | GovernanceAction::ResolveConflict { .. }
+        | GovernanceAction::PromoteContext
+        | GovernanceAction::RotateContentKeys { .. }
+        | GovernanceAction::ReconfigureGovernance { .. }
+        | GovernanceAction::SetEconomicPolicy { .. }
+        | GovernanceAction::ApproveSpend { .. }
+        | GovernanceAction::LockEconomicPolicy
+        | GovernanceAction::ProposeContextMigration { .. }
+        | GovernanceAction::CancelContextMigration
+        | GovernanceAction::ModifyHardRateLimit { .. }
+        | GovernanceAction::ModifyCapabilityRequirements { .. }
+        | GovernanceAction::ModifyPseudonymRotationPolicy { .. } => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recorded proposals
+// ---------------------------------------------------------------------------
+
+/// The two recorded action kinds of `05-contexts.md` §5.9 invariant 5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecordedActionKind {
+    /// A recorded `ModifyCeiling`.
+    ModifyCeiling,
+    /// A recorded `SetEconomicPolicy`.
+    SetEconomicPolicy,
+}
+
+/// One entry of `recorded_proposals`: the proposal a member recorded for one
+/// recorded action kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedProposal {
+    /// The recorded proposal's `proposal_id`.
+    pub proposal_id: ProposalId,
+    /// The `sequence` of the `GovernanceProposalRecorded` leaf that recorded
+    /// it.
+    pub sequence: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Why [`GovernanceState::genesis`] or [`GovernanceState::apply_leaf`]
+/// refused its input. A refused leaf changes nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum GovernanceStateError {
+    /// The leaf's payload is not the canonical positional `MessagePack` of its
+    /// event type's payload struct.
+    #[error("{event_type:?} leaf payload does not decode: {source}")]
+    Payload {
+        /// The leaf's event type.
+        event_type: EventType,
+        /// The decoder's reason.
+        #[source]
+        source: EventLogError,
+    },
+    /// A field that names a member holds text that is not an identifier in
+    /// its 56-byte text form (`03-identity.md` §3.1).
+    #[error("{field} is not an identifier in text form: {text:?}")]
+    MalformedIdentifier {
+        /// The field that holds the text.
+        field: &'static str,
+        /// The text.
+        text: String,
+    },
+    /// The leaf or action names a member the state does not hold.
+    #[error("not a member: {0}")]
+    NotAMember(String),
+    /// The leaf or action names a role no role definition holds.
+    #[error("no role definition named {0:?}")]
+    UnknownRole(String),
+    /// A `MemberJoined` leaf of a device Add, or a `MemberLeft` leaf, names a
+    /// role other than the one the member holds.
+    #[error("leaf names role {leaf:?} for {member}, which holds role {held:?}")]
+    RoleMismatch {
+        /// The member.
+        member: String,
+        /// The role the state holds for it.
+        held: String,
+        /// The role the leaf names.
+        leaf: String,
+    },
+    /// A `TtlExtended` leaf's `old_deadline_unix` is not the TTL deadline the
+    /// state holds.
+    #[error("TtlExtended leaf extends deadline {leaf_old}, but the state holds {held:?}")]
+    TtlMismatch {
+        /// The TTL deadline the state holds.
+        held: Option<u64>,
+        /// The leaf's `old_deadline_unix`.
+        leaf_old: u64,
+    },
+    /// The `GovernanceActionExecuted` leaf's `proposal_id` is already in the
+    /// executed-proposal set (`05-contexts.md` §5.9 invariant 2).
+    #[error("proposal already executed: {}", hex::encode(.0))]
+    AlreadyExecuted(ProposalId),
+    /// The `GovernanceActionExecuted` leaf's `action_bytes` do not decode as
+    /// a governance action.
+    #[error("action_bytes do not decode: {0}")]
+    Action(#[from] GovernanceWireError),
+    /// The leaf's `action_type` is not the variant name of its decoded
+    /// action.
+    #[error("leaf action_type {leaf:?} differs from the decoded action {action}")]
+    ActionTypeMismatch {
+        /// The leaf's `action_type`.
+        leaf: String,
+        /// The decoded action's variant name.
+        action: &'static str,
+    },
+    /// The leaf's `target_did` is not the text form of the decoded action's
+    /// target, or the empty string for an action with none.
+    #[error("leaf target_did {leaf:?} differs from the decoded action's target {action:?}")]
+    TargetMismatch {
+        /// The leaf's `target_did`.
+        leaf: String,
+        /// The decoded action's target, empty when it has none.
+        action: String,
+    },
+    /// The action changes a field of a governance model the context does not
+    /// run, such as an `AddSigner` outside `Threshold`.
+    #[error("{action} does not apply under the context's governance model")]
+    ModelMismatch {
+        /// The action's variant name.
+        action: &'static str,
+    },
+    /// A signer action names an identifier outside the signer set.
+    #[error("not a signer: {0}")]
+    NotASigner(String),
+    /// The genesis `Threshold` model lists one signer twice.
+    #[error("genesis signer listed twice: {0}")]
+    DuplicateSigner(String),
+    /// A leaf closes a context the state already holds closed.
+    #[error("context already closed at sequence {closed_at}")]
+    AlreadyClosed {
+        /// The `sequence` of the leaf that closed it.
+        closed_at: u64,
+    },
+    /// A role, ceiling or signer rule refused the change.
+    #[error(transparent)]
+    Role(#[from] RoleError),
+    /// The signer count or threshold leaves the `Threshold` bounds.
+    #[error(transparent)]
+    SignerCounts(#[from] RoleStateError),
+    /// The pseudonym rotation policy fails `09-security-model.md` §9.10.4.1.
+    #[error(transparent)]
+    PseudonymRotation(#[from] PseudonymRotationPolicyError),
+}
+
+// ---------------------------------------------------------------------------
+// Genesis
+// ---------------------------------------------------------------------------
+
+/// The genesis values a context's governance state starts from, each read
+/// from the genesis `ContextParams` that the genesis record's `params_hash`
+/// authenticates (`05-contexts.md` §5.16.6).
+///
+/// It names no member: the founding Commit adds each genesis operator by a
+/// `MemberJoined` leaf (`07-trust-validation-and-capabilities.md` §7.3.1.1
+/// step 1.6, "With the founding Adds"), which sets the operator's
+/// `member_since`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenesisGovernance {
+    /// The custom role definitions; the built-in roles are added to them.
+    pub custom_roles: Vec<RoleDefinition>,
+    /// The genesis capability ceiling.
+    pub ceiling: CapabilityCeiling,
+    /// The genesis governance configuration. Under `Threshold` its `signers`
+    /// start the signer set.
+    pub model: GovernanceModelConfig,
+    /// The genesis economic policy, or `None` for a context without one.
+    pub economic_policy: Option<EconomicPolicy>,
+    /// The genesis pseudonym rotation policy, or `None` for a context without
+    /// one.
+    pub pseudonym_rotation: Option<PseudonymRotationPolicy>,
+    /// The genesis memory scope.
+    pub memory_scope: MemoryScope,
+    /// `creation_timestamp_secs` plus `ttl`, or `None` for a context with no
+    /// TTL (`05-contexts.md` §5.13.3 rules 9 and 10).
+    pub ttl_deadline: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Roster
+// ---------------------------------------------------------------------------
+
+/// The membership inputs [`HeldCapabilities`] reads from a governance state:
+/// its map of members to role names, and the signer set of its `Threshold`
+/// configuration. Any other model has no signer set.
+#[derive(Clone, Copy)]
+struct GovernanceRoster<'a> {
+    members: &'a BTreeMap<String, String>,
+    model: &'a GovernanceModelConfig,
+}
+
+impl MemberRoster for GovernanceRoster<'_> {
+    fn is_member(&self, member_did: &str) -> bool {
+        self.members.contains_key(member_did)
+    }
+
+    fn role_of(&self, member_did: &str) -> Option<&str> {
+        self.members.get(member_did).map(String::as_str)
+    }
+
+    fn is_signer(&self, did: &str) -> bool {
+        signers_of(self.model)
+            .iter()
+            .any(|signer| signer.as_ref() == did)
+    }
+}
+
+/// The signer set of `model`: the `Threshold` configuration's `signers`, and
+/// none under any other model.
+fn signers_of(model: &GovernanceModelConfig) -> &[DID] {
+    match model {
+        GovernanceModelConfig::Threshold { signers, .. } => signers,
+        GovernanceModelConfig::SingleAdmin { .. }
+        | GovernanceModelConfig::Majority { .. }
+        | GovernanceModelConfig::Unanimity { .. } => &[],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GovernanceState
+// ---------------------------------------------------------------------------
+
+/// The governance state of `07-trust-validation-and-capabilities.md`
+/// §7.3.1.1, "Governance state every member holds identically".
+///
+/// Every identifier is held in its 56-byte text form, checked when a leaf
+/// names it. `recorded_proposals` gains entries only from
+/// `GovernanceProposalRecorded` leaves and `ucan_revocations` only from
+/// `TokenRevoked` leaves, which this state does not apply yet; both start
+/// empty, as they do at creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GovernanceState {
+    /// Each member's identifier and the name of its role.
+    members: BTreeMap<String, String>,
+    /// The governance configuration in effect; under `Threshold` its
+    /// `signers` are the signer set.
+    model: GovernanceModelConfig,
+    /// The capability ceiling in effect.
+    ceiling: CapabilityCeiling,
+    /// The genesis role definitions, built-in and custom, keyed by name.
+    role_definitions: HashMap<String, RoleDefinition>,
+    /// Suspended capabilities per member (§7.2.2).
+    suspended: HashMap<String, HashSet<Capability>>,
+    /// Full blocks per member, each holding the capabilities restored since
+    /// the block (§7.2.2).
+    blocked: HashMap<String, HashSet<Capability>>,
+    /// Each member's join point.
+    member_since: BTreeMap<String, u64>,
+    /// The `sequence` of the latest leaf that executed a change holding each
+    /// key.
+    change_seq: BTreeMap<GovernanceConflictKey, u64>,
+    /// Each member's reset counter floor.
+    reset_counter_floor: BTreeMap<String, u64>,
+    /// The TTL deadline in Unix seconds, or `None` for no TTL.
+    ttl_deadline: Option<u64>,
+    /// The `sequence` of the leaf that closed the context, if one has.
+    closed_at: Option<u64>,
+    /// The executed-proposal set (`05-contexts.md` §5.9 invariant 2).
+    executed: BTreeSet<ProposalId>,
+    /// The economic policy in effect.
+    economic_policy: Option<EconomicPolicy>,
+    /// The recorded proposals, keyed by proposer and recorded action kind.
+    recorded_proposals: BTreeMap<(String, RecordedActionKind), RecordedProposal>,
+    /// The pseudonym rotation policy in effect.
+    pseudonym_rotation: Option<PseudonymRotationPolicy>,
+    /// The memory scope in effect.
+    memory_scope: MemoryScope,
+    /// The revoked UCAN token CIDs, each the raw `CIDv1` bytes.
+    ucan_revocations: BTreeSet<Vec<u8>>,
+}
+
+impl GovernanceState {
+    /// The state a context holds before its first leaf.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceStateError::Role`] when a ceiling entry or a custom role
+    /// breaks the role rules `ContextRoleState` applies at creation, or when
+    /// a `Threshold` ceiling lacks `GovernanceVote`;
+    /// [`GovernanceStateError::MalformedIdentifier`] for a signer or an admin
+    /// that is not an identifier; [`GovernanceStateError::DuplicateSigner`];
+    /// [`GovernanceStateError::SignerCounts`] for a signer count or threshold
+    /// out of bounds; [`GovernanceStateError::PseudonymRotation`] for an
+    /// invalid pseudonym rotation policy.
+    pub fn genesis(genesis: GenesisGovernance) -> Result<Self, GovernanceStateError> {
+        let GenesisGovernance {
+            custom_roles,
+            ceiling,
+            model,
+            economic_policy,
+            pseudonym_rotation,
+            memory_scope,
+            ttl_deadline,
+        } = genesis;
+        let role_definitions = genesis_role_definitions(&ceiling, custom_roles)?;
+        check_genesis_model(&model, &ceiling)?;
+        if let Some(policy) = &pseudonym_rotation {
+            policy.validate()?;
+        }
+        Ok(Self {
+            members: BTreeMap::new(),
+            model,
+            ceiling,
+            role_definitions,
+            suspended: HashMap::new(),
+            blocked: HashMap::new(),
+            member_since: BTreeMap::new(),
+            change_seq: BTreeMap::new(),
+            reset_counter_floor: BTreeMap::new(),
+            ttl_deadline,
+            closed_at: None,
+            executed: BTreeSet::new(),
+            economic_policy,
+            recorded_proposals: BTreeMap::new(),
+            pseudonym_rotation,
+            memory_scope,
+            ucan_revocations: BTreeSet::new(),
+        })
+    }
+
+    /// The state the genesis values and `leaves`, applied in order, give.
+    ///
+    /// # Errors
+    ///
+    /// An error of [`Self::genesis`], or the error of the first leaf
+    /// [`Self::apply_leaf`] refuses.
+    pub fn from_leaves<'a>(
+        genesis: GenesisGovernance,
+        leaves: impl IntoIterator<Item = &'a Event>,
+    ) -> Result<Self, GovernanceStateError> {
+        let mut state = Self::genesis(genesis)?;
+        for leaf in leaves {
+            state.apply_leaf(leaf)?;
+        }
+        Ok(state)
+    }
+
+    /// Applies one commit-ordered leaf.
+    ///
+    /// `MemberJoined`, `MemberLeft`, `MemberReset`, `TtlExtended`,
+    /// `GovernanceActionExecuted` and `ContextExpired` leaves change the
+    /// state; every other leaf leaves it unchanged. The leaf's `sequence` is
+    /// the only position it reads.
+    ///
+    /// # Errors
+    ///
+    /// A [`GovernanceStateError`] naming the rule the leaf breaks. The state
+    /// is then unchanged: the leaf is applied to a copy that replaces the
+    /// state only when every step succeeds.
+    pub fn apply_leaf(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
+        let mut next = match leaf.event_type {
+            EventType::MemberJoined
+            | EventType::MemberLeft
+            | EventType::MemberReset
+            | EventType::TtlExtended
+            | EventType::GovernanceActionExecuted
+            | EventType::ContextExpired => self.clone(),
+            _ => return Ok(()),
+        };
+        match leaf.event_type {
+            EventType::MemberJoined => next.member_joined(leaf)?,
+            EventType::MemberLeft => next.member_left(leaf)?,
+            EventType::MemberReset => next.member_reset(leaf)?,
+            EventType::TtlExtended => next.ttl_extended(leaf)?,
+            EventType::GovernanceActionExecuted => next.action_executed(leaf)?,
+            _ => next.close(leaf.sequence)?,
+        }
+        *self = next;
+        Ok(())
+    }
+
+    /// The members that hold `GovernanceVote` under §7.2.2, in ascending
+    /// byte order of identifiers.
+    #[must_use]
+    pub fn voters(&self) -> Vec<&str> {
+        let held = self.held();
+        self.members
+            .keys()
+            .filter(|member| held.holds(member, &Capability::GovernanceVote))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Whether `member_did` holds `capability` under §7.2.2.
+    #[must_use]
+    pub fn holds(&self, member_did: &str, capability: &Capability) -> bool {
+        self.held().holds(member_did, capability)
+    }
+
+    /// Each member's identifier and role name, in ascending byte order of
+    /// identifiers.
+    #[must_use]
+    pub const fn members(&self) -> &BTreeMap<String, String> {
+        &self.members
+    }
+
+    /// The governance configuration in effect.
+    #[must_use]
+    pub const fn model(&self) -> &GovernanceModelConfig {
+        &self.model
+    }
+
+    /// The signer set: the `Threshold` configuration's `signers`, or none.
+    #[must_use]
+    pub fn signers(&self) -> &[DID] {
+        signers_of(&self.model)
+    }
+
+    /// The capability ceiling in effect.
+    #[must_use]
+    pub const fn ceiling(&self) -> &CapabilityCeiling {
+        &self.ceiling
+    }
+
+    /// The genesis role definitions, keyed by name.
+    #[must_use]
+    pub const fn role_definitions(&self) -> &HashMap<String, RoleDefinition> {
+        &self.role_definitions
+    }
+
+    /// `member_did`'s suspended capabilities, if any.
+    #[must_use]
+    pub fn suspended(&self, member_did: &str) -> Option<&HashSet<Capability>> {
+        self.suspended.get(member_did)
+    }
+
+    /// Whether `member_did` is blocked.
+    #[must_use]
+    pub fn is_blocked(&self, member_did: &str) -> bool {
+        self.blocked.contains_key(member_did)
+    }
+
+    /// `member_since[member_did]`, or `None` when it is not a member.
+    #[must_use]
+    pub fn member_since(&self, member_did: &str) -> Option<u64> {
+        self.member_since.get(member_did).copied()
+    }
+
+    /// `change_seq[key]`, or `None` when no leaf has executed a change
+    /// holding `key` that the state keeps.
+    #[must_use]
+    pub fn change_seq(&self, key: &GovernanceConflictKey) -> Option<u64> {
+        self.change_seq.get(key).copied()
+    }
+
+    /// Every `change_seq` entry.
+    #[must_use]
+    pub const fn change_seqs(&self) -> &BTreeMap<GovernanceConflictKey, u64> {
+        &self.change_seq
+    }
+
+    /// `reset_counter_floor[member_did]`, or `None` when it is not a member.
+    #[must_use]
+    pub fn reset_counter_floor(&self, member_did: &str) -> Option<u64> {
+        self.reset_counter_floor.get(member_did).copied()
+    }
+
+    /// The TTL deadline in Unix seconds, or `None` for no TTL.
+    #[must_use]
+    pub const fn ttl_deadline(&self) -> Option<u64> {
+        self.ttl_deadline
+    }
+
+    /// The `sequence` of the leaf that closed the context, if one has.
+    #[must_use]
+    pub const fn closed_at(&self) -> Option<u64> {
+        self.closed_at
+    }
+
+    /// The executed-proposal set.
+    #[must_use]
+    pub const fn executed(&self) -> &BTreeSet<ProposalId> {
+        &self.executed
+    }
+
+    /// The economic policy in effect.
+    #[must_use]
+    pub const fn economic_policy(&self) -> Option<&EconomicPolicy> {
+        self.economic_policy.as_ref()
+    }
+
+    /// The recorded proposals, keyed by proposer and recorded action kind.
+    #[must_use]
+    pub const fn recorded_proposals(
+        &self,
+    ) -> &BTreeMap<(String, RecordedActionKind), RecordedProposal> {
+        &self.recorded_proposals
+    }
+
+    /// The pseudonym rotation policy in effect.
+    #[must_use]
+    pub const fn pseudonym_rotation(&self) -> Option<&PseudonymRotationPolicy> {
+        self.pseudonym_rotation.as_ref()
+    }
+
+    /// The memory scope in effect.
+    #[must_use]
+    pub const fn memory_scope(&self) -> MemoryScope {
+        self.memory_scope
+    }
+
+    /// The revoked UCAN token CIDs.
+    #[must_use]
+    pub const fn ucan_revocations(&self) -> &BTreeSet<Vec<u8>> {
+        &self.ucan_revocations
+    }
+
+    const fn held(&self) -> HeldCapabilities<'_, GovernanceRoster<'_>> {
+        HeldCapabilities {
+            ceiling: &self.ceiling,
+            role_definitions: &self.role_definitions,
+            roster: GovernanceRoster {
+                members: &self.members,
+                model: &self.model,
+            },
+            suspended: &self.suspended,
+            blocked: &self.blocked,
+        }
+    }
+
+    /// The identifier `did` names, in text form, when it names a member.
+    fn member(&self, field: &'static str, did: &str) -> Result<String, GovernanceStateError> {
+        let member = identifier_text(field, did)?;
+        if !self.members.contains_key(&member) {
+            return Err(GovernanceStateError::NotAMember(member));
+        }
+        Ok(member)
+    }
+
+    /// `role_name` when a role definition holds it.
+    fn defined_role(&self, role_name: &str) -> Result<(), GovernanceStateError> {
+        if self.role_definitions.contains_key(role_name) {
+            Ok(())
+        } else {
+            Err(GovernanceStateError::UnknownRole(role_name.to_owned()))
+        }
+    }
+
+    // -- Leaves -------------------------------------------------------------
+
+    /// A `MemberJoined` leaf. A non-member X joins with the leaf's role, and
+    /// `member_since[X]` and `reset_counter_floor[X]` start; a member X (a
+    /// device Add) keeps both and must hold the leaf's role. Either sets
+    /// `change_seq[member:X]`.
+    fn member_joined(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
+        let payload: MembershipChangePayload = payload(leaf)?;
+        let member = identifier_text("subject_did", &payload.subject_did)?;
+        self.defined_role(&payload.role_name)?;
+        match self.members.get(&member) {
+            Some(held) if *held != payload.role_name => {
+                return Err(GovernanceStateError::RoleMismatch {
+                    member,
+                    held: held.clone(),
+                    leaf: payload.role_name,
+                });
+            }
+            Some(_) => {}
+            None => {
+                self.members.insert(member.clone(), payload.role_name);
+                self.member_since.insert(member.clone(), leaf.sequence);
+                self.reset_counter_floor.insert(member.clone(), 0);
+            }
+        }
+        self.change_seq
+            .insert(GovernanceConflictKey::Member(member), leaf.sequence);
+        Ok(())
+    }
+
+    /// A `MemberLeft` leaf: X leaves with every per-member entry, every key
+    /// naming X except `member:X`, which the leaf sets, and both of X's
+    /// recorded proposals. The signer set keeps X; a non-member holds no
+    /// signer capability.
+    fn member_left(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
+        let payload: MembershipChangePayload = payload(leaf)?;
+        let member = identifier_text("subject_did", &payload.subject_did)?;
+        let Some(held) = self.members.get(&member) else {
+            return Err(GovernanceStateError::NotAMember(member));
+        };
+        if *held != payload.role_name {
+            return Err(GovernanceStateError::RoleMismatch {
+                member,
+                held: held.clone(),
+                leaf: payload.role_name,
+            });
+        }
+        self.members.remove(&member);
+        self.suspended.remove(&member);
+        self.blocked.remove(&member);
+        self.member_since.remove(&member);
+        self.reset_counter_floor.remove(&member);
+        self.change_seq.retain(|key, _| {
+            matches!(key, GovernanceConflictKey::Member(_)) || key.member() != Some(&member)
+        });
+        self.recorded_proposals
+            .retain(|(proposer, _), _| *proposer != member);
+        self.change_seq
+            .insert(GovernanceConflictKey::Member(member), leaf.sequence);
+        Ok(())
+    }
+
+    /// A `MemberReset` leaf: a reset that records a request raises X's floor
+    /// to the request's `reset_counter`; nothing else changes.
+    fn member_reset(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
+        let payload: MemberResetPayload = payload(leaf)?;
+        let member = self.member("subject_did", &payload.subject_did)?;
+        if let Some(counter) = payload.reset_counter {
+            self.reset_counter_floor.insert(member, counter);
+        }
+        Ok(())
+    }
+
+    /// A `TtlExtended` leaf: the deadline it extends must be the one the
+    /// state holds, and becomes `new_deadline_unix`.
+    fn ttl_extended(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
+        let payload: TtlExtendedPayload = payload(leaf)?;
+        if self.ttl_deadline != Some(payload.old_deadline_unix) {
+            return Err(GovernanceStateError::TtlMismatch {
+                held: self.ttl_deadline,
+                leaf_old: payload.old_deadline_unix,
+            });
+        }
+        self.ttl_deadline = Some(payload.new_deadline_unix);
+        Ok(())
+    }
+
+    /// A `ContextExpired` leaf, or the `GovernanceActionExecuted` leaf of a
+    /// `CloseContext`.
+    const fn close(&mut self, sequence: u64) -> Result<(), GovernanceStateError> {
+        if let Some(closed_at) = self.closed_at {
+            return Err(GovernanceStateError::AlreadyClosed { closed_at });
+        }
+        self.closed_at = Some(sequence);
+        Ok(())
+    }
+
+    /// A `GovernanceActionExecuted` leaf: its `proposal_id` joins the
+    /// executed-proposal set, its action applies, and every conflict key the
+    /// action holds takes the leaf's `sequence`. A key naming a member is set
+    /// only while that member is a member, except `member:X`, so a
+    /// `RemoveMember` whose `MemberLeft` leaf came first leaves no `role:X`.
+    fn action_executed(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
+        let payload: GovernanceActionExecutedPayload = payload(leaf)?;
+        if self.executed.contains(&payload.proposal_id) {
+            return Err(GovernanceStateError::AlreadyExecuted(payload.proposal_id));
+        }
+        let action = decode_action(&payload.action_bytes)?.into_action();
+        if payload.action_type != action.variant_name() {
+            return Err(GovernanceStateError::ActionTypeMismatch {
+                leaf: payload.action_type,
+                action: action.variant_name(),
+            });
+        }
+        let target = action.target_did().map_or("", AsRef::as_ref);
+        if payload.target_did != target {
+            return Err(GovernanceStateError::TargetMismatch {
+                leaf: payload.target_did,
+                action: target.to_owned(),
+            });
+        }
+        self.apply_action(&action, &payload.proposal_id, leaf.sequence)?;
+        for key in conflict_keys(&action) {
+            let kept = match &key {
+                GovernanceConflictKey::Member(_) | GovernanceConflictKey::Ceiling => true,
+                GovernanceConflictKey::Role(member)
+                | GovernanceConflictKey::Read(member)
+                | GovernanceConflictKey::Write(member) => self.members.contains_key(member),
+            };
+            if kept {
+                self.change_seq.insert(key, leaf.sequence);
+            }
+        }
+        self.executed.insert(payload.proposal_id);
+        Ok(())
+    }
+
+    /// Applies the state change of one executed action. The match names
+    /// every variant, so a new variant does not compile until it takes a
+    /// side.
+    fn apply_action(
+        &mut self,
+        action: &GovernanceAction,
+        proposal_id: &ProposalId,
+        sequence: u64,
+    ) -> Result<(), GovernanceStateError> {
+        match action {
+            GovernanceAction::ChangeRole { did, new_role } => self.change_role(did, new_role),
+            GovernanceAction::AddSigner { did } => self.add_signer(did),
+            GovernanceAction::RemoveSigner { did } => {
+                self.reconfigure_signers(action, |signers, threshold| {
+                    remove_signer(signers, did)?;
+                    Ok(*threshold)
+                })
+            }
+            GovernanceAction::ModifyThreshold { new_threshold } => {
+                self.reconfigure_signers(action, |_, _| Ok(*new_threshold))
+            }
+            GovernanceAction::ReconfigureGovernance { changes, .. } => {
+                self.reconfigure_signers(action, |signers, threshold| {
+                    let mut next = *threshold;
+                    for change in changes {
+                        match change {
+                            GovernanceReconfigAction::RemoveInactiveSigner { did } => {
+                                remove_signer(signers, did)?;
+                            }
+                            GovernanceReconfigAction::ReduceThreshold { new_threshold } => {
+                                next = *new_threshold;
+                            }
+                        }
+                    }
+                    Ok(next)
+                })
+            }
+            GovernanceAction::TransferAdmin { new_admin } => self.transfer_admin(new_admin),
+            GovernanceAction::ModifyCeiling { new_ceiling } => self.modify_ceiling(new_ceiling),
+            GovernanceAction::SuspendCapability { did, capabilities } => {
+                self.suspend(did, capabilities.iter().cloned())
+            }
+            GovernanceAction::SuspendAccess { did } => {
+                let member = identifier_text("did", did.as_ref())?;
+                let roster = GovernanceRoster {
+                    members: &self.members,
+                    model: &self.model,
+                };
+                Ok(block_member(&roster, &mut self.blocked, &member)?)
+            }
+            GovernanceAction::RevokeAccess { did, access } => {
+                let revoked: &[Capability] = match access {
+                    AccessScope::Read => &[Capability::MessagesRead],
+                    AccessScope::Write => &[Capability::MessagesWrite],
+                    AccessScope::Both => &[Capability::MessagesRead, Capability::MessagesWrite],
+                };
+                self.suspend(did, revoked.iter().cloned())
+            }
+            GovernanceAction::RestoreAccess { did, capabilities } => {
+                let member = self.member("did", did.as_ref())?;
+                restore_member(
+                    &mut self.suspended,
+                    &mut self.blocked,
+                    &member,
+                    capabilities,
+                );
+                Ok(())
+            }
+            GovernanceAction::SetEconomicPolicy { policy } => {
+                self.economic_policy = Some(policy.clone());
+                self.recorded_proposals
+                    .retain(|_, entry| entry.proposal_id != *proposal_id);
+                Ok(())
+            }
+            GovernanceAction::ModifyPseudonymRotationPolicy { new_policy } => {
+                if let Some(policy) = new_policy {
+                    policy.validate()?;
+                }
+                self.pseudonym_rotation = *new_policy;
+                Ok(())
+            }
+            GovernanceAction::PromoteContext => {
+                self.ttl_deadline = None;
+                self.memory_scope = MemoryScope::Full;
+                Ok(())
+            }
+            GovernanceAction::CloseContext { .. } => self.close(sequence),
+            GovernanceAction::AddMember { .. }
+            | GovernanceAction::RemoveMember { .. }
+            | GovernanceAction::RegisterOutlet { .. }
+            | GovernanceAction::RemoveOutlet { .. }
+            | GovernanceAction::ExtendTtl { .. }
+            | GovernanceAction::CreateChildContext { .. }
+            | GovernanceAction::ModifyPruningPolicy { .. }
+            | GovernanceAction::EstablishOutletInterface { .. }
+            | GovernanceAction::ResetMember { .. }
+            | GovernanceAction::ResolveConflict { .. }
+            | GovernanceAction::RotateContentKeys { .. }
+            | GovernanceAction::ApproveSpend { .. }
+            | GovernanceAction::LockEconomicPolicy
+            | GovernanceAction::ProposeContextMigration { .. }
+            | GovernanceAction::CancelContextMigration
+            | GovernanceAction::ModifyHardRateLimit { .. }
+            | GovernanceAction::ModifyCapabilityRequirements { .. } => Ok(()),
+        }
+    }
+
+    /// `ChangeRole`: X takes the role, and the suspensions its new grants no
+    /// longer cover drop, as `ContextRoleState` does on an assignment.
+    fn change_role(&mut self, did: &DID, new_role: &str) -> Result<(), GovernanceStateError> {
+        let member = self.member("did", did.as_ref())?;
+        self.defined_role(new_role)?;
+        self.members.insert(member.clone(), new_role.to_owned());
+        let granted = self.held().granted_set(&member);
+        prune_member_suspensions(&mut self.suspended, &member, &granted);
+        Ok(())
+    }
+
+    /// `AddSigner`, under `Threshold` only, by the rule
+    /// `ContextRoleState::add_signer` applies.
+    fn add_signer(&mut self, did: &DID) -> Result<(), GovernanceStateError> {
+        if !matches!(self.model, GovernanceModelConfig::Threshold { .. }) {
+            return Err(GovernanceStateError::ModelMismatch {
+                action: "AddSigner",
+            });
+        }
+        let member = identifier_text("did", did.as_ref())?;
+        let roster = GovernanceRoster {
+            members: &self.members,
+            model: &self.model,
+        };
+        check_signer_addition(&roster, self.signers().len(), &member, &self.ceiling)?;
+        if let GovernanceModelConfig::Threshold { signers, .. } = &mut self.model {
+            signers.push(did.clone());
+        }
+        Ok(())
+    }
+
+    /// Runs `change` over a copy of the `Threshold` signer set and threshold,
+    /// and stores both when the result passes the `Threshold` counts.
+    fn reconfigure_signers(
+        &mut self,
+        action: &GovernanceAction,
+        change: impl FnOnce(&mut Vec<DID>, &u32) -> Result<u32, GovernanceStateError>,
+    ) -> Result<(), GovernanceStateError> {
+        let GovernanceModelConfig::Threshold {
+            signers, threshold, ..
+        } = &mut self.model
+        else {
+            return Err(GovernanceStateError::ModelMismatch {
+                action: action.variant_name(),
+            });
+        };
+        let mut next_signers = signers.clone();
+        let next_threshold = change(&mut next_signers, threshold)?;
+        check_threshold_counts(next_signers.len(), next_threshold)?;
+        *signers = next_signers;
+        *threshold = next_threshold;
+        Ok(())
+    }
+
+    /// `TransferAdmin`, under `SingleAdmin` only: the new admin is a member.
+    fn transfer_admin(&mut self, new_admin: &DID) -> Result<(), GovernanceStateError> {
+        self.member("new_admin", new_admin.as_ref())?;
+        let GovernanceModelConfig::SingleAdmin { admin_did } = &mut self.model else {
+            return Err(GovernanceStateError::ModelMismatch {
+                action: "TransferAdmin",
+            });
+        };
+        admin_did.clone_from(new_admin);
+        Ok(())
+    }
+
+    /// `ModifyCeiling`: the new ceiling passes the entry grammar and, with a
+    /// signer set, holds `GovernanceVote`. Every recorded `ModifyCeiling`
+    /// drops, because the `ceiling` key now makes each unexecutable.
+    fn modify_ceiling(&mut self, new_ceiling: &[Capability]) -> Result<(), GovernanceStateError> {
+        let ceiling = CapabilityCeiling::new(new_ceiling.iter().cloned());
+        ceiling.validate_entries().map_err(RoleError::from)?;
+        ContextRoleState::check_signer_ceiling(!self.signers().is_empty(), &ceiling)
+            .map_err(RoleError::from)?;
+        self.ceiling = ceiling;
+        self.recorded_proposals
+            .retain(|(_, kind), _| *kind != RecordedActionKind::ModifyCeiling);
+        Ok(())
+    }
+
+    /// `SuspendCapability`, and the suspensions a `RevokeAccess` writes.
+    fn suspend(
+        &mut self,
+        did: &DID,
+        capabilities: impl IntoIterator<Item = Capability>,
+    ) -> Result<(), GovernanceStateError> {
+        let member = identifier_text("did", did.as_ref())?;
+        let roster = GovernanceRoster {
+            members: &self.members,
+            model: &self.model,
+        };
+        suspend_member(&roster, &mut self.suspended, &member, capabilities)?;
+        Ok(())
+    }
+}
+
+/// The genesis governance configuration's rules: an admin or each signer is
+/// an identifier, no signer repeats, the signer count and threshold are in
+/// bounds, and a signer set comes with a ceiling holding `GovernanceVote`.
+fn check_genesis_model(
+    model: &GovernanceModelConfig,
+    ceiling: &CapabilityCeiling,
+) -> Result<(), GovernanceStateError> {
+    match model {
+        GovernanceModelConfig::SingleAdmin { admin_did } => {
+            identifier_text("admin_did", admin_did.as_ref())?;
+        }
+        GovernanceModelConfig::Threshold {
+            signers, threshold, ..
+        } => {
+            let mut distinct = BTreeSet::new();
+            for signer in signers {
+                let text = identifier_text("signers", signer.as_ref())?;
+                if !distinct.insert(text.clone()) {
+                    return Err(GovernanceStateError::DuplicateSigner(text));
+                }
+            }
+            check_threshold_counts(signers.len(), *threshold)?;
+            ContextRoleState::check_signer_ceiling(!signers.is_empty(), ceiling)
+                .map_err(RoleError::from)?;
+        }
+        GovernanceModelConfig::Majority { .. } | GovernanceModelConfig::Unanimity { .. } => {}
+    }
+    Ok(())
+}
+
+/// Removes `did` from `signers`.
+fn remove_signer(signers: &mut Vec<DID>, did: &DID) -> Result<(), GovernanceStateError> {
+    let text = identifier_text("did", did.as_ref())?;
+    let Some(position) = signers.iter().position(|signer| signer.as_ref() == text) else {
+        return Err(GovernanceStateError::NotASigner(text));
+    };
+    signers.remove(position);
+    Ok(())
+}
+
+/// `text` when it is an identifier in its 56-byte text form.
+fn identifier_text(field: &'static str, text: &str) -> Result<String, GovernanceStateError> {
+    Identifier::from_str(text)
+        .map(|_| text.to_owned())
+        .map_err(|_| GovernanceStateError::MalformedIdentifier {
+            field,
+            text: text.to_owned(),
+        })
+}
+
+/// The leaf's payload, decoded by the canonical positional `MessagePack`
+/// check every leaf payload passes.
+fn payload<T: Serialize + DeserializeOwned>(leaf: &Event) -> Result<T, GovernanceStateError> {
+    decode_payload(&leaf.payload).map_err(|source| GovernanceStateError::Payload {
+        event_type: leaf.event_type,
+        source,
+    })
+}
+
+#[cfg(test)]
+#[path = "tests/state.rs"]
+mod tests;
