@@ -24,15 +24,10 @@ use super::hash::{
     write_str, write_uint,
 };
 use super::policy::OutletField;
-use super::registration::{
-    ContextReadAreas, OutletRegistration, RegistrationError, check_capabilities,
-};
+use super::registration::{ContextReadAreas, OutletRegistration, RegistrationError, check_carried};
 use super::registry::OutletCost;
 use super::{MAX_OUTLET_COST_BYTES, OutletId, OutletKind};
 use crate::economy::types::{Amount, CurrencyCode};
-
-/// The number of elements of a header's `MessagePack` array (§5.4.1).
-const HEADER_FIELDS: u32 = 15;
 
 /// One element of the header array, named for [`OutletHeaderError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,8 +86,9 @@ pub enum OutletHeaderError {
     /// `kind_byte` is neither 0 (Query) nor 1 (Action).
     #[error("kind_byte {0} names no outlet kind")]
     Kind(u64),
-    /// `reads_context` sets a bit above 0x08, or `declared_capabilities`
-    /// breaks the order, name or size rule.
+    /// A term breaks a bound of §5.4.1 or §5.4.2 that the header carries:
+    /// `outlet_id`'s grammar, `name`'s length, `reads_context`'s bits, the
+    /// declared capabilities' order, names and size, or the Query cost floor.
     #[error("header terms are invalid: {0}")]
     Terms(#[from] RegistrationError),
     /// `cost` exceeds [`MAX_OUTLET_COST_BYTES`] (§9.18.A). A `cost` that is
@@ -103,21 +99,22 @@ pub enum OutletHeaderError {
         /// The length read.
         actual: usize,
     },
-    /// Bytes follow the array.
-    #[error("{0} bytes follow the header array")]
-    TrailingBytes(usize),
-    /// The bytes are a header in some form other than the shortest one.
-    #[error("the header is not in the shortest MessagePack form")]
+    /// The bytes are not exactly a header in its shortest form: another
+    /// array length, bytes after the array or inside `cost`, or a longer
+    /// encoding of some element.
+    #[error("the bytes are not a header in the shortest MessagePack form")]
     NonCanonical,
 }
 
 /// An outlet registration header (§5.4.1): the V3 terms with each hash
 /// computed, the operator's `key_state_head` and its signature.
 ///
-/// [`OutletRegistration::header`] and [`Self::decode`] build it, so `cost`
-/// never exceeds [`MAX_OUTLET_COST_BYTES`], `reads_context` sets no bit
-/// above 0x08, and `declared_capabilities` meets the rules of §5.4.1. The
-/// signature is as signed or as read: verifying it is the receiver's.
+/// [`OutletRegistration::header`] and [`Self::decode`] build it, so every
+/// field it carries whole meets the bounds the registration body meets
+/// (`registration::check_carried`): `outlet_id`'s grammar, `name`'s length,
+/// `reads_context`'s bits, `declared_capabilities`' rules, `cost` at most
+/// [`MAX_OUTLET_COST_BYTES`], and the Query cost floor. The signature is as
+/// signed or as read: verifying it is the receiver's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutletRegistrationHeader {
     outlet_id: OutletId,
@@ -174,10 +171,9 @@ impl OutletRegistrationHeader {
     /// shortest.
     pub fn decode(bytes: &[u8]) -> Result<Self, OutletHeaderError> {
         let mut rd = bytes;
-        let len = rmp::decode::read_array_len(&mut rd).map_err(|_| OutletHeaderError::Shape)?;
-        if len != HEADER_FIELDS {
-            return Err(OutletHeaderError::Shape);
-        }
+        // Another array length, like bytes after the array or inside
+        // `cost`, fails the re-encoding comparison below as `NonCanonical`.
+        rmp::decode::read_array_len(&mut rd).map_err(|_| OutletHeaderError::Shape)?;
         let outlet_id = read_string(&mut rd, OutletHeaderField::OutletId)?;
         let kind = match read_uint(&mut rd, OutletHeaderField::Kind)? {
             0 => OutletKind::Query,
@@ -188,7 +184,6 @@ impl OutletRegistrationHeader {
             .map_err(|_| OutletHeaderError::Field(OutletHeaderField::ReadsContext))
             .and_then(|bits| Ok(ContextReadAreas::from_bits(bits)?))?;
         let declared_capabilities = read_strings(&mut rd)?;
-        check_capabilities(&declared_capabilities)?;
         let name = read_string(&mut rd, OutletHeaderField::Name)?;
         let description_hash = read_hash(&mut rd, OutletHeaderField::DescriptionHash)?;
         let operator_did = DID::from(read_string(&mut rd, OutletHeaderField::OperatorDid)?);
@@ -209,9 +204,13 @@ impl OutletRegistrationHeader {
         let registered_at = read_uint(&mut rd, OutletHeaderField::RegisteredAt)?;
         let key_state_head = read_hash(&mut rd, OutletHeaderField::KeyStateHead)?;
         let signature = read_fixed::<SIGNATURE_LEN>(&mut rd, OutletHeaderField::Signature)?;
-        if !rd.is_empty() {
-            return Err(OutletHeaderError::TrailingBytes(rd.len()));
-        }
+        check_carried(
+            &outlet_id,
+            kind,
+            &declared_capabilities,
+            &name,
+            cost.as_ref(),
+        )?;
         let header = Self {
             outlet_id,
             kind,
@@ -295,8 +294,7 @@ impl OutletRegistrationHeader {
             OutletField::Kind => self.kind != other.kind,
             OutletField::ReadsContext => self.reads_context != other.reads_context,
             OutletField::DeclaredCapabilities => {
-                capabilities_hash(&self.declared_capabilities)
-                    != capabilities_hash(&other.declared_capabilities)
+                self.declared_capabilities != other.declared_capabilities
             }
             OutletField::Name => self.name != other.name,
             OutletField::Description => self.description_hash != other.description_hash,
@@ -304,7 +302,7 @@ impl OutletRegistrationHeader {
             OutletField::Schema => self.schema_hash != other.schema_hash,
             OutletField::Implementation => self.implementation_hash != other.implementation_hash,
             OutletField::TestVectors => self.test_vectors_hash != other.test_vectors_hash,
-            OutletField::Cost => cost_hash(self.cost.as_ref()) != cost_hash(other.cost.as_ref()),
+            OutletField::Cost => self.cost != other.cost,
             OutletField::Catalog => self.catalog_hash != other.catalog_hash,
         }
     }
@@ -405,8 +403,8 @@ fn read_strings(rd: &mut &[u8]) -> Result<Vec<String>, OutletHeaderError> {
 
 /// Reads the bytes a header's `cost` carries as the cost §5.4.1 writes:
 /// `[amount, currency, payee, cost_formula]`, `currency` a `bin 8` of a
-/// valid code and an absent `cost_formula` nil. Bytes left over, or any other
-/// shape, are malformed; a longer form than the shortest is caught when the
+/// valid code and an absent `cost_formula` nil. Any other shape is malformed;
+/// bytes left over, or a longer form than the shortest, are caught when the
 /// whole header is re-encoded.
 fn read_cost(mut rd: &[u8]) -> Result<OutletCost, OutletHeaderError> {
     let field = OutletHeaderField::Cost;
@@ -418,15 +416,11 @@ fn read_cost(mut rd: &[u8]) -> Result<OutletCost, OutletHeaderError> {
     let currency = CurrencyCode::from_padded(read_fixed::<4>(&mut rd, field)?)
         .map_err(|_| malformed.clone())?;
     let payee = DID::from(read_string(&mut rd, field)?);
-    let cost_formula = if let Some((&NIL_MARKER, rest)) = rd.split_first() {
-        rd = rest;
+    let cost_formula = if rd.first() == Some(&NIL_MARKER) {
         None
     } else {
         Some(read_string(&mut rd, field)?)
     };
-    if !rd.is_empty() {
-        return Err(malformed);
-    }
     Ok(OutletCost {
         amount,
         currency,
@@ -469,9 +463,9 @@ mod tests {
     use scp_crypto::p256::{P256SecretKey, SeedLabel, verify_prehash_strict};
 
     use super::*;
-    use crate::context::outlets::OutletRegistrationTerms;
     use crate::context::outlets::message_catalog::MessageTemplate;
     use crate::context::outlets::registry::{OutletCost, OutletSchema};
+    use crate::context::outlets::{OutletRegistrationTerms, UnsignedOutletRegistration};
     use crate::economy::types::{Amount, CurrencyCode};
     use crate::test_kel::{TestResult, incept, key};
 
@@ -562,25 +556,28 @@ mod tests {
 
     fn signed_registration(cost: Option<OutletCost>) -> TestResult<OutletRegistration> {
         let op = incept(0x31, 1, 0x33)?;
-        let terms = OutletRegistrationTerms::try_new(OutletRegistrationTerms {
-            outlet_id: OutletId::from("search"),
-            kind: OutletKind::Action,
-            reads_context: ContextReadAreas::MESSAGES.union(ContextReadAreas::EVENT_LOG),
-            declared_capabilities: vec!["messages:read".to_owned()],
-            name: "Search".to_owned(),
-            description: "Searches the web.".to_owned(),
-            operator_did: DID::from(op.identifier.to_string()),
-            schema: OutletSchema::new(
-                serde_json::json!({"type": "object"}),
-                serde_json::json!({"type": "object"}),
-            ),
-            implementation_hash: [7; 32],
-            test_vectors: Vec::new(),
-            cost,
-            message_catalog: vec![MessageTemplate::try_new("k", "t")?],
-            registered_at: 1_700_000_000,
-        })?;
-        Ok(OutletRegistration::sign(terms, op.head, &key(1))?)
+        let unsigned = UnsignedOutletRegistration::new(
+            OutletRegistrationTerms {
+                outlet_id: OutletId::from("search"),
+                kind: OutletKind::Action,
+                reads_context: ContextReadAreas::MESSAGES.union(ContextReadAreas::EVENT_LOG),
+                declared_capabilities: vec!["messages:read".to_owned()],
+                name: "Search".to_owned(),
+                description: "Searches the web.".to_owned(),
+                operator_did: DID::from(op.identifier.to_string()),
+                schema: OutletSchema::new(
+                    serde_json::json!({"type": "object"}),
+                    serde_json::json!({"type": "object"}),
+                ),
+                implementation_hash: [7; 32],
+                test_vectors: Vec::new(),
+                cost,
+                message_catalog: vec![MessageTemplate::try_new("k", "t")?],
+                registered_at: 1_700_000_000,
+            },
+            op.head,
+        )?;
+        Ok(unsigned.sign(&key(1))?)
     }
 
     fn usd_cost(payee_len: usize) -> OutletCost {
@@ -675,12 +672,16 @@ mod tests {
     fn declared_capabilities_out_of_order_are_refused() {
         let mut caps = vec![0x92, 0xad];
         caps.extend_from_slice(b"messages:read");
-        caps.push(0xa9);
-        caps.extend_from_slice(b"member:in");
-        assert!(matches!(
+        caps.push(0xad);
+        caps.extend_from_slice(b"member:invite");
+        assert_eq!(
             OutletRegistrationHeader::decode(&with_element(3, &caps)),
-            Err(OutletHeaderError::Terms(_))
-        ));
+            Err(OutletHeaderError::Terms(
+                RegistrationError::CapabilitiesOrder {
+                    name: "member:invite".to_owned()
+                }
+            ))
+        );
     }
 
     #[test]
@@ -740,15 +741,17 @@ mod tests {
     }
 
     #[test]
-    fn cost_bytes_with_a_byte_after_the_cost_are_refused() {
+    fn cost_bytes_with_a_byte_after_the_cost_are_refused_as_non_canonical() {
+        // Amount 0: Vector 111's outlet is a Query, so a positive amount
+        // would meet the cost floor first.
         let cost = [
-            0x94, 0x01, 0xc4, 0x04, b'U', b'S', b'D', 0, 0xa1, b'p', 0xc0, 0xc0,
+            0x94, 0x00, 0xc4, 0x04, b'U', b'S', b'D', 0, 0xa1, b'p', 0xc0, 0xc0,
         ];
         let mut element = vec![0xc4, u8::try_from(cost.len()).unwrap()];
         element.extend_from_slice(&cost);
         assert_eq!(
             OutletRegistrationHeader::decode(&with_element(10, &element)),
-            Err(OutletHeaderError::Field(OutletHeaderField::Cost))
+            Err(OutletHeaderError::NonCanonical)
         );
     }
 
@@ -767,8 +770,9 @@ mod tests {
 
     #[test]
     fn a_cost_with_a_longer_amount_form_is_refused_as_non_canonical() {
+        // Amount 0 written as uint 16: Vector 111's outlet is a Query.
         let cost = [
-            0x94, 0xcd, 0x00, 0x01, 0xc4, 0x04, b'U', b'S', b'D', 0, 0xa1, b'p', 0xc0,
+            0x94, 0xcd, 0x00, 0x00, 0xc4, 0x04, b'U', b'S', b'D', 0, 0xa1, b'p', 0xc0,
         ];
         let mut element = vec![0xc4, u8::try_from(cost.len()).unwrap()];
         element.extend_from_slice(&cost);
@@ -804,6 +808,11 @@ mod tests {
         bytes[0] = 0x9e;
         assert_eq!(
             OutletRegistrationHeader::decode(&bytes),
+            Err(OutletHeaderError::NonCanonical)
+        );
+        bytes[0] = 0xa1;
+        assert_eq!(
+            OutletRegistrationHeader::decode(&bytes),
             Err(OutletHeaderError::Shape)
         );
     }
@@ -814,7 +823,7 @@ mod tests {
         bytes.push(0x00);
         assert_eq!(
             OutletRegistrationHeader::decode(&bytes),
-            Err(OutletHeaderError::TrailingBytes(1))
+            Err(OutletHeaderError::NonCanonical)
         );
     }
 

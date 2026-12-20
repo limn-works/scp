@@ -50,6 +50,7 @@ use crate::economy::types::{Amount, CurrencyCode};
 /// `schema_hash` (§5.4.1) covers `[input, output, aggregate]`, an absent
 /// `aggregate` as nil; `hash::schema_messagepack` writes those bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutletSchema {
     /// JSON Schema describing the outlet's expected input.
     pub input_schema: serde_json::Value,
@@ -94,6 +95,7 @@ impl OutletSchema {
 /// outlet with test inputs and verify the output matches the expected result.
 /// See spec section 7.3.3.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutletTestVector {
     /// The test input to provide to the outlet.
     pub input: serde_json::Value,
@@ -113,6 +115,7 @@ pub struct OutletTestVector {
 /// external API can pass through its cost. Outlet costs carry their own payee
 /// DID (may differ from context payee).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutletCost {
     /// Cost per invocation in the smallest currency unit.
     ///
@@ -252,8 +255,7 @@ impl OutletRegistrationTerms {
     /// The checks, in the order [`register_outlet`] ran them before the
     /// extraction:
     /// 1. [`OutletRegistrationTerms::validate`] — every bound §5.4.1 and
-    ///    §5.4.2 set on the terms: the catalog, the declared capabilities and
-    ///    the Query cost floor.
+    ///    §5.4.2 set on the terms ([`OutletRegistrationTerms::check`]).
     /// 2. [`schema::validate_schema`] on the input schema, then on the output
     ///    schema.
     /// 3. [`schema::validate_specificity_floor`] across both schemas (§6.2,
@@ -415,32 +417,11 @@ pub fn update_outlet(
         });
     }
 
-    // 3b. Every bound on the terms (§5.4.1, §5.4.2), the same check
-    //     registration runs: an update that flips kind to Query while
-    //     retaining a positive cost, or that breaks a catalog or capability
-    //     bound, is rejected at the same boundary as registration.
-    new_registration.validate()?;
-
-    // 4. Validate schemas.
-    schema::validate_schema(&new_registration.schema.input_schema)
-        .map_err(OutletError::InvalidInputSchema)?;
-    schema::validate_schema(&new_registration.schema.output_schema)
-        .map_err(OutletError::InvalidOutputSchema)?;
-
-    // 4b. Enforce schema specificity floor (spec section 6.2, 9.2.1).
-    if let Err((side, field_count)) = schema::validate_specificity_floor(
-        &new_registration.schema.input_schema,
-        &new_registration.schema.output_schema,
-    ) {
-        return Err(OutletError::SchemaSpecificityFloor {
-            side: side.to_owned(),
-            field_count,
-            min_fields: schema::MIN_SCHEMA_FIELDS,
-        });
-    }
-
-    // 5. Validate operator DID.
-    validate_did(&new_registration.operator_did)?;
+    // 4. Every check registration runs on the registration itself, in the
+    //    same order: an update that flips kind to Query while retaining a
+    //    positive cost, or that breaks any other bound, is rejected at the
+    //    same boundary as registration.
+    new_registration.validate_registrable()?;
 
     // Build event payload recording changes.
     let mut changed_fields = Vec::new();
@@ -1622,22 +1603,28 @@ mod tests {
         assert_eq!(OutletKind::default(), OutletKind::Action);
     }
 
-    /// AC: serde wire values are `"query"` and `"action"` (lowercase).
+    /// §5.4.1 "The string form of `OutletKind`": each kind writes its variant
+    /// name, and the decoder refuses every other spelling.
     #[test]
-    fn outlet_kind_serde_lowercase_strings() {
+    fn outlet_kind_writes_its_variant_name_and_refuses_other_spellings() {
         assert_eq!(
             serde_json::to_string(&OutletKind::Query).unwrap(),
-            "\"query\""
+            "\"Query\""
         );
         assert_eq!(
             serde_json::to_string(&OutletKind::Action).unwrap(),
-            "\"action\""
+            "\"Action\""
         );
-
-        let q: OutletKind = serde_json::from_str("\"query\"").unwrap();
+        let q: OutletKind = serde_json::from_str("\"Query\"").unwrap();
         assert_eq!(q, OutletKind::Query);
-        let a: OutletKind = serde_json::from_str("\"action\"").unwrap();
+        let a: OutletKind = serde_json::from_str("\"Action\"").unwrap();
         assert_eq!(a, OutletKind::Action);
+        for other in ["\"query\"", "\"action\"", "\"QUERY\"", "0"] {
+            assert!(
+                serde_json::from_str::<OutletKind>(other).is_err(),
+                "{other}"
+            );
+        }
     }
 
     /// AC: `OutletKind::canonical_byte` is `0x00` for Query, `0x01` for Action.
@@ -1648,30 +1635,30 @@ mod tests {
     }
 
     /// AC: round-trip serde — `OutletRegistrationTerms { kind: Query, ... }`
-    /// serializes with `"kind": "query"` and deserializes back unchanged.
+    /// serializes with `"kind": "Query"` and deserializes back unchanged.
     #[test]
     fn outlet_registration_query_kind_roundtrip() {
         let mut reg = valid_registration("query-outlet");
         reg.kind = OutletKind::Query;
         let json = serde_json::to_string(&reg).unwrap();
         assert!(
-            json.contains("\"kind\":\"query\""),
-            "expected lowercase 'query' on the wire, got {json}"
+            json.contains("\"kind\":\"Query\""),
+            "expected the variant name 'Query' on the wire, got {json}"
         );
         let parsed: OutletRegistrationTerms = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, reg);
         assert_eq!(parsed.kind, OutletKind::Query);
     }
 
-    /// AC: round-trip serde — Action variant serializes with `"kind": "action"`.
+    /// AC: round-trip serde — Action variant serializes with `"kind": "Action"`.
     #[test]
     fn outlet_registration_action_kind_roundtrip() {
         let reg = valid_registration("action-outlet");
         assert_eq!(reg.kind, OutletKind::Action);
         let json = serde_json::to_string(&reg).unwrap();
         assert!(
-            json.contains("\"kind\":\"action\""),
-            "expected lowercase 'action' on the wire, got {json}"
+            json.contains("\"kind\":\"Action\""),
+            "expected the variant name 'Action' on the wire, got {json}"
         );
         let parsed: OutletRegistrationTerms = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, reg);
