@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use scp_did::Identifier;
 
 use super::header::OutletRegistrationHeader;
-use super::registration::ContextReadAreas;
-use super::{MAX_OUTLET_POLICY_BYTES, MAX_OUTLET_POLICY_RULES, OutletKind};
+use super::registration::{ContextReadAreas, canonical_capability, capability_lists_overlap};
+use super::{MAX_OUTLET_POLICY_BYTES, OutletKind};
 use crate::economy::types::{Amount, CurrencyCode};
 
 /// A kind of outlet change (§5.4).
@@ -64,6 +64,7 @@ pub enum OutletField {
 
 /// The price a rule's `price_above` compares a cost against (§5.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutletPriceFloor {
     /// The floor's currency.
     pub currency: CurrencyCode,
@@ -116,6 +117,7 @@ impl From<ApprovalWire> for OutletApproval {
 /// One rule of an [`OutletRegistrationPolicy`] (§5.4). A condition left
 /// empty, zero, false or absent holds for every change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutletRegistrationRule {
     /// The changes the rule reads; empty reads every change.
     pub changes: Vec<OutletChange>,
@@ -123,14 +125,14 @@ pub struct OutletRegistrationRule {
     /// holds for an Add or a Remove when set. Empty holds for any change.
     pub updated_fields: Vec<OutletField>,
     /// Holds for a header of one of these kinds; empty holds for either.
-    /// Each kind's JSON form is its variant name (§5.13.3).
-    #[serde(with = "kind_names")]
+    /// Each kind's JSON form is its variant name (§5.4.1, §5.13.3).
     pub kinds: Vec<OutletKind>,
     /// Holds for a header whose `reads_context` shares a bit with this mask;
     /// [`ContextReadAreas::NONE`] holds for any.
     pub reads_any: ContextReadAreas,
-    /// Holds for a header that declares one of these capabilities; empty
-    /// holds for any.
+    /// Holds for a header that declares a capability one of these covers or
+    /// is covered by ([`capability_lists_overlap`]); empty holds for any.
+    /// Each entry is a canonical §5.3.1 capability name.
     pub capabilities_any: Vec<String>,
     /// Holds for a cost with a positive amount above the floor or in another
     /// currency; absent holds for any.
@@ -147,56 +149,9 @@ pub struct OutletRegistrationRule {
     pub requires: OutletApproval,
 }
 
-/// A list of [`OutletKind`] whose JSON form is each variant's name,
-/// `"Action"` or `"Query"` (§5.13.3), where `OutletKind`'s own serde form
-/// is lowercase.
-mod kind_names {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use super::OutletKind;
-
-    #[derive(Serialize, Deserialize)]
-    enum KindName {
-        Query,
-        Action,
-    }
-
-    pub fn serialize<S: Serializer>(
-        kinds: &[OutletKind],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        kinds
-            .iter()
-            .map(|kind| match kind {
-                OutletKind::Query => KindName::Query,
-                OutletKind::Action => KindName::Action,
-            })
-            .collect::<Vec<_>>()
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<OutletKind>, D::Error> {
-        Ok(Vec::<KindName>::deserialize(deserializer)?
-            .into_iter()
-            .map(|name| match name {
-                KindName::Query => OutletKind::Query,
-                KindName::Action => OutletKind::Action,
-            })
-            .collect())
-    }
-}
-
 /// Why a policy is refused (§5.4, §5.12.3.5 general rule 7, §9.18.10).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OutletPolicyError {
-    /// More than [`MAX_OUTLET_POLICY_RULES`] rules.
-    #[error("the policy holds {actual} rules (max {max})", max = MAX_OUTLET_POLICY_RULES)]
-    TooManyRules {
-        /// The rule count.
-        actual: usize,
-    },
     /// The RFC 8785 form exceeds [`MAX_OUTLET_POLICY_BYTES`].
     #[error("the policy's RFC 8785 form is {actual} bytes (max {max})", max = MAX_OUTLET_POLICY_BYTES)]
     TooLarge {
@@ -210,17 +165,25 @@ pub enum OutletPolicyError {
         /// The list, `rules` or the name of a rule's field.
         list: &'static str,
     },
+    /// A `capabilities_any` entry is not the canonical name of a §5.3.1
+    /// capability, so no header could declare it (§5.4).
+    #[error("capabilities_any entry {name:?} is not a canonical §5.3.1 capability name")]
+    CapabilityName {
+        /// The refused entry.
+        name: String,
+    },
     /// A value has no RFC 8785 form.
     #[error("the policy has no RFC 8785 form: {0}")]
     Canonical(String),
 }
 
-/// A context's outlet registration policy (§5.4): at most
-/// [`MAX_OUTLET_POLICY_RULES`] rules whose RFC 8785 form is at most
-/// [`MAX_OUTLET_POLICY_BYTES`], every list in general rule 7's order.
+/// A context's outlet registration policy (§5.4).
 ///
-/// [`Self::try_new`] and the decoder are the only constructors, and both
-/// check every bound.
+/// Its rules' RFC 8785 form is at most [`MAX_OUTLET_POLICY_BYTES`], every
+/// list is in general rule 7's order, and every `capabilities_any` entry is
+/// a canonical §5.3.1 name. [`Self::try_new`] and the decoder are the only constructors, and both
+/// check every bound. `try_new` sorts each list into general rule 7's order
+/// and refuses only a repeat; the decoder refuses a list out of order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "PolicyWire")]
 pub struct OutletRegistrationPolicy {
@@ -229,6 +192,7 @@ pub struct OutletRegistrationPolicy {
 
 /// The decoded form of a policy before its bounds are checked.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyWire {
     rules: Vec<OutletRegistrationRule>,
 }
@@ -236,8 +200,10 @@ struct PolicyWire {
 impl TryFrom<PolicyWire> for OutletRegistrationPolicy {
     type Error = OutletPolicyError;
 
+    /// Refuses, never reorders: a decoded policy is bytes a peer wrote.
     fn try_from(wire: PolicyWire) -> Result<Self, OutletPolicyError> {
-        Self::try_new(wire.rules)
+        check_size(&wire.rules)?;
+        Self::checked(wire.rules)
     }
 }
 
@@ -246,13 +212,8 @@ impl TryFrom<PolicyWire> for OutletRegistrationPolicy {
 pub enum OutletChangeHeaders<'a> {
     /// The header an Add registers.
     Add(&'a OutletRegistrationHeader),
-    /// The header an Update replaces, and the one replacing it.
-    Update {
-        /// The registered header.
-        replaced: &'a OutletRegistrationHeader,
-        /// The header that replaces it.
-        replacing: &'a OutletRegistrationHeader,
-    },
+    /// The header an Update replaces, and the newer one replacing it.
+    Update(OutletUpdate<'a>),
     /// The header a Remove removes.
     Remove(&'a OutletRegistrationHeader),
 }
@@ -261,7 +222,7 @@ impl OutletChangeHeaders<'_> {
     const fn change(&self) -> OutletChange {
         match self {
             Self::Add(_) => OutletChange::Add,
-            Self::Update { .. } => OutletChange::Update,
+            Self::Update(_) => OutletChange::Update,
             Self::Remove(_) => OutletChange::Remove,
         }
     }
@@ -269,11 +230,88 @@ impl OutletChangeHeaders<'_> {
     fn headers(&self) -> Vec<&OutletRegistrationHeader> {
         match *self {
             Self::Add(header) | Self::Remove(header) => vec![header],
-            Self::Update {
-                replaced,
-                replacing,
-            } => vec![replaced, replacing],
+            Self::Update(update) => vec![update.replaced, update.replacing],
         }
+    }
+}
+
+/// An Update (§5.4): the registered header and a header for the same
+/// `outlet_id` whose `registered_at` exceeds it, so an Update cannot restore
+/// an older header the operator signed.
+///
+/// [`Self::new`] is the only constructor, so a receiver that routes an
+/// Update has refused a stale one first.
+#[derive(Debug, Clone, Copy)]
+pub struct OutletUpdate<'a> {
+    replaced: &'a OutletRegistrationHeader,
+    replacing: &'a OutletRegistrationHeader,
+}
+
+/// Why two headers are not an Update (§5.4).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OutletUpdateError {
+    /// The replacing header's `registered_at` does not exceed the replaced
+    /// header's.
+    #[error(
+        "the replacing header's registered_at {replacing} does not exceed the replaced \
+         header's {replaced}"
+    )]
+    NotNewer {
+        /// The replaced header's `registered_at`.
+        replaced: u64,
+        /// The replacing header's `registered_at`.
+        replacing: u64,
+    },
+    /// The two headers name different outlets.
+    #[error("the replacing header names outlet {replacing:?}, not {replaced:?}")]
+    OutletId {
+        /// The replaced header's `outlet_id`.
+        replaced: String,
+        /// The replacing header's `outlet_id`.
+        replacing: String,
+    },
+}
+
+impl<'a> OutletUpdate<'a> {
+    /// The Update that replaces `replaced` with `replacing`.
+    ///
+    /// # Errors
+    ///
+    /// [`OutletUpdateError::OutletId`] when the headers name different
+    /// outlets, and [`OutletUpdateError::NotNewer`] when `replacing`'s
+    /// `registered_at` does not exceed `replaced`'s.
+    pub fn new(
+        replaced: &'a OutletRegistrationHeader,
+        replacing: &'a OutletRegistrationHeader,
+    ) -> Result<Self, OutletUpdateError> {
+        if replaced.outlet_id() != replacing.outlet_id() {
+            return Err(OutletUpdateError::OutletId {
+                replaced: replaced.outlet_id().to_owned(),
+                replacing: replacing.outlet_id().to_owned(),
+            });
+        }
+        if replacing.registered_at() <= replaced.registered_at() {
+            return Err(OutletUpdateError::NotNewer {
+                replaced: replaced.registered_at(),
+                replacing: replacing.registered_at(),
+            });
+        }
+        Ok(Self {
+            replaced,
+            replacing,
+        })
+    }
+
+    /// The registered header.
+    #[must_use]
+    pub const fn replaced(&self) -> &'a OutletRegistrationHeader {
+        self.replaced
+    }
+
+    /// The header that replaces it.
+    #[must_use]
+    pub const fn replacing(&self) -> &'a OutletRegistrationHeader {
+        self.replacing
     }
 }
 
@@ -288,30 +326,38 @@ pub enum OutletRoute {
 }
 
 impl OutletRegistrationPolicy {
-    /// Checks `rules` against every bound of §5.4 and §5.12.3.5.
+    /// `rules` with the rule list and every list inside a rule sorted into
+    /// general rule 7's order, checked against every bound of §5.4 and
+    /// §5.12.3.5. A caller lists elements in any order; a repeated element
+    /// is refused, not dropped.
+    ///
+    /// The size bound is checked first, on the RFC 8785 form of `rules` as
+    /// given, which sorting does not change, so an oversized input is
+    /// refused before any list is sorted.
     ///
     /// # Errors
     ///
-    /// [`OutletPolicyError::TooManyRules`] above 32 rules,
-    /// [`OutletPolicyError::ListOrder`] for the first list out of general
-    /// rule 7's order, and [`OutletPolicyError::TooLarge`] for an RFC 8785
-    /// form above 4,096 bytes.
+    /// [`OutletPolicyError::TooLarge`] for an RFC 8785 form above 4,096
+    /// bytes, [`OutletPolicyError::ListOrder`] for the first list that
+    /// repeats an element, and [`OutletPolicyError::CapabilityName`] for a
+    /// `capabilities_any` entry that is not a canonical §5.3.1 name.
     pub fn try_new(rules: Vec<OutletRegistrationRule>) -> Result<Self, OutletPolicyError> {
-        if rules.len() > MAX_OUTLET_POLICY_RULES {
-            return Err(OutletPolicyError::TooManyRules {
-                actual: rules.len(),
-            });
-        }
+        check_size(&rules)?;
+        let rules = rules
+            .into_iter()
+            .map(sort_rule_lists)
+            .collect::<Result<Vec<_>, _>>()?;
+        let rules = sort_by_form("rules", rules, canonical)?;
+        Self::checked(rules)
+    }
+
+    /// `rules` after every check but the size bound, with no list reordered.
+    fn checked(rules: Vec<OutletRegistrationRule>) -> Result<Self, OutletPolicyError> {
         for rule in &rules {
-            check_rule_lists(rule)?;
+            check_rule(rule)?;
         }
-        ascending("rules", &rules)?;
-        let policy = Self { rules };
-        let actual = canonical(&policy)?.len();
-        if actual > MAX_OUTLET_POLICY_BYTES {
-            return Err(OutletPolicyError::TooLarge { actual });
-        }
-        Ok(policy)
+        ascending("rules", &rules, canonical)?;
+        Ok(Self { rules })
     }
 
     /// The rules, in general rule 7's order.
@@ -361,13 +407,10 @@ impl OutletRegistrationRule {
             return true;
         }
         match *change {
-            OutletChangeHeaders::Update {
-                replaced,
-                replacing,
-            } => self
+            OutletChangeHeaders::Update(update) => self
                 .updated_fields
                 .iter()
-                .any(|field| replaced.term_differs(replacing, *field)),
+                .any(|field| update.replaced.term_differs(update.replacing, *field)),
             OutletChangeHeaders::Add(_) | OutletChangeHeaders::Remove(_) => false,
         }
     }
@@ -378,10 +421,7 @@ impl OutletRegistrationRule {
             && (self.reads_any == ContextReadAreas::NONE
                 || self.reads_any.intersects(header.reads_context()))
             && (self.capabilities_any.is_empty()
-                || self
-                    .capabilities_any
-                    .iter()
-                    .any(|capability| header.declared_capabilities().contains(capability)))
+                || capability_lists_overlap(&self.capabilities_any, header.declared_capabilities()))
             && self.price_above.as_ref().is_none_or(|floor| {
                 cost.is_some_and(|cost| {
                     cost.amount.0 > 0
@@ -399,30 +439,102 @@ impl OutletRegistrationRule {
     }
 }
 
-/// Every list of `rule` in general rule 7's order with no repeat.
-fn check_rule_lists(rule: &OutletRegistrationRule) -> Result<(), OutletPolicyError> {
-    ascending("changes", &rule.changes)?;
-    ascending("updated_fields", &rule.updated_fields)?;
-    ascending("kinds", &rule.kinds)?;
-    ascending("capabilities_any", &rule.capabilities_any)?;
-    if let Some(operators) = &rule.operator_not_in {
-        let texts: Vec<String> = operators.iter().map(ToString::to_string).collect();
-        ascending("operator_not_in", &texts)?;
+/// The RFC 8785 form of a policy holding `rules` is at most
+/// [`MAX_OUTLET_POLICY_BYTES`].
+fn check_size(rules: &[OutletRegistrationRule]) -> Result<(), OutletPolicyError> {
+    #[derive(Serialize)]
+    struct Policy<'a> {
+        rules: &'a [OutletRegistrationRule],
     }
-    if let OutletApproval::Role { roles } = &rule.requires {
-        ascending("requires", roles)?;
+    let actual = canonical(&Policy { rules })?.len();
+    if actual > MAX_OUTLET_POLICY_BYTES {
+        return Err(OutletPolicyError::TooLarge { actual });
     }
     Ok(())
 }
 
-/// `list` is in strictly ascending order of its elements' RFC 8785 forms.
-fn ascending<T: Serialize>(list: &'static str, items: &[T]) -> Result<(), OutletPolicyError> {
-    let forms = items.iter().map(canonical).collect::<Result<Vec<_>, _>>()?;
+/// `rule` with every list sorted into general rule 7's order.
+fn sort_rule_lists(
+    rule: OutletRegistrationRule,
+) -> Result<OutletRegistrationRule, OutletPolicyError> {
+    Ok(OutletRegistrationRule {
+        changes: sort_by_form("changes", rule.changes, canonical)?,
+        updated_fields: sort_by_form("updated_fields", rule.updated_fields, canonical)?,
+        kinds: sort_by_form("kinds", rule.kinds, canonical)?,
+        capabilities_any: sort_by_form("capabilities_any", rule.capabilities_any, canonical)?,
+        operator_not_in: rule
+            .operator_not_in
+            .map(|operators| sort_by_form("operator_not_in", operators, identifier_form))
+            .transpose()?,
+        requires: match rule.requires {
+            OutletApproval::Vote => OutletApproval::Vote,
+            OutletApproval::Role { roles } => OutletApproval::Role {
+                roles: sort_by_form("requires", roles, canonical)?,
+            },
+        },
+        ..rule
+    })
+}
+
+/// Every list of `rule` in general rule 7's order with no repeat, and every
+/// `capabilities_any` entry a canonical §5.3.1 name. Each list is checked on
+/// the form the policy writes, so the order read is the order written.
+fn check_rule(rule: &OutletRegistrationRule) -> Result<(), OutletPolicyError> {
+    ascending("changes", &rule.changes, canonical)?;
+    ascending("updated_fields", &rule.updated_fields, canonical)?;
+    ascending("kinds", &rule.kinds, canonical)?;
+    ascending("capabilities_any", &rule.capabilities_any, canonical)?;
+    if let Some(name) = rule
+        .capabilities_any
+        .iter()
+        .find(|name| canonical_capability(name).is_none())
+    {
+        return Err(OutletPolicyError::CapabilityName { name: name.clone() });
+    }
+    if let Some(operators) = &rule.operator_not_in {
+        ascending("operator_not_in", operators, identifier_form)?;
+    }
+    if let OutletApproval::Role { roles } = &rule.requires {
+        ascending("requires", roles, canonical)?;
+    }
+    Ok(())
+}
+
+/// `items` sorted by `form`, refusing a repeat.
+fn sort_by_form<T>(
+    list: &'static str,
+    items: Vec<T>,
+    form: impl Fn(&T) -> Result<Vec<u8>, OutletPolicyError>,
+) -> Result<Vec<T>, OutletPolicyError> {
+    let mut keyed = items
+        .into_iter()
+        .map(|item| Ok((form(&item)?, item)))
+        .collect::<Result<Vec<_>, OutletPolicyError>>()?;
+    keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+    if keyed.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(OutletPolicyError::ListOrder { list });
+    }
+    Ok(keyed.into_iter().map(|(_, item)| item).collect())
+}
+
+/// `items` is in strictly ascending order of `form`.
+fn ascending<T>(
+    list: &'static str,
+    items: &[T],
+    form: impl Fn(&T) -> Result<Vec<u8>, OutletPolicyError>,
+) -> Result<(), OutletPolicyError> {
+    let forms = items.iter().map(form).collect::<Result<Vec<_>, _>>()?;
     if forms.windows(2).all(|pair| matches!(pair, [a, b] if a < b)) {
         Ok(())
     } else {
         Err(OutletPolicyError::ListOrder { list })
     }
+}
+
+/// The RFC 8785 form of an identifier as `operator_not_in` writes it, its
+/// text form.
+fn identifier_form(identifier: &Identifier) -> Result<Vec<u8>, OutletPolicyError> {
+    canonical(&identifier.to_string())
 }
 
 fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, OutletPolicyError> {
@@ -441,7 +553,7 @@ mod tests {
 
     use super::*;
     use crate::context::outlets::registry::{OutletCost, OutletSchema};
-    use crate::context::outlets::{OutletId, OutletRegistration, OutletRegistrationTerms};
+    use crate::context::outlets::{OutletId, OutletRegistrationTerms, UnsignedOutletRegistration};
     use crate::test_kel::{Identity, incept, key};
 
     fn operator() -> Identity {
@@ -485,9 +597,28 @@ mod tests {
     fn header(edit: impl FnOnce(&mut OutletRegistrationTerms)) -> OutletRegistrationHeader {
         let mut terms = base_terms();
         edit(&mut terms);
-        OutletRegistration::sign(terms, operator().head, &key(1))
+        UnsignedOutletRegistration::new(terms, operator().head)
+            .unwrap()
+            .sign(&key(1))
             .unwrap()
             .header()
+    }
+
+    /// The header of [`base_terms`] after `edit`, registered one second
+    /// later, so it can replace any header [`header`] builds.
+    fn newer(edit: impl FnOnce(&mut OutletRegistrationTerms)) -> OutletRegistrationHeader {
+        header(|terms| {
+            edit(terms);
+            terms.registered_at += 1;
+        })
+    }
+
+    /// The Update replacing `replaced` with `replacing`.
+    fn update<'a>(
+        replaced: &'a OutletRegistrationHeader,
+        replacing: &'a OutletRegistrationHeader,
+    ) -> OutletChangeHeaders<'a> {
+        OutletChangeHeaders::Update(OutletUpdate::new(replaced, replacing).unwrap())
     }
 
     /// A rule that sets no condition and requires a vote.
@@ -518,13 +649,11 @@ mod tests {
     #[test]
     fn an_empty_policy_commits_every_change() {
         let h = header(|_| {});
+        let later = newer(|_| {});
         let p = policy(Vec::new());
         for change in [
             OutletChangeHeaders::Add(&h),
-            OutletChangeHeaders::Update {
-                replaced: &h,
-                replacing: &h,
-            },
+            update(&h, &later),
             OutletChangeHeaders::Remove(&h),
         ] {
             assert_eq!(p.route(&change, "admin"), OutletRoute::Commit);
@@ -534,13 +663,11 @@ mod tests {
     #[test]
     fn a_rule_with_no_condition_sends_every_change_to_a_vote() {
         let h = header(|_| {});
+        let later = newer(|_| {});
         let p = policy(vec![open_rule()]);
         for change in [
             OutletChangeHeaders::Add(&h),
-            OutletChangeHeaders::Update {
-                replaced: &h,
-                replacing: &h,
-            },
+            update(&h, &later),
             OutletChangeHeaders::Remove(&h),
         ] {
             assert_eq!(p.route(&change, "admin"), OutletRoute::Vote);
@@ -571,14 +698,16 @@ mod tests {
             ..open_rule()
         }]);
         let before = header(|_| {});
-        let renamed = header(|t| t.name = "Find".to_owned());
-        let redescribed = header(|t| t.description = "Finds pages.".to_owned());
-        let update = |replacing| OutletChangeHeaders::Update {
-            replaced: &before,
-            replacing,
-        };
-        assert_eq!(p.route(&update(&renamed), "admin"), OutletRoute::Vote);
-        assert_eq!(p.route(&update(&redescribed), "admin"), OutletRoute::Commit);
+        let renamed = newer(|t| t.name = "Find".to_owned());
+        let redescribed = newer(|t| t.description = "Finds pages.".to_owned());
+        assert_eq!(
+            p.route(&update(&before, &renamed), "admin"),
+            OutletRoute::Vote
+        );
+        assert_eq!(
+            p.route(&update(&before, &redescribed), "admin"),
+            OutletRoute::Commit
+        );
         assert_eq!(
             p.route(&OutletChangeHeaders::Add(&renamed), "admin"),
             OutletRoute::Commit
@@ -636,7 +765,7 @@ mod tests {
             }),
         ];
         for (field, edit) in cases {
-            let after = header(edit);
+            let after = newer(edit);
             for other in [
                 OutletField::Kind,
                 OutletField::ReadsContext,
@@ -654,13 +783,7 @@ mod tests {
                     updated_fields: vec![other],
                     ..open_rule()
                 }]);
-                let route = p.route(
-                    &OutletChangeHeaders::Update {
-                        replaced: &before,
-                        replacing: &after,
-                    },
-                    "admin",
-                );
+                let route = p.route(&update(&before, &after), "admin");
                 let changed =
                     other == field || (field == OutletField::Kind && other == OutletField::Cost);
                 let want = if changed {
@@ -671,6 +794,212 @@ mod tests {
                 assert_eq!(route, want, "edit {field:?}, rule {other:?}");
             }
         }
+    }
+
+    /// One row per header condition: each list or mask condition lists two
+    /// elements of which the change meets exactly one, and each cost
+    /// condition has a free-outlet row. A rewrite of "any" into "all", or
+    /// of "shares a bit" into "holds every bit", flips its row.
+    #[test]
+    fn each_condition_holds_for_one_of_two_elements_and_cost_conditions_skip_a_free_outlet() {
+        let op = operator().identifier;
+        let other = incept(0x41, 1, 0x43).unwrap().identifier;
+        let base = header(|_| {});
+        let renamed = newer(|t| t.name = "Find".to_owned());
+        let registering = header(|t| t.declared_capabilities = vec!["outlet:register".to_owned()]);
+        let reading = header(|t| {
+            t.reads_context = ContextReadAreas::MESSAGES.union(ContextReadAreas::EVENT_LOG);
+        });
+        let free = header(|t| t.cost = None);
+        let rows: Vec<(
+            &str,
+            OutletRegistrationRule,
+            OutletChangeHeaders<'_>,
+            OutletRoute,
+        )> = vec![
+            (
+                "changes",
+                OutletRegistrationRule {
+                    changes: vec![OutletChange::Add, OutletChange::Remove],
+                    ..open_rule()
+                },
+                OutletChangeHeaders::Add(&base),
+                OutletRoute::Vote,
+            ),
+            (
+                "updated_fields",
+                OutletRegistrationRule {
+                    updated_fields: vec![OutletField::Description, OutletField::Name],
+                    ..open_rule()
+                },
+                update(&base, &renamed),
+                OutletRoute::Vote,
+            ),
+            (
+                "kinds",
+                OutletRegistrationRule {
+                    kinds: vec![OutletKind::Query, OutletKind::Action],
+                    ..open_rule()
+                },
+                OutletChangeHeaders::Add(&base),
+                OutletRoute::Vote,
+            ),
+            (
+                "reads_any",
+                OutletRegistrationRule {
+                    reads_any: ContextReadAreas::EVENT_LOG.union(ContextReadAreas::MEMBERSHIP),
+                    ..open_rule()
+                },
+                OutletChangeHeaders::Add(&reading),
+                OutletRoute::Vote,
+            ),
+            (
+                "capabilities_any",
+                OutletRegistrationRule {
+                    capabilities_any: vec![
+                        "messages:read".to_owned(),
+                        "outlet:register".to_owned(),
+                    ],
+                    ..open_rule()
+                },
+                OutletChangeHeaders::Add(&registering),
+                OutletRoute::Vote,
+            ),
+            (
+                "operator_not_in",
+                OutletRegistrationRule {
+                    operator_not_in: Some(vec![op, other]),
+                    ..open_rule()
+                },
+                OutletChangeHeaders::Add(&base),
+                OutletRoute::Commit,
+            ),
+            (
+                "price_above, free",
+                OutletRegistrationRule {
+                    price_above: Some(OutletPriceFloor {
+                        currency: usd(),
+                        amount: Amount(0),
+                    }),
+                    ..open_rule()
+                },
+                OutletChangeHeaders::Add(&free),
+                OutletRoute::Commit,
+            ),
+            (
+                "payee_differs, free",
+                OutletRegistrationRule {
+                    payee_differs: true,
+                    ..open_rule()
+                },
+                OutletChangeHeaders::Add(&free),
+                OutletRoute::Commit,
+            ),
+            (
+                "dynamic_price, free",
+                OutletRegistrationRule {
+                    dynamic_price: true,
+                    ..open_rule()
+                },
+                OutletChangeHeaders::Add(&free),
+                OutletRoute::Commit,
+            ),
+        ];
+        for (name, rule, change, want) in rows {
+            assert_eq!(policy(vec![rule]).route(&change, "admin"), want, "{name}");
+        }
+    }
+
+    /// `capabilities_any` holds under the ceiling's coverage relation, in
+    /// either direction (§5.4, ruling R1): a wildcard on either side covers a
+    /// named outlet of its class, and unrelated names or the other class
+    /// do not match.
+    #[test]
+    fn capabilities_any_matches_by_coverage_in_either_direction() {
+        let declaring = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+            header(move |t| t.declared_capabilities = names)
+        };
+        let listing = |names: &[&str]| OutletRegistrationRule {
+            capabilities_any: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..open_rule()
+        };
+        let rows: [(&[&str], &[&str], OutletRoute); 5] = [
+            (
+                &["outlet:call:treasury"],
+                &["outlet:call:*"],
+                OutletRoute::Vote,
+            ),
+            (
+                &["outlet:call:*"],
+                &["outlet:call:treasury"],
+                OutletRoute::Vote,
+            ),
+            (
+                &["outlet:call:treasury"],
+                &["outlet:call:treasury"],
+                OutletRoute::Vote,
+            ),
+            (&["member:invite"], &["messages:read"], OutletRoute::Commit),
+            (
+                &["outlet:query:*"],
+                &["outlet:call:treasury"],
+                OutletRoute::Commit,
+            ),
+        ];
+        for (listed, declared, want) in rows {
+            assert_eq!(
+                add(listing(listed), &declaring(declared)),
+                want,
+                "{listed:?} against {declared:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_capabilities_any_entry_that_is_not_canonical_is_refused() {
+        for name in ["outlet_call:*", "outlet:call:Treasury", "custom"] {
+            assert_eq!(
+                OutletRegistrationPolicy::try_new(vec![OutletRegistrationRule {
+                    capabilities_any: vec![name.to_owned()],
+                    ..open_rule()
+                }]),
+                Err(OutletPolicyError::CapabilityName {
+                    name: name.to_owned()
+                }),
+                "{name}"
+            );
+        }
+    }
+
+    /// An Update's replacing header is newer than the header it replaces and
+    /// names the same outlet (§5.4, ruling R2).
+    #[test]
+    fn an_update_refuses_a_header_that_is_not_newer_or_names_another_outlet() {
+        let current = header(|_| {});
+        let same_time = header(|t| t.name = "Find".to_owned());
+        let older = header(|t| t.registered_at -= 1);
+        let later = newer(|_| {});
+        for replacing in [&same_time, &older] {
+            assert_eq!(
+                OutletUpdate::new(&current, replacing).map(|_| ()),
+                Err(OutletUpdateError::NotNewer {
+                    replaced: current.registered_at(),
+                    replacing: replacing.registered_at(),
+                })
+            );
+        }
+        let renamed_outlet = newer(|t| t.outlet_id = "find".to_owned());
+        assert_eq!(
+            OutletUpdate::new(&current, &renamed_outlet).map(|_| ()),
+            Err(OutletUpdateError::OutletId {
+                replaced: "search".to_owned(),
+                replacing: "find".to_owned(),
+            })
+        );
+        let accepted = OutletUpdate::new(&current, &later).unwrap();
+        assert_eq!(accepted.replaced(), &current);
+        assert_eq!(accepted.replacing(), &later);
     }
 
     #[test]
@@ -799,15 +1128,11 @@ mod tests {
         let p = policy(vec![rule]);
         let narrow = header(|_| {});
         let wide = header(|t| t.reads_context = ContextReadAreas::ALL);
-        for (replaced, replacing) in [(&narrow, &wide), (&wide, &narrow)] {
+        let newer_narrow = newer(|_| {});
+        let newer_wide = newer(|t| t.reads_context = ContextReadAreas::ALL);
+        for (replaced, replacing) in [(&narrow, &newer_wide), (&wide, &newer_narrow)] {
             assert_eq!(
-                p.route(
-                    &OutletChangeHeaders::Update {
-                        replaced,
-                        replacing
-                    },
-                    "admin"
-                ),
+                p.route(&update(replaced, replacing), "admin"),
                 OutletRoute::Vote
             );
         }
@@ -824,16 +1149,13 @@ mod tests {
             t.kind = OutletKind::Query;
             t.cost = None;
         });
-        let declaring = header(|t| t.declared_capabilities.push("outlet:register".to_owned()));
+        let declaring = newer(|t| t.declared_capabilities.push("outlet:register".to_owned()));
         let both = header(|t| {
             t.kind = OutletKind::Query;
             t.cost = None;
             t.declared_capabilities.push("outlet:register".to_owned());
         });
-        let split = OutletChangeHeaders::Update {
-            replaced: &query,
-            replacing: &declaring,
-        };
+        let split = update(&query, &declaring);
         assert_eq!(p.route(&split, "admin"), OutletRoute::Commit);
         assert_eq!(
             p.route(&OutletChangeHeaders::Add(&both), "admin"),
@@ -909,23 +1231,12 @@ mod tests {
         rules
     }
 
-    /// 33 rules are refused by count before their size is read: their RFC
-    /// 8785 form also exceeds 4,096 bytes, so a missing count check would
-    /// surface as [`OutletPolicyError::TooLarge`].
-    #[test]
-    fn thirty_three_rules_are_refused_by_count() {
-        assert_eq!(
-            OutletRegistrationPolicy::try_new(rules(33)),
-            Err(OutletPolicyError::TooManyRules { actual: 33 })
-        );
-    }
-
     /// The RFC 8785 form of a policy holding [`open_rule`] with one
-    /// `capabilities_any` entry of `len` bytes of `a`, written out from
-    /// §5.13.3's rule object.
+    /// `capabilities_any` entry, `custom:` and `len` bytes of `a`, written out
+    /// from §5.13.3's rule object.
     fn sized_form(len: usize) -> String {
         format!(
-            "{{\"rules\":[{{\"capabilities_any\":[\"{}\"],\"changes\":[],\"dynamic_price\":false,\
+            "{{\"rules\":[{{\"capabilities_any\":[\"custom:{}\"],\"changes\":[],\"dynamic_price\":false,\
              \"kinds\":[],\"operator_not_in\":null,\"payee_differs\":false,\"price_above\":null,\
              \"reads_any\":0,\"requires\":\"Vote\",\"updated_fields\":[]}}]}}",
             "a".repeat(len)
@@ -934,7 +1245,7 @@ mod tests {
 
     fn sized_policy(len: usize) -> Result<OutletRegistrationPolicy, OutletPolicyError> {
         OutletRegistrationPolicy::try_new(vec![OutletRegistrationRule {
-            capabilities_any: vec!["a".repeat(len)],
+            capabilities_any: vec![format!("custom:{}", "a".repeat(len))],
             ..open_rule()
         }])
     }
@@ -1006,22 +1317,58 @@ mod tests {
         assert!(serde_json::from_str::<OutletRegistrationPolicy>(&other).is_err());
     }
 
+    /// The JSON of a policy holding `rules` as given, with no check run.
+    fn unchecked_json(rules: &[OutletRegistrationRule]) -> String {
+        serde_json::to_string(&serde_json::json!({ "rules": rules })).unwrap()
+    }
+
+    /// The error decoding `json` as a policy returns, as text.
+    fn decode_error(json: &str) -> String {
+        serde_json::from_str::<OutletRegistrationPolicy>(json)
+            .unwrap_err()
+            .to_string()
+    }
+
     #[test]
     fn the_decoder_runs_every_bound() {
-        let json = serde_json::to_string(&serde_json::json!({
-            "rules": rules(33)
-        }))
-        .unwrap();
-        let err = serde_json::from_str::<OutletRegistrationPolicy>(&json).unwrap_err();
+        let base = sized_form(0).len();
         assert!(
-            err.to_string()
-                .contains(&OutletPolicyError::TooManyRules { actual: 33 }.to_string()),
-            "{err}"
+            decode_error(&sized_form(4097 - base))
+                .contains(&OutletPolicyError::TooLarge { actual: 4097 }.to_string())
+        );
+        let alias = OutletRegistrationRule {
+            capabilities_any: vec!["outlet_call:*".to_owned()],
+            ..open_rule()
+        };
+        assert!(
+            decode_error(&unchecked_json(&[alias])).contains(
+                &OutletPolicyError::CapabilityName {
+                    name: "outlet_call:*".to_owned()
+                }
+                .to_string()
+            )
+        );
+        let mut out_of_order = rules(2);
+        out_of_order.reverse();
+        assert!(
+            decode_error(&unchecked_json(&out_of_order))
+                .contains(&OutletPolicyError::ListOrder { list: "rules" }.to_string())
         );
     }
 
     #[test]
-    fn a_list_out_of_order_is_refused() {
+    fn the_decoder_refuses_an_unknown_field() {
+        let json = sized_form(1).replacen("\"changes\"", "\"extra\":0,\"changes\"", 1);
+        assert!(serde_json::from_str::<OutletRegistrationPolicy>(&json).is_err());
+        assert!(serde_json::from_str::<OutletRegistrationPolicy>(&sized_form(1)).is_ok());
+        let floor = r#"{"amount":"1","currency":"USD","extra":0}"#;
+        assert!(serde_json::from_str::<OutletPriceFloor>(floor).is_err());
+        let wire = r#"{"rules":[],"extra":0}"#;
+        assert!(serde_json::from_str::<OutletRegistrationPolicy>(wire).is_err());
+    }
+
+    #[test]
+    fn a_list_out_of_order_is_refused_by_the_decoder_and_sorted_by_try_new() {
         let cases: [(OutletRegistrationRule, &str); 6] = [
             (
                 OutletRegistrationRule {
@@ -1069,9 +1416,17 @@ mod tests {
             (role_rule(&["operator", "admin"]), "requires"),
         ];
         for (rule, list) in cases {
+            assert!(
+                decode_error(&unchecked_json(std::slice::from_ref(&rule)))
+                    .contains(&OutletPolicyError::ListOrder { list }.to_string()),
+                "{list}"
+            );
+            let sorted = OutletRegistrationPolicy::try_new(vec![rule]).unwrap();
+            let json = crate::jcs::to_string(&sorted).unwrap();
             assert_eq!(
-                OutletRegistrationPolicy::try_new(vec![rule]),
-                Err(OutletPolicyError::ListOrder { list })
+                serde_json::from_str::<OutletRegistrationPolicy>(&json).unwrap(),
+                sorted,
+                "{list}"
             );
         }
     }
@@ -1092,12 +1447,13 @@ mod tests {
     }
 
     #[test]
-    fn rules_out_of_order_are_refused() {
-        let mut rules = rules(2);
-        rules.reverse();
+    fn try_new_sorts_rules_into_the_order_the_decoder_requires() {
+        let sorted = rules(2);
+        let mut reversed = sorted.clone();
+        reversed.reverse();
         assert_eq!(
-            OutletRegistrationPolicy::try_new(rules),
-            Err(OutletPolicyError::ListOrder { list: "rules" })
+            OutletRegistrationPolicy::try_new(reversed).unwrap().rules(),
+            sorted.as_slice()
         );
     }
 }

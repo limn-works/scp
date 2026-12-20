@@ -1022,12 +1022,13 @@ pub fn registration_from_json_input(input: &Value) -> Result<OutletRegistrationT
         .and_then(Value::as_str)
         .ok_or_else(|| "missing outlet_id".to_owned())?
         .to_owned();
-    let kind = match obj.get("kind").and_then(Value::as_str) {
-        Some("query") => OutletKind::Query,
-        // Absent kind defaults to Action (fail-safe per §5.4.2).
-        Some("action") | None => OutletKind::Action,
-        Some(other) => return Err(format!("unknown outlet kind {other:?}")),
-    };
+    // `kind` is required and takes the one string form §5.4.1 states.
+    let kind: OutletKind = obj
+        .get("kind")
+        .ok_or_else(|| "missing kind".to_owned())
+        .and_then(|kind| {
+            serde_json::from_value(kind.clone()).map_err(|e| format!("kind {kind}: {e}"))
+        })?;
     let reads_context = obj
         .get("reads_context")
         .and_then(Value::as_u64)

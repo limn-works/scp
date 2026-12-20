@@ -140,23 +140,19 @@ pub enum Capability {
 /// (step 2: opaque suffix with `outlet_id` validation). Identical bounds
 /// must apply across every bridge per the parser-differential guard.
 fn parse_outlet_suffix(suffix: &str) -> Option<String> {
-    // Step 2a: length bound. Empty and >128 byte suffixes fail. The
-    // length check uses bytes (UTF-8 is irrelevant — the alphabet is
-    // ASCII) and `len()` matches the regex `{1,128}` quantifier.
-    if suffix.is_empty() || suffix.len() > 128 {
-        return None;
-    }
-    // Step 2b: character class. Every byte must be in `[a-z0-9_-]`.
-    // Uppercase, colons, dots, slashes, plus signs, and any non-ASCII
-    // bytes all reject. Walking bytes (rather than chars) is correct
-    // because every accepted character is exactly one byte in UTF-8.
-    if !suffix
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-    {
-        return None;
-    }
-    Some(suffix.to_owned())
+    is_outlet_id(suffix).then(|| suffix.to_owned())
+}
+
+/// Whether `outlet_id` matches `^[a-z0-9_-]{1,128}$`, the one `outlet_id`
+/// grammar (§5.4.1, §5.4.2.1 step 2): a capability's suffix and a
+/// registration's `outlet_id` both read it.
+pub(crate) fn is_outlet_id(outlet_id: &str) -> bool {
+    // Length in bytes: every accepted character is one byte in UTF-8, so
+    // `len()` matches the regex's `{1,128}` quantifier.
+    (1..=MAX_OUTLET_ID_LENGTH).contains(&outlet_id.len())
+        && outlet_id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 impl Capability {
@@ -459,6 +455,20 @@ impl Capability {
                 }
             }
         }
+    }
+
+    /// Whether this capability covers `other` under the relation the
+    /// capability ceiling grants by (§5.3.1): the two are equal, or this is
+    /// the `{resource}:*` wildcard of `other`'s resource, so `outlet:call:*`
+    /// covers `outlet:call:treasury` and `payments:*` covers
+    /// `payments:refund`. The relation compares UCAN resource and action
+    /// (§7.3.4), the form [`CapabilityUri::is_within_ceiling`](crate::crypto::ucan::capability::CapabilityUri::is_within_ceiling)
+    /// reads.
+    #[must_use]
+    pub fn covers(&self, other: &Self) -> bool {
+        let (resource, action) = self.ucan_resource_action();
+        let (other_resource, other_action) = other.ucan_resource_action();
+        resource == other_resource && (action == other_action || action == "*")
     }
 
     /// Returns the UCAN capability name string in `{resource}:{action}` format.
@@ -839,7 +849,7 @@ pub const MAX_CEILING_ENTRY_LENGTH: usize = 256;
 /// Maximum byte length of an `outlet_id` in a parameterized
 /// `outlet:query:{outlet_id}` / `outlet:call:{outlet_id}` built-in entry (spec
 /// §5.4.1 `OutletRegistrationTerms.outlet_id`, `max 128 chars`).
-const MAX_OUTLET_ID_LENGTH: usize = 128;
+pub(crate) const MAX_OUTLET_ID_LENGTH: usize = 128;
 
 /// The exhaustive set of non-parameterized built-in capability category strings
 /// (spec §5.3.1 table). These are matched exactly and case-sensitively. The

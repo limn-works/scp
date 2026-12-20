@@ -1826,9 +1826,7 @@ fn conf_043_outlet_registration_v3_shape() {
 /// re-encoding and digest.
 #[test]
 fn conf_044_outlet_registration_v3_sign_verify() {
-    use scp_core::context::outlets::{
-        OutletRegistration, OutletRegistrationHeader, outlet_registration_v3_preimage,
-    };
+    use scp_core::context::outlets::{OutletRegistrationHeader, UnsignedOutletRegistration};
     use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
     use scp_testing::conformance::outlet_registration as orv;
 
@@ -1838,8 +1836,10 @@ fn conf_044_outlet_registration_v3_sign_verify() {
         let terms = orv::registration_from_json_input(&vector.input)
             .unwrap_or_else(|e| panic!("vector '{}' input malformed: {e}", vector.name));
         let head = hex32(&vector.key_state_head);
+        let unsigned = UnsignedOutletRegistration::new(terms, head)
+            .unwrap_or_else(|e| panic!("vector '{}' terms must be valid: {e:?}", vector.name));
 
-        let preimage = outlet_registration_v3_preimage(&terms, &head);
+        let preimage = unsigned.preimage();
         assert_eq!(
             hex::encode(&preimage),
             vector.expected_preimage,
@@ -1857,7 +1857,9 @@ fn conf_044_outlet_registration_v3_sign_verify() {
         verify_prehash_strict(&public_key, &digest, &fixture_signature)
             .unwrap_or_else(|e| panic!("vector '{}' signature: {e:?}", vector.name));
 
-        let registration = OutletRegistration::sign(terms, head, &orv::reference_signing_key())
+        assert_eq!(unsigned.digest(), digest);
+        let registration = unsigned
+            .sign(&orv::reference_signing_key())
             .unwrap_or_else(|e| panic!("vector '{}' must sign: {e:?}", vector.name));
         assert_eq!(
             hex::encode(registration.signature()),
@@ -1887,7 +1889,7 @@ fn conf_044_outlet_registration_v3_sign_verify() {
 /// Layer: Context | Tier: Full | Spec: §5.4.1, §25.24.2 | Story: SCP-OUT-040
 #[test]
 fn conf_045_outlet_registration_v1_v2_rejected() {
-    use scp_core::context::outlets::outlet_registration_v3_digest;
+    use scp_core::context::outlets::UnsignedOutletRegistration;
     use scp_crypto::p256::{sign_prehash_rfc6979, verify_prehash_strict};
     use scp_testing::conformance::outlet_registration as orv;
 
@@ -1910,7 +1912,9 @@ fn conf_045_outlet_registration_v1_v2_rejected() {
         assert_ne!(entry.v2_canonical_hash, entry.v3_canonical_hash);
 
         let terms = orv::registration_from_json_input(&vector.input).expect("input");
-        let v3 = outlet_registration_v3_digest(&terms, &hex32(&vector.key_state_head));
+        let v3 = UnsignedOutletRegistration::new(terms, hex32(&vector.key_state_head))
+            .expect("valid terms")
+            .digest();
         assert_eq!(
             hex::encode(v3),
             entry.v3_canonical_hash,

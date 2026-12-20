@@ -62,8 +62,8 @@
 //!
 //! [`OutletKind`] is the canonical `scp_core::context::outlets::OutletKind`
 //! (the enum defined by SCP-OUT-011), re-exported here so this module, the
-//! `scp-mcp` server, and the FFI bridges share one type and one (lowercase,
-//! `"query"` / `"action"`) wire spelling. This translator only *projects* an
+//! `scp-mcp` server, and the FFI bridges share one type and one wire
+//! spelling, the variant name `"Query"` / `"Action"` (§5.4.1). This translator only *projects* an
 //! already-classified kind across the MCP boundary; the authoritative kind
 //! lives in the outlet registry (`ContextOutletInfo.kind`) and is enforced at
 //! runtime by the `ReadOnlyInvocation` authorization gate (SCP-OUT-013, with
@@ -150,9 +150,9 @@ const ERROR_META_FIELDS: [(&str, &str); 6] = [
 /// vs `Action` (may mutate context state; the fail-safe default). Re-exported
 /// from the canonical [`scp_core::context::outlets::OutletKind`] so the
 /// translator, `scp-mcp` server, and the FFI bridges all share one type and one
-/// wire spelling. Its serde form is lowercase (`"query"` / `"action"`); the
-/// SCP-side `kind` field and the `x-scp-kind` JSON Schema extension both use
-/// that canonical spelling.
+/// wire spelling. Its serde form is the variant name (`"Query"` / `"Action"`,
+/// §5.4.1); the SCP-side `kind` field and the `x-scp-kind` JSON Schema
+/// extension both use that spelling.
 ///
 /// The enum itself is defined by SCP-OUT-011. The authoritative kind of an
 /// outlet lives in the outlet registry (`ContextOutletInfo.kind`) and is
@@ -173,26 +173,25 @@ const fn kind_mcp_prefix(kind: OutletKind) -> &'static str {
     }
 }
 
-/// The canonical lowercase serde tag for a kind, used as the SCP-side `kind`
+/// The serde tag for a kind, its variant name, used as the SCP-side `kind`
 /// field value and the `x-scp-kind` JSON Schema extension value. Matches the
-/// `#[serde(rename_all = "lowercase")]` on
-/// [`scp_core::context::outlets::OutletKind`]
-/// (a round-trip test pins this alignment).
+/// serde form of [`scp_core::context::outlets::OutletKind`] (§5.4.1; a
+/// round-trip test pins this alignment).
 #[must_use]
 const fn kind_scp_tag(kind: OutletKind) -> &'static str {
     match kind {
-        OutletKind::Query => "query",
-        OutletKind::Action => "action",
+        OutletKind::Query => "Query",
+        OutletKind::Action => "Action",
     }
 }
 
-/// Parse the canonical lowercase serde tag back into an [`OutletKind`]. Returns
+/// Parse the serde tag, the variant name, back into an [`OutletKind`]. Returns
 /// `None` for any other input; the caller applies the Action fail-safe default.
 #[must_use]
 fn kind_from_scp_tag(tag: &str) -> Option<OutletKind> {
     match tag {
-        "query" => Some(OutletKind::Query),
-        "action" => Some(OutletKind::Action),
+        "Query" => Some(OutletKind::Query),
+        "Action" => Some(OutletKind::Action),
         _ => None,
     }
 }
@@ -1126,7 +1125,7 @@ mod tests {
         assert_eq!(scp["next_cursor"], "page2");
         let o0 = &scp["outlets"][0];
         assert_eq!(o0["outlet_id"], "send_payment");
-        assert_eq!(o0["kind"], "action");
+        assert_eq!(o0["kind"], "Action");
         assert_eq!(o0["description"], "Send a payment");
         assert!(o0["schema"]["input"].is_object());
     }
@@ -1137,7 +1136,7 @@ mod tests {
             "outlets": [
                 {
                     "outlet_id": "send_payment",
-                    "kind": "action",
+                    "kind": "Action",
                     "description": "Send a payment",
                     "schema": { "input": { "type": "object" } }
                 }
@@ -1151,7 +1150,7 @@ mod tests {
         assert_eq!(t0["name"], "call.send_payment");
         assert_eq!(t0["description"], "Send a payment");
         assert_eq!(t0["inputSchema"]["type"], "object");
-        assert_eq!(t0["inputSchema"][X_SCP_KIND_EXT], "action");
+        assert_eq!(t0["inputSchema"][X_SCP_KIND_EXT], "Action");
     }
 
     // --- tools/call ↔ outlet invoke --------------------------------------
@@ -1167,7 +1166,7 @@ mod tests {
         let scp = mcp_to_scp(mcp);
         assert_eq!(scp["method"], "outlet invoke");
         assert_eq!(scp["params"]["outlet_id"], "lookup_users");
-        assert_eq!(scp["params"]["kind"], "query");
+        assert_eq!(scp["params"]["kind"], "Query");
         assert_eq!(scp["params"]["arguments"]["q"], "alice");
     }
 
@@ -1176,7 +1175,7 @@ mod tests {
         let scp = json!({
             "jsonrpc": "2.0",
             "method": "outlet invoke",
-            "params": { "outlet_id": "lookup_users", "kind": "query", "arguments": { "q": "alice" } },
+            "params": { "outlet_id": "lookup_users", "kind": "Query", "arguments": { "q": "alice" } },
             "id": 42
         });
         let mcp = scp_to_mcp(scp);
@@ -1295,12 +1294,12 @@ mod tests {
             "description": "Find users",
             "inputSchema": {
                 "type": "object",
-                "x-scp-kind": "query"
+                "x-scp-kind": "Query"
             }
         });
         let scp = mcp_to_scp(mcp);
         assert_eq!(scp["outlet_id"], "lookup_users");
-        assert_eq!(scp["kind"], "query");
+        assert_eq!(scp["kind"], "Query");
         assert_eq!(scp["description"], "Find users");
         assert!(scp["schema"]["input"].is_object());
         // The x-scp-kind extension is stripped from the lifted schema.
@@ -1314,7 +1313,7 @@ mod tests {
             "inputSchema": { "type": "object" }
         });
         let scp = mcp_to_scp(mcp);
-        assert_eq!(scp["kind"], "action");
+        assert_eq!(scp["kind"], "Action");
         assert_eq!(scp["outlet_id"], "lookup_users");
     }
 
@@ -1322,7 +1321,7 @@ mod tests {
     fn outlet_definition_round_trips_kind_via_schema_extension() {
         let scp = json!({
             "outlet_id": "lookup_users",
-            "kind": "query",
+            "kind": "Query",
             "description": "Find users",
             "schema": {
                 "input": { "type": "object" },
@@ -1331,7 +1330,7 @@ mod tests {
         });
         let mcp = scp_to_mcp(scp);
         assert_eq!(mcp["name"], "query.lookup_users");
-        assert_eq!(mcp["inputSchema"][X_SCP_KIND_EXT], "query");
+        assert_eq!(mcp["inputSchema"][X_SCP_KIND_EXT], "Query");
         assert_eq!(mcp["outputSchema"]["type"], "array");
     }
 
@@ -1379,13 +1378,13 @@ mod tests {
             json!({
                 "jsonrpc": "2.0",
                 "method": "outlet invoke",
-                "params": { "outlet_id": "send_payment", "kind": "action", "arguments": { "amount": 10 } },
+                "params": { "outlet_id": "send_payment", "kind": "Action", "arguments": { "amount": 10 } },
                 "id": 2
             }),
             json!({
                 "jsonrpc": "2.0",
                 "method": "outlet invoke",
-                "params": { "outlet_id": "lookup_users", "kind": "query", "arguments": { "q": "alice" } },
+                "params": { "outlet_id": "lookup_users", "kind": "Query", "arguments": { "q": "alice" } },
                 "id": 3
             }),
             json!({
@@ -1394,8 +1393,8 @@ mod tests {
             }),
             json!({
                 "outlets": [
-                    { "outlet_id": "send_payment", "kind": "action", "description": "pay", "schema": { "input": { "type": "object" } } },
-                    { "outlet_id": "lookup_users", "kind": "query", "description": "find", "schema": { "input": { "type": "object" }, "output": { "type": "array" } } }
+                    { "outlet_id": "send_payment", "kind": "Action", "description": "pay", "schema": { "input": { "type": "object" } } },
+                    { "outlet_id": "lookup_users", "kind": "Query", "description": "find", "schema": { "input": { "type": "object" }, "output": { "type": "array" } } }
                 ]
             }),
         ]
@@ -1509,15 +1508,16 @@ mod tests {
         assert!(!MCP_CALL_PREFIX.contains('/'));
     }
 
-    // --- kind_from_scp_tag (canonical lowercase) -------------------------
+    // --- kind_from_scp_tag (the variant name) ----------------------------
 
     #[test]
-    fn kind_from_scp_tag_accepts_canonical_lowercase() {
-        assert_eq!(kind_from_scp_tag("query"), Some(OutletKind::Query));
-        assert_eq!(kind_from_scp_tag("action"), Some(OutletKind::Action));
-        // Capitalized / unknown spellings are rejected (caller applies the
-        // Action fail-safe default).
-        assert_eq!(kind_from_scp_tag("Query"), None);
+    fn kind_from_scp_tag_accepts_the_variant_name_only() {
+        assert_eq!(kind_from_scp_tag("Query"), Some(OutletKind::Query));
+        assert_eq!(kind_from_scp_tag("Action"), Some(OutletKind::Action));
+        // Every other spelling is rejected (the caller applies the Action
+        // fail-safe default).
+        assert_eq!(kind_from_scp_tag("query"), None);
+        assert_eq!(kind_from_scp_tag("action"), None);
         assert_eq!(kind_from_scp_tag(""), None);
     }
 

@@ -71,9 +71,8 @@ pub use cross_context_saga::{
     XCTX_RECEIPT_DOMAIN, XCTX_STREAM_RECEIPT_DOMAIN,
 };
 pub use hash::{
-    OUTLET_REGISTRATION_V3_DOMAIN, capabilities_hash, catalog_hash, cost_hash, description_hash,
-    json_value_messagepack, outlet_registration_v3_digest, outlet_registration_v3_preimage,
-    schema_hash, test_vectors_hash,
+    OUTLET_REGISTRATION_V3_DOMAIN, catalog_hash, cost_hash, description_hash,
+    json_value_messagepack, schema_hash, test_vectors_hash,
 };
 pub use header::{OutletHeaderError, OutletHeaderField, OutletRegistrationHeader};
 pub use lifecycle::{
@@ -86,11 +85,13 @@ pub use message_catalog::{
 };
 pub use policy::{
     OutletApproval, OutletChange, OutletChangeHeaders, OutletField, OutletPolicyError,
-    OutletPriceFloor, OutletRegistrationPolicy, OutletRegistrationRule, OutletRoute,
+    OutletPriceFloor, OutletRegistrationPolicy, OutletRegistrationRule, OutletRoute, OutletUpdate,
+    OutletUpdateError,
 };
 pub use registration::{
-    ContextReadAreas, OutletRegistration, OutletRegistrationTerms, OutletSignatureError,
-    OutletSigningError, RegistrationError, verify_outlet_registration_signature,
+    ContextReadAreas, OutletRegistration, OutletRegistrationTerms, OutletSchemaPart,
+    OutletSignatureError, RegistrationError, UnsignedOutletRegistration, capability_lists_overlap,
+    verify_outlet_registration_signature,
 };
 pub use registry::{
     OutletCost, OutletRegistry, OutletSchema, OutletTestVector, OutletVerificationResult,
@@ -124,13 +125,27 @@ pub const MAX_OUTLET_COST_BYTES: usize = 512;
 /// (`09-security-model.md` §9.18.A).
 pub const MAX_OUTLET_CAPABILITIES_BYTES: usize = 2_048;
 
-/// Most rules an `OutletRegistrationPolicy` holds (`09-security-model.md`
-/// §9.18.A).
-pub const MAX_OUTLET_POLICY_RULES: usize = 32;
-
 /// Longest RFC 8785 form of an `OutletRegistrationPolicy`
 /// (`09-security-model.md` §9.18.A).
 pub const MAX_OUTLET_POLICY_BYTES: usize = 4_096;
+
+// ---------------------------------------------------------------------------
+// §5.4.1 registration bounds
+// ---------------------------------------------------------------------------
+
+/// Longest `name`, in UTF-8 bytes (§5.4.1).
+pub const MAX_OUTLET_NAME_BYTES: usize = 256;
+
+/// Longest `description`, and longest test-vector `description`, in UTF-8
+/// bytes (§5.4.1).
+pub const MAX_OUTLET_DESCRIPTION_BYTES: usize = 4_096;
+
+/// Longest serialized form of `schema`'s input schema and of its output
+/// schema (§5.4.1, "Max 64 KiB serialized"): the bytes of its JSON text.
+pub const MAX_OUTLET_SCHEMA_BYTES: usize = 64 * 1_024;
+
+/// Most entries `test_vectors` holds (§5.4.1).
+pub const MAX_OUTLET_TEST_VECTORS: usize = 100;
 
 // ---------------------------------------------------------------------------
 // OutletKind
@@ -155,10 +170,10 @@ pub const MAX_OUTLET_POLICY_BYTES: usize = 4_096;
 /// deserialization that omits the `kind` field produces `Action` for the
 /// same reason.
 ///
-/// **Wire form.** Serializes as the lowercase string `"query"` or `"action"`
-/// (§5.4.2 wire vocabulary). The struct field on
-/// [`OutletRegistrationTerms`] is named `kind`, so the on-wire
-/// representation is `"kind": "query"` or `"kind": "action"`.
+/// **JSON form.** Serializes as its variant name, `"Query"` or `"Action"`,
+/// the one JSON form §5.4.1 gives `OutletKind` ("The JSON form of
+/// `OutletKind`"): a registration's `kind`, a policy rule's `kinds` and a
+/// UCAN's `origin_kind` all write it.
 ///
 /// **Canonical preimage.** The §5.4.1 `SCP-OUTLET-REGISTRATION-V3:` preimage
 /// includes a fixed-width `kind_byte` after `outlet_id`: `0x00` for Query,
@@ -166,7 +181,6 @@ pub const MAX_OUTLET_POLICY_BYTES: usize = 4_096;
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, Default,
 )]
-#[serde(rename_all = "lowercase")]
 pub enum OutletKind {
     /// Read-only, idempotent, cacheable. `ReadOnlyInvocation` guard applies
     /// (§5.4.2). UCAN stem: `outlet_query:{id}`.

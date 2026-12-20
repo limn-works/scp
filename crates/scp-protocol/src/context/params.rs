@@ -630,9 +630,8 @@ pub struct ContextParams {
     pub roles: Vec<RoleDefinition>,
 
     /// Initial outlet registrations available within this context.
-    // Stub — see RCTX-003: the genesis parameters hold terms where spec 05
-    // §5.12.3.5 makes `outlets` a list of signed registration headers;
-    // members verify a signed body once RCTX-003 replaces this path.
+    // Stub — see RCTX-003: RCTX-003 replaces these terms with the headers
+    // spec 05 §5.12.3.5 lists; SCP-342 verifies each body.
     pub outlets: Vec<OutletRegistrationTerms>,
 
     /// Optional time-to-live. When set, the context automatically expires

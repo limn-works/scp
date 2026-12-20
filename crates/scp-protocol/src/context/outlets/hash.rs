@@ -57,7 +57,7 @@ const COST_ABSENT_SENTINEL: u8 = 0x00;
 /// prefix (see `push_length_prefixed`); no such preimage matches a
 /// signature, and the bounds of §5.4.1 keep every field far shorter.
 #[must_use]
-pub fn outlet_registration_v3_preimage(
+pub(crate) fn outlet_registration_v3_preimage(
     terms: &OutletRegistrationTerms,
     key_state_head: &[u8; 32],
 ) -> Vec<u8> {
@@ -81,7 +81,7 @@ pub fn outlet_registration_v3_preimage(
 
 /// SHA-256 of [`outlet_registration_v3_preimage`], the V3 digest.
 #[must_use]
-pub fn outlet_registration_v3_digest(
+pub(crate) fn outlet_registration_v3_digest(
     terms: &OutletRegistrationTerms,
     key_state_head: &[u8; 32],
 ) -> [u8; 32] {
@@ -148,7 +148,7 @@ pub fn description_hash(description: &str) -> [u8; 32] {
 /// `capabilities_hash = SHA-256(MessagePack(declared_capabilities))`
 /// (§5.4.1); an empty list hashes `0x90`.
 #[must_use]
-pub fn capabilities_hash(capabilities: &[String]) -> [u8; 32] {
+pub(crate) fn capabilities_hash(capabilities: &[String]) -> [u8; 32] {
     Sha256::digest(capabilities_messagepack(capabilities)).into()
 }
 
@@ -225,7 +225,8 @@ pub(crate) fn cost_messagepack(cost: &OutletCost) -> Vec<u8> {
     let mut buf = Vec::new();
     write_array_len(&mut buf, 4);
     write_uint(&mut buf, cost.amount.0);
-    write_currency(&mut buf, *cost.currency.as_bytes());
+    // `currency` is `bin 8` of length 4 (§19.15.1).
+    write_bin(&mut buf, cost.currency.as_bytes());
     write_str(&mut buf, &cost.payee.0);
     match &cost.cost_formula {
         Some(formula) => write_str(&mut buf, formula),
@@ -250,14 +251,17 @@ pub fn catalog_hash(catalog: &[MessageTemplate]) -> [u8; 32] {
 /// −2^63 to 2^64 − 1 is the shortest `MessagePack` integer, `-0` included as
 /// `0`, and every other number is float 64, never float 32.
 ///
-/// The number is read as `as_u64`, then `as_i64`, then `as_f64`, so the
-/// result for a given `Value` does not depend on `serde_json`'s
-/// `arbitrary_precision` feature: with it off `Number` holds the parsed
-/// `u64`, `i64` or `f64`, and with it on these three read the stored text to
-/// the same values. A `Value` parsed from JSON text reaches §5.4.1's "IEEE 754
-/// double nearest" only under `serde_json`'s `float_roundtrip` feature, which
-/// the workspace enables (root `Cargo.toml`); without it `serde_json` parses
-/// some fraction literals one unit in the last place away.
+/// The number is read as `as_u64`, then `as_i64`, then `as_f64`. With
+/// `serde_json`'s `arbitrary_precision` feature off, as the workspace builds
+/// it, `Number` holds the parsed `u64`, `i64` or `f64` and one of the three
+/// reads it. With the feature on, `Number` holds the literal's text and the
+/// three parse it to the same values, except a literal whose magnitude
+/// exceeds every finite double: `as_f64` then reads nothing, and the IEEE 754
+/// double nearest to that literal is infinity with the literal's sign, which
+/// is what is written. A `Value` parsed from JSON text reaches §5.4.1's "IEEE
+/// 754 double nearest" only under `serde_json`'s `float_roundtrip` feature,
+/// which the workspace enables (root `Cargo.toml`); without it `serde_json`
+/// parses some fraction literals one unit in the last place away.
 #[must_use]
 pub fn json_value_messagepack(value: &serde_json::Value) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -291,18 +295,43 @@ fn write_json_value(buf: &mut Vec<u8>, value: &serde_json::Value) {
 }
 
 /// Appends a JSON number: an integer in range as the shortest integer, any
-/// other value as float 64.
-///
-/// The third reading always holds when `serde_json` runs without
-/// `arbitrary_precision`, as the workspace builds it: `Number` then holds a
-/// `u64`, an `i64` or an `f64`, and `as_f64` reads each.
+/// other value as float 64; see [`json_value_messagepack`].
 fn write_json_number(buf: &mut Vec<u8>, number: &serde_json::Number) {
-    if let Some(unsigned) = number.as_u64() {
+    write_number_readings(
+        buf,
+        NumberReadings {
+            unsigned: number.as_u64(),
+            signed: number.as_i64(),
+            double: number.as_f64(),
+            negative: number.to_string().starts_with('-'),
+        },
+    );
+}
+
+/// The readings of one JSON number that [`write_number_readings`] chooses
+/// among, and the sign of its literal.
+#[derive(Clone, Copy)]
+struct NumberReadings {
+    unsigned: Option<u64>,
+    signed: Option<i64>,
+    double: Option<f64>,
+    negative: bool,
+}
+
+/// Appends the first reading that holds: the unsigned integer, the signed
+/// integer, the double, and otherwise float 64 infinity with the literal's
+/// sign. Every number has a written form, so no number writes nothing.
+fn write_number_readings(buf: &mut Vec<u8>, readings: NumberReadings) {
+    if let Some(unsigned) = readings.unsigned {
         write_uint(buf, unsigned);
-    } else if let Some(signed) = number.as_i64() {
+    } else if let Some(signed) = readings.signed {
         write_int(buf, signed);
-    } else if let Some(double) = number.as_f64() {
+    } else if let Some(double) = readings.double {
         write_double(buf, double);
+    } else if readings.negative {
+        write_f64(buf, f64::NEG_INFINITY);
+    } else {
+        write_f64(buf, f64::INFINITY);
     }
 }
 
@@ -311,7 +340,6 @@ fn write_json_number(buf: &mut Vec<u8>, number: &serde_json::Number) {
 fn write_double(buf: &mut Vec<u8>, double: f64) {
     match (whole_magnitude(double), double.is_sign_negative()) {
         (Some(magnitude), false) => return write_uint(buf, magnitude),
-        (Some(0), true) => return write_uint(buf, 0),
         (Some(magnitude), true) if magnitude == 1 << 63 => return write_int(buf, i64::MIN),
         (Some(magnitude), true) => {
             if let Ok(signed) = i64::try_from(magnitude) {
@@ -414,11 +442,6 @@ pub(crate) fn write_str(buf: &mut Vec<u8>, text: &str) {
 /// Appends a binary in its shortest form: bin 8, bin 16 or bin 32.
 pub(crate) fn write_bin(buf: &mut Vec<u8>, bytes: &[u8]) {
     append(buf, |out| encode::write_bin(out, bytes));
-}
-
-/// Appends a 4-byte currency code as `bin 8` of length 4 (§19.15.1).
-fn write_currency(buf: &mut Vec<u8>, bytes: [u8; 4]) {
-    write_bin(buf, &bytes);
 }
 
 /// Appends an unsigned integer in its shortest form: positive fixint, uint 8,
@@ -573,6 +596,40 @@ mod tests {
         assert_eq!(out, [0xcb, 0x7f, 0xf0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(number("-1.5"), [0xcb, 0xbf, 0xf8, 0, 0, 0, 0, 0, 0]);
         assert_eq!(number("5e-324"), [0xcb, 0, 0, 0, 0, 0, 0, 0, 0x01]);
+    }
+
+    /// A number no reading holds, an out-of-range literal under
+    /// `arbitrary_precision`, writes float 64 infinity with the literal's
+    /// sign, never nothing; each reading that holds is written first.
+    #[test]
+    fn a_number_no_reading_holds_writes_infinity_with_its_sign() {
+        let written = |unsigned, signed, double, negative| {
+            let mut out = Vec::new();
+            write_number_readings(
+                &mut out,
+                NumberReadings {
+                    unsigned,
+                    signed,
+                    double,
+                    negative,
+                },
+            );
+            out
+        };
+        assert_eq!(
+            written(None, None, None, false),
+            [0xcb, 0x7f, 0xf0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            written(None, None, None, true),
+            [0xcb, 0xff, 0xf0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(written(Some(1), Some(2), Some(3.5), true), [0x01]);
+        assert_eq!(written(None, Some(-2), Some(3.5), true), [0xfe]);
+        assert_eq!(
+            written(None, None, Some(1.5), true),
+            [0xcb, 0x3f, 0xf8, 0, 0, 0, 0, 0, 0]
+        );
     }
 
     #[test]

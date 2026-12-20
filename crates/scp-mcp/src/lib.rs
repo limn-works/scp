@@ -68,8 +68,8 @@
 //! });
 //! let scp = mcp_to_scp(mcp);
 //! assert_eq!(scp["params"]["outlet_id"], "lookup_users");
-//! // The SCP-side `kind` uses the canonical lowercase serde spelling.
-//! assert_eq!(scp["params"]["kind"], "query");
+//! // The SCP-side `kind` uses the serde spelling, the variant name.
+//! assert_eq!(scp["params"]["kind"], "Query");
 //! # let _ = OutletKind::Query;
 //! ```
 //!

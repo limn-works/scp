@@ -644,7 +644,7 @@ pub struct AcceptedAndroidPackage {
 
 /// Serializes a 32-byte value as 64 lowercase hexadecimal characters and
 /// parses only that form, so one value has one encoding, as
-/// [`identifier_text_serde`] does for an identifier. Uppercase, mixed case, a
+/// [`crate::serde_util::identifier_text`] does for an identifier. Uppercase, mixed case, a
 /// prefix, whitespace or any other length fails to parse.
 mod canonical_hex_32_serde {
     use serde::{Deserialize, Deserializer, Serializer};

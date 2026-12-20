@@ -122,6 +122,7 @@ pub enum MessageTemplateError {
 /// validation and is reserved for deserialization paths where the upstream
 /// signature already covers the bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MessageTemplate {
     /// Catalog key — dotted-segment slug per §5.4.1.
     ///
