@@ -13,6 +13,8 @@ pub mod governance;
 pub mod group_context_extension;
 pub mod invitation;
 pub mod invitation_bundle;
+pub mod key_positions;
+pub mod leaf_owner;
 pub mod membership;
 pub mod memory_scope;
 pub mod metadata;

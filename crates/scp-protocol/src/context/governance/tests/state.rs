@@ -284,10 +284,26 @@ fn threshold_roster() -> BoxResult<GovernanceState> {
     roster(threshold(&[C, A], 1))
 }
 
+/// Folds one leaf the way [`GovernanceState::from_leaves`] does: through
+/// [`classify_leaf`], applying the leaves the governance state owns and
+/// passing over the rest.
+trait Fold {
+    fn fold(&mut self, leaf: &Event) -> Result<(), GovernanceStateError>;
+}
+
+impl Fold for GovernanceState {
+    fn fold(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
+        match classify_leaf(leaf) {
+            LeafOwner::Governance(leaf) => self.apply_leaf(leaf),
+            LeafOwner::KeyPositions(_) | LeafOwner::Unfolded(_) => Ok(()),
+        }
+    }
+}
+
 /// Applies `leaf`, expects a refusal, and checks the state did not change.
 fn refuse(state: &mut GovernanceState, leaf: &Event) -> BoxResult<GovernanceStateError> {
     let before = state.clone();
-    let Err(err) = state.apply_leaf(leaf) else {
+    let Err(err) = state.fold(leaf) else {
         return Err("the leaf was applied".into());
     };
     assert_eq!(*state, before, "a refused leaf changed the state");
@@ -528,7 +544,7 @@ fn a_leaf_whose_payload_does_not_decode_is_refused() -> TestResult {
 #[test]
 fn member_left_drops_every_entry_and_key_of_the_member_but_member_key() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::RevokeAccess {
@@ -536,7 +552,7 @@ fn member_left_drops_every_entry_and_key_of_the_member_but_member_key() -> TestR
             access: AccessScope::Both,
         },
     )?)?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         4,
         2,
         &GovernanceAction::ChangeRole {
@@ -544,12 +560,12 @@ fn member_left_drops_every_entry_and_key_of_the_member_but_member_key() -> TestR
             new_role: "observer".to_owned(),
         },
     )?)?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         5,
         3,
         &GovernanceAction::SuspendAccess { did: did(B) },
     )?)?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         6,
         4,
         &GovernanceAction::ChangeRole {
@@ -573,7 +589,7 @@ fn member_left_drops_every_entry_and_key_of_the_member_but_member_key() -> TestR
     assert_eq!(state.change_seq(&access_key(B)), Some(5));
     assert_eq!(state.change_seq(&role_key(B)), Some(4));
 
-    state.apply_leaf(&left(7, B, "observer")?)?;
+    state.fold(&left(7, B, "observer")?)?;
 
     assert!(!state.members().contains_key(B));
     assert_eq!(state.member_since(B), None);
@@ -600,7 +616,7 @@ fn member_left_drops_every_entry_and_key_of_the_member_but_member_key() -> TestR
 #[test]
 fn member_left_keeps_the_member_in_the_signer_set() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&left(3, C, "voter")?)?;
+    state.fold(&left(3, C, "voter")?)?;
     assert_eq!(state.signers(), &[did(C), did(A)]);
     assert!(!state.holds(C, &Capability::GovernanceVote));
     Ok(())
@@ -625,7 +641,7 @@ fn member_left_naming_another_role_is_refused() -> TestResult {
 #[test]
 fn member_reset_raises_the_floor_and_changes_nothing_else() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::ChangeRole {
@@ -634,7 +650,7 @@ fn member_reset_raises_the_floor_and_changes_nothing_else() -> TestResult {
         },
     )?)?;
     let before = state.clone();
-    state.apply_leaf(&requested_reset(4, B, 1_700_000_000_000)?)?;
+    state.fold(&requested_reset(4, B, 1_700_000_000_000)?)?;
     assert_eq!(state.reset_counter_floor(B), Some(1_700_000_000_000));
     let mut expected = before;
     expected
@@ -647,9 +663,9 @@ fn member_reset_raises_the_floor_and_changes_nothing_else() -> TestResult {
 #[test]
 fn member_reset_without_a_counter_changes_nothing() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&requested_reset(3, B, 12)?)?;
+    state.fold(&requested_reset(3, B, 12)?)?;
     let before = state.clone();
-    state.apply_leaf(&reset(4, B)?)?;
+    state.fold(&reset(4, B)?)?;
     assert_eq!(state, before);
     Ok(())
 }
@@ -665,7 +681,7 @@ fn member_reset_of_a_non_member_is_refused() -> TestResult {
 #[test]
 fn ttl_extended_moves_the_deadline() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&ttl_extended(3, TTL, 5_000)?)?;
+    state.fold(&ttl_extended(3, TTL, 5_000)?)?;
     assert_eq!(state.ttl_deadline(), Some(5_000));
     Ok(())
 }
@@ -687,7 +703,7 @@ fn ttl_extended_from_another_deadline_is_refused() -> TestResult {
 #[test]
 fn context_expired_closes_at_its_sequence() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&expired(3, TTL)?)?;
+    state.fold(&expired(3, TTL)?)?;
     assert_eq!(state.closed_at(), Some(3));
     let err = refuse(
         &mut state,
@@ -755,7 +771,7 @@ fn context_expired_with_trailing_bytes_is_refused() -> TestResult {
 fn an_executed_proposal_cannot_execute_twice() -> TestResult {
     let mut state = threshold_roster()?;
     let action = GovernanceAction::RotateContentKeys { reason: None };
-    state.apply_leaf(&executed(3, 1, &action)?)?;
+    state.fold(&executed(3, 1, &action)?)?;
     let err = refuse(&mut state, &executed(4, 1, &action)?)?;
     assert!(matches!(err, GovernanceStateError::AlreadyExecuted(id) if id == [1; 32]));
     Ok(())
@@ -1106,7 +1122,7 @@ fn every_action_variant_changes_what_the_table_says() -> TestResult {
         }
         let mut unchanged = state.clone();
         unchanged.executed.insert([1; 32]);
-        state.apply_leaf(&executed(3, 1, &action)?)?;
+        state.fold(&executed(3, 1, &action)?)?;
         assert!(
             state.executed().contains(&[1; 32]),
             "{}",
@@ -1133,7 +1149,7 @@ fn every_action_variant_changes_what_the_table_says() -> TestResult {
 #[test]
 fn change_role_assigns_the_role_sets_its_key_and_keeps_every_suspension() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::SuspendCapability {
@@ -1141,7 +1157,7 @@ fn change_role_assigns_the_role_sets_its_key_and_keeps_every_suspension() -> Tes
             capabilities: vec![Capability::MessagesWrite, Capability::MessagesRead],
         },
     )?)?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         4,
         2,
         &GovernanceAction::ChangeRole {
@@ -1201,7 +1217,7 @@ fn change_role_of_a_non_member_is_refused() -> TestResult {
 #[test]
 fn add_signer_adds_a_member_to_the_signer_set() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::AddSigner { did: did(B) },
@@ -1216,7 +1232,7 @@ fn add_signer_adds_a_member_to_the_signer_set() -> TestResult {
 #[test]
 fn add_signer_inserts_the_signer_at_its_sorted_position() -> TestResult {
     let mut state = roster(threshold(&[C, B], 1))?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::AddSigner { did: did(A) },
@@ -1272,12 +1288,12 @@ fn add_signer_outside_threshold_is_refused() -> TestResult {
 #[test]
 fn remove_signer_removes_it_and_its_signer_capabilities() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::AddSigner { did: did(B) },
     )?)?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         4,
         2,
         &GovernanceAction::RemoveSigner { did: did(B) },
@@ -1318,7 +1334,7 @@ fn remove_signer_of_a_non_signer_is_refused() -> TestResult {
 #[test]
 fn modify_threshold_sets_the_threshold() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::ModifyThreshold { new_threshold: 2 },
@@ -1376,7 +1392,7 @@ fn reconfigure(changes: Vec<GovernanceReconfigAction>) -> GovernanceAction {
 #[test]
 fn reconfigure_governance_applies_every_change_in_order() -> TestResult {
     let mut state = roster(threshold(&[C, A], 2))?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &reconfigure(vec![
@@ -1409,7 +1425,7 @@ fn reconfigure_governance_with_one_failing_change_changes_nothing() -> TestResul
 #[test]
 fn transfer_admin_names_the_new_admin() -> TestResult {
     let mut state = roster(single_admin(A))?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::TransferAdmin { new_admin: did(B) },
@@ -1461,7 +1477,7 @@ fn modify_ceiling_replaces_the_ceiling_and_drops_every_recorded_ceiling_change()
             },
         );
     }
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::ModifyCeiling {
@@ -1505,7 +1521,7 @@ fn modify_ceiling_without_governance_vote_under_signers_is_refused() -> TestResu
 #[test]
 fn suspend_capability_suspends_the_capabilities() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::SuspendCapability {
@@ -1546,7 +1562,7 @@ fn suspend_capability_of_a_non_member_is_refused() -> TestResult {
 #[test]
 fn suspend_access_blocks_every_capability() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::SuspendAccess { did: did(A) },
@@ -1583,7 +1599,7 @@ fn revoke_access_suspends_each_scope_and_sets_the_access_key() -> TestResult {
         ),
     ] {
         let mut state = threshold_roster()?;
-        state.apply_leaf(&executed(
+        state.fold(&executed(
             3,
             1,
             &GovernanceAction::RevokeAccess {
@@ -1600,7 +1616,7 @@ fn revoke_access_suspends_each_scope_and_sets_the_access_key() -> TestResult {
 #[test]
 fn restore_access_lifts_a_suspension_and_a_block_for_its_capabilities() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::RevokeAccess {
@@ -1608,12 +1624,12 @@ fn restore_access_lifts_a_suspension_and_a_block_for_its_capabilities() -> TestR
             access: AccessScope::Both,
         },
     )?)?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         4,
         2,
         &GovernanceAction::SuspendAccess { did: did(B) },
     )?)?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         5,
         3,
         &GovernanceAction::RestoreAccess {
@@ -1661,7 +1677,7 @@ fn set_economic_policy_sets_the_policy_and_drops_only_its_recorded_entry() -> Te
             },
         );
     }
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::SetEconomicPolicy { policy: policy(3) },
@@ -1682,7 +1698,7 @@ fn modify_pseudonym_rotation_policy_sets_the_policy() -> TestResult {
         interval_secs: None,
         on_membership_change: true,
     };
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::ModifyPseudonymRotationPolicy {
@@ -1716,7 +1732,7 @@ fn modify_pseudonym_rotation_policy_with_no_trigger_is_refused() -> TestResult {
 #[test]
 fn promote_context_drops_the_ttl_and_keeps_everything() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(3, 1, &GovernanceAction::PromoteContext)?)?;
+    state.fold(&executed(3, 1, &GovernanceAction::PromoteContext)?)?;
     assert_eq!(state.ttl_deadline(), None);
     assert_eq!(state.memory_scope(), MemoryScope::Full);
     Ok(())
@@ -1725,7 +1741,7 @@ fn promote_context_drops_the_ttl_and_keeps_everything() -> TestResult {
 #[test]
 fn close_context_closes_at_its_sequence() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::CloseContext { reason: None },
@@ -1742,8 +1758,8 @@ fn close_context_closes_at_its_sequence() -> TestResult {
 #[test]
 fn remove_member_executed_after_the_departure_leaves_no_role_key() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&left(3, B, "member")?)?;
-    state.apply_leaf(&executed(
+    state.fold(&left(3, B, "member")?)?;
+    state.fold(&executed(
         4,
         1,
         &GovernanceAction::RemoveMember {
@@ -1778,6 +1794,34 @@ fn a_threshold_signer_votes_whatever_its_role() -> TestResult {
 // from_leaves
 // ---------------------------------------------------------------------------
 
+/// A log that holds `KeyPositionRecorded` leaves builds the governance state
+/// from the leaves the governance state owns: [`classify_leaf`] routes each
+/// `KeyPositionRecorded` leaf to the key positions, so the state neither
+/// refuses it nor reads its payload.
+#[test]
+fn from_leaves_passes_over_key_position_leaves() -> TestResult {
+    let key_position = leaf(
+        EventType::KeyPositionRecorded,
+        1,
+        EventPayload { data: vec![0xc1] },
+    )?;
+    let with = GovernanceState::from_leaves(
+        genesis(majority()),
+        &[
+            joined(0, A, "admin")?,
+            key_position,
+            joined(2, B, "member")?,
+        ],
+    )?;
+    let without = GovernanceState::from_leaves(
+        genesis(majority()),
+        &[joined(0, A, "admin")?, joined(2, B, "member")?],
+    )?;
+    assert_eq!(with, without);
+    assert_eq!(with.member_since(B), Some(2));
+    Ok(())
+}
+
 #[test]
 fn from_leaves_equals_applying_each_leaf_in_turn() -> TestResult {
     let leaves = vec![
@@ -1804,7 +1848,7 @@ fn from_leaves_equals_applying_each_leaf_in_turn() -> TestResult {
     ];
     let mut stepped = GovernanceState::genesis(genesis(threshold(&[C, A], 1)))?;
     for leaf in &leaves {
-        stepped.apply_leaf(leaf)?;
+        stepped.fold(leaf)?;
     }
     let built = GovernanceState::from_leaves(genesis(threshold(&[C, A], 1)), &leaves)?;
     assert_eq!(built, stepped);
@@ -1947,7 +1991,7 @@ fn every_action_outside_the_conflict_table_holds_no_key() {
 /// The roster after a `ChangeRole` of B executed at sequence 3.
 fn after_change_role_of_b() -> BoxResult<GovernanceState> {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(3, 1, &change_role(B, "voter"))?)?;
+    state.fold(&executed(3, 1, &change_role(B, "voter"))?)?;
     Ok(state)
 }
 
@@ -1978,8 +2022,8 @@ fn a_change_role_anchored_after_an_executed_change_role_does_not_conflict() -> T
 #[test]
 fn an_action_naming_a_member_that_rejoined_at_or_after_its_anchor_conflicts() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&left(3, B, "member")?)?;
-    state.apply_leaf(&joined(4, B, "member")?)?;
+    state.fold(&left(3, B, "member")?)?;
+    state.fold(&joined(4, B, "member")?)?;
     let action = GovernanceAction::SuspendAccess { did: did(B) };
     assert_eq!(
         state.conflicts(&action, 4),
@@ -1995,7 +2039,7 @@ fn an_action_naming_a_member_that_rejoined_at_or_after_its_anchor_conflicts() ->
 #[test]
 fn an_action_naming_a_member_anchored_before_its_reset_does_not_conflict() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&reset(3, B)?)?;
+    state.fold(&reset(3, B)?)?;
     let action = change_role(B, "observer");
     assert_eq!(state.conflicts(&action, 2), None);
     Ok(())
@@ -2007,7 +2051,7 @@ fn a_modify_ceiling_conflicts_through_the_ceiling_key() -> TestResult {
     let ceiling_change = GovernanceAction::ModifyCeiling {
         new_ceiling: vec![Capability::GovernanceVote, Capability::MessagesRead],
     };
-    state.apply_leaf(&executed(3, 1, &ceiling_change)?)?;
+    state.fold(&executed(3, 1, &ceiling_change)?)?;
     assert_eq!(
         state.conflicts(&ceiling_change, 3),
         Some(changed(GovernanceConflictKey::Ceiling, 3))
@@ -2024,7 +2068,7 @@ fn a_revocation_conflicts_through_the_access_key_whatever_its_scope() -> TestRes
         did: did(B),
         access: AccessScope::Read,
     };
-    state.apply_leaf(&executed(3, 1, &read)?)?;
+    state.fold(&executed(3, 1, &read)?)?;
     let write = GovernanceAction::RevokeAccess {
         did: did(B),
         access: AccessScope::Write,
@@ -2037,13 +2081,13 @@ fn a_revocation_conflicts_through_the_access_key_whatever_its_scope() -> TestRes
 #[test]
 fn each_member_change_sets_member_key_and_it_survives_departure() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&joined(3, D, "member")?)?;
+    state.fold(&joined(3, D, "member")?)?;
     assert_eq!(state.change_seq(&member_key(D)), Some(3));
-    state.apply_leaf(&executed(4, 1, &add_member(D))?)?;
+    state.fold(&executed(4, 1, &add_member(D))?)?;
     assert_eq!(state.change_seq(&member_key(D)), Some(4));
-    state.apply_leaf(&left(5, D, "member")?)?;
+    state.fold(&left(5, D, "member")?)?;
     assert_eq!(state.change_seq(&member_key(D)), Some(5));
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         6,
         2,
         &GovernanceAction::RemoveMember {
@@ -2060,9 +2104,9 @@ fn each_member_change_sets_member_key_and_it_survives_departure() -> TestResult 
 /// 4 and the `RemoveMember` leaf at 5.
 fn after_removal_of_d() -> BoxResult<GovernanceState> {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&joined(3, D, "member")?)?;
-    state.apply_leaf(&left(4, D, "member")?)?;
-    state.apply_leaf(&executed(
+    state.fold(&joined(3, D, "member")?)?;
+    state.fold(&left(4, D, "member")?)?;
+    state.fold(&executed(
         5,
         1,
         &GovernanceAction::RemoveMember {
@@ -2096,8 +2140,8 @@ fn an_add_member_anchored_after_an_executed_remove_does_not_conflict() -> TestRe
 /// The roster after D joined at 3 and departed by its own Remove at 4.
 fn after_departure_of_d() -> BoxResult<GovernanceState> {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&joined(3, D, "member")?)?;
-    state.apply_leaf(&left(4, D, "member")?)?;
+    state.fold(&joined(3, D, "member")?)?;
+    state.fold(&left(4, D, "member")?)?;
     Ok(state)
 }
 
@@ -2217,7 +2261,7 @@ fn the_economic_policy_form_and_hash_are_pinned() -> TestResult {
 fn an_executed_set_economic_policy_changes_the_hash() -> TestResult {
     let mut state = threshold_roster()?;
     assert_eq!(hex::encode(economic_policy_hash(&state)), NO_POLICY_HASH);
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::SetEconomicPolicy { policy: policy(3) },
@@ -2354,7 +2398,8 @@ fn a_set_economic_policy_with_no_form_is_refused() -> TestResult {
 // Every event type takes one outcome (RCTX-062 criterion 9)
 // ---------------------------------------------------------------------------
 
-/// What `apply_leaf` does with a leaf of one event type
+/// Where [`classify_leaf`] routes a leaf of one event type, and what
+/// `apply_leaf` does with it when the governance state owns it
 /// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Governance state
 /// every member holds identically", step 3, and "Which leaves are governance
 /// leaves").
@@ -2366,9 +2411,9 @@ enum LeafOutcome {
     Unapplied,
     /// Refused with `GovernanceStateError::NotDerived`.
     NotDerived,
-    /// Refused with `GovernanceStateError::KeyPositionLeaf`.
+    /// Routed to the key positions, not the governance state.
     KeyPosition,
-    /// The state is unchanged.
+    /// Owned by no state: the governance state is unchanged.
     Unchanged,
 }
 
@@ -2509,14 +2554,19 @@ fn every_event_type_takes_the_outcome_the_table_gives() -> TestResult {
                 );
             }
             LeafOutcome::KeyPosition => {
-                let err = refuse(&mut state, &leaf)?;
                 assert!(
-                    matches!(err, GovernanceStateError::KeyPositionLeaf),
-                    "{event_type:?}: {err}"
+                    matches!(classify_leaf(&leaf), LeafOwner::KeyPositions(_)),
+                    "{event_type:?}"
                 );
+                state.fold(&leaf)?;
+                assert_eq!(state, before, "{event_type:?}");
             }
             LeafOutcome::Unchanged => {
-                state.apply_leaf(&leaf)?;
+                assert!(
+                    matches!(classify_leaf(&leaf), LeafOwner::Unfolded(_)),
+                    "{event_type:?}"
+                );
+                state.fold(&leaf)?;
                 assert_eq!(state, before, "{event_type:?}");
             }
         }
@@ -2545,7 +2595,7 @@ fn no_ttl_roster() -> BoxResult<GovernanceState> {
 #[test]
 fn every_applied_leaf_after_a_close_is_refused() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::CloseContext { reason: None },
@@ -2600,7 +2650,7 @@ fn promote_context_without_a_ttl_deadline_is_refused() -> TestResult {
 #[test]
 fn a_second_promote_context_is_refused() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(3, 1, &GovernanceAction::PromoteContext)?)?;
+    state.fold(&executed(3, 1, &GovernanceAction::PromoteContext)?)?;
     let err = refuse(
         &mut state,
         &executed(4, 2, &GovernanceAction::PromoteContext)?,
@@ -2612,7 +2662,7 @@ fn a_second_promote_context_is_refused() -> TestResult {
 #[test]
 fn ttl_extended_after_a_promotion_is_refused() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(3, 1, &GovernanceAction::PromoteContext)?)?;
+    state.fold(&executed(3, 1, &GovernanceAction::PromoteContext)?)?;
     let err = refuse(&mut state, &ttl_extended(4, TTL, 5_000)?)?;
     assert!(matches!(
         err,
@@ -2627,7 +2677,7 @@ fn ttl_extended_after_a_promotion_is_refused() -> TestResult {
 #[test]
 fn a_reset_counter_at_the_floor_is_refused() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&requested_reset(3, B, 12)?)?;
+    state.fold(&requested_reset(3, B, 12)?)?;
     let err = refuse(&mut state, &requested_reset(4, B, 12)?)?;
     assert!(matches!(
         err,
@@ -2643,7 +2693,7 @@ fn a_reset_counter_at_the_floor_is_refused() -> TestResult {
 #[test]
 fn a_reset_counter_below_the_floor_is_refused() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&requested_reset(3, B, 12)?)?;
+    state.fold(&requested_reset(3, B, 12)?)?;
     let err = refuse(&mut state, &requested_reset(4, B, 11)?)?;
     assert!(matches!(
         err,
@@ -2756,7 +2806,7 @@ fn set_economic_policy_that_sets_the_lock_is_refused() -> TestResult {
 #[test]
 fn two_role_changes_keep_a_suspension() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::SuspendCapability {
@@ -2764,8 +2814,8 @@ fn two_role_changes_keep_a_suspension() -> TestResult {
             capabilities: vec![Capability::MessagesWrite],
         },
     )?)?;
-    state.apply_leaf(&executed(4, 2, &change_role(B, "observer"))?)?;
-    state.apply_leaf(&executed(5, 3, &change_role(B, "member"))?)?;
+    state.fold(&executed(4, 2, &change_role(B, "observer"))?)?;
+    state.fold(&executed(5, 3, &change_role(B, "member"))?)?;
     assert_eq!(state.members().get(B).map(String::as_str), Some("member"));
     assert_eq!(
         state.suspended(B),
@@ -2915,8 +2965,8 @@ fn modify_pseudonym_rotation_policy_to_none_clears_the_policy() -> TestResult {
         on_membership_change: true,
     });
     let mut state = GovernanceState::genesis(values)?;
-    state.apply_leaf(&joined(0, A, "admin")?)?;
-    state.apply_leaf(&executed(
+    state.fold(&joined(0, A, "admin")?)?;
+    state.fold(&executed(
         1,
         1,
         &GovernanceAction::ModifyPseudonymRotationPolicy { new_policy: None },
@@ -2928,7 +2978,7 @@ fn modify_pseudonym_rotation_policy_to_none_clears_the_policy() -> TestResult {
 #[test]
 fn reconfigure_governance_applies_the_last_of_two_threshold_changes() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &reconfigure(vec![
@@ -2943,7 +2993,7 @@ fn reconfigure_governance_applies_the_last_of_two_threshold_changes() -> TestRes
 #[test]
 fn a_later_access_action_raises_the_access_key() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::RevokeAccess {
@@ -2951,7 +3001,7 @@ fn a_later_access_action_raises_the_access_key() -> TestResult {
             access: AccessScope::Both,
         },
     )?)?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         4,
         2,
         &GovernanceAction::RevokeAccess {
@@ -2973,7 +3023,7 @@ fn a_later_access_action_raises_the_access_key() -> TestResult {
 #[test]
 fn rule_one_reports_the_first_key_of_conflict_keys() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(3, 1, &change_role(B, "voter"))?)?;
+    state.fold(&executed(3, 1, &change_role(B, "voter"))?)?;
     let remove = GovernanceAction::RemoveMember {
         did: did(B),
         reason: None,
@@ -3033,7 +3083,7 @@ fn suspending_a_capability_already_suspended_reports_no_change() -> TestResult {
 #[test]
 fn a_restore_anchored_before_a_later_block_conflicts() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         10,
         1,
         &GovernanceAction::RevokeAccess {
@@ -3041,7 +3091,7 @@ fn a_restore_anchored_before_a_later_block_conflicts() -> TestResult {
             access: AccessScope::Write,
         },
     )?)?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         12,
         2,
         &GovernanceAction::SuspendAccess { did: did(B) },
@@ -3060,7 +3110,7 @@ fn a_restore_anchored_before_a_later_block_conflicts() -> TestResult {
 #[test]
 fn a_restore_anchored_before_a_later_capability_suspension_conflicts() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         12,
         1,
         &GovernanceAction::SuspendCapability {
@@ -3130,7 +3180,7 @@ fn each_keyed_action_sets_exactly_its_keys() -> TestResult {
         ),
     ] {
         let mut state = threshold_roster()?;
-        state.apply_leaf(&executed(3, 1, &action)?)?;
+        state.fold(&executed(3, 1, &action)?)?;
         let mut expected = roster_keys();
         for key in keys {
             expected.insert(key, 3);
@@ -3143,13 +3193,13 @@ fn each_keyed_action_sets_exactly_its_keys() -> TestResult {
 #[test]
 fn a_departure_drops_the_role_and_access_keys_and_keeps_the_member_key() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         3,
         1,
         &GovernanceAction::SuspendAccess { did: did(B) },
     )?)?;
-    state.apply_leaf(&executed(4, 2, &change_role(B, "observer"))?)?;
-    state.apply_leaf(&left(5, B, "observer")?)?;
+    state.fold(&executed(4, 2, &change_role(B, "observer"))?)?;
+    state.fold(&left(5, B, "observer")?)?;
     let mut expected = roster_keys();
     expected.insert(member_key(B), 5);
     assert_eq!(state.change_seqs(), &expected);
