@@ -7,7 +7,8 @@
 /// The enum is `#[repr($repr)]` with each row's code as its discriminant, so
 /// two rows that share a code do not compile (E0081), and the row syntax
 /// requires a code for every variant. `ALL`, `code` and `from_code` read the
-/// same rows, so a value outside them cannot exist.
+/// same rows, so a value outside them cannot exist. `code` has the enum's
+/// visibility; `ALL` and `from_code` are `pub(crate)`.
 ///
 /// Two rows with one code are rejected:
 ///
@@ -53,7 +54,7 @@ macro_rules! code_enum {
 
         impl $name {
             /// Every value, in row order.
-            $vis const ALL: [Self; [$($code),+].len()] = [$(Self::$variant),+];
+            pub(crate) const ALL: [Self; [$($code),+].len()] = [$(Self::$variant),+];
 
             /// The value's code.
             #[must_use]
@@ -62,8 +63,10 @@ macro_rules! code_enum {
             }
 
             /// The value whose row gives `code`, or `None` when no row does.
+            /// Crate-visible: a public enum's one public decoder is the
+            /// `TryFrom` its module writes, with a typed error.
             #[must_use]
-            $vis const fn from_code(code: $repr) -> Option<Self> {
+            pub(crate) const fn from_code(code: $repr) -> Option<Self> {
                 let mut index = 0;
                 while index < Self::ALL.len() {
                     if Self::ALL[index].code() == code {
