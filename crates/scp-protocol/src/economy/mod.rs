@@ -20,6 +20,7 @@ pub use policy::{
     validate_formula_metrics,
 };
 pub use types::{
-    Amount, Coefficient, CostSchedule, CurrencyCode, EconomicPolicy, PaidActionType,
-    PricingFormula, PricingMetric, PricingVariable, SubscriptionCost, SubscriptionPeriod,
+    Amount, Coefficient, CostSchedule, CurrencyCode, CurrencyCodeError, EconomicPolicy,
+    PaidActionType, PricingFormula, PricingMetric, PricingVariable, SubscriptionCost,
+    SubscriptionPeriod,
 };

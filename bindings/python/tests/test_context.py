@@ -635,7 +635,7 @@ class TestEconomicPolicyRoundtrip:
         ctx = _make_context()
 
         ep_json = (
-            '{"locked":false,"cost_schedule":{"currency":[85,83,68,0]},'
+            '{"locked":false,"cost_schedule":{"currency":"USD"},'
             '"payment_adapters":[],"pricing_formula":null,'
             '"payee":"did:dht:z6MkPayee"}'
         )

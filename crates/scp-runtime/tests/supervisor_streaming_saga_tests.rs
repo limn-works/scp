@@ -224,7 +224,7 @@ fn ss_policy() -> EconomicPolicy {
     EconomicPolicy {
         locked: false,
         cost_schedule: CostSchedule {
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             per_message: None,
             per_outlet_call: Some(Amount::new(SS_COST)),
             per_join: None,

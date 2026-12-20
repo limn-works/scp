@@ -171,7 +171,7 @@ fn priced_params() -> ContextParams {
         economic_policy: Some(EconomicPolicy {
             locked: false,
             cost_schedule: CostSchedule {
-                currency: CurrencyCode::from("USD"),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 per_message: None,
                 per_outlet_call: Some(Amount::new(5)),
                 per_join: None,

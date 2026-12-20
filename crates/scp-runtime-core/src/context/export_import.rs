@@ -2963,7 +2963,7 @@ mod tests {
                 payer: caller,
                 payee: DID::from("did:key:payee-roundtrip"),
                 amount: scp_protocol::economy::types::Amount(42),
-                currency: scp_protocol::economy::types::CurrencyCode::from("USD"),
+                currency: scp_protocol::economy::types::CurrencyCode::from_code("USD").unwrap(),
                 adapter_id: "roundtrip-adapter".to_owned(),
                 created_at: 1_000_000,
                 expires_at: 2_000_000,

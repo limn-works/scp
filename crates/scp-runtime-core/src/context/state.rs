@@ -2661,7 +2661,15 @@ mod notification_window_backdating_tests {
         CEILING_CHANGE_NOTIFICATION_PERIOD_SECS, ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS,
         PendingCeilingModification, PendingEconomicPolicyChange,
     };
-    use scp_protocol::economy::types::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
+    use scp_protocol::economy::types::{
+        Amount, CostSchedule, CurrencyCode, CurrencyCodeError, EconomicPolicy,
+    };
+
+    /// The policy's currency, checked when this crate compiles.
+    const USD: CurrencyCode = match CurrencyCode::from_code("USD") {
+        Ok(code) => code,
+        Err(CurrencyCodeError::Length(_) | CurrencyCodeError::Character) => unreachable!(),
+    };
 
     /// Minimal valid economic policy for gate tests (values are irrelevant to
     /// the timing gate under test).
@@ -2669,7 +2677,7 @@ mod notification_window_backdating_tests {
         EconomicPolicy {
             locked: false,
             cost_schedule: CostSchedule {
-                currency: CurrencyCode(*b"USD\0"),
+                currency: USD,
                 per_message: Some(Amount(1)),
                 per_outlet_call: None,
                 per_join: None,

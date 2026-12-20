@@ -89,7 +89,7 @@ class TestStringWireRoundTrip:
         policy = json.dumps(
             {
                 "locked": False,
-                "cost_schedule": {"currency": [85, 83, 68, 0], "per_message": "100"},
+                "cost_schedule": {"currency": "USD", "per_message": "100"},
                 "payment_adapters": ["x402"],
                 "pricing_formula": None,
                 "payee": "did:dht:zpayee",
@@ -104,7 +104,7 @@ class TestStringWireRoundTrip:
         bad_policy = json.dumps(
             {
                 "locked": False,
-                "cost_schedule": {"currency": [85, 83, 68, 0], "per_message": 100},
+                "cost_schedule": {"currency": "USD", "per_message": 100},
                 "payment_adapters": ["x402"],
                 "pricing_formula": None,
                 "payee": "did:dht:zpayee",

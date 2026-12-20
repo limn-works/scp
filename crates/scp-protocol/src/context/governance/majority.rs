@@ -2367,7 +2367,7 @@ mod tests {
             policy: crate::economy::types::EconomicPolicy {
                 locked: false,
                 cost_schedule: crate::economy::types::CostSchedule {
-                    currency: crate::economy::types::CurrencyCode::from("USD"),
+                    currency: crate::economy::types::CurrencyCode::from_code("USD").unwrap(),
                     per_message: Some(crate::economy::types::Amount::new(10)),
                     per_outlet_call: None,
                     per_join: None,

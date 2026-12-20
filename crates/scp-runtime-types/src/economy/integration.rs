@@ -399,7 +399,7 @@ mod tests {
 
         fn capabilities(&self) -> AdapterCapabilities {
             AdapterCapabilities {
-                supported_currencies: vec![CurrencyCode::from("USD")],
+                supported_currencies: vec![CurrencyCode::from_code("USD").unwrap()],
                 supports_streaming: false,
                 supports_batch_auth: false,
                 supports_single_step: false,
@@ -482,7 +482,7 @@ mod tests {
                 valid: true,
                 adapter_id: "test".to_owned(),
                 verified_amount: Amount(0),
-                verified_currency: CurrencyCode::from("USD"),
+                verified_currency: CurrencyCode::from_code("USD").unwrap(),
                 verification_timestamp: 1_000_002,
             })
         }
@@ -496,7 +496,7 @@ mod tests {
                 refund_id: [3u8; 32],
                 original_receipt_id: [2u8; 32],
                 refunded_amount: Amount(0),
-                currency: CurrencyCode::from("USD"),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 adapter_proof: vec![],
             })
         }
@@ -507,7 +507,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn usd() -> CurrencyCode {
-        CurrencyCode::from("USD")
+        CurrencyCode::from_code("USD").unwrap()
     }
 
     fn payer() -> DID {
