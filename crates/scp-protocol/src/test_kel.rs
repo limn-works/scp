@@ -489,7 +489,6 @@ mod tests {
                 listed(&state, &point(0x06))?.condition,
                 KeyCondition::Current
             );
-            assert_eq!(state.first_non_current_after(&point(0x04), 0), Some(2));
             assert_eq!(
                 state.compromised_from(&point(0x04)),
                 (condition == KeyCondition::Compromised).then_some(2)
@@ -518,7 +517,6 @@ mod tests {
             listed(&state, &point(0x04))?.condition,
             KeyCondition::Superseded
         );
-        assert_eq!(state.first_non_current_after(&point(0x04), 0), Some(2));
         Ok(())
     }
 
@@ -532,7 +530,8 @@ mod tests {
             .install_hosts(&[(0x04, 0x05)])?
             .recover(0x0a, None, 0x0b)?;
         let state = kept.resolved()?;
-        assert_eq!(state.latest_root_recovery(), Some(2));
+        assert_eq!(state.head_sequence(), 2);
+        assert_eq!(listed(&state, &point(0x0a))?.role, EntryRole::RootMember);
         assert_eq!(
             listed(&state, &point(0x02))?.condition,
             KeyCondition::Current
@@ -545,14 +544,19 @@ mod tests {
             listed(&state, &point(0x01))?.condition,
             KeyCondition::Superseded
         );
-        assert_eq!(state.first_non_current_after(&point(0x02), 0), None);
 
         let replaced = incept(0x01, 0x02, 0x03)?
             .recover(0x0a, Some(0x0c), 0x0b)?
             .recover(0x0d, None, 0x0e)?;
         let state = replaced.resolved()?;
-        assert_eq!(state.latest_root_recovery(), Some(2));
-        assert_eq!(state.first_non_current_after(&point(0x02), 0), Some(1));
+        assert_eq!(state.head_sequence(), 2);
+        for (seed, condition) in [
+            (0x0a, KeyCondition::Superseded),
+            (0x0c, KeyCondition::Current),
+            (0x0d, KeyCondition::Current),
+        ] {
+            assert_eq!(listed(&state, &point(seed))?.condition, condition);
+        }
         assert_eq!(
             listed(&state, &point(0x0c))?.condition,
             KeyCondition::Current

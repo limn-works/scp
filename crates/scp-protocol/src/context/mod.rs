@@ -60,8 +60,9 @@ pub use group_context_extension::{
     SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextBindingError, ScpContextExtension, ScpContextGenesis,
 };
 pub use host_assignment::{
-    AssignmentKeyField, HOST_ASSIGN_TAG, HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError,
-    VoidCause,
+    AnchoredAssignment, AssignmentKeyField, CurrentAssignment, HOST_ASSIGN_TAG,
+    HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError, NoCurrentAssignment,
+    VerifiedAssignment, VoidCause, current_assignment, void_cause,
 };
 pub use invitation_bundle::{
     InvitationBundle, InvitationBundleError, InvitationKeyMaterial, JoinResponse,
