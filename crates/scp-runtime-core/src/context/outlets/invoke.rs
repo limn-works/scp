@@ -1125,11 +1125,9 @@ pub fn check_outlet_spending_capability(
     action_cost: scp_protocol::economy::types::Amount,
     spending_ucan: Option<&UcanToken>,
 ) -> Result<(), InvocationError> {
-    // Convert economy Amount to UCAN spending Amount (both are u64 wrappers).
-    let ucan_amount = scp_protocol::crypto::ucan::spending::Amount(action_cost.0);
     scp_protocol::crypto::ucan::spending::check_spending_capability(
         spending_ucan,
-        ucan_amount,
+        action_cost,
         "outlet:call",
     )
     .map_err(|e| InvocationError::ExecutionFailed {
@@ -7568,7 +7566,7 @@ mod tests {
         let policy = EconomicPolicy {
             locked: false,
             cost_schedule: CostSchedule {
-                currency: CurrencyCode::new([85, 83, 68, 0]),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 per_message: None,
                 per_outlet_call: Some(Amount::new(200)),
                 per_join: None,
@@ -7619,13 +7617,12 @@ mod tests {
         // Provide a spending UCAN so the AND-composition check passes;
         // the budget check (the actual test target) runs after.
         let spending_ucan = {
-            use scp_protocol::crypto::ucan::spending::{
-                Amount as SpendingAmount, CurrencyCode as SpendingCurrency, SpendingCapability,
-            };
+            use scp_protocol::crypto::ucan::spending::SpendingCapability;
+            use scp_protocol::economy::types::{Amount, CurrencyCode};
             let cap = SpendingCapability {
-                max_per_action: SpendingAmount(u64::MAX),
-                max_total: SpendingAmount(u64::MAX),
-                currency: SpendingCurrency([85, 83, 68, 0]),
+                max_per_action: Amount(u64::MAX),
+                max_total: Amount(u64::MAX),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 time_window: std::time::Duration::from_hours(24),
                 allowed_adapters: vec![],
             };

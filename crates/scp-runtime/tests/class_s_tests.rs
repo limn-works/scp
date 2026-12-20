@@ -1860,7 +1860,7 @@ async fn best_effort_economic_policy_mut_sets_through_view() {
     let policy = EconomicPolicy {
         locked: false,
         cost_schedule: CostSchedule {
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             per_message: None,
             per_outlet_call: None,
             per_join: None,

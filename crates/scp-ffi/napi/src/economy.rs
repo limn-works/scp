@@ -623,7 +623,7 @@ mod tests {
                 payer: DID("did:key:alice".to_owned()),
                 payee: DID("did:key:bob".to_owned()),
                 amount: Amount::new(1),
-                currency: CurrencyCode(*b"USDC"),
+                currency: CurrencyCode::from_code("USDC").unwrap(),
                 action_type: PaidActionType::MessageSend,
                 context_id: None,
                 adapter_id: "noop".to_owned(),

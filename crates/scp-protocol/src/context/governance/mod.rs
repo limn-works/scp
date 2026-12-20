@@ -3203,7 +3203,7 @@ mod tests {
                 policy: crate::economy::types::EconomicPolicy {
                     locked: false,
                     cost_schedule: crate::economy::types::CostSchedule {
-                        currency: crate::economy::types::CurrencyCode::from("USD"),
+                        currency: crate::economy::types::CurrencyCode::from_code("USD").unwrap(),
                         per_message: Some(Amount::new(1)),
                         per_outlet_call: None,
                         per_join: None,
@@ -3712,7 +3712,7 @@ mod tests {
                 policy: crate::economy::types::EconomicPolicy {
                     locked: false,
                     cost_schedule: crate::economy::types::CostSchedule {
-                        currency: crate::economy::types::CurrencyCode::from("USD"),
+                        currency: crate::economy::types::CurrencyCode::from_code("USD").unwrap(),
                         per_message: Some(crate::economy::types::Amount::new(1)),
                         per_outlet_call: None,
                         per_join: None,
@@ -4313,7 +4313,7 @@ mod tests {
         EconomicPolicy {
             locked: false,
             cost_schedule: crate::economy::types::CostSchedule {
-                currency: crate::economy::types::CurrencyCode::from("USD"),
+                currency: crate::economy::types::CurrencyCode::from_code("USD").unwrap(),
                 per_message: Some(Amount::new(10)),
                 per_outlet_call: Some(Amount::new(50)),
                 per_join: None,

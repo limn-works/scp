@@ -1466,7 +1466,7 @@ fn conf_033_cost_schedule() {
     println!("=== CONF-033: Cost Schedule Evaluation ===");
 
     let schedule = CostSchedule {
-        currency: CurrencyCode::from("USD"),
+        currency: CurrencyCode::from_code("USD").unwrap(),
         per_message: Some(Amount::new(100)),
         per_outlet_call: Some(Amount::new(500)),
         per_join: Some(Amount::new(1000)),
@@ -1504,7 +1504,7 @@ async fn conf_034_payment_lifecycle() {
     adapter.seed_balance(
         DID::from("did:dht:z6MkPayer"),
         Amount::new(10000),
-        CurrencyCode::from("USD"),
+        CurrencyCode::from_code("USD").unwrap(),
     );
 
     print_step(1, "Create authorization");
@@ -1518,7 +1518,7 @@ async fn conf_034_payment_lifecycle() {
             &DID::from("did:dht:z6MkPayer"),
             &DID::from("did:dht:z6MkPayee"),
             Amount::new(500),
-            CurrencyCode::from("USD"),
+            CurrencyCode::from_code("USD").unwrap(),
             metadata,
         )
         .await

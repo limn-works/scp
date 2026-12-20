@@ -104,7 +104,7 @@ fn simple_economic_policy() -> EconomicPolicy {
     EconomicPolicy {
         locked: false,
         cost_schedule: CostSchedule {
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             per_message: Some(Amount::new(1)),
             per_outlet_call: None,
             per_join: None,

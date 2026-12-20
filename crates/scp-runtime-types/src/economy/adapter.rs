@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use scp_did::DID;
 
+#[cfg(any(test, feature = "testing"))]
+use scp_protocol::economy::types::CurrencyCodeError;
 use scp_protocol::economy::types::{Amount, CurrencyCode, PaidActionType};
 
 // ---------------------------------------------------------------------------
@@ -602,6 +604,15 @@ impl<T: PaymentAdapter> PaymentAdapterDyn for T {
     }
 }
 
+/// `USD`, the code the test adapters support, checked when this crate
+/// compiles: [`CurrencyCode::from_code`] is `const`, so a code §19.15.1 refuses
+/// fails the build.
+#[cfg(any(test, feature = "testing"))]
+const TEST_ADAPTER_CURRENCY: CurrencyCode = match CurrencyCode::from_code("USD") {
+    Ok(code) => code,
+    Err(CurrencyCodeError::Length(_) | CurrencyCodeError::Character) => unreachable!(),
+};
+
 // ---------------------------------------------------------------------------
 // NoOpPaymentAdapter — test-only no-op implementation.
 // ---------------------------------------------------------------------------
@@ -629,7 +640,7 @@ impl PaymentAdapter for NoOpPaymentAdapter {
 
     fn capabilities(&self) -> AdapterCapabilities {
         AdapterCapabilities {
-            supported_currencies: vec![CurrencyCode(*b"USD\0")],
+            supported_currencies: vec![TEST_ADAPTER_CURRENCY],
             supports_streaming: false,
             supports_batch_auth: false,
             supports_single_step: true,
@@ -691,7 +702,7 @@ impl PaymentAdapter for NoOpPaymentAdapter {
             valid: true,
             adapter_id: "noop".to_owned(),
             verified_amount: Amount(0),
-            verified_currency: CurrencyCode(*b"USD\0"),
+            verified_currency: TEST_ADAPTER_CURRENCY,
             verification_timestamp: 0,
         })
     }
@@ -705,7 +716,7 @@ impl PaymentAdapter for NoOpPaymentAdapter {
             refund_id: [0u8; 32],
             original_receipt_id: [0u8; 32],
             refunded_amount: Amount(0),
-            currency: CurrencyCode(*b"USD\0"),
+            currency: TEST_ADAPTER_CURRENCY,
             adapter_proof: Vec::new(),
         })
     }
@@ -764,7 +775,7 @@ impl PaymentAdapter for CountingPaymentAdapter {
 
     fn capabilities(&self) -> AdapterCapabilities {
         AdapterCapabilities {
-            supported_currencies: vec![CurrencyCode(*b"USD\0")],
+            supported_currencies: vec![TEST_ADAPTER_CURRENCY],
             supports_streaming: false,
             supports_batch_auth: false,
             supports_single_step: false,
@@ -833,7 +844,7 @@ impl PaymentAdapter for CountingPaymentAdapter {
             valid: true,
             adapter_id: "counting".to_owned(),
             verified_amount: Amount(0),
-            verified_currency: CurrencyCode(*b"USD\0"),
+            verified_currency: TEST_ADAPTER_CURRENCY,
             verification_timestamp: 1_000_002,
         })
     }
@@ -847,7 +858,7 @@ impl PaymentAdapter for CountingPaymentAdapter {
             refund_id: [0u8; 32],
             original_receipt_id: [9u8; 32],
             refunded_amount: Amount(0),
-            currency: CurrencyCode(*b"USD\0"),
+            currency: TEST_ADAPTER_CURRENCY,
             adapter_proof: Vec::new(),
         })
     }
