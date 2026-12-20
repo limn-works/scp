@@ -1830,7 +1830,7 @@
       "acceptanceCriteria": [
         "On every target other than Apple, ConnectionFence::new calls OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, NULL) before it makes its page-cache configuration call or opens its probe connection, and returns PoolsError::CryptoInit when the call returns 0",
         "A child process that registers an exit handler before its first pool, runs keyed writers, and returns reads OPENSSL_init_crypto(0, NULL) == 1 in that handler in 10 of 10 runs, and reads 0 when the option bit is cleared (test libcrypto_runs_no_exit_teardown)",
-        "On Linux glibc, a child with 4 keyed writer threads on one pool exits 0 with no signal in 200 of 200 runs (test exit_while_writers_run_exits_cleanly in CI's Linux rust-test job)",
+        "On Linux glibc, a child with 4 keyed writer threads on one fence exits 0 with no signal in 200 of 200 runs (test exit_while_writers_run_exits_cleanly in CI's Linux rust-test job)",
         "Persistence spec section 17.6 states the requirement, the limit when other code initialized the same libcrypto copy first, and the limit for a build that links libcrypto for an Apple target"
       ],
       "actionItems": [
