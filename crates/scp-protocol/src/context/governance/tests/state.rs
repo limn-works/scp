@@ -10,11 +10,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use scp_did::DID;
+use scp_event_log::leaf::{Actor, ContextLeafInputs, Event};
 use scp_event_log::payload::{
     GovernanceActionExecutedPayload, MemberResetPayload, MembershipChangePayload,
     TtlExtendedPayload, encode_payload,
 };
-use scp_event_log::{Event, EventPayload, EventType};
+use scp_event_log::test_helpers::context_leaf_at;
+use scp_event_log::{EventPayload, EventType};
 
 use super::*;
 use crate::context::governance::wire::encode_action;
@@ -125,27 +127,45 @@ fn policy(per_message: u64) -> EconomicPolicy {
     }
 }
 
-fn leaf(event_type: EventType, sequence: u64, payload: EventPayload) -> Event {
-    Event {
+/// The 32 bytes whose `ctx-` form is the fixture context's `context_id`.
+const CONTEXT_ID: [u8; 32] = [0x11; 32];
+
+/// The timestamp of every fixture leaf. The state reads no timestamp.
+const TIMESTAMP: u64 = 1_700_000_000;
+
+/// The author spec 07 §7.3.1.1 step 1.6, "Author fields of a context leaf's
+/// leaves", gives a leaf of `event_type` in the fixtures: the context for
+/// `ContextExpired`, and otherwise A, the operator of the founding Adds and
+/// the proposer of every executing Commit. The state reads no author.
+fn author(event_type: EventType) -> BoxResult<Actor> {
+    Ok(match event_type {
+        EventType::ContextExpired => Actor::Context(CONTEXT_ID),
+        _ => A.parse()?,
+    })
+}
+
+/// A leaf the context leaf authors, built by the constructor the running
+/// context uses (`leaf::Event::context_leaf`).
+fn leaf(event_type: EventType, sequence: u64, payload: EventPayload) -> BoxResult<Event> {
+    Ok(Event::context_leaf(ContextLeafInputs {
         event_type,
-        actor_did: did(A),
-        timestamp: 0,
+        actor_did: author(event_type)?,
+        timestamp: TIMESTAMP,
         sequence,
         payload,
         prev_hash: [0; 32],
-        signature: Vec::new(),
-    }
+    })?)
 }
 
 fn membership(event_type: EventType, sequence: u64, member: &str, role: &str) -> BoxResult<Event> {
-    Ok(leaf(
+    leaf(
         event_type,
         sequence,
         encode_payload(&MembershipChangePayload {
             subject_did: member.to_owned(),
             role_name: role.to_owned(),
         })?,
-    ))
+    )
 }
 
 fn joined(sequence: u64, member: &str, role: &str) -> BoxResult<Event> {
@@ -156,21 +176,37 @@ fn left(sequence: u64, member: &str, role: &str) -> BoxResult<Event> {
     membership(EventType::MemberLeft, sequence, member, role)
 }
 
-fn reset(sequence: u64, member: &str, reset_counter: Option<u64>) -> BoxResult<Event> {
-    Ok(leaf(
+/// The `MemberReset` leaf of an executed `ResetMember` action, which
+/// carries nil for both integers (spec 07 §7.3.1.1 "The leaf bound").
+fn reset(sequence: u64, member: &str) -> BoxResult<Event> {
+    leaf(
         EventType::MemberReset,
         sequence,
         encode_payload(&MemberResetPayload {
             subject_did: member.to_owned(),
-            last_known_epoch: Some(3),
-            reset_counter,
+            last_known_epoch: None,
+            reset_counter: None,
             reason: "Corrupted".to_owned(),
         })?,
-    ))
+    )
+}
+
+/// The payload of a requested reset's `MemberReset` leaf, which carries the
+/// request's `reset_counter`. A member who commits the request authors that
+/// leaf (spec 07 step 1.6 "Without a proposal"), and `leaf::Event` gains the
+/// member constructor in SCP-335's Commit check, so until then the tests run
+/// the transition `apply_leaf` delegates to on this payload.
+fn requested_reset(member: &str, reset_counter: u64) -> BoxResult<EventPayload> {
+    Ok(encode_payload(&MemberResetPayload {
+        subject_did: member.to_owned(),
+        last_known_epoch: Some(3),
+        reset_counter: Some(reset_counter),
+        reason: "Corrupted".to_owned(),
+    })?)
 }
 
 fn ttl_extended(sequence: u64, old: u64, new: u64) -> BoxResult<Event> {
-    Ok(leaf(
+    leaf(
         EventType::TtlExtended,
         sequence,
         encode_payload(&TtlExtendedPayload {
@@ -179,7 +215,7 @@ fn ttl_extended(sequence: u64, old: u64, new: u64) -> BoxResult<Event> {
             proposal_id: [9; 32],
             consenting_members: vec![A.to_owned()],
         })?,
-    ))
+    )
 }
 
 fn executed_raw(
@@ -189,7 +225,7 @@ fn executed_raw(
     proposal_byte: u8,
     action_bytes: Vec<u8>,
 ) -> BoxResult<Event> {
-    Ok(leaf(
+    leaf(
         EventType::GovernanceActionExecuted,
         sequence,
         encode_payload(&GovernanceActionExecutedPayload {
@@ -198,7 +234,7 @@ fn executed_raw(
             proposal_id: [proposal_byte; 32],
             action_bytes,
         })?,
-    ))
+    )
 }
 
 /// The `GovernanceActionExecuted` leaf of `action`, with `proposal_id` 32
@@ -421,21 +457,10 @@ fn member_joined_starts_the_join_point_and_floor() -> TestResult {
 }
 
 #[test]
-fn a_device_add_keeps_the_join_point_and_floor_and_sets_member_key() -> TestResult {
+fn member_joined_naming_a_member_is_refused() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&reset(3, B, Some(40))?)?;
-    state.apply_leaf(&joined(4, B, "member")?)?;
-    assert_eq!(state.member_since(B), Some(1));
-    assert_eq!(state.reset_counter_floor(B), Some(40));
-    assert_eq!(state.change_seq(&member_key(B)), Some(4));
-    Ok(())
-}
-
-#[test]
-fn a_device_add_naming_another_role_is_refused() -> TestResult {
-    let mut state = threshold_roster()?;
-    let err = refuse(&mut state, &joined(3, B, "admin")?)?;
-    assert!(matches!(err, GovernanceStateError::RoleMismatch { member, .. } if member == B));
+    let err = refuse(&mut state, &joined(3, B, "member")?)?;
+    assert!(matches!(err, GovernanceStateError::AlreadyAMember(member) if member == B));
     Ok(())
 }
 
@@ -468,7 +493,7 @@ fn a_leaf_whose_payload_does_not_decode_is_refused() -> TestResult {
         EventType::MemberJoined,
         3,
         EventPayload { data: vec![0xc1] },
-    );
+    )?;
     let err = refuse(&mut state, &garbage)?;
     assert!(matches!(
         err,
@@ -589,7 +614,11 @@ fn member_reset_raises_the_floor_and_changes_nothing_else() -> TestResult {
         },
     )?)?;
     let before = state.clone();
-    state.apply_leaf(&reset(4, B, Some(1_700_000_000_000))?)?;
+    state.apply_transition(
+        EventType::MemberReset,
+        4,
+        &requested_reset(B, 1_700_000_000_000)?,
+    )?;
     assert_eq!(state.reset_counter_floor(B), Some(1_700_000_000_000));
     let mut expected = before;
     expected
@@ -602,9 +631,9 @@ fn member_reset_raises_the_floor_and_changes_nothing_else() -> TestResult {
 #[test]
 fn member_reset_without_a_counter_changes_nothing() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&reset(3, B, Some(12))?)?;
+    state.apply_transition(EventType::MemberReset, 3, &requested_reset(B, 12)?)?;
     let before = state.clone();
-    state.apply_leaf(&reset(4, B, None)?)?;
+    state.apply_leaf(&reset(4, B)?)?;
     assert_eq!(state, before);
     Ok(())
 }
@@ -612,7 +641,7 @@ fn member_reset_without_a_counter_changes_nothing() -> TestResult {
 #[test]
 fn member_reset_of_a_non_member_is_refused() -> TestResult {
     let mut state = threshold_roster()?;
-    let err = refuse(&mut state, &reset(3, D, Some(1))?)?;
+    let err = refuse(&mut state, &reset(3, D)?)?;
     assert!(matches!(err, GovernanceStateError::NotAMember(member) if member == D));
     Ok(())
 }
@@ -642,7 +671,11 @@ fn ttl_extended_from_another_deadline_is_refused() -> TestResult {
 #[test]
 fn context_expired_closes_at_its_sequence() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&leaf(EventType::ContextExpired, 3, EventPayload::default()))?;
+    state.apply_leaf(&leaf(
+        EventType::ContextExpired,
+        3,
+        EventPayload::default(),
+    )?)?;
     assert_eq!(state.closed_at(), Some(3));
     let err = refuse(
         &mut state,
@@ -665,9 +698,10 @@ fn every_other_event_type_leaves_the_state_unchanged() -> TestResult {
         EventType::OutletRemoved,
         EventType::CeilingModificationPending,
     ] {
-        let garbage = leaf(event_type, 3, EventPayload { data: vec![0xc1] });
+        let garbage = leaf(event_type, 3, EventPayload { data: vec![0xc1] })?;
         state.apply_leaf(&garbage)?;
     }
+    state.apply_leaf(&context_leaf_at(3, [0; 32]))?;
     assert_eq!(state, before);
     Ok(())
 }
@@ -1644,7 +1678,7 @@ fn close_context_closes_at_its_sequence() -> TestResult {
     assert_eq!(state.closed_at(), Some(3));
     let err = refuse(
         &mut state,
-        &leaf(EventType::ContextExpired, 4, EventPayload::default()),
+        &leaf(EventType::ContextExpired, 4, EventPayload::default())?,
     )?;
     assert!(matches!(
         err,
@@ -1698,7 +1732,7 @@ fn from_leaves_equals_applying_each_leaf_in_turn() -> TestResult {
         joined(0, A, "admin")?,
         joined(1, B, "member")?,
         joined(2, C, "voter")?,
-        reset(3, B, Some(55))?,
+        reset(3, B)?,
         executed(
             4,
             1,
@@ -1723,7 +1757,7 @@ fn from_leaves_equals_applying_each_leaf_in_turn() -> TestResult {
     let built = GovernanceState::from_leaves(genesis(threshold(&[A, C], 1)), &leaves)?;
     assert_eq!(built, stepped);
     assert_eq!(built.member_since(C), Some(8));
-    assert_eq!(built.reset_counter_floor(B), Some(55));
+    assert_eq!(built.reset_counter_floor(B), Some(0));
     assert_eq!(built.reset_counter_floor(C), Some(0));
     assert_eq!(built.ttl_deadline(), Some(2_000));
     assert_eq!(built.economic_policy(), Some(&policy(9)));
@@ -1916,7 +1950,7 @@ fn an_action_naming_a_member_that_rejoined_at_or_after_its_anchor_conflicts() ->
 #[test]
 fn an_action_naming_a_member_anchored_before_its_reset_does_not_conflict() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&reset(3, B, Some(9))?)?;
+    state.apply_leaf(&reset(3, B)?)?;
     let action = change_role(B, "observer");
     assert_eq!(state.conflicts(GovernanceChange::Action(&action), 2), None);
     Ok(())
@@ -1988,19 +2022,17 @@ fn each_of_the_four_member_changes_sets_member_key_and_it_survives_departure() -
     assert_eq!(state.change_seq(&member_key(D)), Some(3));
     state.apply_leaf(&executed(4, 1, &add_member(D))?)?;
     assert_eq!(state.change_seq(&member_key(D)), Some(4));
-    state.apply_leaf(&joined(5, D, "member")?)?;
+    state.apply_leaf(&left(5, D, "member")?)?;
     assert_eq!(state.change_seq(&member_key(D)), Some(5));
-    state.apply_leaf(&left(6, D, "member")?)?;
-    assert_eq!(state.change_seq(&member_key(D)), Some(6));
     state.apply_leaf(&executed(
-        7,
+        6,
         2,
         &GovernanceAction::RemoveMember {
             did: did(D),
             reason: None,
         },
     )?)?;
-    assert_eq!(state.change_seq(&member_key(D)), Some(7));
+    assert_eq!(state.change_seq(&member_key(D)), Some(6));
     assert!(!state.members().contains_key(D));
     Ok(())
 }
