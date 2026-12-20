@@ -919,8 +919,10 @@ fn conf_021_weeks_offline_classification() {
     );
 
     print_step(2, "Verify reset request domain separator");
-    let domain = b"SCP-RESET-REQUEST-V1:";
-    assert_eq!(domain.len(), 21);
+    assert_eq!(
+        scp_protocol::context::governance::wire::RESET_REQUEST_SEPARATOR,
+        "SCP-RESET-REQUEST-V2:"
+    );
 
     println!("  PASS: Weeks offline classification verified");
 }
