@@ -64,9 +64,8 @@ pub enum AadForm {
     MemberCommit,
     /// A context leaf's Commit (kind 0x10): the block alone, 32,805 bytes.
     ContextLeafCommit,
-    /// A member's application message or governance message (kind 0x02 or
-    /// 0x03): `ad` alone, 99 bytes.
-    MemberApplication,
+    /// A member's message (kind 0x02 or 0x03): `ad` alone, 99 bytes.
+    Message,
 }
 
 impl AadForm {
@@ -76,86 +75,86 @@ impl AadForm {
         match self {
             Self::MemberCommit => MEMBER_COMMIT_AAD_LEN,
             Self::ContextLeafCommit => GOVERNANCE_LEAF_BLOCK_LEN,
-            Self::MemberApplication => SUBMIT_AD_LEN,
+            Self::Message => SUBMIT_AD_LEN,
         }
     }
 }
 
-/// An `MLSMessage`'s `authenticated_data`, split by its form.
+/// A member Commit's `authenticated_data` (kind 0x01): its first 99 bytes
+/// are `ad` and its last 32,805 the governance leaf block (§5.16.5;
+/// §7.3.1.1 "Wire placement").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AadParts<'a> {
-    /// A member Commit's `ad` and the block after it.
-    MemberCommit {
-        /// The first 99 bytes.
-        ad: &'a [u8; SUBMIT_AD_LEN],
-        /// The last 32,805 bytes.
-        block: &'a [u8; GOVERNANCE_LEAF_BLOCK_LEN],
-    },
-    /// A context leaf's Commit's block.
-    ContextLeafCommit {
-        /// All 32,805 bytes.
-        block: &'a [u8; GOVERNANCE_LEAF_BLOCK_LEN],
-    },
-    /// A member's message's `ad`.
-    MemberApplication {
-        /// All 99 bytes.
-        ad: &'a [u8; SUBMIT_AD_LEN],
-    },
+pub struct MemberCommitAad<'a> {
+    /// The submission header.
+    pub ad: &'a [u8; SUBMIT_AD_LEN],
+    /// The governance leaf block.
+    pub block: &'a [u8; GOVERNANCE_LEAF_BLOCK_LEN],
 }
 
-impl<'a> AadParts<'a> {
-    /// The `ad` bytes, in the two forms that carry one.
-    #[must_use]
-    pub const fn ad(&self) -> Option<&'a [u8; SUBMIT_AD_LEN]> {
-        match *self {
-            Self::MemberCommit { ad, .. } | Self::MemberApplication { ad } => Some(ad),
-            Self::ContextLeafCommit { .. } => None,
-        }
-    }
-
-    /// The governance leaf block, in the two forms that carry one.
-    #[must_use]
-    pub const fn block(&self) -> Option<&'a [u8; GOVERNANCE_LEAF_BLOCK_LEN]> {
-        match *self {
-            Self::MemberCommit { block, .. } | Self::ContextLeafCommit { block } => Some(block),
-            Self::MemberApplication { .. } => None,
-        }
+impl<'a> MemberCommitAad<'a> {
+    /// Splits a member Commit's `authenticated_data`.
+    ///
+    /// # Errors
+    ///
+    /// [`SubmissionError::AadLength`] when `aad` is not 32,904 bytes.
+    pub fn read(aad: &'a [u8]) -> Result<Self, SubmissionError> {
+        let wrong = || SubmissionError::AadLength {
+            form: AadForm::MemberCommit,
+            len: aad.len(),
+        };
+        let (ad, block) = aad.split_first_chunk().ok_or_else(wrong)?;
+        Ok(Self {
+            ad,
+            block: block.try_into().map_err(|_| wrong())?,
+        })
     }
 }
 
-/// Splits `aad` in `form` (§5.16.5 "Submission"; §7.3.1.1 "Canonical
-/// encoding").
-///
-/// A member Commit's splits into its first 99 bytes and its last 32,805, a
-/// context leaf's Commit's is the block alone, and a member message's is
-/// `ad` alone.
-///
-/// # Errors
-///
-/// [`SubmissionError::AadLength`] when `aad` is not the one length `form`
-/// has.
-pub fn split_authenticated_data(
-    form: AadForm,
-    aad: &[u8],
-) -> Result<AadParts<'_>, SubmissionError> {
-    let wrong = || SubmissionError::AadLength {
-        form,
-        len: aad.len(),
-    };
-    match form {
-        AadForm::MemberCommit => {
-            let (ad, block) = aad.split_at_checked(SUBMIT_AD_LEN).ok_or_else(wrong)?;
-            Ok(AadParts::MemberCommit {
-                ad: ad.try_into().map_err(|_| wrong())?,
-                block: block.try_into().map_err(|_| wrong())?,
-            })
-        }
-        AadForm::ContextLeafCommit => Ok(AadParts::ContextLeafCommit {
-            block: aad.try_into().map_err(|_| wrong())?,
-        }),
-        AadForm::MemberApplication => Ok(AadParts::MemberApplication {
-            ad: aad.try_into().map_err(|_| wrong())?,
-        }),
+/// A context leaf's Commit's `authenticated_data` (kind 0x10): the
+/// governance leaf block alone (§7.3.1.1 "Canonical encoding").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextLeafCommitAad<'a> {
+    /// The governance leaf block.
+    pub block: &'a [u8; GOVERNANCE_LEAF_BLOCK_LEN],
+}
+
+impl<'a> ContextLeafCommitAad<'a> {
+    /// Reads a context leaf's Commit's `authenticated_data`.
+    ///
+    /// # Errors
+    ///
+    /// [`SubmissionError::AadLength`] when `aad` is not 32,805 bytes.
+    pub fn read(aad: &'a [u8]) -> Result<Self, SubmissionError> {
+        Ok(Self {
+            block: aad.try_into().map_err(|_| SubmissionError::AadLength {
+                form: AadForm::ContextLeafCommit,
+                len: aad.len(),
+            })?,
+        })
+    }
+}
+
+/// A member message's `authenticated_data` (kind 0x02 or 0x03): `ad`
+/// alone (§5.16.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageAad<'a> {
+    /// The submission header.
+    pub ad: &'a [u8; SUBMIT_AD_LEN],
+}
+
+impl<'a> MessageAad<'a> {
+    /// Reads a member message's `authenticated_data`.
+    ///
+    /// # Errors
+    ///
+    /// [`SubmissionError::AadLength`] when `aad` is not 99 bytes.
+    pub fn read(aad: &'a [u8]) -> Result<Self, SubmissionError> {
+        Ok(Self {
+            ad: aad.try_into().map_err(|_| SubmissionError::AadLength {
+                form: AadForm::Message,
+                len: aad.len(),
+            })?,
+        })
     }
 }
 
@@ -232,9 +231,6 @@ pub enum SubmissionError {
     /// A field is too long for its `BE32` length prefix.
     #[error("{0:?} is longer than a BE32 length holds")]
     FieldTooLong(SubmissionField),
-    /// `ad` is not 99 bytes.
-    #[error("ad is {0} bytes, expected 99")]
-    AdLength(usize),
     /// `ad` does not open with `"SCP-SUBMIT-AD-V1:"`.
     #[error("ad does not open with SCP-SUBMIT-AD-V1:")]
     AdTag,
@@ -335,14 +331,13 @@ pub enum CheckedHeader {
     },
 }
 
-/// Reads `mls`'s clear header, checks that its `content_type` is `expected`,
-/// and splits its `authenticated_data` in `form`.
+/// Reads `mls`'s clear header, checks that its `content_type` is
+/// `expected`, and returns its `authenticated_data`.
 fn read_paired_mls(
     kind_byte: u8,
     mls: &[u8],
     expected: MlsContentType,
-    form: AadForm,
-) -> Result<AadParts<'_>, SubmissionError> {
+) -> Result<&[u8], SubmissionError> {
     let header = MlsMessageHeader::decode(mls)?;
     if header.content_type != expected {
         return Err(SubmissionError::ContentType {
@@ -350,22 +345,22 @@ fn read_paired_mls(
             content_type: header.content_type,
         });
     }
-    split_authenticated_data(form, header.authenticated_data)
+    Ok(header.authenticated_data)
 }
 
 /// The rules a member's Commit (kind 0x01) and a context leaf's Commit
 /// (kind 0x10) share: `mls` is an `MLSMessage` of `content_type` whose
-/// `authenticated_data` has `form`'s length, and `side` takes the Commit
-/// form.
-fn check_commit<'a>(
+/// `authenticated_data` the kind's form reader `read` accepts, and `side`
+/// takes the Commit form.
+fn check_commit<'a, A>(
     kind_byte: u8,
     mls: &'a [u8],
     content_type: MlsContentType,
-    form: AadForm,
+    read: fn(&'a [u8]) -> Result<A, SubmissionError>,
     side: &[u8],
-) -> Result<(AadParts<'a>, CommitSide), SubmissionError> {
-    let parts = read_paired_mls(kind_byte, mls, content_type, form)?;
-    Ok((parts, CommitSide::decode(side)?))
+) -> Result<(A, CommitSide), SubmissionError> {
+    let aad = read(read_paired_mls(kind_byte, mls, content_type)?)?;
+    Ok((aad, CommitSide::decode(side)?))
 }
 
 impl SubmissionError {
@@ -448,22 +443,78 @@ pub(crate) fn put_prefixed<E>(
 /// The 99-byte header that a kind 0x01, 0x02 or 0x03 submission's
 /// `MLSMessage` carries at the start of its `authenticated_data`, and that a
 /// subscriber envelope carries first (§5.16.5 "Submission").
+///
+/// [`Self::new`] computes `side_hash` from the `side` it is given, and
+/// [`Self::decode`] reads the five fields from the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubmitAd {
+    kind: AdKind,
+    head_position: u64,
+    head_entry_digest: [u8; 32],
+    sender_seq: u64,
+    side_hash: [u8; 32],
+}
+
+/// The fields [`SubmitAd::new`] builds an `ad` from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmitAdFields<'a> {
     /// The submission's `kind` (0x01, 0x02 or 0x03), with a Commit's
     /// `class`.
     pub kind: AdKind,
-    /// The position of the last chain entry its sender verified.
+    /// The position of the last chain entry the sender verified.
     pub head_position: u64,
     /// The `entry_digest` at `head_position`.
     pub head_entry_digest: [u8; 32],
     /// The sender's sequence number for this submission.
     pub sender_seq: u64,
-    /// `SHA-256(side)`.
-    pub side_hash: [u8; 32],
+    /// The submission's `side`, whose SHA-256 is `side_hash`.
+    pub side: &'a [u8],
 }
 
 impl SubmitAd {
+    /// The `ad` of a submission with `fields`, its `side_hash` SHA-256 of
+    /// `fields.side`.
+    #[must_use]
+    pub fn new(fields: SubmitAdFields<'_>) -> Self {
+        Self {
+            kind: fields.kind,
+            head_position: fields.head_position,
+            head_entry_digest: fields.head_entry_digest,
+            sender_seq: fields.sender_seq,
+            side_hash: Sha256::digest(fields.side).into(),
+        }
+    }
+
+    /// The submission's `kind`, with a Commit's `class`.
+    #[must_use]
+    pub const fn kind(&self) -> AdKind {
+        self.kind
+    }
+
+    /// The position of the last chain entry the sender verified.
+    #[must_use]
+    pub const fn head_position(&self) -> u64 {
+        self.head_position
+    }
+
+    /// The `entry_digest` at `head_position`.
+    #[must_use]
+    pub const fn head_entry_digest(&self) -> &[u8; 32] {
+        &self.head_entry_digest
+    }
+
+    /// The sender's sequence number for this submission.
+    #[must_use]
+    pub const fn sender_seq(&self) -> u64 {
+        self.sender_seq
+    }
+
+    /// SHA-256(`side`).
+    #[must_use]
+    pub const fn side_hash(&self) -> &[u8; 32] {
+        &self.side_hash
+    }
+
     /// The 99 bytes of `ad`.
     #[must_use]
     pub const fn encode(&self) -> [u8; SUBMIT_AD_LEN] {
@@ -484,32 +535,30 @@ impl SubmitAd {
         out
     }
 
-    /// Reads `ad` from exactly 99 bytes.
+    /// Reads `ad` from its 99 bytes.
     ///
     /// # Errors
     ///
-    /// [`SubmissionError::AdLength`] when `bytes` is not 99 bytes,
-    /// [`SubmissionError::AdTag`] when it does not open with the separator,
-    /// [`SubmissionError::UnknownKind`] for a kind byte outside 0x01 to 0x05,
-    /// [`SubmissionError::KindClass`] for a class its kind does not carry,
-    /// and [`SubmissionError::KindCarriesNoAd`] for kind 0x04 or 0x05.
-    pub fn decode(bytes: &[u8]) -> Result<Self, SubmissionError> {
-        if bytes.len() != SUBMIT_AD_LEN {
-            return Err(SubmissionError::AdLength(bytes.len()));
-        }
+    /// [`SubmissionError::AdTag`] when the bytes do not open with the
+    /// separator, [`SubmissionError::UnknownKind`] for a kind byte outside
+    /// 0x01 to 0x05, [`SubmissionError::KindClass`] for a class its kind
+    /// does not carry, and [`SubmissionError::KindCarriesNoAd`] for kind
+    /// 0x04 or 0x05.
+    pub fn decode(bytes: &[u8; SUBMIT_AD_LEN]) -> Result<Self, SubmissionError> {
+        // Every read below is within the 99 bytes the type fixes, so none
+        // returns `None`; one that did would be a separator fault.
         let mut reader = Reader::new(bytes);
-        let truncated = SubmissionError::AdLength(bytes.len());
         if reader.take(SUBMIT_AD_TAG.len()) != Some(SUBMIT_AD_TAG.as_slice()) {
             return Err(SubmissionError::AdTag);
         }
-        let kind = reader.u8().ok_or_else(|| truncated.clone())?;
-        let class = reader.u8().ok_or_else(|| truncated.clone())?;
+        let kind = reader.u8().ok_or(SubmissionError::AdTag)?;
+        let class = reader.u8().ok_or(SubmissionError::AdTag)?;
         Ok(Self {
             kind: AdKind::try_from(SubmissionKind::decode(kind, class)?)?,
-            head_position: reader.u64().ok_or_else(|| truncated.clone())?,
-            head_entry_digest: reader.array().ok_or_else(|| truncated.clone())?,
-            sender_seq: reader.u64().ok_or_else(|| truncated.clone())?,
-            side_hash: reader.array().ok_or(truncated)?,
+            head_position: reader.u64().ok_or(SubmissionError::AdTag)?,
+            head_entry_digest: reader.array().ok_or(SubmissionError::AdTag)?,
+            sender_seq: reader.u64().ok_or(SubmissionError::AdTag)?,
+            side_hash: reader.array().ok_or(SubmissionError::AdTag)?,
         })
     }
 }
@@ -633,25 +682,20 @@ impl Submission {
         let kind_byte = self.kind.byte();
         match self.kind.pairing() {
             SubmissionPairing::Commit { content_type } => {
-                let (parts, side) = check_commit(
+                let (aad, side) = check_commit(
                     kind_byte,
                     &self.mls,
                     content_type,
-                    AadForm::MemberCommit,
+                    MemberCommitAad::read,
                     &self.side,
                 )?;
-                let ad = self.check_ad(parts)?;
+                let ad = self.check_ad(aad.ad)?;
                 Ok(CheckedHeader::Commit { ad, side })
             }
             SubmissionPairing::Message { content_type } => {
-                let parts = read_paired_mls(
-                    kind_byte,
-                    &self.mls,
-                    content_type,
-                    AadForm::MemberApplication,
-                )?;
+                let aad = MessageAad::read(read_paired_mls(kind_byte, &self.mls, content_type)?)?;
                 Ok(CheckedHeader::Message {
-                    ad: self.check_ad(parts)?,
+                    ad: self.check_ad(aad.ad)?,
                 })
             }
             SubmissionPairing::NoMls => {
@@ -695,10 +739,10 @@ impl Submission {
         Ok(())
     }
 
-    /// Decodes the `ad` in `parts` and compares its `kind`, `class`,
-    /// `sender_seq` and `side_hash` with this submission's.
-    fn check_ad(&self, parts: AadParts<'_>) -> Result<SubmitAd, SubmissionError> {
-        let ad = SubmitAd::decode(parts.ad().map_or(&[][..], |ad| ad.as_slice()))?;
+    /// Decodes `ad` and compares its `kind`, `class`, `sender_seq` and
+    /// `side_hash` with this submission's.
+    fn check_ad(&self, ad: &[u8; SUBMIT_AD_LEN]) -> Result<SubmitAd, SubmissionError> {
+        let ad = SubmitAd::decode(ad)?;
         self.compare_ad(&ad)?;
         Ok(ad)
     }
@@ -836,7 +880,7 @@ impl ContextCommitItem {
             kind.byte(),
             &self.mls,
             content_type,
-            AadForm::ContextLeafCommit,
+            ContextLeafCommitAad::read,
             &self.side,
         )?;
         Ok(side)
