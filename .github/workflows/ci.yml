@@ -5557,7 +5557,11 @@ jobs:
   # The timeout comes from measured runs of this job's steps on 2026-12-19: on an
   # empty cache the job took 639 s, 522 s of it compiling OpenSSL, SQLCipher and the
   # crate; restoring the warmed group it took 93 s, 5 s of it compiling. The test
-  # itself takes 11 to 13 s.
+  # itself takes 11 to 13 s. A run finds no cache only when the group's key prefix
+  # changed and cache-warm.yml has not yet written the new entry: the key carries the
+  # root Cargo.toml's digest, the toolchain, and cache-warm.yml's digest. The cold
+  # run builds the OpenSSL whose exit behaviour the test proves, so it stays inside
+  # the 15-minute timeout rather than being skipped.
   sqlite-exit-windows:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.sqlite-exit == 'true'
