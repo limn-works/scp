@@ -7,42 +7,54 @@
 //! one blob"; `09-security-model.md` §9.18.11).
 //!
 //! I1: no input panics the reader. A single blob that reads carries a record
-//! of at most `MAX_RECORD_CHUNK_BYTES`, and `0x00` followed by its record is its input. A first blob that
-//! reads holds exactly its kind's fields, an `A` of at most
-//! `MAX_RECORD_HEAD_BYTES`, a `len(R)` within its kind's bound, and
-//! `len(R) > MAX_RECORD_CHUNK_BYTES`, so `k = ⌈len(R) / MAX_RECORD_CHUNK_BYTES⌉ ≥ 2`; its fields, `len(R)` and `k`
+//! of at most `MAX_RECORD_CHUNK_BYTES`, and `0x00` followed by its record is
+//! its input. A first blob that reads holds exactly its kind's fields, an `A`
+//! of at most `MAX_RECORD_HEAD_BYTES`, a `len(R)` within its kind's bound and
+//! longer than `MAX_RECORD_CHUNK_BYTES`, and
+//! `k = ⌈len(R) / MAX_RECORD_CHUNK_BYTES⌉`; its fields, `len(R)` and `k`
 //! re-encode to every input byte before the `k` chunk hashes, which follow
 //! them to the input's end. Authorizing it names exactly `k` chunk routes.
+//!
+//! I2: an input whose first byte is 0xff picks a record length from its next
+//! four bytes, up to 2 × `MAX_RECORD_CHUNK_BYTES` + 1. Founding evidence of
+//! that length posts in one blob exactly when the length is at most
+//! `MAX_RECORD_CHUNK_BYTES`, and reads back whole through every carrier step.
 
 use libfuzzer_sys::fuzz_target;
+use scp_protocol::context::evidence::{Evidence, FoundingEvidence};
+use scp_protocol::context::record_carrier::testing::{PassingCheck, PlainSeal};
 use scp_protocol::context::record_carrier::{
-    CarrierKind, ConsentCheck, HeadCheck, HeadRefusal, MAX_RECORD_CHUNK_BYTES,
-    MAX_RECORD_HEAD_BYTES, ReadPost, read_post,
+    CarrierKind, CarrierRead, CarrierRecord, ConsentCheck, HeadRefusal, MAX_RECORD_CHUNK_BYTES,
+    MAX_RECORD_HEAD_BYTES, PostedRecord, ReadPost,
 };
 
-struct Pass(CarrierKind);
+struct Consenting;
 
-impl HeadCheck for Pass {
-    fn kind(&self) -> CarrierKind {
-        self.0
-    }
-
-    fn check(&self, _head_fields: &[Vec<u8>]) -> Result<(), HeadRefusal> {
-        Ok(())
-    }
-}
-
-impl ConsentCheck for Pass {
+impl ConsentCheck for Consenting {
     fn accept(&self, _structural: &[u8]) -> Result<(), HeadRefusal> {
         Ok(())
     }
 }
 
-fuzz_target!(|data: &[u8]| {
+fn read(kind: CarrierKind) -> CarrierRead<'static> {
+    match kind {
+        CarrierKind::FoundingEvidence => CarrierRead::FoundingEvidence {
+            check: &PassingCheck,
+            seal: &PlainSeal,
+        },
+        CarrierKind::InvitationBundle => CarrierRead::InvitationBundle {
+            check: &PassingCheck,
+            consent: &Consenting,
+            seal: &PlainSeal,
+        },
+    }
+}
+
+fn read_any(data: &[u8]) {
     for kind in [CarrierKind::FoundingEvidence, CarrierKind::InvitationBundle] {
-        match read_post(kind, data) {
+        match read(kind).read(data) {
             Ok(ReadPost::Single(record)) => {
-                assert!(data.len() - 1 <= MAX_RECORD_CHUNK_BYTES);
+                assert!(record.len() <= MAX_RECORD_CHUNK_BYTES);
                 assert_eq!(data[0], 0x00);
                 assert_eq!(record, &data[1..]);
             }
@@ -57,10 +69,7 @@ fuzz_target!(|data: &[u8]| {
                 }
                 assert!(a.len() <= MAX_RECORD_HEAD_BYTES);
                 let k = first.chunk_count();
-                // The form predicate: a first blob's record is longer than
-                // one chunk, so it has at least two.
                 assert!(first.record_len() > MAX_RECORD_CHUNK_BYTES as u64);
-                assert!(k >= 2);
                 assert!(first.record_len() <= kind.max_record_len());
                 assert_eq!(
                     u64::try_from(k).unwrap(),
@@ -73,15 +82,63 @@ fuzz_target!(|data: &[u8]| {
                 prefix.extend_from_slice(&u32::try_from(k).unwrap().to_be_bytes());
                 assert_eq!(&data[..prefix.len()], prefix.as_slice());
                 assert_eq!(data.len(), prefix.len() + 32 * k);
-                let check = Pass(kind);
-                let consent = match kind {
-                    CarrierKind::InvitationBundle => Some(&check as &dyn ConsentCheck),
-                    CarrierKind::FoundingEvidence => None,
-                };
-                let head = first.authorize(&check, consent).unwrap();
+                let head = first.authorize().unwrap();
                 assert_eq!(head.chunk_routes().len(), k);
             }
             Err(_) => {}
         }
+    }
+}
+
+/// Founding evidence with every field empty but `g` is 29 bytes long.
+const EMPTY_EVIDENCE_LEN: usize = 29;
+
+fn round_trip(pick: [u8; 4]) {
+    let span = 2 * MAX_RECORD_CHUNK_BYTES + 2 - EMPTY_EVIDENCE_LEN;
+    let len = EMPTY_EVIDENCE_LEN + usize::try_from(u32::from_be_bytes(pick)).unwrap() % span;
+    let evidence = FoundingEvidence::new(
+        vec![0x67; len - EMPTY_EVIDENCE_LEN],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let posted = CarrierRecord::FoundingEvidence {
+        evidence: &evidence,
+        seal: &PlainSeal,
+    }
+    .post()
+    .unwrap();
+    let reader = read(CarrierKind::FoundingEvidence);
+    let record = match posted {
+        PostedRecord::Single { blob } => {
+            assert!(len <= MAX_RECORD_CHUNK_BYTES);
+            match reader.read(&blob).unwrap() {
+                ReadPost::Single(record) => record,
+                ReadPost::First(_) => panic!("a single blob read as a first blob"),
+            }
+        }
+        PostedRecord::Chunked { first_blob, chunks } => {
+            assert!(len > MAX_RECORD_CHUNK_BYTES);
+            let ReadPost::First(first) = reader.read(&first_blob).unwrap() else {
+                panic!("a first blob read as a single blob");
+            };
+            let mut head = first.authorize().unwrap();
+            for (index, chunk) in (0u32..).zip(&chunks) {
+                head.accept_chunk(index, &chunk.blob).unwrap();
+            }
+            head.finish().unwrap()
+        }
+    };
+    assert_eq!(record.len(), len);
+    assert_eq!(record, Evidence::Founding(evidence).encode().unwrap());
+}
+
+fuzz_target!(|data: &[u8]| {
+    read_any(data);
+    if let [0xff, a, b, c, d, ..] = *data {
+        round_trip([a, b, c, d]);
     }
 });
