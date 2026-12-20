@@ -11370,7 +11370,10 @@
         "crates/scp-identity/src/kel/create.rs",
         "crates/scp-identity/src/kel/create_tests.rs",
         "crates/scp-testing/src/conformance/next_set_custody.rs",
-        ".docs/specs/09-security-model.md"
+        ".docs/specs/09-security-model.md",
+        "crates/scp-identity/src/kel/error.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs",
+        ".docs/specs/03-identity.md"
       ],
       "description": "Architecture slice S8, the Rust core of the headless floor. On the headless profile, `09-security-model.md` §9.7.4.1 item 4 requires the floor of ADR-054, pre-rotation custody substrate isolation: an independent-principal KMS, HSM or cloud-vault backend, whose commitment entry records `CustodyType::Hsm` (§9.7.4.2 definitions, \"Custody type\"). SCP ships no key-service client: a Rust caller supplies the floor as a `NextSetCustody` whose `custody_kind()` is `PreRotationCustodyKind::IndependentPrincipalBackend`, and `Identity::create` on `Headless` without one fails closed with `IdentityError::NoIndependentSubstrate`. This story adds that kind, the `RestorePurpose` argument of `NextSetCustody::restore`, the method-by-profile offer in scp-did, and `scp_did::check_headless_next_set`, the floor rule of §9.7.4.1 item 4, \"The headless floor in a set\", for a next set of any size; `Identity::create` applies it to the one-member next set it builds. The copyable custody is SCP-390, the next-set widening is SCP-391, the bridge callbacks and SDK host adapters are SCP-392, the FIDO2 hardware custody is SCP-393, and the floor rule at a reveal is SCP-305's.",
       "acceptanceCriteria": [
@@ -15678,7 +15681,7 @@
         "crates/scp-platform/src/next_set/",
         "crates/scp-platform/Cargo.toml"
       ],
-      "description": "A FIDO2 security token over CTAP as a `KeyEventSigner` and a `NextSetCustody` for `PreRotationCustodyKind::HardwareSecurityKey` (`09-security-model.md` §9.7.4.1 item 4). Held: Alec decides whether SCP ships a custody for either hardware method (`00-open-questions.md` §Identity and Custody, \"Whether SCP ships a FIDO2 or HSM next-set custody\"), and no work starts before he rules. On `Headless` a FIDO2 token sits only beside the floor that SCP-311's `check_headless_next_set` requires.",
+      "description": "A FIDO2 security token over CTAP as a `KeyEventSigner` and a `NextSetCustody` for `PreRotationCustodyKind::HardwareSecurityKey` (`09-security-model.md` §9.7.4.1 item 4). Held: Alec decides whether hardware next-set custody ships in the same release as the software and callback custodies (`00-open-questions.md` §Identity and Custody, \"Whether hardware next-set custody ships with the software and callback custodies\"), and no work starts before he rules. On `Headless` a FIDO2 token sits only beside the floor that SCP-311's `check_headless_next_set` requires.",
       "acceptanceCriteria": [
         "A FIDO2 token over CTAP is a `KeyEventSigner` and a `NextSetCustody` for `PreRotationCustodyKind::HardwareSecurityKey`, returning `IndexedSignature::WebAuthnAssertion` over `change.key_event_challenge()`: a test against a CTAP fake (`09-security-model.md` §9.7.4.1)",
         "No unwrap() or expect() in library code"
