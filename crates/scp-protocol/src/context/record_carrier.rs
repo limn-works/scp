@@ -16,7 +16,7 @@
 //! `scp-protocol` holds no I/O, so the reader is a state machine: the caller
 //! opens each blob it fetches and hands the bytes in.
 //!
-//! One predicate, [`travels_single`], decides the form for the writer and
+//! One predicate, `travels_single`, decides the form for the writer and
 //! the reader alike: `R` travels as `0x00 ‖ R` when `len(R)` is at most
 //! `MAX_RECORD_CHUNK_BYTES`, and chunked otherwise, so a chunked record has
 //! `k ≥ 2`.
@@ -416,7 +416,7 @@ fn manifest_hash(manifest: &[u8]) -> [u8; 32] {
 
 /// `chunk_route_i = SHA-256("SCP-RECORD-CHUNK-V1:" ‖ manifest_hash ‖ BE32(i))`.
 ///
-/// Private: only a writer's [`post`] and an authorized reader name a chunk
+/// Private: only a writer's [`CarrierRecord::post`] and an authorized reader name a chunk
 /// route.
 fn chunk_route(manifest_hash: &[u8; 32], index: u32) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -485,7 +485,7 @@ pub enum CarrierRecord<'a> {
 }
 
 impl CarrierRecord<'_> {
-    /// Seals the record for posting: in one blob when [`travels_single`]
+    /// Seals the record for posting: in one blob when `travels_single`
     /// holds for its length, and otherwise as a first blob and at least two
     /// chunks.
     ///
