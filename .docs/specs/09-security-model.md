@@ -3558,7 +3558,7 @@ Implementations reproduce these vectors:
 - **Tier 3 against tier 1 and 2.** A tier 3 preimage starts with `scp-push-b` and a `"scp-push-registration"` preimage starts with `scp-push-r`, so the two preimages differ at their tenth byte whatever URL and target follow. A tier 3 address therefore never takes the bridge node's own reserved push routing ID, or any other node's. The prefix is a separator of its own because appending the target to the `"scp-push-registration"` form does not keep the two apart: the preimage takes `bridge_target` as 32 opaque bytes, and a target whose 32 bytes are printable ASCII makes the preimage of the bridge URL with that target equal the `"scp-push-registration"` preimage of the bridge URL followed by those 32 characters. A party that chooses the target can choose characters that extend the bridge URL into another string that canonicalizes, so the two preimages would name one routing ID; the separate prefix keeps the forms apart for every target.
 - **Tier 3 against tier 3.** The target is fixed at 32 bytes and ends the preimage, so a preimage splits into its URL and its target at exactly one point. Two tier 3 addresses whose URL or target differ therefore have different preimages and different routing IDs: a node behind one bridge node and a node behind another, or two nodes behind one bridge node, each hold their own ID.
 
-Implementations reproduce this vector, whose inputs are entry 3, the fourth entry, of Vector 48 in `25-test-vectors.md` §25.28:
+Implementations reproduce this vector, whose inputs are Vector 70c's in `25-test-vectors.md` §25.28:
 
 | Input or output | Value |
 |-----------------|-------|

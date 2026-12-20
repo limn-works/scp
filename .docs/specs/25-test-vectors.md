@@ -2016,7 +2016,7 @@ Signature, secondary key (579 bytes on the wire):
 
 `09-security-model.md` §9.5.2 states the `PushRegistration` and `PushDeregistration` signature preimages, and §9.18.2 states the two push routing ID derivations. A signer signs, and a relay verifies, the SHA-256 of a preimage. The registrant is the §25.1 sender fixture in its 56-byte `scp:` text form. The token is the 8 bytes `0123456789abcdef`. The registration carries the two routing IDs `SHA-256("SCP test vector push routing id 1")` and `SHA-256("SCP test vector push routing id 2")`, platform APNs (`0x01`) and timestamp 1700000000; the deregistration carries platform FCM (`0x02`) and timestamp 1700000300. Each preimage ends with the canonical relay URL under a 4-byte length and then `bridge_target`, 32 bare bytes.
 
-Relays A and B are reached at their `"scp-push-registration"` IDs, so each of their preimages ends with the absent value `SHA-256(0x00)`. The bridge entry is Vector 48's entry 3: its URL is the bridge relay's own, and its `bridgeTarget` is Vector 48's. Its preimages end with that target, and its push routing ID is the tier 3 form `SHA-256("scp-push-bridge:" || canonical bridge_url || bridge_target)`, which differs from the bridge relay's own `"scp-push-registration"` ID.
+Relays A and B are reached at their `"scp-push-registration"` IDs, so each of their preimages ends with the absent value `SHA-256(0x00)`. The bridge address is a `NodeAddress` whose `url` is the bridge node's URL `wss://bridge.example.com/scp/v1` and whose `bridge_target` is Vector 41's key-event routing id, the identity routing ID of `10-infrastructure-and-self-hosting.md` §10.12.4.1 (`09-security-model.md` §9.5.2, **NodeAddress**). Its preimages end with that target, and its push routing ID is the tier 3 form `SHA-256("scp-push-bridge:" || canonical bridge_url || bridge_target)`, which differs from the bridge relay's own `"scp-push-registration"` ID.
 
 ```
 70a — relay A, "wss://relay.example", no target
@@ -2058,7 +2058,7 @@ Relays A and B are reached at their `"scp-push-registration"` IDs, so each of th
       push routing ID, SHA-256("scp-push-registration" || url):
       b2f96d91d7b43038f18f9d1b686a5e033f8e07635e9baa819754d6a829942fcd
 
-70c — Vector 48's entry 3, "wss://bridge.example.com/scp/v1"
+70c — the bridge address, "wss://bridge.example.com/scp/v1"
       bridgeTarget:
       94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a
       PushRegistration preimage (237 bytes):

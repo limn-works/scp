@@ -1067,40 +1067,43 @@
       "severity": "major",
       "status": "pending",
       "files": [
-        "crates/scp-kel/src/service_record.rs",
-        "crates/scp-kel/src/lib.rs",
-        "crates/scp-did/src/document.rs",
-        "crates/scp-did/src/lib.rs",
+        "crates/scp-protocol/src/node/service.rs",
+        "crates/scp-protocol/src/node/mod.rs",
+        "crates/scp-protocol/src/discovery/push.rs",
+        "crates/scp-node/tests/public_records.rs",
+        "crates/scp-runtime/tests/test_vectors.rs",
         ".docs/specs/25-test-vectors.md",
+        ".docs/specs/03-identity.md",
+        ".docs/specs/09-security-model.md",
+        ".docs/specs/13-versioning-and-protocol-evolution.md",
+        ".docs/adrs/phase-2.md",
         "scripts/gen-test-vectors-p256.py",
-        "crates/scp-runtime/tests/test_vectors.rs"
+        "scripts/check-test-vectors-p256.py"
       ],
-      "description": "Implements the signed service record's bytes (`03-identity.md` §3.10.13 **The record's bytes**). No Rust code builds the §3.10.13 preimage today: `crates/scp-kel/src/routing.rs` derives only the record's `scp:svc:` address, so this story owns the whole encoder and its decoder for every entry type. Each entry encodes as its three strings `id`, `type` and `serviceEndpoint`, and no entry type carries anything after them; every device derives an `IdentityPrivateState` target's derivation id from its URL (§3.7). An `SCPNode` entry names a node by URL alone and binds no node key; tier 3 bridge fields live in the context's `NodeAddress` (`09-security-model.md` §9.5.2), not in the service record (`18-addressability-and-deployment.md` §18.2.1). The `wrappingKey` writer and reader this story carried before 2026-11-02 are withdrawn, because the node backend design makes `SCPNode` a URL only. `25-test-vectors.md` Vector 48 on main still carries the relay-era layout (`SCPRelay` entries with `bridgeTarget` and `wrappingKey`), so this story re-pins it to the §3.10.13 layout. File locations, function names and type names are indicators.",
+      "description": "Implements the signed service record's bytes (`03-identity.md` §3.10.13 **The record's bytes**). SCP-366 built the record's codec in `crates/scp-protocol/src/node/service.rs`, which a node's `scp:svc:` admission decodes with, and SCP-394 removed the derivation id from it; this story makes that codec the one encoder of the §3.10.13 preimage, adds the record type `ServiceRecord` that `03-identity.md` §3.10.10's `fallback_set` reads, applies §18.2.1's entry rule to the record's `SCPNode` entries, and pins the bytes to Vector 48. Each entry encodes as its three strings `id`, `type` and `serviceEndpoint`, and no entry type carries anything after them; every device derives an `IdentityPrivateState` target's derivation id from its URL (§3.7). An `SCPNode` entry names a node by URL alone and binds no node key; tier 3 bridge fields live in the context's `NodeAddress` (`09-security-model.md` §9.5.2), not in the service record (`18-addressability-and-deployment.md` §18.2.1). No JSON encoding of the service record exists: its bytes travel in `09-security-model.md` §9.10.12's binary frame, and the `SCPRelay` entries of the legacy `DidDocument` in `crates/scp-did/src/document.rs` stay until SCP-315 deletes that file. The `wrappingKey` writer and reader this story carried before 2026-11-02 are withdrawn, because the node backend design makes `SCPNode` a URL only. `25-test-vectors.md` Vector 48 on main still carries the relay-era layout (`SCPRelay` entries with `bridgeTarget` and `wrappingKey`), so this story re-pins it to the §3.10.13 layout. File locations, function names and type names are indicators.",
       "acceptanceCriteria": [
         "Withdrawn 2026-11-02: `18-addressability-and-deployment.md` §18.2.1 makes `SCPNode` a URL only, so no `wrappingKey` rides in the service record. (was: JSON form (§18.2.1 **`wrappingKey`**): scp-did's `Service` carries `wrapping_key`, serialized as `wrappingKey`, 66 lowercase hex digits decoding to 33 bytes; a unit test round-trips a document holding a bridge entry with a `wrappingKey`, a bridge entry without one, and a plain entry, and only the first entry's JSON carries `wrappingKey`.)",
         "Withdrawn 2026-11-02: `18-addressability-and-deployment.md` §18.2.1 makes `SCPNode` a URL only, so no `wrappingKey` rides in the service record. (was: Reader rejections (§18.2.1 **`wrappingKey`**): `DidDocument::from_json` drops the entry, and keeps the record's other entries in their order, for each of these `wrappingKey` values, one test case each: 64 hex digits, 68 hex digits, 66 uppercase hex digits, a non-hex character, `null`, and 66 hex digits whose first byte is `0x04`; and for a valid `wrappingKey` on an `SCPRelay` entry with no `bridgeTarget` and on an entry whose `type` is not `SCPRelay`. A bridge entry with no `wrappingKey` is kept and `relay_services()` returns it.)",
         "Withdrawn 2026-11-02: `18-addressability-and-deployment.md` §18.2.1 makes `SCPNode` a URL only, so no `wrappingKey` rides in the service record. (was: Acceptance against the key state (§3.10.13, §18.2.1 **`wrappingKey`**): the function that returns a tier 3 entry's wrapping key takes the identity's resolved `KeyState` and returns the key only when its 33 bytes equal the `key` of a wrapping-key entry that `KeyState` lists `Current`, and takes that entry's device as the node's device. It returns the tier 3 entry as absent, one test per case, when the key state lists the named key `Superseded`, lists it `Compromised{from: N}`, lists it only in an entry that is not a wrapping-key entry, does not list it, and holds no `Current` wrapping-key entry; no signature of the entry's own changes that result.)",
         "Withdrawn 2026-11-02: `18-addressability-and-deployment.md` §18.2.1 makes `SCPNode` a URL only, so no `wrappingKey` rides in the service record. (was: Writer (§18.2.1 **`wrappingKey`**): a node on tier 3 publishes each bridge entry with `wrappingKey` equal to the key its identity's key state lists `Current` as the wrapping-key entry of the device whose instance runs the node, and publishes no `wrappingKey` on a non-bridge entry; an in-process test resolves the published record and compares the field with the key state.)",
-        "Encoder (`03-identity.md` §3.10.13 **The record's bytes**): one function computes the service record's signature preimage `\"SCP-SERVICE-RECORD-V1:\" || identifier || sequence || entries` under the `09-security-model.md` §9.5.1 construction for every entry type: each entry's `id`, `type` and `serviceEndpoint` under the variable-length rule, and nothing after the three strings for every entry type (indicator: `service_record_preimage` in `crates/scp-kel/src/service_record.rs`)",
+        "Encoder (`03-identity.md` §3.10.13 **The record's bytes**): one function computes the service record's signature preimage `\"SCP-SERVICE-RECORD-V1:\" || identifier || sequence || entries` under the `09-security-model.md` §9.5.1 construction for every entry type: each entry's `id`, `type` and `serviceEndpoint` under the variable-length rule, and nothing after the three strings for every entry type (indicator: `encode_service_record` in `crates/scp-protocol/src/node/service.rs`)",
         "Vector 48 (`25-test-vectors.md` §25.28) is re-pinned to that layout with at least one `SCPNode` entry and one `IdentityPrivateState` entry; `scripts/gen-test-vectors-p256.py` emits it, `python3.12 scripts/check-test-vectors-p256.py` passes, and a Rust known-answer test reproduces its `entries` field, its preimage and its canonical hash byte for byte",
-        "Decoder: the decoder re-parses Vector 48's preimage into the entries it encodes, and rejects the whole record when an entry's bytes do not parse, one test per case: trailing bytes after an entry, and an entry count that exceeds the entries present",
-        "JSON form (`18-addressability-and-deployment.md` §18.2.1): a reader rejects an `SCPNode` entry whose `serviceEndpoint` has no canonical form under `09-security-model.md` §9.18.2 (a query, a fragment, or user information) or whose canonical path does not end in `/scp/v1`, routes to no such entry, and keeps the record's other entries in their order: one test per cause",
-        "No service-record type carries `wrappingKey` or `bridgeTarget`: `git grep -e wrappingKey -e wrapping_key -- crates/scp-did crates/scp-kel` prints nothing, and an entry whose JSON carries either field is read with the field ignored",
+        "Decoder: the decoder re-parses Vector 48's preimage into the entries it encodes, and rejects the whole record when an entry's bytes do not parse, one test per case: trailing bytes after an entry, and an entry count that exceeds the entries present; a count above `MAX_SERVICE_RECORD_ENTRIES` is refused as too many entries, and a count at or below the cap whose entries the bytes do not hold is refused as entries that do not parse, never as too many entries",
+        "Entry reader (`18-addressability-and-deployment.md` §18.2.1): the record's node-URL reader skips an `SCPNode` entry whose `serviceEndpoint` has no canonical form under `09-security-model.md` §9.18.2 (a query, a fragment, or user information) or whose canonical path does not end in `/scp/v1`, returns every other `SCPNode` URL in its canonical form and in record order, and leaves the record, its other entries and its signature check unchanged: one test per cause (indicator: `ServiceRecord::node_urls`)",
+        "No service-record type carries `wrappingKey` or `bridgeTarget`: `git grep -e wrappingKey -e wrapping_key -- crates/scp-did crates/scp-kel` and `git grep -n -i -e wrappingKey -e wrapping_key -e bridgeTarget -e bridge_target -- crates/scp-protocol/src/node/service.rs` print nothing, and the decoder refuses an `SCPNode` entry followed by a relay-era 32-byte `bridgeTarget`, or by a length-prefixed 33-byte `wrappingKey`, as bytes after the last entry",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
         "Add the §3.10.13 service-record preimage encoder and decoder for every entry type.",
         "Re-pin Vector 48 to the §3.10.13 layout and add the Rust known-answer test.",
-        "Reject an `SCPNode` entry without a canonical `/scp/v1` URL in the JSON reader.",
+        "Skip an `SCPNode` entry without a canonical `/scp/v1` URL in the record's node-URL reader.",
         "Withdrawn 2026-11-02: `SCPNode` carries a URL only, so no tier 3 wrapping key rides in the service record. (was: Add `wrapping_key` with a 66-digit lowercase hex serde helper to scp-did's `Service` and to `RelayService`'s bridge form, and drop every entry §18.2.1 rejects in the deserializer.)"
       ],
       "blockedBy": [
         "SCP-394"
       ],
-      "blockedByIssues": [
-        2874
-      ],
+      "blockedByIssues": [],
       "sources": [
         {
           "file": ".docs/specs/18-addressability-and-deployment.md",
@@ -1120,7 +1123,7 @@
         }
       ],
       "details": {
-        "crate": "scp-did",
+        "crate": "scp-protocol",
         "withdrawn": "2026-11-02: the `wrappingKey` writer and reader criteria are withdrawn because `18-addressability-and-deployment.md` §18.2.1 makes `SCPNode` a URL only; tier 3 bridge fields live in `NodeAddress` (`09-security-model.md` §9.5.2), which SCP-365 builds."
       }
     }
