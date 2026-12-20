@@ -358,13 +358,13 @@
         "crates/scp-protocol/src/context/host_assignment.rs",
         "crates/scp-protocol/src/context/mod.rs"
       ],
-      "description": "`05-contexts.md` §5.16.5 \"Host assignment\": each operator names, under its `#active` key, the host key and host wrapping key its running context uses. An assignment counts only when its `#active` signer is `Current` at acceptance. Assignments order by the signing key state's key-event-log position and then by `assign_seq`, and an assignment signed under a superseded key state is void, so a recovery outranks every assignment signed before it. An assignment names only a key that the operator's key-event log lists in a host role, which SCP-382 adds. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.5 \"Host assignment\": each operator names, under its `#active` key, the host key and host wrapping key its running context uses. An assignment counts as its operator's current assignment, or in a live record, only when its `#active` signer is `Current` at acceptance and the assignment is not void. Assignments order by the signing key state's key-event-log position and then by `assign_seq`. An assignment is void for a reader when its `key_state_head` is not on that reader's adopted log, when a later event on that log lists its signing `#active` key other than `Current`, or when a `RootRecovery` follows its `key_state_head`, so a recovery outranks every assignment signed before it, and an event that only adds, rotates or retires a host key voids none. An assignment names only a key that the operator's key-event log lists in a host role, which SCP-382 adds. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "The encoding and `assignment_digest` under `\"SCP-CONTEXT-HOST-ASSIGN-V1:\"` match a vector.",
-        "An assignment is accepted only when its `#active` signer is `Current` at acceptance.",
+        "An assignment is accepted as its operator's current assignment, or in a live record, only when its `#active` signer is `Current` at acceptance and the assignment is not void; an assignment that a start, host-change or move record carries is checked as log-anchored evidence at its `key_state_head`, and a later event that voids it leaves it in force at that record's position: one test each.",
         "Assignments order by the signing key state's key-event-log position, then by `assign_seq`.",
-        "An assignment under a superseded key state is void, so a pre-recovery assignment with `assign_seq` = `u64::MAX` loses to a post-recovery assignment.",
-        "An assignment naming a host key that is not in a host role is rejected.",
+        "An assignment is void when its `key_state_head` is not an event on the reader's adopted log, when an event after its `key_state_head` lists its signing `#active` key in a condition other than `Current`, or when a `RootRecovery` follows its `key_state_head`, so a pre-recovery assignment with `assign_seq` = `u64::MAX` loses to a post-recovery assignment: one test each for a `KeyState` that adds a host key (voids nothing), an `#active` drop followed by a re-listing (stays void), a `RootRecovery` that keeps `#active` (voids), and a `key_state_head` on a discarded fork (void).",
+        "An assignment is rejected unless its operator's key state at its `key_state_head` lists its host key `Current` in a host role with its `host_wrap_key`; no other identity's log decides it.",
         "`cargo test -p scp-protocol --features testing` passes."
       ],
       "actionItems": [
@@ -443,9 +443,9 @@
       "acceptanceCriteria": [
         "The entry preimage `\"SCP-CONTEXT-CHAIN-V2:\"` and the item hash `\"SCP-CONTEXT-ITEM-V1:\"` match vectors.",
         "`record_sig` is 161 bytes under `\"SCP-CONTEXT-RECORD-SIG-V1:\"`.",
-        "`OperatorRecordSigner` is constructible only from a host key that a current assignment names and that is `Current` in a host role, and a compile-fail test shows a chain entry has no signature constructor outside it.",
+        "`OperatorRecordSigner` is constructible only from a host key that a current assignment names and that the assigning operator's key state lists `Current` in a host role, and a compile-fail test shows a chain entry has no signature constructor outside it.",
         "The signer refuses a key that no assignment names and goes stale after a key-state update (tests `operator_record_signer_rejects_key_not_assigned` and `signer_stale_after_key_state_update`).",
-        "A verifier counts a signature only under a host key `Current` at its `key_state_head`."
+        "A verifier counts a signature only under a host key that the key-event log of the operator the signature names lists `Current` in a host role at its `key_state_head`."
       ],
       "actionItems": [
         "Add the chain entry, item hash and record signature codecs.",
@@ -552,7 +552,7 @@
       "description": "`05-contexts.md` §5.16.5 \"Acceptance\", \"Head re-attestation\" and \"Attribution\", and `09-security-model.md` §9.9.3: a chain entry is accepted live or log-anchored under the §5.16.5 rules; a head is re-attested under `\"SCP-CONTEXT-HEAD-REATTEST-V1:\"`; an equivocation proof (two entries for one position, each with `operator_threshold` signers) and a drop proof (a receipt plus a different entry) verify from their bytes and the signers' key-event logs and name each operator that signed both. Founding evidence in hash form is verified by recomputing `baseline_digest`. The founding-evidence tag 0x04 vector waits on the `ContextParams` form (plan section 2.3); this story covers the form. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "Live acceptance and log-anchored acceptance accept and reject as §5.16.5 states, one test per rule.",
-        "Head re-attestation (`\"SCP-CONTEXT-HEAD-REATTEST-V1:\"`) verifies.",
+        "Head re-attestation (`\"SCP-CONTEXT-HEAD-REATTEST-V1:\"`) verifies, and a member checking a backlog accepts each entry at or below a head re-attestation's position whose previous-entry digests link it to the re-attested entry, when the re-attesting key is `Current` in a host role and named by its operator's assignment in force there, and checks under attribution only the entries after that position: one test for a covered entry signed under a host key later marked `Compromised` (accepted) and one for an uncovered entry under that key (refused outside the member's first-seen record).",
         "An equivocation proof (two entries for one position, each with `operator_threshold` signers) and a drop proof (a receipt plus a different entry) verify from their bytes and the signers' key-event logs, and name each operator that signed both.",
         "A proof with fewer than `operator_threshold` signatures on any record is rejected.",
         "For founding evidence in hash form, the verifier recomputes `baseline_digest` from `bh` and checks each `v` field.",
@@ -698,10 +698,10 @@
         ".docs/standards/sdk-capability-matrix.json",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs"
       ],
-      "description": "`05-contexts.md` §5.16.1 and §5.16.2 \"Start\": a running context runs in a node on a computer and starts in one of three modes, `Found`, `Resume` and `Import`. Before it accepts submissions it checks that every genesis signature verifies, that its leaf operator's key-event log, as it resolves it from at least three nodes, lists its leaf host key `Current` in a host role, and that each operator's host assignment verifies and names a host key its host custody holds. After start it publishes an address record and accepts connections. A host key that stops being `Current` or assigned stops submissions. The host operation dispatches inside `scp-node` into the lifecycle domain. Until SCP-382 lands, `context_start` returns a typed error naming the missing host role (honest absence). The host surface ships only on computer SDKs (RCTX-045). Done story SCP-019 built member-side creation and records RCTX-015 in `details.superseded_by`. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.1 and §5.16.2 \"Start\": a running context runs in a node on a computer and starts in one of three modes, `Found`, `Resume` and `Import`. Before it accepts submissions it checks that every genesis signature verifies, that its leaf operator's key-event log, as it resolves it from at least three nodes, lists its leaf host key `Current` in a host role, and that each operator's host assignment verifies and names a host key and a host wrapping key its host custody holds. After start it publishes an address record and accepts connections. A host key that stops being `Current` or assigned stops submissions. The host operation dispatches inside `scp-node` into the lifecycle domain. Until SCP-388, the host-key write API story, lands, no production path lists a host key, so a production `context_start` refuses at check 2 with a typed error (honest absence). The host surface ships only on computer SDKs (RCTX-045). Done story SCP-019 built member-side creation and records RCTX-015 in `details.superseded_by`. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "`Found`, `Resume` and `Import` modes exist, and a `Found` start on a fresh store founds the group (RCTX-017).",
-        "Start refuses with a typed error, one test each: a genesis signature that fails; a leaf host key that is not `Current` in a host role in the leaf operator's log as resolved from at least three nodes; an assignment that fails or names a key the host custody lacks (`start_refuses_host_key_not_current`, `start_refuses_unassigned_host_key`).",
+        "Start refuses with a typed error, one test each: a genesis signature that fails; a leaf host key that is not `Current` in a host role in the leaf operator's log as resolved from at least three nodes; an assignment that fails, or names a host key or a host wrapping key that the host custody does not hold (`start_refuses_host_key_not_current`, `start_refuses_unassigned_host_key`, `start_refuses_host_wrap_key_not_held`).",
         "After start, the running context publishes an address record and accepts connections.",
         "A host key that stops being `Current` or assigned stops submissions with a typed error to the host.",
         "`scp_node::host::start_context` reaches the lifecycle domain helper, and `pipeline_wiring.rs` asserts that step.",
@@ -749,6 +749,8 @@
         "Node storage holds no plaintext (`node_sees_only_ciphertext` scans the store).",
         "An operator change, a host-key rotation, a retirement or compromise mark, and a move each draw a new key, re-seal, then delete old wraps and ciphertext (`state_key_rotates_on_host_key_rotation`, `former_wrap_key_opens_no_later_epoch`).",
         "A crash between re-seal and delete resumes at the highest `state_key_seq`.",
+        "A rotation, retirement or compromise mark draws a new storage key only when it is an event of the key-event log of the operator whose current assignment names that host key: a test marks the same key bytes `Compromised` in another identity's log and asserts `state_key_seq` unchanged.",
+        "When the leaf operator's assigned host key is rotated, retired or marked compromised, the running context draws the new storage key only once a host-change or move record names a host key `Current` in that operator's host role, and wraps it to that record's `host_wrap_key`; it never wraps a storage key to a host wrapping key whose host key the leaf operator's key state, at its latest adopted state, does not list `Current` in a host role: a test marks the leaf operator's host key compromised and asserts no new wrap before the host-change record and a wrap to the new `host_wrap_key` after it.",
         "A new leaf is never written under an old storage key."
       ],
       "actionItems": [
@@ -845,7 +847,7 @@
       "acceptanceCriteria": [
         "The old host stops accepting, appends the move record, and refuses later submissions with reason 9.",
         "`move_export` is HPKE Auth under `\"SCP-CONTEXT-MOVE-V1:\"` with the §5.16.2 `aad`.",
-        "`Import` checks the sender wrapping key, every imported entry's `operator_threshold` signatures, the genesis signatures, that the last entry is the move record, and that the assignments name held keys (`move_import_rejects_base_mode_forgery`, `move_import_verifies_chain_from_genesis`).",
+        "`Import` checks the sender wrapping key, every imported entry's `operator_threshold` signatures, the genesis signatures, that the last entry is the move record, that the assignments name host keys and host wrapping keys the host custody holds, and checks under attribution only the entries after the last head re-attestation's position, accepting each entry at or below it whose previous-entry digests link it to the re-attested entry when the re-attesting key is `Current` in a host role and named by its operator's assignment in force there (`move_import_rejects_base_mode_forgery`, `move_import_verifies_chain_from_genesis`, `move_import_rejects_wrap_key_not_held`, `move_import_accepts_entries_covered_by_head_reattestation`).",
         "The import rebuilds per §5.16.2 item 10, draws a new storage key and replaces the context leaf before it accepts submissions.",
         "The old host deletes its state when shown a later entry signed by the new host, and `old_host_address_record_loses_after_move` passes.",
         "`context_move_export` and `context_move_import` reach the lifecycle domain, `pipeline_wiring.rs` asserts both steps, and each is exported on the computer bridges, wrapped in the computer SDKs and listed in the capability matrix."
@@ -864,6 +866,10 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.2 Running Context"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
         }
       ],
       "details": {}
@@ -887,6 +893,11 @@
         "Every member rejects any other Commit at that position.",
         "`context_update_run` follows §5.16.3's bound.",
         "The storage key is replaced before the leaf, in one step.",
+        "The running context replaces its context leaf after a rotation or compromise mark of its leaf operator's attesting host key only when that event is in the leaf operator's own key-event log: a test marks the same key bytes `Compromised` in another identity's log and asserts no Replacement.",
+        "A stopped running context still appends a host-change record whose assignment names a host key `Current` in its operator's host role and held in its host custody, refuses one whose host key is not, and accepts submissions again once its host key is `Current` in a host role and named by its operator's current host assignment: a test per case.",
+        "Routine order: after the operator lists a successor host key, a host-change record names it, and the operator retires the old key as `Retired`, the running context signs no record under the old key after the host-change record and accepts submissions after it: a test.",
+        "Compromise order: after one `KeyState` drops the old host key as `Compromised{from: N}` and installs its successor, the running context stops accepting submissions, wraps no storage key to the old key's host wrapping key, appends a host-change record naming the successor and signed under it, replaces its storage key to the successor's host wrapping key and then its context leaf, and accepts submissions again: a test asserts each step.",
+        "After an operator's log drops a host key and every running context on that host computer whose assignment named it has completed its storage-key replacement and its leaf replacement, the host custody destroys the private halves of that host key and its host wrapping key, and not before: a test with two running contexts naming one host key asserts both halves present after the first context's replacements and absent after the second's.",
         "`pipeline_wiring.rs` asserts that the lifecycle domain's host-change step reaches the Replacement."
       ],
       "actionItems": [
@@ -905,6 +916,18 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.13.3 Creation"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.4 Key Lifecycle"
         }
       ],
       "details": {}
@@ -1180,6 +1203,7 @@
         "The running context accepts a list only under a `Current` `#active` key, a non-decreasing `key_state_head` and a larger `seq`.",
         "No list appears as a chain item.",
         "The running context keeps every block interval.",
+        "The member client seals a block list only when the leaf operator's key state, at the latest state that member has adopted for that operator, lists the host key its current assignment names `Current` in a host role, and otherwise refuses with a typed error: a test marks that host key compromised and asserts the refusal and no seal.",
         "The member client resends on change, after a move record and after a leaf-operator change (`block_list_record_submitted_on_change`).",
         "`pipeline_wiring.rs` asserts the messaging domain's block-list step, and `member_block` and `member_unblock` are exported on every bridge, wrapped in every SDK and listed in the capability matrix."
       ],
@@ -2007,11 +2031,11 @@
         ".docs/standards/sdk-capability-matrix.json",
         "scripts/check-host-targets.sh"
       ],
-      "description": "`05-contexts.md` §5.16.1: a running context runs in a node on a computer. The Python, TypeScript-on-Node, Swift macOS and Kotlin JVM SDKs expose `context_start`, `context_stop` and `host_key_generate`; iOS and Android SDKs expose no host operation. A new gate, `scripts/check-host-targets.sh`, fails when `scp-node` or a `scp-runtime*` crate enters the iOS, Android or wasm dependency tree, and a fixture proves it fails. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.1: a running context runs in a node on a computer. The Python, TypeScript-on-Node, Swift macOS and Kotlin JVM SDKs expose `context_start`, `context_stop` and `host_key_generate`; iOS and Android SDKs expose none of the three; they expose the identity operations `add_host_key`, `rotate_host_key` and `retire_host_key` (SCP-388), because a phone may hold the root that signs a host-key change. A new gate, `scripts/check-host-targets.sh`, fails when `scp-node` or a `scp-runtime*` crate enters the iOS, Android or wasm dependency tree, and a fixture proves it fails. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "Python, TypeScript-on-Node, Swift macOS and Kotlin JVM expose `context_start`, `context_stop` and `host_key_generate`.",
         "`scripts/check-host-targets.sh` fails when `scp-node` or a `scp-runtime*` crate enters the iOS, Android or wasm dependency tree, proved by a fixture.",
-        "iOS and Android SDKs expose no host operation.",
+        "iOS and Android SDKs expose none of `context_start`, `context_stop` and `host_key_generate`; they expose `add_host_key`, `rotate_host_key` and `retire_host_key` (SCP-379), because a phone may hold the root that signs a host-key change.",
         "The capability matrix lists the three host operations for the computer SDKs only."
       ],
       "actionItems": [
@@ -2021,7 +2045,8 @@
       ],
       "blockedBy": [
         "RCTX-015",
-        "RCTX-043"
+        "RCTX-043",
+        "SCP-388"
       ],
       "sources": [
         {
