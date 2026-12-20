@@ -22,9 +22,10 @@ use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
 use super::{
-    FirstSeen, HeldGenesis, Reader, SUBMIT_AD_LEN, Submission, SubmissionError, SubmissionField,
-    SubmissionKind, SubmitAd, put_prefixed,
+    FirstSeen, HeldGenesis, SUBMIT_AD_LEN, Submission, SubmissionError, SubmissionField,
+    SubmissionKind, SubmitAd, read_var,
 };
+use crate::bytes::{Reader, put_var};
 use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
 
 /// The domain separator of `subscriber_digest`.
@@ -78,9 +79,8 @@ impl SubscriberEnvelope {
         out.extend_from_slice(&self.ad.encode());
         out.extend_from_slice(&self.key_state_head);
         out.extend_from_slice(&self.signature);
-        put_prefixed(&mut out, &self.payload, || {
-            SubmissionError::FieldTooLong(SubmissionField::Payload)
-        })?;
+        put_var(&mut out, &self.payload)
+            .ok_or(SubmissionError::FieldTooLong(SubmissionField::Payload))?;
         Ok(out)
     }
 
@@ -98,7 +98,7 @@ impl SubscriberEnvelope {
         let ad = SubmitAd::decode(&reader.array().ok_or(Cut(F::Ad))?)?;
         let key_state_head = reader.array().ok_or(Cut(F::KeyStateHead))?;
         let signature = reader.array().ok_or(Cut(F::Signature))?;
-        let payload = reader.prefixed(Cut(F::PayloadLength), Cut(F::Payload))?;
+        let payload = read_var(&mut reader, Cut(F::PayloadLength), Cut(F::Payload))?;
         if reader.remaining() != 0 {
             return Err(SubmissionError::TrailingBytes(reader.remaining()));
         }
