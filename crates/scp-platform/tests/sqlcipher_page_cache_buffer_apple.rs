@@ -26,15 +26,15 @@ const KEY: &[u8; 32] = b"SCP page-cache buffer test key!!";
 #[test]
 fn apple_storage_refuses_a_page_cache_buffer() {
     // `SQLite`'s largest page size, so every page fits a slot.
-    let pool = page_cache_buffer::install(65_536);
+    let fence = page_cache_buffer::install(65_536);
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
     let database = dir.path().join("scp.db");
-    let e = AppleStorage::open(&pool, dir.path(), KEY)
+    let e = AppleStorage::open(&fence, dir.path(), KEY)
         .err()
         .expect("AppleStorage::open must refuse a process whose SQLite serves pages from a page-cache buffer");
     page_cache_buffer::assert_refused_before_open(
-        &pool,
+        &fence,
         "AppleStorage::open",
         &e.to_string(),
         &database,

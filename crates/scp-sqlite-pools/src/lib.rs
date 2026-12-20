@@ -219,7 +219,7 @@ pub use rusqlite::{
 pub const EXIT_GRACE: Duration = Duration::from_secs(1);
 
 /// How long the exit fence waits in total, counted from the moment it sets the
-/// pool's `exiting` flag, before it reports [`PoolsError::ConnectionsStillHeld`]
+/// fence's `exiting` flag, before it reports [`PoolsError::ConnectionsStillHeld`]
 /// (spec §17.6, Connections at Process Exit).
 pub const EXIT_LIMIT: Duration = Duration::from_secs(10);
 

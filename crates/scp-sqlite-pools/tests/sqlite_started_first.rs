@@ -1,5 +1,5 @@
 //! Code that starts `SQLite` before the first `scp_sqlite_pools::ConnectionFence`
-//! makes the crate's configuration call return `SQLITE_MISUSE`, and every pool
+//! makes the crate's configuration call return `SQLITE_MISUSE`, and every fence
 //! constructor in the process then refuses before its probe opens a
 //! connection, so no open can run (spec §17.6, `SQLCipher` configuration).
 //! The crate's unit test `open_refuses_when_configuration_failed_and_opens_nothing`
@@ -24,7 +24,7 @@ fn every_pool_refuses_after_sqlite_started_first() {
         "ConnectionFence::new must refuse when SQLite started before the configuration call, got \
          {fence:?}"
     );
-    // The record lasts for the process: a later pool refuses with the same
+    // The record lasts for the process: a later fence refuses with the same
     // code, and so does the explicit configuration call.
     let later = scp_sqlite_pools::ConnectionFence::new();
     assert!(
