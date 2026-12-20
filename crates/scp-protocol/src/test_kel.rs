@@ -1,6 +1,8 @@
-//! Key-event logs for the crate's tests: an identity whose one root key
-//! signs each event, with spec 25's seed-to-scalar rule for every key, and
-//! the key state the verdict classifier accepts over its log.
+//! Key-event logs for tests and fuzz targets.
+//!
+//! An identity whose one root key signs each event, with spec 25's
+//! seed-to-scalar rule for every key, and the key state the verdict
+//! classifier accepts over its log.
 
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_did::{
@@ -18,14 +20,17 @@ use scp_kel::{
 };
 use sha2::{Digest, Sha256};
 
+/// A test's result, with any error boxed.
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// The P-256 key spec 25 derives from 32 bytes of `seed`.
+#[must_use]
 pub fn key(seed: u8) -> P256SecretKey {
     P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[seed; 32])
 }
 
 /// The compressed point of [`key`].
+#[must_use]
 pub fn point(seed: u8) -> [u8; 33] {
     key(seed).public_key().to_compressed()
 }
@@ -34,6 +39,7 @@ pub fn point(seed: u8) -> [u8; 33] {
 /// log's last event.
 pub struct Identity {
     root: P256SecretKey,
+    /// The identity's identifier.
     pub identifier: Identifier,
     units: Vec<Vec<u8>>,
     /// The preimage digest of the log's last event, the identity's
@@ -72,6 +78,10 @@ fn unit(encoded: &EncodedPreimage, root: &P256SecretKey) -> TestResult<Vec<u8>> 
 
 /// An inception with one root member at threshold 1, one `#active` key and
 /// a commitment to one next key.
+///
+/// # Errors
+///
+/// A signing, encoding or key-event-log error, boxed.
 pub fn incept(root_seed: u8, active_seed: u8, next_seed: u8) -> TestResult<Identity> {
     let root = key(root_seed);
     let snapshot = KeyStateSnapshot {
@@ -113,6 +123,10 @@ impl Identity {
     /// The log extended by a `KeyState` that installs `active_seed`'s key and
     /// drops every earlier `#active` key `Superseded`, in R3's snapshot
     /// order: kept entries, the installed key, the dropped entries.
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed.
     pub fn rotate(mut self, active_seed: u8) -> TestResult<Self> {
         let (dropped, kept): (Vec<KeyEntry>, Vec<KeyEntry>) = self
             .snapshot
@@ -163,10 +177,16 @@ impl Identity {
         }
     }
 
-    /// The key state a first-contact resolution of the log accepts, through
-    /// the verdict classifier, the one constructor of a `ResolvedState`
-    /// (`03-identity.md` §3.10.10): two sources, read to the end under two
-    /// distinct proven operator keys, serve the log (§9.7.4.2 R11's floor).
+    /// The key state a first-contact resolution of the log accepts.
+    ///
+    /// It comes through the verdict classifier, the one constructor of a
+    /// `ResolvedState` (`03-identity.md` §3.10.10): two sources, read to the
+    /// end under two distinct proven operator keys, serve the log (§9.7.4.2
+    /// R11's floor).
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed.
     pub fn resolved(&self) -> TestResult<ResolvedState> {
         let source = |name: &str, operator: u8| SourceRead {
             name: name.to_owned(),
@@ -194,6 +214,10 @@ impl Identity {
     /// The log as a validating store holds it: every unit admitted as one
     /// frame by a `RetainedLog`, the one constructor of a `RetainedChain`
     /// (`03-identity.md` §3.10.10).
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed.
     pub fn retained(&self) -> TestResult<RetainedChain> {
         let mut log = RetainedLog::new(self.identifier);
         let units: Vec<&[u8]> = self.units.iter().map(Vec::as_slice).collect();
@@ -204,6 +228,10 @@ impl Identity {
     }
 
     /// The replay of [`Self::chain`] at its head.
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed.
     pub fn replayed(&self) -> TestResult<ReplayedState> {
         Ok(replay(&self.chain()?))
     }
