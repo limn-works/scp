@@ -226,6 +226,21 @@ pub(crate) fn host_entry_at(
         }))
 }
 
+/// The host-role entry `Current` at the head of `resolved`'s chain whose key
+/// is `host_key`, when `resolved` is `operator`'s (`05-contexts.md` §5.16.5,
+/// "A host key that a current assignment names counts only while it stays
+/// `Current` in its operator's host role").
+pub(crate) fn current_host(
+    resolved: &impl KeyStateSource,
+    operator: &Identifier,
+    host_key: &[u8; 33],
+) -> Result<HostEntry, AnchoredKeyError> {
+    if resolved.identifier() != operator {
+        return Err(AnchoredKeyError::IdentityMismatch);
+    }
+    current_host_entry(&resolved.key_state().keys, host_key)
+}
+
 /// The one entry of `keys` that lists `host_key` `Current` in a `Host` role.
 /// A key appears in one entry of a snapshot (R3), so a second match, an
 /// entry of another role or condition, and bytes that are no P-256 point
@@ -320,8 +335,29 @@ mod tests {
             Err(AnchoredKeyError::IdentityMismatch)
         );
         assert_eq!(
+            current_host(&b_state, &v.identifier, &point(0x54)),
+            Err(AnchoredKeyError::IdentityMismatch)
+        );
+        assert_eq!(
             host_entry_at(&v.resolved()?, &v.identifier, &v.head, &point(0x54))?,
             AnchoredHost::Uncompromised(host(0x54, 0x55))
+        );
+        Ok(())
+    }
+
+    /// `current_host` reads the head: a host key `Current` there passes, and
+    /// one a later event dropped does not.
+    #[test]
+    fn current_host_refuses_after_drop() -> TestResult {
+        let installed = incept(0x51, 0x52, 0x53)?.install_hosts(&[(0x54, 0x55)])?;
+        assert_eq!(
+            current_host(&installed.resolved()?, &installed.identifier, &point(0x54))?,
+            host(0x54, 0x55)
+        );
+        let dropped = installed.drop_host(0x54, KeyCondition::Retired)?;
+        assert_eq!(
+            current_host(&dropped.resolved()?, &dropped.identifier, &point(0x54)),
+            Err(AnchoredKeyError::HostKeyNotCurrent)
         );
         Ok(())
     }

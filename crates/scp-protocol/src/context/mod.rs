@@ -48,7 +48,8 @@ pub use broadcast_content::{BroadcastContent, BroadcastContentError};
 pub use chain::{
     ChainEntry, ChainEntryFields, ChainError, ChainField, ChainItem, CountedRecordSig,
     ENTRY0_PREVIOUS, HostKeyStanding, MAX_OPERATORS, RECORD_SIG_LEN, ReceivedChainEntry,
-    ReceivedRecordSig, RecordSig, RecordSigError, entry_digest, item_hash, signer_digest,
+    ReceivedRecordSig, RecordSig, RecordSigError, RecordSigRequest, RecordSigRequestConfig,
+    RecordSigRequestError, entry_digest, item_hash, signer_digest,
 };
 pub use export::{EXPORT_SCOPE_TAG_FULL, EXPORT_SCOPE_TAG_PUBLIC};
 pub use governance::{
