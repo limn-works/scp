@@ -361,12 +361,16 @@ private suspend fun opOutletRegister(args: JsonObject): JsonObject =
                 name = PARITY_OUTLET_NAME,
                 description = "parity harness probe outlet",
                 kind = uniffi.scp.OutletKind.ACTION,
+                readsContext = emptyList(),
+                declaredCapabilities = emptyList(),
                 inputSchemaJson = inputSchema,
                 outputSchemaJson = outputSchema,
+                aggregateSchemaJson = null,
                 operatorDid = identity.did(),
                 testVectorsJson = null,
-                implementationHash = null,
-                cost = null
+                implementationHash = ByteArray(32) { 0xAB.toByte() },
+                cost = null,
+                messageCatalog = emptyList()
             )
         )
         buildJsonObject { put("outlet_id", JsonPrimitive(outletId)) }

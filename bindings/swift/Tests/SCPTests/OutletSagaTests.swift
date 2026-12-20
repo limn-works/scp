@@ -264,6 +264,35 @@ final class OutletSagaTests: XCTestCase {
         }
     }
 
+    /// The real bridge refuses a definition missing a signed term (spec
+    /// section 5.4.1) or naming an unknown read area, so this registration
+    /// succeeds only when the generated record carries each term.
+    func testRegisterOutletCarriesReadAreasACapabilityAndATwoEntryCatalog() async throws {
+        let identity = try await createInMemoryIdentity(scp)
+        let context = try await makeContext(identity: identity)
+        let outletId = try await context.registerOutlet(
+            OutletDefinition(
+                name: "summarizer",
+                description: "Summarizes recent messages",
+                kind: .query,
+                readsContext: [.messages, .membership],
+                declaredCapabilities: ["messages:read"],
+                inputSchemaJson: #"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}}}"#,
+                outputSchemaJson: #"{"type":"object","properties":{"summary":{"type":"string"}}}"#,
+                aggregateSchemaJson: nil,
+                operatorDid: identity.did(),
+                testVectorsJson: nil,
+                implementationHash: Data(repeating: 0xCD, count: 32),
+                cost: nil,
+                messageCatalog: [
+                    OutletMessageTemplate(key: "summary.ready", template: "The summary is ready."),
+                    OutletMessageTemplate(key: "summary.empty", template: "No message matched.")
+                ]
+            )
+        )
+        XCTAssertEqual(outletId, "outlet-summarizer")
+    }
+
     // MARK: - Fixtures
 
     private func weatherOutlet(operatorDid: String) -> OutletDefinition {
@@ -271,12 +300,16 @@ final class OutletSagaTests: XCTestCase {
             name: "weather",
             description: "Get current weather for a city",
             kind: .action,
+            readsContext: [],
+            declaredCapabilities: [],
             inputSchemaJson: #"{"type":"object","properties":{"city":{"type":"string"},"unit":{"type":"string"}},"required":["city"]}"#,
             outputSchemaJson: #"{"type":"object","properties":{"tempC":{"type":"number"},"condition":{"type":"string"}}}"#,
+            aggregateSchemaJson: nil,
             operatorDid: operatorDid,
             testVectorsJson: "[]",
-            implementationHash: nil,
-            cost: nil
+            implementationHash: Data(repeating: 0xAB, count: 32),
+            cost: nil,
+            messageCatalog: []
         )
     }
 }

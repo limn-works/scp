@@ -501,6 +501,10 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         name: "echo",
         description: "Echoes input",
         kind: "action",
+        readsContext: new Set(),
+        declaredCapabilities: [],
+        messageCatalog: [],
+        implementationHash: new Uint8Array(32).fill(0xab),
         inputSchema: {
           type: "object",
           properties: { input: { type: "string" }, mode: { type: "string" } },
@@ -517,6 +521,36 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       expect(outletId.length).toBeGreaterThan(0);
     });
 
+    test("registers an outlet with read areas, a capability and a two-entry catalog", async () => {
+      const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const ctx = await napi.contextCreate(
+        identity,
+        JSON.stringify({ ceiling: ["outlet:register", "messages:read"] }),
+      );
+      // The bridge refuses a definition missing any signed term, and refuses an
+      // unknown read-area name, so the registration succeeds only when the SDK
+      // carries every term in the bridge's form.
+      const outletId = await napi.outletRegister(ctx, {
+        name: "summarizer",
+        description: "Summarizes recent messages",
+        kind: "query",
+        readsContext: new Set(["membership", "messages"]),
+        declaredCapabilities: ["messages:read"],
+        messageCatalog: [
+          { key: "summary.ready", template: "The summary is ready." },
+          { key: "summary.empty", template: "No message matched." },
+        ],
+        implementationHash: new Uint8Array(32).fill(0xcd),
+        inputSchema: {
+          type: "object",
+          properties: { query: { type: "string" }, limit: { type: "integer" } },
+        },
+        outputSchema: { type: "object", properties: { summary: { type: "string" } } },
+        operator: identity.did,
+      });
+      expect(outletId).toBe("outlet-summarizer");
+    });
+
     test("invokes a registered outlet", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
@@ -530,6 +564,10 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         name: "test-outlet",
         description: "A test outlet",
         kind: "action",
+        readsContext: new Set(),
+        declaredCapabilities: [],
+        messageCatalog: [],
+        implementationHash: new Uint8Array(32).fill(0xab),
         inputSchema: {
           type: "object",
           properties: { x: { type: "number" }, y: { type: "number" } },
@@ -565,6 +603,10 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
           name: `priced-outlet-${amount}`,
           description: "A outlet with a large per-invocation cost",
           kind: "action",
+          readsContext: new Set(),
+          declaredCapabilities: [],
+          messageCatalog: [],
+          implementationHash: new Uint8Array(32).fill(0xab),
           inputSchema: {
             type: "object",
             properties: { a: { type: "string" }, b: { type: "number" } },
@@ -598,6 +640,10 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
           name: "negative-cost-outlet",
           description: "invalid",
           kind: "action",
+          readsContext: new Set(),
+          declaredCapabilities: [],
+          messageCatalog: [],
+          implementationHash: new Uint8Array(32).fill(0xab),
           inputSchema: {
             type: "object",
             properties: { a: { type: "string" }, b: { type: "number" } },
@@ -624,6 +670,10 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         name: "verify-me",
         description: "Outlet for verification",
         kind: "action",
+        readsContext: new Set(),
+        declaredCapabilities: [],
+        messageCatalog: [],
+        implementationHash: new Uint8Array(32).fill(0xab),
         inputSchema: {
           type: "object",
           properties: { query: { type: "string" }, limit: { type: "number" } },
@@ -1826,6 +1876,10 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         name: "e2e-outlet",
         description: "End-to-end test outlet",
         kind: "action",
+        readsContext: new Set(),
+        declaredCapabilities: [],
+        messageCatalog: [],
+        implementationHash: new Uint8Array(32).fill(0xab),
         inputSchema: {
           type: "object",
           properties: { value: { type: "number" }, mode: { type: "string" } },
@@ -2707,17 +2761,21 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       );
     }
 
-    // Externally-tagged `GovernanceAction::RegisterOutlet` for the saga outlet.
-    // Two input + two output properties clear the §9.2.1 specificity floor of
-    // 2. `implementation_hash` is a 32-element JSON number array (serde expects
-    // a fixed `[u8; 32]`). `operator_did` is a required string (not nullable).
-    // Registering this into B's actor state via governance is what the saga's
-    // Prepare-B requires.
+    // Externally-tagged `GovernanceAction::RegisterOutlet` for the saga outlet,
+    // carrying the outlet's registration terms (spec 05 §5.4.1). Two input +
+    // two output properties clear the §9.2.1 specificity floor of 2.
+    // `implementation_hash` is a 32-element JSON number array (serde expects a
+    // fixed `[u8; 32]`); `reads_context` is the read-area bit set; an absent
+    // aggregate schema is `null`. Registering this into B's actor state via
+    // governance is what the saga's Prepare-B requires.
     function registerOutletActionJson(operatorDid: string): string {
       return JSON.stringify({
         RegisterOutlet: {
           registration: {
             outlet_id: OUTLET_ID,
+            kind: "action",
+            reads_context: 0,
+            declared_capabilities: [],
             name: OUTLET_NAME,
             description: `Outlet: ${OUTLET_NAME}`,
             schema: {
@@ -2729,13 +2787,14 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
                 type: "object",
                 properties: { sum: { type: "number" }, ok: { type: "number" } },
               },
+              aggregate_schema: null,
             },
-            implementation_hash: new Array(32).fill(0),
+            implementation_hash: new Array(32).fill(0xab),
             test_vectors: [],
             operator_did: operatorDid,
             cost: null,
+            message_catalog: [],
             registered_at: 0,
-            signature: [],
           },
         },
       });

@@ -37,6 +37,8 @@ import uniffi.scp.GovernanceModel
 import uniffi.scp.MemoryScope
 import uniffi.scp.OutletDefinition
 import uniffi.scp.OutletKind
+import uniffi.scp.OutletMessageTemplate
+import uniffi.scp.OutletReadArea
 import uniffi.scp.SagaResult
 import uniffi.scp.ScpException
 import uniffi.scp.StorageConfig
@@ -348,6 +350,64 @@ class OutletSagaTest {
         }
     }
 
+    /**
+     * The real bridge refuses a definition missing a signed term (spec section
+     * 5.4.1) or naming an unknown read area, so this registration succeeds only
+     * when the generated record carries each term to the bridge.
+     */
+    @Test
+    fun `outletRegister carries read areas, a capability and a two-entry catalog`() {
+        runBlocking {
+            val scp = SCP(StorageConfig.InMemory)
+            try {
+                scp.configureLocalTransport(localDid = "did:key:z6MkKotlinOutletTermsTest")
+                val identity = scp.identityCreateInMemory()
+                val handle = scp.contextCreate(identity = identity, params = makeParams())
+                val outletId =
+                    scp.outletRegister(
+                        handle = handle,
+                        definition =
+                            OutletDefinition(
+                                name = "summarizer",
+                                description = "Summarizes recent messages",
+                                kind = OutletKind.QUERY,
+                                readsContext = listOf(OutletReadArea.MESSAGES, OutletReadArea.MEMBERSHIP),
+                                declaredCapabilities = listOf("messages:read"),
+                                inputSchemaJson =
+                                    """{"type":"object","properties":{"query":{"type":"string"},""" +
+                                        """"limit":{"type":"integer"}}}""",
+                                outputSchemaJson = """{"type":"object","properties":{"summary":{"type":"string"}}}""",
+                                aggregateSchemaJson = null,
+                                operatorDid = identity.did(),
+                                testVectorsJson = null,
+                                implementationHash = ByteArray(32) { 0xCD.toByte() },
+                                cost = null,
+                                messageCatalog =
+                                    listOf(
+                                        OutletMessageTemplate(
+                                            key = "summary.ready",
+                                            template = "The summary is ready.",
+                                        ),
+                                        OutletMessageTemplate(
+                                            key = "summary.empty",
+                                            template = "No message matched.",
+                                        ),
+                                    ),
+                            ),
+                    )
+                assertEquals("outlet-summarizer", outletId)
+            } finally {
+                val shutdownBridge =
+                    CoroutineBridge(
+                        nativeBindings = ConformanceStubBindings(),
+                        ioDispatcher = Dispatchers.IO,
+                        cpuDispatcher = Dispatchers.Default,
+                    )
+                scp.shutdown(shutdownBridge, 1.seconds)
+            }
+        }
+    }
+
     // ── Fixtures ──────────────────────────────────────────────────────────
 
     private fun makeParams(): ContextParams =
@@ -382,6 +442,10 @@ class OutletSagaTest {
             name = "weather",
             description = "Get current weather for a city",
             kind = OutletKind.ACTION,
+            readsContext = emptyList(),
+            declaredCapabilities = emptyList(),
+            aggregateSchemaJson = null,
+            messageCatalog = emptyList(),
             inputSchemaJson =
                 """{"type":"object","properties":{"city":{"type":"string"},""" +
                     """"unit":{"type":"string"}},"required":["city"]}""",
@@ -390,7 +454,7 @@ class OutletSagaTest {
                     """"condition":{"type":"string"}}}""",
             operatorDid = operatorDid,
             testVectorsJson = "[]",
-            implementationHash = null,
+            implementationHash = ByteArray(32) { 0xAB.toByte() },
             cost = null,
         )
 }

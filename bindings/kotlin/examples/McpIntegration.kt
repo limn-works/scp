@@ -19,11 +19,21 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.putJsonArray
+import uniffi.scp.OutletKind
 import works.limn.scp.CustodyType
 import works.limn.scp.OutletDefinition
 import works.limn.scp.bridge.CoroutineBridge
+import java.io.File
+import java.security.MessageDigest
 
-fun mcpIntegrationExample(bridge: CoroutineBridge) = runBlocking {
+/**
+ * @param implementationArtifact The artifact that implements the outlet; its
+ *   SHA-256 is the registration's implementation hash (spec section 5.4.1).
+ */
+fun mcpIntegrationExample(
+    bridge: CoroutineBridge,
+    implementationArtifact: File,
+) = runBlocking {
     val operatorHandle = bridge.identity.create(CustodyType.ENCRYPTED_FILE)
     println("Operator handle: $operatorHandle")
 
@@ -45,6 +55,11 @@ fun mcpIntegrationExample(bridge: CoroutineBridge) = runBlocking {
     val outlet = OutletDefinition(
         name = "summarize",
         description = "Summarize text content",
+        kind = OutletKind.QUERY,
+        readsContext = emptySet(),
+        declaredCapabilities = emptyList(),
+        messageCatalog = emptyList(),
+        implementationHashHex = MessageDigest.getInstance("SHA-256").digest(implementationArtifact.readBytes()).joinToString("") { "%02x".format(it) },
         inputSchemaJson = """{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}""",
         outputSchemaJson = """{"type":"object","properties":{"summary":{"type":"string"}}}""",
         operatorDid = "did:dht:z6MkOperator",

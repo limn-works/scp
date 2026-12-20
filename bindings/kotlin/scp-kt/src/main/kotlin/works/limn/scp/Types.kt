@@ -13,10 +13,15 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import uniffi.scp.OutletKind
+import uniffi.scp.OutletMessageTemplate
+import uniffi.scp.OutletReadArea
 import uniffi.scp.ScpException
 import works.limn.scp.bridge.BridgeException
 import java.text.Normalizer
@@ -188,22 +193,38 @@ data class OutletCost(
  *   for [OutletKind.QUERY], `outlet_call:{id}` for [OutletKind.ACTION]). Required —
  *   [OutletKind.ACTION] is the fail-safe default an undeclared kind must never
  *   silently adopt, so callers declare it explicitly.
+ * @property readsContext The areas of context content the executor reads (spec section
+ *   5.4.1 `reads_context`). Empty: it reads none.
+ * @property declaredCapabilities Spec section 5.3.1 capability names the executor exercises
+ *   through the invoker's handle, ascending by UTF-8 bytes with no repeats.
+ * @property messageCatalog The outlet's message catalog, in the order the registration commits.
  * @property inputSchemaJson JSON Schema for outlet input (as a JSON string).
  * @property outputSchemaJson JSON Schema for outlet output (as a JSON string).
+ * @property aggregateSchemaJson JSON Schema of a streamed invocation's terminal aggregate
+ *   (spec section 5.4.5), or null when the outlet declares none.
  * @property operatorDid DID of the outlet operator (responsible party).
+ * @property implementationHashHex The 32-byte SHA-256 of the outlet's implementation artifact
+ *   as 64 hex characters (spec section 5.4.1).
  * @property testVectorsJson Test vectors for integrity verification (serialized as JSON string).
- * @property implementationHashHex SHA-256 hash of the implementation binary as hex string.
  * @property cost Optional per-invocation cost metadata (spec section 5.4.1).
+ *
+ * `kind`, `readsContext`, `declaredCapabilities`, `messageCatalog` and
+ * `implementationHashHex` have no default: each is a term of the registration
+ * the operator signs, so the caller chooses it.
  */
 data class OutletDefinition(
     val name: String,
     val description: String,
     val kind: OutletKind,
+    val readsContext: Set<OutletReadArea>,
+    val declaredCapabilities: List<String>,
+    val messageCatalog: List<OutletMessageTemplate>,
     val inputSchemaJson: String,
     val outputSchemaJson: String,
     val operatorDid: String,
+    val implementationHashHex: String,
+    val aggregateSchemaJson: String? = null,
     val testVectorsJson: String? = null,
-    val implementationHashHex: String? = null,
     val cost: OutletCost? = null,
 ) {
     /**
@@ -227,15 +248,30 @@ data class OutletDefinition(
                         OutletKind.ACTION -> "action"
                     },
                 )
+                putJsonArray("reads_context") {
+                    readsContext.map { it.wireName() }.sorted().forEach { add(it) }
+                }
+                putJsonArray("declared_capabilities") {
+                    declaredCapabilities.forEach { add(it) }
+                }
+                putJsonArray("message_catalog") {
+                    messageCatalog.forEach { entry ->
+                        addJsonObject {
+                            put("key", entry.key)
+                            put("template", entry.template)
+                        }
+                    }
+                }
                 put("input_schema_json", Json.parseToJsonElement(inputSchemaJson))
                 put("output_schema_json", Json.parseToJsonElement(outputSchemaJson))
+                if (aggregateSchemaJson != null) {
+                    put("aggregate_schema_json", Json.parseToJsonElement(aggregateSchemaJson))
+                }
                 put("operator_did", operatorDid)
                 if (testVectorsJson != null) {
                     put("test_vectors_json", Json.parseToJsonElement(testVectorsJson))
                 }
-                if (implementationHashHex != null) {
-                    put("implementation_hash", implementationHashHex)
-                }
+                put("implementation_hash", implementationHashHex)
                 if (cost != null) {
                     putJsonObject("cost") {
                         // ADR-060: a monetary Amount crosses JSON as its canonical
@@ -252,6 +288,15 @@ data class OutletDefinition(
             },
         )
 }
+
+/** The spec section 5.4.1 name of a read area, the form the bridge reads. */
+internal fun OutletReadArea.wireName(): String =
+    when (this) {
+        OutletReadArea.MESSAGES -> "messages"
+        OutletReadArea.EVENT_LOG -> "event_log"
+        OutletReadArea.MEMBERSHIP -> "membership"
+        OutletReadArea.OUTLET_REGISTRY -> "outlet_registry"
+    }
 
 // ---------------------------------------------------------------------------
 // App Sandboxing (spec §8.4.1, §8.4.2, issue #595)

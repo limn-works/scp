@@ -10,10 +10,13 @@
 package works.limn.scp
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.Test
 import uniffi.scp.OutletKind
+import uniffi.scp.OutletMessageTemplate
+import uniffi.scp.OutletReadArea
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -26,6 +29,9 @@ class OutletDefinitionTest {
                 name = "calculator",
                 description = "Adds two numbers",
                 kind = OutletKind.ACTION,
+                readsContext = emptySet(),
+                declaredCapabilities = emptyList(),
+                messageCatalog = emptyList(),
                 inputSchemaJson = """{"type":"object","properties":{"a":{"type":"number"}}}""",
                 outputSchemaJson = """{"type":"object","properties":{"sum":{"type":"number"}}}""",
                 operatorDid = "did:dht:operator123",
@@ -71,6 +77,10 @@ class OutletDefinitionTest {
                 name = "weather-lookup",
                 description = "Read-only weather query",
                 kind = OutletKind.QUERY,
+                readsContext = emptySet(),
+                declaredCapabilities = emptyList(),
+                messageCatalog = emptyList(),
+                implementationHashHex = "ab".repeat(32),
                 inputSchemaJson = """{"type":"object","properties":{"city":{"type":"string"}}}""",
                 outputSchemaJson = """{"type":"object","properties":{"tempC":{"type":"number"}}}""",
                 operatorDid = "did:dht:weatherop",
@@ -90,6 +100,10 @@ class OutletDefinitionTest {
                 name = "ping",
                 description = "health check",
                 kind = OutletKind.ACTION,
+                readsContext = emptySet(),
+                declaredCapabilities = emptyList(),
+                messageCatalog = emptyList(),
+                implementationHashHex = "ab".repeat(32),
                 inputSchemaJson = """{}""",
                 outputSchemaJson = """{}""",
                 operatorDid = "did:dht:op1",
@@ -102,8 +116,54 @@ class OutletDefinitionTest {
         assertEquals("action", obj["kind"]?.jsonPrimitive?.content)
         assertEquals("did:dht:op1", obj["operator_did"]?.jsonPrimitive?.content)
         assertFalse(obj.containsKey("test_vectors_json"))
-        assertFalse(obj.containsKey("implementation_hash"))
+        assertFalse(obj.containsKey("aggregate_schema_json"))
         assertFalse(obj.containsKey("cost"))
+    }
+
+    @Test
+    fun `signed terms serialize in the bridge's form`() {
+        val def =
+            OutletDefinition(
+                name = "summarizer",
+                description = "Summarizes recent messages",
+                kind = OutletKind.QUERY,
+                readsContext = setOf(OutletReadArea.OUTLET_REGISTRY, OutletReadArea.MESSAGES),
+                declaredCapabilities = listOf("messages:read"),
+                messageCatalog =
+                    listOf(
+                        OutletMessageTemplate(key = "summary.ready", template = "The summary is ready."),
+                        OutletMessageTemplate(key = "summary.empty", template = "No message matched."),
+                    ),
+                implementationHashHex = "cd".repeat(32),
+                inputSchemaJson = """{"type":"object"}""",
+                outputSchemaJson = """{"type":"object"}""",
+                aggregateSchemaJson = """{"type":"object"}""",
+                operatorDid = "did:dht:op1",
+            )
+        val obj = Json.parseToJsonElement(def.toJson()).jsonObject
+
+        assertEquals(
+            Json.parseToJsonElement(
+                """{"reads_context":["messages","outlet_registry"],""" +
+                    """"declared_capabilities":["messages:read"],""" +
+                    """"message_catalog":[{"key":"summary.ready","template":"The summary is ready."},""" +
+                    """{"key":"summary.empty","template":"No message matched."}],""" +
+                    """"aggregate_schema_json":{"type":"object"},""" +
+                    """"implementation_hash":"${"cd".repeat(32)}"}""",
+            ).jsonObject,
+            JsonObject(
+                obj.filterKeys {
+                    it in
+                        setOf(
+                            "reads_context",
+                            "declared_capabilities",
+                            "message_catalog",
+                            "aggregate_schema_json",
+                            "implementation_hash",
+                        )
+                },
+            ),
+        )
     }
 
     @Test
@@ -113,6 +173,10 @@ class OutletDefinitionTest {
                 name = "outlet\"with\\special\nchars",
                 description = "desc\twith\ttabs",
                 kind = OutletKind.ACTION,
+                readsContext = emptySet(),
+                declaredCapabilities = emptyList(),
+                messageCatalog = emptyList(),
+                implementationHashHex = "ab".repeat(32),
                 inputSchemaJson = """{}""",
                 outputSchemaJson = """{}""",
                 operatorDid = "did:dht:op",
@@ -131,6 +195,10 @@ class OutletDefinitionTest {
                 name = "outlet",
                 description = "d",
                 kind = OutletKind.ACTION,
+                readsContext = emptySet(),
+                declaredCapabilities = emptyList(),
+                messageCatalog = emptyList(),
+                implementationHashHex = "ab".repeat(32),
                 inputSchemaJson = """{}""",
                 outputSchemaJson = """{}""",
                 operatorDid = "did:dht:op",
@@ -166,6 +234,10 @@ class OutletDefinitionTest {
                 name = "expensive",
                 description = "d",
                 kind = OutletKind.ACTION,
+                readsContext = emptySet(),
+                declaredCapabilities = emptyList(),
+                messageCatalog = emptyList(),
+                implementationHashHex = "ab".repeat(32),
                 inputSchemaJson = """{}""",
                 outputSchemaJson = """{}""",
                 operatorDid = "did:dht:op",
@@ -187,6 +259,10 @@ class OutletDefinitionTest {
                 name = "outlet",
                 description = "d",
                 kind = OutletKind.ACTION,
+                readsContext = emptySet(),
+                declaredCapabilities = emptyList(),
+                messageCatalog = emptyList(),
+                implementationHashHex = "ab".repeat(32),
                 inputSchemaJson = """{}""",
                 outputSchemaJson = """{}""",
                 operatorDid = "did:dht:op",
@@ -206,6 +282,10 @@ class OutletDefinitionTest {
                 name = "outlet",
                 description = "d",
                 kind = OutletKind.ACTION,
+                readsContext = emptySet(),
+                declaredCapabilities = emptyList(),
+                messageCatalog = emptyList(),
+                implementationHashHex = "ab".repeat(32),
                 inputSchemaJson = inputSchema,
                 outputSchemaJson = outputSchema,
                 operatorDid = "did:dht:op",

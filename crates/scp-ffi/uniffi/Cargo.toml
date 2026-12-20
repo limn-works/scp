@@ -160,6 +160,13 @@ name = "outlet_stream_vectors_real"
 path = "tests/outlet_stream_vectors_real.rs"
 required-features = ["testing"]
 
+# SCP-OUT-040 — spec 25 §25.24.5's catalog and schema hash fixture through
+# `outlet_register`. Needs `testing` for `Scp::new_in_memory_for_test`.
+[[test]]
+name = "outlet_catalog_hash"
+path = "tests/outlet_catalog_hash.rs"
+required-features = ["testing"]
+
 [build-dependencies]
 uniffi = { version = "0.29", features = ["build", "tokio"] }
 

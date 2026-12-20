@@ -1924,6 +1924,119 @@ mod tests {
         crate::runtime::remove_context(&bi, &ctx_id);
     }
 
+    /// The repository root, three levels above this crate's manifest.
+    #[cfg(feature = "testing")]
+    fn workspace_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("scp-ffi-napi sits at crates/scp-ffi/napi")
+            .to_path_buf()
+    }
+
+    /// Spec 25 §25.24.5: each case of the catalog and schema hash fixture
+    /// registers through `outlet_register_on` as JSON text, and the terms the
+    /// bridge stored hash to the fixture's `hash`.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outlet_catalog_hash_fixture_crosses_the_napi_bridge() {
+        use crate::context::NapiContextHandle;
+        use scp_core::context::outlets::{catalog_hash, schema_hash};
+
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                workspace_root().join("tests/conformance/vectors/outlet_catalog_hash.json"),
+            )
+            .expect("read fixture"),
+        )
+        .expect("fixture JSON");
+
+        let bi = std::sync::Arc::new(crate::runtime::NapiBridgeInstance::new_napi());
+        let ctx_id = format!("ctx-napi-catalog-hash-{}", std::process::id());
+        let creator_did = "did:dht:z6MkNapiCatalogHash";
+        crate::runtime::create_supervisor_context_for_test(&bi, &ctx_id, creator_did)
+            .await
+            .expect("create supervisor context");
+        let handle = NapiContextHandle::test_active_on(&bi, ctx_id.clone(), creator_did.to_owned());
+
+        let mut registered = 0;
+        for (index, case) in fixture["cases"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .enumerate()
+        {
+            let name = case["name"].as_str().expect("name");
+            let input: serde_json::Value =
+                serde_json::from_str(case["input"].as_str().expect("input")).expect("input JSON");
+            let is_catalog = case["term"] == "catalog";
+            let (input_schema_json, output_schema_json, aggregate_schema_json, message_catalog) =
+                if is_catalog {
+                    (
+                        r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}"#
+                            .to_owned(),
+                        r#"{"type":"object"}"#.to_owned(),
+                        None,
+                        input
+                            .as_array()
+                            .expect("catalog array")
+                            .iter()
+                            .map(|entry| NapiOutletMessageTemplate {
+                                key: entry["key"].as_str().expect("key").to_owned(),
+                                template: entry["template"].as_str().expect("template").to_owned(),
+                            })
+                            .collect(),
+                    )
+                } else {
+                    (
+                        input["input"].to_string(),
+                        input["output"].to_string(),
+                        input.get("aggregate").map(ToString::to_string),
+                        Vec::new(),
+                    )
+                };
+            let definition = NapiOutletDefinition {
+                reads_context: Vec::new(),
+                declared_capabilities: Vec::new(),
+                aggregate_schema_json,
+                message_catalog,
+                name: format!("fixture-case-{index}"),
+                description: "catalog and schema hash fixture".to_owned(),
+                kind: NapiOutletKind::Action,
+                input_schema_json,
+                output_schema_json,
+                test_vectors_json: None,
+                implementation_hash: vec![0xAB; 32],
+                operator_did: creator_did.to_owned(),
+                cost: None,
+            };
+            let outlet_id = outlet_register_on(&bi, &handle, definition)
+                .await
+                .unwrap_or_else(|e| panic!("case {name} must register: {e}"));
+            let terms = crate::runtime::with_context(&bi, &ctx_id, |rt| {
+                Ok(rt.outlet_registry.get(&outlet_id).expect("stored").clone())
+            })
+            .unwrap();
+            let hash = if is_catalog {
+                catalog_hash(&terms.message_catalog)
+            } else {
+                schema_hash(&terms.schema)
+            };
+            assert_eq!(
+                hex::encode(hash),
+                case["hash"].as_str().expect("hash"),
+                "case {name}"
+            );
+            registered += 1;
+        }
+        assert_eq!(
+            registered, 13,
+            "three catalogs, the non-trivial schema and nine number cases"
+        );
+
+        crate::runtime::remove_context(&bi, &ctx_id);
+    }
+
     /// The `NapiOutletKind` → core `OutletKind` mapping is exact.
     #[test]
     fn napi_outlet_kind_maps_to_core() {

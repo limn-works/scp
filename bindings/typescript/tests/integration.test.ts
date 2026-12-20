@@ -1430,6 +1430,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         name: args.name,
         description: args.description,
         kind: "action",
+        readsContext: new Set(),
+        declaredCapabilities: [],
+        messageCatalog: [],
+        implementationHash: new Uint8Array(32).fill(0xab),
         inputSchema: args.input ?? {
           type: "object",
           properties: { x: { type: "number" }, mode: { type: "string" } },
