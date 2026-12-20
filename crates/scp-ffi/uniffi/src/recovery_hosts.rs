@@ -1,7 +1,7 @@
 //! The `UniFFI` host impls of the store set's synced members.
 //!
 //! Sources: `09-security-model.md` §9.7.4.2 R10, ADR-054 §Assertion-arm and
-//! store-set host interfaces, SCP-311.
+//! store-set host interfaces, SCP-392 criterion 4.
 //!
 //! [`ForeignSyncedStore`] and [`ForeignCredentialBlob`] adapt a foreign
 //! [`SyncedStoreProvider`] and [`CredentialBlobProvider`] to the host traits

@@ -717,26 +717,14 @@ fn headless_refusal_of(kind: PreRotationCustodyKind) -> Option<&'static str> {
     }
 }
 
-const ALL_KINDS: [PreRotationCustodyKind; 9] = [
-    PreRotationCustodyKind::InMemory,
-    PreRotationCustodyKind::HardwareSecurityKey,
-    PreRotationCustodyKind::SecondaryDeviceEnclave,
-    PreRotationCustodyKind::PlatformCloudKeyStore,
-    PreRotationCustodyKind::EncryptedOfflineBackup,
-    PreRotationCustodyKind::ShamirSecretSharing,
-    PreRotationCustodyKind::PaperBackupBip39,
-    PreRotationCustodyKind::Callback,
-    PreRotationCustodyKind::IndependentPrincipalBackend,
-];
-
-// SCP-311 criteria 7 and 8: on Headless, every kind other than the floor is
+// SCP-311 criteria 2 and 3: on Headless, every kind other than the floor is
 // refused before any key, with 1121 where the table does not offer its
 // method there and 1100 where the method sits only beside the floor, and
 // nothing reaches either custody or the store.
 #[tokio::test]
 async fn create_on_headless_refuses_each_non_floor_kind() -> TestResult {
     let mut refused = 0;
-    for kind in ALL_KINDS {
+    for &kind in PreRotationCustodyKind::ALL {
         let Some(code) = headless_refusal_of(kind) else {
             continue;
         };
@@ -754,11 +742,16 @@ async fn create_on_headless_refuses_each_non_floor_kind() -> TestResult {
         assert!(records(&persistence).await?.is_empty(), "{kind:?}");
         refused += 1;
     }
-    assert_eq!(refused, 8);
+    let non_floor = PreRotationCustodyKind::ALL
+        .iter()
+        .filter(|&&kind| headless_refusal_of(kind).is_some())
+        .count();
+    assert!(non_floor > 0);
+    assert_eq!(refused, non_floor);
     Ok(())
 }
 
-// SCP-311 criterion 7: a caller-supplied custody declaring the floor kind is
+// SCP-311 criterion 2: a caller-supplied custody declaring the floor kind is
 // admitted on Headless, and `create` runs through the probe to the device
 // record.
 #[tokio::test]
@@ -789,7 +782,7 @@ async fn create_on_headless_admits_the_floor_kind() -> TestResult {
     Ok(())
 }
 
-// SCP-311 criterion 7: the commitment entry of a Headless floor carries
+// SCP-311 criterion 2: the commitment entry of a Headless floor carries
 // custody byte 0x03, `Hsm` (`09-security-model.md` §9.7.4.2 definitions).
 #[tokio::test]
 async fn headless_floor_commitment_entry_carries_hsm_byte() -> TestResult {
@@ -837,13 +830,20 @@ fn headless_refusals_map_to_their_codes() {
             },
             "SCP-IDENT-1100",
         ),
+        (
+            Refusal::QuorumsCanBeDisjoint {
+                next_threshold: 1,
+                member_count: 2,
+            },
+            "SCP-IDENT-1115",
+        ),
     ] {
         assert_eq!(headless_refusal(refusal).code(), code, "{refusal:?}");
     }
     assert_eq!(
         headless_refusal(Refusal::ThresholdOutOfRange {
             next_threshold: 0,
-            members: 1,
+            member_count: 1,
         }),
         IdentityError::IllegalKeyEvent {
             stage: CheckStep::Content
@@ -911,9 +911,11 @@ fn the_offer_check_follows_the_profile() {
     );
 }
 
-// Off Headless, a refused method gives 1121 where the profile offers another
-// method and 1100 where it offers none: a Browser origin outside the
-// relying-party suffix offers no method.
+// Off Headless, a refused method gives 1121 where the profile admits
+// another method, shipped or caller-supplied (`03-identity.md` §3.10.10,
+// SCP-IDENT-1121). A Browser origin outside the relying-party suffix offers
+// no passkey, and still admits a FIDO2 token the caller supplies, so the
+// code is 1121 there too.
 #[test]
 fn off_headless_the_refusal_reads_what_the_profile_offers() -> TestResult {
     let browser = |effective_domain: &str| -> Result<CustodyProfile, scp_did::RpOriginError> {
@@ -929,9 +931,14 @@ fn off_headless_the_refusal_reads_what_the_profile_offers() -> TestResult {
         check_offer(software, &browser("login.example.com")?),
         Err(IdentityError::MethodNotOfferedOnProfile)
     );
+    let outside = browser("evil.com")?;
     assert_eq!(
-        check_offer(software, &browser("evil.com")?),
-        Err(IdentityError::NoIndependentSubstrate)
+        check_offer(PreRotationCustodyKind::HardwareSecurityKey, &outside),
+        Ok(CustodyType::Fido2Token)
+    );
+    assert_eq!(
+        check_offer(software, &outside),
+        Err(IdentityError::MethodNotOfferedOnProfile)
     );
     Ok(())
 }

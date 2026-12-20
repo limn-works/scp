@@ -17,9 +17,9 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use scp_did::{
-    CommitmentEntry, CustodyOffer, CustodyProfile, CustodyType, FixedCommitment,
-    HeadlessNextSetError, Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole,
-    check_headless_next_set,
+    CommitmentEntry, CustodyProfile, CustodyType, FixedCommitment, HeadlessNextSetError,
+    Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole, check_headless_next_set,
+    quorums_overlap,
 };
 use scp_kel::constants::DEFAULT_WITNESSING_INTERVAL;
 use scp_kel::{
@@ -156,9 +156,9 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     ///   is not the floor.
     /// - On another profile: [`IdentityError::MethodNotOfferedOnProfile`]
     ///   where the next-set custody's method is not admitted on
-    ///   `config.profile` and another method is offered there;
-    ///   [`IdentityError::NoIndependentSubstrate`] where no method is offered
-    ///   there.
+    ///   `config.profile` and another method is admitted there, shipped or
+    ///   caller-supplied; [`IdentityError::NoIndependentSubstrate`] where no
+    ///   method is admitted there.
     /// - [`IdentityError::SignatureSetIncomplete`] for a plan other than one
     ///   `installed_root` member at index 0, and for `SignerPlan::ThisSdk`.
     /// - [`IdentityError::ThresholdAdmitsDisjointQuorums`] for an
@@ -269,8 +269,10 @@ fn check_plan(signers: SignerPlan) -> Result<SignatureForm, IdentityError> {
     }
     match installed_root.members.as_slice() {
         [(0, form)] => Ok(*form),
-        [] | [_] => Err(IdentityError::SignatureSetIncomplete),
-        [_, _, ..] => Err(IdentityError::ThresholdAdmitsDisjointQuorums),
+        members if !quorums_overlap(members.len(), 1) => {
+            Err(IdentityError::ThresholdAdmitsDisjointQuorums)
+        }
+        _ => Err(IdentityError::SignatureSetIncomplete),
     }
 }
 
@@ -281,8 +283,10 @@ fn check_plan(signers: SignerPlan) -> Result<SignatureForm, IdentityError> {
 /// On `Headless` the one member is the floor, so the check is the floor
 /// rule of "The headless floor in a set" over a set of one at threshold 1,
 /// and a kind that declares no method names no method the table offers
-/// there. On another profile, `CustodyType::ALL` is the type's own variant
-/// list, so a method added to the type is weighed here.
+/// there. On another profile, [`admitted_as_sole_member`] answers both
+/// whether the method is admitted and whether another method is, over
+/// `CustodyType::ALL`, the type's own variant list, so a method added to the
+/// type is weighed here.
 fn check_offer(
     kind: PreRotationCustodyKind,
     profile: &CustodyProfile,
@@ -299,10 +303,10 @@ fn check_offer(
     {
         return Ok(custody_type);
     }
-    let offered_elsewhere = CustodyType::ALL
+    let admitted_elsewhere = CustodyType::ALL
         .iter()
-        .any(|other| other.offered_on(profile) == CustodyOffer::Offered);
-    Err(if offered_elsewhere {
+        .any(|&other| admitted_as_sole_member(other, profile));
+    Err(if admitted_elsewhere {
         IdentityError::MethodNotOfferedOnProfile
     } else {
         IdentityError::NoIndependentSubstrate
@@ -315,6 +319,9 @@ fn headless_refusal(refusal: HeadlessNextSetError) -> IdentityError {
     tracing::error!(%refusal, "the next set does not meet the headless floor");
     match refusal {
         HeadlessNextSetError::NotOffered { .. } => IdentityError::MethodNotOfferedOnProfile,
+        HeadlessNextSetError::QuorumsCanBeDisjoint { .. } => {
+            IdentityError::ThresholdAdmitsDisjointQuorums
+        }
         HeadlessNextSetError::NoFloorMember
         | HeadlessNextSetError::NonFloorMembersMeetThreshold { .. } => {
             IdentityError::NoIndependentSubstrate
@@ -326,16 +333,10 @@ fn headless_refusal(refusal: HeadlessNextSetError) -> IdentityError {
 }
 
 /// Whether `custody_type` may hold the next set's one member on `profile`,
-/// a profile other than `Headless`.
-///
-/// A method that does not conform there is refused. A conforming
-/// `Fido2Token` or `Hsm` is admitted while this build ships none, because
-/// the caller supplied the custody.
+/// a profile other than `Headless`: the SDK admits it, shipped or
+/// caller-supplied (`CustodyOffer::admits`).
 fn admitted_as_sole_member(custody_type: CustodyType, profile: &CustodyProfile) -> bool {
-    match custody_type.offered_on(profile) {
-        CustodyOffer::Offered | CustodyOffer::HardwareCustodyAwaitingRuling => true,
-        CustodyOffer::NotConforming | CustodyOffer::NotBuilt => false,
-    }
+    custody_type.offered_on(profile).admits()
 }
 
 /// The keys a composition minted so far, shared with the cleanup so a

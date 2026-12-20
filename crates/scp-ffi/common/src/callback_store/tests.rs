@@ -1,7 +1,7 @@
 //! Tests for the synced store-set members over host fakes.
 //!
 //! Sources: `09-security-model.md` §9.7.4.2 R10,
-//! `17-persistence-and-storage.md` §17.8, SCP-311 acceptance criterion 2.
+//! `17-persistence-and-storage.md` §17.8, SCP-392 acceptance criterion 2.
 //! The codecs and the set's own
 //! rules are tested in `scp_kel::recovery_store`; these tests cover what the
 //! member's mapping of a host answer decides, run through a real
