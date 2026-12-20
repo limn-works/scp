@@ -4495,27 +4495,34 @@ def context_params_c() -> bytes:
     return c
 
 
-def emit_context_leaf_commits() -> None:
-    section("§25.37 Vectors 101-110 Commits a context leaf authors")
-    admin_key, member_key = REF_KEY_1, REF_KEY_2
+def vector_101_genesis() -> tuple[dict, list, bytes, bytes, str]:
+    """Vector 101's context: its two operators, their canonical order, the
+    genesis body, `genesis_hash` and `context_id`. Every vector over Vector
+    101's context takes these from here, never from a pasted literal."""
     ops = {
-        identifier_bytes(CTX_ADMIN): ("admin", admin_key, fixture_digest("admin genesis head"), 3),
-        identifier_bytes(CTX_MEMBER): ("member", member_key, fixture_digest("member genesis head"), 0),
+        identifier_bytes(CTX_ADMIN): ("admin", REF_KEY_1, fixture_digest("admin genesis head"), 3),
+        identifier_bytes(CTX_MEMBER): ("member", REF_KEY_2, fixture_digest("member genesis head"), 0),
     }
     order = sorted(ops)
     admin = identifier_bytes(CTX_ADMIN)
-
-    # --- Vector 101: a genesis record under genesis_body with roles and creator.
-    params_hash = sha256(context_params_c())
-    nonce = fixture_digest("genesis nonce")
-    created_at = 1_700_000_000
-    body = b"SCP-CONTEXT-GENESIS-V2:" + params_hash + u32(2) + u32(2)
+    body = b"SCP-CONTEXT-GENESIS-V2:" + sha256(context_params_c()) + u32(2) + u32(2)
     for op in order:
         role = ops[op][0].encode()
         body += op + ops[op][2] + u8(len(role)) + role
-    body += admin + admin + bytes(32) + u8(0) + u64(created_at) + nonce
+    body += admin + admin + bytes(32) + u8(0) + u64(1_700_000_000)
+    body += fixture_digest("genesis nonce")
     genesis_hash = sha256(body)
     context_id = "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", genesis_hash).hex()
+    return ops, order, body, genesis_hash, context_id
+
+
+def emit_context_leaf_commits() -> None:
+    section("§25.37 Vectors 101-110 Commits a context leaf authors")
+    admin_key = REF_KEY_1
+    admin = identifier_bytes(CTX_ADMIN)
+
+    # --- Vector 101: a genesis record under genesis_body with roles and creator.
+    ops, order, body, genesis_hash, context_id = vector_101_genesis()
     sigs = b""
     for op in order:
         key = ops[op][1]
@@ -4706,23 +4713,11 @@ def emit_founding_region_and_close() -> None:
     (`05-contexts.md` §5.16.5 to §5.16.7; `07-trust-validation-and-
     capabilities.md` §7.3.1.1)."""
     section("§25.37 Vectors 111-113 founding region, close notice and founding evidence")
-    admin_key, member_key = REF_KEY_1, REF_KEY_2
+    admin_key = REF_KEY_1
     admin, member = identifier_bytes(CTX_ADMIN), identifier_bytes(CTX_MEMBER)
-    ops = {
-        admin: ("admin", admin_key, fixture_digest("admin genesis head"), 3),
-        member: ("member", member_key, fixture_digest("member genesis head"), 0),
-    }
-    order = sorted(ops)
+    ops, order, body, genesis_hash, context_id = vector_101_genesis()
     created_at = 1_700_000_000
     c = context_params_c()
-    body = b"SCP-CONTEXT-GENESIS-V2:" + sha256(c) + u32(2) + u32(2)
-    for op in order:
-        role = ops[op][0].encode()
-        body += op + ops[op][2] + u8(len(role)) + role
-    body += admin + admin + bytes(32) + u8(0) + u64(created_at)
-    body += fixture_digest("genesis nonce")
-    genesis_hash = sha256(body)
-    context_id = "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", genesis_hash).hex()
     admin_text, member_text = scp_text_form(admin), scp_text_form(member)
     genesis_record = body + b"".join(
         ecdsa_sign(ops[op][1].d, genesis_hash) for op in order
@@ -5160,6 +5155,97 @@ def emit_context_leaf_leaf() -> None:
     emit_hex("vector_124.leaf_hash", leaf_hash(leaf))
 
 
+def submit_ad(kind: int, cls: int, head_position: int, head_entry_digest: bytes,
+              sender_seq: int, side: bytes) -> bytes:
+    """`ad` (`05-contexts.md` §5.16.5 "Submission"), 99 bytes."""
+    ad = (
+        b"SCP-SUBMIT-AD-V1:" + u8(kind) + u8(cls) + u64(head_position)
+        + head_entry_digest + u64(sender_seq) + sha256(side)
+    )
+    assert len(ad) == 99
+    return ad
+
+
+def submission_bytes(kind: int, cls: int, genesis_hash: bytes, sender: bytes,
+                     leaf_index: int, sender_seq: int, side: bytes, mls: bytes) -> bytes:
+    """`submission` (`05-contexts.md` §5.16.5 "Submission")."""
+    return (
+        u8(1) + u8(kind) + u8(cls) + genesis_hash + sender + u32(leaf_index)
+        + u64(sender_seq) + u32(len(side)) + side + u32(len(mls)) + mls
+    )
+
+
+def emit_submissions() -> None:
+    """Vector 115, submissions in Vector 101's context, and Vector 116, a
+    subscriber envelope (`05-contexts.md` §5.16.5 "Submission")."""
+    section("§25.38 Vectors 115-116 submissions and a subscriber envelope")
+    _, _, _, genesis_hash, _ = vector_101_genesis()
+    member = identifier_bytes(CTX_MEMBER)
+    head_position, head_entry_digest = 2, fixture_digest("submission head entry")
+    group_id = sha256(
+        b"SCP-MLS-GROUP-ID-V1:",
+        genesis_hash,
+        bytes.fromhex(genesis_params()["context_metadata_key"]),
+    )
+    emit_hex("vector_115.genesis_hash", genesis_hash)
+    emit_hex("vector_115.group_id", group_id)
+
+    # --- Vector 115: a kind-0x02 application message by the member operator's leaf 1.
+    side = b""
+    ad = submit_ad(0x02, 0, head_position, head_entry_digest, 0, side)
+    emit_hex("vector_115.head_entry_digest", head_entry_digest)
+    emit_hex("vector_115.message.ad", ad)
+    mls = (
+        (1).to_bytes(2, "big")
+        + (2).to_bytes(2, "big")
+        + mls_opaque(group_id)
+        + u64(1)
+        + b"\x01"
+        + mls_opaque(ad)
+        + mls_opaque(fixture_digest("submission encrypted sender data"))
+        + mls_opaque(sha256(b"SCP test vector submission ciphertext") * 2)
+    )
+    emit("vector_115.message.mls_len", len(mls))
+    emit_hex("vector_115.message.mls", mls)
+    message = submission_bytes(0x02, 0, genesis_hash, member, 1, 0, side, mls)
+    emit("vector_115.message.submission_len", len(message))
+    emit_hex("vector_115.message.submission", message)
+    emit_hex("vector_115.message.submission_hash", sha256(message))
+
+    # --- Vector 115: a kind-0x01 Commit's side and ad, class 3, sender_seq 1.
+    welcome = b"SCP test vector welcome"
+    commit_side = u32(len(welcome)) + welcome + u32(0) + u32(0)
+    emit_hex("vector_115.commit.side", commit_side)
+    emit_hex("vector_115.commit.side_hash", sha256(commit_side))
+    emit_hex(
+        "vector_115.commit.ad",
+        submit_ad(0x01, 3, head_position, head_entry_digest, 1, commit_side),
+    )
+
+    # --- Vector 116: a subscriber envelope signed by the tertiary key.
+    subscriber = sha256(b"SCP test vector identifier subscriber")
+    key_state_head = fixture_digest("subscriber key state head")
+    payload = b"SCP test vector subscriber payload"
+    sub_side = b""
+    sub_ad = submit_ad(0x02, 0, head_position, head_entry_digest, 0, sub_side)
+    digest = sha256(
+        b"SCP-SUBSCRIBER-SUBMIT-V1:", genesis_hash, subscriber, key_state_head,
+        sub_ad, sha256(payload),
+    )
+    signature = ecdsa_sign(REF_KEY_3.d, digest)
+    assert ecdsa_verify(REF_KEY_3.point, digest, signature)
+    envelope = sub_ad + key_state_head + signature + u32(len(payload)) + payload
+    emit_hex("vector_116.subscriber", subscriber)
+    emit_hex("vector_116.key_state_head", key_state_head)
+    emit_hex("vector_116.ad", sub_ad)
+    emit_hex("vector_116.subscriber_digest", digest)
+    emit_hex("vector_116.signature", signature)
+    emit("vector_116.envelope_len", len(envelope))
+    emit_hex("vector_116.envelope", envelope)
+    submission = submission_bytes(0x02, 0, genesis_hash, subscriber, 0, 0, sub_side, envelope)
+    emit_hex("vector_116.submission_hash", sha256(submission))
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -5199,6 +5285,7 @@ def main() -> int:
     emit_context_leaf_commits()
     emit_founding_region_and_close()
     emit_context_leaf_leaf()
+    emit_submissions()
     print("\n".join(_LINES))
     return 0
 
