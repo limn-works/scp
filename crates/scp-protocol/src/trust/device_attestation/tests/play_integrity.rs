@@ -945,16 +945,32 @@ fn generator_verdict_signature_verifies() -> TestResult {
     let signature: [u8; 64] = hex::decode(V87_SIGNATURE)?
         .try_into()
         .map_err(|_| "64 bytes")?;
-    assert!(verify_under_current_active(&resolved, &digest, &signature));
+    let verifier = *resolved.identifier();
+    assert!(verify_under_current_active(
+        &resolved, &verifier, &digest, &signature
+    ));
 
     let mut high_s = signature;
     negate_s(&mut high_s);
     assert_ne!(high_s, signature);
-    assert!(!verify_under_current_active(&resolved, &digest, &high_s));
+    assert!(!verify_under_current_active(
+        &resolved, &verifier, &digest, &high_s
+    ));
 
     let root_only = verifier_a()?.resolved(NOW)?;
     assert!(!verify_under_current_active(
-        &root_only, &digest, &signature
+        &root_only,
+        root_only.identifier(),
+        &digest,
+        &signature
+    ));
+
+    // The right key under another identity's name is refused: the key state
+    // must be the verdict's `verifier`'s.
+    let other = *root_only.identifier();
+    assert_ne!(other, verifier);
+    assert!(!verify_under_current_active(
+        &resolved, &other, &digest, &signature
     ));
     Ok(())
 }

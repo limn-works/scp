@@ -14,9 +14,8 @@ use std::time::SystemTime;
 
 use scp_kel::{
     Continuation, EncodedPreimage, EventPreimage, InceptionFields, KeyStateFields,
-    KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState, RetainedChain,
-    RetainedLog, SignatureForm, SignerGroup, SourceExhaustion, SourceRead, classify,
-    encode_preimage, prerotation_commitment,
+    KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState, SignatureForm,
+    SignerGroup, SourceExhaustion, SourceRead, classify, encode_preimage, prerotation_commitment,
 };
 use sha2::{Digest, Sha256};
 
@@ -225,22 +224,6 @@ impl Identity {
         classification
             .key_state
             .ok_or_else(|| "an Adopted verdict carries a key state".into())
-    }
-
-    /// The log as a validating store holds it: every unit admitted as one
-    /// frame by a `RetainedLog`, the one constructor of a `RetainedChain`
-    /// (`03-identity.md` §3.10.10).
-    ///
-    /// # Errors
-    ///
-    /// A signing, encoding or key-event-log error, boxed.
-    pub fn retained(&self) -> TestResult<RetainedChain> {
-        let mut log = RetainedLog::new(self.identifier);
-        let units: Vec<&[u8]> = self.units.iter().map(Vec::as_slice).collect();
-        let _: scp_kel::HoldOutcome = log.admit(&units)?;
-        let [retained] = <[RetainedChain; 1]>::try_from(log.retained())
-            .map_err(|held| format!("expected one retained chain, got {}", held.len()))?;
-        Ok(retained)
     }
 }
 

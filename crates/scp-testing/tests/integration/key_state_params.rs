@@ -204,30 +204,6 @@ const ALLOWLIST: &[Allowed] = &[
         "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
     ),
     allow(
-        "crates/scp-protocol/src/crypto/anchored_key.rs",
-        "use",
-        "1836c35c894f243c6f592bbabc910924af0e3d20d9defdfef57ce90981c2f319",
-        "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
-    ),
-    allow(
-        "crates/scp-protocol/src/crypto/anchored_key.rs",
-        "trait KeyStateSource",
-        "994ee30e528c523ced336abd4a73ca6bd8e529ab2790df6ffcd9de22879a39d4",
-        "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
-    ),
-    allow(
-        "crates/scp-protocol/src/crypto/anchored_key.rs",
-        "impl KeyStateSource for ResolvedState",
-        "56f83eef160f1ed0c45608d59d21777fcfc18dc83d68164273acd2f2d4a29e15",
-        "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
-    ),
-    allow(
-        "crates/scp-protocol/src/crypto/anchored_key.rs",
-        "impl KeyStateSource for RetainedChain",
-        "a6302efa85a50b5f5ecfc4499bde50d35c6a6417f011c97e019c6124ab7cd199",
-        "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
-    ),
-    allow(
         "crates/scp-kel/src/validate/content.rs",
         "fn check_sentinels",
         "7611bc6798af661e56f249f77e6c4b1353f22bff93838fd5e93c158654d3364b",

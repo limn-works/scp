@@ -27,8 +27,8 @@
 
 use std::time::{Duration, SystemTime};
 
-use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
-use scp_did::{EntryRole, Identifier, KeyCondition};
+use scp_crypto::p256::verify_prehash_strict;
+use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
@@ -37,6 +37,7 @@ use super::{
     DeviceAttestationPlatform, DeviceAttestationRejection, DeviceAttestationUnverifiable,
     VerifiedDeviceAttestation,
 };
+use crate::crypto::anchored_key::current_active;
 use crate::trust::sybil::ValidatedSybilPolicy;
 
 /// The clock skew §9.3.1 allows when it compares a platform time with the
@@ -360,23 +361,18 @@ impl PreimageFields {
 }
 
 /// Check 6's verification: `signature` over `digest` under the one key
-/// `resolved` lists `Current` in the `Active` role, by
-/// [`verify_prehash_strict`] (raw `r ‖ s`, low `s`). A key state that lists
-/// no such key, or more than one, or a key that is not a valid point, fails.
+/// `resolved` lists `Current` in the `Active` role at its head, read by
+/// [`current_active`], by [`verify_prehash_strict`] (raw `r ‖ s`, low `s`).
+/// A key state that is not `verifier`'s, that lists no such key or more than
+/// one, or whose key is not a valid point, fails.
 pub(super) fn verify_under_current_active(
     resolved: &ResolvedState,
+    verifier: &Identifier,
     digest: &[u8; 32],
     signature: &[u8; 64],
 ) -> bool {
-    let mut current_active = resolved.key_state().keys.iter().filter(|entry| {
-        entry.role == EntryRole::Active && entry.condition == KeyCondition::Current
-    });
-    let (Some(entry), None) = (current_active.next(), current_active.next()) else {
-        return false;
-    };
-    P256PublicKey::from_sec1(&entry.key)
-        .and_then(|key| verify_prehash_strict(&key, digest, signature))
-        .is_ok()
+    current_active(resolved, verifier)
+        .is_ok_and(|key| verify_prehash_strict(&key, digest, signature).is_ok())
 }
 
 /// The parts of one read the checks decode, each decoded once.
@@ -567,7 +563,7 @@ fn check_signature(state: &mut State<'_>) -> Result<(), Stop> {
     let verdict = state.verdict()?;
     let resolved = state.key_state()?;
     let digest = PreimageFields::of(&verdict, state.read.binding, state.read.token).digest();
-    if !verify_under_current_active(resolved, &digest, &verdict.signature) {
+    if !verify_under_current_active(resolved, &verdict.verifier, &digest, &verdict.signature) {
         return Err(reject(DeviceAttestationRejection::VerdictSignatureInvalid));
     }
     Ok(())
