@@ -292,6 +292,54 @@ pub struct KeyState {
     pub standing_commitment: StandingCommitment,
 }
 
+/// Why a key state designates no service-record key (`03-identity.md`
+/// §3.10.13 "Who signs it", `09-security-model.md` §9.7.4.2 R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum ServiceKeyDesignationError {
+    /// The service-key role is not `Active`. R3 accepts `Active` as the
+    /// role's one value, and a root member or a host key never signs the
+    /// record.
+    #[error("the service-key role is {0}, not Active")]
+    RoleNotActive(KeyRole),
+    /// No key is `Current` in the role.
+    #[error("no key is Current in the service-key role")]
+    NoCurrentKey,
+    /// More than one key is `Current` in the role, a state R3 discards.
+    #[error("more than one key is Current in the service-key role")]
+    SeveralCurrentKeys,
+}
+
+impl KeyState {
+    /// The 33-byte key this state designates to sign the identity's service
+    /// record: the one key listed `Current` in [`Self::service_key_role`],
+    /// which is `Active` (`03-identity.md` §3.10.13 "Who signs it",
+    /// `09-security-model.md` §9.7.4.2 R3). Every reader and the node read the
+    /// designation through this function.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceKeyDesignationError`] when the role is not `Active`, or when
+    /// no key or more than one key is `Current` in it.
+    pub fn designated_service_key(&self) -> Result<[u8; 33], ServiceKeyDesignationError> {
+        if self.service_key_role != KeyRole::Active {
+            return Err(ServiceKeyDesignationError::RoleNotActive(
+                self.service_key_role,
+            ));
+        }
+        let mut current = self.keys.iter().filter(|entry| {
+            entry.condition == KeyCondition::Current && entry.role.kind() == KeyRole::Active
+        });
+        let key = current
+            .next()
+            .ok_or(ServiceKeyDesignationError::NoCurrentKey)?
+            .key;
+        if current.next().is_some() {
+            return Err(ServiceKeyDesignationError::SeveralCurrentKeys);
+        }
+        Ok(key)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,6 +411,74 @@ mod tests {
             DiscriminatorKind::KeyAlgorithm,
             &[(KeyAlgorithm::EcdsaP256Sha256, 0x01)],
             KeyAlgorithm::to_byte,
+        );
+    }
+
+    fn entry(byte: u8, role: EntryRole, condition: KeyCondition) -> KeyEntry {
+        KeyEntry {
+            key: [byte; 33],
+            role,
+            condition,
+            compromised_from: 0,
+            custody_type: CustodyType::Software,
+            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        }
+    }
+
+    /// A root member, a superseded `#active`, the current `#active` and a
+    /// host key.
+    fn state() -> KeyState {
+        KeyState {
+            root_threshold: 1,
+            keys: vec![
+                entry(1, EntryRole::RootMember, KeyCondition::Current),
+                entry(2, EntryRole::Active, KeyCondition::Superseded),
+                entry(3, EntryRole::Active, KeyCondition::Current),
+                entry(
+                    4,
+                    EntryRole::Host { wrap_key: [5; 33] },
+                    KeyCondition::Current,
+                ),
+            ],
+            service_key_role: KeyRole::Active,
+            delegator: Identifier::ZERO,
+            standing_commitment: StandingCommitment::Fixed(FixedCommitment {
+                commitments: Vec::new(),
+                next_threshold: 1,
+            }),
+        }
+    }
+
+    /// The designation is the one `Current` `#active` key, never a root
+    /// member, a host key or a superseded `#active`.
+    #[test]
+    fn the_designated_service_key_is_the_current_active_key() {
+        assert_eq!(state().designated_service_key(), Ok([3; 33]));
+    }
+
+    #[test]
+    fn a_state_designating_no_key_is_refused() {
+        for role in [KeyRole::RootMember, KeyRole::Host] {
+            let mut other_role = state();
+            other_role.service_key_role = role;
+            assert_eq!(
+                other_role.designated_service_key(),
+                Err(ServiceKeyDesignationError::RoleNotActive(role))
+            );
+        }
+        let mut none_current = state();
+        none_current.keys.remove(2);
+        assert_eq!(
+            none_current.designated_service_key(),
+            Err(ServiceKeyDesignationError::NoCurrentKey)
+        );
+        let mut two_current = state();
+        two_current
+            .keys
+            .push(entry(6, EntryRole::Active, KeyCondition::Current));
+        assert_eq!(
+            two_current.designated_service_key(),
+            Err(ServiceKeyDesignationError::SeveralCurrentKeys)
         );
     }
 

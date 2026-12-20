@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::PoisonError;
 
-use scp_did::{Identifier, KeyCondition};
+use scp_did::{Identifier, KeyState};
 use scp_kel::{FrameRefusal, HoldOutcome, RetainedChain, RetainedLog, RoutingKind, routing_id};
 use scp_protocol::node::{
     FrameEvent, KeyEventFrame, ServiceRecordFrame, decode_key_event_frame,
@@ -407,48 +407,38 @@ pub(super) fn select_key_events(
 // scp:svc:
 // ---------------------------------------------------------------------------
 
-/// The service keys the held chains designate: on each chain, the key its
-/// head key state lists `Current` in the service-record role (§9.10.12,
-/// `03-identity.md` §3.10.13 "Who signs it").
-pub(super) fn designated_service_keys(chains: &[RetainedChain]) -> BTreeSet<[u8; 33]> {
-    chains
-        .iter()
-        .flat_map(|chain| {
-            let state = chain.key_state();
-            let role = state.service_key_role;
-            state
-                .keys
-                .iter()
-                .filter(|entry| {
-                    entry.role.kind() == role && entry.condition == KeyCondition::Current
-                })
-                .map(|entry| entry.key)
-                .collect::<Vec<_>>()
-        })
-        .collect()
+/// The head key state of each held chain. Each designates the service key
+/// its chain's head names (§9.10.12, `03-identity.md` §3.10.13 "Who signs
+/// it"); [`ServiceRecordFrame::verify`] reads it through
+/// `KeyState::designated_service_key`, the one derivation.
+pub(super) fn held_key_states(chains: &[RetainedChain]) -> Vec<&KeyState> {
+    chains.iter().map(RetainedChain::key_state).collect()
 }
 
 /// The service records the svc selection keeps: per designated key, the
 /// record at the highest sequence, the one held earliest on a tie
 /// (`03-identity.md` §3.10.13 "last writer wins on the record's own
-/// sequence"). A record no held chain designates a key for is not kept.
+/// sequence"). A record that verifies for `identifier` under no held key
+/// state is not kept.
 ///
 /// `records` are in admission order.
 pub(super) fn select_service_records(
     records: &[([u8; 32], ServiceRecordFrame)],
-    designated: &BTreeSet<[u8; 33]>,
+    identifier: &Identifier,
+    states: &[&KeyState],
 ) -> BTreeSet<[u8; 32]> {
     let mut best: BTreeMap<[u8; 33], (u64, [u8; 32])> = BTreeMap::new();
     for (blob_id, record) in records {
-        for key in designated {
-            if record.verify(key).is_err() {
+        for state in states {
+            let Ok(verified) = record.verify(identifier, state) else {
                 continue;
-            }
+            };
+            let key = *verified.designated_key();
             let wins = best
-                .get(key)
-                .is_none_or(|(sequence, _)| record.sequence() > *sequence);
+                .get(&key)
+                .is_none_or(|(sequence, _)| verified.sequence() > *sequence);
             if wins {
-                best.insert(*key, (record.sequence(), *blob_id));
+                best.insert(key, (verified.sequence(), *blob_id));
             }
         }
     }

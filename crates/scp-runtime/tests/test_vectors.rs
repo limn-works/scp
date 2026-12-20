@@ -31,8 +31,9 @@ use scp_crypto::p256::{
     P256Error, P256PublicKey, P256SecretKey, SeedLabel, sign_prehash_rfc6979, verify_prehash_strict,
 };
 use scp_did::{
-    ABSENT_BRIDGE_TARGET, BridgeEndpoint, BridgeTarget, DID, Identifier, NodeUrl, RelayService,
-    SigningKeyId,
+    ABSENT_BRIDGE_TARGET, BridgeEndpoint, BridgeTarget, CustodyType, DID, EntryRole,
+    FixedCommitment, Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole, KeyState, NodeUrl,
+    RelayService, SigningKeyId, StandingCommitment,
 };
 use scp_protocol::context::governance::wire;
 use scp_protocol::context::governance::{GovernanceAction, VoteType, vote_signing_digest};
@@ -49,8 +50,8 @@ use scp_protocol::envelope::padding::{BUCKET_SIZES, pad_to_bucket, strip_padding
 use scp_protocol::envelope::{InnerEnvelopeParams, MessageType};
 use scp_protocol::identity::attestation::IdentityLinkAttestation;
 use scp_protocol::node::{
-    SERVICE_RECORD_FRAME_VERSION, ServiceEntry, ServiceRecord, ServiceRecordFrameError,
-    decode_service_record, decode_service_record_frame, encode_service_record,
+    SERVICE_RECORD_FRAME_VERSION, ServiceEntry, ServiceRecord, ServiceRecordDecodeError,
+    ServiceRecordVerifyError, decode_service_record_frame, encode_service_record,
     encode_service_record_frame, join_frame,
 };
 use scp_protocol::trust::capability_definition::CapabilityDefinition;
@@ -1680,6 +1681,7 @@ fn domain_separators_are_all_unique() {
         "SCP-PUSH-DEREGISTER-V1:",
         "SCP-NODE-URL-ID-V1:",
         "SCP-NODE-LIST-V1:",
+        "SCP-SERVICE-RECORD-V1:",
     ];
 
     // HKDF/HMAC labels, used as info strings, salts, or trailing labels. A
@@ -1786,6 +1788,43 @@ fn vector_48_frame(fields: &[u8]) -> Vec<u8> {
     )
 }
 
+/// A key state whose `#active`, the service-record role's key, is
+/// `REFERENCE_KEYS[active]`, beside root member 0 and a host key: Vector 48's
+/// designation when `active` is 1, §25.2's secondary key.
+fn vector_48_key_state(active: usize) -> KeyState {
+    let listed = |index: usize, role: EntryRole| KeyEntry {
+        key: unhex(REFERENCE_KEYS[index].2).try_into().unwrap(),
+        role,
+        condition: KeyCondition::Current,
+        compromised_from: 0,
+        custody_type: CustodyType::Software,
+        key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+    };
+    KeyState {
+        root_threshold: 1,
+        keys: vec![
+            listed(0, EntryRole::RootMember),
+            listed(active, EntryRole::Active),
+            listed(
+                2,
+                EntryRole::Host {
+                    wrap_key: unhex(REFERENCE_KEYS[0].2).try_into().unwrap(),
+                },
+            ),
+        ],
+        service_key_role: KeyRole::Active,
+        delegator: Identifier::ZERO,
+        standing_commitment: StandingCommitment::Fixed(FixedCommitment {
+            commitments: Vec::new(),
+            next_threshold: 1,
+        }),
+    }
+}
+
+fn vector_48_identifier() -> Identifier {
+    Identifier::from_bytes(unhex32(V48_IDENTIFIER_HEX))
+}
+
 /// `fields` with `extra` inserted at byte `at`.
 fn vector_48_fields_with(at: usize, extra: &[u8]) -> Vec<u8> {
     let mut fields = vector_48_fields();
@@ -1816,9 +1855,11 @@ fn vector_48_entries_preimage_and_hash() {
     );
 }
 
-/// The frame of Vector 48's fields and printed signature yields the record
-/// under the designated key, §25.2's secondary key (Vector 47b's point), and
-/// refuses it under Vector 41's root member 0, the reference key.
+/// The writer's join of Vector 48's record and printed signature yields the
+/// printed frame, verified under the key the state designates, §25.2's
+/// secondary key (Vector 47b's point). A reader's decode and verify of that
+/// frame yields the same record, and a state designating Vector 41's root
+/// member 0, the reference key, refuses it.
 #[test]
 fn vector_48_signature_verifies_under_the_designated_key() {
     let encoded = encode_service_record(&vector_48_record()).unwrap();
@@ -1829,28 +1870,42 @@ fn vector_48_signature_verifies_under_the_designated_key() {
         "RFC 6979 under the secondary key"
     );
     let signature: [u8; 64] = unhex(V48_SIGNATURE_HEX).try_into().unwrap();
-    let frame_bytes = encode_service_record_frame(&encoded, &signature);
-    assert_eq!(frame_bytes, vector_48_frame(&vector_48_fields()));
-    let frame = decode_service_record_frame(&frame_bytes).unwrap();
-    let designated: [u8; 33] = unhex(REFERENCE_KEYS[1].2).try_into().unwrap();
-    assert_eq!(frame.verify(&designated), Ok(&vector_48_record()));
-    let root_member_0: [u8; 33] = unhex(REFERENCE_KEYS[0].2).try_into().unwrap();
+    let written =
+        encode_service_record_frame(encoded, &signature, &vector_48_key_state(1)).unwrap();
     assert_eq!(
-        frame.verify(&root_member_0),
-        Err(ServiceRecordFrameError::Signature(
+        written.frame(),
+        vector_48_frame(&vector_48_fields()).as_slice()
+    );
+    assert_eq!(
+        hex::encode(written.designated_key()),
+        REFERENCE_KEYS[1].2,
+        "the designated key"
+    );
+    let frame = decode_service_record_frame(written.frame()).unwrap();
+    assert_eq!(
+        frame.verify(&vector_48_identifier(), &vector_48_key_state(1)),
+        Ok(written)
+    );
+    assert_eq!(
+        frame.verify(&vector_48_identifier(), &vector_48_key_state(0)),
+        Err(ServiceRecordVerifyError::Signature(
             P256Error::VerificationFailed
         ))
     );
 }
 
-/// `decode_service_record` over the printed field bytes returns the four
-/// literal entries, the identifier and sequence 4.
+/// The printed frame, decoded and verified under the designated key, reads
+/// back the four literal entries, the identifier and sequence 4.
 #[test]
 fn vector_48_decoder_reparses_entries() {
-    let fields = vector_48_fields();
-    let decoded = decode_service_record(&fields).unwrap();
-    assert_eq!(decoded.record(), &vector_48_record());
-    assert_eq!(decoded.fields(), fields.as_slice());
+    let frame = decode_service_record_frame(&vector_48_frame(&vector_48_fields())).unwrap();
+    let read = frame
+        .verify(&vector_48_identifier(), &vector_48_key_state(1))
+        .unwrap();
+    let record = vector_48_record();
+    assert_eq!(read.identifier(), record.identifier);
+    assert_eq!(read.sequence(), 4);
+    assert_eq!(read.entries(), record.entries.as_slice());
 }
 
 /// One byte after entry 3 is a byte past the last entry.
@@ -1860,7 +1915,7 @@ fn vector_48_trailing_byte_refused() {
     fields.push(0);
     assert_eq!(
         decode_service_record_frame(&vector_48_frame(&fields)),
-        Err(ServiceRecordFrameError::TrailingBytes)
+        Err(ServiceRecordDecodeError::TrailingBytes)
     );
 }
 
@@ -1870,9 +1925,9 @@ fn vector_48_trailing_byte_refused() {
 #[test]
 fn vector_48_count_past_entries_refused() {
     for (count, refusal) in [
-        (5u32, ServiceRecordFrameError::EntryMalformed(4)),
-        (64, ServiceRecordFrameError::CountPastEnd(64)),
-        (65, ServiceRecordFrameError::TooManyEntries(65)),
+        (5u32, ServiceRecordDecodeError::EntryMalformed(4)),
+        (64, ServiceRecordDecodeError::CountPastEnd(64)),
+        (65, ServiceRecordDecodeError::TooManyEntries(65)),
     ] {
         let mut fields = vector_48_fields();
         fields[V48_COUNT_AT..V48_COUNT_AT + 4].copy_from_slice(&count.to_be_bytes());
@@ -1895,17 +1950,17 @@ fn vector_48_relay_era_fields_refused() {
     wrapping_key.extend_from_slice(&unhex(REFERENCE_KEYS[1].2));
     let end = vector_48_fields().len();
     for (at, extra, refusal) in [
-        (end, &bridge_target, ServiceRecordFrameError::TrailingBytes),
-        (end, &wrapping_key, ServiceRecordFrameError::TrailingBytes),
+        (end, &bridge_target, ServiceRecordDecodeError::TrailingBytes),
+        (end, &wrapping_key, ServiceRecordDecodeError::TrailingBytes),
         (
             V48_ENTRY_0_END,
             &bridge_target,
-            ServiceRecordFrameError::EntryMalformed(1),
+            ServiceRecordDecodeError::EntryMalformed(1),
         ),
         (
             V48_ENTRY_0_END,
             &wrapping_key,
-            ServiceRecordFrameError::EntryMalformed(1),
+            ServiceRecordDecodeError::EntryMalformed(1),
         ),
     ] {
         assert_eq!(
@@ -1923,8 +1978,10 @@ fn vector_48_relay_era_fields_refused() {
 #[test]
 fn vector_48_node_urls_skip_entry_3() {
     let frame = decode_service_record_frame(&vector_48_frame(&vector_48_fields())).unwrap();
-    let designated: [u8; 33] = unhex(REFERENCE_KEYS[1].2).try_into().unwrap();
-    let urls = frame.verify(&designated).unwrap().node_urls();
+    let urls = frame
+        .verify(&vector_48_identifier(), &vector_48_key_state(1))
+        .unwrap()
+        .node_urls();
     let urls: Vec<&str> = urls.iter().map(NodeUrl::as_str).collect();
     assert_eq!(
         urls,
