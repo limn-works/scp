@@ -19,18 +19,14 @@
 //! The store serializes writes per routing id, not node-wide:
 //!
 //! - a retained write holds its routing id's lock; a key-event write at an
-//!   identity's `scp:did:` routing id then takes, one at a time, the locks of
-//!   the routing ids it reselects (the identity's `scp:svc:` and `scp:wcf:`
-//!   ids and each pinned `scp:nls:` id the identity governs);
+//!   identity's `scp:did:` routing id then takes the lock of the routing id it
+//!   reselects, the identity's `scp:svc:` id;
 //! - a TTL write holds a lock of its routing id that no retained write takes;
 //! - every write and DELETE of one `blob_id` holds that `blob_id`'s lock, the
 //!   innermost, around its read and its write of that blob.
 //!
 //! No path takes a `scp:did:` lock while it holds another routing id's lock,
 //! and no path holds two `blob_id` locks, so the order is acyclic.
-//!
-//! `scp:wit:` admission is SCP-369's; until it lands the store refuses a
-//! cosigned head with `4040`.
 
 mod admission;
 pub mod quota;
@@ -41,7 +37,7 @@ use std::sync::{Arc, PoisonError};
 
 use async_trait::async_trait;
 use scp_did::Identifier;
-use scp_kel::{RoutingKind, node_list_routing_id, routing_id};
+use scp_kel::{RoutingKind, routing_id};
 use scp_protocol::node::NodeRecordKind;
 use scp_relay_client::code;
 use scp_transport::native::public_records::{
@@ -59,40 +55,17 @@ use selection::{LogCache, storage_refusal};
 /// How many identities' replayed key-event logs the store caches.
 const LOG_CACHE_CAPACITY: usize = 1024;
 
-/// One node-list pointer the node is configured with (`NODE_LIST_POINTER`,
-/// §9.6.4).
-///
-/// The node admits `scp:nls:` records of this (`context_id`, `governor`) pair
-/// and reads witness bindings from them (§9.10.12's `scp:nls:` and `scp:wcf:`
-/// rows).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeListPin {
-    /// The node-list context's identifier string (§9.6.3).
-    pub context_id: String,
-    /// The identifier of the context's governor.
-    pub governor: Identifier,
-}
-
 /// The operator's declared terms for the public-record store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicRecordTerms {
     /// The bound per routing id of each §9.18.B quota class.
     pub quotas: QuotaLimits,
-    /// The node-list pointers the node is configured with. The node refuses
-    /// every `scp:nls:` record whose (`context_id`, `governor`) pair no pin
-    /// names with `4040`, because a party refuses any other pair (§9.6.3
-    /// step 2). An empty set admits no node-list record, binds no node key,
-    /// and so admits no conflict statement.
-    pub node_lists: BTreeSet<NodeListPin>,
 }
 
 impl PublicRecordTerms {
-    /// No quota bound and no node-list pointer: §9.18.B's "No value set",
-    /// and a store that admits no node-list record and no conflict
-    /// statement.
+    /// No quota bound: §9.18.B's "No value set".
     pub const UNCONFIGURED: Self = Self {
         quotas: QuotaLimits::UNBOUNDED,
-        node_lists: BTreeSet::new(),
     };
 }
 
@@ -275,53 +248,22 @@ impl NodePublicRecords {
         Ok(stored)
     }
 
-    /// Re-runs every selection that reads `identifier`'s chains after a
-    /// key-event frame changed them: its service records, the conflict
-    /// statements about it, and the node list of every pinned context it
-    /// governs (§9.10.12: the node drops each node-list record whose signing
-    /// key a later governor event marks `Compromised`).
+    /// Re-runs the selection that reads `identifier`'s chains after a
+    /// key-event frame changed them: its service records (§9.10.12, the
+    /// `scp:svc:` row).
     ///
-    /// The caller holds the identity's `scp:did:` lock; each reselection
-    /// takes its own routing id's lock in turn.
+    /// The caller holds the identity's `scp:did:` lock; the reselection takes
+    /// the `scp:svc:` routing id's lock.
     async fn reselect_dependents(
         &self,
         storage: &dyn BlobStorage,
         identifier: &Identifier,
     ) -> Result<(), PublicRecordRefusal> {
-        {
-            let routing = routing_id(RoutingKind::ServiceRecord, identifier);
-            let _routing = self.locks.lock(LockKey::Retained(routing)).await;
-            let service =
-                admission::reselect_service_records(storage, &self.logs, identifier, &routing)
-                    .await?;
-            drop_unselected(storage, &service.held, &service.kept).await?;
-        }
-        {
-            let routing = routing_id(RoutingKind::ConflictStatements, identifier);
-            let _routing = self.locks.lock(LockKey::Retained(routing)).await;
-            let conflicts = admission::reselect_conflicts(
-                storage,
-                &self.logs,
-                &self.terms.node_lists,
-                identifier,
-                &routing,
-            )
-            .await?;
-            drop_unselected(storage, &conflicts.held, &conflicts.kept).await?;
-        }
-        let governed: BTreeSet<[u8; 32]> = self
-            .terms
-            .node_lists
-            .iter()
-            .filter(|pin| pin.governor == *identifier)
-            .map(|pin| node_list_routing_id(&pin.context_id))
-            .collect();
-        for routing in governed {
-            let _routing = self.locks.lock(LockKey::Retained(routing)).await;
-            let lists = admission::reselect_node_list(storage, &self.logs, &routing).await?;
-            drop_unselected(storage, &lists.held, &lists.kept).await?;
-        }
-        Ok(())
+        let routing = routing_id(RoutingKind::ServiceRecord, identifier);
+        let _routing = self.locks.lock(LockKey::Retained(routing)).await;
+        let service =
+            admission::reselect_service_records(storage, &self.logs, identifier, &routing).await?;
+        drop_unselected(storage, &service.held, &service.kept).await
     }
 }
 
@@ -367,30 +309,12 @@ impl PublicRecordStore for NodePublicRecords {
                     admission::admit_service_record(storage, &self.logs, &publish).await?;
                 self.commit(storage, publish, selection).await
             }
-            NodeRecordKind::NodeList => {
-                let selection = admission::admit_node_list(
-                    storage,
-                    &self.logs,
-                    &self.terms.node_lists,
-                    &publish,
-                )
-                .await?;
-                self.commit(storage, publish, selection).await
-            }
-            NodeRecordKind::ConflictStatements => {
-                let selection = admission::admit_conflicts(
-                    storage,
-                    &self.logs,
-                    &self.terms.node_lists,
-                    &publish,
-                )
-                .await?;
-                self.commit(storage, publish, selection).await
-            }
-            // Stub — see SCP-369
-            NodeRecordKind::CosignedHeads => Err(PublicRecordRefusal::new(
+            // Stub — see SCP-399. SCP-394's description deletes the node-list
+            // record that carried a node binding, and no type encodes the
+            // record until SCP-399, so every `0x06` frame is refused here.
+            NodeRecordKind::NodeList => Err(PublicRecordRefusal::new(
                 code::DID_RECORD_REJECTED,
-                "this node admits no cosigned head",
+                "this node admits no node-list record",
             )),
             // Stub — see SCP-374
             NodeRecordKind::KeyPackageSet => Err(PublicRecordRefusal::new(
@@ -561,8 +485,6 @@ mod tests {
                     Self::entry(0x30, scp_did::EntryRole::RootMember),
                     Self::entry(0x31, scp_did::EntryRole::Active),
                 ],
-                witnesses: vec![Identifier::from_bytes([0x77; 32])],
-                witnessing_interval: 3600,
                 service_key_role: KeyRole::Active,
                 delegator: Identifier::ZERO,
             };
@@ -591,9 +513,12 @@ mod tests {
             })
         }
 
-        /// A sequence-1 `KeyState` that changes only the witnessing
-        /// interval to `interval`: its frame, its digest and its unit.
-        fn fork(&self, interval: u32) -> TestResult<(Vec<u8>, [u8; 32], Vec<u8>)> {
+        /// A sequence-1 `KeyState` that rotates `#active` to `active_seed`'s
+        /// key, listing the inception's `#active` `Superseded`: its frame, its
+        /// digest and its unit.
+        fn fork(&self, active_seed: u8) -> TestResult<(Vec<u8>, [u8; 32], Vec<u8>)> {
+            let mut superseded = Self::entry(0x31, scp_did::EntryRole::Active);
+            superseded.condition = scp_did::KeyCondition::Superseded;
             let (unit, digest, _) = Self::signed(
                 &self.root,
                 &scp_kel::EventPreimage::key_state(scp_kel::KeyStateFields {
@@ -602,7 +527,11 @@ mod tests {
                     predecessor_digest: self.inception_digest,
                     root_group: Self::root_group(),
                     key_state: scp_kel::KeyStateSnapshot {
-                        witnessing_interval: interval,
+                        keys: vec![
+                            Self::entry(0x30, scp_did::EntryRole::RootMember),
+                            Self::entry(active_seed, scp_did::EntryRole::Active),
+                            superseded,
+                        ],
                         ..self.snapshot.clone()
                     },
                     seals: Vec::new(),
@@ -657,11 +586,10 @@ mod tests {
         let routing = routing_id(RoutingKind::KeyEvents, &identity.id);
         let inception_frame =
             scp_protocol::node::encode_key_event_frame(&identity.id, 0, &[&identity.inception])?;
-        let fork_a = identity.fork(7200)?;
-        let fork_b = identity.fork(10_800)?;
+        let fork_a = identity.fork(0x33)?;
+        let fork_b = identity.fork(0x34)?;
         let terms = || PublicRecordTerms {
             quotas: QuotaLimits::UNBOUNDED,
-            node_lists: BTreeSet::new(),
         };
         let heads = |held: &selection::HeldLog| -> Vec<[u8; 32]> {
             held.retained()

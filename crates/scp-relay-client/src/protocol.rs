@@ -186,8 +186,9 @@ impl From<PublishTtl> for u32 {
 pub enum BlobLifetime {
     /// Stored under the shared TTL.
     Ttl(PublishTtl),
-    /// A record of a retained kind (`scp:did:`, `scp:svc:`, `scp:wit:`,
-    /// `scp:wcf:`, `scp:nls:`), kept with no TTL.
+    /// A record of a retained kind (`scp:did:`, `scp:svc:`, `scp:nls:`),
+    /// kept with no TTL. A node refuses every `scp:nls:` record at admission,
+    /// so it keeps `scp:did:` and `scp:svc:` records only.
     Retained,
 }
 

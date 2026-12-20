@@ -20,8 +20,8 @@ use scp_kel::{
 use sha2::{Digest, Sha256};
 
 use super::fixtures::{
-    V41_ACTIVE, V41_DIGEST, V41_IDENTIFIER, V41_PREIMAGE, V41_ROOT, V41_SIGNATURE, V41_WITNESS,
-    V42_IDENTIFIER, V42_INDEXED_SIGNATURE, V42_PREIMAGE, V47A_POINT, V50_PREIMAGE, V50_SIGNATURE,
+    V41_ACTIVE, V41_DIGEST, V41_IDENTIFIER, V41_PREIMAGE, V41_ROOT, V41_SIGNATURE, V42_IDENTIFIER,
+    V42_INDEXED_SIGNATURE, V42_PREIMAGE, V47A_POINT, V50_ACTIVE, V50_PREIMAGE, V50_SIGNATURE,
     V53_PREIMAGE, V53_SIGNATURE_FIELD, V54_PREIMAGE, V54_SIGNATURE_FIELD, V55_PREIMAGE,
     V55_SIGNATURE_FIELD, V68_PREIMAGE, V68_REVEAL_SIGNATURE, V68_ROOT_SIGNATURE, V69_PREIMAGE,
     V69_ROOT_SIGNATURE, array, bytes, event_unit, fields, identifier,
@@ -387,11 +387,6 @@ fn snapshot_bytes(snapshot: &KeyStateSnapshot) -> Vec<u8> {
             out.extend_from_slice(&wrap);
         }
     }
-    out.extend_from_slice(&be32(snapshot.witnesses.len()));
-    for witness in &snapshot.witnesses {
-        out.extend_from_slice(witness.as_bytes());
-    }
-    out.extend_from_slice(&snapshot.witnessing_interval.to_be_bytes());
     out.push(snapshot.service_key_role.to_byte());
     out.extend_from_slice(snapshot.delegator.as_bytes());
     out
@@ -415,7 +410,7 @@ pub const fn entry_at(entry: usize, at: usize) -> usize {
 
 /// The offset of the service-key role in a snapshot segment.
 pub fn service_role_at(snapshot: &KeyStateSnapshot) -> usize {
-    8 + snapshot.keys.iter().map(entry_len).sum::<usize>() + 4 + snapshot.witnesses.len() * 32 + 4
+    8 + snapshot.keys.iter().map(entry_len).sum::<usize>()
 }
 
 pub const fn entry(key: [u8; 33], role: EntryRole, condition: KeyCondition) -> KeyEntry {
@@ -438,17 +433,14 @@ pub const fn host(key: [u8; 33], wrap: [u8; 33], condition: KeyCondition) -> Key
     entry(key, EntryRole::Host { wrap_key: wrap }, condition)
 }
 
-/// A snapshot over `keys` with Vector 41's witness set, an interval of
-/// 3600, the `Active` service role and no delegator.
-pub fn snapshot(keys: Vec<KeyEntry>, root_threshold: u32) -> Result<KeyStateSnapshot, Error> {
-    Ok(KeyStateSnapshot {
+/// A snapshot over `keys` with the `Active` service role and no delegator.
+pub const fn snapshot(keys: Vec<KeyEntry>, root_threshold: u32) -> KeyStateSnapshot {
+    KeyStateSnapshot {
         root_threshold,
         keys,
-        witnesses: vec![identifier(V41_WITNESS)?],
-        witnessing_interval: 3600,
         service_key_role: KeyRole::Active,
         delegator: Identifier::ZERO,
-    })
+    }
 }
 
 /// A commitment list over `points` at `next_threshold`.
@@ -639,21 +631,21 @@ pub fn inception(
     signers: &[u8],
     active: [u8; 33],
     continuation: Continuation,
-) -> Result<EventPreimage, Error> {
+) -> EventPreimage {
     let mut keys: Vec<KeyEntry> = roots
         .iter()
         .map(|root| current(*root, EntryRole::RootMember))
         .collect();
     keys.push(current(active, EntryRole::Active));
-    Ok(EventPreimage::inception(scp_kel::InceptionFields {
+    EventPreimage::inception(scp_kel::InceptionFields {
         root_group: group(signers),
-        key_state: snapshot(keys, root_threshold)?,
+        key_state: snapshot(keys, root_threshold),
         continuation,
-    }))
+    })
 }
 
 /// F2: a 1-of-2 root, committing to two next keys at next threshold 2.
-pub fn f2_inception() -> Result<EventPreimage, Error> {
+pub fn f2_inception() -> EventPreimage {
     inception(
         &[point("pr3-f2-root-a"), point("pr3-f2-root-b")],
         1,
@@ -664,7 +656,7 @@ pub fn f2_inception() -> Result<EventPreimage, Error> {
 }
 
 /// F3: a 2-of-3 root, committing to two next keys at next threshold 2.
-pub fn f3_inception() -> Result<EventPreimage, Error> {
+pub fn f3_inception() -> EventPreimage {
     inception(
         &[
             point("pr3-f3-root-a"),
@@ -684,7 +676,7 @@ pub const NOT_A_POINT: [u8; 33] = [0x05; 33];
 
 /// FX: a 1-of-1 root committing to [`NOT_A_POINT`], so a reveal of that
 /// string matches the standing commitment and fails only point validation.
-pub fn fx_inception() -> Result<EventPreimage, Error> {
+pub fn fx_inception() -> EventPreimage {
     inception(
         &[point("pr3-fx-root")],
         1,
@@ -696,7 +688,7 @@ pub fn fx_inception() -> Result<EventPreimage, Error> {
 
 /// F1: a 1-of-1 root committing to two next keys at next threshold 1, so
 /// one reveal leaves the other member unrevealed.
-pub fn f1_inception() -> Result<EventPreimage, Error> {
+pub fn f1_inception() -> EventPreimage {
     inception(
         &[point("pr3-f1-root")],
         1,
@@ -707,19 +699,19 @@ pub fn f1_inception() -> Result<EventPreimage, Error> {
 }
 
 pub fn f1(ring: &Ring) -> Result<Base, Error> {
-    inception_base("F1", ring, &f1_inception()?)
+    inception_base("F1", ring, &f1_inception())
 }
 
 pub fn f2(ring: &Ring) -> Result<Base, Error> {
-    inception_base("F2", ring, &f2_inception()?)
+    inception_base("F2", ring, &f2_inception())
 }
 
 pub fn f3(ring: &Ring) -> Result<Base, Error> {
-    inception_base("F3", ring, &f3_inception()?)
+    inception_base("F3", ring, &f3_inception())
 }
 
 pub fn fx(ring: &Ring) -> Result<Base, Error> {
-    inception_base("FX", ring, &fx_inception()?)
+    inception_base("FX", ring, &fx_inception())
 }
 
 /// A `KeyState` at the position after `base`'s head, naming root index 0,
@@ -735,18 +727,54 @@ pub fn key_state_on(base: &Base, snapshot: KeyStateSnapshot) -> EventPreimage {
     })
 }
 
-/// Vector 41's snapshot with Vector 50's interval: the legal change every
-/// `KeyState` fixture on Vector 41 starts from.
+/// Vector 50's snapshot: Vector 41's root member kept, `#active` rotated to
+/// Vector 50's key, and Vector 41's `#active` listed `Superseded`. It is the
+/// legal change every `KeyState` fixture on Vector 41 starts from.
 pub fn v41_changed() -> Result<KeyStateSnapshot, Error> {
-    let mut changed = snapshot(
+    Ok(snapshot(
         vec![
             current(array(V41_ROOT)?, EntryRole::RootMember),
-            current(array(V41_ACTIVE)?, EntryRole::Active),
+            current(array(V50_ACTIVE)?, EntryRole::Active),
+            entry(
+                array(V41_ACTIVE)?,
+                EntryRole::Active,
+                KeyCondition::Superseded,
+            ),
         ],
         1,
-    )?;
-    changed.witnessing_interval = 7200;
-    Ok(changed)
+    ))
+}
+
+/// `before` with `#active` rotated to `point(label)`: its other `Current`
+/// entries kept in order, the new key `Current` after them, and every
+/// `Current` `#active` of `before` listed `Superseded` last. It is a legal
+/// successor of `before` wherever `label` names a key no earlier event
+/// listed.
+pub fn rotated(before: &KeyStateSnapshot, label: &str) -> KeyStateSnapshot {
+    let is_current = |entry: &&KeyEntry| entry.condition == KeyCondition::Current;
+    let mut keys: Vec<KeyEntry> = before
+        .keys
+        .iter()
+        .filter(is_current)
+        .filter(|entry| entry.role != EntryRole::Active)
+        .copied()
+        .collect();
+    keys.push(current(point(label), EntryRole::Active));
+    keys.extend(
+        before
+            .keys
+            .iter()
+            .filter(is_current)
+            .filter(|entry| entry.role == EntryRole::Active)
+            .map(|entry| KeyEntry {
+                condition: KeyCondition::Superseded,
+                ..*entry
+            }),
+    );
+    KeyStateSnapshot {
+        keys,
+        ..before.clone()
+    }
 }
 
 /// Vector 53 with `edit` applied: a `CommitmentRollover` on Vector 41 that
@@ -885,7 +913,7 @@ impl Recovery<'_> {
             reveal_group: group(self.reveal),
             replacement_root_group: group(&indices),
             revealed_keys: self.revealed,
-            key_state: snapshot(keys, self.k_threshold)?,
+            key_state: snapshot(keys, self.k_threshold),
             continuation: self.continuation,
         }))
     }

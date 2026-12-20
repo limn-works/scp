@@ -10,11 +10,11 @@ use scp_kel::{
 
 use super::chain_rows::a26_on_v41;
 use super::chain_support::{
-    Base, Error, Ring, flip, key_state_on, sha256, sign_on, signature_field_at, signed_of, v41,
-    v41_changed, v41_digest, v41_v50, v41_v53, v41_v54, v41_v55,
+    Base, Error, Ring, flip, key_state_on, rotated, sha256, sign_on, signature_field_at, signed_of,
+    v41, v41_changed, v41_digest, v41_v50, v41_v53, v41_v54, v41_v55,
 };
 use super::chain_valid::{chain_of, valid};
-use super::fixtures::{TestResult, V41_IDENTIFIER, identifier};
+use super::fixtures::{TestResult, V41_IDENTIFIER, identifier, v41_snapshot};
 
 /// The units the tests in this module serve.
 struct Units {
@@ -37,11 +37,14 @@ impl Units {
         let ring = Ring::new()?;
         let base = v41()?;
         let v50 = v41_v50()?.units.last().ok_or("no V50 unit")?.clone();
-        let mut changed = v41_changed()?;
-        changed.witnessing_interval = 86_400;
+        let v41_keys = v41_snapshot()?;
+        let changed = rotated(&v41_keys, "entry-other-active");
         let other = sign_on(&ring, &base, &key_state_on(&base, changed.clone()))?;
-        changed.witnessing_interval = 172_800;
-        let third = sign_on(&ring, &base, &key_state_on(&base, changed.clone()))?;
+        let third = sign_on(
+            &ring,
+            &base,
+            &key_state_on(&base, rotated(&v41_keys, "entry-third-active")),
+        )?;
         let v41 = base.units.first().ok_or("no V41 unit")?.clone();
         let on_other = Base {
             name: "V41,other",
@@ -50,8 +53,11 @@ impl Units {
             head: sha256(&[signed_of(&other)?]),
             root: base.root,
         };
-        changed.witnessing_interval = 3_600;
-        let next = sign_on(&ring, &on_other, &key_state_on(&on_other, changed))?;
+        let next = sign_on(
+            &ring,
+            &on_other,
+            &key_state_on(&on_other, rotated(&changed, "entry-next-active")),
+        )?;
         let damaged_on_other = flip(&next, signature_field_at(&next)? + 10)?;
         Ok(Self {
             v41,

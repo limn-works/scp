@@ -5,14 +5,14 @@
 //! frame     := 0x05 ‖ identifier (32) ‖ value
 //! value     := identifier (32) ‖ BE64(sequence) ‖ entries ‖ signature (64)
 //! entries   := BE32(count) ‖ entry*
-//! entry     := str(id) ‖ str(type) ‖ str(serviceEndpoint) [‖ derivation_id (32)]
+//! entry     := str(id) ‖ str(type) ‖ str(serviceEndpoint)
 //! str       := BE32(len) ‖ bytes
 //! signature := ECDSA-P256 over SHA-256("SCP-SERVICE-RECORD-V1:" ‖ value[..len − 64])
 //! ```
 //!
-//! An `IdentityPrivateState` entry carries its 32-byte derivation id after
-//! the endpoint string, and every other type carries nothing more
-//! (§3.10.13). The entry count is at most `MAX_SERVICE_RECORD_ENTRIES`, and
+//! Every entry type, `IdentityPrivateState` included, carries its three
+//! strings and nothing after them: a device derives a private-state target's
+//! id from the entry's URL (§3.7 "Derivation id", §3.10.13). The entry count is at most `MAX_SERVICE_RECORD_ENTRIES`, and
 //! every count and length is bounded by the bytes that remain before any
 //! allocation (§9.10.12). A decoder rejects a `value` that does not end
 //! exactly where the signature ends, a record whose signed identifier is not
@@ -33,7 +33,8 @@ pub const SERVICE_RECORD_FRAME_VERSION: u8 = 5;
 /// `"SCP-SERVICE-RECORD-V1:"`, §9.18.2's separator for the record.
 pub const SERVICE_RECORD_SEPARATOR: &str = "SCP-SERVICE-RECORD-V1:";
 
-/// The entry type that carries a trailing 32-byte derivation id (§3.7).
+/// The entry type naming a node that holds the identity's private state
+/// (§3.7, §3.10.13).
 pub const IDENTITY_PRIVATE_STATE_TYPE: &str = "IdentityPrivateState";
 
 /// `identifier` (32), `sequence` (8) and the entry count (4).
@@ -47,13 +48,10 @@ const MIN_ENTRY_LEN: usize = 12;
 pub struct ServiceEntry {
     /// The entry's `id`.
     pub id: String,
-    /// The entry's `type`, which decides whether a derivation id follows.
+    /// The entry's `type`.
     pub entry_type: String,
     /// The entry's `serviceEndpoint`.
     pub service_endpoint: String,
-    /// The derivation id an `IdentityPrivateState` entry carries; `None` on
-    /// every other type.
-    pub derivation_id: Option<[u8; 32]>,
 }
 
 /// A service record frame that passed every decoder rule. Its signature is
@@ -88,8 +86,8 @@ pub enum ServiceRecordFrameError {
     /// it declares cannot fit the bytes that remain.
     #[error("service record declares {0} entries")]
     TooManyEntries(u32),
-    /// An entry's bytes do not parse: a length past the bytes that remain, a
-    /// string that is not UTF-8, or a derivation id cut short.
+    /// An entry's bytes do not parse: a length past the bytes that remain or
+    /// a string that is not UTF-8.
     #[error("service record entry {0} does not parse")]
     EntryMalformed(u32),
     /// Bytes remain between the last entry and the signature.
@@ -109,16 +107,10 @@ fn read_entry(reader: &mut Reader<'_>) -> Option<ServiceEntry> {
     let id = read_string(reader)?;
     let entry_type = read_string(reader)?;
     let service_endpoint = read_string(reader)?;
-    let derivation_id = if entry_type == IDENTITY_PRIVATE_STATE_TYPE {
-        Some(reader.array::<32>()?)
-    } else {
-        None
-    };
     Some(ServiceEntry {
         id,
         entry_type,
         service_endpoint,
-        derivation_id,
     })
 }
 
@@ -147,14 +139,6 @@ pub fn service_record_fields(
         for text in [&entry.id, &entry.entry_type, &entry.service_endpoint] {
             put_var(&mut out, text.as_bytes())
                 .ok_or(ServiceRecordFrameError::EntryMalformed(index))?;
-        }
-        match (
-            entry.entry_type == IDENTITY_PRIVATE_STATE_TYPE,
-            entry.derivation_id,
-        ) {
-            (true, Some(derivation_id)) => out.extend_from_slice(&derivation_id),
-            (false, None) => {}
-            _ => return Err(ServiceRecordFrameError::EntryMalformed(index)),
         }
     }
     Ok(out)
@@ -300,13 +284,11 @@ mod tests {
                 id: "#node-1".into(),
                 entry_type: "SCPNode".into(),
                 service_endpoint: "wss://node.example/scp/v1".into(),
-                derivation_id: None,
             },
             ServiceEntry {
                 id: "#private-state-1".into(),
                 entry_type: IDENTITY_PRIVATE_STATE_TYPE.into(),
                 service_endpoint: "wss://node.example/scp/v1".into(),
-                derivation_id: Some([3; 32]),
             },
         ]
     }
@@ -410,21 +392,25 @@ mod tests {
         Ok(())
     }
 
+    /// An `IdentityPrivateState` entry ends at its endpoint string (§3.10.13):
+    /// the encoding carries no derivation id, and 32 bytes after the endpoint
+    /// are bytes past the last entry.
     #[test]
-    fn a_private_state_entry_without_its_derivation_id_is_refused() -> TestResult {
+    fn a_private_state_entry_carries_no_derivation_id() -> TestResult {
         let identifier = Identifier::from_bytes([9; 32]);
-        let mut entry = entries().remove(1);
-        entry.derivation_id = None;
-        assert_eq!(
-            service_record_fields(&identifier, 1, &[entry]),
-            Err(ServiceRecordFrameError::EntryMalformed(0))
-        );
-        let fields = service_record_fields(&identifier, 1, &entries())?;
-        let cut = &fields[..fields.len() - 1];
-        let bytes = encode_service_record_frame(&identifier, cut, &[0; SIGNATURE_LEN])?;
+        let entry = entries().remove(1);
+        let fields = service_record_fields(&identifier, 1, std::slice::from_ref(&entry))?;
+        let strings: usize = [&entry.id, &entry.entry_type, &entry.service_endpoint]
+            .iter()
+            .map(|text| 4 + text.len())
+            .sum();
+        assert_eq!(fields.len(), RECORD_HEADER_LEN + strings);
+        let mut long = fields;
+        long.extend_from_slice(&[3; 32]);
+        let bytes = encode_service_record_frame(&identifier, &long, &[0; SIGNATURE_LEN])?;
         assert_eq!(
             decode_service_record_frame(&bytes),
-            Err(ServiceRecordFrameError::EntryMalformed(1))
+            Err(ServiceRecordFrameError::TrailingBytes)
         );
         Ok(())
     }

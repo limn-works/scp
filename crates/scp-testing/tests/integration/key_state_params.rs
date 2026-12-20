@@ -86,7 +86,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-did/src/key_state.rs",
         "struct KeyState",
-        "42c9916ac584ec70f6f1afe85b124dec873d35f691cd7532f8bebbbe6bdc7524",
+        "fcfd6d8b68805111d06025ca51f3c62d06c60b0c64bbe01741c6cafd9764f43f",
         "the defining item",
     ),
     allow(
@@ -134,7 +134,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/event.rs",
         "impl KeyStateSnapshot",
-        "ad8fbcf70ae1aee640589b2ca52a01a86a50ff3545595f01c0df89c93272ea8e",
+        "a8b5fe7bf68b87de3bb6b2ca9002ad4f1300dbf6713885e9f6a44af0b1cdc4bb",
         "`into_key_state` is `pub(crate)` and returns a `KeyState`; only `replay` and `key_state_at` call it, each on a `ValidatedChain`",
     ),
     allow(
@@ -170,7 +170,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/preimage.rs",
         "fn read_snapshot",
-        "a435f895158819499868574e82192bc77f25b93c024e0b13d54799d778836488",
+        "a7e7212016603893fbd166c9d4f06be5a73fc14c94d926059deace58c055f7e5",
         "enum variant `EventKind::KeyState` / `BodyField::KeyState`, not the type",
     ),
     allow(
@@ -201,30 +201,6 @@ const ALLOWLIST: &[Allowed] = &[
         "crates/scp-kel/src/retained.rs",
         "impl RetainedChain",
         "5a668f1b60039c05bfc594b656f0e89d257a2d4117429b790e3dec6922f8a00b",
-        "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
-    ),
-    allow(
-        "crates/scp-protocol/src/crypto/anchored_key.rs",
-        "use",
-        "1836c35c894f243c6f592bbabc910924af0e3d20d9defdfef57ce90981c2f319",
-        "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
-    ),
-    allow(
-        "crates/scp-protocol/src/crypto/anchored_key.rs",
-        "trait KeyStateSource",
-        "994ee30e528c523ced336abd4a73ca6bd8e529ab2790df6ffcd9de22879a39d4",
-        "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
-    ),
-    allow(
-        "crates/scp-protocol/src/crypto/anchored_key.rs",
-        "impl KeyStateSource for ResolvedState",
-        "56f83eef160f1ed0c45608d59d21777fcfc18dc83d68164273acd2f2d4a29e15",
-        "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
-    ),
-    allow(
-        "crates/scp-protocol/src/crypto/anchored_key.rs",
-        "impl KeyStateSource for RetainedChain",
-        "a6302efa85a50b5f5ecfc4499bde50d35c6a6417f011c97e019c6124ab7cd199",
         "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
     ),
     allow(
@@ -278,7 +254,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/verdict.rs",
         "use",
-        "1baa861338f8f15797c5f69094b3594fee9c4a63ca75560ed88dfe18e2c7fcd5",
+        "5b7eadccf0a78a214a097d159ef056ace69d42a132c22f9934fee8d3e0c8c8de",
         "imports `KeyState`, the type `ResolvedState::key_state` returns; takes no input",
     ),
     allow(

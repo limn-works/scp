@@ -637,7 +637,7 @@ pub struct NodeConfig<K: KeyCustody, D: DidMethod, S: Storage> {
     /// The operator's terms for the public-record store every transport
     /// admits retained records through (`09-security-model.md` §9.10.12,
     /// §9.18.B). Defaults to [`PublicRecordTerms::UNCONFIGURED`]: no quota
-    /// bound, and no node-list context, so no conflict statement is admitted.
+    /// bound.
     pub public_records: PublicRecordTerms,
 }
 

@@ -3563,9 +3563,9 @@ Implementations reproduce this vector, whose inputs are entry 3, the fourth entr
 | Input or output | Value |
 |-----------------|-------|
 | `bridge_url` | `wss://bridge.example.com/scp/v1` |
-| `bridge_target` | `4102ed70d1c4b106466149a7d129630c11a20554683ae012fdffa56341d1c323` |
+| `bridge_target` | `94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a` |
 | Preimage length | 79 bytes: 16 for `scp-push-bridge:`, 31 for the URL and 32 for the target |
-| Tier 3 push routing ID | `b01dcde6d4e3d24f807acbc4ddadf3dd2bb8103f24f8f099ec08e4c476e7d9ec` |
+| Tier 3 push routing ID | `c2dfbc3abb9778b00d92a9af594818575c37dc177f497877c955c3f0af3de703` |
 | The bridge node's own `"scp-push-registration"` routing ID for the same URL, which the tier 3 ID differs from | `e47cce36c946ac50a2ee3dbc40f0416d7012bf82344c8f24a756c0f62242eea1` |
 
 `10-infrastructure-and-self-hosting.md` §10.7.1 states which party computes this ID, when, and what the bridge node and the node behind it each do with a PUBLISH to it.

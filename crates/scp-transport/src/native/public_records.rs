@@ -497,14 +497,11 @@ mod tests {
     const SUBJECT: Identifier = Identifier::from_bytes([9; 32]);
 
     /// A frame of `kind` and the routing id its derivation yields.
-    fn record(kind: NodeRecordKind) -> Result<([u8; 32], Vec<u8>), String> {
-        let routing_id = kind
-            .routing_id_for(&SUBJECT)
-            .ok_or_else(|| format!("{kind:?} has an identifier derivation"))?;
-        Ok((
-            routing_id,
+    fn record(kind: NodeRecordKind) -> ([u8; 32], Vec<u8>) {
+        (
+            kind.routing_id_for(&SUBJECT),
             scp_protocol::node::join_frame(kind.version(), &SUBJECT, b"value"),
-        ))
+        )
     }
 
     fn code_of(result: Result<StoredBlob, PublicRecordRefusal>) -> Option<u16> {
@@ -514,7 +511,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_without_a_store_refuses_every_retained_record_with_4040() -> TestResult {
         let storage = InMemoryBlobStorage::new();
-        let (routing_id, blob) = record(NodeRecordKind::KeyEvents)?;
+        let (routing_id, blob) = record(NodeRecordKind::KeyEvents);
         let result = admit_publish(
             &PublicRecords::Refused,
             &storage,
@@ -560,9 +557,10 @@ mod tests {
         for (kind, expected) in [
             (NodeRecordKind::KeyEvents, code::INVALID_FIELD),
             (NodeRecordKind::ServiceRecord, code::INVALID_FIELD),
+            (NodeRecordKind::NodeList, code::INVALID_FIELD),
             (NodeRecordKind::KeyPackageSet, code::KEY_PACKAGE_REJECTED),
         ] {
-            let (routing_id, blob) = record(kind)?;
+            let (routing_id, blob) = record(kind);
             let result = admit_publish(
                 &PublicRecords::Refused,
                 &storage,
@@ -580,7 +578,7 @@ mod tests {
     #[tokio::test]
     async fn a_ttl_copy_of_a_retained_record_is_refused_and_the_record_kept() -> TestResult {
         let storage = InMemoryBlobStorage::new();
-        let (routing_id, blob) = record(NodeRecordKind::KeyEvents)?;
+        let (routing_id, blob) = record(NodeRecordKind::KeyEvents);
         let blob_id = *crate::traits::BlobId::from_sha256(&blob).as_bytes();
         storage
             .store(

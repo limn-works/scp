@@ -22,7 +22,7 @@ use super::chain_support::{
 };
 use super::chain_valid::{chain_of, valid};
 use super::fixtures::{
-    TestResult, V41_ACTIVE, V41_DIGEST, V41_IDENTIFIER, V41_ROOT, V41_WITNESS, V47A_COMMITMENT,
+    TestResult, V41_ACTIVE, V41_DIGEST, V41_IDENTIFIER, V41_ROOT, V47A_COMMITMENT, V50_ACTIVE,
     V50_DIGEST, V53_DIGEST, V53_PREIMAGE, V54_DIGEST, V54_PREIMAGE, V68_DIGEST, V69_ACTIVE,
     V69_DIGEST, array, identifier, v50_key_state,
 };
@@ -33,16 +33,12 @@ fn compose(snapshot: KeyStateSnapshot, standing_commitment: StandingCommitment) 
     let KeyStateSnapshot {
         root_threshold,
         keys,
-        witnesses,
-        witnessing_interval,
         service_key_role,
         delegator,
     } = snapshot;
     KeyState {
         root_threshold,
         keys,
-        witnesses,
-        witnessing_interval,
         service_key_role,
         delegator,
         standing_commitment,
@@ -68,8 +64,6 @@ fn v41_key_state() -> Result<KeyState, Error> {
             entry(V41_ROOT, EntryRole::RootMember)?,
             entry(V41_ACTIVE, EntryRole::Active)?,
         ],
-        witnesses: vec![identifier(V41_WITNESS)?],
-        witnessing_interval: 3600,
         service_key_role: KeyRole::Active,
         delegator: Identifier::ZERO,
         standing_commitment: v41_commitment()?,
@@ -136,7 +130,14 @@ fn key_state_takes_its_snapshot_and_the_standing_commitment() -> TestResult {
         .key_state
         .ok_or("Vector 50 carries a snapshot")?;
     assert_eq!(state.key_state(), &compose(snapshot, v41_commitment()?));
-    assert_eq!(state.key_state().witnessing_interval, 7200);
+    let current_active: Vec<[u8; 33]> = state
+        .key_state()
+        .keys
+        .iter()
+        .filter(|entry| entry.role == EntryRole::Active && entry.condition == KeyCondition::Current)
+        .map(|entry| entry.key)
+        .collect();
+    assert_eq!(current_active, vec![array::<33>(V50_ACTIVE)?]);
     assert_read_at(&state, V50_DIGEST, 1)
 }
 
@@ -323,7 +324,7 @@ fn conf_003_rotation_replays_the_old_active_key_superseded() -> TestResult {
             entry(old_active, EntryRole::Active, KeyCondition::Superseded),
         ],
         1,
-    )?;
+    );
     let unit = sign_on(&ring, &base, &key_state_on(&base, rotation))?;
     let (rotated, discarded) = valid(&base.identifier, &base.with(&unit))?;
     assert!(discarded.is_empty(), "{discarded:?}");
@@ -395,7 +396,7 @@ fn key_state_at_reads_every_position_of_a_three_event_chain() -> TestResult {
             entry(a, EntryRole::Active, KeyCondition::Superseded),
         ],
         1,
-    )?;
+    );
     let to_y = snapshot(
         vec![
             current(root, EntryRole::RootMember),
@@ -403,7 +404,7 @@ fn key_state_at_reads_every_position_of_a_three_event_chain() -> TestResult {
             entry(x, EntryRole::Active, KeyCondition::Superseded),
         ],
         1,
-    )?;
+    );
     let first = v41()?;
     let event = key_state_on(&first, to_x.clone());
     let second = first.then(

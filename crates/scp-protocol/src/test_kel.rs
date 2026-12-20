@@ -7,15 +7,15 @@
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_did::{
     CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
-    KeyCondition, KeyEntry, KeyRole,
+    KeyCondition, KeyEntry, KeyRole, NodeUrl,
 };
+use std::collections::HashSet;
 use std::time::SystemTime;
 
 use scp_kel::{
     Continuation, EncodedPreimage, EventPreimage, InceptionFields, KeyStateFields,
-    KeyStateSnapshot, OperatorProof, ResolutionInput, ResolutionVerdict, ResolvedState,
-    RetainedChain, RetainedLog, SignatureForm, SignerGroup, SourceExhaustion, SourceRead, classify,
-    encode_preimage, prerotation_commitment,
+    KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState, SignatureForm,
+    SignerGroup, SourceExhaustion, SourceRead, classify, encode_preimage, prerotation_commitment,
 };
 use sha2::{Digest, Sha256};
 
@@ -93,8 +93,6 @@ pub fn incept(root_seed: u8, active_seed: u8, next_seed: u8) -> TestResult<Ident
             ),
             entry(point(active_seed), EntryRole::Active, KeyCondition::Current),
         ],
-        witnesses: vec![Identifier::from_bytes([0x77; 32])],
-        witnessing_interval: 3600,
         service_key_role: KeyRole::Active,
         delegator: Identifier::ZERO,
     };
@@ -174,32 +172,6 @@ impl Identity {
         self.append(snapshot)
     }
 
-    /// The log extended by a `KeyState` that keeps every `Current` entry and
-    /// installs one `Host` key per `(key_seed, wrap_seed)` pair, each `Current`
-    /// with `point(wrap_seed)` as its host wrapping key.
-    ///
-    /// # Errors
-    ///
-    /// A signing, encoding or key-event-log error, boxed.
-    pub fn install_hosts(self, hosts: &[(u8, u8)]) -> TestResult<Self> {
-        let mut snapshot = self.snapshot.clone();
-        snapshot
-            .keys
-            .retain(|entry| entry.condition == KeyCondition::Current);
-        snapshot
-            .keys
-            .extend(hosts.iter().map(|&(key_seed, wrap_seed)| {
-                entry(
-                    point(key_seed),
-                    EntryRole::Host {
-                        wrap_key: point(wrap_seed),
-                    },
-                    KeyCondition::Current,
-                )
-            }));
-        self.append(snapshot)
-    }
-
     /// The log extended by a root-signed `KeyState` carrying `snapshot`.
     fn append(mut self, snapshot: KeyStateSnapshot) -> TestResult<Self> {
         let encoded = encode_preimage(&EventPreimage::key_state(KeyStateFields {
@@ -216,29 +188,33 @@ impl Identity {
         Ok(self)
     }
 
-    /// The key state a first-contact resolution of the log accepts.
-    ///
-    /// It comes through the verdict classifier, the one constructor of a
-    /// `ResolvedState` (`03-identity.md` §3.10.10): two sources, read to the
-    /// end under two distinct proven operator keys, serve the log (§9.7.4.2
-    /// R11's floor).
+    /// The key state a first-contact resolution of the log accepts, through
+    /// the verdict classifier, the one constructor of a `ResolvedState`
+    /// (`03-identity.md` §3.10.10): three listed sources, each read to the
+    /// end, serve the log (§9.7.4.2 R11's floor).
     ///
     /// # Errors
     ///
     /// A signing, encoding or key-event-log error, boxed.
     pub fn resolved(&self) -> TestResult<ResolvedState> {
-        let source = |name: &str, operator: u8| SourceRead {
-            name: name.to_owned(),
-            units: self.units.clone(),
-            exhaustion: SourceExhaustion::Exhausted,
-            proof: OperatorProof::Verified {
-                operator_key: [operator; 33],
-            },
-        };
+        let listed = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| NodeUrl::new(&format!("wss://{name}.example/scp/v1")))
+            .collect::<Result<HashSet<NodeUrl>, _>>()?;
+        let reads: Vec<SourceRead> = listed
+            .iter()
+            .map(|url| SourceRead {
+                url: url.clone(),
+                units: self.units.clone(),
+                exhaustion: SourceExhaustion::Exhausted,
+            })
+            .collect();
         let classification = classify(ResolutionInput {
             identifier: self.identifier,
             held: None,
-            reads: &[source("relay-a", 0x02), source("relay-b", 0x03)],
+            reads: &reads,
+            listed: &listed,
+            own_nodes: &HashSet::new(),
             now: SystemTime::now(),
         })?;
         match classification.verdict {
@@ -248,22 +224,6 @@ impl Identity {
         classification
             .key_state
             .ok_or_else(|| "an Adopted verdict carries a key state".into())
-    }
-
-    /// The log as a validating store holds it: every unit admitted as one
-    /// frame by a `RetainedLog`, the one constructor of a `RetainedChain`
-    /// (`03-identity.md` §3.10.10).
-    ///
-    /// # Errors
-    ///
-    /// A signing, encoding or key-event-log error, boxed.
-    pub fn retained(&self) -> TestResult<RetainedChain> {
-        let mut log = RetainedLog::new(self.identifier);
-        let units: Vec<&[u8]> = self.units.iter().map(Vec::as_slice).collect();
-        let _: scp_kel::HoldOutcome = log.admit(&units)?;
-        let [retained] = <[RetainedChain; 1]>::try_from(log.retained())
-            .map_err(|held| format!("expected one retained chain, got {}", held.len()))?;
-        Ok(retained)
     }
 }
 

@@ -12,15 +12,16 @@
 //! 51, 54 and 69, through scp-kel's shared fixtures), resolved through
 //! `scp_kel::classify`, the only constructor of a `ResolvedState`.
 
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_did::{
     CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
-    KeyCondition, KeyEntry, KeyRole,
+    KeyCondition, KeyEntry, KeyRole, NodeUrl,
 };
 use scp_kel::{
-    Continuation, EventPreimage, InceptionFields, KeyStateSnapshot, OperatorProof, ResolutionInput,
+    Continuation, EventPreimage, InceptionFields, KeyStateSnapshot, ResolutionInput,
     ResolutionVerdict, ResolvedState, SignatureForm, SignerGroup, SourceExhaustion, SourceRead,
     classify, encode_preimage, prerotation_commitment,
 };
@@ -207,22 +208,27 @@ impl Identity {
     }
 
     /// The key state a first-contact resolution at `resolved_at` since the
-    /// epoch accepts: two sources, read to the end under two distinct proven
-    /// operator keys, serve the log (R11's floor).
+    /// epoch accepts: three listed sources, each read to the end, serve the
+    /// log (R11's floor).
     fn resolved_at(&self, resolved_at: Duration) -> BoxResult<ResolvedState> {
-        let source = |name: &str, operator: u8| SourceRead {
-            name: name.to_owned(),
-            units: self.units.clone(),
-            exhaustion: SourceExhaustion::Exhausted,
-            proof: OperatorProof::Verified {
-                operator_key: [operator; 33],
-            },
-        };
-        let reads = [source("relay-a", 0x02), source("relay-b", 0x03)];
+        let listed = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| NodeUrl::new(&format!("wss://{name}.example/scp/v1")))
+            .collect::<Result<HashSet<NodeUrl>, _>>()?;
+        let reads: Vec<SourceRead> = listed
+            .iter()
+            .map(|url| SourceRead {
+                url: url.clone(),
+                units: self.units.clone(),
+                exhaustion: SourceExhaustion::Exhausted,
+            })
+            .collect();
         let classification = classify(ResolutionInput {
             identifier: self.identifier,
             held: None,
             reads: &reads,
+            listed: &listed,
+            own_nodes: &HashSet::new(),
             now: SystemTime::UNIX_EPOCH + resolved_at,
         })?;
         match classification.verdict {
@@ -268,8 +274,6 @@ fn reference_active_state(root_seed: [u8; 32], active_seed: [u8; 32]) -> BoxResu
                 entry(root_seed, EntryRole::RootMember),
                 entry(active_seed, EntryRole::Active),
             ],
-            witnesses: vec![Identifier::from_bytes([0x77; 32])],
-            witnessing_interval: 3600,
             service_key_role: KeyRole::Active,
             delegator: Identifier::ZERO,
         },
@@ -941,16 +945,32 @@ fn generator_verdict_signature_verifies() -> TestResult {
     let signature: [u8; 64] = hex::decode(V87_SIGNATURE)?
         .try_into()
         .map_err(|_| "64 bytes")?;
-    assert!(verify_under_current_active(&resolved, &digest, &signature));
+    let verifier = *resolved.identifier();
+    assert!(verify_under_current_active(
+        &resolved, &verifier, &digest, &signature
+    ));
 
     let mut high_s = signature;
     negate_s(&mut high_s);
     assert_ne!(high_s, signature);
-    assert!(!verify_under_current_active(&resolved, &digest, &high_s));
+    assert!(!verify_under_current_active(
+        &resolved, &verifier, &digest, &high_s
+    ));
 
     let root_only = verifier_a()?.resolved(NOW)?;
     assert!(!verify_under_current_active(
-        &root_only, &digest, &signature
+        &root_only,
+        root_only.identifier(),
+        &digest,
+        &signature
+    ));
+
+    // The right key under another identity's name is refused: the key state
+    // must be the verdict's `verifier`'s.
+    let other = *root_only.identifier();
+    assert_ne!(other, verifier);
+    assert!(!verify_under_current_active(
+        &resolved, &other, &digest, &signature
     ));
     Ok(())
 }

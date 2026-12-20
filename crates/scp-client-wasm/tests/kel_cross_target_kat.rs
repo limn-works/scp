@@ -19,20 +19,20 @@ mod fixtures;
 
 use fixtures::{
     TestResult, V41_ACTIVE, V41_DIGEST, V41_IDENTIFIER, V41_PREIMAGE, V41_ROOT, V41_ROUTING_DID,
-    V41_ROUTING_SVC, V41_ROUTING_WCF, V41_ROUTING_WIT, V41_SIGNATURE, V42_AUTHENTICATOR_DATA,
-    V42_CHALLENGE, V42_CHALLENGE_BYTES, V42_CLIENT_DATA_HASH, V42_CLIENT_DATA_JSON,
-    V42_CLIENT_DATA_JSON_HEX, V42_DIGEST, V42_IDENTIFIER, V42_INDEXED_SIGNATURE, V42_PREIMAGE,
-    V42_RP_ID, V42_SIGNATURE, V42_SIGNED_DIGEST, V42_SIGNED_MESSAGE, V47A_COMMITMENT, V47A_POINT,
-    V47B_COMMITMENT, V47B_POINT, V48_ADDRESS, V48_IDENTIFIER, V50_DIGEST, V50_PREIMAGE, V50_SEAL,
-    V50_SEALED_DIGEST, V50_SIGNATURE, V51_DIGEST, V51_IDENTIFIER, V51_INCEPTION_DIGEST,
-    V51_INCEPTION_PREIMAGE, V51_INCEPTION_SIGNATURE, V51_KEYS, V51_PREIMAGE, V51_ROUTING_DID,
-    V51_SIGNATURE, V53_DIGEST, V53_PREIMAGE, V53_SIGNATURE_FIELD, V54_DIGEST, V54_PREIMAGE,
-    V54_SIGNATURE_FIELD, V55_DIGEST, V55_PREIMAGE, V55_SIGNATURE_FIELD, V68_DIGEST, V68_PREIMAGE,
-    V68_REVEAL_SIGNATURE, V68_ROOT_SIGNATURE, V69_DIGEST, V69_PREIMAGE, V69_ROOT_SIGNATURE,
-    V114_DIGEST, V114_HOST_ADMIN, V114_HOST_MEMBER, V114_HOST_WRAP_ADMIN, V114_HOST_WRAP_MEMBER,
-    V114_PREIMAGE, V114_SIGNATURE, array, assert_event_round_trip, assert_signature, assert_vector,
-    bytes, event_unit, fields, identifier, read_unit, v41_inception, v50_key_state, v51_inception,
-    v51_key_state, v68_rollover, v69_key_state, v114_key_state,
+    V41_ROUTING_SVC, V41_SIGNATURE, V42_AUTHENTICATOR_DATA, V42_CHALLENGE, V42_CHALLENGE_BYTES,
+    V42_CLIENT_DATA_HASH, V42_CLIENT_DATA_JSON, V42_CLIENT_DATA_JSON_HEX, V42_DIGEST,
+    V42_IDENTIFIER, V42_INDEXED_SIGNATURE, V42_PREIMAGE, V42_RP_ID, V42_SIGNATURE,
+    V42_SIGNED_DIGEST, V42_SIGNED_MESSAGE, V47A_COMMITMENT, V47A_POINT, V47B_COMMITMENT,
+    V47B_POINT, V48_ADDRESS, V48_IDENTIFIER, V50_DIGEST, V50_PREIMAGE, V50_SEAL, V50_SEALED_DIGEST,
+    V50_SIGNATURE, V51_DIGEST, V51_IDENTIFIER, V51_INCEPTION_DIGEST, V51_INCEPTION_PREIMAGE,
+    V51_INCEPTION_SIGNATURE, V51_KEYS, V51_PREIMAGE, V51_ROUTING_DID, V51_SIGNATURE, V53_DIGEST,
+    V53_PREIMAGE, V53_SIGNATURE_FIELD, V54_DIGEST, V54_PREIMAGE, V54_SIGNATURE_FIELD, V55_DIGEST,
+    V55_PREIMAGE, V55_SIGNATURE_FIELD, V68_DIGEST, V68_PREIMAGE, V68_REVEAL_SIGNATURE,
+    V68_ROOT_SIGNATURE, V69_DIGEST, V69_PREIMAGE, V69_ROOT_SIGNATURE, V114_DIGEST, V114_HOST_ADMIN,
+    V114_HOST_MEMBER, V114_HOST_WRAP_ADMIN, V114_HOST_WRAP_MEMBER, V114_PREIMAGE, V114_SIGNATURE,
+    array, assert_event_round_trip, assert_signature, assert_vector, bytes, event_unit, fields,
+    identifier, read_unit, v41_inception, v50_key_state, v51_inception, v51_key_state,
+    v68_rollover, v69_key_state, v114_key_state,
 };
 use scp_did::{
     Identifier, IdentifierError, KeyCondition, KeyState, NonCanonicalReason, StandingCommitment,
@@ -48,10 +48,10 @@ use sha2::{Digest, Sha256};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 /// Vector 57's text form of Vector 41's identifier.
-const V57_TEXT: &str = "scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq";
+const V57_TEXT: &str = "scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq";
 /// Vector 57's two rejected variants.
-const V57_UPPERCASE: &str = "scp:2WW3I46ACKB5ZGT6P2MYYHJRFM5DKOWPJBR4CP7HP37DASWTROZQ";
-const V57_PADDED: &str = "scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq====";
+const V57_UPPERCASE: &str = "scp:5PA6Q5ZO5JN5JSGG46TPJZ2B6HUUJJMF7VAPTOXC4FDUSNK4PYPQ";
+const V57_PADDED: &str = "scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq====";
 
 /// The identifier text error a non-canonical form returns.
 const fn non_canonical(reason: NonCanonicalReason) -> Result<Identifier, IdentifierError> {
@@ -236,8 +236,6 @@ fn vectors_41_and_48_routing_ids() -> TestResult {
     let id = identifier(V41_IDENTIFIER)?;
     for (kind, expected) in [
         (RoutingKind::KeyEvents, V41_ROUTING_DID),
-        (RoutingKind::CosignedHeads, V41_ROUTING_WIT),
-        (RoutingKind::ConflictStatements, V41_ROUTING_WCF),
         (RoutingKind::ServiceRecord, V41_ROUTING_SVC),
     ] {
         assert_eq!(routing_id(kind, &id), array::<32>(expected)?);
@@ -529,8 +527,6 @@ fn spec_25_chains_replay_to_their_printed_bytes() -> TestResult {
         let KeyState {
             root_threshold,
             keys,
-            witnesses,
-            witnessing_interval,
             service_key_role,
             delegator,
             standing_commitment,
@@ -540,8 +536,6 @@ fn spec_25_chains_replay_to_their_printed_bytes() -> TestResult {
             key_state: Some(KeyStateSnapshot {
                 root_threshold,
                 keys,
-                witnesses,
-                witnessing_interval,
                 service_key_role,
                 delegator,
             }),

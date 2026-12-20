@@ -1,80 +1,17 @@
 //! The signer keys §9.7.1's log-anchored and current-key classes name, read
-//! from the signer's key-event log as a party resolved it or a validating
-//! store retains it.
+//! from the signer's key-event log as a party resolved it.
 //!
 //! Sources: `09-security-model.md` §9.7.1 log-anchored and current-key rows;
-//! §9.7.4.2 R8; §9.6.3 "The binding" and "The record"; `03-identity.md`
-//! §3.10.10 `ResolvedState`, `RetainedLog` and `RetainedChain`; §9.10.12.
+//! §9.7.4.2 R8; `03-identity.md` §3.10.10 `ResolvedState`.
 //!
 //! A verifier that takes a bare key trusts its caller to have read the key
 //! at the right position of the right identity's log. These functions read
-//! the key from a `KeyStateSource`, a crate-private trait with two
-//! implementors: a party's [`ResolvedState`], which only the verdict
-//! classifier constructs, and a validating store's [`RetainedChain`], which
-//! only a [`RetainedLog`](scp_kel::RetainedLog) constructs. The trait is
-//! private so the two sources reach separate public entry points: a party's
-//! verifiers take a `ResolvedState` only, and a store's admission entry
-//! points take a `RetainedChain` and return types no party consumer accepts
-//! (`03-identity.md` §3.10.10). The identity check and the head-on-chain
-//! refusal are the same for both.
+//! the key from a [`ResolvedState`], which only the verdict classifier
+//! constructs, and refuse another identity's state and a head off its chain.
 
 use scp_crypto::p256::P256PublicKey;
-use scp_did::{EntryRole, Identifier, KeyCondition, KeyEntry, KeyState};
-use scp_kel::{NotOnChain, ResolvedState, RetainedChain};
-
-/// The key state a log-anchored or current-key read takes the signer's key
-/// from. Crate-private: no caller outside scp-protocol names it, so a public
-/// verifier fixes which source it takes.
-pub(crate) trait KeyStateSource {
-    /// The identifier the chain's inception recomputes to.
-    fn identifier(&self) -> &Identifier;
-
-    /// The key state at the chain's head.
-    fn key_state(&self) -> &KeyState;
-
-    /// The key state at the chain's event whose preimage digest is `digest`.
-    fn key_state_at(&self, digest: &[u8; 32]) -> Result<KeyState, NotOnChain>;
-
-    /// The `from` of the `Compromised` entry an event of the chain lists
-    /// for `key`, wherever on the chain it sits.
-    fn compromised_from(&self, key: &[u8; 33]) -> Option<u64>;
-}
-
-impl KeyStateSource for ResolvedState {
-    fn identifier(&self) -> &Identifier {
-        Self::identifier(self)
-    }
-
-    fn key_state(&self) -> &KeyState {
-        Self::key_state(self)
-    }
-
-    fn key_state_at(&self, digest: &[u8; 32]) -> Result<KeyState, NotOnChain> {
-        Self::key_state_at(self, digest)
-    }
-
-    fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
-        Self::compromised_from(self, key)
-    }
-}
-
-impl KeyStateSource for RetainedChain {
-    fn identifier(&self) -> &Identifier {
-        Self::identifier(self)
-    }
-
-    fn key_state(&self) -> &KeyState {
-        Self::key_state(self)
-    }
-
-    fn key_state_at(&self, digest: &[u8; 32]) -> Result<KeyState, NotOnChain> {
-        Self::key_state_at(self, digest)
-    }
-
-    fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
-        Self::compromised_from(self, key)
-    }
-}
+use scp_did::{EntryRole, Identifier, KeyCondition, KeyEntry};
+use scp_kel::ResolvedState;
 
 /// The `#active` key a log-anchored signature verifies under, and whether
 /// the signer's chain lists that key `Compromised`.
@@ -121,14 +58,14 @@ pub enum AnchoredKeyError {
 /// `resolved` is `signer`'s.
 ///
 /// `resolved` is the key state a party's resolution of `signer` accepted
-/// (§9.7.4.2 R14) or a chain a validating store retains (§9.10.12), read at a
-/// past position through [`KeyStateSource::key_state_at`]. The result names
+/// (§9.7.4.2 R14), read at a past position through
+/// [`ResolvedState::key_state_at`]. The result names
 /// a `Compromised` entry for the key on any event of the chain, before or
 /// after `key_state_head`; whether the verifier's first-seen record admits
 /// it is the caller's to decide, because only the caller knows when it
 /// first verified the object.
 pub(crate) fn active_at(
-    resolved: &impl KeyStateSource,
+    resolved: &ResolvedState,
     signer: &Identifier,
     key_state_head: &[u8; 32],
 ) -> Result<AnchoredKey, AnchoredKeyError> {
@@ -150,7 +87,7 @@ pub(crate) fn active_at(
 /// The current-key class: the `#active` key `Current` at the head of
 /// `resolved`'s chain, when `resolved` is `signer`'s.
 pub(crate) fn current_active(
-    resolved: &impl KeyStateSource,
+    resolved: &ResolvedState,
     signer: &Identifier,
 ) -> Result<P256PublicKey, AnchoredKeyError> {
     if resolved.identifier() != signer {
@@ -216,49 +153,9 @@ mod tests {
         Ok(())
     }
 
-    /// `03-identity.md` §3.10.10: a store-held `RetainedChain` and a party's
-    /// `ResolvedState` of one log give the same key at every position, and
-    /// the same identity and head-on-chain refusals.
-    #[test]
-    fn a_retained_chain_reads_as_the_resolved_state_does() -> TestResult {
-        let alice = incept(0x51, 0x52, 0x53)?;
-        let first_head = alice.head;
-        let alice = alice.rotate(0x54)?;
-        let resolved = alice.resolved()?;
-        let retained = alice.retained()?;
-        let bob = incept(0x61, 0x62, 0x63)?;
-        for head in [first_head, alice.head, [0x22; 32]] {
-            assert_eq!(
-                active_at(&retained, &alice.identifier, &head),
-                active_at(&resolved, &alice.identifier, &head)
-            );
-            assert_eq!(
-                active_at(&retained, &bob.identifier, &head),
-                Err(AnchoredKeyError::IdentityMismatch)
-            );
-        }
-        assert_eq!(
-            active_at(&retained, &alice.identifier, &first_head)?,
-            AnchoredKey::Uncompromised(key(0x52).public_key())
-        );
-        assert_eq!(
-            active_at(&retained, &alice.identifier, &[0x22; 32]),
-            Err(AnchoredKeyError::HeadNotOnChain)
-        );
-        assert_eq!(
-            current_active(&retained, &alice.identifier)?,
-            key(0x54).public_key()
-        );
-        assert_eq!(
-            current_active(&retained, &bob.identifier),
-            Err(AnchoredKeyError::IdentityMismatch)
-        );
-        Ok(())
-    }
-
     /// §9.7.1 "The class reads that entry wherever on the chain it sits": a
     /// key a later `KeyState` drops `Compromised` reads as `Compromised` at
-    /// a head where it was `Current`, from both sources, with a further
+    /// a head where it was `Current`, with a further
     /// rotation standing above the dropping event; a key dropped
     /// `Superseded` reads as uncompromised.
     #[test]
@@ -275,14 +172,6 @@ mod tests {
         assert_eq!(
             active_at(
                 &compromised.resolved()?,
-                &compromised.identifier,
-                &first_head
-            )?,
-            expected
-        );
-        assert_eq!(
-            active_at(
-                &compromised.retained()?,
                 &compromised.identifier,
                 &first_head
             )?,

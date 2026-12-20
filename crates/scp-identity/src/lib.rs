@@ -53,9 +53,8 @@ pub use dht::{
 pub use kel::{
     CleanupFailure, CreateError, Created, CreationId, ErasedKeyCustody, ErasedNextSetCustody,
     EventOutcome, GroupSigners, Identity, IdentityConfig, IdentityError, KeptComposition,
-    KeyCustodySlot, ListedOperator, NextSetCustodySlot, PendingEvent, RecordLock, ScpIdentity,
-    SignerPlan, UndestroyedKey, Unfinished, WitnessChoice, WitnessDesignation, WitnessWarning,
-    default_witness_set, parse_identifier, verify_did,
+    KeyCustodySlot, NextSetCustodySlot, PendingEvent, RecordLock, ScpIdentity, SignerPlan,
+    UndestroyedKey, Unfinished, parse_identifier, verify_did,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use push_verify::TestPushVerifier;

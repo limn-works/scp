@@ -8,25 +8,25 @@
 //!
 //! ```text
 //! BE32(len(url)) ‖ url ‖ BE32(len(body)) ‖ body
-//! body = via (32) ‖ bridge_target (32) ‖ wrapping_key (33)   when bridge is present
-//! body = SHA-256(0x00)                                       when bridge is absent
+//! body = bridge_target (32) ‖ wrapping_key (33)   when bridge is present
+//! body = SHA-256(0x00)                             when bridge is absent
 //! ```
 //!
 //! The decode rules of §9.5.2 give every valid address one encoding: a
-//! canonical URL, a 97-byte or sentinel body, a target other than the
+//! canonical URL, a 65-byte or sentinel body, a target other than the
 //! sentinel, a wrapping key on P-256, and `wss` beside a bridge.
 
 use scp_crypto::p256::{COMPRESSED_POINT_LEN, P256PublicKey};
-use scp_did::{BridgeEndpoint, BridgeTarget, DidError, NodeEntryUrlError, NodeId, NodeUrl};
+use scp_did::{BridgeEndpoint, BridgeTarget, DidError, NodeEntryUrlError, NodeUrl};
 
 use crate::bytes::Reader;
 use crate::crypto::canonical::{
     ABSENT_SENTINEL, CanonicalError, CanonicalField, canonical_hash_bytes,
 };
 
-/// The length of a present `bridge` body: `via` (32), `bridge_target` (32)
-/// and `wrapping_key` (33).
-pub const NODE_BRIDGE_LEN: usize = 97;
+/// The length of a present `bridge` body: `bridge_target` (32) and
+/// `wrapping_key` (33).
+pub const NODE_BRIDGE_LEN: usize = 65;
 
 /// The bridge through which peers reach a node that has no URL of its own
 /// (`10-infrastructure-and-self-hosting.md` §10.12.4).
@@ -35,9 +35,8 @@ pub const NODE_BRIDGE_LEN: usize = 97;
 /// sentinel and a wrapping key on P-256.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeBridge {
-    /// The `NodeId` of the listed node that forwards session frames.
-    pub via: NodeId,
-    /// The identity routing ID the node registered at `via`.
+    /// The identity routing ID the node registered at the bridge node the
+    /// address's URL names.
     pub bridge_target: BridgeTarget,
     /// The stable wrapping key (§9.16) of the operator's device that runs the
     /// node. A party checks it against the operator's key state at each use
@@ -47,13 +46,12 @@ pub struct NodeBridge {
 }
 
 impl NodeBridge {
-    /// The 97 body bytes: `via ‖ bridge_target ‖ wrapping_key`.
+    /// The 65 body bytes: `bridge_target ‖ wrapping_key`.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; NODE_BRIDGE_LEN] {
         let mut out = [0u8; NODE_BRIDGE_LEN];
-        out[..32].copy_from_slice(self.via.as_bytes());
-        out[32..64].copy_from_slice(&self.bridge_target.to_bytes());
-        out[64..].copy_from_slice(&self.wrapping_key.to_compressed());
+        out[..32].copy_from_slice(&self.bridge_target.to_bytes());
+        out[32..].copy_from_slice(&self.wrapping_key.to_compressed());
         out
     }
 }
@@ -91,8 +89,8 @@ pub enum NodeAddressError {
     /// `url` is a node URL but not in its canonical spelling.
     #[error("node address url is not in canonical form")]
     UrlNotCanonical,
-    /// The `bridge` length is neither 97 nor 32.
-    #[error("node address bridge is {0} bytes, expected 97 or 32")]
+    /// The `bridge` length is neither 65 nor 32.
+    #[error("node address bridge is {0} bytes, expected 65 or 32")]
     BridgeLength(u32),
     /// A 32-byte `bridge` body that is not `SHA-256(0x00)`.
     #[error("node address absent bridge is not SHA-256(0x00)")]
@@ -185,7 +183,6 @@ impl NodeAddress {
         let len = u32::from_be_bytes(reader.array::<4>().ok_or(NodeAddressError::Truncated)?);
         match usize::try_from(len) {
             Ok(NODE_BRIDGE_LEN) => {
-                let via = NodeId::from_bytes(reader.array().ok_or(NodeAddressError::Truncated)?);
                 let target = reader.array().ok_or(NodeAddressError::Truncated)?;
                 let bridge_target = BridgeTarget::new(target)
                     .map_err(|_| NodeAddressError::SentinelBridgeTarget)?;
@@ -201,7 +198,6 @@ impl NodeAddress {
                 Ok(Self::bridged(
                     url,
                     NodeBridge {
-                        via,
                         bridge_target,
                         wrapping_key,
                     },
@@ -250,7 +246,6 @@ mod tests {
         Ok(NodeAddress::bridged(
             BridgeEndpoint::new("wss://bridge.example.com/scp/v1")?,
             NodeBridge {
-                via: NodeId::from_bytes([0x44; 32]),
                 bridge_target: BridgeTarget::new([0x55; 32])?,
                 wrapping_key: key(7).public_key(),
             },
@@ -272,17 +267,36 @@ mod tests {
     }
 
     #[test]
-    fn a_bridged_address_round_trips_with_a_97_byte_body() -> TestResult {
+    fn node_address_round_trip_65() -> TestResult {
         let node = bridged()?;
         let bytes = node.to_bytes()?;
         let url = b"wss://bridge.example.com/scp/v1";
         let body_at = 4 + url.len();
-        assert_eq!(&bytes[body_at..body_at + 4], &97u32.to_be_bytes());
-        assert_eq!(bytes.len(), body_at + 4 + 97);
-        assert_eq!(&bytes[body_at + 4..body_at + 36], &[0x44; 32]);
-        assert_eq!(&bytes[body_at + 36..body_at + 68], &[0x55; 32]);
-        assert_eq!(&bytes[body_at + 68..], &key(7).public_key().to_compressed());
+        assert_eq!(&bytes[body_at..body_at + 4], &65u32.to_be_bytes());
+        assert_eq!(bytes.len(), body_at + 4 + 65);
+        assert_eq!(&bytes[body_at + 4..body_at + 36], &[0x55; 32]);
+        assert_eq!(&bytes[body_at + 36..], &key(7).public_key().to_compressed());
         assert_eq!(NodeAddress::from_bytes(&bytes)?, node);
+        Ok(())
+    }
+
+    /// The body that carried `via` before it (32 bytes ahead of the target)
+    /// is 97 bytes, a length §9.5.2 names for no body.
+    #[test]
+    fn node_address_rejects_97_byte_bridge() -> TestResult {
+        let url = b"wss://bridge.example.com/scp/v1";
+        let mut body = vec![0x44; 32];
+        body.extend_from_slice(&[0x55; 32]);
+        body.extend_from_slice(&key(7).public_key().to_compressed());
+        assert_eq!(body.len(), 97);
+        let mut bytes = u32::try_from(url.len())?.to_be_bytes().to_vec();
+        bytes.extend_from_slice(url);
+        bytes.extend_from_slice(&u32::try_from(body.len())?.to_be_bytes());
+        bytes.extend_from_slice(&body);
+        assert_eq!(
+            NodeAddress::from_bytes(&bytes),
+            Err(NodeAddressError::BridgeLength(97))
+        );
         Ok(())
     }
 
@@ -322,8 +336,8 @@ mod tests {
         let url = b"wss://bridge.example.com/scp/v1";
         // A body of another length.
         assert_eq!(
-            NodeAddress::from_bytes(&encode(url, &good_body[..96])),
-            Err(NodeAddressError::BridgeLength(96))
+            NodeAddress::from_bytes(&encode(url, &good_body[..64])),
+            Err(NodeAddressError::BridgeLength(64))
         );
         // A 32-byte body other than the sentinel.
         assert_eq!(
@@ -332,14 +346,14 @@ mod tests {
         );
         // The sentinel as a present target.
         let mut body = good_body;
-        body[32..64].copy_from_slice(&ABSENT_SENTINEL);
+        body[..32].copy_from_slice(&ABSENT_SENTINEL);
         assert_eq!(
             NodeAddress::from_bytes(&encode(url, &body)),
             Err(NodeAddressError::SentinelBridgeTarget)
         );
         // A wrapping key with the uncompressed tag.
         let mut body = good_body;
-        body[64] = 0x04;
+        body[32] = 0x04;
         assert!(matches!(
             NodeAddress::from_bytes(&encode(url, &body)),
             Err(NodeAddressError::WrappingKey)

@@ -10,12 +10,12 @@
 
 #![forbid(clippy::wildcard_enum_match_arm)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, SystemTime};
 
-use scp_did::{Identifier, KeyState, StandingCommitment};
+use scp_did::{Identifier, KeyState, NodeUrl, StandingCommitment};
 
-use crate::constants::MAX_ATTESTATION_KEY_RESOLUTION_STALENESS;
+use crate::constants::{FIRST_CONTACT_FLOOR, MAX_ATTESTATION_KEY_RESOLUTION_STALENESS};
 use crate::rank::{
     Admission, ChainPairing, NoResolution, Rerank, ResolveError, RetainedSuffix, RetentionBasis,
     RetentionError, RetentionSet, SetResolution, TieClass, pair_chains, resolve_set,
@@ -97,14 +97,12 @@ pub enum InconclusiveCause {
         failed_sources: Vec<String>,
     },
     /// The resolution did not meet R11's first-contact floor.
-    SingleSource {
-        /// The sources that did not fail.
-        reached_sources: u32,
-        /// The distinct operator keys whose proof verified, over the sources
-        /// that did not fail.
-        proven_sources: u32,
-        /// The sources whose proof the verifier's own clock rejected.
-        clock_skew_rejected: u32,
+    BelowFloor {
+        /// The distinct listed URLs read to exhaustion that served a valid
+        /// chain.
+        exhausted: u32,
+        /// The distinct listed URLs that answered.
+        reached: u32,
     },
 }
 
@@ -136,34 +134,18 @@ pub enum SourceExhaustion {
     Failed,
 }
 
-/// What the verifier made of a source's node proof of control
-/// (`09-security-model.md` §9.7.4.2 R11's first-contact floor).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OperatorProof {
-    /// Every page the source served carried a proof that verified under
-    /// this 33-byte operator key.
-    Verified {
-        /// The operator key the proof verified under.
-        operator_key: [u8; 33],
-    },
-    /// The verifier's own clock rejected the proof, the degree R11 counts
-    /// apart.
-    ClockSkewRejected,
-    /// No proof verified: absent, invalid, or missing from a page.
-    Unverified,
-}
-
 /// What one source served in one resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceRead {
-    /// The node URL, which `MissingEvents.failed_sources` reports.
-    pub name: String,
+    /// The node's canonical URL. [`NodeUrl::new`] is its only constructor
+    /// and canonicalizes, so two spellings of one node's URL are one value
+    /// and R11's floor counts them once. `MissingEvents.failed_sources`
+    /// reports its text.
+    pub url: NodeUrl,
     /// Every unit the source served, in served order.
     pub units: Vec<Vec<u8>>,
     /// How far the verifier read the source.
     pub exhaustion: SourceExhaustion,
-    /// The source's proof of control.
-    pub proof: OperatorProof,
 }
 
 /// What [`classify`] reads.
@@ -177,6 +159,18 @@ pub struct ResolutionInput<'a> {
     pub held: Option<&'a RetentionSet>,
     /// What each source served.
     pub reads: &'a [SourceRead],
+    /// The URLs of the node list the verifier accepted
+    /// (`09-security-model.md` §9.6.3): R11 counts a source toward the
+    /// first-contact floor only where this set holds its URL ("A URL outside
+    /// the list counts toward no floor").
+    pub listed: &'a HashSet<NodeUrl>,
+    /// The canonical URLs of every node this verifier runs, empty where it
+    /// runs none; a set, because one store can answer under more than one
+    /// listed URL. A read at one of them feeds R6's ranking as any served
+    /// chain does and counts toward no floor, however the verifier reached
+    /// it (§9.7.4.2 R11: "A verifier that runs a node counts its own store
+    /// toward no floor").
+    pub own_nodes: &'a HashSet<NodeUrl>,
     /// The resolution instant, which a [`ResolvedState`] records.
     pub now: SystemTime,
 }
@@ -346,8 +340,8 @@ impl ResolvedState {
 ///    source, because the identifier fixes that inception's preimage.
 /// 2. With no accepted baseline, R11's floor binds first: where no exhausted
 ///    source served a chain, `Inconclusive{MissingEvents}`, and where fewer
-///    than two distinct proven operator keys sit over the exhausted sources
-///    that served one, `Inconclusive{SingleSource}`. R11: "A source the
+///    than [`FIRST_CONTACT_FLOOR`] distinct listed URLs read to exhaustion
+///    served one, `Inconclusive{BelowFloor}`. R11: "A source the
 ///    verifier did not read to exhaustion counts toward the floor at no
 ///    degree", and "Every degree below the floor is fail-closed".
 /// 3. One ranking input: every chain the set holds (the basis and each
@@ -385,6 +379,8 @@ pub fn classify(input: ResolutionInput<'_>) -> Result<Classification, ClassifyEr
         identifier,
         held,
         reads,
+        listed,
+        own_nodes,
         now,
     } = input;
     if let Some(set) = held {
@@ -413,7 +409,7 @@ pub fn classify(input: ResolutionInput<'_>) -> Result<Classification, ClassifyEr
         if exhausted.is_empty() {
             return Ok(unchanged(held, served.missing_events(held)));
         }
-        if let Some(cause) = served.below_floor() {
+        if let Some(cause) = served.below_floor(listed, own_nodes) {
             return Ok(unchanged(held, ResolutionVerdict::Inconclusive { cause }));
         }
     }
@@ -537,52 +533,46 @@ impl<'r> Served<'r> {
                     .reads
                     .iter()
                     .filter(|read| read.exhaustion == SourceExhaustion::Failed)
-                    .map(|read| read.name.clone())
+                    .map(|read| read.url.as_str().to_owned())
                     .collect(),
             },
         }
     }
 
-    /// R11's first-contact floor: the `SingleSource` cause where fewer than
-    /// two distinct proven operator keys sit over the exhausted sources that
-    /// served a valid chain. An unexhausted source counts at no degree.
-    fn below_floor(&self) -> Option<InconclusiveCause> {
-        let counted: BTreeSet<[u8; 33]> = self
+    /// R11's first-contact floor: the `BelowFloor` cause where fewer than
+    /// [`FIRST_CONTACT_FLOOR`] distinct listed URLs were read to exhaustion
+    /// and served a valid chain. An unexhausted source, a URL `listed` does
+    /// not hold and a URL in `own_nodes` count at no degree, and one
+    /// canonical URL counts once however often it was read. Each count
+    /// applies the list-and-own-node filter itself.
+    fn below_floor(
+        &self,
+        listed: &HashSet<NodeUrl>,
+        own_nodes: &HashSet<NodeUrl>,
+    ) -> Option<InconclusiveCause> {
+        let exhausted: HashSet<&NodeUrl> = self
             .sources()
             .filter(|(read, chains)| {
                 read.exhaustion == SourceExhaustion::Exhausted && !chains.is_empty()
             })
-            .filter_map(|(read, _)| operator_key(read.proof))
+            .map(|(read, _)| &read.url)
+            .filter(|url| listed.contains(*url) && !own_nodes.contains(*url))
             .collect();
-        if counted.len() >= 2 {
+        let exhausted = count(exhausted.len());
+        if exhausted >= FIRST_CONTACT_FLOOR {
             return None;
         }
-        let reached: Vec<&SourceRead> = self
+        let reached: HashSet<&NodeUrl> = self
             .reads
             .iter()
             .filter(|read| read.exhaustion != SourceExhaustion::Failed)
+            .map(|read| &read.url)
+            .filter(|url| listed.contains(*url) && !own_nodes.contains(*url))
             .collect();
-        let proven: BTreeSet<[u8; 33]> = reached
-            .iter()
-            .filter_map(|read| operator_key(read.proof))
-            .collect();
-        let skewed = reached
-            .iter()
-            .filter(|read| read.proof == OperatorProof::ClockSkewRejected)
-            .count();
-        Some(InconclusiveCause::SingleSource {
-            reached_sources: count(reached.len()),
-            proven_sources: count(proven.len()),
-            clock_skew_rejected: count(skewed),
+        Some(InconclusiveCause::BelowFloor {
+            exhausted,
+            reached: count(reached.len()),
         })
-    }
-}
-
-/// The operator key a verified proof names.
-const fn operator_key(proof: OperatorProof) -> Option<[u8; 33]> {
-    match proof {
-        OperatorProof::Verified { operator_key } => Some(operator_key),
-        OperatorProof::ClockSkewRejected | OperatorProof::Unverified => None,
     }
 }
 
