@@ -42,7 +42,7 @@ scp-platform = { workspace = true, features = ["testing", "encrypting"] }
 scp-event-log = { workspace = true, features = ["testing"] }
 # The 12 sibling domains: `test_support::test_domain_handlers` installs every domain in
 # this crate's test Supervisor, and the tests call the `testing_access` items of
-# `scp-runtime-governance`, `scp-runtime-lifecycle` and `scp-runtime-ttl-close`. No `version`: `cargo publish` strips them, and no
+# `scp-runtime-governance` and `scp-runtime-lifecycle`. No `version`: `cargo publish` strips them, and no
 # domain crate has a non-dev dependency on a sibling (ADR-070 §3).
 scp-runtime-messaging = { path = "../scp-runtime-messaging", features = ["testing"] }
 scp-runtime-lifecycle = { path = "../scp-runtime-lifecycle", features = ["testing"] }

@@ -14,10 +14,7 @@
 //! - [`TtlTimer`] -- Records a context's convergent TTL expiry deadline
 //!   (the actor-owned TTL arm reconciles a one-shot sleep against it;
 //!   ADR-049 finding A3).
-//! - [`TtlExtension`] -- Tracks unanimous consent for TTL extension.
 //! - [`TtlPolicy`] -- TTL policy enum: `None` or `Finite(Duration)`.
-//! - [`TtlExtensionProposal`] -- Proposal for TTL extension with consent
-//!   tracking for bilateral and multi-party contexts.
 //!
 //! # Close Capability
 //!
@@ -41,7 +38,6 @@
 //! - **Summary:** Summary generated during closing window, then keys destroyed.
 //! - **Full:** Keys retained. Content remains readable after close.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,7 +49,6 @@ use super::builder::{ContextEventLogProvider, ContextTransportProvider};
 use scp_clock::Clock;
 use scp_did::DID;
 use scp_protocol::context::membership::ContextEvent;
-use scp_protocol::context::params::GovernanceModel;
 use scp_protocol::context::roles::{self, ContextRoleState};
 use scp_protocol::context::{ContextError, ContextState, MemoryScope};
 
@@ -271,161 +266,6 @@ impl std::fmt::Display for TtlExpiryResult {
                 self.errors.join("; "),
             )
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ExtensionConsentMode -- bilateral vs multi-party
-// ---------------------------------------------------------------------------
-
-/// Determines the consent model for TTL extension.
-///
-/// See ADR-018 acceptance criterion 3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExtensionConsentMode {
-    /// All members must consent (bilateral contexts with exactly 2 members).
-    AllMember,
-    /// Extension follows the context's governance model (multi-party).
-    Governance,
-}
-
-/// Determines the consent mode based on member count.
-#[must_use]
-pub const fn consent_mode_for_member_count(member_count: usize) -> ExtensionConsentMode {
-    if member_count <= 2 {
-        ExtensionConsentMode::AllMember
-    } else {
-        ExtensionConsentMode::Governance
-    }
-}
-
-// ---------------------------------------------------------------------------
-// TtlExtensionProposal -- structured extension proposal
-// ---------------------------------------------------------------------------
-
-/// A structured proposal for TTL extension, recorded as a context event
-/// in the Merkle log (ADR-011).
-///
-/// See ADR-018 acceptance criterion 3.
-#[derive(Debug, Clone)]
-pub struct TtlExtensionProposal {
-    /// DID of the member who proposed the extension.
-    proposer_did: DID,
-    /// The proposed additional TTL duration.
-    proposed_duration: Duration,
-    /// The consent mode (bilateral vs governance).
-    consent_mode: ExtensionConsentMode,
-    /// The underlying consent tracker.
-    consent: TtlExtension,
-    /// The governance model for this context.
-    governance: GovernanceModel,
-}
-
-impl TtlExtensionProposal {
-    /// Creates a new TTL extension proposal.
-    #[must_use]
-    pub fn new(
-        proposer_did: DID,
-        proposed_duration: Duration,
-        member_count: usize,
-        governance: GovernanceModel,
-    ) -> Self {
-        let consent_mode = consent_mode_for_member_count(member_count);
-        let required_count = match consent_mode {
-            ExtensionConsentMode::AllMember => member_count,
-            ExtensionConsentMode::Governance => match &governance {
-                GovernanceModel::SingleAdmin => 1,
-                GovernanceModel::Threshold { threshold, .. } => *threshold as usize,
-                GovernanceModel::Majority { eligible_voters } => {
-                    // >50% of eligible voters (rounding up).
-                    eligible_voters.len().div_ceil(2)
-                }
-                GovernanceModel::Unanimity { eligible_voters } => eligible_voters.len(),
-            },
-        };
-        Self {
-            proposer_did,
-            proposed_duration,
-            consent_mode,
-            consent: TtlExtension::new(proposed_duration, required_count),
-            governance,
-        }
-    }
-
-    /// Records a member's consent for the extension.
-    pub fn record_consent(&mut self, member_did: DID) -> bool {
-        self.consent.add_consent(member_did)
-    }
-
-    /// Returns `true` if sufficient consent has been collected.
-    #[must_use]
-    pub fn is_approved(&self) -> bool {
-        self.consent.is_unanimous()
-    }
-
-    /// Returns the DID of the proposer.
-    #[must_use]
-    pub const fn proposer_did(&self) -> &DID {
-        &self.proposer_did
-    }
-
-    /// Returns the proposed additional TTL duration.
-    #[must_use]
-    pub const fn proposed_duration(&self) -> Duration {
-        self.proposed_duration
-    }
-
-    /// Returns the consent mode for this proposal.
-    #[must_use]
-    pub const fn consent_mode(&self) -> ExtensionConsentMode {
-        self.consent_mode
-    }
-
-    /// Returns the number of consents received so far.
-    #[must_use]
-    pub fn consent_count(&self) -> usize {
-        self.consent.consent_count()
-    }
-
-    /// Returns the number of consents still needed.
-    #[must_use]
-    pub fn remaining(&self) -> usize {
-        self.consent.remaining()
-    }
-
-    /// Returns the governance model for this proposal's context.
-    #[must_use]
-    pub const fn governance(&self) -> &GovernanceModel {
-        &self.governance
-    }
-
-    /// Returns `true` if sufficient consent has been collected from active
-    /// members only.
-    ///
-    /// Votes from members who were removed after casting their vote are
-    /// excluded from the tally. The threshold is evaluated against the count
-    /// of active-member votes only.
-    #[must_use]
-    pub fn is_approved_active(&self, active_members: &HashSet<DID>) -> bool {
-        self.consent.is_unanimous_active(active_members)
-    }
-
-    /// Returns the number of consents from currently active members.
-    #[must_use]
-    pub fn active_consent_count(&self, active_members: &HashSet<DID>) -> usize {
-        self.consent.active_consent_count(active_members)
-    }
-
-    /// Returns the number of active-member consents still needed.
-    #[must_use]
-    pub fn active_remaining(&self, active_members: &HashSet<DID>) -> usize {
-        self.consent.active_remaining(active_members)
-    }
-
-    /// Computes the new deadline by adding the proposed duration to now.
-    #[must_use]
-    pub const fn compute_new_deadline(&self, now: u64) -> u64 {
-        now.saturating_add(self.proposed_duration.as_secs())
     }
 }
 
@@ -1037,102 +877,6 @@ impl TtlTimer {
 impl Default for TtlTimer {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// TtlExtension -- unanimous consent tracking
-// ---------------------------------------------------------------------------
-
-/// Tracks member consent for TTL extension.
-#[derive(Debug, Clone)]
-pub struct TtlExtension {
-    /// The proposed new TTL duration.
-    pub proposed_duration: Duration,
-    /// DIDs that have consented to the extension.
-    consented: HashSet<DID>,
-    /// Total member count required for unanimity.
-    required_count: usize,
-}
-
-impl TtlExtension {
-    /// Creates a new TTL extension proposal.
-    #[must_use]
-    pub fn new(proposed_duration: Duration, member_count: usize) -> Self {
-        Self {
-            proposed_duration,
-            consented: HashSet::new(),
-            required_count: member_count,
-        }
-    }
-
-    /// Records a member's consent. Returns `true` if this was a new consent.
-    pub fn add_consent(&mut self, member_did: DID) -> bool {
-        self.consented.insert(member_did)
-    }
-
-    /// Returns `true` if all members have consented (unanimous).
-    #[must_use]
-    pub fn is_unanimous(&self) -> bool {
-        self.consented.len() >= self.required_count
-    }
-
-    /// Returns the number of consents received so far.
-    #[must_use]
-    pub fn consent_count(&self) -> usize {
-        self.consented.len()
-    }
-
-    /// Returns the number of consents still needed.
-    #[must_use]
-    pub fn remaining(&self) -> usize {
-        self.required_count.saturating_sub(self.consented.len())
-    }
-
-    /// Returns the consenting member DIDs as a lexicographically SORTED `Vec`.
-    ///
-    /// The sort makes the list CONVERGENT (the underlying set iterates in a
-    /// non-deterministic order): every member recording the `TtlExtended` leaf
-    /// (§5.10.1 step 5) from the same consent tally serialises the identical
-    /// `consenting_members` field. Used by
-    /// `reset_ttl_timer`
-    /// to attribute the activation to the members who consented.
-    #[must_use]
-    pub fn consented_dids(&self) -> Vec<String> {
-        let mut dids: Vec<String> = self.consented.iter().map(ToString::to_string).collect();
-        dids.sort_unstable();
-        dids
-    }
-
-    /// Returns the number of consents from members who are still active.
-    ///
-    /// Votes from members who have been removed since casting their vote are
-    /// excluded from the count. This prevents a removed member's stale vote
-    /// from contributing to the tally at evaluation time.
-    #[must_use]
-    pub fn active_consent_count(&self, active_members: &HashSet<DID>) -> usize {
-        self.consented
-            .iter()
-            .filter(|did| active_members.contains(*did))
-            .count()
-    }
-
-    /// Returns `true` if sufficient consent has been collected from active
-    /// members only.
-    ///
-    /// Votes from removed members are excluded. The threshold is evaluated
-    /// against the count of active-member votes, not the total historical
-    /// vote count.
-    #[must_use]
-    pub fn is_unanimous_active(&self, active_members: &HashSet<DID>) -> bool {
-        self.active_consent_count(active_members) >= self.required_count
-    }
-
-    /// Returns the number of active-member consents still needed.
-    #[must_use]
-    pub fn active_remaining(&self, active_members: &HashSet<DID>) -> usize {
-        self.required_count
-            .saturating_sub(self.active_consent_count(active_members))
     }
 }
 
@@ -1828,49 +1572,6 @@ mod tests {
         r.set_step(STEP_STATE_TRANSITIONED);
         assert!(r.has_failures());
         assert!(!r.is_complete());
-    }
-
-    // ---------------------------------------------------------------------------
-    // TtlExtension pure tests.
-    // ---------------------------------------------------------------------------
-
-    #[test]
-    fn ttl_extension_tracks_consent() {
-        let mut ext = TtlExtension::new(Duration::from_mins(1), 3);
-        assert_eq!(ext.consent_count(), 0);
-        assert_eq!(ext.remaining(), 3);
-        assert!(ext.add_consent(scp_did::DID::from("did:scp:alice")));
-        assert_eq!(ext.consent_count(), 1);
-        assert!(!ext.is_unanimous());
-        assert!(ext.add_consent(scp_did::DID::from("did:scp:bob")));
-        assert!(ext.add_consent(scp_did::DID::from("did:scp:carol")));
-        assert!(ext.is_unanimous());
-        assert_eq!(ext.remaining(), 0);
-    }
-
-    #[test]
-    fn ttl_extension_duplicate_consent_rejected() {
-        let mut ext = TtlExtension::new(Duration::from_mins(1), 2);
-        let did = scp_did::DID::from("did:scp:alice");
-        assert!(ext.add_consent(did.clone()));
-        assert!(!ext.add_consent(did));
-    }
-
-    #[test]
-    fn ttl_extension_active_consent_counts_exclude_removed_members() {
-        let mut ext = TtlExtension::new(Duration::from_mins(1), 3);
-        ext.add_consent(scp_did::DID::from("did:scp:alice"));
-        ext.add_consent(scp_did::DID::from("did:scp:bob"));
-        ext.add_consent(scp_did::DID::from("did:scp:carol"));
-        let active: std::collections::HashSet<_> = [
-            scp_did::DID::from("did:scp:alice"),
-            scp_did::DID::from("did:scp:bob"),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(ext.active_consent_count(&active), 2);
-        assert!(!ext.is_unanimous_active(&active));
-        assert_eq!(ext.active_remaining(&active), 1);
     }
 
     // Unused trait/type imports from the pre-ADR-049 §15 test scaffolding

@@ -4142,14 +4142,10 @@ mod tests {
         );
     }
 
-    /// The consent twin of
-    /// [`rejected_extend_ttl_leaf_lists_rejecting_members_sorted`]:
-    /// `consenting_members` in the `TtlExtended` leaf came from the approval
-    /// `HashSet`'s iteration order before the fix. With unanimous approval on
-    /// a context that has a TTL, the one `TtlExtended` leaf must list all
-    /// five consenting members sorted, matching the sort the bilateral
-    /// `reset_ttl_timer` path already applies through
-    /// `TtlExtension::consented_dids`.
+    /// `consenting_members` in the `TtlExtended` leaf is a canonical leaf
+    /// field, and it came from the approval `HashSet`'s iteration order before
+    /// the fix. With unanimous approval on a context that has a TTL, the one
+    /// `TtlExtended` leaf must list all five consenting members sorted.
     #[tokio::test]
     async fn unanimous_extend_ttl_leaf_lists_consenting_members_sorted() {
         let (deps, appends, recorded) = build_deps_recording().await;
@@ -4210,53 +4206,6 @@ mod tests {
         assert_eq!(
             cell.checkpoint_events_since, 1,
             "the landed leaf is credited once"
-        );
-    }
-
-    /// The bilateral twin: `reset_ttl_timer` appends a real `TtlExtended`
-    /// leaf on a context that has a TTL and must credit it, so a reset-only
-    /// context reaches `events_since > 0` and mints its checkpoint. The credit
-    /// lives in `extend_ttl_deadline_and_record`, the one place that knows
-    /// whether the leaf landed, so both callers see the same accounting.
-    #[tokio::test]
-    async fn reset_ttl_timer_credits_the_landed_ttl_extended_leaf() {
-        let (deps, appends) = build_deps().await;
-        let (mut state, ctx_hex) =
-            build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
-        // Give the context a TTL so the combinator derives a convergent
-        // deadline (`creation + ttl` over an empty log) and appends the leaf.
-        state.handle = scp_runtime_core::context::ContextHandle::new(
-            ctx_hex.clone(),
-            scp_protocol::context::ContextParams {
-                ttl: Some(std::time::Duration::from_secs(3_600)),
-                ..Default::default()
-            },
-        );
-        state
-            .handle
-            .transition_to(&ContextState::Active)
-            .expect("activate");
-        let mut cell = ClassSCell::new_for_test(state);
-        appends.store(0, Ordering::SeqCst);
-        reset_leaf_counter(&mut cell);
-
-        scp_runtime_ttl_close::testing_access::reset_ttl_timer(
-            &mut cell,
-            &deps,
-            &ctx_hex,
-            std::time::Duration::from_secs(600),
-        )
-        .await
-        .expect("the reset appends its TtlExtended leaf");
-
-        assert_eq!(
-            appends.load(Ordering::SeqCst),
-            1,
-            "the reset appends exactly one TtlExtended leaf"
-        );
-        assert_eq!(
-            cell.checkpoint_events_since, 1,
-            "the landed TtlExtended leaf must be credited by the combinator"
         );
     }
 

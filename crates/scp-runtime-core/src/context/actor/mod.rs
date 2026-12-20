@@ -872,8 +872,9 @@ impl ContextActor {
         // an already-terminal context and despawn it — re-opening the
         // `close_context_with_key` window and defeating tombstone finality. When
         // NOT `Active`, unconditionally disarm. When `Active`, re-derive only
-        // when the convergent deadline changes (StartTtlTimer / ResetTtlTimer /
-        // ExtendTtl rewrote it); the clock read lives INSIDE the re-arm branch,
+        // when the convergent deadline changes (StartTtlTimer or an executed
+        // `ExtendTtl` governance action rewrote it); the clock read lives INSIDE
+        // the re-arm branch,
         // needed only on a re-arm, not on the common per-turn no-op path.
         if is_active {
             if desired_deadline != self.ttl_armed_deadline {

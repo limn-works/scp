@@ -2127,8 +2127,7 @@ pub async fn execute_extend_ttl(
     // before they reach a payload: two honest members that append the same
     // leaf from the same tally must append the same bytes, or their Merkle
     // roots diverge at equal count and the equal-count/equal-root test
-    // reports equivocation between them. The bilateral twin sorts the same
-    // way (`TtlExtension::consented_dids`).
+    // reports equivocation between them.
     let mut missing: Vec<&str> = member_dids.difference(&approval_dids).copied().collect();
     missing.sort_unstable();
     if !missing.is_empty() {
@@ -2177,25 +2176,18 @@ pub async fn execute_extend_ttl(
     drop(approval_dids);
     drop(member_dids);
 
-    // Leaf-atomic TTL extension (ADR-049 §9, B3): raise the log-derived
-    // convergent deadline by `additional_secs`, mutate the recorded (actor-owned,
-    // §A3) timer AND append the matching `TtlExtended` leaf from the SAME
-    // resolved value, via the shared `extend_ttl_deadline_and_record` combinator
-    // (also used by the bilateral `reset_ttl_timer` path) so a deadline mutation
-    // can never drift from its convergent leaf. The combinator derives the
-    // current deadline from the single authoritative source (the log), extends
-    // it (`old_deadline + additional_secs`, convergent across members), and
-    // stamps the leaf with the committer-assigned `timestamp_secs`
-    // (`proposal.created_at`). A context whose log yields no convergent deadline
-    // has no TTL to extend ⇒ no-op, no leaf. The governance decision is already
-    // committed, so the read and the append are after its side effect and
-    // best-effort (a lost leaf re-derives the shorter un-extended base on
-    // restore). The
-    // combinator credits `checkpoint_events_since` itself, in the one arm where
-    // the `TtlExtended` leaf landed, so this helper credits nothing: three of
-    // the combinator's paths (no convergent deadline, payload encode failure,
-    // append failure) append no leaf, and an unconditional credit here would
-    // run the §9.9.3 checkpoint position one leaf ahead of the log on each.
+    // Leaf-atomic TTL extension (ADR-049 §9, B3): the combinator derives the
+    // current deadline from the single authoritative source (the log), raises
+    // it by `additional_secs` (`old_deadline + additional_secs`, convergent
+    // across members), moves the recorded (actor-owned, §A3) timer, and appends
+    // the matching `TtlExtended` leaf stamped with the committer-assigned
+    // `timestamp_secs` (`proposal.created_at`), all from the same resolved
+    // value. A context whose log yields no convergent deadline has no TTL to
+    // extend: no-op, no leaf. The governance decision has committed, so the
+    // read and the append follow its side effect and a failure is logged, not
+    // returned (a lost leaf re-derives the shorter un-extended base on
+    // restore). The combinator credits `checkpoint_events_since` itself, in the
+    // one arm where the leaf landed, so this helper credits nothing.
     deps.domains
         .ttl_close
         .extend_ttl_deadline_and_record(
@@ -2204,13 +2196,13 @@ pub async fn execute_extend_ttl(
             &context_id_bytes,
             actor_did,
             additional_secs,
-            scp_runtime_core::context::shared::ttl_close::ExtensionLeaf::Governance {
+            scp_runtime_core::context::shared::ttl_close::ExtensionLeaf {
                 proposal_id,
                 committer_timestamp_secs: timestamp_secs,
                 consenting_members: consenting,
             },
         )
-        .await?;
+        .await;
 
     scp_runtime_core::context::snapshot::persist_state_best_effort(&*cell, deps, context_id).await;
     Ok(())

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::ContextHandle;
-use super::ttl::{TtlExtension, TtlTimer};
+use super::ttl::TtlTimer;
 use scp_clock::Clock;
 use scp_did::DID;
 use scp_protocol::context::broadcast::{BroadcastContextSnapshot, GovernanceBanResult};
@@ -1750,8 +1750,7 @@ impl EpochState {
 }
 
 impl TtlState {
-    /// Construct a fresh `TtlState` with a clock-less `TtlTimer` and no
-    /// active extension. Used by the actor's
+    /// Construct a fresh `TtlState` with a clock-less `TtlTimer`. Used by the actor's
     /// [`crate::context::actor::state::PerContextState`] default-for-test
     /// fixture (ADR-049 §15). Compiled only under `testing`, like that
     /// fixture (ADR-070 §4).
@@ -1760,7 +1759,6 @@ impl TtlState {
     pub(crate) fn new_fresh_for_actor() -> Self {
         Self {
             timer: TtlTimer::new(),
-            extension: None,
         }
     }
 }
@@ -1820,7 +1818,7 @@ impl GovernanceState {
     }
 }
 
-/// TTL timer and extension state.
+/// TTL timer state.
 ///
 /// **Visibility:** `pub`, so the actor's
 /// [`crate::context::actor::state::PerContextState`] can carry a field of
@@ -1829,8 +1827,6 @@ impl GovernanceState {
 pub struct TtlState {
     /// TTL timer management (SCP-021).
     pub timer: TtlTimer,
-    /// Active TTL extension proposal, if any (SCP-021).
-    pub extension: Option<TtlExtension>,
 }
 
 /// Wire wrapper for a consistency-checkpoint exchange message (§9.9.3, §23.7).

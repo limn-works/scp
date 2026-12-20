@@ -1227,10 +1227,6 @@ impl SupervisorHandle {
             payload: Box::new(TtlTimerPayload {
                 context_id: context_id.to_owned(),
                 params,
-                // Vestigial for `StartTtlTimer` — only `ResetTtlTimer` reads
-                // `duration` (as the extension amount). The absolute deadline is
-                // carried by `deadline_override`.
-                duration: std::time::Duration::ZERO,
                 deadline_override,
             }),
             reply: reply_tx,
