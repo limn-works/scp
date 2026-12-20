@@ -2,7 +2,7 @@
 //! checks (`05-contexts.md` §5.16.5 "Submission").
 
 use proptest::prelude::*;
-use scp_crypto::p256::{P256Error, sign_prehash_rfc6979};
+use scp_crypto::p256::{P256Error, SIGNATURE_LEN, sign_prehash_rfc6979};
 use scp_did::{Identifier, KeyCondition};
 use sha2::{Digest, Sha256};
 
@@ -560,37 +560,54 @@ proptest! {
     }
 }
 
-/// An unsigned subscriber submission over `side` from `incept(0x01, 0x02,
-/// 0x03)`'s subscriber at its head, in [`GENESIS`].
-fn unsigned(side: &[u8]) -> TestResult<(UnsignedSubscriberEnvelope, crate::test_kel::Identity)> {
-    let identity = incept(0x01, 0x02, 0x03)?;
-    let unsigned = UnsignedSubscriberEnvelope::new(SubscriberEnvelopeFields {
+/// An unsigned subscriber submission over `side` and `payload` from
+/// `state`, in [`GENESIS`].
+fn unsigned_from(
+    state: &ResolvedState,
+    side: Vec<u8>,
+    payload: &[u8],
+) -> Result<UnsignedSubscriberEnvelope> {
+    UnsignedSubscriberEnvelope::new(SubscriberEnvelopeFields {
         genesis: &HeldGenesis::for_testing(GENESIS),
-        sender: identity.identifier,
+        key_state: state,
         sender_seq: 5,
         head_position: 3,
         head_entry_digest: [0x44; 32],
-        side: side.to_vec(),
-        key_state_head: identity.head,
-        payload: b"payload".to_vec(),
-    })?;
-    Ok((unsigned, identity))
+        side,
+        payload: payload.to_vec(),
+    })
+}
+
+/// An unsigned subscriber submission over `side` from `incept(0x01, 0x02,
+/// 0x03)`'s subscriber at its head, in [`GENESIS`], with that subscriber's
+/// identity and resolved key state.
+fn unsigned(
+    side: &[u8],
+) -> TestResult<(
+    UnsignedSubscriberEnvelope,
+    crate::test_kel::Identity,
+    ResolvedState,
+)> {
+    let identity = incept(0x01, 0x02, 0x03)?;
+    let state = identity.resolved()?;
+    let unsigned = unsigned_from(&state, side.to_vec(), b"payload")?;
+    Ok((unsigned, identity, state))
 }
 
 /// RCTX-007 criterion 11: the subscriber's `#active` key signs `digest()`,
-/// and `signed` returns a kind-0x02 submission with `leaf_index` 0 that a
-/// receiver decodes and accepts with the subscriber role. The expected
-/// envelope is written out from its fields, and its digest is the one the
-/// receiver's check reads.
+/// and `signed` returns a kind-0x02 submission with `leaf_index` 0, naming
+/// the key state's identifier and head, that a receiver decodes and accepts
+/// with the subscriber role and no first-seen record. The expected envelope
+/// is written out from its fields, and its digest is the one the receiver's
+/// check reads.
 ///
 /// Mutants (each run, then restored): `leaf_index` 1; `digest()` over
 /// another `genesis_hash`.
 #[test]
 fn subscriber_submission_signed_passes_check() -> TestResult {
-    let (unsigned, identity) = unsigned(b"side")?;
-    let state = identity.resolved()?;
+    let (unsigned, identity, state) = unsigned(b"side")?;
     let signature = sign_prehash_rfc6979(&key(0x02), &unsigned.digest())?;
-    let submission = unsigned.signed(signature, &state, FirstSeen::Unrecorded)?;
+    let submission = unsigned.signed(signature)?;
     let envelope = SubscriberEnvelope {
         ad: ad(b"side", 5)?,
         key_state_head: identity.head,
@@ -618,30 +635,76 @@ fn subscriber_submission_signed_passes_check() -> TestResult {
     Ok(())
 }
 
-/// A signature by a key other than the subscriber's `#active` key, and the
-/// subscriber's own signature over another context's digest, build no
-/// submission.
+/// A signature by a key other than the subscriber's `#active` key, the
+/// subscriber's own signature over another context's digest, and the
+/// high-S twin of a valid signature build no submission.
 ///
-/// Mutant (run, then restored): the subscriber check in `signed` deleted.
+/// Mutants (each run, then restored): the signature check in `signed`
+/// deleted; `verify_prehash_lenient` in place of `verify_prehash_strict`.
 #[test]
 fn subscriber_submission_signed_refuses_other_key() -> TestResult {
-    let (unsigned_root, identity) = unsigned(b"side")?;
-    let state = identity.resolved()?;
+    let refused = Err(SubmissionError::SubscriberSignature(
+        SubscriberSignatureError::Signature(P256Error::VerificationFailed),
+    ));
+    let (unsigned_root, identity, _) = unsigned(b"side")?;
     let by_root = sign_prehash_rfc6979(&key(0x01), &unsigned_root.digest())?;
+    assert_eq!(unsigned_root.signed(by_root), refused);
+    let (unsigned_other, _, _) = unsigned(b"side")?;
+    let other_context = envelope(b"side")?.digest(&[0x6f; 32], &identity.identifier);
+    let wrong_digest = sign_prehash_rfc6979(&key(0x02), &other_context)?;
+    assert_eq!(unsigned_other.signed(wrong_digest), refused);
+    let (unsigned_high, _, _) = unsigned(b"side")?;
+    let low = sign_prehash_rfc6979(&key(0x02), &unsigned_high.digest())?;
+    assert!(matches!(
+        unsigned_high.signed(high_s(&low)),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::Signature(_)
+        ))
+    ));
+    Ok(())
+}
+
+/// A subscriber whose rotation dropped its `#active` key `Compromised`
+/// signs with its new key: the dropped key's signature builds no
+/// submission, and the new key's builds one that names the new head and
+/// passes the receiver's check with no first-seen record.
+#[test]
+fn subscriber_submission_signed_refuses_dropped_active_key() -> TestResult {
+    let identity = incept(0x01, 0x02, 0x03)?.rotate_dropping(0x04, KeyCondition::Compromised)?;
+    let state = identity.resolved()?;
+    let unsigned = unsigned_from(&state, b"side".to_vec(), b"payload")?;
+    let by_dropped = sign_prehash_rfc6979(&key(0x02), &unsigned.digest())?;
     assert_eq!(
-        unsigned_root.signed(by_root, &state, FirstSeen::Unrecorded),
+        unsigned.signed(by_dropped),
         Err(SubmissionError::SubscriberSignature(
             SubscriberSignatureError::Signature(P256Error::VerificationFailed)
         ))
     );
-    let (unsigned_other, _) = unsigned(b"side")?;
-    let other_context = envelope(b"side")?.digest(&[0x6f; 32], &identity.identifier);
-    let wrong_digest = sign_prehash_rfc6979(&key(0x02), &other_context)?;
+    let unsigned = unsigned_from(&state, b"side".to_vec(), b"payload")?;
+    let by_current = sign_prehash_rfc6979(&key(0x04), &unsigned.digest())?;
+    let submission = unsigned.signed(by_current)?;
+    let envelope = SubscriberEnvelope::decode(&submission.mls)?;
+    assert_eq!(envelope.key_state_head(), &identity.head);
+    subscriber(submission, &state)?;
+    Ok(())
+}
+
+/// A subscriber submission that encodes to `MAX_ITEM_BYTES` + 1 bytes is
+/// refused by `signed` with that length, though its signature verifies.
+/// The `side` makes up the length because the envelope copies `payload`
+/// once more.
+///
+/// Mutant (run, then restored): the bounded encode in `signed` deleted.
+#[test]
+fn subscriber_submission_signed_refuses_over_max_item_bytes() -> TestResult {
+    let state = incept(0x01, 0x02, 0x03)?.resolved()?;
+    let mls_len = SUBMIT_AD_LEN + 32 + SIGNATURE_LEN + 4 + b"payload".len();
+    let side_len = MAX_ITEM_BYTES + 1 - SUBMISSION_FIXED_LEN - mls_len;
+    let unsigned = unsigned_from(&state, vec![0u8; side_len], b"payload")?;
+    let signature = sign_prehash_rfc6979(&key(0x02), &unsigned.digest())?;
     assert_eq!(
-        unsigned_other.signed(wrong_digest, &state, FirstSeen::Unrecorded),
-        Err(SubmissionError::SubscriberSignature(
-            SubscriberSignatureError::Signature(P256Error::VerificationFailed)
-        ))
+        unsigned.signed(signature),
+        Err(SubmissionError::TooLong(MAX_ITEM_BYTES + 1))
     );
     Ok(())
 }
