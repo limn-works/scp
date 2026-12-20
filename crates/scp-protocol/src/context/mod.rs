@@ -29,6 +29,7 @@ pub mod templates;
 // Running-context codecs (05-contexts.md §5.16.7).
 pub mod evidence;
 pub mod join_key;
+pub mod record_carrier;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

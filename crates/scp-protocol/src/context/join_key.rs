@@ -192,8 +192,7 @@ pub fn seal(
     seal_with_salt(key, label, genesis_hash, &salt, plaintext)
 }
 
-/// The seal under a given salt. [`seal`] calls it with a fresh random salt;
-/// the vector tests call it with spec 25's fixed salts.
+/// The seal under a given salt. [`seal`] calls it with a fresh random salt.
 fn seal_with_salt(
     key: &JoinKey,
     label: SealLabel,
@@ -215,6 +214,22 @@ fn seal_with_salt(
     sealed.extend_from_slice(salt);
     sealed.extend_from_slice(&ciphertext);
     Ok(sealed)
+}
+
+/// The seal of one record kind under a join-time key.
+///
+/// It holds the key, the record's label and its context's genesis hash. The
+/// record carrier
+/// (`context::record_carrier`) seals and opens every blob of a record under
+/// one such value.
+#[derive(Debug, Clone, Copy)]
+pub struct JoinKeySeal<'a> {
+    /// The context's join-time key.
+    pub key: &'a JoinKey,
+    /// The label of the record kind.
+    pub label: SealLabel,
+    /// The context's genesis hash, bound as the AEAD additional data.
+    pub genesis_hash: [u8; 32],
 }
 
 /// Opens a record [`seal`] produced under the same key, label and genesis
