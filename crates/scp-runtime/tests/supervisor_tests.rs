@@ -4169,6 +4169,118 @@ async fn retry_stamps_extended_convergent_deadline() {
     );
 }
 
+/// Spec 05 §5.10.1 step 6, through the Supervisor's propose dispatch: in a
+/// two-member single-admin context, the admin's `ExtendTtl` carries only the
+/// admin's approval, so its auto-execute is refused with `PermissionDenied`
+/// naming one missing approval of two, the deadline stays at the create base,
+/// and no `TtlExtended`, `TtlExtensionRejected` or `GovernanceActionExecuted`
+/// leaf reaches the event log.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_extend_ttl_short_of_an_approval_is_refused_through_the_supervisor() {
+    const T0: u64 = 1_700_000_000;
+    const TTL_SECS: u64 = 3_600;
+    let admin_key = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
+    let admin = DID("did:example:extend-ttl-admin".to_owned());
+    let member = DID("did:example:extend-ttl-member".to_owned());
+    let admin_vk = admin_key.verifying_key();
+    let resolver_admin = admin.clone();
+    let key_resolver: KeyResolver = Arc::new(move |did: &DID, _: scp_did::SigningKeyId| {
+        (did == &resolver_admin).then_some(admin_vk)
+    });
+    let event_log = FailFirstThenRecordEventLog::default();
+    let persistence = MapPersistence::default();
+    let contexts = Arc::clone(&persistence.contexts);
+    let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(T0));
+    let sup = Supervisor::with_providers(
+        Arc::new(NodeMlsFactory::new(
+            "did:dht:z6MktestExtendTtlRefusal".to_owned(),
+            std::sync::Arc::new(scp_clock::SystemClock),
+        )),
+        Box::new(NotConfiguredTransportProvider),
+        Box::new(event_log.clone()),
+        key_resolver,
+        Some(Box::new(persistence)),
+        None,
+        None,
+        Some(clock_dyn),
+        Arc::new(SpawnBlockingStorageAdapter::new(Arc::new(
+            InMemoryStorage::new(),
+        ))),
+        scp_runtime::domain_handlers(),
+    );
+    let ctx = hex::encode([0xE7u8; 32]);
+    sup.create_context(
+        ctx.clone(),
+        scp_protocol::context::ContextParams {
+            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+            ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
+            ..Default::default()
+        },
+        admin.clone(),
+        None,
+        Vec::new(),
+    )
+    .await
+    .expect("create a context with a TTL");
+    sup.test_insert_member(&ctx, member, "member")
+        .await
+        .expect("insert the second member");
+    sup.flush_all_contexts().await.expect("flush");
+    let deadline_before = contexts
+        .get(&ctx)
+        .expect("context persisted")
+        .ttl_deadline_secs;
+    assert!(deadline_before.is_some(), "the context has a TTL deadline");
+
+    let refused = sup
+        .propose_governance_action(
+            &ctx,
+            &admin,
+            scp_protocol::context::governance::GovernanceAction::ExtendTtl {
+                additional_secs: 1_800,
+            },
+            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(admin_key),
+        )
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(ContextError::PermissionDenied(msg)) if msg.contains("1 of 2 members")
+        ),
+        "the admin's approval is one of two; got {refused:?}"
+    );
+
+    sup.flush_all_contexts().await.expect("flush");
+    assert_eq!(
+        contexts
+            .get(&ctx)
+            .expect("context persisted")
+            .ttl_deadline_secs,
+        deadline_before,
+        "the deadline is unchanged"
+    );
+    let recorded: Vec<_> = event_log
+        .entries
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|e| e.event_type)
+        .filter(|t| {
+            matches!(
+                t,
+                scp_event_log::EventType::TtlExtended
+                    | scp_event_log::EventType::TtlExtensionRejected
+                    | scp_event_log::EventType::GovernanceActionExecuted
+            )
+        })
+        .collect();
+    assert!(
+        recorded.is_empty(),
+        "a refused extension appends no leaf; got {recorded:?}"
+    );
+}
+
 /// An expiry whose event log cannot be read stamps no `ContextExpired`
 /// leaf: the leaf's deadline raises the snapshot base to the log's
 /// extensions, and a log read as empty would stamp the shorter base. The

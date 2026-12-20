@@ -38,8 +38,9 @@ dispatch error:
 Consequences for a helper author:
 
 - A helper that appends a per-attempt leaf and then returns `Err` by design consumes its
-  proposal. `execute_extend_ttl` appends `TtlExtensionRejected` when consent is short of
-  unanimous, so members submit a new `ExtendTtl` proposal.
+  proposal. `execute_extend_ttl` does not: when a current member's approval is missing, it
+  returns `PermissionDenied` before any effect and appends nothing, so the same `ExtendTtl`
+  proposal executes once it carries every member's approval.
 - A helper whose pre-checks must leave the proposal retryable reads through the cell's
   `Deref` and takes no `class_c_view` before its first commit.
 - The cell counts a hand-out and cannot see a later hand-out undo it, so stage state only
