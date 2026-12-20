@@ -461,13 +461,10 @@ mod tests {
     async fn operations_after_the_exit_fence_report_closed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
-        let store = scp_sqlite_pools::run_fenced(|fence| async move {
-            let store = CombinedNodeStorage::open(&fence, &path, &[7; 32]).unwrap();
-            Storage::store(&store, "k", b"v").await.unwrap();
-            store
-        })
-        .await
-        .expect("the fence constructs");
+        let fence = scp_sqlite_pools::ConnectionFence::new().expect("the fence constructs");
+        let store = CombinedNodeStorage::open(&fence, &path, &[7; 32]).unwrap();
+        Storage::store(&store, "k", b"v").await.unwrap();
+        scp_sqlite_pools::fence_for_testing(&fence).expect("the fence returns");
         assert!(matches!(
             Storage::store(&store, "k", b"w").await,
             Err(PlatformError::StorageClosed)

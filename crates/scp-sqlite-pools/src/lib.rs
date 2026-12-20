@@ -150,11 +150,15 @@
 //! a [`GuardedConnection`] that drops or closes after the flag is set leaks
 //! its connection instead of closing it.
 //!
-//! Three callers reach the routine, and no other public item does, because a
-//! fenced store leaks its connections and their keys stay in memory: the exit
-//! handler; [`run_executable`], the one entry function of an executable, which
-//! fences the fence it built after its runtime shut down; and [`run_fenced`],
-//! which fences a fence it built for its body's own use when the body returns.
+//! A fence enters its fenced state only when the process is ending, because a
+//! fenced store leaks its connections and their keys stay in memory while the
+//! process continues. Two callers reach the routine in a build without the
+//! `testing` feature: the exit handler, and [`run_executable`], the one entry
+//! function of an executable, which fences the fence it built after its
+//! runtime shut down. A library that opens stores for its caller, such as
+//! `scp_node::host_site`, takes the caller's fence and closes its stores
+//! itself. The unit test `no_public_item_but_run_executable_fences` reads this
+//! file's call graph and fails when another public item reaches the routine.
 //! Each fence counts its own wait, and the C library runs one handler at a
 //! time, so exit waits one grace period per fence with an operation in
 //! progress.
@@ -424,8 +428,9 @@ impl std::error::Error for PoolsError {
 ///
 /// Clones share one fence. The owner constructs one fence and passes it, or a
 /// clone, to every store it opens; a store keeps the fence it opened under.
-/// [`open`] requires it. No public item fences a fence that another owner
-/// shares (crate docs, Connections at process exit).
+/// [`open`] requires it. A fence enters its fenced state only when the
+/// process is ending: in its exit handler, and at the end of
+/// [`run_executable`] (crate docs, Connections at process exit).
 #[derive(Clone)]
 pub struct ConnectionFence {
     shared: Arc<PoolShared>,
@@ -484,7 +489,7 @@ type RawThreadId = u64;
 
 /// The raw thread identity: a hash of the standard library's thread id
 /// outside Unix, where no exit handler runs and the fence runs only from
-/// [`run_executable`] and [`run_fenced`], whose thread-local storage is live.
+/// [`run_executable`], whose thread-local storage is live.
 #[cfg(not(unix))]
 type RawThreadId = u64;
 
@@ -609,32 +614,21 @@ where
     outcome.unwrap_or_else(|_| ExitCode::from(EXIT_STATUS_PANICKED))
 }
 
-/// Constructs a [`ConnectionFence`] for `body`'s own use, runs `body` with it,
-/// and fences it when `body` returns, before this function returns `body`'s
-/// output (spec §17.6, Connections at Process Exit).
+/// Fences `fence` at once, as process exit does, and returns the fence's
+/// result.
 ///
-/// Every store `body` opened under the fence refuses later operations with
-/// its closed-store error, and a connection that drops afterwards is leaked
-/// instead of closed, so `body` drops its stores before it returns. A
-/// connection lock still held when the fence reaches [`EXIT_LIMIT`] ends the
-/// process with [`EXIT_STATUS_STILL_HELD`]. The fence runs on the calling
-/// task and blocks it only while another thread still holds a lock. When the
-/// future is dropped before `body` returns, nothing fences here; the exit
-/// handler fences at exit on Linux, Android and Apple.
+/// Compiled only for tests and under the `testing` feature, which the
+/// shipped-feature-graph gate rejects in every shipped graph, so a test can
+/// reach a store whose fence has fenced (spec §17.6, Connections at Process
+/// Exit).
 ///
 /// # Errors
 ///
-/// Every error [`ConnectionFence::new`] returns, before `body` runs.
-pub async fn run_fenced<F, Fut, T>(body: F) -> Result<T, PoolsError>
-where
-    F: FnOnce(ConnectionFence) -> Fut,
-    Fut: Future<Output = T>,
-{
-    let fence = ConnectionFence::new()?;
-    let shared = Arc::clone(&fence.shared);
-    let output = body(fence).await;
-    fence_or_terminate(&shared);
-    Ok(output)
+/// [`PoolsError::ConnectionsStillHeld`] when a connection lock is still held
+/// at [`EXIT_LIMIT`].
+#[cfg(any(test, feature = "testing"))]
+pub fn fence_for_testing(fence: &ConnectionFence) -> Result<(), PoolsError> {
+    fence_shared(&fence.shared)
 }
 
 /// Where [`open`] opens its database.
@@ -1615,7 +1609,7 @@ mod tests {
     }
 
     fn fence(fence: &ConnectionFence) -> Result<(), PoolsError> {
-        fence_shared(&fence.shared)
+        fence_for_testing(fence)
     }
 
     /// Every test in this binary opens through the crate, or configures the

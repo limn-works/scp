@@ -995,7 +995,11 @@ const EPHEMERAL_STORE: &str = "in memory";
 /// still reachable on the opened port, the address is just not DHT-discoverable
 /// (share it out-of-band). `disabled` is valid with NAT probing on or off. See the
 /// startup banner.
-async fn run_self_host(storage_path: Option<&PathBuf>, site_dir: Option<&PathBuf>) -> Run {
+async fn run_self_host(
+    fence: &ConnectionFence,
+    storage_path: Option<&PathBuf>,
+    site_dir: Option<&PathBuf>,
+) -> Run {
     refuse_ignored_cloud_backend("--self-host", SELF_HOST_STORE)?;
     let port: u16 = logged(startup::env_or("SCP_NODE_SELF_HOST_PORT", 8443u16))?;
     let plaintext = self_host_plaintext();
@@ -1027,7 +1031,7 @@ async fn run_self_host(storage_path: Option<&PathBuf>, site_dir: Option<&PathBuf
         "SCP_NODE_SELF_HOST_REFRESH_SECS",
         // The default refresh interval is reach-independent; read it off a
         // throwaway `defaults(...)` (there is no whole-struct `Default` — M4).
-        scp_node::HostSiteConfig::defaults(Reach::Local)
+        scp_node::HostSiteConfig::defaults(Reach::Local, fence.clone())
             .refresh_interval
             .as_secs(),
     ))?
@@ -1055,6 +1059,7 @@ async fn run_self_host(storage_path: Option<&PathBuf>, site_dir: Option<&PathBuf
 
     let config = scp_node::HostSiteConfig {
         reach,
+        fence: fence.clone(),
         tls,
         dht: dht_mode,
         site_dir: site_dir.cloned(),
@@ -1424,9 +1429,15 @@ async fn run(config: &CliConfig, fence: &ConnectionFence) -> Run {
     if config.relay_only {
         run_relay_only(fence).await
     } else if config.self_host {
-        // `host_site` opens the site's stores under a fence of its own and
-        // fences it before it returns (spec §17.6, Connections at Process Exit).
-        run_self_host(config.storage_path.as_ref(), config.site_dir.as_ref()).await
+        // `host_site_until` opens the site's stores under this executable's
+        // fence and closes them when the site stops; `run_executable` fences
+        // after the runtime shut down (spec §17.6, Connections at Process Exit).
+        run_self_host(
+            fence,
+            config.storage_path.as_ref(),
+            config.site_dir.as_ref(),
+        )
+        .await
     } else if config.ephemeral {
         // Ephemeral mode wires in-memory subsystems (incl. the §17.17.3 in-memory
         // DHT nullifier), so it is compiled only under the `testing` feature

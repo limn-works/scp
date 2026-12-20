@@ -5354,6 +5354,7 @@ dependencies = [
  "scp-platform",
  "scp-protocol",
  "scp-relay-client",
+ "scp-runtime",
  "scp-sqlite-pools",
  "scp-transport",
  "serde",
@@ -5970,7 +5971,9 @@ name = "scp-sqlite-pools"
 version = "0.1.0-beta.2"
 dependencies = [
  "libc",
+ "proc-macro2",
  "rusqlite",
+ "syn 2.0.117",
  "tempfile",
  "tokio",
  "zeroize",

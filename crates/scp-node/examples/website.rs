@@ -61,16 +61,17 @@
 
 use std::process::ExitCode;
 
-use scp_node::{DhtMode, HostSiteConfig, Reach, TlsMode, host_site};
+use scp_node::{ConnectionFence, DhtMode, HostSiteConfig, Reach, TlsMode, host_site};
 
-/// Runs the example through `scp_sqlite_pools::run_executable`, which builds
-/// the runtime, catches a panic, shuts the runtime down, and returns the exit
-/// code from `main`, so every exit runs the same order (spec §17.6,
-/// Connections at Process Exit). `host_site` opens the site's stores under a
-/// fence of its own and fences it before it returns.
+/// Runs the example through `scp_node::run_executable`, which builds the
+/// runtime and the connection fence, passes the fence to the body, catches a
+/// panic, shuts the runtime down, fences, and returns the exit code from
+/// `main`, so every exit runs the same order (spec §17.6, Connections at
+/// Process Exit). `host_site` opens the site's stores under that fence and
+/// closes them when the site stops.
 fn main() -> ExitCode {
-    scp_sqlite_pools::run_executable(|_fence| async {
-        match run().await {
+    scp_node::run_executable(|fence| async move {
+        match run(fence).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -80,7 +81,7 @@ fn main() -> ExitCode {
     })
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+async fn run(fence: ConnectionFence) -> Result<(), Box<dyn std::error::Error>> {
     // Use 8080 (not the 8443 HostSiteConfig default) to avoid colliding with a real node.
     let port: u16 = std::env::var("PORT").map_or(8080, |raw| {
         raw.parse::<u16>().unwrap_or_else(|_| {
@@ -126,7 +127,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let scheme = if ready.plaintext { "http" } else { "https" };
             println!("Site is live — open: {scheme}://localhost:{}/", ready.port);
         })),
-        ..HostSiteConfig::defaults(Reach::Local)
+        ..HostSiteConfig::defaults(Reach::Local, fence)
     })
     .await?;
     Ok(())

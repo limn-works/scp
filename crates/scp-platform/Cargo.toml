@@ -178,6 +178,10 @@ rustix = { version = "1.1.4", default-features = false, features = ["std", "fs"]
 # stays in scp-crypto; `deny.toml` bans a direct `p256` dependency here.
 scp-crypto = { path = "../scp-crypto", version = "=0.1.0-beta.2", features = ["testing"] }
 scp-testing = { path = "../scp-testing" }
+# `testing` compiles `scp_sqlite_pools::fence_for_testing`, which the
+# post-fence tests use to reach a store whose fence has fenced (spec §17.6,
+# Connections at Process Exit). Dev-only, so no shipped build contains it.
+scp-sqlite-pools = { path = "../scp-sqlite-pools", features = ["testing"] }
 # Decodes spec 25 Vector 41's preimage in the next-set custody tests.
 hex = { workspace = true }
 tempfile = "3"

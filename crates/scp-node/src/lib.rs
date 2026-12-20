@@ -65,6 +65,12 @@ pub use self_host::{
     deploy_site, embedded_assets, host_site, host_site_until, routing_id_hex,
 };
 
+// An executable that depends only on scp-node writes its `main` through
+// `run_executable` and passes the `ConnectionFence` it receives to
+// `HostSiteConfig` (spec §17.6, Connections at Process Exit; ADR-048 §5
+// amendment 2026-12-19).
+pub use scp_sqlite_pools::{ConnectionFence, run_executable};
+
 // `IdentitySource` / `ExplicitIdentity` now live in `config` (ADR-052 Phase
 // B-P1 name reconciliation). They are consumed by `Node::start`'s identity
 // lowering in `config`; the `pub use` brings them into crate-root scope for

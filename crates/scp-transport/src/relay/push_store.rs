@@ -1823,12 +1823,10 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("push.db");
-        let store = scp_sqlite_pools::run_fenced(|fence| async move {
-            let store = PushRegistrationStore::open_sqlite(&fence, &path, AtRest::Unkeyed).await?;
-            store.upsert(record_with(b"t1")).await?;
-            Ok::<_, PushStoreError>(store)
-        })
-        .await??;
+        let fence = scp_sqlite_pools::ConnectionFence::new()?;
+        let store = PushRegistrationStore::open_sqlite(&fence, &path, AtRest::Unkeyed).await?;
+        store.upsert(record_with(b"t1")).await?;
+        scp_sqlite_pools::fence_for_testing(&fence)?;
         assert!(matches!(
             store.upsert(record_with(b"t2")).await,
             Err(PushStoreError::Closed)

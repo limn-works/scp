@@ -236,12 +236,10 @@ mod tests {
     #[tokio::test]
     async fn operations_after_the_exit_fence_report_closed()
     -> Result<(), Box<dyn std::error::Error>> {
-        let store = scp_sqlite_pools::run_fenced(|fence| async move {
-            let store = SqliteBlobStore::in_memory(&fence)?;
-            store.count().await?;
-            Ok::<_, StorageError>(store)
-        })
-        .await??;
+        let fence = scp_sqlite_pools::ConnectionFence::new()?;
+        let store = SqliteBlobStore::in_memory(&fence)?;
+        store.count().await?;
+        scp_sqlite_pools::fence_for_testing(&fence)?;
         assert!(matches!(store.count().await, Err(StorageError::Closed)));
         assert!(matches!(
             store.get(&[1; 32]).await,

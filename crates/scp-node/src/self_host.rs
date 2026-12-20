@@ -1148,6 +1148,13 @@ pub struct HostSiteConfig {
     /// terminates externally), while [`Reach::NatTraversal`] probes NAT and
     /// publishes a routable address.
     pub reach: Reach,
+    /// The connection fence every `SQLCipher` store of the site opens under:
+    /// the fence [`run_executable`](crate::run_executable) passes to an
+    /// executable's body. [`host_site`] closes the stores it opened when the
+    /// site stops and never fences the fence, because a fence enters its
+    /// fenced state only when the process is ending (spec §17.6, Connections
+    /// at Process Exit).
+    pub fence: ConnectionFence,
 
     // --- Enums (M1) ---
     /// How TLS is provisioned for the public listener — the SAME enum as
@@ -1211,12 +1218,23 @@ pub struct HostSiteConfig {
     /// so a caller (e.g. the binary) can print an operator banner. The library
     /// itself prints nothing.
     pub on_ready: Option<Box<dyn FnOnce(HostSiteReady) + Send>>,
+    /// Unit-test seam: runs once after the deployer is built, with the
+    /// deployer's Supervisor and the MLS store, so a test can hold a store
+    /// clone in a task the drain does not stop. Compiled only for this
+    /// crate's unit tests.
+    #[cfg(test)]
+    pub(crate) after_deployer_built: Option<AfterDeployerBuilt>,
 }
 
+/// The type of [`HostSiteConfig::after_deployer_built`].
+#[cfg(test)]
+pub(crate) type AfterDeployerBuilt =
+    Box<dyn FnOnce(&Arc<scp_core::context::supervisor::Supervisor>, &Arc<SqliteStorage>) + Send>;
+
 impl HostSiteConfig {
-    /// Constructs a [`HostSiteConfig`] from the irreducible required field
-    /// (`reach`), filling every other field with its **fail-safe** default
-    /// (ADR-052 M4).
+    /// Constructs a [`HostSiteConfig`] from the irreducible required fields
+    /// (`reach` and `fence`), filling every other field with its **fail-safe**
+    /// default (ADR-052 M4).
     ///
     /// Fail-safe defaults: `tls = TlsMode::SelfSigned`, `dht = DhtMode::Disabled`
     /// (no publish), `site_dir = None` (embedded site), `port =
@@ -1224,20 +1242,21 @@ impl HostSiteConfig {
     /// `dht_gateways = []`, `projection_rate_limit = DEFAULT_PROJECTION_RATE_LIMIT`,
     /// `refresh_interval = 1800s`, `on_ready = None`.
     ///
-    /// This enables the spread idiom. Because `reach` is moved into the returned
-    /// struct, the caller passes a `reach` value to `defaults(...)` separate
-    /// from any field it overrides:
+    /// This enables the spread idiom. Because `reach` and `fence` are moved
+    /// into the returned struct, the caller passes them to `defaults(...)`
+    /// separate from any field it overrides:
     ///
     /// ```ignore
     /// HostSiteConfig {
     ///     tls: TlsMode::Plaintext,
-    ///     ..HostSiteConfig::defaults(Reach::Local)
+    ///     ..HostSiteConfig::defaults(Reach::Local, fence)
     /// }
     /// ```
     #[must_use]
-    pub fn defaults(reach: Reach) -> Self {
+    pub fn defaults(reach: Reach, fence: ConnectionFence) -> Self {
         Self {
             reach,
+            fence,
             tls: TlsMode::SelfSigned,
             dht: DhtMode::Disabled,
             site_dir: None,
@@ -1247,6 +1266,8 @@ impl HostSiteConfig {
             projection_rate_limit: crate::DEFAULT_PROJECTION_RATE_LIMIT,
             refresh_interval: Duration::from_secs(SELF_HOST_DEPLOY_REFRESH_SECS),
             on_ready: None,
+            #[cfg(test)]
+            after_deployer_built: None,
         }
     }
 }
@@ -1255,6 +1276,7 @@ impl std::fmt::Debug for HostSiteConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostSiteConfig")
             .field("reach", &self.reach)
+            .field("fence", &self.fence)
             .field("tls", &tls_mode_label(&self.tls))
             .field("dht", &self.dht)
             .field("site_dir", &self.site_dir)
@@ -1264,7 +1286,7 @@ impl std::fmt::Debug for HostSiteConfig {
             .field("projection_rate_limit", &self.projection_rate_limit)
             .field("refresh_interval", &self.refresh_interval)
             .field("on_ready", &self.on_ready.as_ref().map(|_| "<callback>"))
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1372,11 +1394,6 @@ pub enum HostSiteError {
     /// supplies the shutdown future.
     #[error("shutdown signal error: {0}")]
     ShutdownSignal(scp_transport::shutdown::ShutdownSignalError),
-    /// The connection fence that the hosted site's `SQLCipher` stores open
-    /// under could not be constructed, so no store was opened (spec §17.6,
-    /// Connections at Process Exit).
-    #[error("connection fence error: {0}")]
-    ConnectionFence(scp_sqlite_pools::PoolsError),
 }
 
 /// Validates a [`HostSiteConfig`]'s `reach` / `tls` / `dht` triple and lowers
@@ -1532,34 +1549,32 @@ pub async fn host_site(config: HostSiteConfig) -> Result<(), HostSiteError> {
 ///
 /// # Errors
 ///
-/// See [`host_site`]. Also returns [`HostSiteError::ConnectionFence`] when
-/// the site's connection fence cannot be constructed.
+/// See [`host_site`].
+///
+/// # Stores and the connection fence
 ///
 /// Every `SQLCipher` store of the hosted site (the node, custody, and MLS
-/// stores and the blob database) opens under a [`ConnectionFence`] this
-/// function builds for its own use and fences before it returns, so no
-/// connection of the site outlives the call (spec §17.6, Connections at
-/// Process Exit).
+/// stores and the blob database) opens under [`HostSiteConfig::fence`], and
+/// this function never fences that fence: a fence enters its fenced state
+/// only when the process is ending, in its exit handler or at the end of
+/// [`run_executable`](crate::run_executable) (spec §17.6, Connections at
+/// Process Exit). After the shutdown drains, the function closes the MLS
+/// store, and the node, custody and blob stores close when their last
+/// reference drops as the function returns. When the drain times out or
+/// fails ([`HostSiteError::Drain`]), the function leaves the MLS store open,
+/// because a task the drain did not stop may still write through it. A task
+/// that still holds a clone of that store after the function returns keeps
+/// working on a connection the fence still tracks; the process continues, and
+/// the drop of the last clone closes the connection and releases the store's
+/// advisory lock. A store the function closed reports its closed-store error
+/// to a clone instead.
 pub async fn host_site_until<F>(config: HostSiteConfig, shutdown: F) -> Result<(), HostSiteError>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    scp_sqlite_pools::run_fenced(|fence| host_site_fenced(fence, config, shutdown))
-        .await
-        .map_err(HostSiteError::ConnectionFence)?
-}
-
-/// [`host_site_until`]'s body, with every store opened under `pool`.
-async fn host_site_fenced<F>(
-    pool: ConnectionFence,
-    config: HostSiteConfig,
-    shutdown: F,
-) -> Result<(), HostSiteError>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     let HostSiteConfig {
         reach,
+        fence,
         tls,
         dht: dht_mode,
         site_dir,
@@ -1569,6 +1584,8 @@ where
         projection_rate_limit,
         refresh_interval,
         on_ready,
+        #[cfg(test)]
+        after_deployer_built,
     } = config;
 
     // -- Validate (TLS×Reach) and lower the construction-pattern enums onto
@@ -1608,8 +1625,8 @@ where
     //    advisory lock on `{dir}/scp.db.lock`; it is shared via `Arc::clone`
     //    between the BEP44 sequence store and the node builder so there is
     //    exactly one lock holder. --
-    let node_storage_arc = Arc::new(open_sqlite(&pool, &storage_dir, &storage_key).await?);
-    let custody_storage = open_sqlite(&pool, &storage_dir.join("custody"), &storage_key).await?;
+    let node_storage_arc = Arc::new(open_sqlite(&fence, &storage_dir, &storage_key).await?);
+    let custody_storage = open_sqlite(&fence, &storage_dir.join("custody"), &storage_key).await?;
     let custody = Arc::new(
         SqliteKeyCustody::new(custody_storage)
             .await
@@ -1638,11 +1655,13 @@ where
         refresh_interval,
         storage_dir,
         storage_key,
-        pool,
+        fence,
         node_storage: node_storage_arc,
         custody,
         site_dir,
         on_ready,
+        #[cfg(test)]
+        after_deployer_built,
     };
 
     dispatch_hosted_site_by_dht_mode(
@@ -1796,13 +1815,16 @@ struct ServeHostedSite {
     refresh_interval: Duration,
     storage_dir: PathBuf,
     storage_key: Zeroizing<[u8; 32]>,
-    /// The fence the blob and MLS stores open under, which [`host_site_until`]
-    /// built through `scp_sqlite_pools::run_fenced`.
-    pool: ConnectionFence,
+    /// The fence the blob and MLS stores open under, from
+    /// [`HostSiteConfig::fence`].
+    fence: ConnectionFence,
     node_storage: Arc<SqliteStorage>,
     custody: Arc<SqliteKeyCustody>,
     site_dir: Option<PathBuf>,
     on_ready: Option<Box<dyn FnOnce(HostSiteReady) + Send>>,
+    /// [`HostSiteConfig::after_deployer_built`].
+    #[cfg(test)]
+    after_deployer_built: Option<AfterDeployerBuilt>,
 }
 
 /// Builds the node over the concrete `did_method`, deploys the site, opens the
@@ -1836,11 +1858,13 @@ where
         refresh_interval,
         storage_dir,
         storage_key,
-        pool,
+        fence,
         node_storage,
         custody,
         site_dir,
         on_ready,
+        #[cfg(test)]
+        after_deployer_built,
     } = common;
 
     // -- Build the no-domain node (persistent blob storage + retained NAT mapper
@@ -1848,7 +1872,7 @@ where
     //    best-effort before returning. --
     let (node, upnp_mapper, natpmp_mapper) = build_host_site_node(
         http_addr,
-        &pool,
+        &fence,
         &storage_dir,
         node_storage,
         Arc::clone(&custody),
@@ -1889,7 +1913,7 @@ where
     // -- Build the deployer ONCE (one supervisor/group/key, reused for the
     //    initial deploy and every refresh). The co-located participant carries
     //    the REAL document-derived governance resolver (ADR-053 / spec §10.17). --
-    let mls_store = match open_sqlite(&pool, &storage_dir.join("mls"), &storage_key).await {
+    let mls_store = match open_sqlite(&fence, &storage_dir.join("mls"), &storage_key).await {
         Ok(store) => Arc::new(store),
         Err(e) => {
             release_self_host_mappings(upnp_mapper, natpmp_mapper, port).await;
@@ -1913,6 +1937,10 @@ where
         }
     };
     let (deployer, mls_store) = deployer;
+    #[cfg(test)]
+    if let Some(hook) = after_deployer_built {
+        hook(&deployer.supervisor, &mls_store);
+    }
 
     // -- Initial deploy BEFORE the bound public listener serves. --
     if let Err(e) = deployer
@@ -2830,7 +2858,7 @@ fn derive_host_site_nat_slot(
 #[allow(clippy::too_many_arguments)]
 async fn build_host_site_node<D: scp_identity::DidMethod + 'static>(
     http_addr: SocketAddr,
-    pool: &ConnectionFence,
+    fence: &ConnectionFence,
     storage_dir: &Path,
     node_storage: Arc<SqliteStorage>,
     custody: Arc<SqliteKeyCustody>,
@@ -2847,7 +2875,7 @@ async fn build_host_site_node<D: scp_identity::DidMethod + 'static>(
     HostSiteError,
 > {
     let blob_db = storage_dir.join("blobs");
-    let blob_storage = scp_transport::native::storage::BlobStorageBackend::sqlite(pool, &blob_db)
+    let blob_storage = scp_transport::native::storage::BlobStorageBackend::sqlite(fence, &blob_db)
         .await
         .map_err(|e| {
             HostSiteError::BlobStorage(format!(
@@ -3608,6 +3636,116 @@ mod tests {
         );
     }
 
+    /// A drain that times out while a Supervisor task still holds a clone of
+    /// the MLS store leaves that store open and its fence unfenced: after
+    /// `host_site_until` returns `HostSiteError::Drain`, the process
+    /// continues, the clone still reads and writes, the fence still opens
+    /// stores, and the drop of the last clone runs `sqlite3_close`, which
+    /// checkpoints and deletes the store's write-ahead log (spec §17.6,
+    /// Connections at Process Exit). A fence that fenced when the function
+    /// returned would make the clone report `StorageClosed` and leak the
+    /// connection, which leaves the log in place.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_error_leaves_a_held_store_clone_working_until_its_drop_closes_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let storage_dir = tmp.path().join("storage");
+        let site_dir = tmp.path().join("site");
+        std::fs::create_dir_all(&storage_dir).expect("create storage dir");
+        std::fs::create_dir_all(&site_dir).expect("create site dir");
+        std::fs::write(site_dir.join("index.html"), "<html></html>").expect("write index");
+        let fence = scp_sqlite_pools::ConnectionFence::new().expect("the fence constructs");
+
+        let (clone_tx, clone_rx) = tokio::sync::oneshot::channel::<Arc<SqliteStorage>>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let config = HostSiteConfig {
+            tls: TlsMode::Plaintext,
+            site_dir: Some(site_dir),
+            port: 0,
+            storage_path: Some(storage_dir.clone()),
+            on_ready: Some(Box::new(move |_| {
+                let _ = ready_tx.send(());
+            })),
+            after_deployer_built: Some(Box::new(move |supervisor, store| {
+                let held = Arc::clone(store);
+                clone_tx
+                    .send(Arc::clone(store))
+                    .unwrap_or_else(|_| panic!("the test holds the receiver"));
+                // A tracked task the drain waits for, holding a store clone
+                // until the test releases it.
+                supervisor
+                    .spawn_tracked_for_test("held-mls-store", async move {
+                        let _ = release_rx.await;
+                        drop(held);
+                    })
+                    .expect("spawn the tracked task");
+            })),
+            ..HostSiteConfig::defaults(Reach::Local, fence.clone())
+        };
+        let site = tokio::spawn(host_site_until(config, async move {
+            let _ = shutdown_rx.await;
+        }));
+        tokio::time::timeout(std::time::Duration::from_mins(1), ready_rx)
+            .await
+            .expect("the site becomes ready within a minute")
+            .expect("on_ready fires");
+        let clone = clone_rx.await.expect("the seam sends the store clone");
+        shutdown_tx.send(()).expect("send shutdown");
+        let outcome = tokio::time::timeout(std::time::Duration::from_mins(1), site)
+            .await
+            .expect("host_site_until returns within a minute")
+            .expect("host_site_until does not panic");
+        assert!(
+            matches!(
+                outcome,
+                Err(HostSiteError::Drain(SelfHostError::DrainTimedOut { .. }))
+            ),
+            "a held tracked task must time the drain out: {outcome:?}"
+        );
+
+        // The process continues, and the clone still works.
+        clone
+            .store("after-the-drain", b"v")
+            .await
+            .expect("the clone still writes after host_site_until returned");
+        assert_eq!(
+            clone
+                .retrieve("after-the-drain")
+                .await
+                .expect("the clone still reads"),
+            Some(b"v".to_vec())
+        );
+        // The fence still opens stores, so nothing fenced it.
+        let other = tmp.path().join("other");
+        SqliteStorage::new(&fence, &other, &[9u8; 32])
+            .expect("the fence still opens a store after host_site_until returned");
+        // The store keeps its connection and advisory lock while a clone lives.
+        let wal = storage_dir.join("mls").join("scp.db-wal");
+        assert!(wal.exists(), "the open store keeps its write-ahead log");
+
+        // Dropping the last clone closes the connection: SQLite checkpoints
+        // and deletes the log only in `sqlite3_close`, never when a connection
+        // is leaked.
+        drop(clone);
+        release_tx.send(()).expect("release the tracked task");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while wal.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the last clone's drop must close the connection and delete {}",
+                wal.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let key = resolve_storage_key(&storage_dir)
+            .await
+            .expect("the storage key");
+        SqliteStorage::new(&fence, &storage_dir.join("mls"), key.as_ref())
+            .expect("the closed store released its lock, so it reopens");
+    }
+
     /// On a build without `testing`, `host_site_until` over an empty storage
     /// directory returns `HostSiteError::NodeBuild(NodeError::IdentityCreation(
     /// IdentityError::NoIndependentSubstrate))` (SCP-IDENT-1100), the typed
@@ -3631,7 +3769,10 @@ mod tests {
             site_dir: Some(site_dir),
             port: 0,
             storage_path: Some(storage_dir),
-            ..HostSiteConfig::defaults(Reach::Local)
+            ..HostSiteConfig::defaults(
+                Reach::Local,
+                scp_sqlite_pools::ConnectionFence::new().expect("the fence constructs"),
+            )
         };
         // A shutdown that never fires: a regression that builds the node would
         // serve until the timeout below and fail instead of hanging.
@@ -3663,11 +3804,14 @@ mod tests {
     // and it is the explicit opt-in; `Memory` is test-harness-only).
     // -----------------------------------------------------------------------
 
-    /// `HostSiteConfig::defaults(reach)` fills every non-required field with the
-    /// fail-safe value: self-signed TLS, no-publish DHT, embedded site.
+    /// `HostSiteConfig::defaults(reach, fence)` fills every non-required field
+    /// with the fail-safe value: self-signed TLS, no-publish DHT, embedded site.
     #[test]
     fn defaults_are_fail_safe() {
-        let config = HostSiteConfig::defaults(Reach::Local);
+        let config = HostSiteConfig::defaults(
+            Reach::Local,
+            scp_sqlite_pools::ConnectionFence::new().expect("the fence constructs"),
+        );
         assert!(
             matches!(config.tls, TlsMode::SelfSigned),
             "defaults must serve self-signed HTTPS, not plaintext"

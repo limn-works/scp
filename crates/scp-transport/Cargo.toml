@@ -208,6 +208,10 @@ scp-core = { path = "../scp-core", features = ["testing"] }
 ed25519-dalek = { workspace = true }
 scp-platform = { path = "../scp-platform", features = ["testing"] }
 scp-testing = { path = "../scp-testing" }
+# `testing` compiles `scp_sqlite_pools::fence_for_testing`, which the
+# post-fence tests use to reach a store whose fence has fenced (spec §17.6,
+# Connections at Process Exit). Dev-only, so no shipped build contains it.
+scp-sqlite-pools = { path = "../scp-sqlite-pools", features = ["testing"] }
 # The BEP44 signable payload / verify helpers (scp-dht) are now a NORMAL
 # dependency (validating-relay path, SCP-RELAYRES-003).
 # The push gate tests (PUSH-007) wire `TestPushVerifier`, which checks a real
