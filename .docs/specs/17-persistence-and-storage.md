@@ -81,7 +81,6 @@ All keys follow `{namespace}/{entity_id}/{sub_key}` with `/` as the hierarchy se
 
 ```
 _meta/schema_version
-scp/identity
 
 identity/{did}/key_event_log
 identity/{did}/service_record
@@ -150,7 +149,7 @@ tls/private_key
 mls/{context_id}/...
 ```
 
-**Identity bootstrap key.** The `scp/identity` key stores a `StoredValue<PersistedIdentity>` for the node's own identity. This is a top-level singleton key (no entity ID) because it is read during identity bootstrap before any DID is known. Written via the `Storage` trait directly, not through `ProtocolRepository` domain methods (see §17.4 for the exception rationale).
+No key holds a node identity: a node has none (`18-addressability-and-deployment.md` §18.6), and a node binary that finds an `scp/identity` value from an earlier build ignores it.
 
 **Push relay ledger.** Each `push_relay/{sha256_hex(relay_url)}/{sha256_hex(token)}` key holds a `StoredValue<PushRelayRecord>` (canonical relay URL, push platform, device token): a relay that may hold a push registration of that token (§10.7.1). The push registrar writes the record before its first publish to the relay and deletes it only when the relay accepts a `PushDeregistration` of the token or answers `4061` or `4063`, so a registration whose OK was lost, or a restart, still leaves a record, and the registrar deregisters every recorded relay that hosts no context of this device. Both key components are SHA-256 hex, so neither the URL nor the token appears in a key. A record that does not decode fails the whole ledger load, because skipping it would leave its relay never deregistered. The token is a secret, so the serialized buffer is zeroized after the write.
 
@@ -413,10 +412,6 @@ impl<S: Storage> ProtocolRepository<S> {
 ```
 
 Most `ProtocolRepository` methods translate to one or two `Storage` trait calls using the key convention from section 17.3. Some make more: an event log replace makes one put per unit plus the `head` put, and a load lists and reads every unit. There is no query optimizer, no batch API, and no transaction boundary; no method relies on `delete_prefix` being atomic. If performance profiling reveals hot paths, batch writes can be added to `Storage` as an optional method with a default implementation that loops (Phase 6).
-
-**Exception to `ProtocolRepository` as the single interface.** One subsystem accesses `Storage` directly rather than through `ProtocolRepository` domain methods:
-
-1. **Identity bootstrap persistence.** `ApplicationNode` reads/writes the `scp/identity` key via `Storage` directly because identity bootstrap is a pre-DID operation — the identity must be loaded before any DID is known, before contexts exist, and before `ProtocolRepository` domain methods can be used (since they are keyed by DID or context_id). This is infrastructure-level metadata, not protocol state. The value is still wrapped in a `StoredValue` version envelope and serialized with MessagePack, consistent with §17.5.
 
 ### Module Structure
 
