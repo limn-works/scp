@@ -2236,7 +2236,7 @@ async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
 
     // Bob's approval reaches the threshold of 2, and the execution refuses
     // the extension: ExtendTtl needs every member's approval, and Carol, a
-    // member, has not given hers.
+    // member, has not given hers (spec 05 §5.10.1).
     let sk_bob = signing_key_for_did(&bob());
     let refused = manager
         .vote_on_proposal(
@@ -2248,7 +2248,7 @@ async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
         )
         .await;
     assert!(
-        matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("unanimous")),
+        matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("1 of 3 members")),
         "{refused:?}"
     );
 }

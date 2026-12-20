@@ -166,17 +166,6 @@ pub struct TtlExtendedPayload {
 }
 
 /// Payload for
-/// [`EventType::TtlExtensionRejected`](crate::EventType::TtlExtensionRejected)
-/// (§5.10 TTL extension denied).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TtlExtensionRejectedPayload {
-    /// The proposal whose extension was rejected.
-    pub proposal_id: [u8; 32],
-    /// The members who rejected the extension.
-    pub rejecting_members: Vec<String>,
-}
-
-/// Payload for
 /// [`EventType::RecoveryEpochAdvanced`](crate::EventType::RecoveryEpochAdvanced)
 /// (§9.12 step 2 MLS group-epoch advance during trust recovery).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -640,18 +629,6 @@ mod tests {
         let encoded = encode_payload(&p).unwrap();
         assert_positional_array(&encoded.data, 4);
         let decoded: TtlExtendedPayload = decode_payload(&encoded).unwrap();
-        assert_eq!(p, decoded);
-    }
-
-    #[test]
-    fn ttl_extension_rejected_round_trip() {
-        let p = TtlExtensionRejectedPayload {
-            proposal_id: [5u8; 32],
-            rejecting_members: vec!["did:key:c".to_owned()],
-        };
-        let encoded = encode_payload(&p).unwrap();
-        assert_positional_array(&encoded.data, 2);
-        let decoded: TtlExtensionRejectedPayload = decode_payload(&encoded).unwrap();
         assert_eq!(p, decoded);
     }
 

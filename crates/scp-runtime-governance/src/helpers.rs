@@ -2089,15 +2089,23 @@ pub async fn execute_close_context(
 // execute_extend_ttl (per-action leaf helper)
 // ---------------------------------------------------------------------------
 
-/// Extends the context's TTL. Requires unanimous consent from ALL
-/// current members regardless of governance model — protocol-level
-/// override per ADR-031 §4d and spec §5.10.
+/// Extends the context's TTL by `additional_secs` once every current member
+/// has approved, in every governance model (spec 05 §5.10.1 step 2, ADR-066
+/// decision 15).
+///
+/// The helper computes the missing approvers before any effect. When one is
+/// missing, the extension never executes and nothing records it (§5.10.1 step
+/// 6): the helper appends no leaf, credits nothing to
+/// `checkpoint_events_since`, takes no Class-C view, and leaves the deadline
+/// unchanged, so the cell's `mutation_epoch` does not move and
+/// `execute_governance_action` drops the replay marker. The same proposal then
+/// executes once it carries every member's approval.
 ///
 /// # Errors
 ///
-/// [`ContextError::PermissionDenied`] when the approvals are not unanimous, and
-/// the persistence or event-log error of a failed step.
-#[allow(clippy::too_many_arguments)]
+/// [`ContextError::PermissionDenied`], naming the count of missing approvals,
+/// when an approval from a current member is missing, and the error of
+/// [`require_active`] when the context is not active.
 pub async fn execute_extend_ttl(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
@@ -2115,66 +2123,35 @@ pub async fn execute_extend_ttl(
 
     require_active(&cell.handle)?;
 
-    let member_dids: std::collections::HashSet<&str> =
-        cell.membership.member_dids().map(|d| &**d).collect();
+    // Read through the cell's `Deref` only: a Class-C or Class-S hand-out
+    // before the refusal below would advance `mutation_epoch` and make
+    // `execute_governance_action` keep the replay marker of a proposal that
+    // changed nothing.
     let approval_dids: std::collections::HashSet<&str> =
         approvals.iter().map(|v| &*v.voter_did).collect();
-    // Both sets iterate in a per-process `RandomState` order, and both lists
-    // this helper derives from them (`rejecting_members` below, `consenting`
-    // further down) are fields of a canonical leaf preimage. §9.9.3 of the
-    // security-model spec, the equivocation-detection protocol, requires
-    // every field of a canonical leaf to be convergent, so both lists sort
-    // before they reach a payload: two honest members that append the same
-    // leaf from the same tally must append the same bytes, or their Merkle
-    // roots diverge at equal count and the equal-count/equal-root test
-    // reports equivocation between them.
-    let mut missing: Vec<&str> = member_dids.difference(&approval_dids).copied().collect();
-    missing.sort_unstable();
-    if !missing.is_empty() {
-        let rejecting_members: Vec<&str> = missing.clone();
-        let rejected_payload = scp_event_log::payload::encode_payload(
-            &scp_event_log::payload::TtlExtensionRejectedPayload {
-                proposal_id,
-                rejecting_members: rejecting_members.iter().map(|m| (*m).to_owned()).collect(),
-            },
-        )
-        .map_err(|e| ContextError::EventLogFailed(e.to_string()))?;
-        deps.event_log
-            .append_context_event_with_payload(
-                scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-                &context_id_bytes,
-                scp_event_log::EventType::TtlExtensionRejected,
-                actor_did,
-                rejected_payload,
-                timestamp_secs,
-            )
-            .await?;
-        let missing_len = missing.len();
-        let member_count = member_dids.len();
-        // Drop the `member_dids` / `missing` borrows of `cell` (held via
-        // `member_dids()`) before taking the Class-C view.
-        drop(missing);
-        drop(member_dids);
-        // The rejection leaf landed and is credited here, which advances the
-        // cell's `mutation_epoch`, so `execute_governance_action` keeps this
-        // proposal's replay marker: a rejected attempt consumes the proposal
-        // (§5.10.1 step 6 of the contexts spec: the extension fails and the
-        // original TTL remains), and the members submit a new ExtendTtl
-        // proposal once consent is unanimous. Re-executing the same id would
-        // append a second `TtlExtensionRejected` leaf per attempt. The `Err`
-        // also keeps `execute_governance_action` from running finalize, so no
-        // `GovernanceActionExecuted` leaf records an extension that did not
-        // happen.
-        *cell.class_c_view().checkpoint_events_since_mut() += 1;
+    let member_count = cell.membership.count();
+    let missing = cell
+        .membership
+        .member_dids()
+        .filter(|did| !approval_dids.contains(&***did))
+        .count();
+    if missing > 0 {
         return Err(ContextError::PermissionDenied(format!(
-            "TTL extension requires unanimous consent — {missing_len} of {member_count} members have not approved",
+            "TTL extension needs an approval from every current member: \
+             {missing} of {member_count} members have not approved",
         )));
     }
 
+    // The approval set iterates in a per-process `RandomState` order, and
+    // `consenting_members` is a field of a canonical leaf preimage. §9.9.3 of
+    // the security-model spec, the equivocation-detection protocol, requires
+    // every field of a canonical leaf to be convergent, so the list sorts
+    // before it reaches the payload: two honest members that append the same
+    // leaf from the same approvals must append the same bytes, or their Merkle
+    // roots diverge at equal count.
     let mut consenting: Vec<String> = approval_dids.iter().map(|d| (*d).to_owned()).collect();
     consenting.sort_unstable();
     drop(approval_dids);
-    drop(member_dids);
 
     // Leaf-atomic TTL extension (ADR-049 §9, B3): the combinator derives the
     // current deadline from the single authoritative source (the log), raises
@@ -6265,18 +6242,12 @@ pub async fn execute_governance_action(
     //     does NOT run on this path: `finalize_governance_action` appends the
     //     `GovernanceActionExecuted` leaf and emits the executed event, and
     //     each of those asserts a completed action, while the helper reported
-    //     failure. An advanced
-    //     epoch does not prove the action's effect landed — `execute_extend_ttl`
-    //     credits its `TtlExtensionRejected` leaf and then returns
-    //     `PermissionDenied` with the TTL unchanged — so a finalize here would
-    //     write an executed record for a rejected extension. The marker stays
-    //     because dropping it would let the same proposal id run the helper
-    //     again and re-apply a non-idempotent effect (`governance_ban_subscriber`
-    //     and `rotate_all_author_keys` advance every author's epoch a second
-    //     time; a rejected TTL extension appends a second `TtlExtensionRejected`
-    //     leaf), which diverges this member's log from every member that ran
-    //     the helper once — a divergence §9.9.3 of the security-model spec reads
-    //     as equivocation.
+    //     failure. The marker stays because dropping it would let the same
+    //     proposal id run the helper again and re-apply a non-idempotent effect
+    //     (`governance_ban_subscriber` and `rotate_all_author_keys` advance
+    //     every author's epoch a second time), which diverges this member's log
+    //     from every member that ran the helper once — a divergence §9.9.3 of
+    //     the security-model spec reads as equivocation.
     // The marker's own `begin_class_s` above already advanced the epoch, so the
     // baseline is read after it.
     let epoch_before_dispatch = cell.mutation_epoch();
