@@ -247,7 +247,7 @@ cd "$REPO_ROOT"
 # `--features extension-module,vendored-openssl`, and the npm addon and the uniffi
 # client artifacts under `--features vendored-openssl`. Each artifact's resolved set is
 # the UNION of the two renderings the header describes. This single allowlist is a
-# SUPERSET covering all ten plus the bare default-members build — one list
+# SUPERSET covering all twelve plus the bare default-members build — one list
 # suffices. `cargo tree` DERIVES each artifact's resolved set (never a hand-list);
 # this allowlist is the hand-maintained set of what is PERMITTED.
 # ---------------------------------------------------------------------------
@@ -426,7 +426,7 @@ EOF
 #     --features server` — their production bridge configuration.
 #   - Binaries (scp-node / scp-relay): built with DEFAULT features, so the
 #     feature-arg string is EMPTY. This matches the Dockerfile
-#     `cargo build --release -p scp-relay -p scp-node` and the `cargo publish`
+#     `cargo build --release --offline -p scp-relay` and `-p scp-node` lines and the `cargo publish`
 #     shipping config. NEITHER binary has a `server` feature (scp-node's
 #     `default` block is `["node-bin"]` and wires none; scp-relay's `[features]` table holds only the off-by-default `cloud-blobs`),
 #     so passing `--features server` here would ERROR — they are correctly gated
@@ -437,7 +437,7 @@ EOF
 # `assert_shipping_invocations_are_gated` reads the three files that carry those
 # commands and fails when they drift. The paragraph below names what those files
 # build — the Dockerfile
-# `cargo build --release -p scp-relay -p scp-node`, a
+# `cargo build --release --offline -p scp-relay` and `-p scp-node` lines, a
 # `.github/workflows/release.yml` `cargo publish` step, `maturin`'s
 # `working-directory: bindings/python` wheel build, and the
 # `.github/workflows/build-matrix.yml` bridge builds, each of which builds one
@@ -477,7 +477,7 @@ EOF
 # a different resolution from the `--no-default-features --features server` one
 # the three bridge entries above gate. A shipping step of
 # `.github/workflows/build-matrix.yml` once built and uploaded these four
-# configurations; job rust now builds the two Windows DLLs release.yml signs with
+# configurations; job rust-build now builds the two Windows DLLs release.yml signs with
 # `--features vendored-openssl`, the entries further down, and no shipping file
 # builds a default-feature bridge. The entries stay, so a default feature set that
 # reaches a nullifier still fails this gate, and `scripts/check-vendored-openssl-scope.sh`
@@ -501,12 +501,13 @@ ARTIFACTS=(
   # The client artifacts `.github/workflows/build-matrix.yml` builds with
   # `--features vendored-openssl`: the npm addon (job typescript-napi), and the
   # Android AAR's `.so` files, the XCFramework and the C ABI library (jobs
-  # kotlin-aar, swift-xcframework, cbindgen), and the two Windows DLLs job rust
-  # uploads for release.yml to sign. Half 2 of
-  # assert_shipping_invocations_are_gated accepts a shipping line that selects
-  # features only when shipping_line_artifact_entry derives one of these strings
-  # from it, so a line that changes its feature selection fails this gate until
-  # the configuration it builds is resolved here.
+  # kotlin-aar, swift-xcframework, cbindgen), and the two Windows DLLs job
+  # rust-build uploads for release.yml to sign. Half 2 of
+  # assert_shipping_invocations_are_gated accepts an undeclared shipping line that
+  # selects features only when the line belongs to the cargo-line grammar and
+  # cargo_line_artifact_entry derives one of these strings from it exactly, so a
+  # line that changes its feature selection fails this gate until the
+  # configuration it builds is resolved here.
   "scp-ffi-napi|--features vendored-openssl"
   "scp-ffi-uniffi|--features vendored-openssl"
 )
@@ -1691,6 +1692,7 @@ assert_print_modes_emit_what_this_gate_holds() {
   same_string "$(cat "$print_err")" "--print-wheel-entries: MATURIN_PROJECT_FILES is empty"; rc=$?
   expect "(print-modes) that copy states MATURIN_PROJECT_FILES is empty" "PASS" "$rc"
 
+
   sed '$d' "$self" > "$copy"
   printf '%s\n' "MATURIN_PROJECT_FILES=(\"$REPO_ROOT/${MATURIN_PROJECT_FILES[0]}\")" 'main "$@"' >> "$copy"
   printed="$(bash "$copy" --print-wheel-entries 2>/dev/null)"; rc=$?
@@ -1882,47 +1884,268 @@ packages_built_by_shipping_lines() {
 }
 
 # ---------------------------------------------------------------------------
-# shipping_line_artifact_entry <line>
-#   Pure. Print the ARTIFACTS string (`<package>|<args>`) naming the one
-#   configuration <line> builds, and return 0; return 1, printing nothing, when
-#   the line does not name exactly one configuration this function can state.
+# THE CLOSED CARGO-LINE GRAMMAR. Half 2 of assert_shipping_invocations_are_gated
+# holds every undeclared cargo line of a shipping file to it, whether or not the
+# line selects a feature.
 #
-#   CRITERION: the line passes `-p`/`--package` exactly once, under the grammar
-#   above, and that value is an `scp-` package name after the quote and
-#   `@version` stripping packages_built_by_shipping_lines applies; it carries no
-#   `for pkg in` loop and no `--workspace`, `--all` or `--manifest-path`, each
-#   of which builds a package set the `-p` value does not state. <args> renders
-#   the line's feature selection in one fixed order — `--no-default-features`,
-#   then `--all-features`, then `--features <v>`, where <v> is every value the
-#   line passes to `--features`/`-F`, split on commas and spaces, sorted unique
-#   and joined by commas — so two spellings of one selection derive one string.
+# CRITERION: a line passes only when every one of its tokens (split on
+# whitespace, after join_continued_lines) belongs to one production below, in
+# order:
 #
-#   A line this function cannot read returns 1, and half 2 then reports it, so
-#   every reading it declines fails closed.
+#   line     := prefix "cargo" command
+#   prefix   := (nothing) | "run:" | "-" "run:" | "RUN"
+#   command  := ("--version" | "-V")
+#             | "build"         build-opt*
+#             | "run"           build-opt* "--bin" NAME build-opt* [ "--" ARG* ]
+#             | "publish"       publish-opt*
+#             | "chef" "prepare" "--recipe-path" PATH
+#             | "chef" "cook"   cook-opt*
+#             | "clippy"        lint-opt* "--" "-D" "warnings"
+#             | "fmt"           "--all" "--" "--check"
+#   build-opt   := FLAG in CARGO_GRAMMAR_BUILD_FLAGS
+#                | ("-p" | "--package") PKG | "--package=" PKG
+#                | ("--features" | "-F") FEATURES | "--features=" FEATURES
+#                | "--target" TARGET | "--target=" TRIPLE
+#                | ("--target-dir" | "--profile") PATH | ("--target-dir=" | "--profile=") PATH
+#   publish-opt := "--allow-dirty" | ("-p" | "--package") PKG
+#   cook-opt    := "--release" | "--offline" | "--no-build" | "--recipe-path" PATH
+#                | ("-p" | "--package") PKG
+#   lint-opt    := "--workspace" | "--all-targets"
+#
+#   PKG       ^scp-[a-z0-9-]+$, unquoted
+#   FEATURES  any one token; the ARTIFACTS rule below decides it, because every
+#             entry spells its features as comma-separated unquoted names
+#   TRIPLE    ^[a-z0-9_]+(-[a-z0-9_.]+)+$, unquoted
+#   TARGET    TRIPLE | `${{ matrix.target }}` (three tokens) | `"$target"`
+#   PATH, NAME  ^[A-Za-z0-9_][A-Za-z0-9_./-]*$, unquoted
+#   ARG       ^[A-Za-z0-9_./=:-]+$, or `"$<lower-case name>"`
+#
+# and the line meets each count rule: `run` and `publish` name exactly one
+# package; `build` and `chef cook` name at most one; a `build` line naming no
+# package selects no feature, so it builds the default-members set run_gate
+# resolves; a `chef cook` line naming no package carries `--no-build`, so it
+# compiles nothing. A line that selects a feature (`--features`, `-F`,
+# `--no-default-features`, `--all-features`) passes only when
+# cargo_line_artifact_entry's string for it is an exact ARTIFACTS entry, so
+# run_gate resolves the one configuration that line builds.
+#
+# Every other token fails the line: a shell expansion standing as a token
+# (`$EXTRA`, `"${ARR[@]}"`, `$(…)`, `"$@"`, `${{ … }}` outside `--target`), a
+# quoted or backslash-escaped option, an option the productions do not name
+# (`--all-targets` on a build line, `--tests`, `--config`, `--manifest-path`,
+# `--workspace` and `--all` on a build line), a short option spelled attached
+# (`-Fx`, `-pscp-x`), and a shell operator (`&&`, `;`, `|`). A token before
+# `cargo` other than a prefix fails the line, so a `cd … &&` prefix and a `for`
+# loop fail, and a subcommand outside the productions (`test`, `rustc`, `nextest`)
+# fails it. A line that DECLARED_SHIPPING_FEATURE_FLAG_LINES or
+# DECLARED_NON_SHIPPING_PACKAGE_LINES carries verbatim keeps its declared meaning
+# and is not held to this grammar.
+#
+# THE EXPANSIONS TWO VALUE POSITIONS ADMIT, AND WHY. `--target` accepts
+# `${{ matrix.target }}` and `"$target"`, the two forms the shipping files use
+# today. A target triple selects no feature, and every resolution this gate runs
+# passes `--target all`, so any triple either form yields is one run_gate already
+# resolved. `"$target"` is one quoted word, so it cannot split into further cargo
+# arguments. `${{ matrix.target }}` is substituted as text before the shell reads
+# the line, so cargo_matrix_target_lines_outside_grammar holds every `target:`
+# key of a shipping file to TRIPLE: a matrix value that carried a second
+# argument fails there. `cargo run`'s ARG position after `--` accepts
+# `"$<name>"`, because cargo hands those words to the program it built and reads
+# none of them. No other position admits an expansion.
+#
+# WHY THE LINT ROWS ADMIT `--workspace`, `--all-targets` AND `--all`. `cargo
+# clippy` and `cargo fmt` write no library, binary or package, so their package
+# set reaches no artifact; each row admits exactly the tokens release.yml's
+# preflight job runs and no feature option.
 # ---------------------------------------------------------------------------
-shipping_line_artifact_entry() {
-  local line="$1" tok packages features args="" count
+CARGO_GRAMMAR_BUILD_FLAGS="--release --offline --locked --frozen --no-default-features --all-features"
+CARGO_GRAMMAR_PKG='^scp-[a-z0-9-]+$'
+CARGO_GRAMMAR_TRIPLE='^[a-z0-9_]+(-[a-z0-9_.]+)+$'
+CARGO_GRAMMAR_PATH='^[A-Za-z0-9_][A-Za-z0-9_./-]*$'
+CARGO_GRAMMAR_ARG='^([A-Za-z0-9_./=:-]+|"\$[a-z_]+")$'
+
+# cargo_line_verdict <line>
+#   Pure. Print `accept <package>|<feature-args>` (package empty for a line that
+#   names none) and return 0 when <line> belongs to the grammar above, apart
+#   from the ARTIFACTS rule, which shipping_lines_outside_grammar applies.
+#   Otherwise print `reject <rule>` and return 1. <feature-args> renders the
+#   line's feature selection in one fixed order — `--no-default-features`, then
+#   `--all-features`, then `--features <v>`, where <v> is every value the line
+#   passes to `--features`/`-F`, split on commas, sorted unique and joined by
+#   commas — so two spellings of one selection derive one string.
+cargo_line_verdict() {
+  local line="$1" tok val sub i=0 n pkgs="" npkg=0 feats="" ndf=0 naf=0 bin=0 nobuild=0
   local -a toks
   read -r -a toks <<<"$line"
-  for tok in "${toks[@]+"${toks[@]}"}"; do
-    case "$tok" in
-      --workspace|--all|--manifest-path|--manifest-path=*) return 1 ;;
+  n=${#toks[@]}
+  if [[ "${toks[0]:-}" == "RUN" || "${toks[0]:-}" == "run:" ]]; then i=1
+  elif [[ "${toks[0]:-}" == "-" && "${toks[1]:-}" == "run:" ]]; then i=2
+  fi
+  [[ "${toks[i]:-}" == "cargo" ]] || { echo "reject prefix"; return 1; }
+  i=$((i + 1)); sub="${toks[i]:-}"; i=$((i + 1))
+  case "$sub" in
+    --version|-V)
+      [[ "$i" -eq "$n" ]] || { echo "reject version-tail"; return 1; }
+      echo "accept |"; return 0 ;;
+    build|run|publish|clippy|fmt) ;;
+    chef)
+      sub="chef ${toks[i]:-}"; i=$((i + 1))
+      [[ "$sub" == "chef prepare" || "$sub" == "chef cook" ]] || { echo "reject subcommand"; return 1; } ;;
+    *) echo "reject subcommand"; return 1 ;;
+  esac
+  while (( i < n )); do
+    tok="${toks[i]}"
+    case "$sub|$tok" in
+      build\|--*=*|run\|--*=*)
+        val="${tok#*=}"
+        case "${tok%%=*}" in
+          --package)  [[ "$val" =~ $CARGO_GRAMMAR_PKG ]] || { echo "reject package-value"; return 1; }
+                      pkgs+="$val"$'\n'; npkg=$((npkg + 1)) ;;
+          --features) feats+="$val," ;;
+          --target)   [[ "$val" =~ $CARGO_GRAMMAR_TRIPLE ]] || { echo "reject target-value"; return 1; } ;;
+          --target-dir|--profile)
+                      [[ "$val" =~ $CARGO_GRAMMAR_PATH ]] || { echo "reject path-value"; return 1; } ;;
+          *) echo "reject token"; return 1 ;;
+        esac ;;
+      build\|-p|build\|--package|run\|-p|run\|--package|publish\|-p|publish\|--package|"chef cook|-p"|"chef cook|--package")
+        val="${toks[i + 1]:-}"; i=$((i + 1))
+        [[ "$val" =~ $CARGO_GRAMMAR_PKG ]] || { echo "reject package-value"; return 1; }
+        pkgs+="$val"$'\n'; npkg=$((npkg + 1)) ;;
+      build\|--features|build\|-F|run\|--features|run\|-F)
+        feats+="${toks[i + 1]:-},"; i=$((i + 1)) ;;
+      build\|--target|run\|--target)
+        val="${toks[i + 1]:-}"; i=$((i + 1))
+        if [[ "$val" == '${{' && "${toks[i + 1]:-}" == "matrix.target" && "${toks[i + 2]:-}" == '}}' ]]; then
+          i=$((i + 2))
+        elif [[ "$val" != '"$target"' && ! "$val" =~ $CARGO_GRAMMAR_TRIPLE ]]; then
+          echo "reject target-value"; return 1
+        fi ;;
+      build\|--target-dir|build\|--profile|run\|--target-dir|run\|--profile|"chef prepare|--recipe-path"|"chef cook|--recipe-path")
+        val="${toks[i + 1]:-}"; i=$((i + 1))
+        [[ "$val" =~ $CARGO_GRAMMAR_PATH ]] || { echo "reject path-value"; return 1; }
+        [[ "$sub" == "chef prepare" ]] && nobuild=1 ;;
+      run\|--bin)
+        val="${toks[i + 1]:-}"; i=$((i + 1))
+        [[ "$val" =~ $CARGO_GRAMMAR_PATH ]] || { echo "reject path-value"; return 1; }
+        bin=1 ;;
+      run\|--)
+        for ((i = i + 1; i < n; i++)); do
+          [[ "${toks[i]}" =~ $CARGO_GRAMMAR_ARG ]] || { echo "reject program-arg"; return 1; }
+        done ;;
+      build\|*|run\|*)
+        [[ " $CARGO_GRAMMAR_BUILD_FLAGS " == *" $tok "* ]] || { echo "reject token"; return 1; }
+        [[ "$tok" == --no-default-features ]] && ndf=1
+        [[ "$tok" == --all-features ]] && naf=1 ;;
+      publish\|--allow-dirty|"chef cook|--release"|"chef cook|--offline") ;;
+      "chef cook|--no-build") nobuild=1 ;;
+      clippy\|--workspace|clippy\|--all-targets) ;;
+      clippy\|--)
+        [[ "$((n - i))" -eq 3 && "${toks[i + 1]}" == "-D" && "${toks[i + 2]}" == "warnings" ]] || { echo "reject lint-tail"; return 1; }
+        i=$n; nobuild=1; continue ;;
+      fmt\|--all)
+        [[ "$((n - i))" -eq 3 && "${toks[i + 1]}" == "--" && "${toks[i + 2]}" == "--check" ]] || { echo "reject lint-tail"; return 1; }
+        i=$n; nobuild=1; continue ;;
+      *) echo "reject token"; return 1 ;;
     esac
+    i=$((i + 1))
   done
-  [[ "$line" =~ (^|[[:space:]])for[[:space:]]+pkg[[:space:]]+in[[:space:]] ]] && return 1
-  packages="$(cargo_option_values "$line" package p | sed -E "s/^[\"']//; s/[\"']$//; s/@.*$//")"
-  count="$(printf '%s\n' "$packages" | sed -E '/^$/d' | wc -l | tr -d ' ')"
-  [[ "$count" == 1 ]] || return 1
-  printf '%s\n' "$packages" | grep -xE 'scp-[a-z0-9-]+' >/dev/null || return 1
-  for tok in "${toks[@]}"; do
-    [[ "$tok" == --no-default-features ]] && { args="--no-default-features"; break; }
+  case "$sub" in
+    clippy|fmt|"chef prepare") [[ "$nobuild" -eq 1 ]] || { echo "reject lint-tail"; return 1; } ;;
+  esac
+  (( npkg <= 1 )) || { echo "reject packages"; return 1; }
+  case "$sub" in
+    run)         [[ "$npkg" -eq 1 && "$bin" -eq 1 ]] || { echo "reject packages"; return 1; } ;;
+    publish)     [[ "$npkg" -eq 1 ]] || { echo "reject packages"; return 1; } ;;
+    "chef cook") [[ "$npkg" -eq 1 || "$nobuild" -eq 1 ]] || { echo "reject packages"; return 1; } ;;
+  esac
+  local args=""
+  (( ndf )) && args="--no-default-features"
+  (( naf )) && args="${args:+$args }--all-features"
+  feats="$(printf '%s' "$feats" | tr ',' '\n' | sed -E '/^$/d' | sort -u | paste -sd, -)"
+  [[ -n "$feats" ]] && args="${args:+$args }--features $feats"
+  if [[ "$npkg" -eq 0 && -n "$args" ]]; then echo "reject packages"; return 1; fi
+  printf 'accept %s|%s\n' "$(printf '%s' "$pkgs" | sed -E '/^$/d')" "$args"
+}
+
+# cargo_line_artifact_entry <line>
+#   Pure. Print the `<package>|<feature-args>` string cargo_line_verdict
+#   accepts <line> with, and return 0; return 1, printing nothing, when the
+#   grammar rejects <line>.
+cargo_line_artifact_entry() {
+  local verdict
+  verdict="$(cargo_line_verdict "$1")" || return 1
+  printf '%s\n' "${verdict#accept }"
+}
+
+# is_cargo_line <line>
+#   Pure. Succeed when <line> is not a comment and one of its whitespace tokens,
+#   with any leading `(`, `{`, quote, backtick or `$(` and any leading directory
+#   path removed, is `cargo` or starts with `cargo+`, compared case-insensitively
+#   because a case-insensitive file system runs `Cargo` as cargo. This is the
+#   set of lines half 2 holds to the grammar whether or not they select a
+#   feature. A line that runs cargo through an expansion (`"$CARGO" build`) is not
+#   one; half 2 still reads its feature-selection flags, as main's gate does.
+is_cargo_line() {
+  local tok
+  local -a toks
+  [[ "$1" =~ ^[[:space:]]*# ]] && return 1
+  read -r -a toks <<<"$1"
+  for tok in "${toks[@]+"${toks[@]}"}"; do
+    tok="$(printf '%s' "$tok" | sed -E 's/^([({"`'"'"']|\$\()*//; s#^.*/##' | tr '[:upper:]' '[:lower:]')"
+    [[ "$tok" == cargo || "$tok" == cargo+* ]] && return 0
   done
-  for tok in "${toks[@]}"; do
-    [[ "$tok" == --all-features ]] && { args="${args:+$args }--all-features"; break; }
-  done
-  features="$(cargo_option_values "$line" features F | tr ', ' '\n\n' | sed -E '/^$/d' | sort -u | paste -sd, -)"
-  [[ -n "$features" ]] && args="${args:+$args }--features $features"
-  printf '%s|%s\n' "$packages" "$args"
+  return 1
+}
+
+# cargo_matrix_target_lines_outside_grammar <lines>
+#   Pure. Emit every line of <lines> that sets a YAML `target:` key (bare or as
+#   a `- target:` list item) to anything but one TRIPLE. `${{ matrix.target }}`
+#   is substituted into a cargo line as text, so the grammar admits it in the
+#   `--target` position only while every such value is one triple.
+cargo_matrix_target_lines_outside_grammar() {
+  local line val
+  while IFS= read -r line; do
+    [[ "$line" =~ ^[[:space:]]*(-[[:space:]]+)?target:([[:space:]]|$) ]] || continue
+    val="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*(-[[:space:]]+)?target:[[:space:]]*//; s/[[:space:]]+$//')"
+    [[ "$val" =~ $CARGO_GRAMMAR_TRIPLE ]] || printf '%s\n' "$line"
+  done <<<"$1"
+}
+
+# shipping_lines_outside_grammar <joined-lines> <artifact-specs> <declared-flag-lines> <declared-package-lines>
+#   Pure. Emit, normalized, each line half 2 rejects:
+#     - every line carrying a feature-selection flag
+#       (lines_carrying_cargo_feature_selection, main's reader) that
+#       <declared-flag-lines> does not carry, and every cargo line (is_cargo_line)
+#       that neither declaration list carries, when cargo_line_artifact_entry
+#       derives no string for it, or derives a feature-selecting string that
+#       <artifact-specs> (one `crate|args` per line, as ARTIFACTS holds them)
+#       does not carry exactly;
+#     - every `target:` line cargo_matrix_target_lines_outside_grammar emits.
+#   A line both declaration lists omit and the flag reader reads is judged even
+#   when is_cargo_line does not see it, so this set contains every line main's
+#   half 2 reports apart from a grammar line building an ARTIFACTS entry.
+shipping_lines_outside_grammar() {
+  local judged line entry
+  judged="$(
+    comm -23 <(normalize_shipping_lines "$(lines_carrying_cargo_feature_selection "$1")") \
+             <(normalize_shipping_lines "$3")
+    while IFS= read -r line; do
+      is_cargo_line "$line" && printf '%s\n' "$line"
+    done <<<"$(printf '%s\n' "$1" | grep -i cargo || true)" | normalize_shipping_lines "$(cat)" \
+      | comm -23 - <(normalize_shipping_lines "$3") \
+      | comm -23 - <(normalize_shipping_lines "$4")
+  )"
+  {
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      if entry="$(cargo_line_artifact_entry "$line")"; then
+        [[ "${entry#*|}" == "" ]] && continue
+        printf '%s\n' "$2" | grep -xF -- "$entry" >/dev/null && continue
+      fi
+      printf '%s\n' "$line"
+    done <<<"$(printf '%s\n' "$judged" | sed -E '/^$/d' | sort -u)"
+    normalize_shipping_lines "$(cargo_matrix_target_lines_outside_grammar "$1")"
+  } | sed -E '/^$/d' | sort -u
 }
 
 # ---------------------------------------------------------------------------
@@ -1952,7 +2175,7 @@ packages_built_by_shipping_files() {
 #   features; a line that does select one passes
 #   assert_shipping_invocations_are_gated half 2 only when it is declared to ship
 #   nothing or when the one configuration it builds is itself an ARTIFACTS entry
-#   (shipping_line_artifact_entry). So each package emitted here is one whose
+#   (cargo_line_artifact_entry). So each package emitted here is one whose
 #   default-feature graph no ARTIFACTS entry resolves.
 # ---------------------------------------------------------------------------
 packages_without_default_artifact_entry() {
@@ -2219,9 +2442,15 @@ assert_maturin_project_files_are_complete() {
 #        invocation unifies, so a package inside that clean tree cannot carry a
 #        feature the allowlist rejects.
 #     2. Every line of a shipping file carrying a cargo feature-selection flag
-#        appears verbatim in DECLARED_SHIPPING_FEATURE_FLAG_LINES, or names one
-#        configuration that shipping_line_artifact_entry states and ARTIFACTS
-#        carries, so run_gate resolves exactly what that line builds. The set of
+#        appears verbatim in DECLARED_SHIPPING_FEATURE_FLAG_LINES, and every
+#        cargo line (is_cargo_line) appears verbatim in one of the two
+#        declaration lists, or else belongs to the closed cargo-line grammar
+#        above cargo_line_verdict and, when it selects a feature, derives
+#        (cargo_line_artifact_entry) a configuration ARTIFACTS carries exactly,
+#        so run_gate resolves exactly what that line builds. Every YAML
+#        `target:` value in a shipping file is one target triple, because the
+#        grammar admits `--target ${{ matrix.target }}`
+#        (shipping_lines_outside_grammar holds both). The set of
 #        options that changes cargo's feature resolution is closed —
 #        `--features`, `-F`, `--all-features`, `--no-default-features` — and
 #        lines_carrying_cargo_feature_selection reads each one in every spelling
@@ -2293,15 +2522,19 @@ $(printf '%s\n' "$dm_tree" | sed -E -n 's/^(scp-[a-z0-9-]+) v[0-9].*/\1/p')"
 
   # Half 2 — feature-selection flags in a shipping file.
   flag_lines="$(normalize_shipping_lines "$(lines_carrying_cargo_feature_selection "$shipping_lines")")"
-  undeclared="$(comm -23 <(printf '%s\n' "$flag_lines" | sed -E '/^$/d' | sort -u) \
-                         <(printf '%s\n' "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" | sed -E '/^$/d' | sort -u))"
-  undeclared="$(lines_without_artifact_entry "$undeclared" "$(printf '%s\n' "${ARTIFACTS[@]}")")"
+  undeclared="$(shipping_lines_outside_grammar "$shipping_lines" "$(printf '%s\n' "${ARTIFACTS[@]}")" \
+                  "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
   if [[ -n "$undeclared" ]]; then
-    echo "   FAIL — a shipping file carries a cargo feature-selection flag this gate never declared:"
+    echo "   FAIL — a shipping file carries a cargo line outside the closed grammar, or a feature-selection flag this gate never declared:"
     printf '%s\n' "$undeclared" | sed 's/^/       x /'
-    echo "          Either that line builds a shipped artifact — then gate its configuration in"
-    echo "          ARTIFACTS — or it builds no shipped artifact (a test run, or a non-cargo"
-    echo "          command whose single-dash parameter spells cargo's -F), and belongs in"
+    local undeclared_line
+    while IFS= read -r undeclared_line; do
+      echo "          $(cargo_line_verdict "$undeclared_line" || true): $undeclared_line"
+    done <<<"$undeclared"
+    echo "          Rewrite a cargo line into the grammar above cargo_line_verdict; a line that"
+    echo "          selects a feature must also build an ARTIFACTS configuration. A line that"
+    echo "          builds no shipped artifact (a test run, or a non-cargo command whose"
+    echo "          single-dash parameter spells cargo's -F) belongs in"
     echo "          DECLARED_SHIPPING_FEATURE_FLAG_LINES with the reason it selects no feature."
     fixture_failures=$((fixture_failures + 1))
     return
@@ -2317,22 +2550,6 @@ $(printf '%s\n' "$dm_tree" | sed -E -n 's/^(scp-[a-z0-9-]+) v[0-9].*/\1/p')"
     return
   fi
   echo "   ok   — every package a shipping file builds is gated, every feature-flag line in one is declared or builds an ARTIFACTS configuration, and each declaration still names a line a shipping file carries"
-}
-
-# lines_without_artifact_entry <lines> <artifact-specs>
-#   Pure. Emit each of <lines> from which shipping_line_artifact_entry derives no
-#   string, or derives one that <artifact-specs> (one `crate|args` per line, as
-#   ARTIFACTS holds them) does not carry exactly.
-lines_without_artifact_entry() {
-  local line entry
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    if entry="$(shipping_line_artifact_entry "$line")" \
-        && printf '%s\n' "$2" | grep -xF -- "$entry" >/dev/null; then
-      continue
-    fi
-    printf '%s\n' "$line"
-  done <<<"$1"
 }
 
 assert_allowlist_has_no_nullifier() {
@@ -2848,31 +3065,158 @@ TREE
   lines_carrying_cargo_feature_selection "$joined_probe" | grep -xF 'run: cargo build --release --features scp-node/testing' >/dev/null; rc=$?
   expect "(shipping-drift, continuation) the flag reader sees the joined feature line" "PASS" "$rc"
 
-  # (shipping-drift, entries) half 2 accepts an undeclared feature-selection
-  #     line only when shipping_line_artifact_entry states the one configuration
-  #     it builds and ARTIFACTS carries that string. Each probe below is a line a
-  #     shipping file could carry; the specs are a synthetic ARTIFACTS.
-  local entry entry_specs entry_left
-  entry_specs="$(printf '%s\n' 'scp-ffi-uniffi|--features vendored-openssl' 'scp-ffi|--no-default-features --features server')"
-  entry="$(shipping_line_artifact_entry 'cargo build --release --target "$target" -p scp-ffi-uniffi --features vendored-openssl')"; rc=$?
-  [[ "$rc" == 0 && "$entry" == 'scp-ffi-uniffi|--features vendored-openssl' ]]; rc=$?
-  expect "(shipping-drift, entries) a one-package line derives its package and feature selection" "PASS" "$rc"
-  entry="$(shipping_line_artifact_entry 'run: cargo build -Fserver,server --release -p "scp-ffi" --no-default-features')"; rc=$?
-  [[ "$rc" == 0 && "$entry" == 'scp-ffi|--no-default-features --features server' ]]; rc=$?
-  expect "(shipping-drift, entries) another spelling of one selection derives the same string" "PASS" "$rc"
-  entry_left="$(lines_without_artifact_entry "$(printf '%s\n' \
-    'run: cargo build --release --target x -p scp-ffi-uniffi --features vendored-openssl' \
-    'run: cargo build --release --target x -p scp-ffi-uniffi --features vendored-openssl,testing' \
-    'run: cargo build --release --target x -p scp-ffi-napi --features vendored-openssl' \
-    'run: cargo build --release -p scp-ffi-uniffi -p scp-ffi --features vendored-openssl' \
-    'run: cargo build --release -p "$pkg" --features vendored-openssl' \
-    'run: cargo build --release --workspace -p scp-ffi-uniffi --features vendored-openssl' \
-    'for pkg in scp-ffi-uniffi; do cargo build -p scp-ffi-uniffi --features vendored-openssl; done' \
-    'run: cargo build --release --features vendored-openssl')" "$entry_specs")"
-  printf '%s\n' "$entry_left" | grep -xF 'run: cargo build --release --target x -p scp-ffi-uniffi --features vendored-openssl' >/dev/null; rc=$?
-  expect "(shipping-drift, entries) a line building a configuration ARTIFACTS carries is NOT reported" "FAIL" "$rc"
-  printf '%s\n' "$entry_left" | sed '/^$/d' | wc -l | tr -d ' ' | grep -xF 7 >/dev/null; rc=$?
-  expect "(shipping-drift, entries) an extra feature, an ungated package, two packages, a shell variable, --workspace, a pkg loop, and no package are each REPORTED" "PASS" "$rc"
+  # (shipping-drift, grammar) half 2 holds every undeclared cargo line of a
+  #     shipping file to the closed grammar above cargo_line_verdict, and every
+  #     undeclared feature-selection line too. Each REJECT row hands
+  #     shipping_lines_outside_grammar its probe beside one line the grammar
+  #     accepts, and passes only when the reported set is exactly the probe, so a
+  #     row cannot pass on another line's failure. Each ACCEPT row passes only
+  #     when nothing is reported. The specs are a synthetic ARTIFACTS holding both
+  #     vendored client entries, the wheel entry and one server entry.
+  local g_specs g_good g_label g_probe g_out g_row g_declared_flag g_declared_pkg
+  g_specs="$(printf '%s\n' 'scp-ffi-uniffi|--features vendored-openssl' 'scp-ffi-napi|--features vendored-openssl' \
+    'scp-ffi|--features extension-module,vendored-openssl' 'scp-ffi|--no-default-features --features server')"
+  g_good='run: cargo build --release --target x86_64-unknown-linux-gnu -p scp-ffi-uniffi --features vendored-openssl'
+  g_declared_flag='run: cargo test --workspace --release --features scp-core/testing'
+  g_declared_pkg="cargo nextest run --no-tests=fail --release -p scp-testing -E 'test(conformance)'"
+  while IFS=$'\t' read -r g_label g_probe; do
+    [[ -z "$g_label" ]] && continue
+    g_out="$(shipping_lines_outside_grammar "$g_probe"$'\n'"$g_good" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+    same_string "$g_out" "$(normalize_shipping_lines "$g_probe")"; rc=$?
+    expect "(shipping-drift, grammar) REJECT $g_label: $g_probe" "PASS" "$rc"
+  done <<'ROWS'
+expansion $EXTRA_FEATURES	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl $EXTRA_FEATURES
+expansion "${FEATS[@]}"	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl "${FEATS[@]}"
+expansion $EXTRA_CARGO_ARGS	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl $EXTRA_CARGO_ARGS
+expansion ${{ matrix.cargo-flags }}	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl ${{ matrix.cargo-flags }}
+expansion ${{ matrix.extra }}	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl ${{ matrix.extra }}
+expansion "$@"	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl "$@"
+expansion $(cat extra-flags)	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl $(cat extra-flags)
+featureless line with an expansion (main passed it)	run: cargo build --release -p scp-ffi-uniffi $EXTRA
+featureless line with --tests (main passed it)	run: cargo build --release -p scp-ffi-napi --tests
+featureless line with --all-targets (main passed it)	run: cargo build --release -p scp-ffi-napi --all-targets
+quoted option "--all-features" (main passed it)	run: cargo build --release -p scp-ffi-uniffi "--all-features"
+quoted option '--no-default-features'	run: cargo build --release -p scp-ffi-uniffi '--no-default-features' --features vendored-openssl
+escaped option --all\-features	run: cargo build --release -p scp-ffi-uniffi --all\-features
+option --all-targets	run: cargo build --release --all-targets -p scp-ffi-uniffi --features vendored-openssl
+option --tests	run: cargo build --release --tests -p scp-ffi-uniffi --features vendored-openssl
+option --config with a value	run: cargo build --release --config profile.release.debug=true -p scp-ffi-uniffi --features vendored-openssl
+option --config with a quoted value	run: cargo build --release --config 'build.rustflags=["--cfg","feature=\"testing\""]' -p scp-ffi-uniffi --features vendored-openssl
+option --config=	run: cargo build --release --config=profile.release.debug=true -p scp-ffi-uniffi --features vendored-openssl
+option --manifest-path	run: cargo build --release --manifest-path fuzz/Cargo.toml -p scp-ffi-uniffi --features vendored-openssl
+option --manifest-path=	run: cargo build --release --manifest-path=fuzz/Cargo.toml -p scp-ffi-uniffi --features vendored-openssl
+option --workspace	run: cargo build --release --workspace -p scp-ffi-uniffi --features vendored-openssl
+option --all	run: cargo build --release --all -p scp-ffi-uniffi --features vendored-openssl
+--all-features beside the derived selection (F6)	run: cargo build --release -p scp-ffi-uniffi --all-features --features vendored-openssl
+--no-default-features beside the derived selection	run: cargo build --release -p scp-ffi-uniffi --no-default-features --features vendored-openssl
+an extra feature	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl,testing
+a selection that is a substring of an entry (-x, F9)	run: cargo build --release -p scp-ffi --features extension-module
+two packages whose entries both exist (F3)	run: cargo build --release -p scp-ffi-uniffi -p scp-ffi-napi --features vendored-openssl
+a feature selection naming no package	run: cargo build --release --features scp-ffi-uniffi/vendored-openssl
+a package outside the package form	run: cargo build --release -p "$pkg" --features vendored-openssl
+a featureless line whose package is a variable	run: cargo build --release -p $PKG
+a quoted package	run: cargo build --release -p "scp-ffi-uniffi" --features vendored-openssl
+an attached short package	run: cargo build --release -pscp-ffi-uniffi --features vendored-openssl
+an attached short feature	run: cargo build --release -p scp-ffi-uniffi -Fvendored-openssl
+a feature value carrying an expansion	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl,$X
+a feature= value carrying an expansion	run: cargo build --release -p scp-ffi-uniffi --features=$X
+a --target value that is another expression	run: cargo build --release --target ${{ matrix.extra }} -p scp-ffi-uniffi --features vendored-openssl
+a --target value that is a bare variable	run: cargo build --release --target $TARGET -p scp-ffi-uniffi --features vendored-openssl
+a --target-dir value that is a variable	run: cargo build --release --target-dir $DIR -p scp-ffi-uniffi --features vendored-openssl
+a cd ... && prefix	cd templates/personal-relay && cargo build --release -p scp-ffi-uniffi --features vendored-openssl
+an && suffix running another build	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl && cd crates/scp-ffi && cargo build --release --features vendored-openssl
+a ; suffix	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl ; echo done
+an environment assignment prefix	run: CARGO_BUILD_RUSTFLAGS=x cargo build --release -p scp-ffi-uniffi --features vendored-openssl
+the pkg loop	for pkg in scp-ffi-uniffi ; do cargo build -p "$pkg" --features vendored-openssl ; done
+the pkg loop reached by the prefix rule alone	for pkg in scp-ffi-uniffi ; do cargo build -p scp-ffi-uniffi --features vendored-openssl
+cargo rustc with -- (subcommand)	run: cargo rustc --release -p scp-ffi-uniffi --features vendored-openssl -- --cfg feature="testing"
+cargo rustc with a quoted cfg	run: cargo rustc --release -p scp-ffi-uniffi --features vendored-openssl -- --cfg 'feature="testing"'
+cargo rustc without --	run: cargo rustc --release -p scp-ffi-uniffi --features vendored-openssl
+cargo test	run: cargo test -p scp-ffi-uniffi --features vendored-openssl
+cargo test --no-run	run: cargo test --release --no-run -p scp-ffi-uniffi --features vendored-openssl
+cargo nextest, undeclared	cargo nextest run --release -p scp-testing -E 'test(conformance)'
+cargo run without --bin	run: cargo run --release -p scp-ffi-uniffi --features vendored-openssl -- generate
+cargo run naming no package	run: cargo run --release --bin uniffi-bindgen -- generate
+cargo run whose program arguments run another command	run: cargo run --release -p scp-ffi-uniffi --features vendored-openssl --bin uniffi-bindgen -- generate ; cargo build -p scp-ffi-uniffi
+cargo run whose program arguments carry a command substitution	run: cargo run --release -p scp-ffi-uniffi --features vendored-openssl --bin uniffi-bindgen -- generate $(cat x)
+cargo publish naming no package	run: cargo publish --allow-dirty
+cargo publish with a feature	run: cargo publish -p scp-ffi-uniffi --allow-dirty --features vendored-openssl
+cargo chef cook that compiles but names no package	RUN cargo chef cook --release --recipe-path recipe.json
+cargo chef prepare with a package	RUN cargo chef prepare --recipe-path recipe.json -p scp-node
+cargo clippy with a feature	run: cargo clippy --workspace --all-targets --features scp-core/testing -- -D warnings
+cargo clippy with another lint tail	run: cargo clippy --workspace --all-targets -- -A warnings
+cargo fmt with another tail	run: cargo fmt --all -- --emit files
+cargo --version with more after it	cargo --version && cargo build -p scp-ffi-uniffi
+a cargo+toolchain word	run: cargo+nightly build --release -p scp-ffi-uniffi --features vendored-openssl
+a cargo path	run: ~/.cargo/bin/cargo build --release -p scp-ffi-uniffi --features vendored-openssl
+a step name naming cargo	      - name: Fetch crates, then take cargo offline
+a matrix target carrying a second argument	          - target: x86_64-unknown-linux-gnu --manifest-path fuzz/Cargo.toml
+a matrix target that is an expression	          target: ${{ fromJSON(inputs.targets) }}
+a non-cargo feature flag, undeclared (main reports it)	New-Item -ItemType Directory -Force napi-out
+ROWS
+
+  while IFS=$'\t' read -r g_label g_probe; do
+    [[ -z "$g_label" ]] && continue
+    g_out="$(shipping_lines_outside_grammar "$g_probe" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+    same_string "$g_out" ""; rc=$?
+    expect "(shipping-drift, grammar) ACCEPT $g_label: $g_probe" "PASS" "$rc"
+  done <<'ROWS'
+a vendored client line	run: cargo build --release --target x86_64-pc-windows-msvc -p scp-ffi-uniffi --features vendored-openssl
+the same selection spelled -F and --features=	run: cargo build -F vendored-openssl --release -p scp-ffi-napi --features=vendored-openssl
+a --target from the matrix	run: cargo build -p scp-ffi-napi --release --target ${{ matrix.target }} --features vendored-openssl
+a --target from a quoted loop variable	cargo build --release --target "$target" -p scp-ffi-uniffi --features vendored-openssl
+the wheel entry with its features in another order	run: cargo build --release -p scp-ffi --features vendored-openssl,extension-module
+a server entry	run: cargo build --release -p scp-ffi --no-default-features --features server
+a default-members build	run: cargo build --release --target ${{ matrix.target }}
+a featureless one-package build	RUN cargo build --release --offline -p scp-node
+uniffi-bindgen through cargo run	cargo run --release --target aarch64-apple-darwin -p scp-ffi-uniffi --features vendored-openssl --bin uniffi-bindgen -- generate --library target/aarch64-apple-darwin/release/libscp_ffi_uniffi.dylib --language swift --out-dir "$out"
+a publish	run: cargo publish -p scp-alloc --allow-dirty
+a chef prepare	RUN cargo chef prepare --recipe-path recipe.json
+a chef cook that compiles nothing	RUN cargo chef cook --release --recipe-path recipe.json --no-build
+a chef cook for one package	RUN cargo chef cook --release --offline --recipe-path recipe.json -p scp-relay
+the release clippy line	run: cargo clippy --workspace --all-targets -- -D warnings
+the release fmt line	run: cargo fmt --all -- --check
+cargo --version	cargo --version
+a declared feature-flag line	run: cargo test --workspace --release --features scp-core/testing
+a declared non-shipping package line	cargo nextest run --no-tests=fail --release -p scp-testing -E 'test(conformance)'
+a comment naming cargo	# cargo build --release -p scp-ffi-uniffi $EXTRA
+a line naming CARGO_ only in a variable	echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
+a matrix target triple	          - target: aarch64-apple-ios-sim
+ROWS
+
+  # The security reproduction: an earlier step writes features into the
+  # environment, and the build line spells them as a bare variable. The echo line
+  # carries no token the flag reader or is_cargo_line reads, so the build line
+  # alone is reported.
+  g_probe="$(printf '%s\n' \
+    'echo "EXTRA=--features=scp-ffi-uniffi/testing" >> "$GITHUB_ENV"' \
+    'cargo build --release --target ${{ matrix.target }} -p scp-ffi-uniffi --features vendored-openssl $EXTRA')"
+  g_out="$(shipping_lines_outside_grammar "$g_probe" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+  same_string "$g_out" 'cargo build --release --target ${{ matrix.target }} -p scp-ffi-uniffi --features vendored-openssl $EXTRA'; rc=$?
+  expect "(shipping-drift, grammar) REJECT a build line spelling environment-supplied features as \$EXTRA, and only that line" "PASS" "$rc"
+
+  # A declaration keeps its meaning only for the exact line it names, and a
+  # feature-selection line a package declaration names is still judged, as main's
+  # half 2 judges it.
+  g_row='run: cargo test --workspace --release --features scp-core/testing'
+  g_out="$(shipping_lines_outside_grammar "$g_row" "$g_specs" "" "$g_declared_pkg")"
+  same_string "$g_out" "$g_row"; rc=$?
+  expect "(shipping-drift, grammar) REJECT the declared cargo test line once its declaration is gone" "PASS" "$rc"
+  g_row="cargo nextest run --no-tests=fail --release -p scp-testing -E 'test(conformance)'"
+  g_out="$(shipping_lines_outside_grammar "$g_row" "$g_specs" "$g_declared_flag" "")"
+  same_string "$g_out" "$g_row"; rc=$?
+  expect "(shipping-drift, grammar) REJECT the declared nextest line once its declaration is gone" "PASS" "$rc"
+  g_row='run: cargo build -p scp-testing --features testing'
+  g_out="$(shipping_lines_outside_grammar "$g_row" "$g_specs" "" "$g_row")"
+  same_string "$g_out" "$g_row"; rc=$?
+  expect "(shipping-drift, grammar) REJECT a feature-selection line that only the package declaration names" "PASS" "$rc"
+
+  # Two spellings of one selection derive one string.
+  local g_a g_b
+  g_a="$(cargo_line_artifact_entry 'run: cargo build -F server --release -p scp-ffi --no-default-features --features=server')"
+  g_b="$(cargo_line_artifact_entry 'run: cargo build --release --no-default-features -p scp-ffi --features server')"
+  same_string "$g_a|$g_b" 'scp-ffi|--no-default-features --features server|scp-ffi|--no-default-features --features server'; rc=$?
+  expect "(shipping-drift, grammar) two spellings of one selection derive one ARTIFACTS string" "PASS" "$rc"
 
   # (wheel-drift) maturin takes the wheel's cargo feature list from the
   #     `[tool.maturin]` table of a pyproject.toml, which no shipping file

@@ -67,7 +67,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       # Every cargo step below compiles scp-ffi, whose pyo3-ffi build script reads the
@@ -178,7 +178,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       # Every cargo step below compiles scp-ffi, whose pyo3-ffi build script reads the
@@ -294,7 +294,7 @@ jobs:
         with:
           tool: maturin
 
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       # MACOSX_DEPLOYMENT_TARGET sets the macOS floor the universal2 wheel's tag
@@ -367,7 +367,7 @@ jobs:
         with:
           tool: maturin
 
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         id: cargo-fetch
         uses: ./.github/actions/cargo-fetch
 
@@ -455,7 +455,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       - name: Install maturin
@@ -509,7 +509,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       - name: Install cross-compilation tools (aarch64-linux)
@@ -589,7 +589,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       # `vendored-openssl` changes nothing on an Apple target, where SQLCipher keeps
@@ -791,7 +791,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       # `vendored-openssl` compiles OpenSSL from source into each `.so`, through the NDK
@@ -879,7 +879,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       - name: Install cross-compilation tools (aarch64-linux)

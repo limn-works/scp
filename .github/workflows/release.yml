@@ -86,7 +86,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       # Every workspace cargo step below compiles scp-ffi, whose pyo3-ffi build script
