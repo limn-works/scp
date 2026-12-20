@@ -38,10 +38,10 @@ const RECORD_SIG_LEN: usize = 161;
 /// `governance_state`, `host_assignments` and `operator_set`.
 pub const OPERATOR_SET_CONDITION_INDICES: [u32; 3] = [1, 7, 8];
 
-/// `evidence_hash = SHA-256("SCP-CONTEXT-EVIDENCE-V1:" ‖ evidence)`, the hash
-/// a re-founding genesis record's `predecessor` names.
-#[must_use]
-pub fn evidence_hash(evidence: &[u8]) -> [u8; 32] {
+/// `evidence_hash = SHA-256("SCP-CONTEXT-EVIDENCE-V1:" ‖ evidence)` over
+/// evidence bytes; [`Evidence::hash`] is its one public caller, so only
+/// evidence that encodes is ever hashed.
+fn evidence_hash(evidence: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(EVIDENCE_HASH_SEPARATOR);
     hasher.update(evidence);
@@ -195,7 +195,8 @@ impl FoundingEvidence {
         [&self.g, &self.c, &self.si, &self.se, &self.bh]
     }
 
-    fn encode(&self) -> Result<Vec<u8>, EvidenceError> {
+    /// The tag-0x04 evidence bytes, `R` of the record carrier.
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, EvidenceError> {
         let mut v = be32(self.v.len())?.to_vec();
         for field in &self.v {
             v.extend_from_slice(&field.index.to_be_bytes());
@@ -310,7 +311,8 @@ impl Evidence {
         Ok(out)
     }
 
-    /// `evidence_hash` over this evidence's bytes.
+    /// `evidence_hash = SHA-256("SCP-CONTEXT-EVIDENCE-V1:" ‖ evidence)`, the
+    /// hash a re-founding genesis record's `predecessor` names.
     ///
     /// # Errors
     ///

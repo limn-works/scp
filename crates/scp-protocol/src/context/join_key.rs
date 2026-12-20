@@ -109,6 +109,17 @@ impl JoinKey {
         hasher.update(self.0.as_ref());
         hasher.finalize().into()
     }
+
+    /// `head_route = SHA-256("SCP-CONTEXT-HEADS-V1:" ‖ join_key ‖ genesis_hash)`,
+    /// the route at which members post and read sealed records.
+    #[must_use]
+    pub fn head_route(&self, genesis_hash: &[u8; 32]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(HEAD_ROUTE_SEPARATOR);
+        hasher.update(self.0.as_ref());
+        hasher.update(genesis_hash);
+        hasher.finalize().into()
+    }
 }
 
 impl fmt::Debug for JoinKey {
@@ -117,20 +128,12 @@ impl fmt::Debug for JoinKey {
     }
 }
 
-/// `head_route = SHA-256("SCP-CONTEXT-HEADS-V1:" ‖ join_key ‖ genesis_hash)`,
-/// the route at which members post and read sealed records.
-#[must_use]
-pub fn head_route(key: &JoinKey, genesis_hash: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(HEAD_ROUTE_SEPARATOR);
-    hasher.update(key.0.as_ref());
-    hasher.update(genesis_hash);
-    hasher.finalize().into()
-}
-
 /// The record a seal under a join-time key carries. Each label is the HKDF
 /// `info` of its seal, so a record sealed for one purpose never opens as
 /// another.
+///
+/// No public operation takes a label: each record kind's own seal type fixes
+/// its label, so no caller pairs a record with another kind's label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SealLabel {
     /// A head record (§5.16.7, "Heads").
@@ -148,16 +151,6 @@ pub enum SealLabel {
 }
 
 impl SealLabel {
-    /// Every label, in the order §5.16.7 lists them.
-    pub const ALL: [Self; 6] = [
-        Self::Head,
-        Self::Divergence,
-        Self::Resubmit,
-        Self::Evidence,
-        Self::Founding,
-        Self::Close,
-    ];
-
     /// The label bytes §5.16.7 fixes; none ends in a colon.
     #[must_use]
     pub const fn as_bytes(self) -> &'static [u8] {
@@ -356,109 +349,95 @@ pub fn open_join_key_grant(
     }
 }
 
-/// Seals `plaintext` under `key` with `label`, binding `genesis_hash` as the
-/// AEAD additional data, with a fresh 32-byte salt.
-///
-/// # Errors
-///
-/// [`JoinKeyError::Randomness`] when the salt cannot be drawn, and
-/// [`JoinKeyError::Encrypt`] when AES-256-GCM refuses the plaintext.
-pub fn seal(
-    key: &JoinKey,
-    label: SealLabel,
-    genesis_hash: &[u8; 32],
-    plaintext: &[u8],
-) -> Result<Vec<u8>, JoinKeyError> {
-    let mut salt = [0u8; SEAL_SALT_LEN];
-    OsRng
-        .try_fill_bytes(&mut salt)
-        .map_err(|_| JoinKeyError::Randomness)?;
-    seal_with_salt(key, label, genesis_hash, &salt, plaintext)
-}
-
-/// [`seal`] under a caller-fixed salt, so a known-answer test reproduces spec
-/// 25's sealed bytes. Compiled only under `cfg(test)`, so no production path
-/// seals twice under one salt.
-#[cfg(test)]
-pub(crate) fn seal_with_fixed_salt(
-    key: &JoinKey,
-    label: SealLabel,
-    genesis_hash: &[u8; 32],
-    salt: &[u8; SEAL_SALT_LEN],
-    plaintext: &[u8],
-) -> Result<Vec<u8>, JoinKeyError> {
-    seal_with_salt(key, label, genesis_hash, salt, plaintext)
-}
-
-/// The seal under a given salt. [`seal`] calls it with a fresh random salt.
-fn seal_with_salt(
-    key: &JoinKey,
-    label: SealLabel,
-    genesis_hash: &[u8; 32],
-    salt: &[u8; SEAL_SALT_LEN],
-    plaintext: &[u8],
-) -> Result<Vec<u8>, JoinKeyError> {
-    let cipher = seal_cipher(key, label, salt)?;
-    let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(&[0u8; 12]),
-            Payload {
-                msg: plaintext,
-                aad: genesis_hash,
-            },
-        )
-        .map_err(|_| JoinKeyError::Encrypt)?;
-    let mut sealed = Vec::with_capacity(SEAL_SALT_LEN + ciphertext.len());
-    sealed.extend_from_slice(salt);
-    sealed.extend_from_slice(&ciphertext);
-    Ok(sealed)
-}
-
-/// The seal of one record kind under a join-time key.
-///
-/// It holds the key, the record's label and its context's genesis hash. The
-/// record carrier
-/// (`context::record_carrier`) seals and opens every blob of a record under
-/// one such value.
+/// A context's join-time key with its genesis hash: every input of a seal
+/// under the key except the label, which each record kind's seal fixes.
 #[derive(Debug, Clone, Copy)]
-pub struct JoinKeySeal<'a> {
-    /// The context's join-time key.
-    pub key: &'a JoinKey,
-    /// The label of the record kind.
-    pub label: SealLabel,
-    /// The context's genesis hash, bound as the AEAD additional data.
-    pub genesis_hash: [u8; 32],
+pub(crate) struct JoinKeySeal<'a> {
+    key: &'a JoinKey,
+    genesis_hash: [u8; 32],
 }
 
-/// Opens a record [`seal`] produced under the same key, label and genesis
-/// hash.
-///
-/// # Errors
-///
-/// [`JoinKeyError::SealTooShort`] when `sealed` holds fewer than 48 bytes, and
-/// [`JoinKeyError::Open`] when the AES-256-GCM tag does not verify.
-pub fn open(
-    key: &JoinKey,
-    label: SealLabel,
-    genesis_hash: &[u8; 32],
-    sealed: &[u8],
-) -> Result<Vec<u8>, JoinKeyError> {
-    if sealed.len() < SEAL_OVERHEAD {
-        return Err(JoinKeyError::SealTooShort(sealed.len()));
+impl<'a> JoinKeySeal<'a> {
+    /// The seal of `key` for the context whose genesis hash is
+    /// `genesis_hash`, which every seal binds as the AEAD additional data.
+    pub(crate) const fn new(key: &'a JoinKey, genesis_hash: [u8; 32]) -> Self {
+        Self { key, genesis_hash }
     }
-    let (salt, ciphertext) = sealed.split_at(SEAL_SALT_LEN);
-    let mut salt_bytes = [0u8; SEAL_SALT_LEN];
-    salt_bytes.copy_from_slice(salt);
-    let cipher = seal_cipher(key, label, &salt_bytes)?;
-    cipher
-        .decrypt(
-            Nonce::from_slice(&[0u8; 12]),
-            Payload {
-                msg: ciphertext,
-                aad: genesis_hash,
-            },
-        )
-        .map_err(|_| JoinKeyError::Open)
+
+    /// Seals `plaintext` under `label` with a fresh 32-byte salt.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinKeyError::Randomness`] when the salt cannot be drawn, and
+    /// [`JoinKeyError::Encrypt`] when AES-256-GCM refuses the plaintext.
+    pub(crate) fn seal(&self, label: SealLabel, plaintext: &[u8]) -> Result<Vec<u8>, JoinKeyError> {
+        let mut salt = [0u8; SEAL_SALT_LEN];
+        OsRng
+            .try_fill_bytes(&mut salt)
+            .map_err(|_| JoinKeyError::Randomness)?;
+        self.seal_with_salt(label, &salt, plaintext)
+    }
+
+    /// [`Self::seal`] under a caller-fixed salt, so a known-answer test
+    /// reproduces spec 25's sealed bytes. Compiled only under `cfg(test)`, so
+    /// no production path seals twice under one salt.
+    #[cfg(test)]
+    pub(crate) fn seal_with_fixed_salt(
+        &self,
+        label: SealLabel,
+        salt: &[u8; SEAL_SALT_LEN],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, JoinKeyError> {
+        self.seal_with_salt(label, salt, plaintext)
+    }
+
+    /// The seal under a given salt.
+    fn seal_with_salt(
+        &self,
+        label: SealLabel,
+        salt: &[u8; SEAL_SALT_LEN],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, JoinKeyError> {
+        let ciphertext = seal_cipher(self.key, label, salt)?
+            .encrypt(
+                Nonce::from_slice(&[0u8; 12]),
+                Payload {
+                    msg: plaintext,
+                    aad: &self.genesis_hash,
+                },
+            )
+            .map_err(|_| JoinKeyError::Encrypt)?;
+        let mut sealed = Vec::with_capacity(SEAL_SALT_LEN + ciphertext.len());
+        sealed.extend_from_slice(salt);
+        sealed.extend_from_slice(&ciphertext);
+        Ok(sealed)
+    }
+
+    /// Opens a value [`Self::seal`] produced under the same key, label and
+    /// genesis hash.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinKeyError::SealTooShort`] when `sealed` holds fewer than 48
+    /// bytes, and [`JoinKeyError::Open`] when the AES-256-GCM tag does not
+    /// verify.
+    pub(crate) fn open(&self, label: SealLabel, sealed: &[u8]) -> Result<Vec<u8>, JoinKeyError> {
+        let Some((salt, ciphertext)) = sealed
+            .split_first_chunk::<SEAL_SALT_LEN>()
+            .filter(|(_, rest)| rest.len() >= SEAL_TAG_LEN)
+        else {
+            return Err(JoinKeyError::SealTooShort(sealed.len()));
+        };
+        seal_cipher(self.key, label, salt)?
+            .decrypt(
+                Nonce::from_slice(&[0u8; 12]),
+                Payload {
+                    msg: ciphertext,
+                    aad: &self.genesis_hash,
+                },
+            )
+            .map_err(|_| JoinKeyError::Open)
+    }
 }
 
 /// `k = HKDF(salt, ikm = join_key, info = label, 32)`. The derived key lives
@@ -500,6 +479,16 @@ mod tests {
         Sha256::digest(format!("SCP test vector {label}").as_bytes()).into()
     }
 
+    /// The six labels in the order §5.16.7 lists them.
+    const LABELS: [SealLabel; 6] = [
+        SealLabel::Head,
+        SealLabel::Divergence,
+        SealLabel::Resubmit,
+        SealLabel::Evidence,
+        SealLabel::Founding,
+        SealLabel::Close,
+    ];
+
     /// Spec 25 Vector 112: the CLOSE seal key under the fixture join key and
     /// the fixture "close notice seal salt".
     #[test]
@@ -519,17 +508,11 @@ mod tests {
     #[test]
     fn open_rejects_wrong_label() -> TestResult {
         let key = fixture_key();
-        let genesis_hash = fixture("open rejects genesis");
-        let sealed = seal(&key, SealLabel::Head, &genesis_hash, b"head record")?;
-        assert_eq!(
-            open(&key, SealLabel::Head, &genesis_hash, &sealed)?,
-            b"head record"
-        );
-        for other in SealLabel::ALL.into_iter().filter(|l| *l != SealLabel::Head) {
-            assert_eq!(
-                open(&key, other, &genesis_hash, &sealed),
-                Err(JoinKeyError::Open)
-            );
+        let seal = JoinKeySeal::new(&key, fixture("open rejects genesis"));
+        let sealed = seal.seal(SealLabel::Head, b"head record")?;
+        assert_eq!(seal.open(SealLabel::Head, &sealed)?, b"head record");
+        for other in LABELS.into_iter().filter(|l| *l != SealLabel::Head) {
+            assert_eq!(seal.open(other, &sealed), Err(JoinKeyError::Open));
         }
         Ok(())
     }
@@ -538,27 +521,26 @@ mod tests {
     fn open_rejects_wrong_genesis_hash() -> TestResult {
         let key = fixture_key();
         let genesis_hash = fixture("open rejects genesis");
-        let sealed = seal(&key, SealLabel::Founding, &genesis_hash, b"confirmation")?;
+        let seal = JoinKeySeal::new(&key, genesis_hash);
+        let sealed = seal.seal(SealLabel::Founding, b"confirmation")?;
         let mut other = genesis_hash;
         other[31] ^= 0x01;
         assert_eq!(
-            open(&key, SealLabel::Founding, &other, &sealed),
+            JoinKeySeal::new(&key, other).open(SealLabel::Founding, &sealed),
             Err(JoinKeyError::Open)
         );
-        assert_eq!(
-            open(&key, SealLabel::Founding, &genesis_hash, &sealed)?,
-            b"confirmation"
-        );
+        assert_eq!(seal.open(SealLabel::Founding, &sealed)?, b"confirmation");
         Ok(())
     }
 
     #[test]
     fn open_rejects_another_join_key() -> TestResult {
         let genesis_hash = fixture("open rejects genesis");
-        let sealed = seal(&fixture_key(), SealLabel::Close, &genesis_hash, b"notice")?;
+        let key = fixture_key();
+        let sealed = JoinKeySeal::new(&key, genesis_hash).seal(SealLabel::Close, b"notice")?;
         let other = JoinKey::from_secret(Zeroizing::new(fixture("another join key")));
         assert_eq!(
-            open(&other, SealLabel::Close, &genesis_hash, &sealed),
+            JoinKeySeal::new(&other, genesis_hash).open(SealLabel::Close, &sealed),
             Err(JoinKeyError::Open)
         );
         Ok(())
@@ -567,10 +549,15 @@ mod tests {
     #[test]
     fn open_rejects_a_seal_shorter_than_salt_and_tag() {
         let key = fixture_key();
-        let genesis_hash = fixture("open rejects genesis");
+        let seal = JoinKeySeal::new(&key, fixture("open rejects genesis"));
         assert_eq!(
-            open(&key, SealLabel::Head, &genesis_hash, &[0u8; 47]),
+            seal.open(SealLabel::Head, &[0u8; 47]),
             Err(JoinKeyError::SealTooShort(47))
+        );
+        // 48 bytes hold a salt and a tag, so the open reaches the tag check.
+        assert_eq!(
+            seal.open(SealLabel::Head, &[0u8; 48]),
+            Err(JoinKeyError::Open)
         );
     }
 
@@ -581,22 +568,14 @@ mod tests {
     #[test]
     fn every_label_seals_under_a_fresh_salt() -> TestResult {
         let key = fixture_key();
-        let genesis_hash = fixture("open rejects genesis");
+        let seal = JoinKeySeal::new(&key, fixture("open rejects genesis"));
         let record = b"sealed record";
-        for label in SealLabel::ALL {
-            let first = seal(&key, label, &genesis_hash, record)?;
-            let second = seal(&key, label, &genesis_hash, record)?;
+        for label in LABELS {
+            let first = seal.seal(label, record)?;
+            let second = seal.seal(label, record)?;
             assert_ne!(first[..SEAL_SALT_LEN], second[..SEAL_SALT_LEN], "{label:?}");
-            assert_eq!(
-                open(&key, label, &genesis_hash, &first)?,
-                record,
-                "{label:?}"
-            );
-            assert_eq!(
-                open(&key, label, &genesis_hash, &second)?,
-                record,
-                "{label:?}"
-            );
+            assert_eq!(seal.open(label, &first)?, record, "{label:?}");
+            assert_eq!(seal.open(label, &second)?, record, "{label:?}");
         }
         Ok(())
     }
@@ -604,20 +583,14 @@ mod tests {
     #[test]
     fn resubmission_seal_salt_unique() -> TestResult {
         let key = fixture_key();
-        let genesis_hash = fixture("open rejects genesis");
+        let seal = JoinKeySeal::new(&key, fixture("open rejects genesis"));
         let record = b"resubmission record";
-        let first = seal(&key, SealLabel::Resubmit, &genesis_hash, record)?;
-        let second = seal(&key, SealLabel::Resubmit, &genesis_hash, record)?;
+        let first = seal.seal(SealLabel::Resubmit, record)?;
+        let second = seal.seal(SealLabel::Resubmit, record)?;
         assert_eq!(first.len(), SEAL_OVERHEAD + record.len());
         assert_ne!(first[..SEAL_SALT_LEN], second[..SEAL_SALT_LEN]);
-        assert_eq!(
-            open(&key, SealLabel::Resubmit, &genesis_hash, &first)?,
-            record
-        );
-        assert_eq!(
-            open(&key, SealLabel::Resubmit, &genesis_hash, &second)?,
-            record
-        );
+        assert_eq!(seal.open(SealLabel::Resubmit, &first)?, record);
+        assert_eq!(seal.open(SealLabel::Resubmit, &second)?, record);
         Ok(())
     }
 
@@ -836,7 +809,7 @@ mod tests {
             "4750d291653b408c99b4756f40259f135136235180855a9ddfa181252f734b0c"
         );
         assert_eq!(
-            hex::encode(head_route(&key, &vector_101_genesis_hash()?)),
+            hex::encode(key.head_route(&vector_101_genesis_hash()?)),
             "7c9854ddda33a62ed1367387f0270626784fe216a37b495096734f9cedff407f"
         );
         Ok(())
@@ -847,7 +820,7 @@ mod tests {
     #[test]
     fn each_label_seals_to_vector_119() -> TestResult {
         let key = fixture_key();
-        let genesis_hash = vector_101_genesis_hash()?;
+        let seal = JoinKeySeal::new(&key, vector_101_genesis_hash()?);
         let plaintext = b"SCP test vector sealed record";
         let expected = [
             (
@@ -887,7 +860,7 @@ mod tests {
                 "456cb8d548295b12a6573af22381f7d504f7bf0c44be01dcbf98dab11b0ab3fc1734b1e5f9ceaa278e5e26e500b06de36afa73bf0f244ebe1da33f6868d76dc3a07c79b17e5cb7a42936e0f9d7",
             ),
         ];
-        assert_eq!(expected.map(|(label, ..)| label), SealLabel::ALL);
+        assert_eq!(expected.map(|(label, ..)| label), LABELS);
         for (label, name, seal_key_hex, sealed_hex) in expected {
             let salt = fixture(&format!("seal salt {name}"));
             assert_eq!(
@@ -895,9 +868,9 @@ mod tests {
                 seal_key_hex,
                 "{name} seal key"
             );
-            let sealed = seal_with_fixed_salt(&key, label, &genesis_hash, &salt, plaintext)?;
+            let sealed = seal.seal_with_fixed_salt(label, &salt, plaintext)?;
             assert_eq!(hex::encode(&sealed), sealed_hex, "{name} sealed bytes");
-            assert_eq!(open(&key, label, &genesis_hash, &sealed)?, plaintext);
+            assert_eq!(seal.open(label, &sealed)?, plaintext);
         }
         Ok(())
     }

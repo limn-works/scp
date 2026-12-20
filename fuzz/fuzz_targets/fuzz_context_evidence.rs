@@ -12,12 +12,18 @@
 //! its `evidence_hash` is the hash of its input.
 
 use libfuzzer_sys::fuzz_target;
-use scp_protocol::context::evidence::{Evidence, evidence_hash};
+use scp_protocol::context::evidence::Evidence;
+use sha2::{Digest, Sha256};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(evidence) = Evidence::decode(data) {
         assert_eq!(evidence.encode().unwrap(), data);
         assert_eq!(evidence.tag() as u8, data[0]);
-        assert_eq!(evidence.hash().unwrap(), evidence_hash(data));
+        let expected: [u8; 32] = Sha256::new()
+            .chain_update(b"SCP-CONTEXT-EVIDENCE-V1:")
+            .chain_update(data)
+            .finalize()
+            .into();
+        assert_eq!(evidence.hash().unwrap(), expected);
     }
 });
