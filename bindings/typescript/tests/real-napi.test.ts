@@ -2919,7 +2919,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
   });
 
   // ---------------------------------------------------------------------------
-  // Typed trust-input admission (ADR-058, SCP-1991)
+  // Typed trust-input admission (ADR-058)
   //
   // The SDK `checkCapabilityRequirements` / `verifyParticipationRequirements`
   // methods take typed inputs and serialize them internally to the serde wire

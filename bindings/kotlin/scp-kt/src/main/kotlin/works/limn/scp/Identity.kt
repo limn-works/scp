@@ -1,4 +1,4 @@
-// Identity.kt — Kotlin SDK identity advanced operation wrappers (#428, SCP-RG-019)
+// Identity.kt — Kotlin SDK identity advanced operation wrappers
 //
 // Wraps advanced identity UniFFI bridge functions as suspend functions
 // with proper dispatcher assignment per ADR-028. Extends the base
@@ -6,7 +6,7 @@
 // attestation operations.
 //
 // Provenance: §3.2 (Key Custody), §3.4 (Linking Identities),
-//   ADR-039 (Shared-DID Agent Binding), SCP-RG-019
+//   ADR-039 (Shared-DID Agent Binding)
 
 package works.limn.scp
 
