@@ -40,19 +40,61 @@ struct Function {
 }
 
 /// Whether `attrs` hold a `cfg` that compiles the item only for tests or the
-/// `testing` feature.
+/// `testing` feature: a predicate that is `test`, `feature = "testing"`, an
+/// `any(..)` of only such predicates, or an `all(..)` holding one. Any other
+/// predicate can be true in a build without tests, so its item stays in the
+/// graph.
 fn test_only(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        if !attr.path().is_ident("cfg") {
-            return false;
-        }
-        let tokens = attr
-            .meta
-            .require_list()
-            .map(|l| l.tokens.to_string())
-            .unwrap_or_default();
-        !tokens.contains("not") && (tokens.contains("test") || tokens.contains("testing"))
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|meta| test_only_predicate(&meta))
     })
+}
+
+/// Whether the `cfg` predicate `meta` holds only in a test or `testing` build.
+fn test_only_predicate(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::NameValue(nv) => {
+            nv.path.is_ident("feature")
+                && matches!(
+                    &nv.value,
+                    syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) if s.value() == "testing"
+                )
+        }
+        syn::Meta::List(list) => {
+            let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return false;
+            };
+            if list.path.is_ident("any") {
+                !nested.is_empty() && nested.iter().all(test_only_predicate)
+            } else if list.path.is_ident("all") {
+                nested.iter().any(test_only_predicate)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Whether `expr` reads a field named `exiting`.
+fn names_exiting(expr: &syn::Expr) -> bool {
+    struct Find(bool);
+    impl<'ast> Visit<'ast> for Find {
+        fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
+            if matches!(&node.member, syn::Member::Named(m) if m == "exiting") {
+                self.0 = true;
+            }
+            syn::visit::visit_expr_field(self, node);
+        }
+    }
+    let mut find = Find(false);
+    find.visit_expr(expr);
+    find.0
 }
 
 /// Collects the references of one body.
@@ -60,6 +102,8 @@ fn test_only(attrs: &[syn::Attribute]) -> bool {
 struct Body {
     refs: BTreeSet<String>,
     writes_exiting: bool,
+    /// Locals whose initializer names an `exiting` field.
+    exiting_aliases: BTreeSet<String>,
 }
 
 impl<'ast> Visit<'ast> for Body {
@@ -72,10 +116,19 @@ impl<'ast> Visit<'ast> for Body {
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         self.refs.insert(node.method.to_string());
-        if let syn::Expr::Field(field) = &*node.receiver
-            && matches!(&field.member, syn::Member::Named(m) if m == "exiting")
-            && node.method != "load"
-        {
+        // Any method but `load` on the flag, or on a local bound to it, can
+        // write it.
+        let on_flag = match &*node.receiver {
+            syn::Expr::Field(field) => {
+                matches!(&field.member, syn::Member::Named(m) if m == "exiting")
+            }
+            syn::Expr::Path(path) => path
+                .path
+                .get_ident()
+                .is_some_and(|ident| self.exiting_aliases.contains(&ident.to_string())),
+            _ => false,
+        };
+        if on_flag && node.method != "load" {
             self.writes_exiting = true;
         }
         syn::visit::visit_expr_method_call(self, node);
@@ -115,6 +168,17 @@ impl<'ast> Visit<'ast> for Body {
         syn::visit::visit_expr(self, node);
     }
 
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        if let Some(init) = &node.init
+            && names_exiting(&init.expr)
+        {
+            let mut idents = Vec::new();
+            pattern_idents(&node.pat, &mut idents);
+            self.exiting_aliases.extend(idents);
+        }
+        syn::visit::visit_local(self, node);
+    }
+
     fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
         let attrs = match node {
             syn::Stmt::Local(l) => &l.attrs,
@@ -129,6 +193,17 @@ impl<'ast> Visit<'ast> for Body {
         if !test_only(attrs) {
             syn::visit::visit_stmt(self, node);
         }
+    }
+}
+
+/// The names a pattern binds.
+fn pattern_idents(pat: &syn::Pat, out: &mut Vec<String>) {
+    match pat {
+        syn::Pat::Ident(p) => out.push(p.ident.to_string()),
+        syn::Pat::Type(p) => pattern_idents(&p.pat, out),
+        syn::Pat::Reference(p) => pattern_idents(&p.pat, out),
+        syn::Pat::Tuple(p) => p.elems.iter().for_each(|e| pattern_idents(e, out)),
+        _ => {}
     }
 }
 
@@ -310,5 +385,50 @@ fn an_ungated_testing_item_is_reported() -> syn::Result<()> {
     );
     let (fencing, _) = analyze(&ungated)?;
     assert!(fencing.contains("fence_for_testing"), "{fencing:?}");
+    Ok(())
+}
+
+/// A public fencing function under a `cfg` that is also true in a build
+/// without tests stays in the graph.
+#[test]
+fn a_fencing_function_under_a_production_cfg_is_reported() -> syn::Result<()> {
+    for cfg in [
+        "any(test, unix)",
+        "feature = \"latest\"",
+        "all(unix, not(test))",
+    ] {
+        let planted = format!(
+            "{LIB}\n#[cfg({cfg})]\npub fn fence_now(fence: &ConnectionFence) {{ \
+             let _ = fence_shared(&fence.shared); }}\n"
+        );
+        let (fencing, _) = analyze(&planted)?;
+        assert!(fencing.contains("fence_now"), "cfg({cfg}): {fencing:?}");
+    }
+    for cfg in [
+        "test",
+        "feature = \"testing\"",
+        "any(test, feature = \"testing\")",
+        "all(test, unix)",
+    ] {
+        let planted = format!(
+            "{LIB}\n#[cfg({cfg})]\npub fn fence_now(fence: &ConnectionFence) {{ \
+             let _ = fence_shared(&fence.shared); }}\n"
+        );
+        let (fencing, _) = analyze(&planted)?;
+        assert!(!fencing.contains("fence_now"), "cfg({cfg}): {fencing:?}");
+    }
+    Ok(())
+}
+
+/// A method that writes the flag through a local bound to it is reported as
+/// a writer.
+#[test]
+fn a_write_through_a_local_reference_is_reported() -> syn::Result<()> {
+    let planted = format!(
+        "{LIB}\nimpl ConnectionFence {{ pub fn shut(&self) {{ \
+         let flag = &self.shared.exiting; flag.store(true, Ordering::SeqCst); }} }}\n"
+    );
+    let (_, writers) = analyze(&planted)?;
+    assert!(writers.contains("ConnectionFence::shut"), "{writers:?}");
     Ok(())
 }
