@@ -277,7 +277,7 @@ IdentityConfig { // derives Clone; no store, no record lock, no type parameter (
 
 Entry: `scp.identity_create(config, signers)`, which calls `Supervisor::dispatch_identity_create(IdentityConfig, SignerPlan)` and returns `Created { identity: IdentityHandle, outcome, witness_warning }` (`03-identity.md` §3.10.10). The identity's records live in the instance's encrypted store, and the Supervisor holds the instance's one `RecordLock`, so the config names neither. The calls are placed by their subject:
 
-- **On `IdentityHandle`, served by the identity's `IdentityActor`:** `cosign(&PendingEvent)`, `abandon_pending(&PendingEvent)`, `attach`, `rotate_active`, `set_witnesses`, `observe_self`, `witness_status` and `recovery()`, which returns `Recovery<'_>` borrowing the handle.
+- **On `IdentityHandle`, served by the identity's `IdentityActor`:** `cosign(&PendingEvent)`, `abandon_pending(&PendingEvent)`, `attach`, `rotate_active`, `set_witnesses`, `add_host_key`, `rotate_host_key`, `retire_host_key`, `observe_self`, `witness_status` and `recovery()`, which returns `Recovery<'_>` borrowing the handle.
 - **On the instance, served by the Supervisor's `IdentityRegistry`:** `dispatch_identity_load`, `dispatch_identity_unfinished` and `dispatch_identity_abandon_unfinished(&Unfinished)`, which the SDKs surface as `scp.identity_load`, `scp.identity_unfinished` and `scp.identity_abandon_unfinished`. Their subject may have no actor: a creation record names keys and no published identity.
 
 ## Five-language equivalence
