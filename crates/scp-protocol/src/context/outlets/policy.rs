@@ -131,8 +131,9 @@ pub struct OutletRegistrationRule {
     /// [`ContextReadAreas::NONE`] holds for any.
     pub reads_any: ContextReadAreas,
     /// Holds for a header that declares a capability one of these covers or
-    /// is covered by ([`capability_lists_overlap`]); empty holds for any.
-    /// Each entry is a canonical §5.3.1 capability name.
+    /// is covered by, under [`Capability::covers`](crate::context::roles::Capability::covers);
+    /// empty holds for any. Each entry is a canonical §5.3.1 capability name
+    /// that a ceiling admits (§5.3.1.1).
     pub capabilities_any: Vec<String>,
     /// Holds for a cost with a positive amount above the floor or in another
     /// currency; absent holds for any.
