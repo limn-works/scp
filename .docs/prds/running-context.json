@@ -535,7 +535,11 @@
       "severity": "critical",
       "status": "pending",
       "files": [
-        "crates/scp-protocol/src/context/mod.rs"
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-protocol/src/context/evidence.rs",
+        "fuzz/fuzz_targets/fuzz_context_evidence.rs",
+        "fuzz/dicts/context_evidence.dict",
+        "fuzz/corpus/fuzz_context_evidence/"
       ],
       "description": "`05-contexts.md` §5.16.5 \"Acceptance\", \"Head re-attestation\" and \"Attribution\", and `09-security-model.md` §9.9.3: a chain entry is accepted live or log-anchored under the §5.16.5 rules; a head is re-attested under `\"SCP-CONTEXT-HEAD-REATTEST-V1:\"`; an equivocation proof (two entries for one position, each with `operator_threshold` signers) and a drop proof (a receipt plus a different entry) verify from their bytes and the signers' key-event logs and name each operator that signed both. Founding evidence in hash form is verified by recomputing `baseline_digest`. The founding-evidence tag 0x04 vector waits on the `ContextParams` form (plan section 2.3); this story covers the form. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
@@ -544,7 +548,8 @@
         "An equivocation proof (two entries for one position, each with `operator_threshold` signers) and a drop proof (a receipt plus a different entry) verify from their bytes and the signers' key-event logs, and name each operator that signed both.",
         "A proof with fewer than `operator_threshold` signatures on any record is rejected.",
         "For founding evidence in hash form, the verifier recomputes `baseline_digest` from `bh` and checks each `v` field.",
-        "A proof still verifies after a later compromise mark of a signer."
+        "A proof still verifies after a later compromise mark of a signer.",
+        "The evidence codec applies `09-security-model.md` §9.9.3 step 1's reader rules that need no signature: it rejects a tag other than 0x01 to 0x04, bytes that end early, a byte after the last field of each tag, an equivocation whose entries are not chain entries or are not in ascending order of `entry_digest`, and a founding `v` whose indices are neither none nor exactly 1, 7 and 8 in ascending order; a test per rule, the trailing-byte rule once per tag, and every evidence it accepts re-encodes to its input bytes."
       ],
       "actionItems": [
         "Add the acceptance rules, head re-attestation and proof verifiers.",
@@ -609,19 +614,34 @@
       "severity": "critical",
       "status": "pending",
       "files": [
-        "crates/scp-protocol/src/context/record_carrier.rs",
-        "crates/scp-protocol/src/context/evidence.rs",
-        "crates/scp-protocol/src/context/mod.rs",
+        ".docs/specs/05-contexts.md",
+        ".docs/specs/09-security-model.md",
         ".docs/specs/25-test-vectors.md",
-        "scripts/gen-test-vectors-p256.py"
+        "scripts/gen-test-vectors-p256.py",
+        "crates/scp-protocol/src/lib.rs",
+        "crates/scp-protocol/src/bytes.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-protocol/src/context/record_carrier.rs",
+        "crates/scp-protocol/src/context/test_fixtures.rs",
+        "crates/scp-protocol/src/context/node_address.rs",
+        "crates/scp-protocol/src/node/service.rs",
+        "crates/scp-protocol/tests/carrier_misuse.rs",
+        "fuzz/Cargo.toml",
+        "fuzz/README.md",
+        "fuzz/fuzz_targets/fuzz_record_carrier.rs",
+        "fuzz/dicts/record_carrier.dict",
+        "fuzz/corpus/fuzz_record_carrier/",
+        ".github/workflows/fuzz.yml"
       ],
       "description": "`05-contexts.md` §5.16.7 \"Records larger than one blob\": a record `R` that fits one blob is posted as `0x00 ‖ R`; a larger one as a `0x01` first blob holding a manifest (`\"SCP-RECORD-MANIFEST-V1:\"`) and sealed chunks (`\"SCP-RECORD-CHUNK-V1:\"`). A reader checks the form and the bounds before it fetches any chunk, runs the record kind's check on the head before fetching, hashes each sealed blob against the manifest before opening it, and fails unless the reassembled record equals `R`. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "`0x00 ‖ R` and the `0x01` first blob with manifest (`\"SCP-RECORD-MANIFEST-V1:\"`) and chunks (`\"SCP-RECORD-CHUNK-V1:\"`) round-trip.",
+        "A record `R` of at most `MAX_RECORD_CHUNK_BYTES` posts as `0x00 ‖ R` and a longer one as the `0x01` first blob with manifest (`\"SCP-RECORD-MANIFEST-V1:\"`) and chunks (`\"SCP-RECORD-CHUNK-V1:\"`), so a chunked record has at least 2 chunks; the writer and the reader decide the form by one predicate, and a post-then-read test round-trips `len(R)` of `MAX_RECORD_CHUNK_BYTES` − 1, `MAX_RECORD_CHUNK_BYTES`, `MAX_RECORD_CHUNK_BYTES` + 1, 2 × `MAX_RECORD_CHUNK_BYTES` and 2 × `MAX_RECORD_CHUNK_BYTES` + 1.",
         "The reader checks the form and the bounds `MAX_RECORD_HEAD_BYTES`, `MAX_EVIDENCE_CHUNKS`, `MAX_BUNDLE_CHUNKS` and `MAX_RECORD_CHUNK_BYTES` before it fetches any chunk.",
         "The reader runs the kind's check on `A`, and a bundle's consent check, before it fetches.",
         "Each sealed blob is hashed against the manifest before it is opened.",
-        "`A` equals `R` after reassembly, or the read fails."
+        "`A` equals `R` after reassembly, or the read fails.",
+        "Each chunk of founding evidence is sealed under the join-time key with label `SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`, and a chunk presented to the reader as a post is refused.",
+        "An invitation bundle posts and reads under HPKE Base per blob to the invitee's `scp_wrapping_key` with §5.12.3.1's `info` and `aad`, each blob `enc (65) ‖ ct`, and each chunk under the `\"scp-invitation-chunk-v1\"` `info`, so no chunk opens as a bundle or a first blob; a bundle longer than `MAX_RECORD_CHUNK_BYTES` round-trips under that seal. Until that seal exists, the reader refuses a bundle's first blob before it names any chunk route."
       ],
       "actionItems": [
         "Add the chunked record carrier and its reader.",
@@ -661,7 +681,8 @@
         "A founding confirmation (`\"SCP-CONTEXT-FOUNDING-OK-V1:\"`) verifies as log-anchored evidence.",
         "A close notice decodes and exposes its entry, item, assignment and key.",
         "`resubmission_seal_salt_unique` passes.",
-        "`seal_join_key_grant` outputs 113 bytes, `enc (65) ‖ ct (48)`, under `aad = \"\"`, and `open_join_key_grant` opens it. Opening refuses a seal of any other length, a seal opened under another `genesis_hash`, another `p_add` or another `joiner`, and a seal whose opened key fails check 8 against `join_key_hash`: a test per case, and a fixed-input test against an RFC 9180 reference computation."
+        "`seal_join_key_grant` outputs 113 bytes, `enc (65) ‖ ct (48)`, under `aad = \"\"`, and `open_join_key_grant` opens it. Opening refuses a seal of any other length, a seal opened under another `genesis_hash`, another `p_add` or another `joiner`, and a seal whose opened key fails check 8 against `join_key_hash`: a test per case, and a fixed-input test against an RFC 9180 reference computation.",
+        "`JoinKey::restore` rebuilds a kept join-time key from its 32 bytes only when their `join_key_hash` equals the hash it is given, compared in constant time, and one named method returns the key bytes in a wiping buffer for the caller's encrypted store (`05-contexts.md` §5.16.7, \"What it keeps\"): a test restores a stored key and opens a seal under it, and a test refuses bytes whose hash differs."
       ],
       "actionItems": [
         "Add the join-time key, grant, seal, head route, head record, divergence post, founding confirmation and close notice codecs.",
