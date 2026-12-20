@@ -25,6 +25,7 @@ pub mod promotion;
 pub mod pseudonym;
 pub mod roles;
 pub mod state_machine;
+pub mod state_wrap;
 pub mod templates;
 
 use serde::{Deserialize, Serialize};
