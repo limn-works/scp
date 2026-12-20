@@ -47,6 +47,23 @@ crate::code_enum! {
 #[error("refusal reason code {0} is not assigned")]
 pub struct UnknownRefusalReason(pub u16);
 
+/// `TryFrom<u16>` is a refusal code's one public decoder:
+///
+/// ```
+/// use scp_protocol::context::{RefusalReason, UnknownRefusalReason};
+/// assert_eq!(RefusalReason::try_from(11), Ok(RefusalReason::Malformed));
+/// assert_eq!(RefusalReason::try_from(3), Err(UnknownRefusalReason(3)));
+/// ```
+///
+/// The table's `from_code` and `ALL` are crate-private:
+///
+/// ```compile_fail,E0624
+/// let _ = scp_protocol::context::RefusalReason::from_code(11);
+/// ```
+///
+/// ```compile_fail,E0624
+/// let _ = scp_protocol::context::RefusalReason::ALL;
+/// ```
 impl TryFrom<u16> for RefusalReason {
     type Error = UnknownRefusalReason;
 
