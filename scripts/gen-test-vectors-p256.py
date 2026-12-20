@@ -5418,7 +5418,9 @@ def emit_join_key_and_carrier() -> None:
     # --- Vector 120: founding evidence one byte past one chunk.
     c = context_params_c()
     si = fixture_digest("carrier start item")
-    se = fixture_digest("carrier start entry")
+    # The second condition allows an empty `se` (09-security-model.md
+    # §9.9.3), and a non-empty `se` is a chain entry a reader decodes.
+    se = b""
     bh = fixture_digest("carrier baseline hash form")
     head = length_prefixed(genesis_record, c, si, se, bh)
     record_len = MAX_RECORD_CHUNK_BYTES + 1
