@@ -207,6 +207,7 @@ impl HostAssignment {
         Ok(VerifiedAssignment {
             assignment: *self,
             order: (sequence, self.assign_seq),
+            genesis_hash: *genesis.genesis_hash(),
         })
     }
 
@@ -319,6 +320,7 @@ pub fn void_cause(
 pub struct VerifiedAssignment {
     assignment: HostAssignment,
     order: (u64, u64),
+    genesis_hash: [u8; 32],
 }
 
 impl VerifiedAssignment {
@@ -345,6 +347,13 @@ impl VerifiedAssignment {
     #[must_use]
     pub const fn order(&self) -> (u64, u64) {
         self.order
+    }
+
+    /// The `genesis_hash` of the context whose `assignment_digest` the
+    /// signature verified under.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> &[u8; 32] {
+        &self.genesis_hash
     }
 }
 
@@ -382,6 +391,7 @@ impl AnchoredAssignment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CurrentAssignment {
     assignment: HostAssignment,
+    genesis_hash: [u8; 32],
 }
 
 impl CurrentAssignment {
@@ -408,6 +418,12 @@ impl CurrentAssignment {
     pub const fn operator(&self) -> &Identifier {
         &self.assignment.operator
     }
+
+    /// The `genesis_hash` of the context the assignment is current for.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> &[u8; 32] {
+        &self.genesis_hash
+    }
 }
 
 /// Why an operator has no current host assignment.
@@ -416,6 +432,10 @@ pub enum NoCurrentAssignment {
     /// A held assignment is for another operator than `operator_state`'s.
     #[error("a held assignment names another operator")]
     OperatorMismatch,
+    /// Two held assignments were accepted under different contexts'
+    /// `genesis_hash`; an operator's current assignment is per context.
+    #[error("held assignments belong to different contexts")]
+    ContextMismatch,
     /// The two assignments hold the highest order among the operator's
     /// non-void assignments and name different host keys: they void each
     /// other and prove the operator's equivocation, and no lower-ordered
@@ -459,7 +479,9 @@ pub enum NoCurrentAssignment {
 /// # Errors
 ///
 /// [`NoCurrentAssignment::OperatorMismatch`] when any element is another
-/// operator's; [`NoCurrentAssignment::Equivocation`] naming the pair;
+/// operator's; [`NoCurrentAssignment::ContextMismatch`] when two elements
+/// were accepted for different contexts;
+/// [`NoCurrentAssignment::Equivocation`] naming the pair;
 /// [`NoCurrentAssignment::NoneValid`]; and
 /// [`NoCurrentAssignment::Assignment`] when the void test fails to read.
 pub fn current_assignment(
@@ -471,6 +493,13 @@ pub fn current_assignment(
         .any(|verified| verified.assignment.operator != *operator_state.identifier())
     {
         return Err(NoCurrentAssignment::OperatorMismatch);
+    }
+    if let Some(first) = held.first()
+        && held
+            .iter()
+            .any(|verified| verified.genesis_hash != first.genesis_hash)
+    {
+        return Err(NoCurrentAssignment::ContextMismatch);
     }
     let mut top: Option<VerifiedAssignment> = None;
     let mut rival: Option<VerifiedAssignment> = None;
@@ -500,6 +529,7 @@ pub fn current_assignment(
         }
         (Some(best), None) => Ok(CurrentAssignment {
             assignment: best.assignment,
+            genesis_hash: best.genesis_hash,
         }),
         (None, _) => Err(NoCurrentAssignment::NoneValid),
     }
