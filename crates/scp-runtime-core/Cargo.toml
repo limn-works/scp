@@ -57,7 +57,7 @@ outlet-capability-test-grant = ["scp-protocol/testing"]
 # `scp-sqlite-pools`, per-object AES-256-GCM, and keys derived by HMAC-SHA-256.
 # Only a crate that hosts a running context enables it, so no other crate that
 # depends on this one compiles SQLCipher for it.
-context-store = ["dep:rusqlite", "dep:scp-sqlite-pools", "dep:aes-gcm", "dep:aes", "dep:hmac-zeroize", "dep:sha2-zeroize"]
+context-store = ["dep:rusqlite", "dep:scp-sqlite-pools", "dep:aes-gcm", "dep:aes", "dep:polyval", "dep:hmac-zeroize", "dep:sha2-zeroize"]
 
 [dependencies]
 scp-runtime-types = { workspace = true }
@@ -102,13 +102,21 @@ futures = { workspace = true }
 rusqlite = { workspace = true, optional = true }
 scp-sqlite-pools = { path = "../scp-sqlite-pools", version = "=0.1.0-beta.2", optional = true }
 # aes-gcm 0.10's `zeroize` feature wipes only the GHASH key block it derives at
-# construction; the GHASH key `polyval` then holds is wiped by nothing.
-# `aes/zeroize` makes `aes::Aes256` wipe its round keys on drop, which is what
-# erases each row's object key from a dropped cipher; this feature enables it
-# itself rather than through another crate's, and `sealed.rs` asserts it at
-# compile time.
+# construction. `aes/zeroize` makes `aes::Aes256` wipe its round keys on drop,
+# which is what erases each row's object key from a dropped cipher; this
+# feature enables it itself rather than through another crate's, and
+# `sealed.rs` asserts it at compile time.
 aes-gcm = { workspace = true, features = ["zeroize"], optional = true }
 aes = { workspace = true, features = ["zeroize"], optional = true }
+# `polyval/zeroize` wipes the GHASH key that aes-gcm's `polyval` 0.6.2 state
+# holds, but only on a build whose polyval backend drops that state: the
+# portable backend, which polyval uses on every target other than x86 and
+# x86_64, and on aarch64 only while the `polyval_armv8` cfg is unset. On x86 and x86_64,
+# and on aarch64 under `polyval_armv8`, polyval's autodetecting backend keeps
+# the state in `ManuallyDrop`, so the GHASH key stays in memory after the
+# cipher drops. No compile-time assertion states this wipe, because it does not
+# hold on every target.
+polyval = { version = "0.6", features = ["zeroize"], optional = true }
 # The store computes every HKDF-Expand of a storage key as one HMAC-SHA-256
 # (RFC 5869 §2.3 with L = 32) through `hmac` 0.13 and `sha2` 0.11, whose
 # `zeroize` features wipe the HMAC inner and outer hash states and the block
