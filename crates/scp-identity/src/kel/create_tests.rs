@@ -742,12 +742,8 @@ async fn create_on_headless_refuses_each_non_floor_kind() -> TestResult {
         assert!(records(&persistence).await?.is_empty(), "{kind:?}");
         refused += 1;
     }
-    let non_floor = PreRotationCustodyKind::ALL
-        .iter()
-        .filter(|&&kind| headless_refusal_of(kind).is_some())
-        .count();
-    assert!(non_floor > 0);
-    assert_eq!(refused, non_floor);
+    // Exactly one kind is the floor.
+    assert_eq!(refused, PreRotationCustodyKind::ALL.len() - 1);
     Ok(())
 }
 

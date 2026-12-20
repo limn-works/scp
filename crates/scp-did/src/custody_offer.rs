@@ -298,10 +298,10 @@ pub struct CustodyBuilds {
 /// What this build ships: none of the gated custodies. The state is
 /// scp-did's own, so no caller can assert it. `fido2_token` and `hsm` are
 /// each `false` until SCP ships a custody for that method, which waits on
-/// `00-open-questions.md` §Identity and Custody, "Whether SCP ships a FIDO2
-/// or HSM next-set custody"; until then each answers
-/// [`CustodyOffer::CallerSupplied`], so a custody the caller supplies is
-/// admitted, the `Headless` floor among them.
+/// `00-open-questions.md` §Identity and Custody, "Whether hardware next-set
+/// custody ships with the software and callback custodies"; until then each
+/// answers [`CustodyOffer::CallerSupplied`], so a custody the caller supplies
+/// is admitted, the `Headless` floor among them.
 // Stub — see SCP-390: the headless copyable custody sets `headless_backup`.
 // Stub — see SCP-393: the FIDO2 custody sets `fido2_token` once Alec's
 // hardware-custody ruling lets it ship.
@@ -389,10 +389,10 @@ impl CustodyType {
 /// threshold at or below half, two disjoint quorums can each sign.
 #[must_use]
 pub fn quorums_overlap(member_count: usize, threshold: u32) -> bool {
-    usize::try_from(threshold)
-        .ok()
-        .and_then(|threshold| threshold.checked_mul(2))
-        .is_none_or(|twice| twice > member_count)
+    // In `u64`, so every `u32` threshold doubles and every `usize` count
+    // fits on any pointer width this crate compiles for, with no fallible
+    // branch.
+    u64::from(threshold) * 2 > member_count as u64
 }
 
 /// Why [`check_headless_next_set`] refused a `Headless` next set.
