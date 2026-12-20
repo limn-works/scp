@@ -27,3 +27,23 @@ pub(crate) fn vector_101_genesis_hash() -> TestResult<[u8; 32]> {
         .try_into()
         .map_err(|_| "genesis hash is not 32 bytes")?)
 }
+
+/// The P-256 group order n, big-endian.
+const ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+];
+
+/// `signature` with `s` replaced by `n − s`, the high-S twin that verifies
+/// under a lenient check.
+pub(crate) fn high_s(signature: &[u8; 64]) -> [u8; 64] {
+    let mut out = *signature;
+    let mut borrow = 0u16;
+    for (at, order) in ORDER.iter().enumerate().rev() {
+        let s = u16::from(signature[32 + at]);
+        let diff = (u16::from(*order) + 0x100) - s - borrow;
+        out[32 + at] = (diff & 0xff) as u8;
+        borrow = u16::from(diff < 0x100);
+    }
+    out
+}
