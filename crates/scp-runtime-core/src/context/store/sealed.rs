@@ -23,7 +23,7 @@
 //! and `aad = genesis_hash ‖ BE64(state_key_seq) ‖ BE8(object_kind) ‖
 //! object_id`. A row's plaintext is `BE16(len(name)) ‖ name ‖ value`, so the
 //! disk holds no name. The storage key reaches the disk only as a wrap that
-//! this crate stores and never opens: a [`WrapOpener`] opens it through the
+//! this module stores and never opens: a [`WrapOpener`] opens it through the
 //! host custody that holds the host wrapping key.
 //!
 //! The meta object, kind `0x00`, under the id of the fixed name `"meta"`,
@@ -108,7 +108,7 @@ const _: () = {
 /// `StorageKey(..)`, and its bytes are wiped when it drops.
 ///
 /// ```compile_fail,E0599
-/// use scp_platform::context_store::StorageKey;
+/// use scp_runtime_core::context::store::StorageKey;
 /// let key = StorageKey::from_bytes(zeroize::Zeroizing::new([7u8; 32]));
 /// let copy = key.clone();
 /// ```
@@ -116,7 +116,7 @@ const _: () = {
 /// Moving it compiles:
 ///
 /// ```
-/// use scp_platform::context_store::StorageKey;
+/// use scp_runtime_core::context::store::StorageKey;
 /// let key = StorageKey::from_bytes(zeroize::Zeroizing::new([7u8; 32]));
 /// let moved = key;
 /// assert_eq!(format!("{moved:?}"), "StorageKey(..)");
@@ -268,13 +268,13 @@ pub struct RotationInput {
 /// after a rotation can require it (`05-contexts.md` §5.16.2 item 9).
 ///
 /// ```compile_fail,E0451
-/// let fresh = scp_platform::context_store::FreshStorageKey { state_key_seq: 1 };
+/// let fresh = scp_runtime_core::context::store::FreshStorageKey { state_key_seq: 1 };
 /// ```
 ///
 /// The value a rotation returns compiles:
 ///
 /// ```no_run
-/// # use scp_platform::context_store::{ContextSealedStorage, FreshStorageKey, RotationInput};
+/// # use scp_runtime_core::context::store::{ContextSealedStorage, FreshStorageKey, RotationInput};
 /// # fn f(store: &mut ContextSealedStorage, input: RotationInput) -> Result<(), Box<dyn std::error::Error>> {
 /// let fresh: FreshStorageKey = store.rotate(input)?;
 /// assert_eq!(fresh.state_key_seq(), store.state_key_seq());
@@ -667,7 +667,7 @@ impl ContextSealedStorage {
     fn connect(path: &Path) -> Result<Connection, ContextStoreError> {
         let conn = scp_sqlite_pools::open(path).map_err(ContextStoreError::Connection)?;
         // Memory security is set and read back before any statement reads a
-        // page (spec 17 §17.6), as every SQLCipher connection in this crate
+        // page (spec 17 §17.6), as every SQLCipher connection in scp-platform
         // does; this connection runs no key statement.
         conn.execute_batch("PRAGMA cipher_memory_security = ON;")
             .map_err(sql("memory security pragma"))?;
@@ -1303,5 +1303,5 @@ struct Resealed {
 }
 
 #[cfg(test)]
-#[path = "context_store_tests.rs"]
+#[path = "sealed_tests.rs"]
 mod tests;

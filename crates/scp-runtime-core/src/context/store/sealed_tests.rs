@@ -1,9 +1,11 @@
 //! Tests of the sealed context store.
 //!
-//! The wrap bytes here are random stand-ins: this crate stores a wrap and
+//! The wrap bytes here are random stand-ins: this module stores a wrap and
 //! never opens it, and `TestOpener` stands in for the custody that would open
 //! it. `scp-runtime-core`'s `context::store` tests run real wraps through
 //! custody.
+
+#![cfg(test)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

@@ -50,10 +50,7 @@ apple = ["dep:scp-sqlite-pools"]
 # `dep:libsqlite3-sys` names, on a non-Apple target only, the package that
 # rusqlite, inside `scp-sqlite-pools`, already compiles, so that `vendored-openssl` below has an edge to set a
 # feature on; it adds no package to the build.
-# `aes-gcm`, `hmac-zeroize` and `sha2-zeroize` back `ContextSealedStorage`, a
-# running context's sealed store (`05-contexts.md` §5.16.2 item 8), which keeps
-# its rows in the same SQLite engine.
-sqlite = ["dep:rusqlite", "dep:scp-sqlite-pools", "dep:argon2", "dep:rand", "dep:libsqlite3-sys", "dep:rustix", "dep:aes-gcm", "dep:hmac-zeroize", "dep:sha2-zeroize"]
+sqlite = ["dep:scp-sqlite-pools", "dep:argon2", "dep:rand", "dep:libsqlite3-sys", "dep:rustix"]
 # On a non-Apple target, compile OpenSSL from source into SQLCipher instead of
 # linking the build host's libcrypto (see the `rusqlite` comment in the workspace
 # Cargo.toml for what each host supplies). On an Apple target this feature
@@ -157,16 +154,6 @@ subtle = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 # sqlite dependencies, gated behind the `sqlite` and `apple` feature flags.
-# `ContextSealedStorage` computes every HKDF-Expand of a storage key as one
-# HMAC-SHA-256 (RFC 5869 §2.3 with L = 32) through `hmac` 0.13 and `sha2` 0.11,
-# whose `zeroize` features wipe the HMAC inner and outer hash states and the
-# block buffer on drop. Those states are keyed by the storage key itself.
-# `hmac` 0.12, which `software_platform` uses, wipes none of them. Both
-# packages are already in `Cargo.lock`. Gated behind the `sqlite` feature.
-hmac-zeroize = { package = "hmac", version = "0.13", features = ["zeroize"], optional = true }
-sha2-zeroize = { package = "sha2", version = "0.11", default-features = false, features = ["zeroize"], optional = true }
-
-rusqlite = { version = "0.43", features = ["bundled-sqlcipher", "fallible_uint"], optional = true }
 # Opens this crate's SQLCipher connections with SQLite's lookaside pool and page-cache
 # bulk block off, and fences them at process exit (spec section 17.6). No other
 # SQLite crate is a dependency: `scp-sqlite-pools` is the one crate that opens a
