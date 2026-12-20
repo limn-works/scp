@@ -264,7 +264,7 @@ When a new major version is released:
 
 1. **Dual-serve period.** Relays SHOULD serve both the old and new major version paths simultaneously for a transition period. The transition period length is defined in the version's release notes (recommended minimum: 6 months).
 2. **Context migration.** Contexts do not automatically upgrade. A context created under SCP/1.x remains an SCP/1.x context. To use SCP/2.x features, create a new context and migrate members. Context migration tooling (member re-invitation, history reference) is an SDK concern, not a protocol concern.
-3. **Identity continuity.** An identity's service record MAY advertise relay endpoints for several major versions (`03-identity.md` §3.10.13), and the identifier does not change across protocol versions.
+3. **Identity continuity.** An identity's service record MAY carry `SCPNode` entries for several major versions (`03-identity.md` §3.10.13), and the identifier does not change across protocol versions.
 4. **No implicit upgrade.** The protocol never silently upgrades a context or connection to a new major version. All major version transitions are explicit — new URL path, new context, new wire format.
 
 ## 13.9 Implementation Conformance

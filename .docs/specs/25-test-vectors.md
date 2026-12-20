@@ -2090,7 +2090,7 @@ Relays A and B are reached at their `"scp-push-registration"` IDs, so each of th
       b2f96d91d7b43038f18f9d1b686a5e033f8e07635e9baa819754d6a829942fcd
 
 70c — the bridge address, "wss://bridge.example.com/scp/v1"
-      bridgeTarget:
+      bridge_target:
       94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a
       PushRegistration preimage (237 bytes):
       5343502d505553482d52454749535445522d56313a000000387363703a687636
