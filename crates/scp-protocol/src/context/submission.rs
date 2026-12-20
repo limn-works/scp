@@ -862,6 +862,36 @@ impl Submission {
     pub fn submission_hash(&self) -> Result<[u8; 32], SubmissionError> {
         Ok(Sha256::digest(self.encode()?).into())
     }
+
+    /// The `submission_hash` a receipt names (§5.16.5 "Receipt and
+    /// refusal"): for a resubmission (kind 0x05), its inner submission's,
+    /// which is SHA-256(`side`) and the appended entry's `item_hash`; for
+    /// every other kind, the submission's own.
+    ///
+    /// # Errors
+    ///
+    /// [`SubmissionError::FieldTooLong`], as [`Self::encode`] returns it.
+    pub fn receipt_hash(&self) -> Result<[u8; 32], SubmissionError> {
+        match self.kind {
+            SubmissionKind::Resubmission => Ok(Sha256::digest(&self.side).into()),
+            SubmissionKind::Commit
+            | SubmissionKind::ApplicationMessage
+            | SubmissionKind::Governance
+            | SubmissionKind::ReseatRequest => self.submission_hash(),
+        }
+    }
+
+    /// The `submission_hash` a refusal names (§5.16.5 "Receipt and
+    /// refusal"): the submission's own for every kind, so a refusal of a
+    /// resubmission answers that one member's resubmission and not the
+    /// original sender's submission.
+    ///
+    /// # Errors
+    ///
+    /// [`SubmissionError::FieldTooLong`], as [`Self::encode`] returns it.
+    pub fn refusal_hash(&self) -> Result<[u8; 32], SubmissionError> {
+        self.submission_hash()
+    }
 }
 
 /// A context leaf's context Commit item (kind 0x10, §5.16.5):
