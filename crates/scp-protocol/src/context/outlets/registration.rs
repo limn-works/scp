@@ -581,7 +581,7 @@ fn check_catalog(catalog: &[MessageTemplate]) -> Result<(), RegistrationError> {
 /// control, whitespace or HTML-special character. A declared capability and a
 /// policy's `capabilities_any` entry are each one, so neither admits a name a
 /// ceiling refuses.
-pub(super) fn canonical_capability(name: &str) -> Option<Capability> {
+pub(crate) fn canonical_capability(name: &str) -> Option<Capability> {
     Capability::new(name).filter(|capability| {
         capability.to_string() == name && capability.validate_as_ceiling_entry().is_ok()
     })
