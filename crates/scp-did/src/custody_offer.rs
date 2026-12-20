@@ -263,6 +263,11 @@ pub enum CustodyOffer {
     /// `Fido2Token` or `Hsm` conforms on the profile, this build ships no
     /// custody for it, and the caller supplies one. The SDK admits it, as it
     /// admits an `Offered` method.
+    ///
+    /// On `Headless`, [`CustodyOffer::admits`] answering true for a method
+    /// other than the floor means "admitted beside a floor member", not
+    /// admitted alone. [`check_headless_next_set`] decides `Headless`
+    /// admission, never `admits()` alone.
     CallerSupplied,
     /// A copyable method conforms on the profile, and this build ships no
     /// custody for it.
@@ -387,6 +392,11 @@ impl CustodyType {
 /// They do when `threshold` is above half `member_count`
 /// (`09-security-model.md` §9.7.4.1 item 4, "Quorum overlap"). Under a
 /// threshold at or below half, two disjoint quorums can each sign.
+///
+/// The predicate checks only that two quorums of the set share a member. It
+/// does not check `threshold <= member_count`, so `quorums_overlap(1,
+/// u32::MAX)` is true; a caller checks the range first, as
+/// [`check_headless_next_set`] does.
 #[must_use]
 pub fn quorums_overlap(member_count: usize, threshold: u32) -> bool {
     // In `u64`, so every `u32` threshold doubles and every `usize` count
