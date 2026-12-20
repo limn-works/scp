@@ -19,7 +19,16 @@ use super::{
 use crate::context::leaf_owner::{KeyPositionLeaf, LeafOwner, classify_leaf};
 use crate::node::key_events::encode_key_event_frame;
 
-const SPEC_25: &str = include_str!("../../../../../../.docs/specs/25-test-vectors.md");
+/// Spec 25's text. The read sits in a `#[cfg(test)]` module of this file:
+/// the CI gate that keeps every reader of a prose file out of shipped code
+/// reads each file alone and does not follow the parent's `mod tests;`.
+#[cfg(test)]
+mod spec {
+    pub(super) const SPEC_25: &str =
+        include_str!("../../../../../../.docs/specs/25-test-vectors.md");
+}
+
+use spec::SPEC_25;
 
 /// The text of `heading`'s section, to the next `### ` or `## ` heading.
 fn section(heading: &str) -> TestResult<&'static str> {
