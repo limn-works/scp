@@ -314,14 +314,22 @@ fn multiset(routing_id: [u8; 32], blobs: &[Vec<u8>]) -> Multiset {
 // ---------------------------------------------------------------------------
 
 /// One identity whose single root key signs every event, with a commitment
-/// to one next key. Each `KeyState` it composes changes only the witnessing
-/// interval, which keeps every event legal and every snapshot distinct.
+/// to one next key. Each `KeyState` it composes rotates `#active`: it
+/// installs the key of `seed + step` and drops the predecessor's `#active`
+/// `Superseded` (§9.7.4.2 R8), which keeps every event legal and every
+/// snapshot distinct. A chain's steps are distinct and at least 3, because
+/// `seed` to `seed + 2` are its root, first `#active` and committed next
+/// key, and a key is installed at most once on a chain.
 struct Chain {
+    /// The root key's seed, from which every other key's seed is offset.
+    seed: u8,
     root: P256SecretKey,
     id: Identifier,
     snapshot: KeyStateSnapshot,
     /// `(unit, event digest)` per sequence, from the inception on.
     events: Vec<(Vec<u8>, [u8; 32])>,
+    /// The seed of the `#active` key `Current` at each sequence's event.
+    actives: Vec<u8>,
 }
 
 impl Chain {
@@ -370,8 +378,6 @@ impl Chain {
                 Self::entry(seed, EntryRole::RootMember),
                 Self::entry(seed.wrapping_add(1), EntryRole::Active),
             ],
-            witnesses: vec![Identifier::from_bytes([0x77; 32])],
-            witnessing_interval: 3600,
             service_key_role: KeyRole::Active,
             delegator: Identifier::ZERO,
         };
@@ -392,18 +398,32 @@ impl Chain {
             }),
         )?;
         Ok(Self {
+            seed,
             root,
             id: id.ok_or("an inception derives its identifier")?,
             snapshot,
             events: vec![(unit, digest)],
+            actives: vec![seed.wrapping_add(1)],
         })
     }
 
-    /// A `KeyState` at `sequence` over the event at `sequence - 1`, setting
-    /// the witnessing interval to `interval`: its unit and digest. It does
-    /// not extend `self`, so two calls at one sequence compose a fork.
-    fn key_state(&self, sequence: u64, interval: u32) -> Result<(Vec<u8>, [u8; 32]), Error> {
-        let predecessor = self.events[usize::try_from(sequence - 1)?].1;
+    /// A `KeyState` at `sequence` over the event at `sequence - 1` that
+    /// installs the key of `seed + step` as `#active` and drops the
+    /// predecessor's `#active` `Superseded`: its unit and digest. It does not
+    /// extend `self`, so two calls at one sequence with different steps
+    /// compose a fork.
+    fn key_state(&self, sequence: u64, step: u8) -> Result<(Vec<u8>, [u8; 32]), Error> {
+        let at = usize::try_from(sequence - 1)?;
+        let predecessor = self.events[at].1;
+        let mut snapshot = self.snapshot.clone();
+        snapshot.keys = vec![
+            Self::entry(self.seed, EntryRole::RootMember),
+            Self::entry(self.seed.wrapping_add(step), EntryRole::Active),
+            KeyEntry {
+                condition: KeyCondition::Superseded,
+                ..Self::entry(self.actives[at], EntryRole::Active)
+            },
+        ];
         let (unit, digest, _) = Self::sign(
             &self.root,
             &EventPreimage::key_state(KeyStateFields {
@@ -411,10 +431,7 @@ impl Chain {
                 sequence,
                 predecessor_digest: predecessor,
                 root_group: Self::root_group(),
-                key_state: KeyStateSnapshot {
-                    witnessing_interval: interval,
-                    ..self.snapshot.clone()
-                },
+                key_state: snapshot,
                 seals: Vec::new(),
             }),
         )?;
@@ -422,10 +439,11 @@ impl Chain {
     }
 
     /// Appends a `KeyState` at the next sequence.
-    fn extend(&mut self, interval: u32) -> TestResult {
+    fn extend(&mut self, step: u8) -> TestResult {
         let next = u64::try_from(self.events.len())?;
-        let event = self.key_state(next, interval)?;
+        let event = self.key_state(next, step)?;
         self.events.push(event);
+        self.actives.push(self.seed.wrapping_add(step));
         Ok(())
     }
 
@@ -473,10 +491,10 @@ struct Fork {
 impl Fork {
     fn new(seed: u8) -> Result<Self, Error> {
         let mut chain = Chain::new(seed)?;
-        for interval in [7200, 10_800, 14_400, 18_000] {
-            chain.extend(interval)?;
+        for step in [3, 4, 5, 6] {
+            chain.extend(step)?;
         }
-        let (unit_b, _) = chain.key_state(1, 21_600)?;
+        let (unit_b, _) = chain.key_state(1, 7)?;
         Ok(Self {
             f0: chain.frame(0..1)?,
             fa: chain.frame(1..2)?,
@@ -770,8 +788,8 @@ async fn withhold_branch_filters_subscribe_backfill() -> TestResult {
 async fn withhold_suffix_serves_a_truncated_prefix() -> TestResult {
     for seed in SEEDS {
         let mut chain = Chain::new(seed)?;
-        for interval in [7200, 10_800, 14_400] {
-            chain.extend(interval)?;
+        for step in [3, 4, 5] {
+            chain.extend(step)?;
         }
         let frames = [chain.frame(0..1)?, chain.frame(1..3)?, chain.frame(3..4)?];
         let node = start(NodePolicy::WithholdSuffix { from_seq: 2 }).await?;
@@ -806,8 +824,8 @@ async fn withhold_suffix_serves_a_truncated_prefix() -> TestResult {
 #[tokio::test]
 async fn withholding_leaves_blobs_outside_a_key_event_log_uncut() -> TestResult {
     let mut chain = Chain::new(0x22)?;
-    for interval in [7200, 10_800, 14_400] {
-        chain.extend(interval)?;
+    for step in [3, 4, 5] {
+        chain.extend(step)?;
     }
     let frames = vec![chain.frame(1..2)?, chain.frame(1..3)?];
     let policies = [
@@ -912,8 +930,8 @@ async fn interleaved_walks_each_serve_every_kept_blob_once() -> TestResult {
     let pad = b"pad".to_vec();
     let fork = Fork::new(0x90)?;
     let mut suffix = Chain::new(0xa4)?;
-    for interval in [7200, 10_800, 14_400] {
-        suffix.extend(interval)?;
+    for step in [3, 4, 5] {
+        suffix.extend(step)?;
     }
     let suffix_frames = [
         suffix.frame(0..1)?,
@@ -1344,8 +1362,8 @@ async fn fixed_clock_pages_a_same_second_burst() -> TestResult {
 #[tokio::test]
 async fn preload_serves_a_fork() -> TestResult {
     let chain = Chain::new(0x40)?;
-    let (unit_a, digest_a) = chain.key_state(1, 7200)?;
-    let (unit_b, digest_b) = chain.key_state(1, 10_800)?;
+    let (unit_a, digest_a) = chain.key_state(1, 3)?;
+    let (unit_b, digest_b) = chain.key_state(1, 4)?;
     assert_ne!(digest_a, digest_b);
     let inception = chain.frame(0..1)?;
     let fork_a = encode_key_event_frame(&chain.id, 1, &[&unit_a])?;
@@ -1384,7 +1402,7 @@ async fn preload_serves_a_fork() -> TestResult {
 #[tokio::test]
 async fn preload_with_an_unadmitted_frame_does_not_start() -> TestResult {
     let mut chain = Chain::new(0x80)?;
-    chain.extend(7200)?;
+    chain.extend(3)?;
     let started = start(NodePolicy::Preload {
         frames: vec![chain.frame(1..2)?],
     })
@@ -1407,7 +1425,7 @@ async fn preload_with_an_unadmitted_frame_does_not_start() -> TestResult {
 #[tokio::test]
 async fn serve_unadmitted_serves_records_the_store_refuses() -> TestResult {
     let mut chain = Chain::new(0x90)?;
-    chain.extend(7200)?;
+    chain.extend(3)?;
     let orphan = chain.frame(1..2)?;
     let stranger = Chain::new(0x94)?.frame(0..1)?;
 
@@ -1469,7 +1487,7 @@ async fn refuse_under_quota_class_returns_5001() -> TestResult {
     node.stop().await?;
 
     let mut chain = Chain::new(0x70)?;
-    chain.extend(7200)?;
+    chain.extend(3)?;
     let node = start(NodePolicy::Refuse {
         class: RefusedClass::RetainedPublicRecords,
         bound: 1,
