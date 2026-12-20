@@ -5554,7 +5554,10 @@ jobs:
   # writers in flight. The test builds scp-sqlite-pools alone, OpenSSL and SQLCipher
   # from source included, so the `sqlite-exit` output selects it. The cargo cache
   # group `sqlite-exit-windows` is warmed by the job of that name in cache-warm.yml.
-  # The timeout comes from a measured warm run and a measured cold run of this job.
+  # The timeout comes from measured runs of this job's steps on 2026-12-19: on an
+  # empty cache the job took 639 s, 522 s of it compiling OpenSSL, SQLCipher and the
+  # crate; restoring the warmed group it took 93 s, 5 s of it compiling. The test
+  # itself takes 11 to 13 s.
   sqlite-exit-windows:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.sqlite-exit == 'true'
