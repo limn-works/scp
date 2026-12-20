@@ -104,6 +104,11 @@ const KT_SYNC: &str =
 const KT_COROUTINE_BRIDGE: &str = include_str!(
     "../../../../bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/bridge/CoroutineBridge.kt"
 );
+// The public `SCP` class: an operation whose only Kotlin wrapper forwards to
+// the generated `NativeScp` without a `CoroutineBridge` method (outlet
+// registration, which takes the typed `OutletDefinition`) is visible only here.
+const KT_SCP: &str =
+    include_str!("../../../../bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt");
 
 // ---------------------------------------------------------------------------
 // Operation definitions — the expected wrapper surface
@@ -182,6 +187,7 @@ fn kt_all() -> String {
         KT_PROVENANCE,
         KT_SYNC,
         KT_COROUTINE_BRIDGE,
+        KT_SCP,
     ]
     .join("\n")
 }

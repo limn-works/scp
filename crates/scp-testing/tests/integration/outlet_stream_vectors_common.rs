@@ -97,7 +97,10 @@ pub struct VectorFile {
 #[serde(deny_unknown_fields)]
 pub struct Vector {
     pub name: String,
-    pub outlet_kind: OutletKindTag,
+    /// The protocol's `OutletKind`, in the one string form spec 05 §5.4.1
+    /// gives it ("Query" or "Action"); a vector file in any other spelling
+    /// fails to load.
+    pub outlet_kind: OutletKind,
     pub open: VectorOpen,
     pub chunks: Vec<VectorChunk>,
     pub credits: Vec<VectorCredit>,
@@ -105,22 +108,6 @@ pub struct Vector {
     pub cancel_after_chunk_index: Option<i64>,
     pub expected_end_status: EndStatus,
     pub expected_error_code: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum OutletKindTag {
-    Action,
-    Query,
-}
-
-impl OutletKindTag {
-    pub const fn to_kind(self) -> OutletKind {
-        match self {
-            Self::Action => OutletKind::Action,
-            Self::Query => OutletKind::Query,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]

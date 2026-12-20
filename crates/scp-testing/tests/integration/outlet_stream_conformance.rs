@@ -108,7 +108,7 @@ async fn open_vector(
     let invoker_pk = key.verifying_key();
     let request_id: RequestId = vec.open.request_id;
     let outlet_id: OutletId = vec.open.outlet_id.clone();
-    let kind = vec.outlet_kind.to_kind();
+    let kind = vec.outlet_kind;
 
     // §5.4.5 caveats_binding — recomputed EXACTLY or `open_stream_session`
     // rejects with `CaveatsBindingMismatch`. The live open legitimately uses the
