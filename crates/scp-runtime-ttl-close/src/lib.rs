@@ -4,7 +4,7 @@
 //! [`TtlCloseDomain`](scp_runtime_core::context::domains::TtlCloseDomain) implementation
 //! that the assembly crate `scp-runtime` installs in
 //! [`DomainHandlers`](scp_runtime_core::context::domains::DomainHandlers). Every other item is
-//! private to the crate, except the `testing`-gated `testing_access` module.
+//! private to the crate.
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
@@ -24,17 +24,6 @@ mod handler;
 mod helpers;
 #[cfg(test)]
 mod test_support;
-
-/// The items sibling domain crates' tests call directly (`testing` only).
-///
-/// A domain's tests stay beside its code (ADR-070 plan §6.1), and a few of them
-/// drive another domain's functions to set up or observe state. A sibling reaches
-/// a domain only as a dev-dependency, so these items are exported here and
-/// nowhere else; no production build compiles this module.
-#[cfg(feature = "testing")]
-pub mod testing_access {
-    pub use crate::helpers::reset_ttl_timer;
-}
 
 /// The ttl-close domain's [`TtlCloseDomain`](scp_runtime_core::context::domains::TtlCloseDomain)
 /// implementation, which the assembly's `domain_handlers()` installs.

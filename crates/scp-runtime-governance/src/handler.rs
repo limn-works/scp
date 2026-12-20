@@ -1142,6 +1142,88 @@ async fn handle_process_pending_commits_actor(
     Outcome::ok_mutated(())
 }
 
+/// Executes, once, each proposal that `events` resolves to `Approved`: the
+/// conflict detection of [`crate::helpers::clear_approved_proposal`], then
+/// [`crate::helpers::execute_governance_action`], the two steps the vote path
+/// runs. The executor, and the actor of any conflict leaf, is the proposal's
+/// proposer, the executor a direct execute with no executor uses, because a
+/// tick has no voter whose approval completed the set.
+///
+/// The tick has no caller to answer. A proposal that a governance freeze or a
+/// lost conflict holds back, or whose execute fails, stays `Approved` until a
+/// direct execute, and the tick logs the proposal id and the reason.
+async fn execute_proposals_the_tick_approved(
+    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+    deps: &ActorDeps,
+    context_id: &str,
+    events: &[scp_protocol::context::governance::GovernanceEvent],
+) {
+    use scp_protocol::context::governance::{
+        GovernanceEngine as _, GovernanceEvent, ProposalStatus,
+    };
+
+    for event in events {
+        let GovernanceEvent::ProposalResolved {
+            proposal_id,
+            status: ProposalStatus::Approved,
+        } = event
+        else {
+            continue;
+        };
+        let Some(proposer) = cell
+            .governance()
+            .engine
+            .get_proposal(proposal_id)
+            .map(|p| p.proposer_did.clone())
+        else {
+            continue;
+        };
+        let executed = match Box::pin(crate::helpers::clear_approved_proposal(
+            cell,
+            deps,
+            context_id,
+            proposal_id,
+            &proposer,
+        ))
+        .await
+        {
+            Ok(Some(hold)) => {
+                tracing::info!(
+                    context_id,
+                    proposal_id = %hex::encode(proposal_id),
+                    reason = %hold,
+                    "a proposal the governance tick approved is held back; it stays \
+                     Approved for a direct execute"
+                );
+                continue;
+            }
+            Ok(None) => Box::pin(crate::helpers::execute_governance_action(
+                cell,
+                deps,
+                context_id,
+                proposal_id,
+                None,
+                // A tick never carries an invitee KeyPackage or a migration
+                // bootstrap.
+                None,
+                None,
+            ))
+            .await
+            .map(drop),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = executed {
+            tracing::warn!(
+                context_id,
+                proposal_id = %hex::encode(proposal_id),
+                %error,
+                "a proposal the governance tick approved did not execute; it stays \
+                 Approved for a direct execute"
+            );
+        }
+    }
+}
+
 /// Run one tick of the governance timeout / consequence pipeline for
 /// THIS actor's context (phases 1 through 5), on actor-owned state.
 ///
@@ -1195,7 +1277,7 @@ pub async fn evaluate_governance_timeouts(
 
     let mls_epoch = cell.epoch().mls_epoch;
     let recovery_in_progress = cell.governance().deadlock.recovery_in_progress;
-    let active_voters = collect_active_voters(cell.governance().engine.as_ref());
+    let active_voters = collect_active_voters(&cell.governance().engine);
 
     // Class-C writes: refresh the last-known-member set, evict stale liveness
     // entries, drain the epoch-reset queue. Each is a short-lived view borrow.
@@ -1216,12 +1298,7 @@ pub async fn evaluate_governance_timeouts(
     {
         let mut view = cell.class_c_view();
         let gov = view.governance_class_c_mut();
-        result = process_pending_proposals(
-            gov.engine_mut().as_mut(),
-            &gov_ctx,
-            &departed,
-            &epoch_resets,
-        );
+        result = process_pending_proposals(gov.engine_mut(), &gov_ctx, &departed, &epoch_resets);
         let (deadlock, engine) = gov.detection_borrows();
         update_detection_state(&mut *deadlock, engine, &gov_ctx, &active_voters);
         // `detect_deadlock` reads both engine and deadlock; the same disjoint
@@ -1258,6 +1335,11 @@ pub async fn evaluate_governance_timeouts(
                 .recovery_in_progress = true;
         }
     }
+
+    // Phase 3b: a proposal the tick resolved to `Approved` (a departure
+    // completed its approval set) takes the same conflict-detection-then-execute
+    // step as a vote that completes it.
+    execute_proposals_the_tick_approved(cell, deps, &context_id, &result.events).await;
 
     // Phase 4: periodic consequence evaluation (#1531). Reuses the
     // actor-shape sweep body via direct call rather than a nested

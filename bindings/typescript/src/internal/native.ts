@@ -22,7 +22,7 @@
 
 import { createRequire } from "node:module";
 
-import { TransportError, ValidationError } from "../errors";
+import { ValidationError } from "../errors";
 import { __getNativeScp, requireAddonExport, type SCP } from "../scp";
 import type {
   BroadcastAdmissionPolicy,
@@ -774,47 +774,8 @@ export function createNativeBridge(scp: SCP): Bridge {
     },
 
     // TTL operations
-    async contextExtendTtl(
-      _handle: BridgeContextHandle,
-      _additionalSecs: number,
-    ): Promise<boolean> {
-      // The NAPI bridge does not export contextExtendTtl — scp-core's
-      // ContextManager uses contextProposeTtlExtension (governance-aware) or
-      // contextResetTtlTimer instead. These are exposed separately above.
-      throw new TransportError(
-        "contextExtendTtl is not available in the native (NAPI) bridge. " +
-          "Use contextProposeTtlExtension (governance-aware) or " +
-          "contextResetTtlTimer for TTL management in native environments.",
-        "SCP-TRANS-5004",
-      );
-    },
-
     async contextHandleTtlExpiry(handle: BridgeContextHandle): Promise<void> {
       await (native.contextHandleTtlExpiry as (h: BridgeContextHandle) => Promise<void>)(handle);
-    },
-
-    async contextProposeTtlExtension(
-      handle: BridgeContextHandle,
-      proposerDid: string,
-      extensionSecs: number,
-    ): Promise<boolean> {
-      return await (
-        native.contextProposeTtlExtension as (
-          h: BridgeContextHandle,
-          d: string,
-          s: number,
-        ) => Promise<boolean>
-      )(handle, proposerDid, extensionSecs);
-    },
-
-    async contextResetTtlTimer(
-      handle: BridgeContextHandle,
-      newDurationSecs: number,
-    ): Promise<void> {
-      await (native.contextResetTtlTimer as (h: BridgeContextHandle, s: number) => Promise<void>)(
-        handle,
-        newDurationSecs,
-      );
     },
 
     // Economic policy (§19.3)

@@ -10,8 +10,8 @@ keywords = ["protocol", "context", "governance", "encryption"]
 categories = ["cryptography", "network-programming"]
 
 [features]
-# Turns on `scp-runtime-core/testing` and compiles this crate's `testing_access`
-# module, which other runtime crates' tests call. Only test builds enable it.
+# Turns on `scp-runtime-core/testing` for this crate's tests and for sibling
+# crates' test Supervisors. Only test builds enable it.
 testing = ["scp-runtime-core/testing", "scp-runtime-types/testing"]
 
 [dependencies]
@@ -24,7 +24,6 @@ scp-protocol = { workspace = true }
 scp-platform = { workspace = true }
 scp-event-log = { workspace = true }
 async-trait = { workspace = true }
-sha2 = { workspace = true }
 hex = { workspace = true }
 tracing = { workspace = true }
 

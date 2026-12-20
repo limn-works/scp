@@ -21,7 +21,7 @@
 //! # Timer ownership (ADR-049 Decision-1 / finding A3)
 //!
 //! The TTL timer is an ACTOR-OWNED arm. The actor-shape `start_ttl_timer`
-//! / `reset_ttl_timer` record the convergent
+//! records the convergent
 //! `state.ttl.timer.deadline_unix_secs` on actor-owned state via
 //! [`ttl_close_helpers::start_ttl_timer`](crate::helpers)
 //! — they no longer spawn a supervisor `task_set` timer task. The actor's
@@ -66,16 +66,6 @@ pub async fn dispatch(
         TtlCloseCommand::StartTtlTimer { payload, reply } => {
             let p = *payload;
             handle_start_ttl_timer(cell, &p.params, p.deadline_override, reply)
-        }
-        TtlCloseCommand::ExtendTtl {
-            context_id,
-            member_did,
-            proposed_duration,
-            reply,
-        } => handle_extend_ttl(cell, deps, context_id, member_did, proposed_duration, reply).await,
-        TtlCloseCommand::ResetTtlTimer { payload, reply } => {
-            let p = *payload;
-            handle_reset_ttl_timer(cell, deps, p.context_id, p.duration, reply).await
         }
         TtlCloseCommand::ExecuteTtlClose { payload, reply } => {
             let p = *payload;
@@ -133,87 +123,6 @@ fn handle_start_ttl_timer(
 
     let _ = reply.send(Ok(()));
     Outcome::ok_mutated(())
-}
-
-/// Handle [`TtlCloseCommand::ExtendTtl`] against actor-owned state.
-async fn handle_extend_ttl(
-    cell: &mut ClassSCell,
-    deps: &ActorDeps,
-    context_id: String,
-    member_did: scp_did::DID,
-    proposed_duration: std::time::Duration,
-    reply: oneshot::Sender<Result<bool, ContextError>>,
-) -> Outcome<()> {
-    // `propose_ttl_extension` awaits its best-effort persist (async
-    // `ContextPersistence`, ADR-049 Decision 7); wrap in `async { ... }`
-    // so the timeout budget still bounds the persist + any mutex contention.
-    let extend_fut = async {
-        crate::helpers::propose_ttl_extension(
-            cell,
-            deps,
-            &context_id,
-            &member_did,
-            proposed_duration,
-        )
-        .await
-    };
-
-    let (outcome, reply_result) = match tokio::time::timeout(HANDLER_TIMEOUT, extend_fut).await {
-        Ok(Ok(unanimous)) => (Outcome::ok_mutated(()), Ok(unanimous)),
-        Ok(Err(e)) => {
-            let sketch = outcome_error_sketch(&e);
-            (Outcome::err_mutated(sketch), Err(e))
-        }
-        Err(_elapsed) => {
-            let err = ContextError::TransportTimeout(format!(
-                "propose_ttl_extension exceeded {HANDLER_TIMEOUT:?} budget for context {context_id}"
-            ));
-            let sketch = outcome_error_sketch(&err);
-            (Outcome::err_mutated(sketch), Err(err))
-        }
-    };
-
-    let _ = reply.send(reply_result);
-    outcome
-}
-
-/// Handle [`TtlCloseCommand::ResetTtlTimer`] against actor-owned state.
-///
-/// Re-records the TTL deadline (a Class-C write) after its `TtlExtended` leaf
-/// is stored, and persists best-effort, via
-/// [`crate::helpers::reset_ttl_timer`]; replies with the
-/// reset's error when the leaf could not be stored. The persist is the
-/// only I/O, so the `HANDLER_TIMEOUT` wrap bounds it (ADR-049 finding A3 — the
-/// deadline itself is re-derived into a one-shot sleep by the actor's
-/// `reconcile_timers`, no task is spawned).
-async fn handle_reset_ttl_timer(
-    cell: &mut ClassSCell,
-    deps: &ActorDeps,
-    context_id: String,
-    new_duration: std::time::Duration,
-    reply: oneshot::Sender<Result<(), ContextError>>,
-) -> Outcome<()> {
-    let reset_fut = crate::helpers::reset_ttl_timer(cell, deps, &context_id, new_duration);
-
-    let (outcome, reply_result) = match tokio::time::timeout(HANDLER_TIMEOUT, reset_fut).await {
-        Ok(Ok(())) => (Outcome::ok_mutated(()), Ok(())),
-        // The reset failed before changing the deadline or the consent tally
-        // (spec section 17.3, "Event log write failures").
-        Ok(Err(err)) => {
-            let sketch = outcome_error_sketch(&err);
-            (Outcome::err(sketch), Err(err))
-        }
-        Err(_elapsed) => {
-            let err = ContextError::TransportTimeout(format!(
-                "reset_ttl_timer exceeded {HANDLER_TIMEOUT:?} budget for context {context_id}"
-            ));
-            let sketch = outcome_error_sketch(&err);
-            (Outcome::err_mutated(sketch), Err(err))
-        }
-    };
-
-    let _ = reply.send(reply_result);
-    outcome
 }
 
 /// Handle [`TtlCloseCommand::ExecuteTtlClose`] against actor-owned state.

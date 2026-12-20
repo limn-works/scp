@@ -2057,13 +2057,32 @@ async fn threshold_creation_rejected_when_ceiling_lacks_governance_vote() {
     assert!(manager.get_role_state("ctx-voteless").await.is_none());
 }
 
+/// The TTL the every-member tests below give their contexts.
+const TTL_SECS: u64 = 86_400;
+
+/// The `TtlExtended` payloads in `ctx_id`'s event log.
+fn ttl_extended_payloads(
+    manager: &Supervisor,
+    ctx_id: &str,
+) -> Vec<scp_event_log::payload::TtlExtendedPayload> {
+    manager
+        .event_log_entries(&scp_protocol::context::context_id_bytes(ctx_id))
+        .unwrap()
+        .expect("an active context has an event log")
+        .iter()
+        .filter(|e| e.event_type == scp_event_log::EventType::TtlExtended)
+        .map(|e| scp_event_log::payload::decode_payload(&e.payload).expect("TtlExtended payload"))
+        .collect()
+}
+
 #[tokio::test]
 async fn ac10_extend_ttl_action() {
-    let manager = new_manager();
+    let manager = new_manager_with_real_event_log();
     let ctx_id = "ctx-extend-ttl";
     let params = ContextParams {
         ceiling: governance_ceiling(),
         governance: GovernanceModel::SingleAdmin,
+        ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
         ..ContextParams::default()
     };
     let _handle = manager
@@ -2083,8 +2102,14 @@ async fn ac10_extend_ttl_action() {
         )
         .await
         .unwrap();
-    // SingleAdmin: auto-approved.
+    // The only member's approval is every member's approval.
     assert_eq!(proposal.status, ProposalStatus::Approved);
+    let extended = ttl_extended_payloads(&manager, ctx_id);
+    assert_eq!(extended.len(), 1);
+    assert_eq!(
+        extended[0].new_deadline_unix - extended[0].old_deadline_unix,
+        3600
+    );
 }
 
 #[tokio::test]
@@ -2195,9 +2220,10 @@ async fn ac10_restore_write_access_action() {
 
 #[tokio::test]
 async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
-    // ExtendTtl requires unanimous consent per spec §5.10, even in a
-    // Threshold context. The engine should require all signers to approve.
-    let manager = new_manager();
+    // ExtendTtl executes only with every current member's approval, in every
+    // model, Threshold included (spec 05 §5.10.1 step 2; spec 07 §7.3.1.1,
+    // the approvals table): the model threshold of 2 does not execute it.
+    let manager = new_manager_with_real_event_log();
     let ctx_id = "ctx-ttl-unanimity";
     let params = ContextParams {
         ceiling: governance_ceiling(),
@@ -2205,6 +2231,7 @@ async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
         },
+        ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
         ..ContextParams::default()
     };
     let _handle = manager
@@ -2231,14 +2258,12 @@ async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
         )
         .await
         .unwrap();
-    // Still pending — unanimity override means all 3 signers needed, not just 2.
     assert_eq!(proposal.status, ProposalStatus::Pending);
 
-    // Bob's approval reaches the threshold of 2, and the execution refuses
-    // the extension: ExtendTtl needs every member's approval, and Carol, a
-    // member, has not given hers.
+    // Bob's approval reaches the model threshold of 2; the proposal still
+    // waits for Carol, a member, and nothing executes.
     let sk_bob = signing_key_for_did(&bob());
-    let refused = manager
+    let (status, _) = manager
         .vote_on_proposal(
             ctx_id,
             &proposal.proposal_id,
@@ -2246,11 +2271,34 @@ async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
             true,
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_bob.clone()),
         )
-        .await;
-    assert!(
-        matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("unanimous")),
-        "{refused:?}"
+        .await
+        .unwrap();
+    assert_eq!(status, ProposalStatus::Pending);
+    assert!(ttl_extended_payloads(&manager, ctx_id).is_empty());
+
+    // Carol's approval is accepted, and the extension executes.
+    let sk_carol = signing_key_for_did(&carol());
+    let (status, _) = manager
+        .vote_on_proposal(
+            ctx_id,
+            &proposal.proposal_id,
+            &carol(),
+            true,
+            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_carol.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, ProposalStatus::Approved);
+    let extended = ttl_extended_payloads(&manager, ctx_id);
+    assert_eq!(extended.len(), 1);
+    assert_eq!(
+        extended[0].new_deadline_unix - extended[0].old_deadline_unix,
+        7200
     );
+    assert_eq!(extended[0].proposal_id, proposal.proposal_id);
+    let mut every_member = vec![alice().to_string(), bob().to_string(), carol().to_string()];
+    every_member.sort_unstable();
+    assert_eq!(extended[0].consenting_members, every_member);
 }
 
 // =========================================================================
@@ -2260,7 +2308,7 @@ async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
 #[tokio::test]
 async fn ac12_promote_context_requires_unanimity_in_majority() {
     use scp_protocol::context::params::PromotionPolicy;
-    let manager = new_manager();
+    let manager = new_manager_with_real_event_log();
     let ctx_id = "ctx-promote-unanimity";
     let params = ContextParams {
         ceiling: governance_ceiling(),
@@ -2268,6 +2316,7 @@ async fn ac12_promote_context_requires_unanimity_in_majority() {
             eligible_voters: vec![alice(), bob(), carol()],
         },
         promotion_policy: PromotionPolicy::Promotable,
+        ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
         ..ContextParams::default()
     };
     let _handle = manager
@@ -2354,7 +2403,8 @@ async fn ac12_promote_context_requires_unanimity_in_majority() {
         .unwrap();
     assert_eq!(add_carol_status, ProposalStatus::Approved);
 
-    // Now propose PromoteContext.
+    // Now propose PromoteContext: it waits for every member, the model's
+    // majority of 2 included.
     let (proposal, _, _) = manager
         .propose_governance_action(
             ctx_id,
@@ -2364,26 +2414,10 @@ async fn ac12_promote_context_requires_unanimity_in_majority() {
         )
         .await
         .unwrap();
-    // Should be pending — PromoteContext requires unanimity per §5.10.
     assert_eq!(proposal.status, ProposalStatus::Pending);
 
-    // Alice explicitly approves.
-    let (_, _) = manager
-        .vote_on_proposal(
-            ctx_id,
-            &proposal.proposal_id,
-            &alice(),
-            true,
-            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
-        )
-        .await
-        .unwrap();
-
-    // Bob approves (2/3 — majority met at engine level).
-    // The vote_on_proposal call will trigger auto-execution when Approved,
-    // but the unanimity override at execution should cause an error because
-    // Carol hasn't approved yet.
-    let vote_result = manager
+    // Bob's approval makes 2 of 3, a majority; the proposal still waits.
+    let (status, _) = manager
         .vote_on_proposal(
             ctx_id,
             &proposal.proposal_id,
@@ -2391,19 +2425,30 @@ async fn ac12_promote_context_requires_unanimity_in_majority() {
             true,
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_bob.clone()),
         )
-        .await;
+        .await
+        .unwrap();
+    assert_eq!(status, ProposalStatus::Pending);
+    let params = manager.context_params(ctx_id).await.expect("params");
+    assert_eq!(params.ttl, Some(std::time::Duration::from_secs(TTL_SECS)));
 
-    // The unanimity override enforced at execution level means the promotion
-    // fails — the engine approves at majority but execution requires all 3
-    // members to have voted Approve. Carol hasn't voted, so the execution
-    // check rejects with PermissionDenied.
-    assert!(
-        vote_result.is_err(),
-        "PromoteContext should fail without unanimous consent from all members"
-    );
-    assert!(
-        matches!(vote_result.unwrap_err(), ContextError::PermissionDenied(msg) if msg.contains("unanimous")),
-        "expected unanimous consent error"
+    // Carol's approval completes every member's, and the promotion executes.
+    let sk_carol = signing_key_for_did(&carol());
+    let (status, _) = manager
+        .vote_on_proposal(
+            ctx_id,
+            &proposal.proposal_id,
+            &carol(),
+            true,
+            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_carol.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, ProposalStatus::Approved);
+    let params = manager.context_params(ctx_id).await.expect("params");
+    assert_eq!(params.ttl, None, "promotion clears the TTL");
+    assert_eq!(
+        params.memory_scope,
+        scp_protocol::context::params::MemoryScope::Full
     );
 }
 
@@ -5756,4 +5801,1927 @@ async fn threshold_creation_refuses_a_repeated_signer_and_65_signers() {
             "{ctx_id}"
         );
     }
+}
+
+// =========================================================================
+// The every-member rule (spec 05 §5.10.1 step 2; spec 07 §7.3.1.1, the
+// approvals table; ADR-066 decision 15): an `ExtendTtl` or `PromoteContext`
+// executes once every current member has approved, in every governance
+// model. Each test proposes through `Supervisor::propose_governance_action_checked`
+// and approves through `GovernanceCommand::ApproveGovernanceProposal`, over
+// the engine `create_context` installs, the production Merkle event log and
+// a persistence backend whose snapshots the test reads.
+// =========================================================================
+
+/// The clock every every-member context starts at.
+const EM_T0: u64 = 1_700_000_000;
+/// The TTL of every every-member context: long enough that no test reaches it.
+const EM_TTL_SECS: u64 = 30 * 86_400;
+/// The extension every `ExtendTtl` below asks for.
+const EM_EXTENSION_SECS: u64 = 3_600;
+
+/// A `ContextPersistence` that keeps each flushed snapshot for the test to
+/// read.
+#[derive(Clone, Default)]
+struct SnapshotStore {
+    snapshots: Arc<dashmap::DashMap<String, scp_runtime_core::context::state::ContextSnapshot>>,
+}
+
+#[async_trait::async_trait]
+impl scp_runtime_core::context::persistence::ContextPersistence for SnapshotStore {
+    async fn persist_context(
+        &self,
+        id: &str,
+        snap: &scp_runtime_core::context::state::ContextSnapshot,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.snapshots.insert(id.to_owned(), snap.clone());
+        Ok(())
+    }
+    async fn load_context(
+        &self,
+        id: &str,
+    ) -> Result<
+        Option<scp_runtime_core::context::state::ContextSnapshot>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        Ok(self.snapshots.get(id).map(|s| s.value().clone()))
+    }
+    async fn delete_context(
+        &self,
+        _: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(())
+    }
+    async fn list_persisted_contexts(
+        &self,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self.snapshots.iter().map(|e| e.key().clone()).collect())
+    }
+}
+
+/// The state a proposal starts from: the flushed snapshot and the number of
+/// decision leaves already in the log.
+struct Before {
+    snapshot: scp_runtime_core::context::state::ContextSnapshot,
+    leaves: usize,
+}
+
+/// A Supervisor over the production Merkle event log, a test clock and a
+/// snapshot store.
+struct EveryMember {
+    sup: Arc<Supervisor>,
+    clock: Arc<scp_clock::TestClock>,
+    store: SnapshotStore,
+    /// While set, every event-log read fails, so an execute stops before its
+    /// first effect and leaves the proposal `Approved` (spec 17 §17.3).
+    fail_reads: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The production `MerkleEventLogProvider`, whose reads fail while
+/// `fail_reads` is set; appends always reach it.
+struct ReadFaultLog {
+    inner: scp_runtime_core::context::providers::MerkleEventLogProvider,
+    fail_reads: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl scp_runtime_core::context::builder::ContextEventLogProvider for ReadFaultLog {
+    async fn init_event_log(
+        &self,
+        id: &[u8; 32],
+    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+        self.inner.init_event_log(id).await
+    }
+    async fn append_event(
+        &self,
+        id: &[u8; 32],
+        event: scp_event_log::EventType,
+        actor: &str,
+        payload: scp_event_log::EventPayload,
+        timestamp_secs: u64,
+    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+        self.inner
+            .append_event(id, event, actor, payload, timestamp_secs)
+            .await
+    }
+    async fn append_event_after_side_effect(
+        &self,
+        id: &[u8; 32],
+        event: scp_event_log::EventType,
+        actor: &str,
+        payload: scp_event_log::EventPayload,
+        timestamp_secs: u64,
+    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+        self.inner
+            .append_event_after_side_effect(id, event, actor, payload, timestamp_secs)
+            .await
+    }
+    async fn destroy_event_log(
+        &self,
+        id: &[u8; 32],
+    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+        self.inner.destroy_event_log(id).await
+    }
+    fn release_event_log(&self, id: &[u8; 32]) {
+        self.inner.release_event_log(id);
+    }
+    fn event_log_entries(
+        &self,
+        id: &[u8; 32],
+    ) -> Result<Option<Vec<scp_event_log::Event>>, ContextError> {
+        if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ContextError::EventLogFailed(
+                "injected event log read failure".to_owned(),
+            ));
+        }
+        self.inner.event_log_entries(id)
+    }
+}
+
+/// The action under test.
+#[derive(Clone, Copy, Debug)]
+enum Subject {
+    ExtendTtl,
+    PromoteContext,
+}
+
+impl Subject {
+    const fn action(self) -> GovernanceAction {
+        match self {
+            Self::ExtendTtl => GovernanceAction::ExtendTtl {
+                additional_secs: EM_EXTENSION_SECS,
+            },
+            Self::PromoteContext => GovernanceAction::PromoteContext,
+        }
+    }
+}
+
+fn signer(did: &DID) -> scp_runtime_core::context::actor::CommandSigner {
+    scp_runtime_core::context::actor::CommandSigner::local_ed25519(signing_key_for_did(did))
+}
+
+impl EveryMember {
+    fn new() -> Self {
+        use scp_runtime_core::context::providers::MerkleEventLogProvider;
+        let clock = Arc::new(scp_clock::TestClock::new(EM_T0));
+        let store = SnapshotStore::default();
+        let fail_reads = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sup = Supervisor::with_providers(
+            Arc::new(NodeMlsFactory::new(
+                "did:dht:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_owned(),
+                Arc::new(scp_clock::SystemClock),
+            )),
+            Box::new(MockTransport::connected()),
+            Box::new(ReadFaultLog {
+                inner: MerkleEventLogProvider::new(),
+                fail_reads: Arc::clone(&fail_reads),
+            }),
+            mock_key_resolver(),
+            Some(Box::new(store.clone())),
+            None,
+            None,
+            Some(Arc::clone(&clock) as Arc<dyn scp_clock::Clock>),
+            Arc::new(
+                scp_runtime_types::crypto::mls::storage_adapter::SpawnBlockingStorageAdapter::new(
+                    Arc::new(scp_platform::in_memory::InMemoryStorage::new()),
+                ),
+            ),
+            scp_runtime::domain_handlers(),
+        );
+        Self {
+            sup,
+            clock,
+            store,
+            fail_reads,
+        }
+    }
+
+    /// Creates `ctx_id` with Alice as creator, a TTL unless `ttl` is false,
+    /// and the promotion policy `promotion`; inserts each of `others` with
+    /// its role.
+    async fn create(
+        &self,
+        ctx_id: &str,
+        governance: GovernanceModel,
+        ttl: bool,
+        promotion: scp_protocol::context::params::PromotionPolicy,
+        others: &[(DID, &str)],
+    ) -> scp_runtime_core::context::ContextHandle {
+        let handle = self
+            .sup
+            .create_context(
+                ctx_id.into(),
+                ContextParams {
+                    ceiling: governance_ceiling(),
+                    governance,
+                    promotion_policy: promotion,
+                    ttl: ttl.then(|| std::time::Duration::from_secs(EM_TTL_SECS)),
+                    ..ContextParams::default()
+                },
+                alice(),
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect("create the context");
+        for (did, role) in others {
+            self.sup
+                .test_insert_member(ctx_id, did.clone(), role)
+                .await
+                .expect("insert a member");
+        }
+        handle
+    }
+
+    async fn propose(
+        &self,
+        ctx_id: &str,
+        proposer: &DID,
+        action: GovernanceAction,
+    ) -> Result<scp_protocol::context::governance::GovernanceProposal, ContextError> {
+        self.sup
+            .propose_governance_action_checked(ctx_id, proposer, action, &signer(proposer))
+            .await
+            .map(|outcome| outcome.proposal)
+    }
+
+    async fn approve(
+        &self,
+        ctx_id: &str,
+        proposal_id: &[u8; 32],
+        voter: &DID,
+    ) -> Result<ProposalStatus, ContextError> {
+        self.vote(ctx_id, proposal_id, voter, true).await
+    }
+
+    async fn reject(
+        &self,
+        ctx_id: &str,
+        proposal_id: &[u8; 32],
+        voter: &DID,
+    ) -> Result<ProposalStatus, ContextError> {
+        self.vote(ctx_id, proposal_id, voter, false).await
+    }
+
+    async fn vote(
+        &self,
+        ctx_id: &str,
+        proposal_id: &[u8; 32],
+        voter: &DID,
+        approve: bool,
+    ) -> Result<ProposalStatus, ContextError> {
+        use scp_runtime_core::context::actor::commands::{
+            GovernanceCommand, VoteOnProposalPayload,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let payload = Box::new(VoteOnProposalPayload {
+            context_id: ctx_id.to_owned(),
+            proposal_id: *proposal_id,
+            voter_did: voter.clone(),
+            signer: signer(voter),
+        });
+        let cmd = if approve {
+            GovernanceCommand::ApproveGovernanceProposal { payload, reply: tx }
+        } else {
+            GovernanceCommand::RejectGovernanceProposal { payload, reply: tx }
+        };
+        self.sup
+            .dispatch_governance_command(cmd)
+            .await
+            .expect("dispatch the vote");
+        rx.await.expect("the actor replies")
+    }
+
+    async fn execute(
+        &self,
+        ctx_id: &str,
+        proposal_id: &[u8; 32],
+    ) -> Result<GovernanceActionResult, ContextError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.sup
+            .dispatch_governance_command(
+                scp_runtime_core::context::actor::commands::GovernanceCommand::ExecuteGovernanceAction {
+                    payload: Box::new(
+                        scp_runtime_core::context::actor::commands::ExecuteGovernanceActionPayload {
+                            context_id: ctx_id.to_owned(),
+                            proposal_id: *proposal_id,
+                        },
+                    ),
+                    reply: tx,
+                },
+            )
+            .await
+            .expect("dispatch the execute");
+        rx.await.expect("the actor replies")
+    }
+
+    async fn status(&self, ctx_id: &str, proposal_id: &[u8; 32]) -> ProposalStatus {
+        self.sup
+            .get_proposal(ctx_id, proposal_id)
+            .await
+            .expect("the proposal is tracked")
+            .status
+    }
+
+    /// The context's snapshot after a flush.
+    async fn snapshot(&self, ctx_id: &str) -> scp_runtime_core::context::state::ContextSnapshot {
+        self.sup.flush_all_contexts().await.expect("flush");
+        self.store
+            .snapshots
+            .get(ctx_id)
+            .expect("the context persisted")
+            .value()
+            .clone()
+    }
+
+    async fn before(&self, ctx_id: &str) -> Before {
+        Before {
+            snapshot: self.snapshot(ctx_id).await,
+            leaves: self.decision_leaves(ctx_id).len(),
+        }
+    }
+
+    /// The `TtlExtended`, `TtlExtensionRejected` and `GovernanceActionExecuted`
+    /// leaves in the context's log.
+    fn decision_leaves(&self, ctx_id: &str) -> Vec<scp_event_log::Event> {
+        self.sup
+            .event_log_entries(&scp_protocol::context::context_id_bytes(ctx_id))
+            .expect("read the log")
+            .expect("the log is loaded")
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.event_type,
+                    scp_event_log::EventType::TtlExtended
+                        | scp_event_log::EventType::TtlExtensionRejected
+                        | scp_event_log::EventType::GovernanceActionExecuted
+                )
+            })
+            .collect()
+    }
+
+    /// The decision leaves that landed after `before`.
+    fn new_leaves(&self, ctx_id: &str, before: &Before) -> Vec<scp_event_log::Event> {
+        self.decision_leaves(ctx_id).split_off(before.leaves)
+    }
+
+    fn ttl_extended(&self, ctx_id: &str) -> Vec<scp_event_log::payload::TtlExtendedPayload> {
+        self.decision_leaves(ctx_id)
+            .iter()
+            .filter(|e| e.event_type == scp_event_log::EventType::TtlExtended)
+            .map(|e| scp_event_log::payload::decode_payload(&e.payload).expect("TtlExtended"))
+            .collect()
+    }
+
+    /// Asserts that `proposal_id` is waiting and nothing was decided:
+    /// `Pending`, no decision leaf, the deadline and scope as `before`, and a
+    /// direct execute refused.
+    async fn assert_waiting(
+        &self,
+        ctx_id: &str,
+        proposal_id: &[u8; 32],
+        before: &Before,
+        case: &str,
+    ) {
+        assert_eq!(
+            self.status(ctx_id, proposal_id).await,
+            ProposalStatus::Pending,
+            "{case}"
+        );
+        assert!(
+            self.new_leaves(ctx_id, before).is_empty(),
+            "{case}: no leaf"
+        );
+        let now = self.snapshot(ctx_id).await;
+        assert_eq!(
+            now.ttl_deadline_secs, before.snapshot.ttl_deadline_secs,
+            "{case}"
+        );
+        assert_eq!(
+            now.context_params.memory_scope, before.snapshot.context_params.memory_scope,
+            "{case}"
+        );
+        let refused = self.execute(ctx_id, proposal_id).await;
+        assert!(
+            matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("not approved (status: Pending)")),
+            "{case}: a direct execute is refused, got {refused:?}"
+        );
+    }
+
+    /// Asserts that `subject` executed over `members`.
+    async fn assert_executed(
+        &self,
+        ctx_id: &str,
+        subject: Subject,
+        members: &[DID],
+        before: &Before,
+        case: &str,
+    ) {
+        let now = self.snapshot(ctx_id).await;
+        match subject {
+            Subject::ExtendTtl => {
+                let base = before.snapshot.ttl_deadline_secs.expect("a TTL deadline");
+                assert_eq!(
+                    now.ttl_deadline_secs,
+                    Some(base + EM_EXTENSION_SECS),
+                    "{case}: the deadline rises by additional_secs"
+                );
+                let leaves = self.ttl_extended(ctx_id);
+                assert_eq!(leaves.len(), 1, "{case}: one TtlExtended leaf");
+                assert_eq!(
+                    self.new_leaves(ctx_id, before)
+                        .iter()
+                        .map(|e| e.event_type)
+                        .collect::<Vec<_>>(),
+                    vec![
+                        scp_event_log::EventType::TtlExtended,
+                        scp_event_log::EventType::GovernanceActionExecuted
+                    ],
+                    "{case}"
+                );
+                let mut sorted: Vec<String> = members.iter().map(ToString::to_string).collect();
+                sorted.sort_unstable();
+                assert_eq!(leaves[0].consenting_members, sorted, "{case}");
+                assert_eq!(leaves[0].old_deadline_unix, base, "{case}");
+            }
+            Subject::PromoteContext => {
+                assert_eq!(now.ttl_deadline_secs, None, "{case}: no deadline");
+                assert_eq!(now.context_params.ttl, None, "{case}: no TTL");
+                assert_eq!(now.context_params.memory_scope, MemoryScope::Full, "{case}");
+            }
+        }
+    }
+}
+
+/// One row of the per-model table: a governance model, the members beyond
+/// Alice with their roles, and a setup step that runs before the proposal.
+struct Row {
+    name: &'static str,
+    governance: GovernanceModel,
+    others: Vec<(DID, &'static str)>,
+    suspend_carol_vote: bool,
+}
+
+fn every_member_rows() -> Vec<Row> {
+    vec![
+        Row {
+            name: "SingleAdmin A, B",
+            governance: GovernanceModel::SingleAdmin,
+            others: vec![(bob(), "member")],
+            suspend_carol_vote: false,
+        },
+        Row {
+            name: "SingleAdmin A, B, C",
+            governance: GovernanceModel::SingleAdmin,
+            others: vec![(bob(), "member"), (carol(), "member")],
+            suspend_carol_vote: false,
+        },
+        Row {
+            name: "Threshold 2 of A, B, C",
+            governance: GovernanceModel::Threshold {
+                threshold: 2,
+                signers: vec![alice(), bob(), carol()],
+            },
+            others: vec![(bob(), "member"), (carol(), "member")],
+            suspend_carol_vote: false,
+        },
+        Row {
+            name: "Majority A, B, C",
+            governance: GovernanceModel::Majority {
+                eligible_voters: vec![alice(), bob(), carol()],
+            },
+            others: vec![(bob(), "member"), (carol(), "member")],
+            suspend_carol_vote: false,
+        },
+        Row {
+            name: "Unanimity A, B, C",
+            governance: GovernanceModel::Unanimity {
+                eligible_voters: vec![alice(), bob(), carol()],
+            },
+            others: vec![(bob(), "member"), (carol(), "member")],
+            suspend_carol_vote: false,
+        },
+        Row {
+            name: "Majority A, B; C without GovernanceVote",
+            governance: GovernanceModel::Majority {
+                eligible_voters: vec![alice(), bob()],
+            },
+            others: vec![(bob(), "member"), (carol(), "member")],
+            suspend_carol_vote: false,
+        },
+        Row {
+            name: "Unanimity A, B; C's GovernanceVote suspended",
+            governance: GovernanceModel::Unanimity {
+                eligible_voters: vec![alice(), bob()],
+            },
+            // Bob approves the suspension through the checked vote path,
+            // which needs his GovernanceVote; an admin holds it.
+            others: vec![(bob(), "admin"), (carol(), "admin")],
+            suspend_carol_vote: true,
+        },
+        Row {
+            name: "SingleAdmin, one member",
+            governance: GovernanceModel::SingleAdmin,
+            others: vec![],
+            suspend_carol_vote: false,
+        },
+        Row {
+            name: "Unanimity, one member",
+            governance: GovernanceModel::Unanimity {
+                eligible_voters: vec![alice()],
+            },
+            others: vec![],
+            suspend_carol_vote: false,
+        },
+    ]
+}
+
+/// Runs every row of the per-model table for `subject`: members approve in
+/// order, Alice (the proposer) first; below the last member's approval the
+/// proposal waits and nothing is decided; the last approval executes it.
+async fn run_every_member_table(subject: Subject) {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    for (i, row) in every_member_rows().into_iter().enumerate() {
+        let ctx_id = format!("ctx-every-member-{subject:?}-{i}");
+        let case = format!("{subject:?}, {}", row.name);
+        h.create(
+            &ctx_id,
+            row.governance.clone(),
+            true,
+            PromotionPolicy::Promotable,
+            &row.others,
+        )
+        .await;
+        if row.suspend_carol_vote {
+            let (suspend, _, _) = h
+                .sup
+                .propose_governance_action(
+                    &ctx_id,
+                    &alice(),
+                    GovernanceAction::SuspendCapability {
+                        did: carol(),
+                        capabilities: vec![Capability::GovernanceVote],
+                    },
+                    &signer(&alice()),
+                )
+                .await
+                .expect("propose the suspension");
+            let suspended = h.approve(&ctx_id, &suspend.proposal_id, &bob()).await;
+            assert!(
+                matches!(suspended, Ok(ProposalStatus::Approved)),
+                "{case}: the suspension executes, got {suspended:?}"
+            );
+            let roles = h.sup.get_role_state(&ctx_id).await.expect("role state");
+            assert!(
+                roles.denies(carol().as_ref(), &Capability::GovernanceVote),
+                "{case}: Carol's GovernanceVote is suspended"
+            );
+        }
+        if row.name.contains("without GovernanceVote") {
+            let roles = h.sup.get_role_state(&ctx_id).await.expect("role state");
+            assert!(
+                !roles
+                    .effective_capabilities(carol().as_ref())
+                    .contains(&Capability::GovernanceVote),
+                "{case}: Carol holds no GovernanceVote"
+            );
+        }
+        let mut members = vec![alice()];
+        members.extend(row.others.iter().map(|(did, _)| did.clone()));
+        let before = h.before(&ctx_id).await;
+
+        let proposal = h
+            .propose(&ctx_id, &alice(), subject.action())
+            .await
+            .unwrap_or_else(|e| panic!("{case}: propose: {e:?}"));
+        let id = proposal.proposal_id;
+        if members.len() == 1 {
+            assert_eq!(proposal.status, ProposalStatus::Approved, "{case}");
+            h.assert_executed(&ctx_id, subject, &members, &before, &case)
+                .await;
+            continue;
+        }
+        h.assert_waiting(&ctx_id, &id, &before, &format!("{case} at 1"))
+            .await;
+        for (count, voter) in members.iter().enumerate().skip(1) {
+            let status = h
+                .approve(&ctx_id, &id, voter)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {voter}'s approval is accepted: {e:?}"));
+            if count + 1 < members.len() {
+                assert_eq!(status, ProposalStatus::Pending, "{case} at {}", count + 1);
+                h.assert_waiting(&ctx_id, &id, &before, &format!("{case} at {}", count + 1))
+                    .await;
+            } else {
+                assert_eq!(status, ProposalStatus::Approved, "{case}");
+                h.assert_executed(&ctx_id, subject, &members, &before, &case)
+                    .await;
+            }
+        }
+        // Carol's approval counted above only because the action is one every
+        // member approves: her vote on any other action is still refused.
+        if row.suspend_carol_vote || row.name.contains("without GovernanceVote") {
+            let change_role = h
+                .propose(
+                    &ctx_id,
+                    &alice(),
+                    GovernanceAction::ChangeRole {
+                        did: bob(),
+                        new_role: "moderator".into(),
+                    },
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{case}: propose ChangeRole: {e:?}"));
+            let refused = h.approve(&ctx_id, &change_role.proposal_id, &carol()).await;
+            assert!(
+                matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("governance:vote")),
+                "{case}: Carol's vote on a ChangeRole is refused, got {refused:?}"
+            );
+        }
+    }
+}
+
+/// A `Reject` from any member ends an `ExtendTtl` as rejected (spec 05
+/// §5.10.1 step 6): Bob's rejection makes the proposal `Rejected` naming him,
+/// no leaf lands, the deadline is unchanged, and a direct execute is refused.
+#[tokio::test]
+async fn a_rejection_from_any_member_ends_the_extension() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-rejected";
+    let (_handle, id, before) = three_member_extension(&h, ctx_id, &[]).await;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    h.sup
+        .dispatch_governance_command(
+            scp_runtime_core::context::actor::commands::GovernanceCommand::RejectGovernanceProposal {
+                payload: Box::new(
+                    scp_runtime_core::context::actor::commands::VoteOnProposalPayload {
+                        context_id: ctx_id.to_owned(),
+                        proposal_id: id,
+                        voter_did: bob(),
+                        signer: signer(&bob()),
+                    },
+                ),
+                reply: tx,
+            },
+        )
+        .await
+        .expect("dispatch the rejection");
+    let status = rx
+        .await
+        .expect("the actor replies")
+        .expect("Bob's rejection is accepted");
+    assert_eq!(
+        status,
+        ProposalStatus::Rejected {
+            reason: scp_protocol::context::governance::RejectionReason::UnanimityBroken {
+                rejector: bob()
+            }
+        }
+    );
+    assert!(h.new_leaves(ctx_id, &before).is_empty(), "no leaf");
+    assert_eq!(
+        h.snapshot(ctx_id).await.ttl_deadline_secs,
+        before.snapshot.ttl_deadline_secs
+    );
+    let refused = h.execute(ctx_id, &id).await;
+    assert!(
+        matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("not approved (status: Rejected")),
+        "got {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn extend_ttl_waits_for_every_member_in_every_model() {
+    run_every_member_table(Subject::ExtendTtl).await;
+}
+
+#[tokio::test]
+async fn promote_context_waits_for_every_member_in_every_model() {
+    run_every_member_table(Subject::PromoteContext).await;
+}
+
+/// A `SingleAdmin` context of Alice, Bob and Carol with an `ExtendTtl`
+/// Alice proposed and `approvers` approved after her.
+async fn three_member_extension(
+    h: &EveryMember,
+    ctx_id: &str,
+    approvers: &[DID],
+) -> (scp_runtime_core::context::ContextHandle, [u8; 32], Before) {
+    use scp_protocol::context::params::PromotionPolicy;
+    let handle = h
+        .create(
+            ctx_id,
+            GovernanceModel::SingleAdmin,
+            true,
+            PromotionPolicy::NoPromotion,
+            &[(bob(), "member"), (carol(), "member")],
+        )
+        .await;
+    let before = h.before(ctx_id).await;
+    let proposal = h
+        .propose(ctx_id, &alice(), Subject::ExtendTtl.action())
+        .await
+        .expect("propose");
+    for voter in approvers {
+        assert_eq!(
+            h.approve(ctx_id, &proposal.proposal_id, voter).await.ok(),
+            Some(ProposalStatus::Pending)
+        );
+    }
+    (handle, proposal.proposal_id, before)
+}
+
+/// Fires the actor's governance timeout tick once: advances paused tokio
+/// time past the 60-second interval, then yields until the actor has run.
+async fn fire_governance_tick() {
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A member added while a proposal waits must approve it too: the rule reads
+/// the members at each evaluation, not at proposal time.
+#[tokio::test]
+async fn a_member_added_while_pending_must_approve_too() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-added";
+    h.create(
+        ctx_id,
+        GovernanceModel::SingleAdmin,
+        true,
+        PromotionPolicy::NoPromotion,
+        &[(bob(), "member")],
+    )
+    .await;
+    let before = h.before(ctx_id).await;
+    let id = h
+        .propose(ctx_id, &alice(), Subject::ExtendTtl.action())
+        .await
+        .expect("propose")
+        .proposal_id;
+    h.sup
+        .test_insert_member(ctx_id, carol(), "member")
+        .await
+        .expect("insert Carol");
+
+    assert_eq!(
+        h.approve(ctx_id, &id, &bob()).await.ok(),
+        Some(ProposalStatus::Pending)
+    );
+    h.assert_waiting(ctx_id, &id, &before, "after Bob, with Carol added")
+        .await;
+    assert_eq!(
+        h.approve(ctx_id, &id, &carol()).await.ok(),
+        Some(ProposalStatus::Approved)
+    );
+    h.assert_executed(
+        ctx_id,
+        Subject::ExtendTtl,
+        &[alice(), bob(), carol()],
+        &before,
+        "after Carol",
+    )
+    .await;
+}
+
+/// A member who leaves while a proposal waits no longer counts: once Alice
+/// and Bob approved and Carol left, the next governance tick approves the
+/// proposal and executes it over Alice and Bob, and a direct execute after
+/// that is answered as already executed.
+#[tokio::test(start_paused = true)]
+async fn a_member_who_leaves_while_pending_no_longer_counts() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-removed";
+    let (handle, id, before) = three_member_extension(&h, ctx_id, &[bob()]).await;
+    h.sup
+        .leave_context(&handle, &carol(), &carol())
+        .await
+        .expect("Carol leaves");
+    assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Pending);
+
+    fire_governance_tick().await;
+    h.assert_executed(
+        ctx_id,
+        Subject::ExtendTtl,
+        &[alice(), bob()],
+        &before,
+        "after Carol left and the tick",
+    )
+    .await;
+    let again = h.execute(ctx_id, &id).await;
+    assert!(
+        matches!(&again, Err(ContextError::PermissionDenied(m)) if m.contains("already been executed")),
+        "got {again:?}"
+    );
+}
+
+/// A governed `RemoveMember` of the one member who had not approved lets the
+/// next governance tick execute the extension: the tick approves it and runs
+/// the execute the vote path runs, so the deadline rises by
+/// `additional_secs` with one `TtlExtended` leaf over Alice and Bob.
+#[tokio::test(start_paused = true)]
+async fn removing_the_last_holdout_lets_the_tick_execute_the_extension() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-remove-holdout";
+    let (_handle, id, _) = three_member_extension(&h, ctx_id, &[bob()]).await;
+    let removal = h
+        .propose(
+            ctx_id,
+            &alice(),
+            GovernanceAction::RemoveMember {
+                did: carol(),
+                reason: None,
+            },
+        )
+        .await
+        .expect("propose the removal");
+    assert_eq!(
+        removal.status,
+        ProposalStatus::Approved,
+        "the admin's removal executes when proposed"
+    );
+    let before = h.before(ctx_id).await;
+    assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Pending);
+    assert_eq!(before.snapshot.ttl_deadline_secs, Some(EM_T0 + EM_TTL_SECS));
+
+    fire_governance_tick().await;
+    h.assert_executed(
+        ctx_id,
+        Subject::ExtendTtl,
+        &[alice(), bob()],
+        &before,
+        "after the removal and one tick",
+    )
+    .await;
+}
+
+/// A member who leaves and is admitted again carries no earlier approval
+/// back: Carol's approval before she left does not count, so Bob's approval
+/// leaves the proposal waiting until Carol approves again.
+#[tokio::test]
+async fn a_member_removed_and_readmitted_approves_again() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-readmitted";
+    let (handle, id, before) = three_member_extension(&h, ctx_id, &[carol()]).await;
+    h.sup
+        .leave_context(&handle, &carol(), &carol())
+        .await
+        .expect("Carol leaves");
+    h.sup
+        .test_insert_member(ctx_id, carol(), "member")
+        .await
+        .expect("Carol is admitted again");
+
+    assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Pending);
+    assert_eq!(
+        h.approve(ctx_id, &id, &bob()).await.ok(),
+        Some(ProposalStatus::Pending)
+    );
+    h.assert_waiting(ctx_id, &id, &before, "Carol's earlier approval dropped")
+        .await;
+    assert_eq!(
+        h.approve(ctx_id, &id, &carol()).await.ok(),
+        Some(ProposalStatus::Approved)
+    );
+    h.assert_executed(
+        ctx_id,
+        Subject::ExtendTtl,
+        &[alice(), bob(), carol()],
+        &before,
+        "after Carol approves again",
+    )
+    .await;
+}
+
+/// A proposal still missing an approval when its voting window ends expires:
+/// the tick marks it `Expired`, a later approval and a direct execute are
+/// refused, and the deadline never moves.
+#[tokio::test(start_paused = true)]
+async fn an_extension_short_of_an_approval_expires_with_its_window() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-expired";
+    let (_handle, id, before) = three_member_extension(&h, ctx_id, &[bob()]).await;
+
+    h.clock
+        .advance(scp_protocol::context::governance::every_member::SINGLE_ADMIN_VOTING_WINDOW_SECS);
+    fire_governance_tick().await;
+    assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Expired);
+    let late = h.approve(ctx_id, &id, &carol()).await;
+    assert!(
+        late.is_err(),
+        "an approval after expiry is refused, got {late:?}"
+    );
+    let refused = h.execute(ctx_id, &id).await;
+    assert!(
+        matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("not approved (status: Expired")),
+        "got {refused:?}"
+    );
+    assert!(h.new_leaves(ctx_id, &before).is_empty());
+    assert_eq!(
+        h.snapshot(ctx_id).await.ttl_deadline_secs,
+        before.snapshot.ttl_deadline_secs
+    );
+}
+
+/// A departed member's approval leaves an `Approved` proposal that has not
+/// executed, and the executor re-checks the rule before the replay marker and
+/// invalidates a proposal that fails it, so it never executes later. Every
+/// member approved, but the execute Carol's approval started failed on an
+/// event-log read before any effect, so the proposal waits `Approved` and
+/// tracked for conflicts. Carol leaves and is admitted again: her approval left
+/// with her, so the direct execute is refused naming one missing approval of
+/// three; the proposal is `Invalidated`; the snapshot holds no replay marker
+/// and no conflict-tracking entry for it. After Carol leaves again a direct
+/// execute is still refused, and the deadline never moved.
+#[tokio::test(start_paused = true)]
+async fn a_refused_extension_never_executes_later() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-invalidated";
+    let (handle, id, before) = three_member_extension(&h, ctx_id, &[bob()]).await;
+    h.fail_reads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = h.approve(ctx_id, &id, &carol()).await;
+    h.fail_reads
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        matches!(&failed, Err(ContextError::EventLogFailed(_))),
+        "the execute Carol's approval starts fails, got {failed:?}"
+    );
+    assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Approved);
+    assert!(
+        h.snapshot(ctx_id)
+            .await
+            .approved_proposals
+            .contains_key(&id),
+        "the approved proposal is tracked for conflicts"
+    );
+    assert!(h.new_leaves(ctx_id, &before).is_empty());
+    h.sup
+        .leave_context(&handle, &carol(), &carol())
+        .await
+        .expect("Carol leaves");
+    h.sup
+        .test_insert_member(ctx_id, carol(), "member")
+        .await
+        .expect("Carol is admitted again");
+
+    let refused = h.execute(ctx_id, &id).await;
+    assert!(
+        matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("1 of 3 members")),
+        "got {refused:?}"
+    );
+    assert!(
+        matches!(
+            h.status(ctx_id, &id).await,
+            ProposalStatus::Invalidated { .. }
+        ),
+        "the refused proposal is invalidated"
+    );
+    let snapshot = h.snapshot(ctx_id).await;
+    assert!(
+        !snapshot.executed_proposals.contains(&id),
+        "no replay marker"
+    );
+    assert!(
+        !snapshot.approved_proposals.contains_key(&id),
+        "no conflict-tracking entry"
+    );
+
+    h.sup
+        .leave_context(&handle, &carol(), &carol())
+        .await
+        .expect("Carol leaves again");
+    let again = h.execute(ctx_id, &id).await;
+    assert!(
+        matches!(&again, Err(ContextError::PermissionDenied(m)) if m.contains("not approved (status: Invalidated")),
+        "got {again:?}"
+    );
+    assert!(h.new_leaves(ctx_id, &before).is_empty());
+    assert_eq!(
+        h.snapshot(ctx_id).await.ttl_deadline_secs,
+        before.snapshot.ttl_deadline_secs
+    );
+}
+
+/// An `ExtendTtl` in a context with no TTL, and a `PromoteContext` in a
+/// context that cannot be promoted, are refused when proposed: no proposal
+/// is recorded and no leaf lands (spec 07 §7.3.1.1 step 1.6).
+#[tokio::test]
+async fn an_action_the_context_can_never_execute_is_refused_at_proposal() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let cases = [
+        (
+            "ExtendTtl without a TTL",
+            false,
+            PromotionPolicy::Promotable,
+            Subject::ExtendTtl,
+            "has none",
+        ),
+        (
+            "PromoteContext in a NoPromotion context",
+            true,
+            PromotionPolicy::NoPromotion,
+            Subject::PromoteContext,
+            "promotion",
+        ),
+        (
+            "PromoteContext without a TTL",
+            false,
+            PromotionPolicy::Promotable,
+            Subject::PromoteContext,
+            "has none",
+        ),
+    ];
+    for (i, (case, ttl, promotion, subject, says)) in cases.into_iter().enumerate() {
+        let ctx_id = format!("ctx-every-member-refused-{i}");
+        h.create(&ctx_id, GovernanceModel::SingleAdmin, ttl, promotion, &[])
+            .await;
+        let deadline = h.snapshot(&ctx_id).await.ttl_deadline_secs;
+        let refused = h.propose(&ctx_id, &alice(), subject.action()).await;
+        assert!(
+            matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains(says)),
+            "{case}: got {refused:?}"
+        );
+        assert!(
+            h.sup
+                .list_proposals(&ctx_id)
+                .await
+                .expect("list")
+                .is_empty(),
+            "{case}: no proposal is recorded"
+        );
+        assert!(h.decision_leaves(&ctx_id).is_empty(), "{case}: no leaf");
+        let snapshot = h.snapshot(&ctx_id).await;
+        assert_eq!(snapshot.context_params.ttl.is_some(), ttl, "{case}");
+        assert_eq!(snapshot.ttl_deadline_secs, deadline, "{case}: deadline");
+        assert_eq!(
+            snapshot.ttl_deadline_secs.is_some(),
+            ttl,
+            "{case}: a context keeps a deadline exactly when it has a TTL"
+        );
+    }
+}
+
+/// A vote cast at or after the voting deadline is refused before any tick
+/// marks the proposal `Expired`: Carol's approval, which would complete the
+/// set, and Bob's withdrawal both fail, the proposal stays `Pending`, and no
+/// leaf lands.
+#[tokio::test]
+async fn a_vote_at_the_deadline_is_refused_without_a_tick() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-late-vote";
+    let (_handle, id, before) = three_member_extension(&h, ctx_id, &[bob()]).await;
+    h.clock
+        .advance(scp_protocol::context::governance::every_member::SINGLE_ADMIN_VOTING_WINDOW_SECS);
+
+    let approval = h.approve(ctx_id, &id, &carol()).await;
+    assert!(
+        approval.is_err(),
+        "a late approval is refused, got {approval:?}"
+    );
+    let withdrawal = h.sup.withdraw_governance_vote(ctx_id, &id, &bob()).await;
+    assert!(
+        withdrawal.is_err(),
+        "a late withdrawal is refused, got {withdrawal:?}"
+    );
+    let proposal = h
+        .sup
+        .get_proposal(ctx_id, &id)
+        .await
+        .expect("the proposal is tracked");
+    assert_eq!(proposal.status, ProposalStatus::Pending);
+    assert_eq!(
+        proposal.approvals.len(),
+        2,
+        "Alice's and Bob's approvals stay"
+    );
+    assert!(h.new_leaves(ctx_id, &before).is_empty());
+    assert_eq!(
+        h.snapshot(ctx_id).await.ttl_deadline_secs,
+        before.snapshot.ttl_deadline_secs
+    );
+}
+
+/// The model still decides who may propose either action. Under
+/// `SingleAdmin`, Bob holds the `admin` role but is not the context's admin;
+/// under `Threshold`, Carol holds the `admin` role but is not a signer. Each
+/// holds `governance:propose`, and each is refused for both actions, with no
+/// proposal recorded and no leaf.
+#[tokio::test]
+async fn a_member_the_model_does_not_admit_cannot_propose_either_action() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let cases = [
+        (
+            "SingleAdmin, Bob not the admin",
+            GovernanceModel::SingleAdmin,
+            vec![(bob(), "admin")],
+            bob(),
+            "not the admin",
+        ),
+        (
+            "Threshold, Carol not a signer",
+            GovernanceModel::Threshold {
+                threshold: 2,
+                signers: vec![alice(), bob()],
+            },
+            vec![(bob(), "member"), (carol(), "admin")],
+            carol(),
+            "signer",
+        ),
+    ];
+    for (i, (case, governance, others, proposer, says)) in cases.into_iter().enumerate() {
+        let ctx_id = format!("ctx-every-member-proposer-{i}");
+        h.create(
+            &ctx_id,
+            governance,
+            true,
+            PromotionPolicy::Promotable,
+            &others,
+        )
+        .await;
+        for subject in [Subject::ExtendTtl, Subject::PromoteContext] {
+            let refused = h.propose(&ctx_id, &proposer, subject.action()).await;
+            assert!(
+                matches!(&refused, Err(ContextError::GovernanceFailed(m)) if m.contains(says)),
+                "{case}, {subject:?}: got {refused:?}"
+            );
+        }
+        assert!(
+            h.sup
+                .list_proposals(&ctx_id)
+                .await
+                .expect("list")
+                .is_empty(),
+            "{case}: no proposal is recorded"
+        );
+        assert!(h.decision_leaves(&ctx_id).is_empty(), "{case}: no leaf");
+    }
+}
+
+/// A signer who leaves the signer set stays a member, so its approval of an
+/// `ExtendTtl` stays. `Threshold` 2 of Alice, Bob and Carol: Alice proposes an
+/// extension and Bob approves; a `RemoveSigner` of Bob, approved by Carol,
+/// executes; Carol's approval of the extension then executes it over all
+/// three, Bob included.
+#[tokio::test]
+async fn a_signer_removed_from_the_signer_set_keeps_its_extension_approval() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-remove-signer";
+    h.create(
+        ctx_id,
+        GovernanceModel::Threshold {
+            threshold: 2,
+            signers: vec![alice(), bob(), carol()],
+        },
+        true,
+        PromotionPolicy::NoPromotion,
+        &[(bob(), "member"), (carol(), "member")],
+    )
+    .await;
+    let extension = h
+        .propose(ctx_id, &alice(), Subject::ExtendTtl.action())
+        .await
+        .expect("propose the extension")
+        .proposal_id;
+    assert_eq!(
+        h.approve(ctx_id, &extension, &bob()).await.ok(),
+        Some(ProposalStatus::Pending)
+    );
+    let removal = h
+        .propose(
+            ctx_id,
+            &alice(),
+            GovernanceAction::RemoveSigner { did: bob() },
+        )
+        .await
+        .expect("propose the RemoveSigner")
+        .proposal_id;
+    assert_eq!(
+        h.approve(ctx_id, &removal, &carol()).await.ok(),
+        Some(ProposalStatus::Approved)
+    );
+    let before = h.before(ctx_id).await;
+    let role_state = &before.snapshot.role_state;
+    assert!(
+        !role_state.signers.contains(bob().as_ref()),
+        "Bob left the signer set"
+    );
+    assert!(
+        role_state.members.contains(bob().as_ref()),
+        "Bob stays a member"
+    );
+    assert_eq!(h.status(ctx_id, &extension).await, ProposalStatus::Pending);
+
+    assert_eq!(
+        h.approve(ctx_id, &extension, &carol()).await.ok(),
+        Some(ProposalStatus::Approved)
+    );
+    h.assert_executed(
+        ctx_id,
+        Subject::ExtendTtl,
+        &[alice(), bob(), carol()],
+        &before,
+        "after Carol, with Bob's approval kept",
+    )
+    .await;
+}
+
+/// An executed proposal is answered as already executed before any check
+/// that writes. Alice alone extends the TTL of her one-member context; Bob
+/// joins; a direct execute of the same proposal is refused as already
+/// executed, the proposal stays `Approved`, not `Invalidated`, and no second
+/// leaf lands.
+#[tokio::test]
+async fn an_executed_extension_stays_executed_when_a_member_joins() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-replay";
+    h.create(
+        ctx_id,
+        GovernanceModel::SingleAdmin,
+        true,
+        PromotionPolicy::NoPromotion,
+        &[],
+    )
+    .await;
+    let before = h.before(ctx_id).await;
+    let proposal = h
+        .propose(ctx_id, &alice(), Subject::ExtendTtl.action())
+        .await
+        .expect("propose");
+    assert_eq!(proposal.status, ProposalStatus::Approved);
+    h.assert_executed(
+        ctx_id,
+        Subject::ExtendTtl,
+        &[alice()],
+        &before,
+        "Alice alone",
+    )
+    .await;
+    let executed = h.before(ctx_id).await;
+    h.sup
+        .test_insert_member(ctx_id, bob(), "member")
+        .await
+        .expect("Bob joins");
+
+    let again = h.execute(ctx_id, &proposal.proposal_id).await;
+    assert!(
+        matches!(&again, Err(ContextError::PermissionDenied(m)) if m.contains("already been executed")),
+        "got {again:?}"
+    );
+    assert_eq!(
+        h.status(ctx_id, &proposal.proposal_id).await,
+        ProposalStatus::Approved
+    );
+    assert!(h.new_leaves(ctx_id, &executed).is_empty(), "no second leaf");
+    assert_eq!(
+        h.snapshot(ctx_id).await.ttl_deadline_secs,
+        executed.snapshot.ttl_deadline_secs
+    );
+}
+
+/// The `Majority` voting window of a context the Supervisor creates.
+const EM_MAJORITY_WINDOW_SECS: u64 = 86_400;
+
+/// A `Majority` context of Alice and `others`, each holding `GovernanceVote`
+/// through the `admin` role, whose engine names every one an eligible voter.
+async fn majority_context(
+    h: &EveryMember,
+    ctx_id: &str,
+    others: &[DID],
+) -> scp_runtime_core::context::ContextHandle {
+    use scp_protocol::context::params::PromotionPolicy;
+    let voters: Vec<DID> = std::iter::once(alice())
+        .chain(others.iter().cloned())
+        .collect();
+    let roles: Vec<(DID, &str)> = others.iter().map(|d| (d.clone(), "admin")).collect();
+    h.create(
+        ctx_id,
+        GovernanceModel::Majority {
+            eligible_voters: voters,
+        },
+        false,
+        PromotionPolicy::NoPromotion,
+        &roles,
+    )
+    .await
+}
+
+/// A `Majority` proposal the deadline arm of ADR-031 §4c approves below
+/// `floor(eligible / 2) + 1` approvals never executes (spec 07 §7.3.1.1).
+/// For five and for four eligible voters, Alice and Bob approve and Carol
+/// rejects, so approvals exceed rejections at the participation minimum; the
+/// voting window ends and one tick resolves the proposal `Approved`. The tick's
+/// execute is refused: no leaf lands and Eve stays a member. A direct execute
+/// returns `MajorityFloorNotMet` naming two approvals of the floor, and the
+/// proposal stays `Approved`, as the engine resolved it, with no replay marker.
+#[tokio::test(start_paused = true)]
+async fn a_majority_proposal_below_the_floor_never_executes() {
+    for (eligible, others, required) in [
+        (5, vec![bob(), carol(), dave(), eve()], 3),
+        (4, vec![bob(), carol(), eve()], 3),
+    ] {
+        let h = EveryMember::new();
+        let ctx_id = format!("ctx-majority-floor-{eligible}");
+        let _handle = majority_context(&h, &ctx_id, &others).await;
+        let id = h
+            .propose(
+                &ctx_id,
+                &alice(),
+                GovernanceAction::RemoveMember {
+                    did: eve(),
+                    reason: None,
+                },
+            )
+            .await
+            .expect("propose")
+            .proposal_id;
+        for voter in [alice(), bob()] {
+            assert_eq!(
+                h.approve(&ctx_id, &id, &voter).await.ok(),
+                Some(ProposalStatus::Pending),
+                "{eligible}"
+            );
+        }
+        assert_eq!(
+            h.reject(&ctx_id, &id, &carol()).await.ok(),
+            Some(ProposalStatus::Pending),
+            "{eligible}"
+        );
+        let before = h.before(&ctx_id).await;
+
+        h.clock.advance(EM_MAJORITY_WINDOW_SECS);
+        fire_governance_tick().await;
+        assert_eq!(
+            h.status(&ctx_id, &id).await,
+            ProposalStatus::Approved,
+            "{eligible}"
+        );
+        assert!(
+            h.new_leaves(&ctx_id, &before).is_empty(),
+            "{eligible}: no leaf"
+        );
+        assert!(
+            h.snapshot(&ctx_id)
+                .await
+                .role_state
+                .members
+                .contains(eve().as_ref()),
+            "{eligible}: Eve stays a member"
+        );
+
+        let refused = h.execute(&ctx_id, &id).await;
+        assert!(
+            matches!(
+                refused,
+                Err(ContextError::MajorityFloorNotMet { approvals: 2, required: r, eligible: e })
+                    if r == required && e == eligible
+            ),
+            "{eligible}: got {refused:?}"
+        );
+        assert_eq!(
+            h.status(&ctx_id, &id).await,
+            ProposalStatus::Approved,
+            "{eligible}"
+        );
+        let snapshot = h.snapshot(&ctx_id).await;
+        assert!(
+            !snapshot.executed_proposals.contains(&id),
+            "{eligible}: no marker"
+        );
+        assert!(
+            snapshot.role_state.members.contains(eve().as_ref()),
+            "{eligible}"
+        );
+        assert!(
+            h.new_leaves(&ctx_id, &before).is_empty(),
+            "{eligible}: no leaf"
+        );
+    }
+}
+
+/// The same proposal with a third approval reaches the floor of five
+/// eligible voters and executes: Dave's approval, after Alice's and Bob's and
+/// Carol's rejection, removes Eve and lands the action's leaf.
+#[tokio::test]
+async fn a_majority_proposal_at_the_floor_executes() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-majority-floor-met";
+    let _handle = majority_context(&h, ctx_id, &[bob(), carol(), dave(), eve()]).await;
+    let id = h
+        .propose(
+            ctx_id,
+            &alice(),
+            GovernanceAction::RemoveMember {
+                did: eve(),
+                reason: None,
+            },
+        )
+        .await
+        .expect("propose")
+        .proposal_id;
+    h.approve(ctx_id, &id, &alice()).await.expect("Alice");
+    h.approve(ctx_id, &id, &bob()).await.expect("Bob");
+    h.reject(ctx_id, &id, &carol()).await.expect("Carol");
+    let before = h.before(ctx_id).await;
+    assert_eq!(
+        h.approve(ctx_id, &id, &dave()).await.ok(),
+        Some(ProposalStatus::Approved)
+    );
+    let snapshot = h.snapshot(ctx_id).await;
+    assert!(snapshot.executed_proposals.contains(&id));
+    assert!(
+        !snapshot.role_state.members.contains(eve().as_ref()),
+        "Eve is removed"
+    );
+    assert_eq!(
+        h.new_leaves(ctx_id, &before)
+            .iter()
+            .map(|e| e.event_type)
+            .collect::<Vec<_>>(),
+        vec![scp_event_log::EventType::GovernanceActionExecuted]
+    );
+}
+
+/// A voter that departs without approving lowers `eligible`, and the floor
+/// with it: of Alice, Bob, Carol and Dave, Alice and Bob approve (two of the
+/// floor three); a tick records the four members; Dave leaves, and the next
+/// tick approves the proposal and executes it, two of the floor two.
+#[tokio::test(start_paused = true)]
+async fn a_departure_that_brings_a_majority_proposal_to_the_floor_executes_on_the_tick() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-majority-floor-departure";
+    let handle = majority_context(&h, ctx_id, &[bob(), carol(), dave()]).await;
+    let id = h
+        .propose(
+            ctx_id,
+            &alice(),
+            GovernanceAction::ChangeRole {
+                did: carol(),
+                new_role: "observer".into(),
+            },
+        )
+        .await
+        .expect("propose")
+        .proposal_id;
+    h.approve(ctx_id, &id, &alice()).await.expect("Alice");
+    assert_eq!(
+        h.approve(ctx_id, &id, &bob()).await.ok(),
+        Some(ProposalStatus::Pending),
+        "two of four is below the floor"
+    );
+    // A first tick records the members, so the next one sees Dave's departure.
+    fire_governance_tick().await;
+    assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Pending);
+    h.sup
+        .leave_context(&handle, &dave(), &dave())
+        .await
+        .expect("Dave leaves");
+    let before = h.before(ctx_id).await;
+
+    fire_governance_tick().await;
+    let snapshot = h.snapshot(ctx_id).await;
+    assert!(
+        snapshot.executed_proposals.contains(&id),
+        "the tick executed it"
+    );
+    assert_eq!(
+        h.new_leaves(ctx_id, &before)
+            .iter()
+            .map(|e| e.event_type)
+            .collect::<Vec<_>>(),
+        vec![scp_event_log::EventType::GovernanceActionExecuted]
+    );
+}
+
+/// `ExtendTtl` keeps its own row under `Majority`: in a context whose ceiling
+/// holds no `governance:vote`, no member is an eligible voter, so the
+/// `Majority` floor of one could never be met, and the extension still waits
+/// for, then executes on, every member's approval.
+#[tokio::test]
+async fn an_extension_under_majority_needs_every_member_and_no_majority_floor() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let ctx_id = "ctx-majority-extension";
+    let handle = h
+        .sup
+        .create_context(
+            ctx_id.into(),
+            ContextParams {
+                ceiling: governance_ceiling()
+                    .into_iter()
+                    .filter(|c| c.to_string() != "governance:vote")
+                    .collect(),
+                governance: GovernanceModel::Majority {
+                    eligible_voters: vec![alice(), bob()],
+                },
+                promotion_policy: PromotionPolicy::NoPromotion,
+                ttl: Some(std::time::Duration::from_secs(EM_TTL_SECS)),
+                ..ContextParams::default()
+            },
+            alice(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("create the context");
+    drop(handle);
+    h.sup
+        .test_insert_member(ctx_id, bob(), "admin")
+        .await
+        .expect("insert Bob");
+    let before = h.before(ctx_id).await;
+    let id = h
+        .propose(ctx_id, &alice(), Subject::ExtendTtl.action())
+        .await
+        .expect("propose")
+        .proposal_id;
+    h.assert_waiting(ctx_id, &id, &before, "before Bob").await;
+    assert_eq!(
+        h.approve(ctx_id, &id, &bob()).await.ok(),
+        Some(ProposalStatus::Approved)
+    );
+    h.assert_executed(
+        ctx_id,
+        Subject::ExtendTtl,
+        &[alice(), bob()],
+        &before,
+        "every member approved",
+    )
+    .await;
+}
+
+/// The tick executes a model-engine action its deadline resolves (spec 07
+/// §7.3.1.1, ADR-031 §4c and §5). The engine names four eligible voters, of
+/// whom Dave holds no `governance:vote`, so the floor counts three and needs
+/// two. Alice and Bob approve: two of the engine's four is not a majority, so
+/// no vote resolves the proposal. At the deadline, participation is half and
+/// approvals exceed rejections, so the tick resolves it `Approved` and
+/// executes it at the floor: Carol becomes an observer and one
+/// `GovernanceActionExecuted` leaf lands.
+#[tokio::test(start_paused = true)]
+async fn the_tick_executes_a_majority_action_its_deadline_approves() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let ctx_id = "ctx-majority-deadline-tick";
+    let _handle = h
+        .create(
+            ctx_id,
+            GovernanceModel::Majority {
+                eligible_voters: vec![alice(), bob(), carol(), dave()],
+            },
+            false,
+            PromotionPolicy::NoPromotion,
+            &[(bob(), "admin"), (carol(), "admin"), (dave(), "member")],
+        )
+        .await;
+    let id = h
+        .propose(
+            ctx_id,
+            &alice(),
+            GovernanceAction::ChangeRole {
+                did: carol(),
+                new_role: "observer".into(),
+            },
+        )
+        .await
+        .expect("propose")
+        .proposal_id;
+    for voter in [alice(), bob()] {
+        assert_eq!(
+            h.approve(ctx_id, &id, &voter).await.ok(),
+            Some(ProposalStatus::Pending),
+            "no vote resolves two of four"
+        );
+    }
+    let before = h.before(ctx_id).await;
+
+    h.clock.advance(EM_MAJORITY_WINDOW_SECS);
+    fire_governance_tick().await;
+    let snapshot = h.snapshot(ctx_id).await;
+    assert!(
+        snapshot.executed_proposals.contains(&id),
+        "the tick executed it"
+    );
+    assert_eq!(
+        h.new_leaves(ctx_id, &before)
+            .iter()
+            .map(|e| e.event_type)
+            .collect::<Vec<_>>(),
+        vec![scp_event_log::EventType::GovernanceActionExecuted]
+    );
+    let carol_role = h
+        .sup
+        .get_role_state(ctx_id)
+        .await
+        .expect("role state")
+        .assignment(carol().as_ref())
+        .map(|a| a.role_name.clone());
+    assert_eq!(carol_role.as_deref(), Some("observer"));
+}
+
+/// A member removed and admitted again carries no earlier vote on a
+/// model-engine proposal back (ADR-031 §5 "Voter departure"): Bob approves a
+/// `Majority` `ChangeRole`, leaves, and is admitted again with no tick
+/// between, and the proposal holds Alice's approval alone.
+#[tokio::test]
+async fn a_member_removed_and_readmitted_votes_again_on_a_majority_action() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-majority-readmitted";
+    let handle = majority_context(&h, ctx_id, &[bob(), carol(), dave()]).await;
+    let id = h
+        .propose(
+            ctx_id,
+            &alice(),
+            GovernanceAction::ChangeRole {
+                did: carol(),
+                new_role: "observer".into(),
+            },
+        )
+        .await
+        .expect("propose")
+        .proposal_id;
+    for voter in [alice(), bob()] {
+        assert_eq!(
+            h.approve(ctx_id, &id, &voter).await.ok(),
+            Some(ProposalStatus::Pending)
+        );
+    }
+    h.sup
+        .leave_context(&handle, &bob(), &bob())
+        .await
+        .expect("Bob leaves");
+    h.sup
+        .test_insert_member(ctx_id, bob(), "admin")
+        .await
+        .expect("Bob is admitted again");
+
+    let proposal = h.sup.get_proposal(ctx_id, &id).await.expect("the proposal");
+    assert_eq!(proposal.status, ProposalStatus::Pending);
+    assert_eq!(
+        proposal
+            .approvals
+            .iter()
+            .map(|v| v.voter_did.clone())
+            .collect::<Vec<_>>(),
+        vec![alice()],
+        "Bob's approval left with him"
+    );
+}
+
+/// The role `did` holds in `ctx_id`.
+async fn role_of(h: &EveryMember, ctx_id: &str, did: &DID) -> Option<String> {
+    h.sup
+        .get_role_state(ctx_id)
+        .await
+        .and_then(|r| r.assignment(did.as_ref()).map(|a| a.role_name.clone()))
+}
+
+/// `ChangeRole` of Eve to `role`.
+fn eve_to(role: &str) -> GovernanceAction {
+    GovernanceAction::ChangeRole {
+        did: eve(),
+        new_role: role.into(),
+    }
+}
+
+/// The governance-decision leaf types of `ctx_id`, in log order: conflict
+/// detection and resolution, and executed actions.
+fn gov_leaves(h: &EveryMember, ctx_id: &str) -> Vec<scp_event_log::EventType> {
+    h.sup
+        .event_log_entries(&scp_protocol::context::context_id_bytes(ctx_id))
+        .expect("read the log")
+        .expect("the log is loaded")
+        .into_iter()
+        .map(|e| e.event_type)
+        .filter(|t| {
+            matches!(
+                t,
+                scp_event_log::EventType::GovernanceConflictDetected
+                    | scp_event_log::EventType::GovernanceConflictResolved
+                    | scp_event_log::EventType::GovernanceActionExecuted
+            )
+        })
+        .collect()
+}
+
+/// The governance-decision leaf types `ctx_id` appended after the first
+/// `before` of them.
+fn leaf_types(h: &EveryMember, ctx_id: &str, before: usize) -> Vec<scp_event_log::EventType> {
+    gov_leaves(h, ctx_id).split_off(before)
+}
+
+/// In a five-voter `Majority` context, Alice and Bob approve P1 (Eve to
+/// observer) and Carol rejects it, and the voting window ends: P1 holds two
+/// of the floor three.
+async fn below_floor_p1(
+    h: &EveryMember,
+    ctx_id: &str,
+) -> scp_protocol::context::governance::ProposalId {
+    let id = h
+        .propose(ctx_id, &alice(), eve_to("observer"))
+        .await
+        .expect("propose P1")
+        .proposal_id;
+    h.approve(ctx_id, &id, &alice()).await.expect("Alice");
+    h.approve(ctx_id, &id, &bob()).await.expect("Bob");
+    h.reject(ctx_id, &id, &carol()).await.expect("Carol");
+    h.clock.advance(EM_MAJORITY_WINDOW_SECS);
+    id
+}
+
+/// A `Majority` proposal the tick approves below the floor never enters
+/// conflict tracking, so a conflicting proposal that meets the floor executes
+/// on its last vote. P1 (Eve to observer) resolves `Approved` on the tick at
+/// two of three and is held back and absent from `approved_proposals`; P2
+/// (Eve to member) takes three approvals and executes, with no conflict leaf.
+#[tokio::test(start_paused = true)]
+async fn a_proposal_below_the_floor_never_blocks_a_conflicting_vote() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-floor-no-conflict-vote";
+    let _handle = majority_context(&h, ctx_id, &[bob(), carol(), dave(), eve()]).await;
+    let p1 = below_floor_p1(&h, ctx_id).await;
+    fire_governance_tick().await;
+    assert_eq!(h.status(ctx_id, &p1).await, ProposalStatus::Approved);
+    let snapshot = h.snapshot(ctx_id).await;
+    assert!(
+        !snapshot.approved_proposals.contains_key(&p1),
+        "P1 is never tracked"
+    );
+    assert!(!snapshot.executed_proposals.contains(&p1));
+
+    let p2 = h
+        .propose(ctx_id, &alice(), eve_to("member"))
+        .await
+        .expect("propose P2")
+        .proposal_id;
+    h.approve(ctx_id, &p2, &alice()).await.expect("Alice");
+    h.approve(ctx_id, &p2, &bob()).await.expect("Bob");
+    let before = gov_leaves(&h, ctx_id).len();
+    assert_eq!(
+        h.approve(ctx_id, &p2, &carol()).await.ok(),
+        Some(ProposalStatus::Approved)
+    );
+    assert!(h.snapshot(ctx_id).await.executed_proposals.contains(&p2));
+    assert_eq!(role_of(&h, ctx_id, &eve()).await.as_deref(), Some("member"));
+    assert_eq!(
+        leaf_types(&h, ctx_id, before),
+        vec![scp_event_log::EventType::GovernanceActionExecuted]
+    );
+}
+
+/// A late approval that resolves a `Majority` proposal below the floor
+/// returns `Ok(Approved)`, as a freeze hold does, and the late vote is not
+/// recorded under either hold: the engine resolves a vote cast after the
+/// deadline without recording it. Dave's approval after P1's window resolves
+/// it at two of three; P1 is held, untracked and unexecuted. P2 (Eve to
+/// member), approved by Alice and Bob, then resolves `Approved` on the tick
+/// once Carol and Dave leave (two of three, the floor two of Alice, Bob and
+/// Eve) and executes despite the conflicting P1.
+#[tokio::test(start_paused = true)]
+async fn a_late_vote_below_the_floor_returns_approved_and_never_blocks_the_tick() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-floor-late-vote";
+    let handle = majority_context(&h, ctx_id, &[bob(), carol(), dave(), eve()]).await;
+    let p1 = below_floor_p1(&h, ctx_id).await;
+    assert_eq!(
+        h.approve(ctx_id, &p1, &dave()).await.ok(),
+        Some(ProposalStatus::Approved),
+        "a counted vote the floor holds back returns Approved"
+    );
+    let proposal = h.sup.get_proposal(ctx_id, &p1).await.expect("P1");
+    assert!(
+        proposal.approvals.iter().all(|v| v.voter_did != dave()),
+        "the late vote is not recorded"
+    );
+    let snapshot = h.snapshot(ctx_id).await;
+    assert!(!snapshot.approved_proposals.contains_key(&p1));
+    assert!(!snapshot.executed_proposals.contains(&p1));
+    assert_eq!(role_of(&h, ctx_id, &eve()).await.as_deref(), Some("admin"));
+
+    let p2 = h
+        .propose(ctx_id, &alice(), eve_to("member"))
+        .await
+        .expect("propose P2")
+        .proposal_id;
+    h.approve(ctx_id, &p2, &alice()).await.expect("Alice");
+    h.approve(ctx_id, &p2, &bob()).await.expect("Bob");
+    // A first tick records the members, so the next one sees the departures.
+    fire_governance_tick().await;
+    for leaver in [carol(), dave()] {
+        h.sup
+            .leave_context(&handle, &leaver, &leaver)
+            .await
+            .expect("leave");
+    }
+    let before = gov_leaves(&h, ctx_id).len();
+    fire_governance_tick().await;
+    assert!(h.snapshot(ctx_id).await.executed_proposals.contains(&p2));
+    assert_eq!(role_of(&h, ctx_id, &eve()).await.as_deref(), Some("member"));
+    assert_eq!(
+        leaf_types(&h, ctx_id, before),
+        vec![scp_event_log::EventType::GovernanceActionExecuted]
+    );
+}
+
+/// P1, Eve to the undefined role `ghost`, reaches `Approved` on Alice's,
+/// Bob's and Carol's approvals; conflict detection tracks it and its execute
+/// fails, so it stays in `approved_proposals`.
+async fn tracked_unexecuted_p1(
+    h: &EveryMember,
+    ctx_id: &str,
+) -> scp_protocol::context::governance::ProposalId {
+    let id = h
+        .propose(ctx_id, &alice(), eve_to("ghost"))
+        .await
+        .expect("propose P1")
+        .proposal_id;
+    h.approve(ctx_id, &id, &alice()).await.expect("Alice");
+    h.approve(ctx_id, &id, &bob()).await.expect("Bob");
+    assert!(
+        h.approve(ctx_id, &id, &carol()).await.is_err(),
+        "the execute of an undefined role fails"
+    );
+    let snapshot = h.snapshot(ctx_id).await;
+    assert!(
+        snapshot.approved_proposals.contains_key(&id),
+        "P1 stays tracked"
+    );
+    assert!(!snapshot.executed_proposals.contains(&id));
+    id
+}
+
+/// A later conflicting proposal that a vote approves loses conflict
+/// detection to the tracked P1 (ADR-031 §7): P2 (Eve to observer) takes three
+/// approvals, the vote returns `Approved`, its action does not run, one
+/// `GovernanceConflictResolved` leaf lands and no executed leaf, and P2 is
+/// absent from `approved_proposals`.
+#[tokio::test]
+async fn a_conflict_loser_its_last_vote_approves_does_not_execute() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-conflict-loser-vote";
+    let _handle = majority_context(&h, ctx_id, &[bob(), carol(), dave(), eve()]).await;
+    let _p1 = tracked_unexecuted_p1(&h, ctx_id).await;
+    let p2 = h
+        .propose(ctx_id, &alice(), eve_to("observer"))
+        .await
+        .expect("propose P2")
+        .proposal_id;
+    h.approve(ctx_id, &p2, &alice()).await.expect("Alice");
+    h.approve(ctx_id, &p2, &bob()).await.expect("Bob");
+    let before = gov_leaves(&h, ctx_id).len();
+    assert_eq!(
+        h.approve(ctx_id, &p2, &carol()).await.ok(),
+        Some(ProposalStatus::Approved)
+    );
+    let snapshot = h.snapshot(ctx_id).await;
+    assert!(!snapshot.executed_proposals.contains(&p2));
+    assert!(!snapshot.approved_proposals.contains_key(&p2));
+    assert_eq!(role_of(&h, ctx_id, &eve()).await.as_deref(), Some("admin"));
+    assert_eq!(
+        leaf_types(&h, ctx_id, before),
+        vec![scp_event_log::EventType::GovernanceConflictResolved]
+    );
+}
+
+/// The same loss when the tick approves the later proposal: P2 (Eve to
+/// observer), approved by Alice and Bob, resolves `Approved` on the tick once
+/// Carol and Dave leave, loses to the tracked P1, and does not run.
+#[tokio::test(start_paused = true)]
+async fn a_conflict_loser_the_tick_approves_does_not_execute() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-conflict-loser-tick";
+    let handle = majority_context(&h, ctx_id, &[bob(), carol(), dave(), eve()]).await;
+    let _p1 = tracked_unexecuted_p1(&h, ctx_id).await;
+    let p2 = h
+        .propose(ctx_id, &alice(), eve_to("observer"))
+        .await
+        .expect("propose P2")
+        .proposal_id;
+    h.approve(ctx_id, &p2, &alice()).await.expect("Alice");
+    h.approve(ctx_id, &p2, &bob()).await.expect("Bob");
+    fire_governance_tick().await;
+    for leaver in [carol(), dave()] {
+        h.sup
+            .leave_context(&handle, &leaver, &leaver)
+            .await
+            .expect("leave");
+    }
+    let before = gov_leaves(&h, ctx_id).len();
+    fire_governance_tick().await;
+    assert_eq!(h.status(ctx_id, &p2).await, ProposalStatus::Approved);
+    let snapshot = h.snapshot(ctx_id).await;
+    assert!(!snapshot.executed_proposals.contains(&p2));
+    assert!(!snapshot.approved_proposals.contains_key(&p2));
+    assert_eq!(role_of(&h, ctx_id, &eve()).await.as_deref(), Some("admin"));
+    assert_eq!(
+        leaf_types(&h, ctx_id, before),
+        vec![scp_event_log::EventType::GovernanceConflictResolved]
+    );
 }

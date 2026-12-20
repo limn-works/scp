@@ -51,6 +51,7 @@
 #![allow(clippy::needless_pass_by_ref_mut)]
 
 use scp_protocol::context::ContextError;
+use scp_protocol::context::governance::GovernanceEngine as _;
 use scp_protocol::context::governance::{
     CheckpointAttestationStatus, ContextCheckpoint, CosignedCheckpoint,
 };

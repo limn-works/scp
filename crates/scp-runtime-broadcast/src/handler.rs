@@ -630,6 +630,21 @@ fn handle_seed_broadcast_author(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use scp_protocol::context::governance::GovernanceEngineRawKey as _;
+    use scp_protocol::context::governance::every_member::{
+        GovernanceEngines, SINGLE_ADMIN_VOTING_WINDOW_SECS,
+    };
+    use scp_protocol::context::governance::{
+        GovernanceEngine, KeyResolver as RoutedKeyResolver, ProposalStatus,
+    };
+
+    /// `engine` as a context's governance engine, routed by action the way
+    /// `create_governance_engine` builds it under `SingleAdmin`.
+    fn routed(
+        engine: impl GovernanceEngine + 'static,
+        resolver: RoutedKeyResolver,
+    ) -> GovernanceEngines {
+        GovernanceEngines::new(Box::new(engine), SINGLE_ADMIN_VOTING_WINDOW_SECS, resolver)
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1847,7 +1862,7 @@ mod tests {
                 None
             }
         });
-        let mut engine = SingleAdminEngine::new(resolver);
+        let mut engine = SingleAdminEngine::new(resolver.clone());
         let (proposal, _events) = engine
             .propose(
                 &DID(CREATOR_DID.to_owned()),
@@ -1865,7 +1880,7 @@ mod tests {
             )
             .expect("single-admin propose approves immediately");
         let proposal_id = proposal.proposal_id;
-        state.governance_mut().engine = Box::new(engine);
+        state.governance_mut().engine = routed(engine, resolver);
         proposal_id
     }
 
@@ -2109,7 +2124,7 @@ mod tests {
                 None
             }
         });
-        let mut engine = SingleAdminEngine::new(resolver);
+        let mut engine = SingleAdminEngine::new(resolver.clone());
         let (proposal, _events) = engine
             .propose(
                 &DID(CREATOR_DID.to_owned()),
@@ -2130,7 +2145,7 @@ mod tests {
             )
             .expect("single-admin propose approves immediately");
         let proposal_id = proposal.proposal_id;
-        state.governance_mut().engine = Box::new(engine);
+        state.governance_mut().engine = routed(engine, resolver);
 
         let mut cell = ClassSCell::new_for_test(state);
         dispatch_subscribe(&mut cell, &deps, &ctx_hex, None)
@@ -2621,8 +2636,12 @@ mod tests {
             self.inner.model_config(quorum)
         }
 
-        fn discard_votes_of(&mut self, voter: &DID) {
-            self.inner.discard_votes_of(voter);
+        fn discard_votes_of_departed_signer(&mut self, voter: &DID) {
+            self.inner.discard_votes_of_departed_signer(voter);
+        }
+
+        fn discard_votes_of_departed_member(&mut self, voter: &DID) {
+            self.inner.discard_votes_of_departed_member(voter);
         }
 
         fn eligible_voters(
@@ -2724,10 +2743,11 @@ mod tests {
             did: DID(SUBSCRIBER_DID.to_owned()),
             access: AccessScope::Write,
         };
-        state.governance_mut().engine = Box::new(TamperingEngine {
-            inner: state.governance().engine.boxed_clone(),
-            tampered,
-        });
+        let inner = state.governance().engine.boxed_clone();
+        state.governance_mut().engine = routed(
+            TamperingEngine { inner, tampered },
+            Arc::new(|_: &DID, _: SigningKeyId| None),
+        );
         let mut cell = ClassSCell::new_for_test(state);
         dispatch_subscribe(&mut cell, &deps, &ctx_hex, None)
             .await
@@ -2746,10 +2766,10 @@ mod tests {
     /// the proposal id was computed, and asserts the refusal leaves no effect:
     /// the typed `ProposalIdMismatch`, no replay marker, no leaf, the
     /// subscriber still a member and not banned, and the proposal out of
-    /// `approved_proposals`. With `tracked` the proposal has a conflict-tracking
-    /// entry, whose fail-closed removal is the one commit the refusal makes, so
-    /// `mutation_epoch` advances by exactly one; without it the epoch is
-    /// unchanged. `executed_leaf_carries_the_full_action_bytes_the_proposal_id_commits_to`
+    /// `approved_proposals`. The engine marks the proposal `Invalidated` and
+    /// the conflict-tracking entry, when `tracked` seeded one, is removed in the
+    /// one fail-closed commit the refusal makes, so `mutation_epoch` advances
+    /// by exactly one either way. `executed_leaf_carries_the_full_action_bytes_the_proposal_id_commits_to`
     /// is the positive control: the same proposal untampered executes and
     /// writes its leaf.
     async fn assert_tampered_action_refused_at_entry(tracked: bool) {
@@ -2811,21 +2831,25 @@ mod tests {
                 .contains_key(&proposal_id),
             "a refused proposal leaves the conflict-tracking set"
         );
-        let expected_epoch = if tracked {
-            epoch_before.wrapping_add(1)
-        } else {
-            epoch_before
-        };
+        assert!(
+            cell.governance()
+                .engine
+                .list_proposals()
+                .iter()
+                .any(|p| p.proposal_id == proposal_id
+                    && matches!(p.status, ProposalStatus::Invalidated { .. })),
+            "the engine marks the refused proposal Invalidated, so no later execute runs it"
+        );
         assert_eq!(
             cell.mutation_epoch(),
-            expected_epoch,
-            "only the conflict-tracking removal, when there is an entry, commits"
+            epoch_before.wrapping_add(1),
+            "the invalidation and the conflict-tracking removal commit once"
         );
     }
 
     /// Spec 07 §7.3.1.1 "The action, once"; ADR-031 acceptance criterion 7,
     /// as ADR-066 amends it: a proposal with no conflict-tracking entry is
-    /// refused at the execute entry with no state change at all.
+    /// refused at the execute entry with no effect but its invalidation.
     #[tokio::test]
     async fn execute_refuses_a_tampered_action_with_no_effect() {
         assert_tampered_action_refused_at_entry(false).await;
@@ -3749,13 +3773,13 @@ mod tests {
         let (mut state, ctx_hex) =
             build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
         let creator_vk = creator_key().verifying_key();
-        state.governance_mut().engine =
-            Box::new(scp_protocol::context::governance::SingleAdminEngine::new(
-                Arc::new(move |did: &DID, kid: SigningKeyId| {
-                    (did.as_ref() == CREATOR_DID && kid == SigningKeyId::Active)
-                        .then_some(creator_vk)
-                }),
-            ));
+        let resolver: RoutedKeyResolver = Arc::new(move |did: &DID, kid: SigningKeyId| {
+            (did.as_ref() == CREATOR_DID && kid == SigningKeyId::Active).then_some(creator_vk)
+        });
+        state.governance_mut().engine = routed(
+            scp_protocol::context::governance::SingleAdminEngine::new(resolver.clone()),
+            resolver,
+        );
         let mut cell = ClassSCell::new_for_test(state);
         appends.store(0, Ordering::SeqCst);
         let creator = DID(CREATOR_DID.to_owned());
@@ -3883,113 +3907,907 @@ mod tests {
         );
     }
 
-    /// A rejected TTL extension is the one dispatch that advances the cell's
-    /// `mutation_epoch` without applying a governance effect: `execute_extend_ttl`
-    /// appends and credits a `TtlExtensionRejected` leaf, then returns
-    /// `PermissionDenied` with the TTL unchanged. `execute_governance_action`
-    /// keeps the replay marker (a retry would append a second rejection leaf on
-    /// this member only, which §9.9.3 of the security-model spec reads as
-    /// equivocation) and must NOT run finalize: a `GovernanceActionExecuted`
-    /// leaf and the executed event each record an extension that §5.10.1 step 6
-    /// of the contexts spec says failed. The consumed proposal still leaves
-    /// `approved_proposals`: that entry tracks conflicts, not completion.
-    /// Before the fix, finalize ran on every post-effect error, so the log
-    /// carried `TtlExtensionRejected` followed by `GovernanceActionExecuted` for
-    /// the same proposal id.
-    #[tokio::test]
-    async fn unanimity_rejected_extend_ttl_keeps_marker_and_appends_no_executed_leaf() {
-        use scp_protocol::context::governance::GovernanceAction;
+    /// The second member of the two-member TTL fixture below.
+    const SECOND_MEMBER_DID: &str = SUBSCRIBER_DID;
 
-        let (deps, appends) = build_deps().await;
+    /// The second member's signing key, which the unanimity engine below
+    /// resolves for `SECOND_MEMBER_DID`.
+    fn second_member_key() -> SigningKey {
+        SigningKey::from_bytes(&[0x22; 32])
+    }
+
+    /// The TTL the two-member fixture gives its context, and the extension
+    /// the tests below propose.
+    const FIXTURE_TTL_SECS: u64 = 3_600;
+    const EXTENSION_SECS: u64 = 1_800;
+
+    /// An active two-member context (the creator and `SECOND_MEMBER_DID`) with
+    /// a TTL of `FIXTURE_TTL_SECS`, whose recorded deadline is the convergent
+    /// create base `creation + ttl` that `StartTtlTimer` arms at creation.
+    fn two_member_ttl_state() -> (PerContextState, String) {
         let (mut state, ctx_hex) =
             build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
-        let proposal_id = seed_approved_proposal(
-            &mut state,
-            &ctx_hex,
-            GovernanceAction::ExtendTtl {
-                additional_secs: 3_600,
+        state.handle = scp_runtime_core::context::ContextHandle::new(
+            ctx_hex.clone(),
+            scp_protocol::context::ContextParams {
+                ttl: Some(std::time::Duration::from_secs(FIXTURE_TTL_SECS)),
+                ..Default::default()
             },
         );
-        seed_conflict_tracking_entry(&mut state, &proposal_id);
-        let mut cell = ClassSCell::new_for_test(state);
-        // A member the single-admin proposal carries no approval for, so the
-        // unanimity check finds one consent missing.
-        cell.class_c_view().membership_class_c_mut().add_member(
-            DID(SUBSCRIBER_DID.to_owned()),
+        state
+            .handle
+            .transition_to(&ContextState::Active)
+            .expect("activate");
+        state.ttl_mut().timer.deadline_unix_secs =
+            Some(state.creation_timestamp_secs + FIXTURE_TTL_SECS);
+        state.membership.add_member(
+            DID(SECOND_MEMBER_DID.to_owned()),
             "member".to_owned(),
             vec![],
         );
-        appends.store(0, Ordering::SeqCst);
-        reset_leaf_counter(&mut cell);
+        (state, ctx_hex)
+    }
 
-        let first = scp_runtime_governance::testing_access::execute_governance_action(
+    /// A resolver for the creator's and the second member's `#active` keys.
+    fn two_member_resolver() -> scp_protocol::context::governance::KeyResolver {
+        let creator_vk = creator_key().verifying_key();
+        let member_vk = second_member_key().verifying_key();
+        Arc::new(
+            move |did: &DID, kid: SigningKeyId| match (did.as_ref(), kid) {
+                (CREATOR_DID, SigningKeyId::Active) => Some(creator_vk),
+                (SECOND_MEMBER_DID, SigningKeyId::Active) => Some(member_vk),
+                _ => None,
+            },
+        )
+    }
+
+    /// [`two_member_ttl_state`] governed by the `SingleAdmin` engine
+    /// `create_governance_engine` builds, which routes an `ExtendTtl` to the
+    /// every-member rule.
+    fn two_member_governed_state() -> (PerContextState, String) {
+        let (mut state, ctx_hex) = two_member_ttl_state();
+        state.governance_mut().engine = scp_runtime_core::context::state::create_governance_engine(
+            &scp_protocol::context::params::GovernanceModel::SingleAdmin,
+            two_member_resolver(),
+        )
+        .expect("single-admin engine");
+        (state, ctx_hex)
+    }
+
+    /// An event-log store whose unit writes fail while `fail_writes` is set.
+    struct FaultyLogStore {
+        fail_writes: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl scp_runtime_core::context::providers::event_log::EventLogPersistence for FaultyLogStore {
+        async fn persist_unit(
+            &self,
+            _context_id: &str,
+            _base_seq: u64,
+            _entries: &[scp_event_log::Event],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err("injected unit write failure".into());
+            }
+            Ok(())
+        }
+        async fn replace(
+            &self,
+            _context_id: &str,
+            _entries: &[scp_event_log::Event],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+        async fn load_entries(
+            &self,
+            _context_id: &str,
+        ) -> Result<Option<Vec<scp_event_log::Event>>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            Ok(None)
+        }
+        async fn delete_entries(
+            &self,
+            _context_id: &str,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+
+    /// The production `MerkleEventLogProvider`, whose reads fail while
+    /// `fail_reads` is set and report no loaded log while `absent_reads` is
+    /// set; appends reach the inner log in both cases.
+    struct FaultyReadLog {
+        inner: Arc<scp_runtime_core::context::providers::event_log::MerkleEventLogProvider>,
+        fail_reads: Arc<std::sync::atomic::AtomicBool>,
+        absent_reads: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl scp_runtime_core::context::builder::ContextEventLogProvider for FaultyReadLog {
+        async fn init_event_log(
+            &self,
+            id: &[u8; 32],
+        ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+            self.inner.init_event_log(id).await
+        }
+        async fn append_event(
+            &self,
+            id: &[u8; 32],
+            event: scp_event_log::EventType,
+            actor: &str,
+            payload: scp_event_log::EventPayload,
+            timestamp_secs: u64,
+        ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+            self.inner
+                .append_event(id, event, actor, payload, timestamp_secs)
+                .await
+        }
+        async fn append_event_after_side_effect(
+            &self,
+            id: &[u8; 32],
+            event: scp_event_log::EventType,
+            actor: &str,
+            payload: scp_event_log::EventPayload,
+            timestamp_secs: u64,
+        ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+            self.inner
+                .append_event_after_side_effect(id, event, actor, payload, timestamp_secs)
+                .await
+        }
+        async fn destroy_event_log(
+            &self,
+            id: &[u8; 32],
+        ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+            self.inner.destroy_event_log(id).await
+        }
+        fn release_event_log(&self, id: &[u8; 32]) {
+            self.inner.release_event_log(id);
+        }
+        fn event_log_entries(
+            &self,
+            id: &[u8; 32],
+        ) -> Result<Option<Vec<scp_event_log::Event>>, ContextError> {
+            if self.fail_reads.load(Ordering::SeqCst) {
+                return Err(ContextError::EventLogFailed(
+                    "injected event log read failure".to_owned(),
+                ));
+            }
+            if self.absent_reads.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            self.inner.event_log_entries(id)
+        }
+    }
+
+    /// Deps over a `MerkleEventLogProvider` initialised for one context, with
+    /// read and write faults a test switches on, and the test clock the deps
+    /// read.
+    struct MerkleFixture {
+        deps: ActorDeps,
+        log: Arc<scp_runtime_core::context::providers::event_log::MerkleEventLogProvider>,
+        ctx: [u8; 32],
+        fail_reads: Arc<std::sync::atomic::AtomicBool>,
+        absent_reads: Arc<std::sync::atomic::AtomicBool>,
+        fail_writes: Arc<std::sync::atomic::AtomicBool>,
+        clock: Arc<scp_clock::TestClock>,
+    }
+
+    impl MerkleFixture {
+        /// The event types of the context's log, in order.
+        fn event_types(&self) -> Vec<scp_event_log::EventType> {
+            self.entries().iter().map(|e| e.event_type).collect()
+        }
+
+        fn entries(&self) -> Vec<scp_event_log::Event> {
+            use scp_runtime_core::context::builder::ContextEventLogProvider as _;
+            self.log
+                .event_log_entries(&self.ctx)
+                .expect("read the log")
+                .expect("the log is loaded")
+        }
+
+        /// The decoded `TtlExtended` payloads in the log, in order.
+        fn ttl_extended(&self) -> Vec<(scp_event_log::payload::TtlExtendedPayload, u64)> {
+            self.entries()
+                .iter()
+                .filter(|e| e.event_type == scp_event_log::EventType::TtlExtended)
+                .map(|e| {
+                    (
+                        scp_event_log::payload::decode_payload(&e.payload)
+                            .expect("TtlExtended payload"),
+                        e.timestamp,
+                    )
+                })
+                .collect()
+        }
+    }
+
+    async fn merkle_fixture(ctx_hex: &str) -> MerkleFixture {
+        use scp_platform::in_memory::InMemoryStorage;
+        use scp_runtime_core::context::builder::ContextEventLogProvider as _;
+        use scp_runtime_core::context::supervisor::supervisor::Supervisor;
+
+        let fail_reads = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let absent_reads = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let log = Arc::new(
+            scp_runtime_core::context::providers::event_log::MerkleEventLogProvider::with_persistence(
+                Arc::new(FaultyLogStore {
+                    fail_writes: Arc::clone(&fail_writes),
+                }),
+            ),
+        );
+        let ctx: [u8; 32] = hex::decode(ctx_hex)
+            .expect("hex context id")
+            .try_into()
+            .expect("32-byte context id");
+        log.init_event_log(&ctx).await.expect("init the log");
+        let clock = Arc::new(scp_clock::TestClock::new(1_700_000_000));
+        let supervisor = Supervisor::with_providers(
+            Arc::new(
+                scp_runtime_core::crypto::mls::provider::NodeMlsFactory::new(
+                    "did:example:broadcast-actor".to_owned(),
+                    Arc::new(scp_clock::SystemClock),
+                ),
+            ),
+            Box::new(scp_runtime_core::context::builder::NotConfiguredTransportProvider),
+            Box::new(FaultyReadLog {
+                inner: Arc::clone(&log),
+                fail_reads: Arc::clone(&fail_reads),
+                absent_reads: Arc::clone(&absent_reads),
+            }),
+            two_member_resolver(),
+            Some(Box::new(TestPersistence)),
+            None,
+            None,
+            Some(Arc::clone(&clock) as Arc<dyn scp_clock::Clock>),
+            Arc::new(
+                scp_runtime_types::crypto::mls::storage_adapter::SpawnBlockingStorageAdapter::new(
+                    Arc::new(InMemoryStorage::new()),
+                ),
+            ),
+            crate::test_support::test_domain_handlers(),
+        );
+        scp_runtime_core::context::supervisor::supervisor::leak_for_test(&supervisor);
+        let deps = supervisor
+            .build_actor_deps_loaded(&DID("did:example:broadcast-actor".to_owned()))
+            .await
+            .expect("build_actor_deps");
+        MerkleFixture {
+            deps,
+            log,
+            ctx,
+            fail_reads,
+            absent_reads,
+            fail_writes,
+            clock,
+        }
+    }
+
+    /// The creator proposes an `ExtendTtl` of `additional_secs` through the
+    /// production propose path. Returns the proposal.
+    async fn propose_extension(
+        cell: &mut ClassSCell,
+        deps: &ActorDeps,
+        ctx_hex: &str,
+        additional_secs: u64,
+    ) -> scp_protocol::context::governance::GovernanceProposal {
+        let (proposal, _events, executed) =
+            scp_runtime_governance::testing_access::propose_governance_action_inner(
+                cell,
+                deps,
+                ctx_hex,
+                &DID(CREATOR_DID.to_owned()),
+                scp_protocol::context::governance::GovernanceAction::ExtendTtl { additional_secs },
+                &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key()),
+                false,
+                None,
+            )
+            .await
+            .expect("the creator proposes the extension");
+        assert!(executed.is_none(), "one approval of two executes nothing");
+        proposal
+    }
+
+    /// Sets a governance freeze, which holds every approved proposal back
+    /// from execution (ADR-031 §7), or lifts it with `None`.
+    fn set_freeze(cell: &mut ClassSCell, freeze: Option<([u8; 32], [u8; 32], u64)>) {
+        *cell.class_c_view().governance_class_c_mut().freeze_mut() = freeze;
+    }
+
+    /// The creator proposes an `ExtendTtl` and, under a freeze, the second
+    /// member completes its approval set: the proposal is `Approved`, has not
+    /// executed, and holds both approvals. The freeze is lifted on return.
+    async fn approved_unexecuted_extension(
+        cell: &mut ClassSCell,
+        fixture: &MerkleFixture,
+        ctx_hex: &str,
+    ) -> scp_protocol::context::governance::ProposalId {
+        let id = propose_extension(cell, &fixture.deps, ctx_hex, EXTENSION_SECS)
+            .await
+            .proposal_id;
+        set_freeze(cell, Some(([0xF1; 32], [0xF2; 32], u64::MAX)));
+        assert_eq!(
+            second_member_approves(cell, &fixture.deps, ctx_hex, &id)
+                .await
+                .ok(),
+            Some(ProposalStatus::Approved)
+        );
+        set_freeze(cell, None);
+        assert!(fixture.ttl_extended().is_empty(), "the freeze held it back");
+        assert_eq!(approvers(cell, &id).len(), 2);
+        id
+    }
+
+    /// The DIDs whose approvals `proposal_id` holds.
+    fn approvers(
+        cell: &ClassSCell,
+        proposal_id: &scp_protocol::context::governance::ProposalId,
+    ) -> Vec<String> {
+        cell.governance()
+            .engine
+            .get_proposal(proposal_id)
+            .map(|p| p.approvals.iter().map(|v| v.voter_did.0.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// A governance freeze holds back an extension its last vote approves
+    /// (ADR-031 §7): the vote leaves it `Approved` with no leaf and the
+    /// deadline unmoved, and once the freeze lifts a direct execute extends
+    /// the deadline.
+    #[tokio::test]
+    async fn a_freeze_holds_back_an_extension_its_last_vote_approves() {
+        let (state, ctx_hex) = two_member_governed_state();
+        let fixture = merkle_fixture(&ctx_hex).await;
+        let deadline_before = state.ttl().timer.deadline_unix_secs;
+        let mut cell = ClassSCell::new_for_test(state);
+        let id = approved_unexecuted_extension(&mut cell, &fixture, &ctx_hex).await;
+        assert_eq!(cell.ttl().timer.deadline_unix_secs, deadline_before);
+
+        scp_runtime_governance::testing_access::execute_governance_action(
             &mut cell,
-            &deps,
+            &fixture.deps,
             &ctx_hex,
-            &proposal_id,
-            Some(&DID(CREATOR_DID.to_owned())),
+            &id,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the direct execute runs it");
+        assert_eq!(fixture.ttl_extended().len(), 1);
+        assert_eq!(
+            cell.ttl().timer.deadline_unix_secs,
+            deadline_before.map(|d| d + EXTENSION_SECS)
+        );
+    }
+
+    /// A governance freeze holds back an extension the tick approves: the
+    /// second member leaves the roster while the creator's approval stands,
+    /// and the tick that resolves the proposal `Approved` under a freeze
+    /// executes nothing, so it stays `Approved` with no leaf until a direct
+    /// execute after the freeze lifts.
+    #[tokio::test]
+    async fn a_freeze_holds_back_an_extension_the_tick_approves() {
+        use scp_protocol::context::governance::GovernanceEngine as _;
+        use scp_runtime_governance::testing_access::evaluate_governance_timeouts;
+        let (state, ctx_hex) = two_member_governed_state();
+        let fixture = merkle_fixture(&ctx_hex).await;
+        let deadline_before = state.ttl().timer.deadline_unix_secs;
+        let mut cell = ClassSCell::new_for_test(state);
+        let id = propose_extension(&mut cell, &fixture.deps, &ctx_hex, EXTENSION_SECS)
+            .await
+            .proposal_id;
+        // A first tick records both members.
+        let _ = evaluate_governance_timeouts(&mut cell, &fixture.deps).await;
+        assert!(
+            cell.class_c_view()
+                .remove_subscriber(&DID(SECOND_MEMBER_DID.to_owned()))
+        );
+        let now = fixture.deps.clock.now_secs();
+        set_freeze(&mut cell, Some(([0xF1; 32], [0xF2; 32], now)));
+
+        let _ = evaluate_governance_timeouts(&mut cell, &fixture.deps).await;
+        assert_eq!(
+            cell.governance()
+                .engine
+                .get_proposal(&id)
+                .map(|p| p.status.clone()),
+            Some(ProposalStatus::Approved),
+            "the tick approved it"
+        );
+        assert!(fixture.ttl_extended().is_empty(), "the freeze held it back");
+        assert_eq!(cell.ttl().timer.deadline_unix_secs, deadline_before);
+
+        set_freeze(&mut cell, None);
+        scp_runtime_governance::testing_access::execute_governance_action(
+            &mut cell,
+            &fixture.deps,
+            &ctx_hex,
+            &id,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the direct execute runs it");
+        assert_eq!(fixture.ttl_extended().len(), 1);
+    }
+
+    /// A member whose epoch is reset loses its approval of an `Approved`
+    /// extension that has not executed (ADR-031 §5): the tick that drains
+    /// the reset drops it, and the execute then refuses because one of the
+    /// two members has not approved.
+    #[tokio::test]
+    async fn an_epoch_reset_drops_an_approval_from_an_approved_unexecuted_extension() {
+        let (state, ctx_hex) = two_member_governed_state();
+        let fixture = merkle_fixture(&ctx_hex).await;
+        let deadline_before = state.ttl().timer.deadline_unix_secs;
+        let mut cell = ClassSCell::new_for_test(state);
+        let id = approved_unexecuted_extension(&mut cell, &fixture, &ctx_hex).await;
+
+        // The queue `execute_reset_member` fills once the reset Commit lands.
+        cell.class_c_view()
+            .governance_class_c_mut()
+            .pending_epoch_resets_mut()
+            .push(DID(SECOND_MEMBER_DID.to_owned()));
+        let _ = scp_runtime_governance::testing_access::evaluate_governance_timeouts(
+            &mut cell,
+            &fixture.deps,
+        )
+        .await;
+
+        assert_eq!(approvers(&cell, &id), vec![CREATOR_DID.to_owned()]);
+        let refused = scp_runtime_governance::testing_access::execute_governance_action(
+            &mut cell,
+            &fixture.deps,
+            &ctx_hex,
+            &id,
+            None,
             None,
             None,
         )
         .await;
+        assert!(
+            matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("1 of 2 members")),
+            "{refused:?}"
+        );
+        assert!(fixture.ttl_extended().is_empty(), "nothing extended");
+        assert_eq!(cell.ttl().timer.deadline_unix_secs, deadline_before);
+    }
 
+    /// A broadcast unsubscribe drops the subscriber's approval from an
+    /// `Approved` extension that has not executed, as a member's departure
+    /// does: the second member subscribes, approves, unsubscribes and
+    /// subscribes again, and the execute refuses because its earlier approval
+    /// no longer counts.
+    #[tokio::test]
+    async fn an_unsubscribe_drops_an_approval_from_an_approved_unexecuted_extension() {
+        let (state, ctx_hex) = two_member_governed_state();
+        let fixture = merkle_fixture(&ctx_hex).await;
+        let mut cell = ClassSCell::new_for_test(state);
+        dispatch_subscribe(&mut cell, &fixture.deps, &ctx_hex, None)
+            .await
+            .expect("the second member subscribes");
+        let id = approved_unexecuted_extension(&mut cell, &fixture, &ctx_hex).await;
+
+        crate::helpers::unsubscribe_broadcast(
+            &mut cell,
+            &fixture.deps,
+            &ctx_hex,
+            &DID(SECOND_MEMBER_DID.to_owned()),
+            false,
+        )
+        .await
+        .expect("unsubscribe");
+        assert_eq!(approvers(&cell, &id), vec![CREATOR_DID.to_owned()]);
+
+        dispatch_subscribe(&mut cell, &fixture.deps, &ctx_hex, None)
+            .await
+            .expect("the second member subscribes again");
+        let refused = scp_runtime_governance::testing_access::execute_governance_action(
+            &mut cell,
+            &fixture.deps,
+            &ctx_hex,
+            &id,
+            None,
+            None,
+            None,
+        )
+        .await;
         assert!(
-            matches!(
-                &first,
-                Err(ContextError::PermissionDenied(msg)) if msg.contains("unanimous consent")
-            ),
-            "the unanimity rejection must reach the caller unchanged; got {first:?}"
+            matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("1 of 2 members")),
+            "{refused:?}"
         );
+        assert!(fixture.ttl_extended().is_empty(), "nothing extended");
+    }
+
+    /// The second member approves `proposal_id` through the production vote
+    /// path, which executes the proposal once every member has approved.
+    async fn second_member_approves(
+        cell: &mut ClassSCell,
+        deps: &ActorDeps,
+        ctx_hex: &str,
+        proposal_id: &scp_protocol::context::governance::ProposalId,
+    ) -> Result<scp_protocol::context::governance::ProposalStatus, ContextError> {
+        scp_runtime_governance::testing_access::approve_governance_proposal(
+            cell,
+            deps,
+            ctx_hex,
+            proposal_id,
+            &DID(SECOND_MEMBER_DID.to_owned()),
+            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(second_member_key()),
+        )
+        .await
+    }
+
+    /// The deadline the log holds once an earlier extension raised the create
+    /// base by 100 seconds: `B + 100`.
+    async fn seed_earlier_extension(fixture: &MerkleFixture, base: u64) {
+        use scp_runtime_core::context::builder::{AppendMode, ContextEventLogProvider as _};
+        let payload =
+            scp_event_log::payload::encode_payload(&scp_event_log::payload::TtlExtendedPayload {
+                old_deadline_unix: base,
+                new_deadline_unix: base + 100,
+                proposal_id: [0x5E; 32],
+                consenting_members: vec![CREATOR_DID.to_owned(), SECOND_MEMBER_DID.to_owned()],
+            })
+            .expect("encode");
+        fixture
+            .log
+            .append_context_event_with_payload(
+                AppendMode::FailClosed,
+                &fixture.ctx,
+                scp_event_log::EventType::TtlExtended,
+                CREATOR_DID,
+                payload,
+                1_699_999_000,
+            )
+            .await
+            .expect("append the earlier extension");
+    }
+
+    /// Spec 05 §5.10.1: a two-member context extends its TTL once both members
+    /// have approved. The creator proposes through the production propose path
+    /// and the proposal waits; the second member's approval through the
+    /// production vote path executes it. The deadline rises by
+    /// `additional_secs` from the convergent create base, exactly one
+    /// `TtlExtended` leaf lands, its `consenting_members` lists both
+    /// identifiers sorted, and its timestamp is the proposal's `created_at`,
+    /// not the executing member's clock (§7.3.1.1, ADR-049 §9).
+    #[tokio::test]
+    async fn two_member_extend_ttl_with_both_approvals_appends_one_ttl_extended_leaf() {
+        let (state, ctx_hex) = two_member_governed_state();
+        let fixture = merkle_fixture(&ctx_hex).await;
+        let base = state
+            .ttl()
+            .timer
+            .deadline_unix_secs
+            .expect("the fixture arms the create base");
+        let mut cell = ClassSCell::new_for_test(state);
+
+        let proposal = propose_extension(&mut cell, &fixture.deps, &ctx_hex, EXTENSION_SECS).await;
+        assert_eq!(proposal.status, ProposalStatus::Pending);
+        fixture.clock.advance(7);
+        let status =
+            second_member_approves(&mut cell, &fixture.deps, &ctx_hex, &proposal.proposal_id)
+                .await
+                .expect("the second approval executes the extension");
+        assert_eq!(status, ProposalStatus::Approved);
+
         assert_eq!(
-            appends.load(Ordering::SeqCst),
-            1,
-            "exactly the `TtlExtensionRejected` leaf lands: a second leaf would be \
-             the `GovernanceActionExecuted` leaf finalize appends, which records \
-             an extension that did not happen"
+            cell.ttl().timer.deadline_unix_secs,
+            Some(base + EXTENSION_SECS),
+            "the deadline rises by additional_secs"
         );
+        let leaves = fixture.ttl_extended();
+        assert_eq!(leaves.len(), 1, "exactly one TtlExtended leaf lands");
+        let (payload, timestamp) = &leaves[0];
+        assert_eq!(payload.old_deadline_unix, base);
+        assert_eq!(payload.new_deadline_unix, base + EXTENSION_SECS);
+        assert_eq!(payload.proposal_id, proposal.proposal_id);
         assert_eq!(
-            cell.checkpoint_events_since, 1,
-            "the rejection leaf is credited once and the executed leaf never lands"
+            payload.consenting_members,
+            vec![
+                "did:example:broadcast-creator".to_owned(),
+                "did:example:broadcast-subscriber".to_owned(),
+            ],
+            "consenting_members lists both members, sorted"
         );
+        assert_eq!(proposal.created_at, 1_700_000_000);
+        assert_eq!(
+            *timestamp, 1_700_000_000,
+            "the leaf carries the proposal's created_at, not the clock at execution (1_700_000_007)"
+        );
+    }
+
+    /// Spec 05 §5.10.1 step 6: an extension short of a member's approval never
+    /// executes and nothing records it. After the creator's proposal alone the
+    /// proposal is `Pending`: nothing executed, the deadline is unchanged,
+    /// nothing is credited, no leaf landed, and neither the replay marker nor
+    /// `approved_proposals` holds it. The second member's approval then
+    /// executes the same proposal id and lands one `TtlExtended` leaf.
+    #[tokio::test]
+    async fn extend_ttl_short_of_an_approval_changes_nothing() {
+        let (state, ctx_hex) = two_member_governed_state();
+        let fixture = merkle_fixture(&ctx_hex).await;
+        let deadline_before = state.ttl().timer.deadline_unix_secs;
+        let mut cell = ClassSCell::new_for_test(state);
+        reset_leaf_counter(&mut cell);
+        let types_before = fixture.event_types();
+
+        let proposal = propose_extension(&mut cell, &fixture.deps, &ctx_hex, EXTENSION_SECS).await;
+
+        assert_eq!(proposal.status, ProposalStatus::Pending);
+        assert_eq!(cell.ttl().timer.deadline_unix_secs, deadline_before);
+        assert_eq!(cell.checkpoint_events_since, 0, "nothing is credited");
+        assert_eq!(fixture.event_types(), types_before, "no leaf lands");
         assert!(
-            cell.governance()
+            !cell
+                .governance()
                 .class_s
                 .executed_proposals
-                .contains_key(&proposal_id),
-            "a rejected attempt consumes the proposal: the replay marker stays"
+                .contains_key(&proposal.proposal_id),
+            "no replay marker"
         );
         assert!(
             !cell
                 .governance()
                 .approved_proposals
-                .contains_key(&proposal_id),
-            "a rejected attempt consumes the proposal: it leaves `approved_proposals`"
+                .contains_key(&proposal.proposal_id),
+            "no approved_proposals entry"
         );
 
-        let second = scp_runtime_governance::testing_access::execute_governance_action(
+        second_member_approves(&mut cell, &fixture.deps, &ctx_hex, &proposal.proposal_id)
+            .await
+            .expect("the second approval executes the same proposal");
+
+        assert_eq!(
+            fixture.ttl_extended().len(),
+            1,
+            "one TtlExtended leaf lands"
+        );
+        assert_eq!(
+            fixture.ttl_extended()[0].0.proposal_id,
+            proposal.proposal_id
+        );
+        assert_eq!(
+            cell.ttl().timer.deadline_unix_secs,
+            deadline_before.map(|d| d + EXTENSION_SECS),
+            "the same proposal extends the deadline"
+        );
+    }
+
+    /// A member whose log read fails, or reports no loaded log, extends
+    /// nothing (spec 05 §5.10.1 step 5; spec 17 §17.3). The log holds an
+    /// earlier extension to `B + 100`; with the read fault on, the approval
+    /// that executes the `ExtendTtl` of 50 returns `EventLogFailed`, the
+    /// deadline stays `B + 100`, no `TtlExtended` and no
+    /// `GovernanceActionExecuted` leaf lands, the replay marker is dropped and
+    /// the proposal stays `Approved`. With reads restored, an execute of the
+    /// same id extends `B + 100` to `B + 150`. Appends still reach the log
+    /// under both faults, so only the read refuses the extension.
+    #[tokio::test]
+    async fn an_unreadable_log_leaves_the_extension_retryable() {
+        Box::pin(assert_unreadable_log_leaves_the_extension_retryable(
+            false, "injected",
+        ))
+        .await;
+    }
+
+    /// The same, when the read reports that no log is loaded.
+    #[tokio::test]
+    async fn an_absent_log_read_leaves_the_extension_retryable() {
+        Box::pin(assert_unreadable_log_leaves_the_extension_retryable(
+            true,
+            "not loaded",
+        ))
+        .await;
+    }
+
+    async fn assert_unreadable_log_leaves_the_extension_retryable(absent: bool, says: &str) {
+        let (mut state, ctx_hex) = two_member_governed_state();
+        let fixture = merkle_fixture(&ctx_hex).await;
+        let base = state.ttl().timer.deadline_unix_secs.expect("base");
+        seed_earlier_extension(&fixture, base).await;
+        state.ttl_mut().timer.deadline_unix_secs = Some(base + 100);
+        let mut cell = ClassSCell::new_for_test(state);
+        reset_leaf_counter(&mut cell);
+
+        let proposal = propose_extension(&mut cell, &fixture.deps, &ctx_hex, 50).await;
+        let types_before = fixture.event_types();
+        let fault = if absent {
+            &fixture.absent_reads
+        } else {
+            &fixture.fail_reads
+        };
+        fault.store(true, Ordering::SeqCst);
+        let refused =
+            second_member_approves(&mut cell, &fixture.deps, &ctx_hex, &proposal.proposal_id).await;
+        fault.store(false, Ordering::SeqCst);
+
+        assert!(
+            matches!(&refused, Err(ContextError::EventLogFailed(m)) if m.contains(says)),
+            "the read failure is returned, got {refused:?}"
+        );
+        assert_eq!(cell.ttl().timer.deadline_unix_secs, Some(base + 100));
+        assert_eq!(cell.checkpoint_events_since, 0);
+        assert_eq!(
+            fixture.event_types(),
+            types_before,
+            "neither a TtlExtended nor a GovernanceActionExecuted leaf lands"
+        );
+        assert!(
+            !cell
+                .governance()
+                .class_s
+                .executed_proposals
+                .contains_key(&proposal.proposal_id),
+            "the replay marker is dropped"
+        );
+        assert_eq!(
+            cell.governance()
+                .engine
+                .get_proposal(&proposal.proposal_id)
+                .map(|p| p.status.clone()),
+            Some(ProposalStatus::Approved),
+            "the proposal stays approved"
+        );
+
+        scp_runtime_governance::testing_access::execute_governance_action(
             &mut cell,
-            &deps,
+            &fixture.deps,
             &ctx_hex,
-            &proposal_id,
-            Some(&DID(CREATOR_DID.to_owned())),
+            &proposal.proposal_id,
+            None,
             None,
             None,
         )
-        .await;
+        .await
+        .expect("the retry executes");
+        assert_eq!(cell.ttl().timer.deadline_unix_secs, Some(base + 150));
+        let leaves = fixture.ttl_extended();
+        assert_eq!(leaves.len(), 2, "the earlier extension and the retry's");
+        assert_eq!(leaves[1].0.old_deadline_unix, base + 100);
+        assert_eq!(leaves[1].0.new_deadline_unix, base + 150);
+    }
+
+    /// A failed persist of the `TtlExtended` leaf extends nothing: the append
+    /// is fail-closed, so the in-memory log takes no leaf, the timer does not
+    /// move, nothing is credited and the replay marker is dropped. With writes
+    /// restored, an execute of the same id lands one leaf `B + 100 → B + 150`.
+    #[tokio::test]
+    async fn a_failed_leaf_persist_leaves_the_extension_retryable() {
+        let (mut state, ctx_hex) = two_member_governed_state();
+        let fixture = merkle_fixture(&ctx_hex).await;
+        let base = state.ttl().timer.deadline_unix_secs.expect("base");
+        seed_earlier_extension(&fixture, base).await;
+        state.ttl_mut().timer.deadline_unix_secs = Some(base + 100);
+        let mut cell = ClassSCell::new_for_test(state);
+        reset_leaf_counter(&mut cell);
+
+        let proposal = propose_extension(&mut cell, &fixture.deps, &ctx_hex, 50).await;
+        let types_before = fixture.event_types();
+        fixture.fail_writes.store(true, Ordering::SeqCst);
+        let refused =
+            second_member_approves(&mut cell, &fixture.deps, &ctx_hex, &proposal.proposal_id).await;
+        fixture.fail_writes.store(false, Ordering::SeqCst);
 
         assert!(
-            matches!(
-                &second,
-                Err(ContextError::PermissionDenied(msg)) if msg.contains("already been executed")
-            ),
-            "the same proposal id must be refused as already executed; got {second:?}"
+            matches!(&refused, Err(ContextError::EventLogFailed(_))),
+            "the failed append is returned, got {refused:?}"
         );
-        assert_eq!(
-            appends.load(Ordering::SeqCst),
-            1,
-            "the refused replay appends nothing: a second `TtlExtensionRejected` \
-             leaf on this member alone would diverge its Merkle root"
+        assert_eq!(fixture.event_types(), types_before, "no leaf lands");
+        assert_eq!(cell.ttl().timer.deadline_unix_secs, Some(base + 100));
+        assert_eq!(cell.checkpoint_events_since, 0, "nothing is credited");
+        assert!(
+            !cell
+                .governance()
+                .class_s
+                .executed_proposals
+                .contains_key(&proposal.proposal_id),
+            "the replay marker is dropped"
         );
+
+        scp_runtime_governance::testing_access::execute_governance_action(
+            &mut cell,
+            &fixture.deps,
+            &ctx_hex,
+            &proposal.proposal_id,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the retry executes");
+        let leaves = fixture.ttl_extended();
+        assert_eq!(leaves.len(), 2);
+        assert_eq!(leaves[1].0.old_deadline_unix, base + 100);
+        assert_eq!(leaves[1].0.new_deadline_unix, base + 150);
+        assert_eq!(cell.ttl().timer.deadline_unix_secs, Some(base + 150));
+    }
+
+    /// The every-member rule counts each member once and only members: in a
+    /// two-member context, an `ExtendTtl` whose approvals are the creator's
+    /// twice, or the creator's and a non-member's, stays `Pending` through the
+    /// timeout tick, a direct execute is refused, no leaf lands and the
+    /// deadline is unchanged.
+    #[tokio::test]
+    async fn repeated_or_non_member_approvals_never_complete_an_extension() {
+        use scp_protocol::context::governance::{GovernanceAction, VoteType, signed_vote};
+        let cases = [
+            ("the creator twice", [CREATOR_DID, CREATOR_DID]),
+            ("the creator and a non-member", [CREATOR_DID, LURKER_DID]),
+        ];
+        for (case, approvers) in cases {
+            let (mut state, ctx_hex) = two_member_governed_state();
+            let fixture = merkle_fixture(&ctx_hex).await;
+            let deadline_before = state.ttl().timer.deadline_unix_secs;
+            let proposal_id = [0x44; 32];
+            state.governance_mut().engine.seed_every_member_proposal(
+                scp_protocol::context::governance::GovernanceProposal {
+                    proposal_id,
+                    context_id: ctx_hex.clone(),
+                    proposer_did: DID(CREATOR_DID.to_owned()),
+                    action: GovernanceAction::ExtendTtl {
+                        additional_secs: EXTENSION_SECS,
+                    },
+                    status: ProposalStatus::Pending,
+                    created_at: 1_700_000_000,
+                    voting_deadline: 1_700_000_000 + SINGLE_ADMIN_VOTING_WINDOW_SECS,
+                    approvals: approvers
+                        .iter()
+                        .map(|did| {
+                            signed_vote(
+                                &VoteType::Approve,
+                                &DID((*did).to_owned()),
+                                1_700_000_000,
+                                [0; 64],
+                            )
+                        })
+                        .collect(),
+                    rejections: Vec::new(),
+                    created_at_epoch: Some(0),
+                },
+            );
+            let mut cell = ClassSCell::new_for_test(state);
+            let types_before = fixture.event_types();
+
+            let _ = scp_runtime_governance::testing_access::evaluate_governance_timeouts(
+                &mut cell,
+                &fixture.deps,
+            )
+            .await;
+            assert_eq!(
+                cell.governance()
+                    .engine
+                    .get_proposal(&proposal_id)
+                    .map(|p| p.status.clone()),
+                Some(ProposalStatus::Pending),
+                "{case}: the proposal stays pending"
+            );
+            let refused = scp_runtime_governance::testing_access::execute_governance_action(
+                &mut cell,
+                &fixture.deps,
+                &ctx_hex,
+                &proposal_id,
+                None,
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("status: Pending")),
+                "{case}: got {refused:?}"
+            );
+            assert_eq!(fixture.event_types(), types_before, "{case}: no leaf lands");
+            assert_eq!(
+                cell.ttl().timer.deadline_unix_secs,
+                deadline_before,
+                "{case}: the deadline is unchanged"
+            );
+        }
     }
 
     /// `execute_extend_ttl` must credit `checkpoint_events_since` only when
@@ -3999,25 +4817,11 @@ mod tests {
     /// before the fix the helper credited one unconditionally.
     #[tokio::test]
     async fn extend_ttl_credits_nothing_when_no_leaf_lands() {
-        use scp_protocol::context::governance::GovernanceAction;
-
         let (deps, appends) = build_deps().await;
-        let (mut state, ctx_hex) =
+        let (state, ctx_hex) =
             build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
-        let proposal_id = seed_approved_proposal(
-            &mut state,
-            &ctx_hex,
-            GovernanceAction::ExtendTtl {
-                additional_secs: 3_600,
-            },
-        );
-        let approvals = state
-            .governance()
-            .engine
-            .get_proposal(&proposal_id)
-            .expect("engine tracks the proposal")
-            .approvals
-            .clone();
+        assert_eq!(state.handle.params().ttl, None, "the fixture has no TTL");
+        assert_eq!(state.ttl().timer.deadline_unix_secs, None);
         let mut cell = ClassSCell::new_for_test(state);
         appends.store(0, Ordering::SeqCst);
         reset_leaf_counter(&mut cell);
@@ -4027,13 +4831,18 @@ mod tests {
             &deps,
             &ctx_hex,
             3_600,
-            &approvals,
+            &[],
             commit_meta(0xc3),
         )
         .await
         .expect("a no-TTL context extends as a no-op");
 
         assert_eq!(appends.load(Ordering::SeqCst), 0, "no leaf landed");
+        assert_eq!(
+            cell.ttl().timer.deadline_unix_secs,
+            None,
+            "a context with no TTL arms no deadline"
+        );
         assert_eq!(
             cell.checkpoint_events_since, 0,
             "no leaf landed, so nothing is credited: an unconditional credit would \
@@ -4079,82 +4888,12 @@ mod tests {
         }
     }
 
-    /// `rejecting_members` in the `TtlExtensionRejected` leaf is a canonical
-    /// leaf field, and §9.9.3 of the security-model spec, the equivocation-
-    /// detection protocol, requires every canonical leaf field to be
-    /// convergent. Before the fix the helper copied the list out of a
-    /// `HashSet<&str>` difference, whose iteration order differs per process,
-    /// so two honest members appending the same rejection computed different
-    /// Merkle roots at equal count. The leaf must carry the four missing
-    /// approvers in sorted order regardless of roster insertion order.
-    #[tokio::test]
-    async fn rejected_extend_ttl_leaf_lists_rejecting_members_sorted() {
-        use scp_protocol::context::governance::GovernanceAction;
-
-        let (deps, appends, recorded) = build_deps_recording().await;
-        let (mut state, ctx_hex) =
-            build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
-        let proposal_id = seed_approved_proposal(
-            &mut state,
-            &ctx_hex,
-            GovernanceAction::ExtendTtl {
-                additional_secs: 3_600,
-            },
-        );
-        // The creator's approval alone: the four added members never voted.
-        let approvals = state
-            .governance()
-            .engine
-            .get_proposal(&proposal_id)
-            .expect("engine tracks the proposal")
-            .approvals
-            .clone();
-        let mut cell = ClassSCell::new_for_test(state);
-        let expected_sorted = add_unsorted_members(&mut cell);
-        appends.store(0, Ordering::SeqCst);
-        recorded.write().expect("recorded leaves lock").clear();
-
-        let result = scp_runtime_governance::testing_access::execute_extend_ttl(
-            &mut cell,
-            &deps,
-            &ctx_hex,
-            3_600,
-            &approvals,
-            commit_meta(0xc4),
-        )
-        .await;
-
-        assert!(
-            matches!(&result, Err(ContextError::PermissionDenied(msg)) if msg.contains("4 of 5")),
-            "four of five members have not approved; got {result:?}"
-        );
-        let leaves = recorded.read().expect("recorded leaves lock").clone();
-        assert_eq!(leaves.len(), 1, "exactly the rejection leaf lands");
-        let (event_type, bytes) = &leaves[0];
-        assert_eq!(*event_type, scp_event_log::EventType::TtlExtensionRejected);
-        let payload: scp_event_log::payload::TtlExtensionRejectedPayload =
-            scp_event_log::payload::decode_payload(&scp_event_log::EventPayload {
-                data: bytes.clone(),
-            })
-            .expect("the leaf decodes as TtlExtensionRejectedPayload");
-        assert_eq!(payload.proposal_id, [0xc4; 32]);
-        assert_eq!(
-            payload.rejecting_members, expected_sorted,
-            "rejecting_members must be sorted so every honest member appends the same bytes"
-        );
-    }
-
-    /// The consent twin of
-    /// [`rejected_extend_ttl_leaf_lists_rejecting_members_sorted`]:
-    /// `consenting_members` in the `TtlExtended` leaf came from the approval
-    /// `HashSet`'s iteration order before the fix. With unanimous approval on
-    /// a context that has a TTL, the one `TtlExtended` leaf must list all
-    /// five consenting members sorted, matching the sort the bilateral
-    /// `reset_ttl_timer` path already applies through
-    /// `TtlExtension::consented_dids`.
+    /// `consenting_members` in the `TtlExtended` leaf is a canonical leaf
+    /// field, and it came from the approval `HashSet`'s iteration order before
+    /// the fix. With unanimous approval on a context that has a TTL, the one
+    /// `TtlExtended` leaf must list all five consenting members sorted.
     #[tokio::test]
     async fn unanimous_extend_ttl_leaf_lists_consenting_members_sorted() {
-        let (deps, appends, recorded) = build_deps_recording().await;
         let (mut state, ctx_hex) =
             build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
         // A TTL, so `extend_ttl_deadline_and_record` derives a convergent
@@ -4170,6 +4909,7 @@ mod tests {
             .handle
             .transition_to(&ContextState::Active)
             .expect("activate");
+        let fixture = merkle_fixture(&ctx_hex).await;
         let mut cell = ClassSCell::new_for_test(state);
         let mut expected_sorted = add_unsorted_members(&mut cell);
         expected_sorted.push(CREATOR_DID.to_owned());
@@ -4180,13 +4920,12 @@ mod tests {
             .chain(std::iter::once(&CREATOR_DID))
             .map(|did| unverified_approval(did))
             .collect();
-        appends.store(0, Ordering::SeqCst);
-        recorded.write().expect("recorded leaves lock").clear();
+        let types_before = fixture.event_types();
         reset_leaf_counter(&mut cell);
 
         scp_runtime_governance::testing_access::execute_extend_ttl(
             &mut cell,
-            &deps,
+            &fixture.deps,
             &ctx_hex,
             3_600,
             &approvals,
@@ -4195,15 +4934,14 @@ mod tests {
         .await
         .expect("unanimous consent extends the TTL");
 
-        let leaves = recorded.read().expect("recorded leaves lock").clone();
-        assert_eq!(leaves.len(), 1, "exactly the TtlExtended leaf lands");
-        let (event_type, bytes) = &leaves[0];
-        assert_eq!(*event_type, scp_event_log::EventType::TtlExtended);
-        let payload: scp_event_log::payload::TtlExtendedPayload =
-            scp_event_log::payload::decode_payload(&scp_event_log::EventPayload {
-                data: bytes.clone(),
-            })
-            .expect("the leaf decodes as TtlExtendedPayload");
+        let mut types = types_before;
+        types.push(scp_event_log::EventType::TtlExtended);
+        assert_eq!(
+            fixture.event_types(),
+            types,
+            "exactly the TtlExtended leaf lands"
+        );
+        let payload = fixture.ttl_extended().remove(0).0;
         assert_eq!(payload.proposal_id, [0xc5; 32]);
         assert_eq!(
             payload.consenting_members, expected_sorted,
@@ -4212,53 +4950,6 @@ mod tests {
         assert_eq!(
             cell.checkpoint_events_since, 1,
             "the landed leaf is credited once"
-        );
-    }
-
-    /// The bilateral twin: `reset_ttl_timer` appends a real `TtlExtended`
-    /// leaf on a context that has a TTL and must credit it, so a reset-only
-    /// context reaches `events_since > 0` and mints its checkpoint. The credit
-    /// lives in `extend_ttl_deadline_and_record`, the one place that knows
-    /// whether the leaf landed, so both callers see the same accounting.
-    #[tokio::test]
-    async fn reset_ttl_timer_credits_the_landed_ttl_extended_leaf() {
-        let (deps, appends) = build_deps().await;
-        let (mut state, ctx_hex) =
-            build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
-        // Give the context a TTL so the combinator derives a convergent
-        // deadline (`creation + ttl` over an empty log) and appends the leaf.
-        state.handle = scp_runtime_core::context::ContextHandle::new(
-            ctx_hex.clone(),
-            scp_protocol::context::ContextParams {
-                ttl: Some(std::time::Duration::from_secs(3_600)),
-                ..Default::default()
-            },
-        );
-        state
-            .handle
-            .transition_to(&ContextState::Active)
-            .expect("activate");
-        let mut cell = ClassSCell::new_for_test(state);
-        appends.store(0, Ordering::SeqCst);
-        reset_leaf_counter(&mut cell);
-
-        scp_runtime_ttl_close::testing_access::reset_ttl_timer(
-            &mut cell,
-            &deps,
-            &ctx_hex,
-            std::time::Duration::from_secs(600),
-        )
-        .await
-        .expect("the reset appends its TtlExtended leaf");
-
-        assert_eq!(
-            appends.load(Ordering::SeqCst),
-            1,
-            "the reset appends exactly one TtlExtended leaf"
-        );
-        assert_eq!(
-            cell.checkpoint_events_since, 1,
-            "the landed TtlExtended leaf must be credited by the combinator"
         );
     }
 

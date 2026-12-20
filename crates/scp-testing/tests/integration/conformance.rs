@@ -390,7 +390,9 @@ fn conf_008_leave_context() {
     assert_eq!(membership.count(), 2);
 
     print_step(1, "Member sends Remove for self");
-    membership.remove_member("did:dht:z6MkBob");
+    let mut engine =
+        scp_protocol::context::governance::SingleAdminEngine::new(std::sync::Arc::new(|_, _| None));
+    membership.remove_member(&DID::from("did:dht:z6MkBob"), &mut engine);
 
     print_step(2, "Verify removed member is no longer present");
     assert!(!membership.contains("did:dht:z6MkBob"));

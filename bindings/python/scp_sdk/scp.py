@@ -1804,26 +1804,10 @@ class SCP:
             return None
         return MemberRole.from_bridge(raw)
 
-    async def context_propose_ttl_extension(
-        self, handle: Context, member_did: str, proposed_seconds: int
-    ) -> Any:
-        """Delegate to ``_scp_core.SCP.context_propose_ttl_extension``."""
-        native_handle = _unwrap_handle(handle, Context, "context_propose_ttl_extension", "handle")
-        return await asyncio.to_thread(
-            self._native.context_propose_ttl_extension, native_handle, member_did, proposed_seconds
-        )
-
     async def context_receive(self, handle: Context) -> Any:
         """Delegate to ``_scp_core.SCP.context_receive``."""
         native_handle = _unwrap_handle(handle, Context, "context_receive", "handle")
         return await asyncio.to_thread(self._native.context_receive, native_handle)
-
-    async def context_reset_ttl_timer(self, handle: Context, new_seconds: int) -> Any:
-        """Delegate to ``_scp_core.SCP.context_reset_ttl_timer``."""
-        native_handle = _unwrap_handle(handle, Context, "context_reset_ttl_timer", "handle")
-        return await asyncio.to_thread(
-            self._native.context_reset_ttl_timer, native_handle, new_seconds
-        )
 
     async def reconnect(
         self,

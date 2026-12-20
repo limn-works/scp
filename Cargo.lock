@@ -5922,7 +5922,6 @@ dependencies = [
  "scp-runtime-standing",
  "scp-runtime-trust-recovery",
  "scp-runtime-types",
- "sha2 0.10.9",
  "tokio",
  "tracing",
 ]

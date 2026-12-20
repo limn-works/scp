@@ -3851,6 +3851,7 @@ Both seeds go through the `"SCP-PSEUDONYM-P256-V1"` seed-to-scalar step above. T
 |----------|-------|-------|----------------|
 | Max outlet interfaces per context | 256 | Hard cap on registered outlet interfaces | §6.2 |
 | Freeze timeout | 172,800s (48h) | Frozen context auto-unfreezes after this period | §5.6 |
+| `SINGLE_ADMIN_VOTING_WINDOW_SECS` | 172,800s (48h) | Voting window of an `ExtendTtl` or `PromoteContext` proposal under `SingleAdmin`, whose governance policy carries no `voting_window_secs` | `05-contexts.md` §5.9.1, §5.10.1 |
 | Default context verification window | 300s (5 min) | Grace period for context close verification | §5.6 |
 | Outlet lifecycle default timeout | 30,000ms (30s) | Default outlet invocation timeout | §6.2 |
 | Outlet lifecycle max timeout | 300,000ms (5 min) | Hard protocol maximum for outlet invocation timeout | §6.2 |

@@ -6,7 +6,6 @@
 use crate::context::ContextHandle;
 use crate::context::actor::class_s::ClassSCell;
 use crate::context::actor::deps::ActorDeps;
-use crate::context::builder::AppendMode;
 use crate::context::state::context_id_to_bytes;
 use crate::context::supervisor::handle::ConvergentDeadline;
 use crate::context::ttl;
@@ -37,49 +36,22 @@ pub struct TtlExpiryOutcome {
     pub persist_result: Result<(), ContextError>,
 }
 
-/// Distinguishes the two TTL-extension activation paths.
+/// The `TtlExtended` leaf fields an executed `ExtendTtl` records (spec 05
+/// §5.10.1 step 5).
 ///
-/// Both share the `scp_runtime_ttl_close::helpers::extend_ttl_deadline_and_record` leaf-atomic combinator
-/// (B3), and each has its own convergent `proposal_id` + leaf-`timestamp`
-/// convention.
-pub enum ExtensionLeaf {
-    /// Governance `ExtendTtl`: the approved proposal id and the committer-assigned
-    /// convergent leaf timestamp (`proposal.created_at`, identical for every
-    /// member that processes the signed proposal; §7.3.1 / §9.9.3).
-    Governance {
-        /// The approved governance proposal id recorded on the leaf.
-        proposal_id: [u8; 32],
-        /// The convergent committer-assigned leaf timestamp.
-        committer_timestamp_secs: u64,
-        /// The DIDs whose approvals carried the proposal (leaf `consenting_members`).
-        consenting_members: Vec<String>,
-    },
-    /// Bilateral propose/reset activation: no signed governance proposal, so the
-    /// leaf's `proposal_id` is content-derived from `(context, old, new)` and its
-    /// `timestamp` is the convergent PRE-extension deadline (`old`) — a value
-    /// every consenting member holds identically, keeping the leaf byte-identical
-    /// across members. (The deadline derivation in [`convergent_ttl_deadline`]
-    /// reads the payload's `new_deadline_unix`, never this timestamp, so the
-    /// choice is convergence-only, not a semantic deadline input.)
-    Reset {
-        /// The pending consent tally's members (sorted, leaf `consenting_members`).
-        consenting_members: Vec<String>,
-    },
-}
-
-impl ExtensionLeaf {
-    /// Where the leaf sits relative to its extension's irreversible step
-    /// (spec section 17.3, "Event log write failures"). A governance extension
-    /// is already committed, so its leaf follows the side effect. The
-    /// bilateral reset's leaf comes first: the reset moves the deadline and
-    /// clears the consent tally only after the leaf is stored.
-    #[must_use]
-    pub const fn append_mode(&self) -> AppendMode {
-        match self {
-            Self::Governance { .. } => AppendMode::AfterSideEffect,
-            Self::Reset { .. } => AppendMode::FailClosed,
-        }
-    }
+/// The leaf-atomic combinator (B3)
+/// `scp_runtime_ttl_close::helpers::extend_ttl_deadline_and_record` takes
+/// them and derives the two deadline fields itself.
+pub struct ExtensionLeaf {
+    /// The approved governance proposal id recorded on the leaf.
+    pub proposal_id: [u8; 32],
+    /// The convergent committer-assigned leaf timestamp (`proposal.created_at`,
+    /// identical for every member that processes the signed proposal; §7.3.1 /
+    /// §9.9.3).
+    pub committer_timestamp_secs: u64,
+    /// The identifiers whose approvals carried the proposal, sorted (leaf
+    /// `consenting_members`).
+    pub consenting_members: Vec<String>,
 }
 
 /// Computes the CONVERGENT initial-TTL expiry deadline (Unix seconds) for a
@@ -100,7 +72,7 @@ pub const fn convergent_ttl_deadline_secs(
     ttl_secs: Option<u64>,
 ) -> Option<ConvergentDeadline> {
     match ttl_secs {
-        Some(ttl) => Some(ConvergentDeadline(
+        Some(ttl) => Some(ConvergentDeadline::from_derivation(
             creation_timestamp_secs.saturating_add(ttl),
         )),
         None => None,
@@ -126,8 +98,8 @@ pub const fn convergent_ttl_deadline_secs(
 ///   permanent one — the dangerous directions, so neither may depend on a leaf a
 ///   pruning policy can delete.
 /// - **Fail-SAFE ⇒ prunable LOG.** Every EXTENSION is a `TtlExtended` leaf's
-///   `new_deadline_unix` (governance `execute_extend_ttl` AND bilateral
-///   `reset_ttl_timer` both record one). Extensions only LENGTHEN; pruning one
+///   `new_deadline_unix` (the governance `execute_extend_ttl` path records
+///   each one). Extensions only LENGTHEN; pruning one
 ///   shortens the derived deadline — the fail-safe direction (the context
 ///   expires no later than its convergent TTL).
 ///
@@ -213,7 +185,7 @@ pub fn convergent_ttl_deadline(
 
     // Raise the prune-immune base to the highest fail-safe extension.
     Some(match ext {
-        Some(ext) if ext > base.as_secs() => ConvergentDeadline(ext),
+        Some(ext) if ext > base.as_secs() => ConvergentDeadline::from_derivation(ext),
         _ => base,
     })
 }

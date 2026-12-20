@@ -936,6 +936,43 @@ class TestEventLog:
         assert isinstance(events, list)
 
 
+class TestGovernanceExtendTtl:
+    """A TTL extension through the SDK's ``governance_propose`` (spec 05 §5.10.1)."""
+
+    async def test_extend_ttl_in_a_one_member_context_executes_at_proposal(self, scp: SCP):
+        """The only member's proposal carries every member's approval, so the
+        ``ExtendTtl`` executes in the same call and lands one ``TtlExtended``
+        leaf. The SDK reads no deadline: the event log projects no
+        ``TtlExtended`` payload field, so the test asserts the outcome, the
+        leaf's presence and its actor. The leaf's timestamp is the convergent
+        time the protocol assigns, not the wall clock, so the test does not
+        bound it by the clock."""
+        alice = await create_in_memory_identity(scp)
+        ctx = await scp.context_create(
+            alice.did,
+            {
+                "ceiling": ["messages:read", "governance:propose"],
+                "memory_scope": "ephemeral",
+                "governance": "single_admin",
+                "ttl": 3600.0,
+            },
+        )
+
+        response = json.loads(
+            await scp.governance_propose(
+                ctx, alice.did, json.dumps({"ExtendTtl": {"additional_secs": 1800}})
+            )
+        )
+
+        assert response["status"] == "Approved", response
+        assert response["execution_result"] == "TtlExtended", response
+        extended = [
+            e for e in await scp.event_log_query(ctx.context_id) if e.event_type == "TtlExtended"
+        ]
+        assert len(extended) == 1, extended
+        assert extended[0].actor_did == alice.did
+
+
 # ---------------------------------------------------------------------------
 # Discovery
 # ---------------------------------------------------------------------------

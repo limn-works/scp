@@ -755,7 +755,8 @@
       ],
       "details": {
         "phase": 2,
-        "crate": "scp-core"
+        "crate": "scp-core",
+        "superseded_acceptance_criteria": "The first criterion and the first action item are no longer true of current HEAD: RCTX-002 deletes `propose_ttl_extension` and `reset_ttl_timer`, because `05-contexts.md` §5.10.1 retires the TTL-extension consent path and the TTL reset, and a TTL extension now executes only as an `ExtendTtl` governance action, whose state reaches storage through `execute_governance_action`, the fourth criterion. Read this story against the commit that merged it, not against current HEAD."
       }
     },
     {

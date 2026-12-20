@@ -248,14 +248,7 @@ export interface Bridge {
   contextGovernanceListProposals(handle: BridgeContextHandle): Promise<string>;
 
   // TTL operations
-  contextExtendTtl(handle: BridgeContextHandle, additionalSecs: number): Promise<boolean>;
   contextHandleTtlExpiry(handle: BridgeContextHandle): Promise<void>;
-  contextProposeTtlExtension(
-    handle: BridgeContextHandle,
-    proposerDid: string,
-    extensionSecs: number,
-  ): Promise<boolean>;
-  contextResetTtlTimer(handle: BridgeContextHandle, newDurationSecs: number): Promise<void>;
 
   // Economic policy (§19.3)
   contextSetEconomicPolicy(handle: BridgeContextHandle, policyJson: string): Promise<void>;

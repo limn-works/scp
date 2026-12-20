@@ -71,6 +71,7 @@ use scp_clock::SystemClock;
 use scp_did::DID;
 use scp_event_log::checkpoint::ConsistencyCheckpoint;
 use scp_protocol::context::broadcast::BroadcastContext as ProtocolBroadcastContext;
+use scp_protocol::context::governance::GovernanceEngine as _;
 use scp_protocol::context::membership::{MembershipState, ReceiveBuffer};
 use scp_protocol::context::pseudonym::PseudonymRecord;
 use scp_protocol::context::roles::ContextRoleState;
@@ -1897,7 +1898,6 @@ impl PerContextState {
             access,
             ttl: TtlState {
                 timer: crate::context::ttl::TtlTimer::with_clock(Arc::clone(&deps.clock)),
-                extension: None,
             },
             routing,
             relay_urls,
@@ -1934,10 +1934,14 @@ impl PerContextState {
     /// 3 (story SCP-330), so
     /// [`note_processed_commit`](crate::context::actor::pseudonym_rotation::note_processed_commit)
     /// deletes only the registry record. Returns whether
-    /// the membership held `did`. Call it inside the fail-closed
+    /// the membership held `did`. The departed member's votes leave every
+    /// proposal whose status is `Pending` or `Approved` (ADR-031 §5 "Voter
+    /// departure"), so a member removed and added again approves again; the
+    /// engine has no executed status, so an `Approved` proposal loses the vote
+    /// whether or not it has executed. Call it inside the fail-closed
     /// `commit_class_s_keep` that persists the removal (ADR-049 §9).
     pub fn remove_member_state(&mut self, context_id: &str, did: &DID) -> bool {
-        let was_member = self.membership.remove_member(did.as_ref());
+        let was_member = self.remove_from_membership(did);
         self.members.remove(did);
         self.role_state.remove_member(did.as_ref());
         self.access
@@ -1950,6 +1954,18 @@ impl PerContextState {
         self.sequence_tracker.reset_sender(context_id, did.as_ref());
         self.reorder_buffer.clear_sender(context_id, did.as_ref());
         was_member
+    }
+
+    /// Removes `did` from the membership roster alone and drops its votes from
+    /// every proposal that has not executed, through
+    /// [`MembershipState::remove_member`], which takes the engine so that no
+    /// removal keeps them. A departure that tears down the rest of the
+    /// member's state calls [`Self::remove_member_state`]; this is for a
+    /// rollback of an add that never committed, which must leave state the
+    /// add did not create. Returns whether the roster held `did`.
+    pub fn remove_from_membership(&mut self, did: &DID) -> bool {
+        self.membership
+            .remove_member(did, &mut self.governance.engine)
     }
 
     /// Read-only view of the staged cross-context saga slot

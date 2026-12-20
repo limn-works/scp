@@ -19,7 +19,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::ContextHandle;
-use super::ttl::{TtlExtension, TtlTimer};
+use super::ttl::TtlTimer;
 use scp_clock::Clock;
 use scp_did::DID;
 use scp_protocol::context::broadcast::{BroadcastContextSnapshot, GovernanceBanResult};
@@ -27,6 +27,7 @@ use scp_protocol::context::builder::ContextCreationError;
 use scp_protocol::context::governance::{
     AccessScope, GovernanceEngine, GovernanceError, GovernanceModelConfig, GovernanceProposal,
     KeyResolver, ProposalId, ProposalStatus, PruningPolicy, SingleAdminEngine,
+    every_member::{GovernanceEngines, SINGLE_ADMIN_VOTING_WINDOW_SECS},
     majority::MajorityVoteEngine,
     mls_integration::{CoordinationRecord, EpochCoordinator},
     multisig::ThresholdEngine,
@@ -1397,8 +1398,10 @@ pub struct VelocityTrackerSnapshot {
 /// this type and the domain crates' helpers can read and write its fields
 /// (ADR-049 §15, ADR-070).
 pub struct GovernanceState {
-    /// The governance engine for this context (ADR-031, spec §5.9).
-    pub engine: Box<dyn GovernanceEngine>,
+    /// The governance engine for this context (ADR-031, spec §5.9): the
+    /// model engine and the every-member store, routed by action, so no model
+    /// engine holds an `ExtendTtl` or `PromoteContext` proposal.
+    pub engine: GovernanceEngines,
     /// Approved proposals pending execution, tracked for conflict detection (ADR-031 §7).
     ///
     /// Maps proposal ID to a tuple `(proposal, monotonic_seq, approved_at_unix_secs)`:
@@ -1750,8 +1753,7 @@ impl EpochState {
 }
 
 impl TtlState {
-    /// Construct a fresh `TtlState` with a clock-less `TtlTimer` and no
-    /// active extension. Used by the actor's
+    /// Construct a fresh `TtlState` with a clock-less `TtlTimer`. Used by the actor's
     /// [`crate::context::actor::state::PerContextState`] default-for-test
     /// fixture (ADR-049 §15). Compiled only under `testing`, like that
     /// fixture (ADR-070 §4).
@@ -1760,7 +1762,6 @@ impl TtlState {
     pub(crate) fn new_fresh_for_actor() -> Self {
         Self {
             timer: TtlTimer::new(),
-            extension: None,
         }
     }
 }
@@ -1779,7 +1780,11 @@ impl GovernanceState {
     pub(crate) fn new_fresh_for_actor(context_id: &str, clock: Arc<dyn Clock>) -> Self {
         let resolver: scp_protocol::context::governance::KeyResolver =
             Arc::new(|_did: &DID, _kid: scp_did::SigningKeyId| None);
-        let engine: Box<dyn GovernanceEngine> = Box::new(SingleAdminEngine::new(resolver));
+        let engine = GovernanceEngines::new(
+            Box::new(SingleAdminEngine::new(resolver.clone())),
+            SINGLE_ADMIN_VOTING_WINDOW_SECS,
+            resolver,
+        );
         Self {
             engine,
             approved_proposals: HashMap::new(),
@@ -1820,7 +1825,7 @@ impl GovernanceState {
     }
 }
 
-/// TTL timer and extension state.
+/// TTL timer state.
 ///
 /// **Visibility:** `pub`, so the actor's
 /// [`crate::context::actor::state::PerContextState`] can carry a field of
@@ -1829,8 +1834,6 @@ impl GovernanceState {
 pub struct TtlState {
     /// TTL timer management (SCP-021).
     pub timer: TtlTimer,
-    /// Active TTL extension proposal, if any (SCP-021).
-    pub extension: Option<TtlExtension>,
 }
 
 /// Wire wrapper for a consistency-checkpoint exchange message (§9.9.3, §23.7).
@@ -1998,30 +2001,43 @@ pub fn strip_event_payload(event: &ContextEvent) -> ContextEvent {
 pub fn create_governance_engine(
     model: &GovernanceModel,
     key_resolver: KeyResolver,
-) -> Result<Box<dyn GovernanceEngine>, ContextCreationError> {
-    match model {
+) -> Result<GovernanceEngines, ContextCreationError> {
+    let failed = |e: GovernanceError| ContextCreationError::CreationFailed(e.to_string());
+    let (engine, window): (Box<dyn GovernanceEngine>, u64) = match model {
         // The admin lives in the role state, which every engine call reads
-        // (ADR-031 §6).
-        GovernanceModel::SingleAdmin => Ok(Box::new(SingleAdminEngine::new(key_resolver))),
+        // (ADR-031 §6). A `SingleAdmin` policy carries no voting window, so an
+        // every-member proposal takes the protocol's (spec 05 §5.9.1).
+        GovernanceModel::SingleAdmin => (
+            Box::new(SingleAdminEngine::new(key_resolver.clone())),
+            SINGLE_ADMIN_VOTING_WINDOW_SECS,
+        ),
         // The signers and threshold live in the role state and the stored
         // threshold, which every engine call reads (ADR-031 §6).
-        GovernanceModel::Threshold { .. } => {
-            let engine = ThresholdEngine::new(86_400, key_resolver)
-                .map_err(|e| ContextCreationError::CreationFailed(e.to_string()))?;
-            Ok(Box::new(engine))
-        }
-        GovernanceModel::Majority { eligible_voters } => {
-            let engine =
-                MajorityVoteEngine::new(eligible_voters.clone(), 86_400, 5000, key_resolver)
-                    .map_err(|e| ContextCreationError::CreationFailed(e.to_string()))?;
-            Ok(Box::new(engine))
-        }
-        GovernanceModel::Unanimity { eligible_voters } => {
-            let engine = UnanimityEngine::new(eligible_voters.clone(), 172_800, key_resolver)
-                .map_err(|e| ContextCreationError::CreationFailed(e.to_string()))?;
-            Ok(Box::new(engine))
-        }
-    }
+        GovernanceModel::Threshold { .. } => (
+            Box::new(ThresholdEngine::new(86_400, key_resolver.clone()).map_err(failed)?),
+            86_400,
+        ),
+        GovernanceModel::Majority { eligible_voters } => (
+            Box::new(
+                MajorityVoteEngine::new(
+                    eligible_voters.clone(),
+                    86_400,
+                    5000,
+                    key_resolver.clone(),
+                )
+                .map_err(failed)?,
+            ),
+            86_400,
+        ),
+        GovernanceModel::Unanimity { eligible_voters } => (
+            Box::new(
+                UnanimityEngine::new(eligible_voters.clone(), 172_800, key_resolver.clone())
+                    .map_err(failed)?,
+            ),
+            172_800,
+        ),
+    };
+    Ok(GovernanceEngines::new(engine, window, key_resolver))
 }
 
 /// Governance state a member holds, or has not yet read.
@@ -2242,7 +2258,7 @@ pub(crate) fn validate_genesis_outlets(
 /// non-`Threshold` models); the signer set is the role state's, which
 /// [`ContextRoleState::from_genesis`] seeds.
 pub fn fresh_governance_state(
-    engine: Box<dyn GovernanceEngine>,
+    engine: GovernanceEngines,
     params: &ContextParams,
     last_known_members: impl IntoIterator<Item = DID>,
     context_id: &str,
@@ -2401,7 +2417,7 @@ pub fn restore_grace_store_from_snapshot(
 pub fn restore_governance_engine_from_snapshot(
     snapshot: &ContextSnapshot,
     key_resolver: KeyResolver,
-) -> Result<Box<dyn GovernanceEngine>, ContextError> {
+) -> Result<GovernanceEngines, ContextError> {
     let differs =
         |field| ContextError::RoleStateRejected(RoleStateError::GovernanceConfigDiffers { field });
     let built = |e: GovernanceError| ContextError::CreationFailed(e.to_string());
@@ -2414,7 +2430,11 @@ pub fn restore_governance_engine_from_snapshot(
             if admin_did.as_ref() != snapshot.role_state.admin {
                 return Err(differs("admin"));
             }
-            Ok(Box::new(SingleAdminEngine::new(key_resolver)))
+            Ok(GovernanceEngines::new(
+                Box::new(SingleAdminEngine::new(key_resolver.clone())),
+                SINGLE_ADMIN_VOTING_WINDOW_SECS,
+                key_resolver,
+            ))
         }
         (
             GovernanceModel::Threshold { .. },
@@ -2438,8 +2458,13 @@ pub fn restore_governance_engine_from_snapshot(
             if threshold != snapshot.threshold_value {
                 return Err(differs("threshold"));
             }
-            Ok(Box::new(
-                ThresholdEngine::new(voting_window_secs, key_resolver).map_err(built)?,
+            Ok(GovernanceEngines::new(
+                Box::new(
+                    ThresholdEngine::new(voting_window_secs, key_resolver.clone())
+                        .map_err(built)?,
+                ),
+                voting_window_secs,
+                key_resolver,
             ))
         }
         (
@@ -2448,21 +2473,33 @@ pub fn restore_governance_engine_from_snapshot(
                 voting_window_secs,
                 min_participation_bps,
             },
-        ) => Ok(Box::new(
-            MajorityVoteEngine::new(
-                eligible_voters.clone(),
-                voting_window_secs,
-                min_participation_bps,
-                key_resolver,
-            )
-            .map_err(built)?,
+        ) => Ok(GovernanceEngines::new(
+            Box::new(
+                MajorityVoteEngine::new(
+                    eligible_voters.clone(),
+                    voting_window_secs,
+                    min_participation_bps,
+                    key_resolver.clone(),
+                )
+                .map_err(built)?,
+            ),
+            voting_window_secs,
+            key_resolver,
         )),
         (
             GovernanceModel::Unanimity { eligible_voters },
             GovernanceModelConfig::Unanimity { voting_window_secs },
-        ) => Ok(Box::new(
-            UnanimityEngine::new(eligible_voters.clone(), voting_window_secs, key_resolver)
+        ) => Ok(GovernanceEngines::new(
+            Box::new(
+                UnanimityEngine::new(
+                    eligible_voters.clone(),
+                    voting_window_secs,
+                    key_resolver.clone(),
+                )
                 .map_err(built)?,
+            ),
+            voting_window_secs,
+            key_resolver,
         )),
         (
             GovernanceModel::SingleAdmin

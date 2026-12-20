@@ -662,9 +662,10 @@ impl ContextActor {
         // for Class-S transitions, and the airtight `class_c_view()` /
         // `commit_class_c_best_effort` for Class-C / structural state. There is
         // no `state_mut()` escape hatch (deleted), and the broadcast member-
-        // removal in `unsubscribe_broadcast` routes through the restricted
-        // `MembershipClassCMut::remove_subscriber` (a public-content subscriber
-        // unsubscribe is best-effort-acceptable; see its doc, ADR-049 §9).
+        // removal in `unsubscribe_broadcast` routes through
+        // `ClassCMut::remove_subscriber`, which also drops the subscriber's
+        // votes (a public-content subscriber unsubscribe is
+        // best-effort-acceptable; see its doc, ADR-049 §9).
         //
         // `state` and `deps` are disjoint fields of `self`, so the
         // borrow checker permits the simultaneous `&mut`/`&` borrows.
@@ -872,8 +873,9 @@ impl ContextActor {
         // an already-terminal context and despawn it — re-opening the
         // `close_context_with_key` window and defeating tombstone finality. When
         // NOT `Active`, unconditionally disarm. When `Active`, re-derive only
-        // when the convergent deadline changes (StartTtlTimer / ResetTtlTimer /
-        // ExtendTtl rewrote it); the clock read lives INSIDE the re-arm branch,
+        // when the convergent deadline changes (StartTtlTimer or an executed
+        // `ExtendTtl` governance action rewrote it); the clock read lives INSIDE
+        // the re-arm branch,
         // needed only on a re-arm, not on the common per-turn no-op path.
         if is_active {
             if desired_deadline != self.ttl_armed_deadline {

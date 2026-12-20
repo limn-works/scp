@@ -4251,10 +4251,10 @@ impl crate::scp::PyScp {
 
     /// Casts an approval vote on a pending governance proposal.
     ///
-    /// Delegates to `ContextManager::approve_governance_proposal`, which
-    /// validates the voter's `GovernanceVote` capability before casting the
-    /// vote. If the vote pushes the proposal past quorum, the action is
-    /// auto-executed.
+    /// Dispatches `GovernanceCommand::ApproveGovernanceProposal`. The voter
+    /// needs `GovernanceVote`, except on an `ExtendTtl` or `PromoteContext`,
+    /// which any current member approves (spec 05 §5.9.1 check 4). If the
+    /// vote completes the approval the action needs, the action executes.
     ///
     /// # Arguments
     ///
@@ -4321,9 +4321,10 @@ impl crate::scp::PyScp {
 
     /// Casts a rejection vote on a pending governance proposal.
     ///
-    /// Delegates to `ContextManager::reject_governance_proposal`, which
-    /// validates the voter's `GovernanceVote` capability before casting the
-    /// vote.
+    /// Dispatches `GovernanceCommand::RejectGovernanceProposal`. The voter
+    /// needs `GovernanceVote`, except on an `ExtendTtl` or `PromoteContext`,
+    /// which any current member may reject (spec 05 §5.9.1 check 4); one
+    /// rejection ends either of those two (§5.10.1 step 6).
     ///
     /// # Arguments
     ///
@@ -5852,105 +5853,6 @@ impl crate::scp::PyScp {
             .map_err(|_| PyRuntimeError::new_err("context state lock is poisoned"))?;
         "expired".clone_into(&mut state);
 
-        Ok(())
-    }
-
-    /// Proposes a TTL extension. Records consent from the given member.
-    ///
-    /// Returns `True` if all members have consented (unanimous approval).
-    ///
-    /// # Errors
-    ///
-    /// Returns `RuntimeError` if the context is not registered or the member
-    /// is not found.
-    #[pyo3(signature = (handle, member_did, proposed_seconds))]
-    pub fn context_propose_ttl_extension(
-        &self,
-        py: Python<'_>,
-        handle: &PyContextHandle,
-        member_did: &str,
-        proposed_seconds: u64,
-    ) -> PyResult<bool> {
-        let bi = &*self.inner;
-        crate::pyscp_check_handle!(&bi.core, handle);
-        validate::validate_did(member_did)?;
-        let sup =
-            crate::runtime::supervisor(bi).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let sup = sup.clone();
-        let context_id = handle.context_id.clone();
-        let did: scp_did::DID = member_did.to_owned().into();
-        let duration = std::time::Duration::from_secs(proposed_seconds);
-
-        crate::actor_wait::block_on_released(py, async move {
-            use scp_core::context::actor::commands::TtlCloseCommand;
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let cmd = TtlCloseCommand::ExtendTtl {
-                context_id,
-                member_did: did,
-                proposed_duration: duration,
-                reply: tx,
-            };
-            sup.dispatch_ttl_close_command(cmd).await.map_err(|e| {
-                typed_supervisor_failure("supervisor dispatch_ttl_close_command", &e)
-            })?;
-            rx.await
-                .map_err(|e| PyRuntimeError::new_err(format!("shim reply dropped: {e}")))?
-                .map_err(|e| typed_supervisor_failure("TTL extension proposal", &e))
-        })?
-    }
-
-    /// Resets the TTL timer after a successful unanimous extension.
-    ///
-    /// EXTENDS the existing convergent TTL deadline by `new_seconds`
-    /// (`old_deadline + new_seconds`), NOT a local `now + new_seconds` — every
-    /// member adds the same duration to the same recorded deadline, so the
-    /// re-armed `ContextExpired`/`ContextClosed` leaf timestamp stays convergent
-    /// across members (§7.3.1). It does NOT cancel/respawn a task: the TTL timer
-    /// is an actor-owned arm and `reconcile_timers` re-derives the one-shot sleep
-    /// from the new recorded deadline (ADR-049 finding A3).
-    ///
-    /// NO-OP on a context with no armed TTL (`deadline_unix_secs == None`): a
-    /// context with no recorded deadline has no TTL to extend, so the disarmed
-    /// timer stays disarmed rather than arming a long-past deadline (H2).
-    #[pyo3(signature = (handle, new_seconds))]
-    pub fn context_reset_ttl_timer(
-        &self,
-        py: Python<'_>,
-        handle: &PyContextHandle,
-        new_seconds: u64,
-    ) -> PyResult<()> {
-        let bi = &*self.inner;
-        crate::pyscp_check_handle!(&bi.core, handle);
-        let sup =
-            crate::runtime::supervisor(bi).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let sup = sup.clone();
-        let context_id = handle.context_id.clone();
-        let core_params = build_core_context_params(&handle.params)?;
-        let duration = std::time::Duration::from_secs(new_seconds);
-
-        crate::actor_wait::block_on_released(py, async move {
-            use scp_core::context::actor::commands::{TtlCloseCommand, TtlTimerPayload};
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let cmd = TtlCloseCommand::ResetTtlTimer {
-                payload: Box::new(TtlTimerPayload {
-                    context_id,
-                    params: core_params,
-                    duration,
-                    // Ignored by ResetTtlTimer (which extends the existing
-                    // convergent deadline by `duration`, not an absolute
-                    // override).
-                    deadline_override: None,
-                }),
-                reply: tx,
-            };
-            sup.dispatch_ttl_close_command(cmd).await.map_err(|e| {
-                typed_supervisor_failure("supervisor dispatch_ttl_close_command", &e)
-            })?;
-            rx.await
-                .map_err(|e| PyRuntimeError::new_err(format!("shim reply dropped: {e}")))?
-                .map_err(|e| typed_supervisor_failure("TTL reset", &e))?;
-            Ok::<(), PyErr>(())
-        })??;
         Ok(())
     }
 

@@ -604,26 +604,14 @@ impl GovernanceEngine for ThresholdEngine {
         proposal_id: &ProposalId,
         reason: String,
     ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
-        let proposal = self.proposals.get_mut(proposal_id).ok_or_else(|| {
-            GovernanceError::ProposalNotFound {
-                id: hex::encode(proposal_id),
-            }
-        })?;
-        if !proposal.status.is_pending() {
-            return Err(GovernanceError::ProposalNotPending {
-                status: format!("{:?}", proposal.status),
-            });
-        }
-        proposal.status = ProposalStatus::Invalidated {
-            reason: reason.clone(),
-        };
-        Ok(vec![GovernanceEvent::ProposalResolved {
-            proposal_id: *proposal_id,
-            status: ProposalStatus::Invalidated { reason },
-        }])
+        super::invalidate_in(&mut self.proposals, proposal_id, reason)
     }
 
-    fn discard_votes_of(&mut self, voter: &DID) {
+    fn discard_votes_of_departed_member(&mut self, voter: &DID) {
+        super::discard_member_votes_in(&mut self.proposals, voter);
+    }
+
+    fn discard_votes_of_departed_signer(&mut self, voter: &DID) {
         for proposal in self.proposals.values_mut() {
             if proposal.status.is_pending() {
                 proposal.approvals.retain(|v| v.voter_did != *voter);
@@ -874,7 +862,7 @@ mod tests {
             ProposalStatus::Pending,
             "carol's earlier vote does not count once she leaves the signer set"
         );
-        engine.discard_votes_of(&carol());
+        engine.discard_votes_of_departed_signer(&carol());
         assert!(
             engine
                 .get_proposal(&pid)
@@ -882,7 +870,7 @@ mod tests {
                 .approvals
                 .iter()
                 .all(|v| v.voter_did != carol()),
-            "discard_votes_of drops carol's vote"
+            "discard_votes_of_departed_signer drops carol's vote"
         );
         let refused = engine.approve(&pid, &carol(), &after, &sk_carol());
         assert!(matches!(refused, Err(GovernanceError::NotEligible(_))));

@@ -5234,9 +5234,10 @@ impl Supervisor {
     /// # TTL-timer ownership
     ///
     /// The TTL timer is a `select!` arm in the actor's `run()` loop.
-    /// This dispatch method routes caller-initiated
-    /// extend/reset/finalize/explicit-expiry commands through that
-    /// actor's mailbox.
+    /// This dispatch method routes the caller-initiated
+    /// `StartTtlTimer`, `ExecuteTtlClose` and `FinalizeClose` commands
+    /// through that actor's mailbox. An executed `ExtendTtl` governance
+    /// action moves the timer inside the governance handler, not here.
     ///
     /// # Errors
     ///
@@ -17861,7 +17862,6 @@ impl Supervisor {
             },
             ttl: crate::context::state::TtlState {
                 timer: crate::context::ttl::TtlTimer::with_clock(Arc::clone(&deps.clock)),
-                extension: None,
             },
             sequence_tracker: scp_protocol::envelope::SequenceTracker::new(),
             reorder_buffer: scp_protocol::envelope::ReorderBuffer::default(),
@@ -19305,17 +19305,15 @@ impl Supervisor {
     ///
     /// Every per-context variant surfaces its `context_id` so the dispatch
     /// helper can route through the per-context actor's mailbox. The
-    /// boxed-payload variants (`StartTtlTimer` / `ResetTtlTimer` /
-    /// `ExecuteTtlClose` / `FinalizeClose`) destructure their payloads to
+    /// boxed-payload variants (`StartTtlTimer` / `ExecuteTtlClose` /
+    /// `FinalizeClose`) destructure their payloads to
     /// expose the embedded `context_id`. Every variant carries a routable
     /// `context_id` (the former `FireTimer` variant was retired — TTL
     /// expiry is now an actor-owned arm, ADR-049 finding A3), so this is
     /// total, like the sibling `governance_command_context_id`.
     const fn ttl_close_command_context_id(cmd: &TtlCloseCommand) -> &str {
         match cmd {
-            TtlCloseCommand::ExtendTtl { context_id, .. } => context_id.as_str(),
-            TtlCloseCommand::StartTtlTimer { payload, .. }
-            | TtlCloseCommand::ResetTtlTimer { payload, .. } => payload.context_id.as_str(),
+            TtlCloseCommand::StartTtlTimer { payload, .. } => payload.context_id.as_str(),
             TtlCloseCommand::ExecuteTtlClose { payload, .. }
             | TtlCloseCommand::FinalizeClose { payload, .. } => payload.context_id.as_str(),
         }

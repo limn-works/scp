@@ -24,8 +24,9 @@ use scp_protocol::context::governance::mls_integration::{
     MlsImpact, classify_action, generate_mls_operations,
 };
 use scp_protocol::context::governance::{
-    AccessScope, GovernanceAction, GovernanceContext, GovernanceEvent, GovernanceProposal,
-    ProposalId, ProposalStatus, ProposeIntent, PruningPolicy, VoteIntent, VoteType, signed_vote,
+    AccessScope, ApprovalEligibility, GovernanceAction, GovernanceContext, GovernanceEngine as _,
+    GovernanceEvent, GovernanceProposal, ProposalId, ProposalStatus, ProposeIntent, PruningPolicy,
+    VoteIntent, VoteType, signed_vote,
 };
 use scp_protocol::context::membership::ContextEvent;
 use scp_protocol::context::outlets::interface::OutletInterface;
@@ -2089,15 +2090,21 @@ pub async fn execute_close_context(
 // execute_extend_ttl (per-action leaf helper)
 // ---------------------------------------------------------------------------
 
-/// Extends the context's TTL. Requires unanimous consent from ALL
-/// current members regardless of governance model — protocol-level
-/// override per ADR-031 §4d and spec §5.10.
+/// Extends the context's TTL by `additional_secs`.
+///
+/// `execute_governance_action` runs this helper only for a proposal that
+/// carries an approval from every current member, which it re-checks before it
+/// writes the replay marker (spec 05 §5.10.1 step 2; ADR-066 decision 15).
+/// `consenting_members` is the approvers that are current members, sorted.
 ///
 /// # Errors
 ///
-/// [`ContextError::PermissionDenied`] when the approvals are not unanimous, and
-/// the persistence or event-log error of a failed step.
-#[allow(clippy::too_many_arguments)]
+/// The error of [`require_active`] when the context is not active, and the
+/// error of `extend_ttl_deadline_and_record` when it cannot read the event
+/// log, derive the deadline, encode the leaf or append it; each leaves the
+/// deadline, the log and `checkpoint_events_since` unchanged, so
+/// `execute_governance_action` drops the replay marker and the proposal can
+/// execute again.
 pub async fn execute_extend_ttl(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
@@ -2115,87 +2122,30 @@ pub async fn execute_extend_ttl(
 
     require_active(&cell.handle)?;
 
-    let member_dids: std::collections::HashSet<&str> =
-        cell.membership.member_dids().map(|d| &**d).collect();
-    let approval_dids: std::collections::HashSet<&str> =
-        approvals.iter().map(|v| &*v.voter_did).collect();
-    // Both sets iterate in a per-process `RandomState` order, and both lists
-    // this helper derives from them (`rejecting_members` below, `consenting`
-    // further down) are fields of a canonical leaf preimage. §9.9.3 of the
-    // security-model spec, the equivocation-detection protocol, requires
-    // every field of a canonical leaf to be convergent, so both lists sort
-    // before they reach a payload: two honest members that append the same
-    // leaf from the same tally must append the same bytes, or their Merkle
-    // roots diverge at equal count and the equal-count/equal-root test
-    // reports equivocation between them. The bilateral twin sorts the same
-    // way (`TtlExtension::consented_dids`).
-    let mut missing: Vec<&str> = member_dids.difference(&approval_dids).copied().collect();
-    missing.sort_unstable();
-    if !missing.is_empty() {
-        let rejecting_members: Vec<&str> = missing.clone();
-        let rejected_payload = scp_event_log::payload::encode_payload(
-            &scp_event_log::payload::TtlExtensionRejectedPayload {
-                proposal_id,
-                rejecting_members: rejecting_members.iter().map(|m| (*m).to_owned()).collect(),
-            },
-        )
-        .map_err(|e| ContextError::EventLogFailed(e.to_string()))?;
-        deps.event_log
-            .append_context_event_with_payload(
-                scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-                &context_id_bytes,
-                scp_event_log::EventType::TtlExtensionRejected,
-                actor_did,
-                rejected_payload,
-                timestamp_secs,
-            )
-            .await?;
-        let missing_len = missing.len();
-        let member_count = member_dids.len();
-        // Drop the `member_dids` / `missing` borrows of `cell` (held via
-        // `member_dids()`) before taking the Class-C view.
-        drop(missing);
-        drop(member_dids);
-        // The rejection leaf landed and is credited here, which advances the
-        // cell's `mutation_epoch`, so `execute_governance_action` keeps this
-        // proposal's replay marker: a rejected attempt consumes the proposal
-        // (§5.10.1 step 6 of the contexts spec: the extension fails and the
-        // original TTL remains), and the members submit a new ExtendTtl
-        // proposal once consent is unanimous. Re-executing the same id would
-        // append a second `TtlExtensionRejected` leaf per attempt. The `Err`
-        // also keeps `execute_governance_action` from running finalize, so no
-        // `GovernanceActionExecuted` leaf records an extension that did not
-        // happen.
-        *cell.class_c_view().checkpoint_events_since_mut() += 1;
-        return Err(ContextError::PermissionDenied(format!(
-            "TTL extension requires unanimous consent — {missing_len} of {member_count} members have not approved",
-        )));
-    }
-
-    let mut consenting: Vec<String> = approval_dids.iter().map(|d| (*d).to_owned()).collect();
+    // `consenting_members` is a field of a canonical leaf preimage. §9.9.3 of
+    // the security-model spec, the equivocation-detection protocol, requires
+    // every field of a canonical leaf to be convergent, so the list is sorted
+    // and deduplicated: two honest members that append the same leaf from the
+    // same approvals must append the same bytes, or their Merkle roots diverge
+    // at equal count. An approval from a member that has since left does not
+    // count (spec 07 §7.3.1.1 "When an action is executable").
+    let mut consenting: Vec<String> = approvals
+        .iter()
+        .map(|vote| &vote.voter_did)
+        .filter(|did| cell.membership.contains(did.as_ref()))
+        .map(ToString::to_string)
+        .collect();
     consenting.sort_unstable();
-    drop(approval_dids);
-    drop(member_dids);
+    consenting.dedup();
 
-    // Leaf-atomic TTL extension (ADR-049 §9, B3): raise the log-derived
-    // convergent deadline by `additional_secs`, mutate the recorded (actor-owned,
-    // §A3) timer AND append the matching `TtlExtended` leaf from the SAME
-    // resolved value, via the shared `extend_ttl_deadline_and_record` combinator
-    // (also used by the bilateral `reset_ttl_timer` path) so a deadline mutation
-    // can never drift from its convergent leaf. The combinator derives the
-    // current deadline from the single authoritative source (the log), extends
-    // it (`old_deadline + additional_secs`, convergent across members), and
-    // stamps the leaf with the committer-assigned `timestamp_secs`
-    // (`proposal.created_at`). A context whose log yields no convergent deadline
-    // has no TTL to extend ⇒ no-op, no leaf. The governance decision is already
-    // committed, so the read and the append are after its side effect and
-    // best-effort (a lost leaf re-derives the shorter un-extended base on
-    // restore). The
-    // combinator credits `checkpoint_events_since` itself, in the one arm where
-    // the `TtlExtended` leaf landed, so this helper credits nothing: three of
-    // the combinator's paths (no convergent deadline, payload encode failure,
-    // append failure) append no leaf, and an unconditional credit here would
-    // run the §9.9.3 checkpoint position one leaf ahead of the log on each.
+    // Leaf-atomic TTL extension (ADR-049 §9, B3): the combinator reads the
+    // log, derives the current deadline and `old_deadline + additional_secs`
+    // from it, appends the matching `TtlExtended` leaf fail-closed, stamped with
+    // the committer-assigned `timestamp_secs` (`proposal.created_at`), and only
+    // after that append moves the recorded (actor-owned, §A3) timer and credits
+    // `checkpoint_events_since`. A context with no TTL has none to extend:
+    // no-op, no leaf. A failure changes nothing and is returned before the
+    // persist below.
     deps.domains
         .ttl_close
         .extend_ttl_deadline_and_record(
@@ -2204,7 +2154,7 @@ pub async fn execute_extend_ttl(
             &context_id_bytes,
             actor_did,
             additional_secs,
-            scp_runtime_core::context::shared::ttl_close::ExtensionLeaf::Governance {
+            scp_runtime_core::context::shared::ttl_close::ExtensionLeaf {
                 proposal_id,
                 committer_timestamp_secs: timestamp_secs,
                 consenting_members: consenting,
@@ -2510,14 +2460,16 @@ pub async fn execute_remove_signer(
         Ok(())
     })
     .await?;
-    // The removed signer's votes leave every pending proposal (ADR-031 §6).
-    // The tally counts only the quorum's voting signers, so they no longer
-    // count either way; pending proposals are engine memory, not snapshot
+    // The removed signer's votes leave every pending proposal of the model
+    // engine (ADR-031 §6). The tally counts only the quorum's voting signers,
+    // so they no longer count either way. The signer stays a member, so its
+    // approval of an `ExtendTtl` or `PromoteContext` stays (spec 07 §7.3.1.1
+    // step 1.4); pending proposals are engine memory, not snapshot
     // state, so this rides the Class-C view.
     cell.class_c_view()
         .governance_class_c_mut()
         .engine_mut()
-        .discard_votes_of(did);
+        .discard_votes_of_departed_signer(did);
     deps.event_log
         .append_context_event(
             scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
@@ -2938,7 +2890,6 @@ pub async fn execute_promote_context(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: &str,
-    approvals: &[scp_protocol::context::governance::SignedVote],
     meta: CommitMeta<'_>,
 ) -> Result<(), ContextError> {
     let CommitMeta {
@@ -2963,38 +2914,17 @@ pub async fn execute_promote_context(
     // so a persist failure surfaces as an error rather than leaving a re-armable
     // stale snapshot. Keep-direction: on persist failure the promotion STAYS
     // (re-arming a context voted permanent is the unsafe direction). The
-    // active-state + promotable-policy + unanimity guards read through the cell's
-    // `Deref` before the commit; the `ttl` / `handle` mutations ride the
+    // active-state guard reads through the cell's `Deref` before the commit;
+    // `execute_governance_action` already re-checked the promotion policy and
+    // every current member's approval before the replay marker
+    // (`GovernanceAction::check_context_admits`, `check_every_member_approved`).
+    // The `ttl` / `handle` mutations ride the
     // fail-closed persist via `view.rest_mut()`. The `ContextPromoted` leaf is
     // appended AFTER the durable persist succeeds, and remains only a RECORD (it
     // is NOT read back to disarm the TTL — re-adding a leaf-fallback read would
     // let a forged/spurious leaf make a finite context never expire, the other
     // fail-dangerous direction pass-4e closed).
     require_active(&cell.handle)?;
-
-    if !matches!(
-        cell.handle.params().promotion_policy,
-        scp_protocol::context::params::PromotionPolicy::Promotable
-    ) {
-        return Err(ContextError::PermissionDenied(
-            "context promotion_policy is not Promotable".to_owned(),
-        ));
-    }
-
-    let member_dids: std::collections::HashSet<&str> =
-        cell.membership.member_dids().map(|d| &**d).collect();
-    let approval_dids: std::collections::HashSet<&str> =
-        approvals.iter().map(|v| &*v.voter_did).collect();
-    let missing: Vec<&str> = member_dids.difference(&approval_dids).copied().collect();
-    if !missing.is_empty() {
-        return Err(ContextError::PermissionDenied(format!(
-            "promotion requires unanimous consent — {} of {} members have not approved",
-            missing.len(),
-            member_dids.len()
-        )));
-    }
-    drop(member_dids);
-    drop(approval_dids);
 
     cell.commit_class_s_keep(deps, context_id, |mut view| {
         let state = view.rest_mut();
@@ -3355,7 +3285,7 @@ pub async fn execute_reconfigure_governance(
         cell.class_c_view()
             .governance_class_c_mut()
             .engine_mut()
-            .discard_votes_of(did);
+            .discard_votes_of_departed_signer(did);
     }
     deps.event_log
         .append_context_event(
@@ -4292,6 +4222,10 @@ pub async fn propose_governance_action_inner(
     // well as at dispatch, so no voter spends a vote on an action the
     // context's governance model refuses.
     action.check_model(&cell.handle.params().governance)?;
+    // An `ExtendTtl` or `PromoteContext` the context's params can never let
+    // execute is refused before it is recorded, for the same reason: no
+    // member spends an approval on it (spec 07 §7.3.1.1 step 1.6).
+    action.check_context_admits(cell.handle.params())?;
     let intent = cell
         .governance()
         .engine
@@ -4652,6 +4586,39 @@ pub async fn propose_governance_action_checked(
     })
 }
 
+/// The vote refusals of every action but `ExtendTtl` and `PromoteContext`: a
+/// suspension or a block of `GovernanceVote` denies the vote on every path,
+/// including the engine-roster path that skips `check_vote_capability`; a
+/// presence-only member cannot vote; and on the checked path the voter must
+/// hold `GovernanceVote`.
+fn check_vote_capability_of(
+    cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
+    voter_did: &DID,
+    check_vote_capability: bool,
+) -> Result<(), ContextError> {
+    let role_state = &cell.role_state;
+    if role_state.denies(voter_did.as_ref(), &Capability::GovernanceVote) {
+        return Err(ContextError::PermissionDenied(
+            "member does not have governance:vote capability".into(),
+        ));
+    }
+    if role_state.denies(voter_did.as_ref(), &Capability::MessagesRead)
+        && role_state.denies(voter_did.as_ref(), &Capability::MessagesWrite)
+    {
+        return Err(ContextError::PermissionDenied(
+            "presence-only members cannot vote on governance proposals".into(),
+        ));
+    }
+    if check_vote_capability
+        && !role_state.member_has_capability(voter_did.as_ref(), &Capability::GovernanceVote)
+    {
+        return Err(ContextError::PermissionDenied(format!(
+            "member {voter_did} does not have governance:vote capability"
+        )));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // vote_on_proposal_inner (entry point — internal)
 // ---------------------------------------------------------------------------
@@ -4678,30 +4645,25 @@ pub async fn vote_on_proposal_inner(
     // path once these reads/mutations complete.
     require_active(&cell.handle)?;
 
-    // A suspension or a block denies the vote on every path, including the
-    // engine-roster path that skips `check_vote_capability`.
-    let role_state = &cell.role_state;
-    if role_state.denies(voter_did.as_ref(), &Capability::GovernanceVote) {
-        return Err(ContextError::PermissionDenied(
-            "member does not have governance:vote capability".into(),
-        ));
-    }
-    if role_state.denies(voter_did.as_ref(), &Capability::MessagesRead)
-        && role_state.denies(voter_did.as_ref(), &Capability::MessagesWrite)
-    {
-        return Err(ContextError::PermissionDenied(
-            "presence-only members cannot vote on governance proposals".into(),
-        ));
-    }
-
-    if check_vote_capability
-        && !cell
-            .role_state
-            .member_has_capability(voter_did.as_ref(), &Capability::GovernanceVote)
-    {
-        return Err(ContextError::PermissionDenied(format!(
-            "member {voter_did} does not have governance:vote capability"
-        )));
+    // Every current member approves an `ExtendTtl` or `PromoteContext`,
+    // whether or not it holds `GovernanceVote` and whether or not that
+    // capability is suspended (spec 05 §5.9.1 check 4, spec 07 §7.3.1.1 step
+    // 1.4), so for those two actions only membership is checked here, and the
+    // capability checks below apply to every other action. An unknown
+    // proposal takes the capability checks; the engine then refuses it.
+    let eligibility = cell
+        .governance()
+        .engine
+        .get_proposal(proposal_id)
+        .map(|p| p.action.approval_eligibility());
+    if eligibility == Some(ApprovalEligibility::AnyMember) {
+        if !cell.membership.contains(voter_did.as_ref()) {
+            return Err(ContextError::PermissionDenied(format!(
+                "{voter_did} is not a member of the context"
+            )));
+        }
+    } else {
+        check_vote_capability_of(cell, voter_did, check_vote_capability)?;
     }
 
     // ADR-049 Decision 7a: precheck, sign once, apply, all on this one
@@ -4786,84 +4748,26 @@ pub async fn vote_on_proposal_inner(
         VoteIntent::NoOp(status) => (status, Vec::new(), resolved_bootstrap),
     };
 
-    let proposal_for_execution = if status == ProposalStatus::Approved {
-        cell.governance().engine.get_proposal(proposal_id).cloned()
-    } else {
-        None
-    };
-
-    let conflict_events = proposal_for_execution
-        .as_ref()
-        .map_or_else(Vec::new, |proposal| {
-            detect_and_handle_conflicts(cell, deps, proposal)
-        });
-
-    // Emit conflict events to the event log.
-    if !conflict_events.is_empty() {
-        let context_id_bytes = context_id_to_bytes(context_id);
-        // Conflict detected/resolved deterministically while processing this
-        // approved proposal: the convergent leaf timestamp is the proposal's
-        // signed `created_at` (§7.3.1, §9.9.3).
-        let conflict_ts = proposal_for_execution.as_ref().map_or(0, |p| p.created_at);
-        let mut conflict_event_count: u64 = 0;
-        for event in &conflict_events {
-            match event {
-                GovernanceEvent::ConflictDetected { .. } => {
-                    deps.event_log
-                        .append_context_event(
-                            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-                            &context_id_bytes,
-                            scp_event_log::EventType::GovernanceConflictDetected,
-                            voter_did.as_ref(),
-                            conflict_ts,
-                        )
-                        .await?;
-                    conflict_event_count += 1;
-                }
-                GovernanceEvent::ConflictResolved { .. } => {
-                    deps.event_log
-                        .append_context_event(
-                            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-                            &context_id_bytes,
-                            scp_event_log::EventType::GovernanceConflictResolved,
-                            voter_did.as_ref(),
-                            conflict_ts,
-                        )
-                        .await?;
-                    conflict_event_count += 1;
-                }
-                _ => {}
-            }
-        }
-        if conflict_event_count > 0 {
-            *cell.class_c_view().checkpoint_events_since_mut() += conflict_event_count;
-        }
-    }
-
-    let invalidated_by_conflict = conflict_events.iter().any(|e| {
-        matches!(e, GovernanceEvent::ConflictResolved { loser_id, .. } if *loser_id == *proposal_id)
-    });
-
-    // A freeze, standing or set by the conflict detection above, holds the
-    // execution back.
-    let in_freeze = cell.governance().freeze.is_some();
-    if let Some(proposal) =
-        proposal_for_execution.filter(|_| !in_freeze && !invalidated_by_conflict)
+    if status == ProposalStatus::Approved
+        && Box::pin(clear_approved_proposal(
+            cell,
+            deps,
+            context_id,
+            proposal_id,
+            voter_did,
+        ))
+        .await?
+        .is_none()
     {
-        // The top `state` borrow has ended (NLL); hand the cell to the execute
-        // path so the governance leaves it reaches can later migrate.
-        //
-        // Quorum-approval path: the executor is THIS voter — the member
-        // whose approval crossed quorum and therefore committed the action
-        // (ADR-031 §7.3.1 "committing member"). This is the divergence-
-        // causing path: stamping the proposer here (the old behavior) made
-        // the leaf diverge whenever proposer != quorum-crossing
-        // voter.
+        // Quorum-approval path: the executor is THIS voter — the member whose
+        // approval crossed quorum and therefore committed the action (ADR-031
+        // §7.3.1 "committing member"). Stamping the proposer here made the
+        // leaf diverge whenever proposer != quorum-crossing voter.
         Box::pin(execute_governance_action(
             cell,
             deps,
             context_id,
-            &proposal.proposal_id,
+            proposal_id,
             Some(voter_did),
             // The quorum-approval path never carries an invitee KeyPackage
             // (deferred governed invite is issue #2027).
@@ -4880,6 +4784,135 @@ pub async fn vote_on_proposal_inner(
     Ok((status, events))
 }
 
+/// Why [`clear_approved_proposal`] holds an `Approved` proposal back from
+/// execution. The proposal stays `Approved` in the engine in every case, so
+/// a direct execute can run it later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalHold {
+    /// A proposal decided under `Majority` holds fewer than
+    /// `floor(eligible / 2) + 1` approvals from the members holding
+    /// `GovernanceVote` (spec 07 §7.3.1.1); it never enters conflict tracking.
+    BelowMajorityFloor {
+        /// Approvals from distinct eligible voters.
+        approvals: usize,
+        /// `floor(eligible / 2) + 1`.
+        required: usize,
+        /// Members holding `GovernanceVote`.
+        eligible: usize,
+    },
+    /// The conflict detection of ADR-031 §7 made the proposal the loser.
+    LostConflict,
+    /// A governance freeze (ADR-031 §7) holds every execution back.
+    Freeze,
+    /// The engine no longer holds the proposal.
+    Untracked,
+}
+
+impl std::fmt::Display for ApprovalHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BelowMajorityFloor {
+                approvals,
+                required,
+                eligible,
+            } => write!(
+                f,
+                "it holds {approvals} of the {required} approvals the Majority floor needs from {eligible} eligible voters"
+            ),
+            Self::LostConflict => f.write_str("it lost a governance conflict"),
+            Self::Freeze => f.write_str("a governance freeze holds it back"),
+            Self::Untracked => f.write_str("the engine no longer holds it"),
+        }
+    }
+}
+
+/// Runs conflict detection on the `Approved` proposal `proposal_id`, appends
+/// its conflict leaves, and returns `None` when the proposal may execute, or
+/// the [`ApprovalHold`] that holds it back. A `Majority` proposal below the
+/// spec 07 §7.3.1.1 floor is held back first, before conflict detection, so
+/// it never enters `approved_proposals` and never wins a conflict it cannot
+/// execute.
+///
+/// Every path that leaves a proposal `Approved` runs this step and then
+/// `execute_governance_action` when it returns `true`: a vote that completes
+/// the approval set (`vote_on_proposal_inner`) and the governance timeout
+/// tick, which resolves a proposal when a voter departs
+/// (`evaluate_governance_timeouts`). `actor_did` signs the conflict leaves.
+///
+/// # Errors
+///
+/// Returns the error of a conflict-leaf append.
+pub async fn clear_approved_proposal(
+    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+    deps: &ActorDeps,
+    context_id: &str,
+    proposal_id: &ProposalId,
+    actor_did: &DID,
+) -> Result<Option<ApprovalHold>, ContextError> {
+    let Some(proposal) = cell.governance().engine.get_proposal(proposal_id).cloned() else {
+        return Ok(Some(ApprovalHold::Untracked));
+    };
+    match check_majority_floor_of(cell, &proposal) {
+        Ok(()) => {}
+        Err(ContextError::MajorityFloorNotMet {
+            approvals,
+            required,
+            eligible,
+        }) => {
+            return Ok(Some(ApprovalHold::BelowMajorityFloor {
+                approvals,
+                required,
+                eligible,
+            }));
+        }
+        Err(other) => return Err(other),
+    }
+    let conflict_events = detect_and_handle_conflicts(cell, deps, &proposal);
+
+    // Conflict detected/resolved deterministically while processing this
+    // approved proposal: the convergent leaf timestamp is the proposal's
+    // signed `created_at` (§7.3.1, §9.9.3).
+    let context_id_bytes = context_id_to_bytes(context_id);
+    let mut conflict_event_count: u64 = 0;
+    for event in &conflict_events {
+        let event_type = match event {
+            GovernanceEvent::ConflictDetected { .. } => {
+                scp_event_log::EventType::GovernanceConflictDetected
+            }
+            GovernanceEvent::ConflictResolved { .. } => {
+                scp_event_log::EventType::GovernanceConflictResolved
+            }
+            _ => continue,
+        };
+        deps.event_log
+            .append_context_event(
+                scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
+                &context_id_bytes,
+                event_type,
+                actor_did.as_ref(),
+                proposal.created_at,
+            )
+            .await?;
+        conflict_event_count += 1;
+    }
+    if conflict_event_count > 0 {
+        *cell.class_c_view().checkpoint_events_since_mut() += conflict_event_count;
+    }
+
+    if conflict_events.iter().any(|e| {
+        matches!(e, GovernanceEvent::ConflictResolved { loser_id, .. } if *loser_id == *proposal_id)
+    }) {
+        return Ok(Some(ApprovalHold::LostConflict));
+    }
+    // A freeze, standing or set by the conflict detection above, holds the
+    // execution back.
+    Ok(cell
+        .governance()
+        .freeze
+        .is_some()
+        .then_some(ApprovalHold::Freeze))
+}
+
 // The unchecked actor-shape twin of `vote_on_proposal` is not provided
 // here. Production callers always route through
 // `approve_governance_proposal` / `reject_governance_proposal` because
@@ -4892,9 +4925,17 @@ pub async fn vote_on_proposal_inner(
 // approve_governance_proposal (entry point — checked)
 // ---------------------------------------------------------------------------
 
-/// Casts an approval vote on a pending governance proposal with
-/// `GovernanceVote` capability validation under the same atomic path
-/// as the vote.
+/// Casts an approval vote on a pending governance proposal.
+///
+/// The same atomic path as the vote checks that the voter holds
+/// `GovernanceVote`, or, on an `ExtendTtl` or `PromoteContext`, that the
+/// voter is a current member (spec 05 §5.9.1 check 4).
+///
+/// # Errors
+///
+/// Returns `ContextError::PermissionDenied` when the voter may not vote on
+/// the proposal, `ContextError::GovernanceFailed` when the engine refuses the
+/// vote, and the persistence or event-log error of a step that fails.
 #[instrument(skip_all, fields(context_id))]
 pub async fn approve_governance_proposal(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
@@ -4922,9 +4963,11 @@ pub async fn approve_governance_proposal(
 // reject_governance_proposal (entry point — checked)
 // ---------------------------------------------------------------------------
 
-/// Casts a rejection vote on a pending governance proposal with
-/// `GovernanceVote` capability validation under the same atomic path
-/// as the vote.
+/// Casts a rejection vote on a pending governance proposal.
+///
+/// The same atomic path as the vote checks that the voter holds
+/// `GovernanceVote`, or, on an `ExtendTtl` or `PromoteContext`, that the
+/// voter is a current member (spec 05 §5.9.1 check 4).
 #[instrument(skip_all, fields(context_id))]
 pub async fn reject_governance_proposal(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
@@ -5608,7 +5651,6 @@ async fn dispatch_governance_action(
                 cell,
                 deps,
                 context_id,
-                &proposal.approvals,
                 CommitMeta {
                     pid,
                     actor_did: actor,
@@ -6201,6 +6243,27 @@ pub async fn execute_governance_action(
         )));
     }
 
+    // "Already executed" is answered before any check that can write: the
+    // refusals below invalidate the proposal, which must never happen to a
+    // proposal that already ran. The marker itself is written further down,
+    // in the same actor turn (actor-owned state, one linear sequence; the
+    // commit-fault gate already ran above).
+    if cell
+        .governance()
+        .class_s
+        .executed_proposals
+        .contains_key(&proposal.proposal_id)
+    {
+        return Err(ContextError::PermissionDenied(
+            "governance proposal has already been executed".into(),
+        ));
+    }
+
+    // A `Majority` proposal executes only at `floor(eligible / 2) + 1`
+    // approvals (spec 07 §7.3.1.1), whichever path resolved it `Approved`: the
+    // refusal reads only, so the proposal stays as the engine resolved it.
+    check_majority_floor_of(cell, proposal)?;
+
     // The `GovernanceActionExecuted` leaf's payload, built before the replay
     // marker and the dispatch: a proposal whose action bytes do not hash to its
     // own id is refused here, so no effect lands for an action the leaf could
@@ -6214,19 +6277,13 @@ pub async fn execute_governance_action(
         }
     };
 
-    // Atomically check replay AND mark as executed before dispatch (the
-    // commit-fault gate already ran above). Actor-owned state — single linear
-    // sequence.
-    if cell
-        .governance()
-        .class_s
-        .executed_proposals
-        .contains_key(&proposal.proposal_id)
-    {
-        return Err(ContextError::PermissionDenied(
-            "governance proposal has already been executed".into(),
-        ));
+    // The every-member re-check runs before the replay marker, and a proposal
+    // that fails it is invalidated (ADR-031 §7), so it never executes on
+    // approvals that no longer cover every member.
+    if let Err(refused) = check_every_member_still_approves(cell, deps, proposal) {
+        return Err(refuse_unexecutable_proposal(cell, deps, context_id, proposal, refused).await);
     }
+
     // ADR-049 Decision 9: the replay marker below is this call's first
     // record, so a migration's bootstrap is reserved before it and a busy
     // lock or claim leaves the proposal executable by a retry.
@@ -6273,18 +6330,12 @@ pub async fn execute_governance_action(
     //     does NOT run on this path: `finalize_governance_action` appends the
     //     `GovernanceActionExecuted` leaf and emits the executed event, and
     //     each of those asserts a completed action, while the helper reported
-    //     failure. An advanced
-    //     epoch does not prove the action's effect landed — `execute_extend_ttl`
-    //     credits its `TtlExtensionRejected` leaf and then returns
-    //     `PermissionDenied` with the TTL unchanged — so a finalize here would
-    //     write an executed record for a rejected extension. The marker stays
-    //     because dropping it would let the same proposal id run the helper
-    //     again and re-apply a non-idempotent effect (`governance_ban_subscriber`
-    //     and `rotate_all_author_keys` advance every author's epoch a second
-    //     time; a rejected TTL extension appends a second `TtlExtensionRejected`
-    //     leaf), which diverges this member's log from every member that ran
-    //     the helper once — a divergence §9.9.3 of the security-model spec reads
-    //     as equivocation.
+    //     failure. The marker stays because dropping it would let the same
+    //     proposal id run the helper again and re-apply a non-idempotent effect
+    //     (`governance_ban_subscriber` and `rotate_all_author_keys` advance
+    //     every author's epoch a second time), which diverges this member's log
+    //     from every member that ran the helper once — a divergence §9.9.3 of
+    //     the security-model spec reads as equivocation.
     // The marker's own `begin_class_s` above already advanced the epoch, so the
     // baseline is read after it.
     let epoch_before_dispatch = cell.mutation_epoch();
@@ -6349,19 +6400,73 @@ pub async fn execute_governance_action(
         .await
 }
 
-/// Refuses an approved proposal that [`ExecutedProposal::new`] rejected and
-/// returns the error the caller sees.
+/// Checks the `Majority` row of spec 07 §7.3.1.1 over the state `proposal`
+/// executes against: `eligible` is every member holding `GovernanceVote` now,
+/// so a voter that left or lost the capability counts for nothing.
 ///
-/// The rejection is deterministic: the action's bytes and the proposal's
-/// stored fields never change, so the proposal can never execute. It leaves
-/// `approved_proposals`, the conflict-tracking set `detect_and_handle_conflicts`
-/// reads on each later approval, because an entry that stays there makes every
-/// later conflicting proposal lose to one that cannot run. The removal commits
-/// fail-closed, keep-direction (a crash must not resurrect the entry), and runs
-/// only when the entry exists, so a refusal of an untracked proposal changes
-/// nothing. No replay marker is written and nothing is dispatched or recorded.
-/// A persist failure of the removal is returned in place of the refusal,
-/// because the caller must learn that the removal is not durable.
+/// The one computation of the floor: [`clear_approved_proposal`] reads it to
+/// hold a proposal below the floor back before conflict tracking, and
+/// [`execute_governance_action`] reads it again for a direct execute.
+///
+/// # Errors
+///
+/// [`ContextError::MajorityFloorNotMet`] naming the counts.
+fn check_majority_floor_of(
+    cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
+    proposal: &GovernanceProposal,
+) -> Result<(), ContextError> {
+    let eligible: Vec<DID> = cell
+        .membership
+        .member_dids()
+        .filter(|did| {
+            cell.role_state
+                .member_has_capability(did.as_ref(), &Capability::GovernanceVote)
+        })
+        .cloned()
+        .collect();
+    proposal.action.check_majority_floor(
+        &cell.handle.params().governance,
+        &eligible,
+        &proposal.approvals,
+    )
+}
+
+/// Checks that an `ExtendTtl` or `PromoteContext` may execute now.
+///
+/// Either action executes only while every current member holds an approval
+/// on it and the context admits it (spec 07 §7.3.1.1, the approvals table and
+/// step 1.6). The members are read now, and may differ from the ones the
+/// engine approved under. Every other action passes.
+fn check_every_member_still_approves(
+    cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
+    deps: &ActorDeps,
+    proposal: &GovernanceProposal,
+) -> Result<(), ContextError> {
+    if !proposal.action.requires_every_member() {
+        return Ok(());
+    }
+    proposal.action.check_context_admits(cell.handle.params())?;
+    let members = build_governance_context(cell, &*deps.clock).members;
+    proposal
+        .action
+        .check_every_member_approved(&members, &proposal.approvals)
+}
+
+/// Refuses an approved proposal that can never execute and returns the error
+/// the caller sees: one that [`ExecutedProposal::new`] rejected, or an
+/// `ExtendTtl` or `PromoteContext` that fails the every-member re-check.
+///
+/// The engine marks the proposal `Invalidated` (ADR-031 §7), so no later
+/// execute runs it, and it leaves `approved_proposals`, the conflict-tracking
+/// set `detect_and_handle_conflicts` reads on each later approval, because an
+/// entry that stays there makes every later conflicting proposal lose to one
+/// that cannot run. Both changes commit fail-closed, keep-direction (a crash
+/// must not resurrect the entry). No replay marker is written and nothing is
+/// dispatched or recorded: the invalidation's `ProposalResolved` event is not
+/// appended, because no Commit or leaf records a proposal that never executes
+/// (spec 05 §5.10.1 step 6). A persist failure, or an engine that cannot
+/// invalidate the proposal, is returned in place of the refusal, because the
+/// caller must learn that the refusal is not durable.
 async fn refuse_unexecutable_proposal(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
@@ -6373,22 +6478,18 @@ async fn refuse_unexecutable_proposal(
         context_id,
         proposal_id = %hex::encode(proposal.proposal_id),
         error = %refused,
-        "approved governance proposal refused before dispatch; it leaves the \
-         approved set and is neither executed nor recorded"
+        "approved governance proposal refused before dispatch; it is invalidated, \
+         leaves the approved set, and is neither executed nor recorded"
     );
-    if !cell
-        .governance()
-        .approved_proposals
-        .contains_key(&proposal.proposal_id)
-    {
-        return refused;
-    }
+    let reason = refused.to_string();
     match cell
         .commit_class_s_keep(deps, context_id, |mut view| {
-            view.rest_mut()
-                .governance_mut()
-                .approved_proposals
-                .remove(&proposal.proposal_id);
+            let governance = view.rest_mut().governance_mut();
+            governance
+                .engine
+                .invalidate_proposal(&proposal.proposal_id, reason)
+                .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
+            governance.approved_proposals.remove(&proposal.proposal_id);
             Ok(())
         })
         .await
@@ -7719,8 +7820,7 @@ mod commit_broadcast_retry_tests {
             actor_did: ADMIN,
             timestamp_secs: 1_700_000_000,
         };
-        // Empty membership ⇒ unanimity is trivially satisfied with no approvals.
-        let result = super::execute_promote_context(&mut cell, &deps, &ctx_hex(), &[], meta).await;
+        let result = super::execute_promote_context(&mut cell, &deps, &ctx_hex(), meta).await;
 
         assert!(
             matches!(result, Err(ContextError::PersistenceFailed(_))),
@@ -8418,7 +8518,8 @@ mod commit_broadcast_retry_tests {
         }
 
         /// An active context whose four members A-D are governed by `engine`,
-        /// with A the creator (the only role-state member, as `admin`).
+        /// with A the creator (as `admin`); under `Majority`, B and C also
+        /// hold `GovernanceVote`.
         fn cell_with(
             governance: GovernanceModel,
             engine: Box<dyn GovernanceEngine>,
@@ -8438,6 +8539,23 @@ mod commit_broadcast_retry_tests {
             for member in [B, C, D] {
                 state.role_state.insert_member_for_test(member);
             }
+            // Under `Majority`, B and C hold `GovernanceVote`, so the
+            // execute-time floor of spec 07 §7.3.1.1 counts A, B and C and
+            // needs two; D is an engine voter without it, so two approvals of
+            // the engine's four reach no early majority and the deadline
+            // decides.
+            if matches!(params.governance, GovernanceModel::Majority { .. }) {
+                for member in [B, C] {
+                    state
+                        .role_state
+                        .assign_fixture_capabilities(
+                            member,
+                            &[scp_protocol::context::roles::Capability::GovernanceVote],
+                            clock,
+                        )
+                        .expect("grant governance:vote");
+                }
+            }
             if let GovernanceModel::Threshold { threshold, .. } = &params.governance {
                 state.governance_mut().class_s.threshold_value = *threshold;
             }
@@ -8454,7 +8572,12 @@ mod commit_broadcast_retry_tests {
                     .membership
                     .add_member(did(member), "member".to_owned(), vec![]);
             }
-            state.governance_mut().engine = engine;
+            state.governance_mut().engine =
+                scp_protocol::context::governance::every_member::GovernanceEngines::new(
+                    engine,
+                    WINDOW,
+                    resolver(),
+                );
             ClassSCell::new_for_test(state)
         }
 
@@ -8643,21 +8766,23 @@ mod commit_broadcast_retry_tests {
             let (deps, clock, persists) = deps_and_clock().await;
             let mut cell = majority_cell(&clock);
             let pid = propose(&mut cell, &deps, A, &local(A)).await;
-            let (status, _) = vote(&mut cell, &deps, &pid, B, &local(B))
-                .await
-                .expect("B approves");
-            assert_eq!(
-                status,
-                ProposalStatus::Pending,
-                "one approval of four voters is not an absolute majority"
-            );
+            for voter in [B, C] {
+                let (status, _) = vote(&mut cell, &deps, &pid, voter, &local(voter))
+                    .await
+                    .expect("an approval");
+                assert_eq!(
+                    status,
+                    ProposalStatus::Pending,
+                    "two approvals of four voters is not an absolute majority"
+                );
+            }
 
             clock.advance(WINDOW + 1);
             let persists_before = persists.load(Ordering::SeqCst);
-            let (c_signer, c_signs) = probe(C, &clock, 0);
-            let (status, events) = vote(&mut cell, &deps, &pid, C, &c_signer)
+            let (a_signer, a_signs) = probe(A, &clock, 0);
+            let (status, events) = vote(&mut cell, &deps, &pid, A, &a_signer)
                 .await
-                .expect("C's vote past the deadline resolves the proposal");
+                .expect("A's vote past the deadline resolves the proposal");
 
             assert_eq!(status, ProposalStatus::Approved);
             assert!(
@@ -8670,7 +8795,7 @@ mod commit_broadcast_retry_tests {
                 )),
                 "expected ProposalResolved(Approved): {events:?}"
             );
-            assert_eq!(c_signs.load(Ordering::SeqCst), 0, "nothing is signed");
+            assert_eq!(a_signs.load(Ordering::SeqCst), 0, "nothing is signed");
             assert_eq!(
                 cell.membership.get(&did(A)).map(|m| m.role_name.as_str()),
                 Some("observer"),
@@ -8815,10 +8940,12 @@ mod commit_broadcast_retry_tests {
             let (deps, clock, _) = deps_and_clock().await;
             let mut cell = majority_cell(&clock);
             let pid = propose_migration(&mut cell, &deps).await;
-            let (status, _) = vote(&mut cell, &deps, &pid, B, &local(B))
-                .await
-                .expect("B approves");
-            assert_eq!(status, ProposalStatus::Pending);
+            for voter in [B, C] {
+                let (status, _) = vote(&mut cell, &deps, &pid, voter, &local(voter))
+                    .await
+                    .expect("an approval");
+                assert_eq!(status, ProposalStatus::Pending);
+            }
             clock.advance(WINDOW + 1);
 
             let held = deps
@@ -8827,7 +8954,7 @@ mod commit_broadcast_retry_tests {
                 .expect("the bootstrap lock is free");
             let busy = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                vote(&mut cell, &deps, &pid, C, &local(C)),
+                vote(&mut cell, &deps, &pid, A, &local(A)),
             )
             .await
             .expect("the vote turn must not wait for the bootstrap lock");
@@ -8844,7 +8971,7 @@ mod commit_broadcast_retry_tests {
             assert!(cell.migration_state.is_none());
             drop(held);
 
-            let retried = vote(&mut cell, &deps, &pid, C, &local(C)).await;
+            let retried = vote(&mut cell, &deps, &pid, A, &local(A)).await;
             assert_migrated(&cell, &retried);
         }
 

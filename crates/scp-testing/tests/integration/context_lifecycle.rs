@@ -16,9 +16,8 @@ use scp_core::context::params::{
 };
 use scp_core::context::{
     Capability, CapabilityCeiling, ContextError, ContextHandle, ContextMode, ContextParams,
-    ContextState, ExtensionConsentMode, MembershipState, TemplateId, TtlExtensionProposal,
-    builtin_admin, builtin_author, builtin_member, builtin_observer, builtin_subscriber,
-    compute_ceiling_intersection, consent_mode_for_member_count, template_params,
+    ContextState, MembershipState, TemplateId, builtin_admin, builtin_author, builtin_member,
+    builtin_observer, builtin_subscriber, compute_ceiling_intersection, template_params,
     validate_child_ttl, validate_nesting_depth,
 };
 
@@ -278,13 +277,15 @@ async fn membership_state_add_remove() {
     assert!(state.contains("did:key:bob"));
     assert!(!state.contains("did:key:carol"));
 
-    assert!(state.remove_member("did:key:alice"));
+    let mut engine =
+        scp_protocol::context::governance::SingleAdminEngine::new(std::sync::Arc::new(|_, _| None));
+    assert!(state.remove_member(&"did:key:alice".into(), &mut engine));
     assert_eq!(state.count(), 1);
     assert!(!state.contains("did:key:alice"));
     assert!(state.contains("did:key:bob"));
 
     // Removing non-existent returns false
-    assert!(!state.remove_member("did:key:carol"));
+    assert!(!state.remove_member(&"did:key:carol".into(), &mut engine));
 }
 
 // ---------------------------------------------------------------------------
@@ -445,43 +446,6 @@ async fn builtin_roles_capabilities() {
     assert_eq!(subscriber.name, "subscriber");
     assert!(subscriber.capabilities.contains(&Capability::MessagesRead));
     assert!(!subscriber.capabilities.contains(&Capability::MessagesWrite));
-}
-
-// ---------------------------------------------------------------------------
-// 15. ttl_extension_proposal
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn ttl_extension_proposal() {
-    let _proposal = TtlExtensionProposal::new(
-        "did:key:alice".into(),
-        Duration::from_hours(2),
-        2, // bilateral context
-        GovernanceModel::SingleAdmin,
-    );
-
-    // Proposal should be constructed without panic
-    // Verify the consent mode: 2 members -> AllMember
-    assert_eq!(
-        consent_mode_for_member_count(2),
-        ExtensionConsentMode::AllMember
-    );
-
-    // 3+ members -> Governance
-    assert_eq!(
-        consent_mode_for_member_count(3),
-        ExtensionConsentMode::Governance
-    );
-    assert_eq!(
-        consent_mode_for_member_count(100),
-        ExtensionConsentMode::Governance
-    );
-
-    // 1 member -> AllMember
-    assert_eq!(
-        consent_mode_for_member_count(1),
-        ExtensionConsentMode::AllMember
-    );
 }
 
 // ---------------------------------------------------------------------------

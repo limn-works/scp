@@ -325,16 +325,17 @@ pub enum EventType {
     /// Payload (positional `MessagePack`): `original_proposal_id: [u8; 32]`.
     /// See [`crate::payload`].
     ContextMigrationCancelled,
-    /// A context TTL was unanimously extended (§5.10).
+    /// A context TTL was extended by an `ExtendTtl` every current member
+    /// approved (spec 05 §5.10.1).
     ///
     /// Payload (positional `MessagePack`): `old_deadline_unix: u64`,
     /// `new_deadline_unix: u64`, `proposal_id: [u8; 32]`,
     /// `consenting_members: Vec<String>`. See [`crate::payload`].
     TtlExtended,
-    /// A context TTL extension was denied (§5.10).
-    ///
-    /// Payload (positional `MessagePack`): `proposal_id: [u8; 32]`,
-    /// `rejecting_members: Vec<String>`. See [`crate::payload`].
+    /// No code appends this leaf: spec 05 §5.10.1 step 6
+    /// says no Commit carries one (an extension short of an approval never
+    /// executes and nothing records it). The variant keeps tag 63 because
+    /// spec 25 Vector 32 lists the tag in the closed event-type taxonomy.
     TtlExtensionRejected,
 
     // -------------------------------------------------------------------

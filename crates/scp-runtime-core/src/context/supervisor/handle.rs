@@ -1227,10 +1227,6 @@ impl SupervisorHandle {
             payload: Box::new(TtlTimerPayload {
                 context_id: context_id.to_owned(),
                 params,
-                // Vestigial for `StartTtlTimer` — only `ResetTtlTimer` reads
-                // `duration` (as the extension amount). The absolute deadline is
-                // carried by `deadline_override`.
-                duration: std::time::Duration::ZERO,
                 deadline_override,
             }),
             reply: reply_tx,
@@ -1362,9 +1358,17 @@ const fn _assert_send_sync() {
 /// plain `Option<u64>` (an untrusted cache re-derived from the log on every
 /// restore/import).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConvergentDeadline(pub u64);
+pub struct ConvergentDeadline(u64);
 
 impl ConvergentDeadline {
+    /// Wraps a deadline one of the sanctioned derivations above computed.
+    /// Visible only inside `scp-runtime-core`, where those derivations live,
+    /// so no other crate can admit an arbitrary scalar as convergent.
+    #[must_use]
+    pub(crate) const fn from_derivation(unix_secs: u64) -> Self {
+        Self(unix_secs)
+    }
+
     /// The absolute deadline as Unix seconds. Unwrapped ONLY at the persistence
     /// cache write (`scp_runtime_ttl_close::helpers::start_ttl_timer`) and when recording a leaf's
     /// `old`/`new` deadline fields — never to reconstruct a new

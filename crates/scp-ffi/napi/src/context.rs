@@ -4822,98 +4822,6 @@ pub(crate) async fn context_handle_ttl_expiry_on(
     Ok(())
 }
 
-/// Per-bridge-instance implementation of [`Scp::context_propose_ttl_extension`](crate::scp::Scp::context_propose_ttl_extension).
-///
-/// Routed through the ADR-049 TTL-close dispatch surface. Records consent
-/// from the given member. Returns `true` if the extension was unanimously
-/// approved.
-#[allow(clippy::needless_pass_by_value)] // napi-rs requires owned String
-pub(crate) async fn context_propose_ttl_extension_on(
-    bi: &NapiBridgeInstance,
-    handle: &NapiContextHandle,
-    proposer_did: String,
-    extension_secs: u32,
-) -> napi::Result<bool> {
-    use scp_core::context::actor::commands::TtlCloseCommand;
-    crate::napi_check_handle!(&bi.core, handle);
-    let did = DID(proposer_did.clone());
-    let duration = std::time::Duration::from_secs(u64::from(extension_secs));
-    let sup = crate::runtime::supervisor(bi)?;
-    let context_id = handle.context_id.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let cmd = TtlCloseCommand::ExtendTtl {
-        context_id,
-        member_did: did,
-        proposed_duration: duration,
-        reply: tx,
-    };
-    sup.dispatch_ttl_close_command(cmd)
-        .await
-        .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-    let unanimous = rx
-        .await
-        .map_err(|e| {
-            NapiError::from(ScpNapiError::Context {
-                message: format!("propose_ttl_extension shim reply dropped: {e}"),
-                code: codes::CTX_2039.to_owned(),
-            })
-        })?
-        .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-    Ok(unanimous)
-}
-
-/// Per-bridge-instance implementation of [`Scp::context_reset_ttl_timer`](crate::scp::Scp::context_reset_ttl_timer).
-///
-/// EXTENDS the existing convergent TTL deadline by `new_duration_secs`
-/// (`old_deadline + new_duration_secs`), NOT a local `now + duration` — every
-/// member adds the same duration to the same recorded deadline, so the re-armed
-/// `ContextExpired`/`ContextClosed` leaf timestamp stays convergent across
-/// members (§7.3.1). It does NOT cancel/respawn a task: the TTL timer is an
-/// actor-owned arm and `reconcile_timers` re-derives the one-shot sleep from the
-/// new recorded deadline (ADR-049 finding A3).
-///
-/// NO-OP on a context with no armed TTL (`deadline_unix_secs == None`): with no
-/// recorded deadline there is no TTL to extend, so the disarmed timer stays
-/// disarmed rather than arming a long-past deadline (H2).
-///
-/// Routed through the ADR-049 TTL-close dispatch surface. Requires a core
-/// handle and a new duration.
-pub(crate) async fn context_reset_ttl_timer_on(
-    bi: &NapiBridgeInstance,
-    handle: &NapiContextHandle,
-    new_duration_secs: u32,
-) -> napi::Result<()> {
-    use scp_core::context::actor::commands::{TtlCloseCommand, TtlTimerPayload};
-    crate::napi_check_handle!(&bi.core, handle);
-    let core_handle = handle.require_core_handle().map_err(NapiError::from)?;
-    let duration = std::time::Duration::from_secs(u64::from(new_duration_secs));
-    let sup = crate::runtime::supervisor(bi)?;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let cmd = TtlCloseCommand::ResetTtlTimer {
-        payload: Box::new(TtlTimerPayload {
-            context_id: core_handle.context_id().to_owned(),
-            params: core_handle.params().clone(),
-            duration,
-            // Ignored by ResetTtlTimer (which extends the existing convergent
-            // deadline by `duration`, not an absolute override).
-            deadline_override: None,
-        }),
-        reply: tx,
-    };
-    sup.dispatch_ttl_close_command(cmd)
-        .await
-        .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-    rx.await
-        .map_err(|e| {
-            NapiError::from(ScpNapiError::Context {
-                message: format!("reset_ttl_timer shim reply dropped: {e}"),
-                code: codes::CTX_2039.to_owned(),
-            })
-        })?
-        .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Context export/import (#363)
 // ---------------------------------------------------------------------------
@@ -8129,11 +8037,10 @@ mod tests {
         }
     }
 
-    /// The TTL operations keep the typed code of a dispatch error: after the
-    /// Supervisor's shutdown no actor holds the context, and expiry,
-    /// extension and reset each fail with the not-registered code
-    /// `SCP-CTX-2001`, where the bridge used to flatten the dispatch error
-    /// into an uncoded reason.
+    /// The TTL expiry operation keeps the typed code of a dispatch error:
+    /// after the Supervisor's shutdown no actor holds the context, and expiry
+    /// fails with the not-registered code `SCP-CTX-2001`, where the bridge
+    /// used to flatten the dispatch error into an uncoded reason.
     #[cfg(feature = "testing")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ttl_operations_keep_the_dispatch_error_code() {
@@ -8155,28 +8062,14 @@ mod tests {
             .shutdown_all_contexts()
             .await;
 
-        let expiry = super::context_handle_ttl_expiry_on(&bi, &handle)
+        let err = super::context_handle_ttl_expiry_on(&bi, &handle)
             .await
-            .err();
-        let extension =
-            super::context_propose_ttl_extension_on(&bi, &handle, owner.inner.did.clone(), 60)
-                .await
-                .err();
-        let reset = super::context_reset_ttl_timer_on(&bi, &handle, 60)
-            .await
-            .err();
-        for (name, err) in [
-            ("expiry", expiry),
-            ("extension", extension),
-            ("reset", reset),
-        ] {
-            let err = err.unwrap_or_else(|| panic!("{name} after shutdown must fail"));
-            assert!(
-                err.reason.starts_with(&format!("[{}] ", codes::CTX_2001)),
-                "{name} keeps the dispatch error's code, got: {}",
-                err.reason
-            );
-        }
+            .expect_err("expiry after shutdown must fail");
+        assert!(
+            err.reason.starts_with(&format!("[{}] ", codes::CTX_2001)),
+            "expiry keeps the dispatch error's code, got: {}",
+            err.reason
+        );
     }
 
     /// `context_create` and `context_restore`, called through the bridge
