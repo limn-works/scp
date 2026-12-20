@@ -55,6 +55,7 @@ pub mod integrity;
 pub mod interface;
 pub mod lifecycle;
 pub mod message_catalog;
+pub mod policy;
 pub mod registration;
 pub mod registry;
 pub mod schema;
@@ -82,6 +83,10 @@ pub use lifecycle::{
 pub use message_catalog::{
     CATALOG_MAX_ENTRIES, MessageTemplate, MessageTemplateError, TEMPLATE_MAX_BYTES,
     canonical_catalog_messagepack, empty_catalog_messagepack,
+};
+pub use policy::{
+    OutletApproval, OutletChange, OutletChangeHeaders, OutletField, OutletPolicyError,
+    OutletPriceFloor, OutletRegistrationPolicy, OutletRegistrationRule, OutletRoute,
 };
 pub use registration::{
     ContextReadAreas, OutletRegistration, OutletRegistrationTerms, OutletSignatureError,
