@@ -2153,27 +2153,27 @@ impl IdentityHandle {
 
 /// Built by `IdentityHandle::recovery` and by nothing else, so the identity
 /// it acts on is the handle's own. It holds no store, no custody and no
-/// backend: each entry point calls the `dispatch_identity_recovery_*` method
+/// backend: each entry point calls the registry's `recovery_*` method
 /// `03-identity.md` §3.10.10 names, and the identity's actor reaches the
 /// instance store, the custody and the instance's one `NodeNetwork`.
 pub struct Recovery<'a> { handle: &'a IdentityHandle }
 
 impl Recovery<'_> {
     /// Asynchronous, because its first step runs a self-observation pass.
-    /// Calls `dispatch_identity_recovery_begin`.
+    /// Calls the registry's `recovery_begin`.
     pub fn begin(&self, kind: RecoveryKind, signers: SignerPlan)
         -> impl Future<Output = Result<EventOutcome, ContextError>> + Send;
 
-    /// Calls `dispatch_identity_recovery_load_pending`.
+    /// Calls the registry's `recovery_load_pending`.
     pub fn load_pending_recovery(&self)
         -> impl Future<Output = Result<Option<RecoveryHandle>, ContextError>> + Send;
 
-    /// Asynchronous, because it drives a publish cycle. Calls
-    /// `dispatch_identity_recovery_resume`.
+    /// Asynchronous, because it drives a publish cycle. Calls the
+    /// registry's `recovery_resume`.
     pub fn resume_recovery(&self, handle: RecoveryHandle)
         -> impl Future<Output = Result<RecoveryCompletion, ContextError>> + Send;
 
-    /// Calls `dispatch_identity_recovery_abort`.
+    /// Calls the registry's `recovery_abort`.
     pub fn abort_recovery(&self, composing_device: ComposingDevice)
         -> impl Future<Output = Result<RemovalOutcome, ContextError>> + Send;
 }
@@ -2658,7 +2658,7 @@ Cover traffic uses **tiered configuration driven by transport profiles** (§10.1
 ### 9.10.7 Identity Resolution Privacy
 
 1. **Every resolution goes to a node, and the node operator is the observer.** A node learns that a resolver IP queried a specific `routing_id`, and it can infer which identity that names when it already stores that identity's chain (§3.10.9). **The SDK never sends an identity query or an identity record to a context's node**, because that node already sees the members' addresses and timing (§9.9.1), and a resolution there would let it link the identities a member resolves to the contexts that member uses.
-2. **A first contact spreads its two queries across two operators.** R11's floor (§9.7.4.2) sends the two queries to listed nodes of distinct operators, so no operator observes a whole first contact.
+2. **A first contact spreads its queries across listed URLs.** R11's floor (§9.7.4.2) sends them to at least `FIRST_CONTACT_FLOOR` listed URLs, so one node operator observes a whole first contact only where one party runs every listed URL the resolver reads.
 3. **Aggressive caching:** 24-hour refresh for active contacts, 7-day for inactive. A resolver detects a stale chain by comparing the served head's sequence against the accepted head (§9.7.4.2 R12). Key change alerts trigger immediate re-resolution.
 4. **No batch/prefetch, no resolution proxy.** Caching plus the spread across nodes gives practical privacy without new infrastructure.
 5. **Residual: a node in the fallback set sees first contacts it serves no traffic for.** A listed node that stores no chain of its own still learns which `routing_id` a resolver IP asked for. A resolver that requires IP anonymity uses a VPN or Tor at the transport layer, the same control §9.10.11 names for message traffic.
@@ -2821,7 +2821,7 @@ Every key state a verifier accepts names exactly one `#active` key, because §9.
 
 **The three triggers.** A `RootRecovery` the SDK observes after the first encounter is a key change, whether the verifier adopted it or the identity is contested, and it is never a legitimate-change exemption. The observable trigger is the recorded root-install digest no longer matching the resolved chain's. On observing it the SDK MUST set `PendingReverify`, update the recorded digest, invalidate every recorded continuity verification for that identifier, and alert at maximum severity. An uncontested `RootRecovery` is exactly the attacker's outcome when a party took the pre-rotation key exclusively, so a verdict of `Adopted` exempts nothing.
 
-A `KeyState` the controller did not author, on the local identity's own chain, is the device-compromise signal, and the device that holds that identity reads it alone: that SDK records the event and alerts the human at maximum severity, and a peer sets nothing on it. From a peer's position every `KeyState` of every other identity is unauthored, so a peer-side rule would set `PendingReverify` at every peer on every routine custody migration. KERI's `spec-body` §Indirect exchange via witnesses and watchers states the same division, where a controller watches its own witnesses.
+A `KeyState` the controller did not author, on the local identity's own chain, is the device-compromise signal, and the device that holds that identity reads it alone: that SDK records the event and alerts the human at maximum severity, and a peer sets nothing on it. From a peer's position every `KeyState` of every other identity is unauthored, so a peer-side rule would set `PendingReverify` at every peer on every routine custody migration. KERI's `spec-body` §Indirect exchange via witnesses and watchers states the same division.
 
 **A `Contested` verdict on an identifier the SDK already holds a standing for sets `PendingReverify`.** §9.6.4 assigns the standing where the first resolution of an identifier returns `Contested`.
 
