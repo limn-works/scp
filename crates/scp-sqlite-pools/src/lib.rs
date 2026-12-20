@@ -1784,6 +1784,53 @@ mod tests {
         Ok(())
     }
 
+    /// `SQLite` refuses to close a connection that an unfinalized statement
+    /// still uses. `close` then reports [`PoolsError::Close`] and keeps the
+    /// connection open and lockable, and once the statement is finalized the
+    /// same `close` succeeds (spec §17.6, "A refused close keeps the lock").
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_refused_close_reports_close_and_keeps_the_connection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fence = ConnectionFence::new()?;
+        let conn = open_in_memory(&fence)?;
+        let sql = c"SELECT 1";
+        let mut statement: *mut ffi::sqlite3_stmt = std::ptr::null_mut();
+        let prepared = {
+            let guard = conn.lock()?;
+            // SAFETY: `handle` is the open connection the guard holds; `sql`
+            // is NUL-terminated, a length of -1 tells SQLite to read to the
+            // NUL, `statement` is a valid out-pointer, and the tail pointer
+            // may be null.
+            unsafe {
+                ffi::sqlite3_prepare_v2(
+                    guard.handle(),
+                    sql.as_ptr(),
+                    -1,
+                    &raw mut statement,
+                    std::ptr::null_mut(),
+                )
+            }
+        };
+        assert_eq!(prepared, ffi::SQLITE_OK, "the raw statement must prepare");
+        let refused = conn.close();
+        assert!(
+            matches!(refused, Err(PoolsError::Close(_))),
+            "a close SQLite refuses must report PoolsError::Close, got {refused:?}"
+        );
+        conn.lock()?.execute_batch("SELECT 1")?;
+        // SAFETY: `statement` came from the successful prepare above on this
+        // connection, which is still open, and is finalized exactly once.
+        let finalized = unsafe { ffi::sqlite3_finalize(statement) };
+        assert_eq!(finalized, ffi::SQLITE_OK, "the raw statement must finalize");
+        conn.close()?;
+        assert!(
+            matches!(conn.lock(), Err(PoolsError::Closed)),
+            "a closed connection must refuse its lock"
+        );
+        Ok(())
+    }
+
     /// After the fence, an open through the fence and a lock on one of its
     /// connections both refuse with `ProcessExiting`, while a second fence in
     /// the same process keeps working (spec §17.6, Connections at Process
