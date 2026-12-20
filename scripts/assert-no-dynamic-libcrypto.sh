@@ -1,55 +1,89 @@
 #!/usr/bin/env bash
 #
-# Fail unless no named library takes OpenSSL from the machine that loads it.
+# Fail unless every client library named, or contained in a package or directory named,
+# neither takes OpenSSL from nor offers OpenSSL to the process that loads or links it.
 #
-# CRITERION: a library passes when the loader resolves none of its OpenSSL symbols
-# outside the library itself. Concretely:
-#   - an ELF shared object names no `libcrypto` or `libssl` in a DT_NEEDED entry and
-#     leaves no OpenSSL symbol undefined in its dynamic symbol table;
-#   - a Mach-O image names no `libcrypto` or `libssl` load command and leaves no
-#     OpenSSL symbol undefined;
-#   - a PE image imports from no DLL whose name starts with `libcrypto` or `libssl`;
-#   - a static archive defines every OpenSSL symbol one of its members leaves
-#     undefined, so the program linking it needs no OpenSSL of its own; a universal
-#     (fat) archive meets that for each architecture it holds.
+# CRITERION: a file whose content is machine code for a platform passes only when
+#   - its format is one that platform ships (ELF on Linux and Android, PE on Windows,
+#     Mach-O or a static archive on an Apple platform);
+#   - its dependency list is non-empty and every entry is on that platform's ALLOWED
+#     list below (a Mach-O image may also name its own install name);
+#   - it imports no OpenSSL symbol: an ELF or Mach-O image leaves none undefined, a PE
+#     image imports none from any DLL, and no member of a static archive leaves one
+#     undefined;
+#   - it defines no OpenSSL symbol as global: an ELF or Mach-O image's exported symbol
+#     table, a PE image's export table and a static archive's global definitions name
+#     none. An archive therefore passes only when no member names an OpenSSL symbol in
+#     its global symbol table at all, on any architecture it holds.
 # An OpenSSL symbol is one whose name starts with `EVP_`, `OPENSSL_`, `CRYPTO_`,
-# `ERR_`, `RAND_`, `HMAC_` or `PKCS5_`, after the leading underscore Mach-O adds;
-# those prefixes are indicators of the OpenSSL API SQLCipher calls, not the whole of
-# it, and the DT_NEEDED, load-command and import checks stand on their own.
+# `ERR_`, `RAND_`, `HMAC_`, `PKCS5_`, `SSL_`, `BIO_`, `X509_` or `OSSL_`, after the
+# leading underscore Mach-O adds. Those prefixes are indicators of OpenSSL's API, not the
+# whole of it; the dependency allowlist stands on its own and names no OpenSSL library
+# under any spelling, so a renamed libcrypto fails as an unlisted dependency.
 #
-# WHY THIS EXISTS. The npm addon, the Android AAR's `.so` files, the XCFramework and
-# the C ABI library each compile SQLCipher, and each installs onto a machine whose
-# OpenSSL the build never saw, so each must carry its own OpenSSL (built from source
-# through the bridge crate's `vendored-openssl` feature) or, on an Apple target, use
-# CommonCrypto. A build that drops the feature still links on a host that supplies a
-# libcrypto, and nothing but the artifact's dependency list shows the difference.
-# `.github/workflows/build-matrix.yml` runs this on every such artifact before it
-# uploads it, and prints each artifact's dependency list.
+# A ZIP file (a wheel, an AAR, a JAR) passes when every machine-code member does, and a
+# directory passes when every machine-code file under it does. A file of any other
+# content holds no machine code and passes; the file name never decides, so a library
+# uploaded under any name is read. A run fails unless it read at least one library.
 #
-# A file whose format this script cannot read, a listing tool that is missing or exits
-# non-zero, and an empty argument list each fail the run.
+# WHY THIS EXISTS. `.docs/standards/sdk-common.md` §OpenSSL in Prebuilt Client Artifacts:
+# a client artifact for a non-Apple target embeds an OpenSSL compiled from source, an
+# Apple one uses CommonCrypto, and none ships a static archive for a non-Apple target. A
+# build that drops `vendored-openssl` still links on a host that supplies a libcrypto,
+# and nothing but the artifact's dependency list and symbol tables shows the difference.
+# `.github/actions/upload-client-artifact` runs this on exactly the files a job uploads,
+# then uploads them.
 #
-# Tools, each replaceable through the variable named, which the self-test uses:
-#   ELF      $READELF (readelf) -d, and $NM (nm) -D --undefined-only
-#   Mach-O   $OTOOL (otool) -L, and $NM (nm) -u --arch=all
-#   PE       $READOBJ (llvm-readobj) --coff-imports, else $OBJDUMP (objdump) -p
+# THE ALLOWED LISTS. Each entry is a dependency a library this repository ships named in
+# a passing build: the libraries run 50542073720 checked (the npm addon, the C ABI
+# library, the AAR's `.so` files, the XCFramework and the two signed Windows DLLs) and
+# the wheels run 50565544635 built. The wheels add `libdl.so.2` and `libpthread.so.0`
+# (glibc 2.28, which the manylinux_2_28 image builds against, keeps both outside libc)
+# and the CPython DLL a `.pyd` imports. A new dependency fails this check until someone
+# reads why the library needs it and adds it here. PE names compare case-insensitively,
+# because Windows resolves them that way.
+#
+# Tools, each replaceable through the variable named, which the self-test uses. A tool
+# that is absent or exits non-zero fails the run, whatever it printed:
+#   ELF      $READELF (readelf) -d; $NM (nm) -D --undefined-only and -D --defined-only
+#   Mach-O   $OTOOL (otool) -L and -D; $NM (nm) -u --arch=all and -g --defined-only --arch=all
+#   PE       $READOBJ (llvm-readobj) --coff-imports and --coff-exports, else
+#            $OBJDUMP (objdump) -p
 #   archive  $NM (nm) -g -P, adding --arch=all for a universal archive
+#   ZIP      unzip, else python3 or python with -m zipfile
 # A Rust static archive carries LLVM bitcode, which an nm on an older LLVM than rustc's
 # rejects (Xcode's does), so a caller checking one names in $NM the llvm-nm of the Rust
 # toolchain's `llvm-tools` component.
 #
 # Usage:
-#   assert-no-dynamic-libcrypto.sh <library>...
+#   assert-no-dynamic-libcrypto.sh --target <rust target triple> <file or directory>...
 #   assert-no-dynamic-libcrypto.sh --self-test
 set -euo pipefail
 
-SYMBOLS='^_?(EVP|OPENSSL|CRYPTO|ERR|RAND|HMAC|PKCS5)_'
-LIBRARIES='^(lib)?(crypto|ssl)([-.0-9_]|x64|$)'
+SYMBOLS='^_?(EVP|OPENSSL|CRYPTO|ERR|RAND|HMAC|PKCS5|SSL|BIO|X509|OSSL)_'
+
+ALLOWED_LINUX='^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libdl\.so\.2|libpthread\.so\.0|ld-linux-[a-z0-9_-]+\.so\.[0-9]+)$'
+ALLOWED_ANDROID='^(libc\.so|libm\.so|libdl\.so|liblog\.so)$'
+ALLOWED_WINDOWS='^(kernel32|ws2_32|api-ms-win-core-synch-l1-2-0|bcryptprimitives|crypt32|advapi32|ntdll|user32|bcrypt|vcruntime140|api-ms-win-crt-(string|math|heap|stdio|utility|convert|time|runtime|environment|filesystem)-l1-1-0|python3[0-9]*)\.dll$'
+ALLOWED_APPLE='^(libSystem\.B\.dylib|libiconv\.2\.dylib|Security|CoreFoundation)$'
 
 ARCHIVE_MAGIC=213c617263683e0a
 
-# format_of <file>: elf, macho, pe, archive, fat-archive, or nothing. A universal file
-# (big-endian magic cafebabe) is an archive when its first slice is one; the first
+# platform_of <triple>: linux, android, windows, apple, or nothing.
+platform_of() {
+  case "$1" in
+    *-linux-android*) echo android ;;
+    *-linux-gnu*)     echo linux ;;
+    *-windows-msvc)   echo windows ;;
+    *-apple-*)        echo apple ;;
+  esac
+}
+
+# format_of <file>: elf, macho, pe, archive, fat-archive, zip, or nothing. A Java class
+# file shares the universal header's magic, cafebabe; its next word is the class-file
+# version (45 or more), where a universal header holds its slice count, which no
+# universal file reaches, so a word of 45 or more reads as a class file, which holds no
+# machine code. A universal file is an archive when its first slice is one; the first
 # slice's offset is the big-endian word at byte 16 of the fat header.
 format_of() {
   local magic offset
@@ -57,6 +91,7 @@ format_of() {
   case "$magic" in
     7f454c46*) echo elf ;;
     cafebabe*)
+      [[ "$((16#${magic:8:8}))" -lt 45 ]] || return 0
       offset="$(od -An -tu1 -j16 -N4 "$1" | awk 'NF == 4 { print (($1 * 256 + $2) * 256 + $3) * 256 + $4 }')"
       if [[ -n "$offset" && "$(od -An -tx1 -j"$offset" -N8 "$1" | tr -d ' \n')" == "$ARCHIVE_MAGIC" ]]; then
         echo fat-archive
@@ -66,54 +101,82 @@ format_of() {
     cffaedfe*|cefaedfe*|feedfacf*|feedface*|bebafeca*) echo macho ;;
     4d5a*) echo pe ;;
     "$ARCHIVE_MAGIC") echo archive ;;
+    504b0304*) echo zip ;;
   esac
 }
 
-# Each lister prints one dependency name per line, and fails when its tool fails.
+# The formats each platform ships.
+format_allowed() { # <platform> <format>
+  case "$1|$2" in
+    linux\|elf|android\|elf|windows\|pe|apple\|macho|apple\|archive|apple\|fat-archive) return 0 ;;
+  esac
+  return 1
+}
+
+# Each lister prints one name per line, and fails when its tool fails.
 elf_needed() {
   local out
   out="$("${READELF:-readelf}" -d "$1")" || return 1
   printf '%s\n' "$out" | sed -nE 's/.*\(NEEDED\).*\[([^]]+)\].*/\1/p'
 }
+# nm's last field is the symbol name, and an undefined symbol's line carries no address.
+elf_symbols() { # <file> <--undefined-only|--defined-only>
+  local out
+  out="$("${NM:-nm}" -D "$2" "$1")" || return 1
+  printf '%s\n' "$out" | awk 'NF { print $NF }'
+}
 macho_needed() {
   local out
   out="$("${OTOOL:-otool}" -L "$1")" || return 1
-  printf '%s\n' "$out" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility.*$//' | sed -E 's#.*/##'
+  # Dependency lines are indented; header lines (`<file>:` and, for a universal image,
+  # `<file> (architecture <arch>):`) are not.
+  printf '%s\n' "$out" | sed -nE 's/^[[:space:]]+([^ ]+) \(compatibility.*$/\1/p' | sed -E 's#.*/##'
 }
-pe_needed() {
+macho_install_name() {
+  local out
+  out="$("${OTOOL:-otool}" -D "$1")" || return 1
+  printf '%s\n' "$out" | grep -vE ':$' | sed -E 's#.*/##' || true
+}
+macho_symbols() { # <file> <-u|-g --defined-only>
+  local out
+  # shellcheck disable=SC2086 # the second argument is one or two flags on purpose.
+  out="$("${NM:-nm}" $2 --arch=all "$1")" || return 1
+  printf '%s\n' "$out" | grep -vE '(^$|:$)' | awk '{ print $NF }'
+}
+# pe_listing <file> <imports|exports>: the import or export listing, from llvm-readobj
+# when it is on PATH, else from objdump -p. Imports print `dll <name>` and
+# `symbol <name>` lines; exports print `symbol <name>` lines.
+pe_listing() {
   local out
   if command -v "${READOBJ:-llvm-readobj}" >/dev/null 2>&1; then
-    out="$("${READOBJ:-llvm-readobj}" --coff-imports "$1")" || return 1
-    printf '%s\n' "$out" | sed -nE 's/^[[:space:]]*Name: (.*\.[dD][lL][lL])[[:space:]]*$/\1/p'
+    if [[ "$2" == imports ]]; then
+      out="$("${READOBJ:-llvm-readobj}" --coff-imports "$1")" || return 1
+      printf '%s\n' "$out" | sed -nE 's/^[[:space:]]*Name: (.*)$/dll \1/p; s/^[[:space:]]*Symbol: ([^ ]+).*$/symbol \1/p'
+    else
+      out="$("${READOBJ:-llvm-readobj}" --coff-exports "$1")" || return 1
+      printf '%s\n' "$out" | sed -nE 's/^[[:space:]]*Name: (.+)$/symbol \1/p'
+    fi
   elif command -v "${OBJDUMP:-objdump}" >/dev/null 2>&1; then
     out="$("${OBJDUMP:-objdump}" -p "$1")" || return 1
-    printf '%s\n' "$out" | sed -nE 's/^[[:space:]]*DLL Name: (.*)$/\1/p'
+    if [[ "$2" == imports ]]; then
+      # `DLL Name: <dll>` heads each import block; each imported name follows as
+      # `<hint> <name>` (and `<vma> <hint> <name>` in newer binutils).
+      printf '%s\n' "$out" | awk '
+        /^[[:space:]]*DLL Name:/ { sub(/^[[:space:]]*DLL Name:[[:space:]]*/, ""); print "dll " $0; inblock = 1; next }
+        inblock && /^[[:space:]]*$/ { inblock = 0; next }
+        inblock && $NF ~ /^[A-Za-z_?@][A-Za-z0-9_?@$]*$/ && $1 ~ /^[0-9a-fA-F]+$/ { print "symbol " $NF }'
+    else
+      printf '%s\n' "$out" | sed -nE 's/^[[:space:]]*\[[[:space:]]*[0-9]+\][[:space:]]+(.+)$/symbol \1/p' | awk '{ print $1, $NF }'
+    fi
   else
-    echo "neither ${READOBJ:-llvm-readobj} nor ${OBJDUMP:-objdump} is on PATH to list $1's imports" >&2
+    echo "neither ${READOBJ:-llvm-readobj} nor ${OBJDUMP:-objdump} is on PATH to list $1's $2" >&2
     return 1
   fi
 }
-
-# Undefined OpenSSL symbols the loader would resolve elsewhere.
-elf_undefined() {
-  local out
-  out="$("${NM:-nm}" -D --undefined-only "$1")" || return 1
-  printf '%s\n' "$out" | awk '{print $NF}' | grep -E "$SYMBOLS" || true
-}
-# --arch=all lists every slice of a universal image, and changes nothing for a thin one.
-macho_undefined() {
-  local out
-  out="$("${NM:-nm}" -u --arch=all "$1")" || return 1
-  printf '%s\n' "$out" | awk '{print $NF}' | grep -E "$SYMBOLS" || true
-}
-# archive_unresolved <file> [--arch=all]: an archive's members reference each other, so
-# only an OpenSSL symbol some member leaves undefined and no member of the same
-# architecture defines reaches the final link. With --arch=all, nm heads each member of
-# a universal archive "<file>(<member>) (for architecture <arch>):", and the symbols
-# resolve per architecture, so one slice cannot supply another's. LLVM's nm exits 1 when
+# archive_listing <file> [--arch=all]: `nm -g -P` of an archive. LLVM's nm exits 1 when
 # any member has no symbols (a Rust staticlib holds several), so a non-zero exit fails
-# only when nm wrote some other diagnostic.
-archive_unresolved() {
+# only when nm wrote some other diagnostic, or wrote nothing at all.
+archive_listing() {
   local out errors rc=0 flags=(-g -P)
   [[ $# -lt 2 ]] || flags+=("$2")
   errors="$(mktemp)" || return 1
@@ -123,54 +186,143 @@ archive_unresolved() {
   fi
   if [[ "$rc" -ne 0 && ! -s "$errors" ]]; then rm -f "$errors"; return 1; fi
   rm -f "$errors"
-  printf '%s\n' "$out" | awk -v re="$SYMBOLS" '
-    match($0, /\(for architecture [^)]*\):$/) { arch = substr($0, RSTART + 18, RLENGTH - 20); next }
-    NF >= 2 && $1 ~ re { k = arch SUBSEP $1; if ($2 == "U") u[k] = 1; else d[k] = 1 }
-    END { for (k in u) if (!(k in d)) { split(k, p, SUBSEP); print p[2] (p[1] == "" ? "" : " (" p[1] ")") } }' | sort
+  printf '%s\n' "$out"
+}
+# archive_symbols <listing> <U|defined>: the OpenSSL-shaped names `nm -g -P` lists as
+# undefined (U, or a weak undefined w or v) or as defined. With --arch=all, nm heads each
+# member of a universal archive "<file>(<member>) (for architecture <arch>):", a line
+# with fewer than two fields after its name, which neither selection reads.
+archive_symbols() {
+  printf '%s\n' "$1" | awk -v re="$SYMBOLS" -v want="$2" '
+    NF >= 2 && $1 ~ re && $NF != "):" { u = ($2 == "U" || $2 == "w" || $2 == "v"); if ((want == "U") == u) print $1 }' | sort -u
 }
 
-# check_one <file>: print the file's dependency list, then return 1 on a violation.
+# check_one <platform> <file> <label>: print the file's dependency list, then return 1 on
+# a violation.
 check_one() {
-  local file="$1" format needed bad="" undefined=""
-  [[ -f "$file" ]] || { echo "FAIL — $file does not exist"; return 1; }
+  local platform="$1" file="$2" label="$3" format needed="" own="" undefined="" defined="" listing bad="" allowed
   format="$(format_of "$file")"
+  format_allowed "$platform" "$format" || { echo "FAIL — $label is ${format:-not machine code this check reads}, which a $platform artifact does not ship"; return 1; }
   case "$format" in
-    elf)     needed="$(elf_needed "$file")" || { echo "FAIL — could not list $file's DT_NEEDED entries"; return 1; }
-             undefined="$(elf_undefined "$file")" || { echo "FAIL — could not list $file's undefined symbols"; return 1; } ;;
-    macho)   needed="$(macho_needed "$file")" || { echo "FAIL — could not list $file's load commands"; return 1; }
-             undefined="$(macho_undefined "$file")" || { echo "FAIL — could not list $file's undefined symbols"; return 1; } ;;
-    pe)      needed="$(pe_needed "$file")" || { echo "FAIL — could not list $file's imports"; return 1; } ;;
-    archive) needed=""
-             undefined="$(archive_unresolved "$file")" || { echo "FAIL — could not list $file's symbols"; return 1; } ;;
-    fat-archive) needed=""
-             undefined="$(archive_unresolved "$file" --arch=all)" || { echo "FAIL — could not list $file's symbols"; return 1; } ;;
-    *)       echo "FAIL — $file is not an ELF, Mach-O, PE or ar file"; return 1 ;;
+    elf)
+      needed="$(elf_needed "$file")" || { echo "FAIL — could not list $label's DT_NEEDED entries"; return 1; }
+      undefined="$(elf_symbols "$file" --undefined-only)" || { echo "FAIL — could not list $label's undefined symbols"; return 1; }
+      defined="$(elf_symbols "$file" --defined-only)" || { echo "FAIL — could not list $label's exported symbols"; return 1; } ;;
+    macho)
+      needed="$(macho_needed "$file")" || { echo "FAIL — could not list $label's load commands"; return 1; }
+      own="$(macho_install_name "$file")" || { echo "FAIL — could not read $label's install name"; return 1; }
+      undefined="$(macho_symbols "$file" -u)" || { echo "FAIL — could not list $label's undefined symbols"; return 1; }
+      defined="$(macho_symbols "$file" "-g --defined-only")" || { echo "FAIL — could not list $label's exported symbols"; return 1; } ;;
+    pe)
+      listing="$(pe_listing "$file" imports)" || { echo "FAIL — could not list $label's imports"; return 1; }
+      needed="$(printf '%s\n' "$listing" | sed -nE 's/^dll //p')"
+      undefined="$(printf '%s\n' "$listing" | sed -nE 's/^symbol //p')"
+      listing="$(pe_listing "$file" exports)" || { echo "FAIL — could not list $label's exports"; return 1; }
+      defined="$(printf '%s\n' "$listing" | sed -nE 's/^symbol //p')"
+      [[ -n "$defined" ]] || { echo "FAIL — $label's export listing is empty or unparsable"; return 1; } ;;
+    archive|fat-archive)
+      if [[ "$format" == fat-archive ]]; then
+        listing="$(archive_listing "$file" --arch=all)" || { echo "FAIL — could not list $label's symbols"; return 1; }
+      else
+        listing="$(archive_listing "$file")" || { echo "FAIL — could not list $label's symbols"; return 1; }
+      fi
+      [[ -n "$(printf '%s' "$listing" | tr -d '[:space:]')" ]] || { echo "FAIL — $label's symbol listing is empty"; return 1; }
+      undefined="$(archive_symbols "$listing" U)"
+      defined="$(archive_symbols "$listing" defined)" ;;
   esac
-  echo "--- $file ($format)"
+  echo "--- $label ($format, $platform)"
   if [[ "$format" == archive || "$format" == fat-archive ]]; then
     echo "    a static archive; the program that links it resolves its undefined symbols"
   else
+    [[ -n "$(printf '%s' "$needed" | tr -d '[:space:]')" ]] || { echo "    FAIL — the dependency listing is empty or unparsable"; return 1; }
     printf '%s\n' "$needed" | sed -E '/^$/d; s/^/    needs /'
+    case "$platform" in
+      linux) allowed="$ALLOWED_LINUX" ;; android) allowed="$ALLOWED_ANDROID" ;;
+      windows) allowed="$ALLOWED_WINDOWS" ;; apple) allowed="$ALLOWED_APPLE" ;;
+    esac
+    if [[ "$platform" == windows ]]; then
+      bad="$(printf '%s\n' "$needed" | sed '/^$/d' | grep -viE "$allowed" || true)"
+    else
+      bad="$(printf '%s\n' "$needed" | sed '/^$/d' | grep -vE "$allowed" | grep -vxF -- "${own:-/}" || true)"
+    fi
   fi
-  bad="$(printf '%s\n' "$needed" | grep -iE "$LIBRARIES" || true)"
-  if [[ -n "$bad" || -n "$undefined" ]]; then
-    [[ -z "$bad" ]] || printf '%s\n' "$bad" | sed 's/^/    FAIL — loads OpenSSL library /'
-    [[ -z "$undefined" ]] || printf '%s\n' "$undefined" | head -5 | sed 's/^/    FAIL — leaves OpenSSL symbol undefined: /'
+  undefined="$(printf '%s\n' "$undefined" | grep -E "$SYMBOLS" || true)"
+  defined="$(printf '%s\n' "$defined" | grep -E "$SYMBOLS" || true)"
+  if [[ -n "$bad" || -n "$undefined" || -n "$defined" ]]; then
+    [[ -z "$bad" ]] || printf '%s\n' "$bad" | sed "s/^/    FAIL — a dependency outside the $platform list: /"
+    [[ -z "$undefined" ]] || printf '%s\n' "$undefined" | head -5 | sed 's/^/    FAIL — imports OpenSSL symbol: /'
+    [[ -z "$defined" ]] || printf '%s\n' "$defined" | head -5 | sed 's/^/    FAIL — defines OpenSSL symbol as global: /'
     return 1
   fi
-  echo "    ok   — takes no OpenSSL from the loading machine"
+  echo "    ok   — neither takes OpenSSL from nor offers OpenSSL to its process"
+}
+
+# unzip_to <zip> <dir>
+unzip_to() {
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q -o "$1" -d "$2"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -I -m zipfile -e "$1" "$2"
+  elif command -v python >/dev/null 2>&1; then
+    python -I -m zipfile -e "$1" "$2"
+  else
+    echo "neither unzip, python3 nor python is on PATH to open $1" >&2; return 1
+  fi
+}
+
+# check_path <platform> <path> <label>: check a file, every machine-code member of a ZIP
+# file, or every machine-code file under a directory. Prints `checked <n>` last.
+check_path() {
+  local platform="$1" path="$2" label="$3" format dir member n=0 failures=0 out
+  if [[ -d "$path" ]]; then
+    while IFS= read -r -d '' member; do
+      out="$(check_path "$platform" "$member" "$label/${member#"$path"/}")" || failures=$((failures + 1))
+      printf '%s\n' "$out" | sed '$d'
+      n=$((n + ${out##*checked }))
+    done < <(find "$path" -type f -print0 | sort -z)
+    echo "checked $n"; [[ "$failures" -eq 0 ]]; return
+  fi
+  [[ -f "$path" ]] || { echo "FAIL — $label does not exist"; echo "checked 0"; return 1; }
+  format="$(format_of "$path")"
+  case "$format" in
+    zip)
+      dir="$(mktemp -d)" || return 1
+      if ! unzip_to "$path" "$dir" >&2; then echo "FAIL — could not open $label"; rm -rf "$dir"; echo "checked 0"; return 1; fi
+      out="$(check_path "$platform" "$dir" "$label")" || failures=1
+      rm -rf "$dir"
+      printf '%s\n' "$out"; [[ "$failures" -eq 0 ]]; return ;;
+    "")
+      echo "    $label holds no machine code"; echo "checked 0"; return 0 ;;
+  esac
+  check_one "$platform" "$path" "$label" || failures=1
+  echo "checked 1"; [[ "$failures" -eq 0 ]]
 }
 
 run() {
-  [[ $# -gt 0 ]] || { echo "assert-no-dynamic-libcrypto.sh: name at least one library" >&2; return 2; }
-  local file failures=0
-  for file in "$@"; do check_one "$file" || failures=$((failures + 1)); done
-  [[ "$failures" -eq 0 ]] || { echo "FAIL — $failures of $# libraries take OpenSSL from the loading machine or could not be read"; return 1; }
-  echo "PASS — none of $# libraries takes OpenSSL from the loading machine"
+  local target="" platform path failures=0 out n=0
+  [[ "${1:-}" == "--target" && -n "${2:-}" ]] || { echo "assert-no-dynamic-libcrypto.sh: --target <triple> comes first" >&2; return 2; }
+  target="$2"; shift 2
+  platform="$(platform_of "$target")"
+  [[ -n "$platform" ]] || { echo "assert-no-dynamic-libcrypto.sh: no client platform for target '$target'" >&2; return 2; }
+  [[ $# -gt 0 ]] || { echo "assert-no-dynamic-libcrypto.sh: name at least one file or directory" >&2; return 2; }
+  for path in "$@"; do
+    out="$(check_path "$platform" "$path" "$path")" || failures=$((failures + 1))
+    printf '%s\n' "$out" | sed '$d'
+    n=$((n + ${out##*checked }))
+  done
+  [[ "$failures" -eq 0 ]] || { echo "FAIL — $failures of $# paths hold a library that takes OpenSSL from or offers it to its process, or could not be read"; return 1; }
+  [[ "$n" -gt 0 ]] || { echo "FAIL — the $# paths named hold no machine code"; return 1; }
+  echo "PASS — none of $n libraries in $# paths takes OpenSSL from or offers it to its process"
 }
 
 # The self-test plants files with each format's magic bytes and stub listing tools that
-# print canned output, so it runs on any host and proves each rejection fires.
+# print canned output, so it runs on any host and proves each rejection fires. Each stub
+# prints the variable named after its tool (STUB_NM_DEFINED for an nm call carrying
+# --defined-only, STUB_OTOOL_ID for `otool -D`, STUB_READOBJ_EXPORTS for
+# --coff-exports), then exits 1 when the switch for that call is set: STUB_FAIL_NM_DEFINED,
+# STUB_FAIL_OTOOL_ID and STUB_FAIL_READOBJ_EXPORTS for those three calls, and
+# STUB_FAIL_<TOOL> for every other call of that tool. One switch fails one call, so a
+# case proves that call's exit status is read even when its output looks valid.
 self_test() {
   local dir failures=0
   dir="$(mktemp -d)"
@@ -184,11 +336,16 @@ self_test() {
   printf '\xca\xfe\xba\xbe\x00\x00\x00\x01\x01\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00!<arch>\n' > "$dir/fat.a"
   printf '\xca\xfe\xba\xbe\x00\x00\x00\x01\x01\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\xcf\xfa\xed\xfe\x07\x00\x00\x01' > "$dir/fat.dylib"
   printf 'not a library' > "$dir/a.txt"
-  # Each stub prints the variable it is named after, so a case sets the output it needs.
-  local tool
-  for tool in readelf nm otool readobj; do
+  printf '\xca\xfe\xba\xbe\x00\x00\x00\x3d' > "$dir/A.class"
+  mkdir -p "$dir/pkg/lib" "$dir/empty"
+  cp "$dir/a.so" "$dir/pkg/lib/renamed.bin"; printf 'header' > "$dir/pkg/lib/a.h"
+  printf 'text only' > "$dir/empty/README"
+  local tool upper
+  for tool in readelf nm otool readobj objdump; do
+    upper="$(echo "$tool" | tr '[:lower:]' '[:upper:]')"
     # shellcheck disable=SC2016 # the stub expands these variables when it runs, not now.
-    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$STUB_ARGS"\n[ -n "$STUB_FAIL" ] && exit 1\nprintf "%%s\\n" "$STUB_%s"\n[ -z "$STUB_STDERR" ] || { printf "%%s\\n" "$STUB_STDERR" >&2; exit 1; }\n' "$(echo "$tool" | tr '[:lower:]' '[:upper:]')" > "$dir/$tool"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$STUB_ARGS"\nout="$STUB_%s"\ncase "$*" in *--defined-only*) [ "%s" = NM ] && out="$STUB_NM_DEFINED" ;; esac\ncase "$*" in -D\\ *) [ "%s" = OTOOL ] && out="$STUB_OTOOL_ID" ;; esac\ncase "$*" in *--coff-exports*) out="$STUB_READOBJ_EXPORTS" ;; esac\nprintf "%%s\\n" "$out"\n[ -z "$STUB_STDERR" ] || { printf "%%s\\n" "$STUB_STDERR" >&2; exit 1; }\nsecond=""\ncase "%s|$*" in NM\\|*--defined-only*) second="$STUB_FAIL_NM_DEFINED" ;; OTOOL\\|-D\\ *) second="$STUB_FAIL_OTOOL_ID" ;; READOBJ\\|*--coff-exports*) second="$STUB_FAIL_READOBJ_EXPORTS" ;; *) second="$STUB_FAIL_%s" ;; esac\n[ -n "$second" ] && exit 1\nexit 0\n' \
+      "$upper" "$upper" "$upper" "$upper" "$upper" > "$dir/$tool"
     chmod +x "$dir/$tool"
   done
   expect() { # <label> <PASS|FAIL> <command>...
@@ -196,61 +353,151 @@ self_test() {
     "$@" >/dev/null 2>&1 || got=FAIL
     if [[ "$got" == "$want" ]]; then echo "   ok   — $label"; else echo "   FAIL — $label (wanted $want)"; failures=$((failures + 1)); fi
   }
-  local clean_elf=' 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
- 0x0000000000000001 (NEEDED)             Shared library: [libdl.so]'
-  local crypto_elf="$clean_elf"'
- 0x0000000000000001 (NEEDED)             Shared library: [libcrypto.so.3]'
+  local linux=x86_64-unknown-linux-gnu android=aarch64-linux-android windows=x86_64-pc-windows-msvc apple=aarch64-apple-darwin
+  local clean_elf=' 0x0000000000000001 (NEEDED)             Shared library: [libgcc_s.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [ld-linux-x86-64.so.2]'
+  local android_elf=' 0x0000000000000001 (NEEDED)             Shared library: [libdl.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [liblog.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so]'
   local clean_macho="$dir/a.dylib:
+	@rpath/libscp_ffi_uniffi.dylib (compatibility version 0.0.0, current version 0.0.0)
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)
 	/System/Library/Frameworks/Security.framework/Versions/A/Security (compatibility version 1.0.0, current version 61439.0.0)"
-  local crypto_macho="$clean_macho
-	/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib (compatibility version 3.0.0, current version 3.0.0)"
+  local macho_id="$dir/a.dylib:
+@rpath/libscp_ffi_uniffi.dylib"
   local clean_pe='  Name: KERNEL32.dll
-  Name: ntdll.dll'
+    Symbol: GetLastError (0)
+  Name: ntdll.dll
+  Name: python312.dll'
+  local exports_pe='  Name: napi_register_module_v1'
+  local clean_nm_undef='                 U memcpy'
+  local clean_nm_def='0000000000001000 T uniffi_scp_ffi_uniffi_fn_init'
   export READELF="$dir/readelf" NM="$dir/nm" OTOOL="$dir/otool" READOBJ="$dir/readobj" OBJDUMP="$dir/absent-objdump"
-  export STUB_ARGS="$dir/args" STUB_FAIL="" STUB_STDERR="" STUB_READELF="" STUB_NM="" STUB_OTOOL="" STUB_READOBJ=""
+  export STUB_ARGS="$dir/args" STUB_STDERR="" STUB_READELF="$clean_elf" STUB_NM="$clean_nm_undef" STUB_NM_DEFINED="$clean_nm_def"
+  export STUB_OTOOL="$clean_macho" STUB_OTOOL_ID="$macho_id" STUB_READOBJ="$clean_pe" STUB_READOBJ_EXPORTS="$exports_pe" STUB_OBJDUMP=""
+  export STUB_FAIL_READELF="" STUB_FAIL_NM="" STUB_FAIL_OTOOL="" STUB_FAIL_READOBJ="" STUB_FAIL_OBJDUMP=""
+  export STUB_FAIL_NM_DEFINED="" STUB_FAIL_OTOOL_ID="" STUB_FAIL_READOBJ_EXPORTS=""
 
-  STUB_READELF="$clean_elf" STUB_NM='                 U memcpy' expect "an ELF object needing only libc PASSES" PASS run "$dir/a.so"
-  STUB_READELF="$crypto_elf" STUB_NM='' expect "an ELF object needing libcrypto.so.3 FAILS" FAIL run "$dir/a.so"
-  STUB_READELF="${clean_elf/libdl.so/libssl.so.3}" STUB_NM='' expect "an ELF object needing libssl.so.3 FAILS" FAIL run "$dir/a.so"
-  STUB_READELF="$clean_elf" STUB_NM='                 U EVP_EncryptInit_ex' expect "an ELF object leaving EVP_EncryptInit_ex undefined FAILS" FAIL run "$dir/a.so"
-  STUB_READELF="$clean_macho" STUB_NM='_CCCrypt' expect "a Mach-O image on CommonCrypto PASSES" PASS run "$dir/a.dylib"
-  STUB_READELF="" STUB_OTOOL="$crypto_macho" STUB_NM='' expect "a Mach-O image loading libcrypto.3.dylib FAILS" FAIL run "$dir/a.dylib"
-  STUB_OTOOL="$clean_macho" STUB_NM='_OPENSSL_init_crypto' expect "a Mach-O image leaving _OPENSSL_init_crypto undefined FAILS" FAIL run "$dir/a.dylib"
-  STUB_READOBJ="$clean_pe" expect "a PE image importing only system DLLs PASSES" PASS run "$dir/a.dll"
-  STUB_READOBJ="$clean_pe"$'\n  Name: libcrypto-3-x64.dll' expect "a PE image importing libcrypto-3-x64.dll FAILS" FAIL run "$dir/a.dll"
-  STUB_READOBJ="$clean_pe" READOBJ="$dir/absent-readobj" expect "a PE image with no import lister on PATH FAILS" FAIL run "$dir/a.dll"
-  STUB_NM=$'EVP_EncryptInit_ex U\nEVP_EncryptInit_ex T 0 0' expect "an archive defining the OpenSSL symbol a member needs PASSES" PASS run "$dir/a.a"
-  STUB_NM=$'_EVP_EncryptInit_ex U\n_CCCrypt U' expect "an archive leaving _EVP_EncryptInit_ex unresolved FAILS" FAIL run "$dir/a.a"
-  STUB_NM='_ring_core_0_17_14__CRYPTO_memcmp U' expect "an archive leaving only a prefixed ring symbol undefined PASSES" PASS run "$dir/a.a"
-  STUB_NM='_CCCrypt U' STUB_STDERR="$dir/a.a[empty.o]: no symbols" expect "an archive whose nm exits 1 over a member with no symbols PASSES" PASS run "$dir/a.a"
-  STUB_NM='_CCCrypt U' STUB_STDERR="$dir/a.a: truncated or malformed archive" expect "an archive whose nm exits 1 with another diagnostic FAILS" FAIL run "$dir/a.a"
+  # Clean libraries per format and platform.
+  expect "a Linux ELF library needing only listed libraries PASSES" PASS run --target "$linux" "$dir/a.so"
+  STUB_READELF="$android_elf" expect "an Android ELF library needing only listed libraries PASSES" PASS run --target "$android" "$dir/a.so"
+  expect "a Mach-O image needing listed libraries and naming its own install name PASSES" PASS run --target "$apple" "$dir/a.dylib"
+  expect "a PE image importing listed DLLs, some upper-case, PASSES" PASS run --target "$windows" "$dir/a.dll"
+  STUB_NM=$'_CCCrypt U\n_uniffi_x T 0 0' expect "an Apple archive on CommonCrypto PASSES" PASS run --target "$apple" "$dir/a.a"
+
+  # A dependency outside the list, OpenSSL by name or renamed, per format.
+  STUB_READELF="$clean_elf"$'\n 0x1 (NEEDED) Shared library: [libcrypto.so.3]' expect "an ELF library needing libcrypto.so.3 FAILS" FAIL run --target "$linux" "$dir/a.so"
+  STUB_READELF="$clean_elf"$'\n 0x1 (NEEDED) Shared library: [libscpcrypto.so.3]' expect "an ELF library needing a renamed libcrypto FAILS" FAIL run --target "$linux" "$dir/a.so"
+  STUB_READELF="$clean_elf" expect "a Linux library on the Android list FAILS" FAIL run --target "$android" "$dir/a.so"
+  STUB_OTOOL="$clean_macho"$'\n\t/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib (compatibility version 3.0.0, current version 3.0.0)' expect "a Mach-O image loading libcrypto.3.dylib FAILS" FAIL run --target "$apple" "$dir/a.dylib"
+  STUB_OTOOL="$clean_macho"$'\n\t/usr/local/lib/libmycrypto.dylib (compatibility version 1.0.0, current version 1.0.0)' expect "a Mach-O image loading a renamed libcrypto FAILS" FAIL run --target "$apple" "$dir/a.dylib"
+  STUB_OTOOL_ID="$dir/a.dylib:" expect "a Mach-O image whose first entry is not its own install name FAILS" FAIL run --target "$apple" "$dir/a.dylib"
+  STUB_READOBJ="$clean_pe"$'\n  Name: LIBCRYPTO-3-X64.DLL' expect "a PE image importing LIBCRYPTO-3-X64.DLL FAILS" FAIL run --target "$windows" "$dir/a.dll"
+  STUB_READOBJ="$clean_pe"$'\n  Name: scpcrypto.dll' expect "a PE image importing a renamed libcrypto FAILS" FAIL run --target "$windows" "$dir/a.dll"
+
+  # An imported OpenSSL symbol, per format.
+  STUB_NM='                 U EVP_EncryptInit_ex' expect "an ELF library leaving EVP_EncryptInit_ex undefined FAILS" FAIL run --target "$linux" "$dir/a.so"
+  STUB_NM='                 U SSL_new' expect "an ELF library leaving SSL_new undefined FAILS" FAIL run --target "$linux" "$dir/a.so"
+  STUB_NM='_OPENSSL_init_crypto' expect "a Mach-O image leaving _OPENSSL_init_crypto undefined FAILS" FAIL run --target "$apple" "$dir/a.dylib"
+  STUB_READOBJ="$clean_pe"$'\n    Symbol: EVP_DigestInit (12)' expect "a PE image importing EVP_DigestInit from a listed DLL FAILS" FAIL run --target "$windows" "$dir/a.dll"
+  STUB_NM=$'_EVP_EncryptInit_ex U\n_CCCrypt U' expect "an archive leaving _EVP_EncryptInit_ex unresolved FAILS" FAIL run --target "$apple" "$dir/a.a"
+  STUB_NM='_ring_core_0_17_14__CRYPTO_memcmp U' expect "an archive leaving only a prefixed ring symbol undefined PASSES" PASS run --target "$apple" "$dir/a.a"
+
+  # A global OpenSSL definition, per format.
+  STUB_NM_DEFINED="$clean_nm_def"$'\n0000000000002000 T EVP_EncryptInit_ex' expect "an ELF library exporting EVP_EncryptInit_ex FAILS" FAIL run --target "$linux" "$dir/a.so"
+  STUB_NM_DEFINED="$clean_nm_def"$'\n0000000000002000 T _X509_free' expect "a Mach-O image exporting _X509_free FAILS" FAIL run --target "$apple" "$dir/a.dylib"
+  STUB_READOBJ_EXPORTS="$exports_pe"$'\n  Name: OPENSSL_init_ssl' expect "a PE image exporting OPENSSL_init_ssl FAILS" FAIL run --target "$windows" "$dir/a.dll"
+  STUB_NM=$'_uniffi_x T 0 0\nEVP_EncryptInit_ex T 0 0' expect "an archive defining EVP_EncryptInit_ex globally FAILS" FAIL run --target "$apple" "$dir/a.a"
+
+  # A format the platform does not ship.
+  expect "a static archive for a Linux target FAILS" FAIL run --target "$linux" "$dir/a.a"
+  expect "an ELF library for a Windows target FAILS" FAIL run --target "$windows" "$dir/a.so"
+  expect "a PE image for an Apple target FAILS" FAIL run --target "$apple" "$dir/a.dll"
+  expect "an unknown target FAILS" FAIL run --target wasm32-unknown-unknown "$dir/a.so"
+
+  # An empty or unparsable listing.
+  STUB_READELF='Dynamic section at offset 0x0 contains 0 entries' expect "an ELF library whose DT_NEEDED listing is empty FAILS" FAIL run --target "$linux" "$dir/a.so"
+  STUB_OTOOL="$dir/a.dylib:" STUB_OTOOL_ID="$dir/a.dylib:" expect "a Mach-O image whose load-command listing is empty FAILS" FAIL run --target "$apple" "$dir/a.dylib"
+  STUB_READOBJ='File: a.dll' expect "a PE image whose import listing is empty FAILS" FAIL run --target "$windows" "$dir/a.dll"
+  STUB_READOBJ_EXPORTS='File: a.dll' expect "a PE image whose export listing is empty FAILS" FAIL run --target "$windows" "$dir/a.dll"
+  STUB_NM='' expect "an archive whose symbol listing is empty FAILS" FAIL run --target "$apple" "$dir/a.a"
+
+  # A tool that exits non-zero after printing a valid listing, one case per (format, tool).
+  STUB_FAIL_READELF=1 expect "ELF: readelf exiting non-zero FAILS" FAIL run --target "$linux" "$dir/a.so"
+  STUB_FAIL_NM=1 expect "ELF: nm exiting non-zero FAILS" FAIL run --target "$linux" "$dir/a.so"
+  STUB_FAIL_OTOOL=1 expect "Mach-O: otool exiting non-zero FAILS" FAIL run --target "$apple" "$dir/a.dylib"
+  STUB_FAIL_NM=1 expect "Mach-O: nm exiting non-zero FAILS" FAIL run --target "$apple" "$dir/a.dylib"
+  STUB_FAIL_READOBJ=1 expect "PE: llvm-readobj exiting non-zero FAILS" FAIL run --target "$windows" "$dir/a.dll"
+  STUB_FAIL_NM_DEFINED=1 expect "ELF: nm --defined-only alone exiting non-zero FAILS" FAIL run --target "$linux" "$dir/a.so"
+  STUB_FAIL_NM_DEFINED=1 expect "Mach-O: nm --defined-only alone exiting non-zero FAILS" FAIL run --target "$apple" "$dir/a.dylib"
+  STUB_FAIL_OTOOL_ID=1 expect "Mach-O: otool -D alone exiting non-zero FAILS" FAIL run --target "$apple" "$dir/a.dylib"
+  STUB_FAIL_READOBJ_EXPORTS=1 expect "PE: llvm-readobj --coff-exports alone exiting non-zero FAILS" FAIL run --target "$windows" "$dir/a.dll"
+  STUB_NM='_CCCrypt U' STUB_FAIL_NM=1 expect "archive: nm exiting non-zero with nothing on stderr FAILS" FAIL run --target "$apple" "$dir/a.a"
+  STUB_NM='_CCCrypt U' STUB_STDERR="$dir/a.a[empty.o]: no symbols" expect "archive: nm exiting 1 over a member with no symbols PASSES" PASS run --target "$apple" "$dir/a.a"
+  STUB_NM='_CCCrypt U' STUB_STDERR="$dir/a.a: truncated or malformed archive" expect "archive: nm exiting 1 with another diagnostic FAILS" FAIL run --target "$apple" "$dir/a.a"
+  READELF="$dir/absent-readelf" expect "ELF: readelf absent FAILS" FAIL run --target "$linux" "$dir/a.so"
+
+  # The objdump fallback, used when llvm-readobj is absent.
+  local objdump_clean='	DLL Name: KERNEL32.dll
+	vma:  Hint/Ord Member-Name Bound-To
+	1a2b3c  1234  GetLastError
+
+	DLL Name: ntdll.dll
+
+[Ordinal/Name Pointer] Table
+	[   0] napi_register_module_v1'
+  READOBJ="$dir/absent-readobj" OBJDUMP="$dir/objdump" STUB_OBJDUMP="$objdump_clean" expect "objdump fallback: a PE image importing listed DLLs PASSES" PASS run --target "$windows" "$dir/a.dll"
+  READOBJ="$dir/absent-readobj" OBJDUMP="$dir/objdump" STUB_OBJDUMP="$objdump_clean"$'\n\tDLL Name: libcrypto-3-x64.dll' expect "objdump fallback: a PE image importing libcrypto-3-x64.dll FAILS" FAIL run --target "$windows" "$dir/a.dll"
+  READOBJ="$dir/absent-readobj" OBJDUMP="$dir/objdump" STUB_OBJDUMP="${objdump_clean/GetLastError/EVP_DigestInit}" expect "objdump fallback: a PE image importing EVP_DigestInit FAILS" FAIL run --target "$windows" "$dir/a.dll"
+  READOBJ="$dir/absent-readobj" OBJDUMP="$dir/objdump" STUB_OBJDUMP="${objdump_clean/napi_register_module_v1/OPENSSL_init_ssl}" expect "objdump fallback: a PE image exporting OPENSSL_init_ssl FAILS" FAIL run --target "$windows" "$dir/a.dll"
+  READOBJ="$dir/absent-readobj" OBJDUMP="$dir/objdump" STUB_OBJDUMP="$objdump_clean" STUB_FAIL_OBJDUMP=1 expect "PE: objdump exiting non-zero FAILS" FAIL run --target "$windows" "$dir/a.dll"
+  READOBJ="$dir/absent-readobj" expect "PE: no import lister on PATH FAILS" FAIL run --target "$windows" "$dir/a.dll"
+
+  # The arguments each lister receives.
+  : > "$dir/args"; run --target "$linux" "$dir/a.so" >/dev/null 2>&1 || true
+  expect "ELF undefined symbols are read from the dynamic table (nm -D --undefined-only)" PASS grep -qx -- "-D --undefined-only $dir/a.so" "$dir/args"
+  expect "ELF exported symbols are read from the dynamic table (nm -D --defined-only)" PASS grep -qx -- "-D --defined-only $dir/a.so" "$dir/args"
+  : > "$dir/args"; run --target "$apple" "$dir/fat.dylib" >/dev/null 2>&1 || true
+  expect "a Mach-O image's undefined symbols are listed with --arch=all" PASS grep -qx -- "-u --arch=all $dir/fat.dylib" "$dir/args"
+  expect "a Mach-O image's global definitions are listed with --arch=all" PASS grep -qx -- "-g --defined-only --arch=all $dir/fat.dylib" "$dir/args"
   local fat_ok="$dir/fat.a(a.o) (for architecture x86_64):
 _EVP_x U 0 0
 
 $dir/fat.a(b.o) (for architecture x86_64):
-_EVP_x T 0 0
+_CCCrypt U 0 0
 
 $dir/fat.a(a.o) (for architecture arm64):
-_EVP_x U 0 0
+_CCCrypt U 0 0
+_uniffi_x T 0 0"
+  : > "$dir/args"; STUB_NM="$fat_ok" run --target "$apple" "$dir/fat.a" >/dev/null 2>&1 || true
+  expect "a universal archive is listed with --arch=all" PASS grep -qx -- "-g -P --arch=all $dir/fat.a" "$dir/args"
+  : > "$dir/args"; STUB_NM='_CCCrypt U' run --target "$apple" "$dir/a.a" >/dev/null 2>&1 || true
+  expect "a thin archive is listed without --arch" PASS grep -qx -- "-g -P $dir/a.a" "$dir/args"
+  STUB_NM="${fat_ok/_EVP_x U/_CCCrypt U}" expect "a universal archive whose slices need no OpenSSL PASSES" PASS run --target "$apple" "$dir/fat.a"
+  STUB_NM="$fat_ok" expect "a universal archive whose x86_64 slice leaves _EVP_x undefined FAILS" FAIL run --target "$apple" "$dir/fat.a"
+  STUB_NM="${fat_ok/_EVP_x U/_CCCrypt U}"$'\n_OSSL_x T 0 0' expect "a universal archive whose arm64 slice defines _OSSL_x FAILS" FAIL run --target "$apple" "$dir/fat.a"
 
-$dir/fat.a(b.o) (for architecture arm64):
-_EVP_x T 0 0"
-  STUB_NM="$fat_ok" expect "a universal archive whose every slice defines what it needs PASSES" PASS run "$dir/fat.a"
-  STUB_NM="${fat_ok%$'\n\n'*}" expect "a universal archive whose arm64 slice leaves _EVP_x unresolved FAILS" FAIL run "$dir/fat.a"
-  : > "$dir/args"; STUB_NM="$fat_ok" run "$dir/fat.a" >/dev/null 2>&1 || true
-  expect "a universal archive is listed with --arch=all" PASS grep -q -- '--arch=all' "$dir/args"
-  : > "$dir/args"; STUB_NM='_CCCrypt U' run "$dir/a.a" >/dev/null 2>&1 || true
-  expect "a thin archive is listed without --arch" FAIL grep -q -- '--arch' "$dir/args"
-  STUB_OTOOL="$clean_macho" STUB_NM='_CCCrypt' expect "a universal dylib is read as a Mach-O image and PASSES" PASS run "$dir/fat.dylib"
-  STUB_OTOOL="$clean_macho" STUB_NM='_OPENSSL_init_crypto' expect "a universal dylib leaving _OPENSSL_init_crypto undefined FAILS" FAIL run "$dir/fat.dylib"
-  : > "$dir/args"; STUB_OTOOL="$clean_macho" STUB_NM='_CCCrypt' run "$dir/fat.dylib" >/dev/null 2>&1 || true
-  expect "a Mach-O image's undefined symbols are listed with --arch=all" PASS grep -qx -- '-u --arch=all .*' "$dir/args"
-  STUB_READELF="$clean_elf" STUB_NM='' STUB_FAIL=1 expect "a listing tool that exits non-zero FAILS" FAIL run "$dir/a.so"
-  expect "a file of no known format FAILS" FAIL run "$dir/a.txt"
-  expect "a missing file FAILS" FAIL run "$dir/absent.so"
-  expect "an empty argument list FAILS" FAIL run
-  STUB_READELF="$clean_elf" STUB_NM='' expect "one bad library among good ones FAILS" FAIL run "$dir/a.so" "$dir/a.txt"
+  # Packages, directories and the argument list.
+  expect "a directory is read by content, so a library under any name is checked" PASS run --target "$linux" "$dir/pkg"
+  STUB_READELF="$clean_elf"$'\n 0x1 (NEEDED) Shared library: [libcrypto.so.3]' expect "a directory holding a bad library under another name FAILS" FAIL run --target "$linux" "$dir/pkg"
+  expect "a run whose only path is a directory holding no machine code FAILS" FAIL run --target "$linux" "$dir/empty"
+  STUB_READELF="$android_elf" expect "a Java class file beside a library is not read as a universal Mach-O image, and PASSES" PASS run --target "$android" "$dir/A.class" "$dir/a.so"
+  expect "a text file beside a library PASSES" PASS run --target "$linux" "$dir/a.txt" "$dir/a.so"
+  expect "text files alone FAIL, because nothing was checked" FAIL run --target "$linux" "$dir/a.txt"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w"); z.write(sys.argv[2], "pkg/_core.so"); z.write(sys.argv[3], "pkg/x.py"); z.close()' "$dir/a.whl" "$dir/a.so" "$dir/a.txt"
+    expect "a wheel whose extension is clean PASSES" PASS run --target "$linux" "$dir/a.whl"
+    STUB_NM_DEFINED="$clean_nm_def"$'\n0000000000002000 T EVP_EncryptInit_ex' expect "a wheel whose extension exports EVP_EncryptInit_ex FAILS" FAIL run --target "$linux" "$dir/a.whl"
+    python3 -I -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w"); z.write(sys.argv[2], "classes.txt"); z.close()' "$dir/b.aar" "$dir/a.txt"
+    expect "a package holding no machine code FAILS" FAIL run --target "$android" "$dir/b.aar"
+  else
+    echo "   FAIL — python3 is not on PATH to build the ZIP cases"; failures=$((failures + 1))
+  fi
+  expect "a missing file FAILS" FAIL run --target "$linux" "$dir/absent.so"
+  expect "an empty argument list FAILS" FAIL run --target "$linux"
+  expect "a missing --target FAILS" FAIL run "$dir/a.so"
+  expect "one bad library among good ones FAILS" FAIL run --target "$linux" "$dir/a.so" "$dir/a.a"
 
   [[ "$failures" -eq 0 ]] && echo "   SELF-TEST: all passed." && return 0
   echo "   SELF-TEST: $failures failed."; return 1
