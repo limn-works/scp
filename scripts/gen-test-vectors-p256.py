@@ -5358,6 +5358,105 @@ def emit_join_key_and_carrier() -> None:
     emit_hex("vector_120.sealed_first_blob_sha256", sha256(sealed_first))
 
 
+def submit_ad(kind: int, cls: int, head_position: int, head_entry_digest: bytes,
+              sender_seq: int, side: bytes) -> bytes:
+    """`ad` (`05-contexts.md` §5.16.5 "Submission"), 99 bytes."""
+    ad = (
+        b"SCP-SUBMIT-AD-V1:" + u8(kind) + u8(cls) + u64(head_position)
+        + head_entry_digest + u64(sender_seq) + sha256(side)
+    )
+    assert len(ad) == 99
+    return ad
+
+
+def submission_bytes(kind: int, cls: int, genesis_hash: bytes, sender: bytes,
+                     leaf_index: int, sender_seq: int, side: bytes, mls: bytes) -> bytes:
+    """`submission` (`05-contexts.md` §5.16.5 "Submission")."""
+    return (
+        u8(1) + u8(kind) + u8(cls) + genesis_hash + sender + u32(leaf_index)
+        + u64(sender_seq) + u32(len(side)) + side + u32(len(mls)) + mls
+    )
+
+
+def emit_submissions() -> None:
+    """Vector 115, submissions in Vector 101's context, and Vector 116, a
+    subscriber envelope (`05-contexts.md` §5.16.5 "Submission")."""
+    section("§25.38 Vectors 115-116 submissions and a subscriber envelope")
+    _, genesis_hash, _, _ = vector_101_genesis()
+    member = identifier_bytes(CTX_MEMBER)
+    head_position, head_entry_digest = 2, fixture_digest("submission head entry")
+    group_id = sha256(
+        b"SCP-MLS-GROUP-ID-V1:",
+        genesis_hash,
+        bytes.fromhex(genesis_params()["context_metadata_key"]),
+    )
+    emit_hex("vector_115.genesis_hash", genesis_hash)
+    emit_hex("vector_115.group_id", group_id)
+
+    # --- Vector 115: a kind-0x02 application message by the member operator's leaf 1.
+    side = b""
+    ad = submit_ad(0x02, 0, head_position, head_entry_digest, 0, side)
+    emit_hex("vector_115.head_entry_digest", head_entry_digest)
+    emit_hex("vector_115.message.ad", ad)
+    mls = (
+        (1).to_bytes(2, "big")
+        + (2).to_bytes(2, "big")
+        + mls_opaque(group_id)
+        + u64(1)
+        + b"\x01"
+        + mls_opaque(ad)
+        + mls_opaque(fixture_digest("submission encrypted sender data"))
+        + mls_opaque(sha256(b"SCP test vector submission ciphertext") * 2)
+    )
+    emit("vector_115.message.mls_len", len(mls))
+    emit_hex("vector_115.message.mls", mls)
+    message = submission_bytes(0x02, 0, genesis_hash, member, 1, 0, side, mls)
+    emit("vector_115.message.submission_len", len(message))
+    emit_hex("vector_115.message.submission", message)
+    emit_hex("vector_115.message.submission_hash", sha256(message))
+
+    # --- Vector 115: the admin operator's leaf 0 resubmits that message (kind 0x05).
+    admin = identifier_bytes(CTX_ADMIN)
+    resubmission = submission_bytes(0x05, 0, genesis_hash, admin, 0, 0, message, b"")
+    emit("vector_115.resubmission.submission_len", len(resubmission))
+    emit_hex("vector_115.resubmission.submission", resubmission)
+    emit_hex("vector_115.resubmission.refusal_hash", sha256(resubmission))
+    emit_hex("vector_115.resubmission.receipt_hash", sha256(message))
+
+    # --- Vector 115: a kind-0x01 Commit's side and ad, class 3, sender_seq 1.
+    welcome = b"SCP test vector welcome"
+    commit_side = u32(len(welcome)) + welcome + u32(0) + u32(0)
+    emit_hex("vector_115.commit.side", commit_side)
+    emit_hex("vector_115.commit.side_hash", sha256(commit_side))
+    emit_hex(
+        "vector_115.commit.ad",
+        submit_ad(0x01, 3, head_position, head_entry_digest, 1, commit_side),
+    )
+
+    # --- Vector 116: a subscriber envelope signed by the tertiary key.
+    subscriber = sha256(b"SCP test vector identifier subscriber")
+    key_state_head = fixture_digest("subscriber key state head")
+    payload = b"SCP test vector subscriber payload"
+    sub_side = b""
+    sub_ad = submit_ad(0x02, 0, head_position, head_entry_digest, 0, sub_side)
+    digest = sha256(
+        b"SCP-SUBSCRIBER-SUBMIT-V1:", genesis_hash, subscriber, key_state_head,
+        sub_ad, sha256(payload),
+    )
+    signature = ecdsa_sign(REF_KEY_3.d, digest)
+    assert ecdsa_verify(REF_KEY_3.point, digest, signature)
+    envelope = sub_ad + key_state_head + signature + u32(len(payload)) + payload
+    emit_hex("vector_116.subscriber", subscriber)
+    emit_hex("vector_116.key_state_head", key_state_head)
+    emit_hex("vector_116.ad", sub_ad)
+    emit_hex("vector_116.subscriber_digest", digest)
+    emit_hex("vector_116.signature", signature)
+    emit("vector_116.envelope_len", len(envelope))
+    emit_hex("vector_116.envelope", envelope)
+    submission = submission_bytes(0x02, 0, genesis_hash, subscriber, 0, 0, sub_side, envelope)
+    emit_hex("vector_116.submission_hash", sha256(submission))
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -5398,6 +5497,7 @@ def main() -> int:
     emit_founding_region_and_close()
     emit_context_leaf_leaf()
     emit_join_key_and_carrier()
+    emit_submissions()
     print("\n".join(_LINES))
     return 0
 

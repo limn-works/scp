@@ -12,7 +12,7 @@ python3.12 scripts/gen-test-vectors-p256.py
 
 The script uses nothing outside the Python standard library, and it self-gates before it prints a byte: it checks itself against `SHA-256("")`, the RFC 6979 Appendix A.2.5 P-256 nonce and signature, RFC 5869 Appendix A.1 for HKDF-SHA256, FIPS 197 Appendix C.1 and the zero-key GCM test case for AES-128-GCM, RFC 8291 Appendix A for WebPush message encryption, and the Vector 35 `DataProvenance` hash, which the Rust KAT that §25.8 names computes independently through `rmp_serde`, and it computes every public key twice by two scalar multiplications sharing no arithmetic, and a third time through the `cryptography` package where that package imports. A mismatch raises before anything prints.
 
-**Identifier strings in the fixtures.** Where a signed or hashed structure takes a fixture party's identifier as UTF-8 bytes, the vectors print it in the `scp:` text form that Vector 57 of §25.29 pins: `"scp:"` followed by the lowercase, unpadded RFC 4648 base32 of the 32-byte identifier, 56 characters in all, so each such field carries the length prefix `BE32(56)` or the MessagePack header `0xd9 0x38`. Each fixture party's 32-byte identifier is `SHA-256("SCP test vector identifier <role>")` over the ASCII label, with one role per party, following the precedent of §25.9. The 25 roles, each `<role>` exactly as the label spells it, are `a`, `agent`, `alice`, `announcing member`, `app`, `b`, `bob`, `carol`, `dave`, `definer`, `event-log actor`, `hpke member`, `hpke sender`, `issuer`, `leaf attester`, `m`, `new member`, `other member`, `proposer`, `pseudonymized member`, `sender`, `subject`, `sync member`, `verifier`, `voter`. A fixture identifier is bound to no key: the vectors that carry one pin a preimage, not a binding between an identifier and the key that signs it. The rule covers the fixture parties only: Vector 52's signed export preimage carries the literal snapshot string `"creator_did":"<scp-identifier:creator>"`, which is not an identifier in the `scp:` form, and Vectors 41 through 57 are unchanged by it.
+**Identifier strings in the fixtures.** Where a signed or hashed structure takes a fixture party's identifier as UTF-8 bytes, the vectors print it in the `scp:` text form that Vector 57 of §25.29 pins: `"scp:"` followed by the lowercase, unpadded RFC 4648 base32 of the 32-byte identifier, 56 characters in all, so each such field carries the length prefix `BE32(56)` or the MessagePack header `0xd9 0x38`. Each fixture party's 32-byte identifier is `SHA-256("SCP test vector identifier <role>")` over the ASCII label, with one role per party, following the precedent of §25.9. Each `<role>` is the label the vector gives that party, spelled exactly as the vector spells it. A fixture identifier is bound to no key: the vectors that carry one pin a preimage, not a binding between an identifier and the key that signs it. The rule covers the fixture parties only: Vector 52's signed export preimage carries the literal snapshot string `"creator_did":"<scp-identifier:creator>"`, which is not an identifier in the `scp:` form, and Vectors 41 through 57 are unchanged by it.
 
 **What a signature covers.** Every SCP signature here is an ECDSA signature over a 32-byte canonical hash, so the ECDSA message digest **is** that canonical hash and no second SHA-256 reaches it. The vectors run RFC 6979 with `h1` set to that same digest, because §9.5 fixes RFC 6979 with SHA-256 for a software signer other than a platform signer and states no value for `h1` under a prehashed digest. An implementation that hashes the digest a second time reproduces none of the signature bytes below.
 
@@ -3638,4 +3638,86 @@ first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 2919 bytes, SHA-256
   0x1e2759397ed64e003b56d13ad71b168f74ed4243fe42321ac87ccd28f90c627b
 sealed first blob: 2967 bytes, SHA-256
   0xd453107ac0e98e7b6003d3bb2b2b35d38f6f06c45c58cc3030b0f7758974bff4
+```
+
+## 25.38 Submissions, Record Signatures, Answers and Address Records (`05-contexts.md` §5.16.5, §5.16.7)
+
+Every identifier is a fixture identifier (§25.1), named by its label, and every other 32-byte input named "fixture" is SHA-256 of `"SCP test vector "` followed by the label in quotes, as in §25.37.
+
+### Vector 115: submissions in Vector 101's context
+
+Submissions to Vector 101's context, whose `genesis_hash` the generator takes from Vector 101's genesis body. Each names `head_position` 2 and, as `head_entry_digest`, the fixture "submission head entry".
+
+The application message is kind 0x02, class 0, from the member operator's leaf 1 at `sender_seq` 0, with an empty `side`, so `side_hash` is SHA-256 of no bytes. Its `mls` is an RFC 9420 `PrivateMessage` (version 1, wire format 2) in Vector 112's group, epoch 1, `content_type` application (1), whose `authenticated_data` is `ad` alone (99 bytes, under the two-byte size 0x4063). Its two encrypted fields are fixed bytes, as in Vector 112: `encrypted_sender_data` is the fixture "submission encrypted sender data" and the content ciphertext is SHA-256(`SCP test vector submission ciphertext`) twice. `submission_hash` is SHA-256 of the submission bytes.
+
+The resubmission is kind 0x05 (`05-contexts.md` §5.16.5): the admin operator's leaf 0 resubmits the application message, with `class` and `sender_seq` 0, an empty `mls`, and the application message's submission bytes whole as its `side`. A refusal of it names its own `submission_hash`; a receipt names the inner one, the application message's `submission_hash`.
+
+The Commit is kind 0x01, class 3, `sender_seq` 1. Its `side` carries the 23-byte ASCII `welcome` `SCP test vector welcome`, an empty `reseat_request` and an empty `rejoin_proofs`.
+
+```
+genesis_hash:
+  0x1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7
+head_entry_digest:
+  0x63f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f535
+application message ad (99 bytes):
+  5343502d5355424d49542d41442d56313a0200000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000
+  000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+application message mls (246 bytes):
+  0001000220790c1b078b3404ac66ee4ae3f496b15af8fa2742f42fe4672e52f2c2fe422c7900000000000000010140635343502d5355424d49542d41442d5631
+  3a0200000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000000000e3b0c44298fc1c149afbf4c899
+  6fb92427ae41e4649b934ca495991b7852b855208fc5dbcb5c0697551aea259361686cf8d73de06a699e848d3aa1cd662b77a1ae404059a925b71b227d22142c
+  fad486b68adbed5c2e628c345ef33f34c8b211ce268359a925b71b227d22142cfad486b68adbed5c2e628c345ef33f34c8b211ce2683
+application message submission (333 bytes):
+  0102001d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff0731
+  43cd4000000001000000000000000000000000000000f60001000220790c1b078b3404ac66ee4ae3f496b15af8fa2742f42fe4672e52f2c2fe422c7900000000
+  000000010140635343502d5355424d49542d41442d56313a0200000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283
+  f5350000000000000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855208fc5dbcb5c0697551aea259361686cf8d73de06a69
+  9e848d3aa1cd662b77a1ae404059a925b71b227d22142cfad486b68adbed5c2e628c345ef33f34c8b211ce268359a925b71b227d22142cfad486b68adbed5c2e
+  628c345ef33f34c8b211ce2683
+application message submission_hash:
+  0x0900dc08cce7ea381cea7d415dcc3299432ac18c0074f77e64073f4b8e7a8010
+resubmission (420 bytes):
+  0105001d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f6
+  5d23910000000000000000000000000000014d0102001d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7142516f4db11b332ec8b
+  26c5c241726e66993f9e473589bcd0bfff073143cd4000000001000000000000000000000000000000f60001000220790c1b078b3404ac66ee4ae3f496b15af8
+  fa2742f42fe4672e52f2c2fe422c7900000000000000010140635343502d5355424d49542d41442d56313a0200000000000000000263f17911181dfb60f9dc80
+  475018164d8645729d67e26c3dac98251d4283f5350000000000000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855208fc5
+  dbcb5c0697551aea259361686cf8d73de06a699e848d3aa1cd662b77a1ae404059a925b71b227d22142cfad486b68adbed5c2e628c345ef33f34c8b211ce2683
+  59a925b71b227d22142cfad486b68adbed5c2e628c345ef33f34c8b211ce268300000000
+resubmission submission_hash, which a refusal names:
+  0xce24256f13adef81dad027db25c2c20b62badb5012c0390989cb93127b1d0528
+inner submission_hash, which a receipt names:
+  0x0900dc08cce7ea381cea7d415dcc3299432ac18c0074f77e64073f4b8e7a8010
+Commit side (35 bytes):
+  00000017534350207465737420766563746f722077656c636f6d650000000000000000
+Commit side_hash:
+  0xb742dba4902efa035ed9771ba34e5b74074e043f07ea43ce0d616f66dfb9f793
+Commit ad (99 bytes):
+  5343502d5355424d49542d41442d56313a0103000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000
+  000001b742dba4902efa035ed9771ba34e5b74074e043f07ea43ce0d616f66dfb9f793
+```
+
+### Vector 116: a subscriber envelope
+
+A subscriber submission (`05-contexts.md` §5.16.5) to Vector 101's context: kind 0x02, class 0, `leaf_index` 0, `sender_seq` 0, an empty `side`, and a subscriber envelope as its `mls`. The subscriber's identifier is SHA-256(`SCP test vector identifier subscriber`), its `key_state_head` the fixture "subscriber key state head", and its `#active` key §25.2's tertiary key, which signs `subscriber_digest` under RFC 6979 with low `s`. `ad` names `head_position` 2 and Vector 115's `head_entry_digest`. The payload is the 34-byte ASCII `SCP test vector subscriber payload`.
+
+```
+subscriber:
+  0xd89962024d727b23e778fec4c92de1bb62ec37ce42fe270f268620446cd7dc8f
+key_state_head:
+  0xdf196cccc5ddebee9c43ddabbfb7a385147e526cec39f8c256c61fc51a2ad838
+ad (99 bytes):
+  5343502d5355424d49542d41442d56313a0200000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000
+  000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+subscriber_digest:
+  0x35ff5dd2776405cbc036fe2843da452b11d21f24398fe3dda7cf1d72dca27613
+signature:
+  a67d368c9e2807ee7d2afd75b5cb1b93a01e9f98d34376386b9c93af98c58fba278085cbe72671a61cf9443826fbb9beb973567d16dd38b599980da93ddbb066
+envelope (233 bytes):
+  5343502d5355424d49542d41442d56313a0200000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000
+  000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855df196cccc5ddebee9c43ddabbfb7a385147e526cec39f8c256c61fc51a
+  2ad838a67d368c9e2807ee7d2afd75b5cb1b93a01e9f98d34376386b9c93af98c58fba278085cbe72671a61cf9443826fbb9beb973567d16dd38b599980da93d
+  dbb06600000022534350207465737420766563746f722073756273637269626572207061796c6f6164
+submission_hash:
+  0x1cad66931b2d7f59c9d396419aa677fa43e29be91ec9f3d4d5291b75e14e7495
 ```

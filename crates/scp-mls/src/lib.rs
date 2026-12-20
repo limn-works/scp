@@ -81,8 +81,8 @@ pub use credential::ScpCredential;
 pub use encrypt::{DecryptedContent, InboundChange};
 pub use error::{GovernanceLeafBlockError, MlsError, SignerDefect};
 pub use governance_leaf_block::{
-    BlockKey, GOVERNANCE_LEAF_BLOCK_LEN, GovernanceLeafBlockInput, MAX_GOVERNANCE_LEAF_BODY_LEN,
-    StagedGovernanceCommit, open_block, receive_commit, seal_block,
+    BlockKey, GovernanceLeafBlockInput, MAX_GOVERNANCE_LEAF_BODY_LEN, StagedGovernanceCommit,
+    open_block, receive_commit, seal_block,
 };
 pub use keypackage_attestation::{
     AttestationTrigger, AttestationVerifyError, KeyPackageAttestation,

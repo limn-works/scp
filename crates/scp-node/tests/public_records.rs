@@ -215,6 +215,41 @@ impl Identity {
         }
     }
 
+    /// A `KeyState` after `prior`, which installed `prior_active` as
+    /// `#active`, that installs `successor` and drops `prior_active`
+    /// `Superseded`: a rotation standing above `prior`.
+    fn rotate_after(
+        &self,
+        prior: &Event,
+        prior_active: &P256SecretKey,
+        successor: &P256SecretKey,
+    ) -> Event {
+        let mut snapshot = self.snapshot.clone();
+        snapshot.keys = vec![
+            entry(point(&self.root), EntryRole::RootMember),
+            entry(point(successor), EntryRole::Active),
+            KeyEntry {
+                condition: KeyCondition::Superseded,
+                ..entry(point(prior_active), EntryRole::Active)
+            },
+        ];
+        let sequence = prior.sequence + 1;
+        let preimage = EventPreimage::key_state(KeyStateFields {
+            identifier: self.id,
+            sequence,
+            predecessor_digest: prior.digest,
+            root_group: root_group(),
+            key_state: snapshot,
+            seals: Vec::new(),
+        });
+        let (unit, digest, _) = signed_event(&preimage, &self.root);
+        Event {
+            unit,
+            digest,
+            sequence,
+        }
+    }
+
     fn did_routing(&self) -> [u8; 32] {
         routing_id(RoutingKind::KeyEvents, &self.id)
     }
@@ -962,6 +997,44 @@ async fn nls_drops_a_record_after_a_later_compromised_event() {
         client.retain(routing, record).await,
         Reply::Err(code::DID_RECORD_REJECTED)
     );
+}
+
+/// The nls row over two retained governor forks, with the compromise below
+/// one fork's head (`09-security-model.md` §9.7.1, "The class reads that
+/// entry wherever on the chain it sits"). Fork A drops the inception's
+/// `#active` `Compromised` and then rotates again, so its head snapshot no
+/// longer names that key; fork B never compromises it, so the record
+/// verifies there. The node still finds fork A's entry and refuses the
+/// record with `4040`.
+#[tokio::test]
+async fn nls_refuses_a_record_whose_key_a_fork_compromised_below_its_head() {
+    let world = World::new();
+    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
+    let mut client = Client::connect(&node).await;
+    let governor = &world.governor;
+    let compromise = governor.replace_active(&key(0x1B), KeyCondition::Compromised);
+    let above = governor.rotate_after(&compromise, &key(0x1B), &key(0x1C));
+    let fork_b = governor.key_state(7200, &governor.root);
+    for events in [
+        vec![&governor.inception],
+        vec![&compromise, &above],
+        vec![&fork_b],
+    ] {
+        assert_eq!(
+            client
+                .retain(governor.did_routing(), governor.frame(&events))
+                .await,
+            Reply::Ok
+        );
+    }
+    let routing = node_list_routing_id(CONTEXT_ID);
+    assert_eq!(
+        client
+            .retain(routing, world.node_list(1, &governor.active))
+            .await,
+        Reply::Err(code::DID_RECORD_REJECTED)
+    );
+    assert!(client.query(routing).await.is_empty());
 }
 
 // ---------------------------------------------------------------------------

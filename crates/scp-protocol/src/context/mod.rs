@@ -23,8 +23,10 @@ pub mod params;
 pub mod policy;
 pub mod promotion;
 pub mod pseudonym;
+pub mod refusal_reason;
 pub mod roles;
 pub mod state_machine;
+pub mod submission;
 pub mod templates;
 // Running-context codecs (05-contexts.md §5.16.7).
 pub mod evidence;
@@ -72,6 +74,7 @@ pub use params::{
     PromotionPolicy, PseudonymRotationPolicy, PseudonymRotationPolicyError, PublicMetadata,
     RoleDefinition, RuntimeMetadata, TemplateId, decode_protocol_version, encode_protocol_version,
 };
+pub use refusal_reason::{RefusalReason, UnknownRefusalReason};
 pub use roles::{
     CapabilityCeiling, ContextRoleState, RoleAssignment, RoleError, UcanAttestation, UcanToken,
     assign_role, builtin_admin, builtin_author, builtin_broadcast_roles, builtin_member,
@@ -79,6 +82,16 @@ pub use roles::{
     validate_role_definition,
 };
 pub use state_machine::transition;
+pub use submission::{
+    AadForm, AdKind, CheckInput, CheckedContextCommit, CheckedKind, CheckedSubmission, CommitClass,
+    CommitSide, ContextCommitItem, ContextLeafCommitAad, FirstSeen, GOVERNANCE_LEAF_BLOCK_LEN,
+    HeaderField, HeldGenesis, ItemKind, MEMBER_COMMIT_AAD_LEN, MemberCommitAad, MessageAad,
+    MlsContentType, MlsFraming, MlsHeaderError, MlsMessageHeader, MlsSender, ReceiptSubject,
+    RejoinProof, ReseatRequest, SUBMISSION_VERSION, SUBMIT_AD_LEN, SUBMIT_AD_TAG,
+    SUBSCRIBER_SUBMIT_TAG, SenderRole, SideError, SideField, Submission, SubmissionError,
+    SubmissionField, SubmissionKind, SubmitAd, SubmitAdFields, SubscriberEnvelope,
+    SubscriberSignatureError,
+};
 pub use templates::{TemplateError, template_params, validate_against_template};
 
 /// Hashes an arbitrary label to a deterministic 32-byte array using SHA-256.

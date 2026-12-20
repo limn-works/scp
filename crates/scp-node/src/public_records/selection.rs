@@ -485,8 +485,8 @@ pub(super) fn decode_service_records(
 
 /// The governor's `#active` a node-list record verified under, on a
 /// governor chain the node retains, and whether a held chain carrying the
-/// record's `signing_key_state_head` marks that key `Compromised` at its head
-/// (§9.10.12, the `scp:nls:` row).
+/// record's `signing_key_state_head` lists that key `Compromised` at any of
+/// its events (§9.10.12, the `scp:nls:` row; `09-security-model.md` §9.7.1).
 pub(super) struct SigningKey {
     /// The 33-byte key.
     pub(super) key: [u8; 33],
@@ -534,11 +534,7 @@ pub(super) fn verify_node_list(
                 let compromised = governor
                     .iter()
                     .filter(|held| held.key_state_at(head).is_ok())
-                    .any(|held| {
-                        held.key_state().keys.iter().any(|entry| {
-                            entry.key == key && entry.condition == KeyCondition::Compromised
-                        })
-                    });
+                    .any(|held| held.compromised_from(&key).is_some());
                 return Ok(SigningKey { key, compromised });
             }
             Err(e) => {

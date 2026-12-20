@@ -1,0 +1,577 @@
+//! Tests of the subscriber envelope and the subscriber submission's header
+//! checks (`05-contexts.md` §5.16.5 "Submission").
+
+use proptest::prelude::*;
+use scp_crypto::p256::{P256Error, sign_prehash_rfc6979};
+use scp_did::{Identifier, KeyCondition};
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::crypto::anchored_key::AnchoredKeyError;
+use crate::test_kel::{TestResult, incept, key};
+use scp_kel::ResolvedState;
+
+const GENESIS: [u8; 32] = [0x6e; 32];
+
+type Result<T = ()> = std::result::Result<T, SubmissionError>;
+
+/// A change to one field of an `ad`, given kind 0x03 as an `ad` names it.
+type BreakAd = fn(&mut SubmitAd, AdKind);
+
+fn ad(side: &[u8], sender_seq: u64) -> Result<SubmitAd> {
+    Ok(SubmitAd::new(SubmitAdFields {
+        kind: AdKind::try_from(SubmissionKind::ApplicationMessage)?,
+        head_position: 3,
+        head_entry_digest: [0x44; 32],
+        sender_seq,
+        side,
+    }))
+}
+
+fn envelope(side: &[u8]) -> Result<SubscriberEnvelope> {
+    Ok(SubscriberEnvelope {
+        ad: ad(side, 5)?,
+        key_state_head: [0x77; 32],
+        signature: [0x88; 64],
+        payload: b"payload".to_vec(),
+    })
+}
+
+/// `ad ‖ key_state_head ‖ signature ‖ BE32(len(payload)) ‖ payload`,
+/// written out from §5.16.5.
+fn envelope_wire(envelope: &SubscriberEnvelope) -> Vec<u8> {
+    let mut out = envelope.ad.encode().to_vec();
+    out.extend_from_slice(&envelope.key_state_head);
+    out.extend_from_slice(&envelope.signature);
+    out.extend(super::tests::prefixed(&envelope.payload));
+    out
+}
+
+fn subscriber_submission(side: &[u8]) -> Result<Submission> {
+    Ok(Submission {
+        kind: SubmissionKind::ApplicationMessage,
+        genesis_hash: GENESIS,
+        sender: Identifier::from_bytes([0x5b; 32]),
+        leaf_index: 0,
+        sender_seq: 5,
+        side: side.to_vec(),
+        mls: envelope_wire(&envelope(side)?),
+    })
+}
+
+/// The P-256 group order n, big-endian.
+const ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+];
+
+/// `signature` with `s` replaced by `n − s`, the high-S twin that verifies
+/// under a lenient check.
+fn high_s(signature: &[u8; 64]) -> [u8; 64] {
+    let mut out = *signature;
+    let mut borrow = 0u16;
+    for (at, order) in ORDER.iter().enumerate().rev() {
+        let s = u16::from(signature[32 + at]);
+        let diff = (u16::from(*order) + 0x100) - s - borrow;
+        out[32 + at] = (diff & 0xff) as u8;
+        borrow = u16::from(diff < 0x100);
+    }
+    out
+}
+
+/// A subscriber whose `#active` key at its first head signed a subscriber
+/// submission over `side`, after which it rotated that key.
+struct Signed {
+    submission: Submission,
+    envelope: SubscriberEnvelope,
+    key_state: ResolvedState,
+    /// The head after the rotation.
+    new_head: [u8; 32],
+}
+
+/// The envelope over `side` signed for `genesis_hash` by `key(0x02)`, the
+/// `#active` key at `head` of `sender`.
+fn sign(
+    side: &[u8],
+    genesis_hash: &[u8; 32],
+    sender: &Identifier,
+    head: [u8; 32],
+) -> TestResult<SubscriberEnvelope> {
+    let mut envelope = envelope(side)?;
+    envelope.key_state_head = head;
+    envelope.signature = sign_prehash_rfc6979(&key(0x02), &envelope.digest(genesis_hash, sender))?;
+    Ok(envelope)
+}
+
+fn signed(side: &[u8]) -> TestResult<Signed> {
+    let identity = incept(0x01, 0x02, 0x03)?;
+    let sender = identity.identifier;
+    let envelope = sign(side, &GENESIS, &sender, identity.head)?;
+    signed_by(side, sender, envelope, &identity.rotate(0x04)?)
+}
+
+/// [`signed`] with the signing key dropped `Compromised` by the rotation,
+/// and one more rotation after it, so the dropping event sits below the
+/// head.
+fn signed_compromised(side: &[u8]) -> TestResult<Signed> {
+    let identity = incept(0x01, 0x02, 0x03)?;
+    let sender = identity.identifier;
+    let envelope = sign(side, &GENESIS, &sender, identity.head)?;
+    let identity = identity
+        .rotate_dropping(0x04, KeyCondition::Compromised)?
+        .rotate(0x05)?;
+    signed_by(side, sender, envelope, &identity)
+}
+
+/// The [`Signed`] of `envelope` over `side` from `sender`, whose log is
+/// now `identity`'s.
+fn signed_by(
+    side: &[u8],
+    sender: Identifier,
+    envelope: SubscriberEnvelope,
+    identity: &crate::test_kel::Identity,
+) -> TestResult<Signed> {
+    Ok(Signed {
+        submission: Submission {
+            sender,
+            mls: envelope_wire(&envelope),
+            ..subscriber_submission(side)?
+        },
+        envelope,
+        key_state: identity.resolved()?,
+        new_head: identity.head,
+    })
+}
+
+/// `submission` checked as a subscriber's under `key_state`, against
+/// [`GENESIS`], by a caller with no first-seen record.
+fn subscriber(submission: Submission, key_state: &ResolvedState) -> Result<CheckedSubmission> {
+    subscriber_seen(submission, key_state, FirstSeen::Unrecorded)
+}
+
+/// [`subscriber`] with the caller's `first_seen`.
+fn subscriber_seen(
+    submission: Submission,
+    key_state: &ResolvedState,
+    first_seen: FirstSeen,
+) -> Result<CheckedSubmission> {
+    submission.check(CheckInput {
+        genesis: &HeldGenesis::for_testing(GENESIS),
+        sender_role: SenderRole::Subscriber {
+            key_state,
+            first_seen,
+        },
+    })
+}
+
+#[test]
+fn subscriber_envelope_decodes_its_fields_and_encodes_back() -> Result {
+    let expected = envelope(b"side")?;
+    let bytes = envelope_wire(&expected);
+    assert_eq!(bytes.len(), 99 + 32 + 64 + 4 + 7);
+    assert_eq!(SubscriberEnvelope::decode(&bytes)?, expected);
+    assert_eq!(expected.encode()?, bytes);
+    Ok(())
+}
+
+#[test]
+fn subscriber_envelope_truncated_in_each_field_names_it() -> Result {
+    let bytes = envelope_wire(&envelope(b"side")?);
+    let fields = [
+        (99, SubmissionField::Ad),
+        (131, SubmissionField::KeyStateHead),
+        (195, SubmissionField::Signature),
+        (199, SubmissionField::PayloadLength),
+        (206, SubmissionField::Payload),
+    ];
+    let mut start = 0;
+    for (end, field) in fields {
+        for len in start..end {
+            assert_eq!(
+                SubscriberEnvelope::decode(&bytes[..len]),
+                Err(SubmissionError::Truncated(field)),
+                "cut at {len}"
+            );
+        }
+        start = end;
+    }
+    let mut long = bytes;
+    long.push(0);
+    assert_eq!(
+        SubscriberEnvelope::decode(&long),
+        Err(SubmissionError::TrailingBytes(1))
+    );
+    Ok(())
+}
+
+#[test]
+fn subscriber_envelope_with_bad_ad_rejected() -> Result {
+    let mut bytes = envelope_wire(&envelope(b"side")?);
+    bytes[17] = 0x04;
+    assert_eq!(
+        SubscriberEnvelope::decode(&bytes),
+        Err(SubmissionError::KindCarriesNoAd(
+            SubmissionKind::ReseatRequest
+        ))
+    );
+    Ok(())
+}
+
+/// `subscriber_digest` is SHA-256 over the separator, `genesis_hash`,
+/// `sender`, `key_state_head`, `ad` and SHA-256(`payload`), in that order.
+#[test]
+fn subscriber_digest_covers_each_field_in_order() -> Result {
+    let envelope = envelope(b"side")?;
+    let sender = Identifier::from_bytes([0x5b; 32]);
+    let mut preimage = b"SCP-SUBSCRIBER-SUBMIT-V1:".to_vec();
+    preimage.extend_from_slice(&GENESIS);
+    preimage.extend_from_slice(&[0x5b; 32]);
+    preimage.extend_from_slice(&[0x77; 32]);
+    preimage.extend_from_slice(&envelope.ad.encode());
+    preimage.extend_from_slice(&Sha256::digest(b"payload"));
+    let expected: [u8; 32] = Sha256::digest(&preimage).into();
+    assert_eq!(envelope.digest(&GENESIS, &sender), expected);
+    Ok(())
+}
+
+/// A subscriber submission signed at a head its key state still lists
+/// passes after a later rotation, and its receipt names its own hash.
+#[test]
+fn subscriber_submission_passes_its_checks() -> TestResult {
+    let signed = signed(b"side")?;
+    let own = signed.submission.submission_hash()?;
+    let checked = subscriber(signed.submission.clone(), &signed.key_state)?;
+    assert_eq!(checked.submission(), &signed.submission);
+    assert_eq!(
+        checked.kind(),
+        &CheckedKind::Subscriber {
+            envelope: signed.envelope
+        }
+    );
+    assert_eq!(checked.receipt_subject(), ReceiptSubject::Hash(own));
+    Ok(())
+}
+
+#[test]
+fn subscriber_submission_of_kind_other_than_0x02_refused_malformed() -> TestResult {
+    let signed = signed(b"side")?;
+    for kind in [
+        SubmissionKind::Commit(CommitClass::Rejoin),
+        SubmissionKind::Governance,
+        SubmissionKind::ReseatRequest,
+        SubmissionKind::Resubmission,
+    ] {
+        let mut submission = signed.submission.clone();
+        submission.kind = kind;
+        let error = subscriber(submission, &signed.key_state);
+        assert_eq!(error, Err(SubmissionError::SubscriberKind(kind)));
+        assert_eq!(
+            error.err().map(|e| e.refusal_reason().code()),
+            Some(11),
+            "{kind:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A subscriber submission of class 1 whose envelope's `ad` also names
+/// class 1 is refused at decoding, the submission and the envelope each.
+#[test]
+fn subscriber_submission_with_non_zero_class_refused() -> Result {
+    let submission = subscriber_submission(b"side")?;
+    let mut envelope = submission.mls.clone();
+    envelope[SUBMIT_AD_TAG.len() + 1] = 1;
+    let mut bytes = Submission {
+        mls: envelope.clone(),
+        ..submission
+    }
+    .encode()
+    .unwrap_or_default();
+    bytes[2] = 1;
+    let class_1 = SubmissionError::KindClass {
+        kind: 0x02,
+        class: 1,
+    };
+    assert_eq!(Submission::decode(&bytes), Err(class_1.clone()));
+    assert_eq!(SubscriberEnvelope::decode(&envelope), Err(class_1));
+    Ok(())
+}
+
+#[test]
+fn subscriber_submission_with_non_zero_leaf_index_refused() -> TestResult {
+    let signed = signed(b"side")?;
+    let mut submission = signed.submission;
+    submission.leaf_index = 1;
+    assert_eq!(
+        subscriber(submission, &signed.key_state),
+        Err(SubmissionError::SubscriberLeafIndex(1))
+    );
+    Ok(())
+}
+
+/// "A running context and every member reject a subscriber item whose `ad`
+/// fields differ from its header", one field at a time.
+#[test]
+fn subscriber_envelope_rejects_ad_mismatch() -> TestResult {
+    let signed = signed(b"side")?;
+    let cases: [(BreakAd, HeaderField); 3] = [
+        (|ad, governance| ad.kind = governance, HeaderField::Kind),
+        (|ad, _| ad.sender_seq = 6, HeaderField::SenderSeq),
+        (|ad, _| ad.side_hash = [0; 32], HeaderField::SideHash),
+    ];
+    for (breaks, field) in cases {
+        let mut submission = signed.submission.clone();
+        let mut envelope = signed.envelope.clone();
+        breaks(
+            &mut envelope.ad,
+            AdKind::try_from(SubmissionKind::Governance)?,
+        );
+        submission.mls = envelope_wire(&envelope);
+        assert_eq!(
+            subscriber(submission, &signed.key_state),
+            Err(SubmissionError::HeaderMismatch(field)),
+            "{field:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A submission whose `side` differs from the `side` the subscriber signed
+/// fails, though the signature over the envelope verifies.
+#[test]
+fn subscriber_submission_with_unsigned_side_refused() -> TestResult {
+    let signed = signed(b"side")?;
+    let mut submission = signed.submission;
+    submission.side = b"other side".to_vec();
+    assert_eq!(
+        subscriber(submission, &signed.key_state),
+        Err(SubmissionError::HeaderMismatch(HeaderField::SideHash))
+    );
+    Ok(())
+}
+
+/// A subscriber submission naming another context is refused before its
+/// envelope is read, and a signature made for another context's
+/// `genesis_hash` fails in this one.
+#[test]
+fn subscriber_submission_for_another_context_refused() -> TestResult {
+    let signed = signed(b"side")?;
+    let mut submission = signed.submission.clone();
+    submission.genesis_hash = [0x6f; 32];
+    assert_eq!(
+        subscriber(submission, &signed.key_state),
+        Err(SubmissionError::HeaderMismatch(HeaderField::GenesisHash))
+    );
+    let identity = incept(0x01, 0x02, 0x03)?;
+    let elsewhere = sign(b"side", &[0x6f; 32], &identity.identifier, identity.head)?;
+    let mut submission = signed.submission;
+    submission.mls = envelope_wire(&elsewhere);
+    assert_eq!(
+        subscriber(submission, &signed.key_state),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::Signature(P256Error::VerificationFailed)
+        ))
+    );
+    Ok(())
+}
+
+/// Log-anchored verification through `check`: the rotated key at the new
+/// head does not verify the old key's signature; a changed payload,
+/// another identity's state and a head off the chain each fail.
+#[test]
+fn subscriber_signature_is_log_anchored() -> TestResult {
+    let signed = signed(b"side")?;
+    let refused = |envelope: &SubscriberEnvelope, key_state: &ResolvedState| {
+        let mut submission = signed.submission.clone();
+        submission.mls = envelope_wire(envelope);
+        subscriber(submission, key_state)
+    };
+    let failed = Err(SubmissionError::SubscriberSignature(
+        SubscriberSignatureError::Signature(P256Error::VerificationFailed),
+    ));
+    let mut at_new_head = signed.envelope.clone();
+    at_new_head.key_state_head = signed.new_head;
+    assert_eq!(refused(&at_new_head, &signed.key_state), failed);
+    let mut changed = signed.envelope.clone();
+    changed.payload.push(0);
+    assert_eq!(refused(&changed, &signed.key_state), failed);
+    let other = incept(0x05, 0x06, 0x07)?.resolved()?;
+    assert_eq!(
+        refused(&signed.envelope, &other),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::Key(AnchoredKeyError::IdentityMismatch)
+        ))
+    );
+    let mut off_chain = signed.envelope.clone();
+    off_chain.key_state_head = [0x99; 32];
+    assert_eq!(
+        refused(&off_chain, &signed.key_state),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::Key(AnchoredKeyError::HeadNotOnChain)
+        ))
+    );
+    Ok(())
+}
+
+/// §9.7.1's first-seen test: a key the subscriber's chain later lists
+/// `Compromised` verifies an item signed at a head where it was `Current`
+/// only for a caller that recorded first-seen for the item.
+#[test]
+fn later_compromised_key_needs_a_first_seen_record() -> TestResult {
+    let signed = signed_compromised(b"side")?;
+    let checked = subscriber_seen(
+        signed.submission.clone(),
+        &signed.key_state,
+        FirstSeen::Recorded,
+    )?;
+    assert_eq!(
+        checked.kind(),
+        &CheckedKind::Subscriber {
+            envelope: signed.envelope.clone()
+        }
+    );
+    assert_eq!(
+        subscriber(signed.submission, &signed.key_state),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::CompromisedUnrecorded { from: 1 }
+        ))
+    );
+    Ok(())
+}
+
+/// A recorded first-seen does not admit a bad signature under a
+/// compromised key: the signature is still verified.
+#[test]
+fn first_seen_record_does_not_skip_the_signature() -> TestResult {
+    let signed = signed_compromised(b"side")?;
+    let mut changed = signed.envelope;
+    changed.payload.push(0);
+    let mut submission = signed.submission;
+    submission.mls = envelope_wire(&changed);
+    assert_eq!(
+        subscriber_seen(submission, &signed.key_state, FirstSeen::Recorded),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::Signature(P256Error::VerificationFailed)
+        ))
+    );
+    Ok(())
+}
+
+/// A key the chain later drops `Superseded` needs no first-seen record,
+/// and a recorded one changes nothing. `Retired` cannot drop an `#active`
+/// key: every snapshot lists a `Current` `#active` (§9.7.4.2 R3) and
+/// `Retired` names no successor.
+#[test]
+fn superseded_key_needs_no_first_seen_record() -> TestResult {
+    let signed = signed(b"side")?;
+    for first_seen in [FirstSeen::Unrecorded, FirstSeen::Recorded] {
+        let checked = subscriber_seen(signed.submission.clone(), &signed.key_state, first_seen)?;
+        assert_eq!(
+            checked.kind(),
+            &CheckedKind::Subscriber {
+                envelope: signed.envelope.clone()
+            }
+        );
+    }
+    Ok(())
+}
+
+/// The high-S twin of a valid signature (`n − s`) is refused: the check is
+/// strict (`09-security-model.md` §9.5.1).
+#[test]
+fn subscriber_signature_high_s_twin_refused() -> TestResult {
+    let signed = signed(b"side")?;
+    let mut twin = signed.envelope.clone();
+    twin.signature = high_s(&signed.envelope.signature);
+    assert_ne!(twin.signature, signed.envelope.signature);
+    let mut submission = signed.submission;
+    submission.mls = envelope_wire(&twin);
+    assert_eq!(
+        subscriber(submission, &signed.key_state),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::Signature(P256Error::HighS)
+        ))
+    );
+    Ok(())
+}
+
+/// A subscriber submission checked in the member role is read as a
+/// member's message, whose `mls` must be an `MLSMessage`: the envelope's
+/// separator is not one.
+#[test]
+fn subscriber_submission_in_the_member_role_refused() -> TestResult {
+    let signed = signed(b"side")?;
+    let refused = signed.submission.check(CheckInput {
+        genesis: &HeldGenesis::for_testing(GENESIS),
+        sender_role: SenderRole::Member,
+    });
+    assert_eq!(
+        refused,
+        Err(SubmissionError::Mls(MlsHeaderError::UnsupportedVersion(
+            u16::from_be_bytes(*b"SC")
+        )))
+    );
+    Ok(())
+}
+
+/// A member's message checked in the subscriber role is refused: a
+/// subscriber holds no leaf, and a member's message names one.
+#[test]
+fn member_submission_in_the_subscriber_role_refused() -> TestResult {
+    let signed = signed(b"side")?;
+    let message = super::check_tests::message(SubmissionKind::ApplicationMessage);
+    let held = HeldGenesis::for_testing(message.genesis_hash);
+    let leaf_index = message.leaf_index;
+    assert_ne!(leaf_index, 0);
+    assert_eq!(
+        message.check(CheckInput {
+            genesis: &held,
+            sender_role: SenderRole::Subscriber {
+                key_state: &signed.key_state,
+                first_seen: FirstSeen::Unrecorded,
+            },
+        }),
+        Err(SubmissionError::SubscriberLeafIndex(leaf_index))
+    );
+    Ok(())
+}
+
+fn submit_ad() -> impl Strategy<Value = SubmitAd> {
+    (
+        super::tests::ad_kind(),
+        any::<u64>(),
+        any::<[u8; 32]>(),
+        any::<u64>(),
+        any::<[u8; 32]>(),
+    )
+        .prop_map(
+            |(kind, head_position, head_entry_digest, sender_seq, side_hash)| SubmitAd {
+                kind,
+                head_position,
+                head_entry_digest,
+                sender_seq,
+                side_hash,
+            },
+        )
+}
+
+proptest! {
+    #[test]
+    fn subscriber_envelope_round_trips(
+        ad in submit_ad(),
+        key_state_head in any::<[u8; 32]>(),
+        signature in proptest::collection::vec(any::<u8>(), 64),
+        payload in proptest::collection::vec(any::<u8>(), 0..256),
+    ) {
+        let envelope = SubscriberEnvelope {
+            ad,
+            key_state_head,
+            signature: signature.try_into().unwrap_or([0; 64]),
+            payload,
+        };
+        let bytes = envelope.encode();
+        prop_assert!(bytes.is_ok());
+        let bytes = bytes.unwrap_or_default();
+        prop_assert_eq!(SubscriberEnvelope::decode(&bytes), Ok(envelope));
+    }
+}

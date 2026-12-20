@@ -3,6 +3,7 @@
 //! Pure sync protocol types and logic for SCP.
 //! No tokio, no async, no `OpenMLS`, no scp-platform.
 
+mod code_enum;
 pub mod context;
 pub mod crypto;
 pub mod discovery;
@@ -18,8 +19,8 @@ pub mod trust;
 pub mod uri;
 
 pub(crate) mod bytes;
-#[cfg(test)]
-pub(crate) mod test_kel;
+#[cfg(any(test, feature = "testing"))]
+pub mod test_kel;
 
 // Outlet surface re-exports (SCP-OUT-002, AC-5). `OutletId` is exported from
 // [`context::roles`]; the remaining types come from [`context::outlets`] and
