@@ -305,6 +305,30 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// SCP-382 criterion 3, first half: "A host-role key verifies no
+    /// `#active` signature." The operator's key state lists two host keys
+    /// `Current` beside `#active`; a binding whose operator signature a host
+    /// key made is refused, and the same binding signed by `#active`
+    /// verifies.
+    #[test]
+    fn a_host_key_signs_no_operator_signature() -> TestResult {
+        let op = operator()?.install_hosts(&[(5, 6), (7, 8)])?;
+        let resolved = op.resolved()?;
+        let binding = signed_binding(&op, &key(1), &key(2), &url()?)?;
+        assert!(VerifiedNodeBinding::verify(binding.clone(), &resolved).is_ok());
+        for host in [5, 7] {
+            let mut by_host = binding.clone();
+            by_host.operator_sig = sign_prehash_rfc6979(&key(host), &by_host.digest())?;
+            assert_eq!(
+                check(&by_host, &resolved),
+                Err(NodeBindingError::OperatorSignature(
+                    P256Error::VerificationFailed
+                ))
+            );
+        }
+        Ok(())
+    }
+
     /// Another identity's log, and a head off the operator's chain, are
     /// refused before any signature is read.
     #[test]

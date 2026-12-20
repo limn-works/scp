@@ -488,3 +488,161 @@ fn a_host_key_kept_with_its_wrap_key_across_an_unrelated_event_is_accepted() -> 
     assert_eq!(replayed.key_state().witnessing_interval, 7201);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// SCP-382 criterion 4: "Rotation, retirement and compromise of a host key
+// follow the device-key lifecycle" (§9.7.4.2 R8's successor rule), on H1 of
+// `two_hosts`. H2 stays `Current` in every row.
+// ---------------------------------------------------------------------------
+
+/// `two_hosts` extended by an event listing `keys`, and the key list replay
+/// derives there.
+fn lifecycle(keys: Vec<KeyEntry>) -> Result<Vec<KeyEntry>, Box<dyn std::error::Error>> {
+    let ring = Ring::new()?;
+    replayed_keys(&extended(&ring, &two_hosts(&ring)?, keys)?)
+}
+
+/// The keys every lifecycle row keeps: root, `#active` and H2.
+fn kept() -> Result<Vec<KeyEntry>, Box<dyn std::error::Error>> {
+    let (root, active) = v41_entries()?;
+    let (h2, w2) = host_pair(2);
+    Ok(vec![root, active, host(h2, w2, KeyCondition::Current)])
+}
+
+/// Rotation: H3 is installed in the `Host` role and H1 drops `Superseded`.
+#[test]
+fn a_host_key_rotates_to_a_new_host_key() -> TestResult {
+    let (h1, w1) = host_pair(1);
+    let (h3, w3) = host_pair(3);
+    let mut keys = kept()?;
+    keys.push(host(h3, w3, KeyCondition::Current));
+    keys.push(host(h1, w1, KeyCondition::Superseded));
+    assert_eq!(lifecycle(keys.clone())?, keys);
+    Ok(())
+}
+
+/// Retirement: H1 drops `Retired` and no `Host` key is installed.
+#[test]
+fn a_host_key_retires_with_no_successor() -> TestResult {
+    let (h1, w1) = host_pair(1);
+    let mut keys = kept()?;
+    keys.push(host(h1, w1, KeyCondition::Retired));
+    assert_eq!(lifecycle(keys.clone())?, keys);
+    Ok(())
+}
+
+/// Compromise: H1 drops `Compromised` from position 1, the event that
+/// installed it.
+#[test]
+fn a_host_key_is_marked_compromised() -> TestResult {
+    let (h1, w1) = host_pair(1);
+    let mut keys = kept()?;
+    keys.push(KeyEntry {
+        compromised_from: 1,
+        ..host(h1, w1, KeyCondition::Compromised)
+    });
+    assert_eq!(lifecycle(keys.clone())?, keys);
+    Ok(())
+}
+
+/// R3: "a dropped entry `Superseded` where no key the event installs takes
+/// the dropped key's role".
+#[test]
+fn a_superseded_host_key_without_a_new_host_key_is_rejected() -> TestResult {
+    let ring = Ring::new()?;
+    let (h1, w1) = host_pair(1);
+    let mut keys = kept()?;
+    keys.push(host(h1, w1, KeyCondition::Superseded));
+    rejects(
+        &ring,
+        "host-superseded-without-successor",
+        &two_hosts(&ring)?,
+        |s| s.keys = keys,
+        ContentDefect::SupersededWithoutSuccessor { key: h1 },
+    )
+}
+
+/// R3: "... or `Retired` where one does".
+#[test]
+fn a_retired_host_key_beside_a_new_host_key_is_rejected() -> TestResult {
+    let ring = Ring::new()?;
+    let (h1, w1) = host_pair(1);
+    let (h3, w3) = host_pair(3);
+    let mut keys = kept()?;
+    keys.push(host(h3, w3, KeyCondition::Current));
+    keys.push(host(h1, w1, KeyCondition::Retired));
+    rejects(
+        &ring,
+        "host-retired-with-successor",
+        &two_hosts(&ring)?,
+        |s| s.keys = keys,
+        ContentDefect::RetiredWithSuccessor { key: h1 },
+    )
+}
+
+/// R3: "a key listed in a role other than the one it was installed in". H1
+/// is dropped as an `Active` entry; the drop alone breaks no other rule.
+#[test]
+fn a_host_key_listed_in_the_active_role_is_rejected() -> TestResult {
+    let ring = Ring::new()?;
+    let (h1, _) = host_pair(1);
+    let mut keys = kept()?;
+    keys.push(KeyEntry {
+        condition: KeyCondition::Retired,
+        ..current(h1, KeyRole::Active)
+    });
+    rejects(
+        &ring,
+        "host-listed-as-active",
+        &two_hosts(&ring)?,
+        |s| s.keys = keys,
+        ContentDefect::RoleChanged {
+            key: h1,
+            installed: KeyRole::Host,
+            listed: KeyRole::Active,
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// SCP-382 criterion 3, second half: "an `#active` key attests no context
+// leaf". A context-leaf check reads a key `Current` in the `Host` role, and
+// R3 keeps the `#active` key out of that role (decision D3).
+// ---------------------------------------------------------------------------
+
+/// Across events: the `#active` key listed as a `Host` entry in a later
+/// snapshot is "a key listed in a role other than the one it was installed
+/// in".
+#[test]
+fn the_active_key_listed_as_a_host_key_later_is_rejected() -> TestResult {
+    let ring = Ring::new()?;
+    let (root, active) = v41_entries()?;
+    let (_, w1) = host_pair(1);
+    rejects(
+        &ring,
+        "active-relisted-as-host",
+        &v41()?,
+        |s| s.keys = vec![root, host(active.key, w1, KeyCondition::Current)],
+        ContentDefect::RoleChanged {
+            key: active.key,
+            installed: KeyRole::Active,
+            listed: KeyRole::Host,
+        },
+    )
+}
+
+/// Within one snapshot: the `#active` key also listed as a `Host` entry is
+/// "a state-carrying event listing one public key more than once".
+#[test]
+fn the_active_key_listed_in_both_roles_at_once_is_rejected() -> TestResult {
+    let ring = Ring::new()?;
+    let (root, active) = v41_entries()?;
+    let (_, w1) = host_pair(1);
+    rejects(
+        &ring,
+        "active-and-host-in-one-snapshot",
+        &v41()?,
+        |s| s.keys = vec![root, active, host(active.key, w1, KeyCondition::Current)],
+        ContentDefect::KeyListedTwice { key: active.key },
+    )
+}

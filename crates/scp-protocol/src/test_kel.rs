@@ -114,7 +114,7 @@ impl Identity {
     /// The log extended by a `KeyState` that installs `active_seed`'s key and
     /// drops every earlier `#active` key `Superseded`, in R3's snapshot
     /// order: kept entries, the installed key, the dropped entries.
-    pub fn rotate(mut self, active_seed: u8) -> TestResult<Self> {
+    pub fn rotate(self, active_seed: u8) -> TestResult<Self> {
         let (dropped, kept): (Vec<KeyEntry>, Vec<KeyEntry>) = self
             .snapshot
             .keys
@@ -134,6 +134,25 @@ impl Identity {
                 condition: KeyCondition::Superseded,
                 ..entry
             }));
+        self.append(snapshot)
+    }
+
+    /// The log extended by a `KeyState` that keeps every `Current` entry and
+    /// installs one `Host` key per `(key_seed, wrap_seed)` pair, each `Current`
+    /// with `point(wrap_seed)` as its host wrapping key.
+    pub fn install_hosts(self, hosts: &[(u8, u8)]) -> TestResult<Self> {
+        let mut snapshot = self.snapshot.clone();
+        snapshot
+            .keys
+            .extend(hosts.iter().map(|&(key_seed, wrap_seed)| KeyEntry {
+                host_wrap_key: Some(point(wrap_seed)),
+                ..entry(point(key_seed), KeyRole::Host, KeyCondition::Current)
+            }));
+        self.append(snapshot)
+    }
+
+    /// The log extended by a root-signed `KeyState` carrying `snapshot`.
+    fn append(mut self, snapshot: KeyStateSnapshot) -> TestResult<Self> {
         let encoded = encode_preimage(&EventPreimage::key_state(KeyStateFields {
             identifier: self.identifier,
             sequence: u64::try_from(self.units.len())?,
