@@ -48,6 +48,7 @@ pub mod majority;
 pub mod mls_integration;
 pub mod multisig;
 pub mod unanimity;
+pub mod wire;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1448,8 +1449,9 @@ impl GovernanceProposal {
     /// the stored one. That identifier is the `"SCP-PROPOSAL-V1:"` construction
     /// over the context, the proposer, the action bytes, and `created_at`, not
     /// the `"SCP-PROPOSAL-V2:"` construction over `anchor_seq` that
-    /// `09-security-model.md` §9.5.2 defines; SCP-331 moves the whole
-    /// identifier to V2. A proposal whose action does not hash to its own
+    /// `09-security-model.md` §9.5.2 defines, which
+    /// [`wire::proposal_id`] computes; RCTX-043 moves the engine to it and
+    /// deletes this V1 identifier. A proposal whose action does not hash to its own
     /// identifier yields no bytes, so no leaf records an action other than the
     /// one the proposer and the voters signed (ADR-031 acceptance criterion 7,
     /// as ADR-066 amends it).
@@ -1463,8 +1465,9 @@ impl GovernanceProposal {
     pub fn action_bytes(&self) -> Result<Vec<u8>, GovernanceError> {
         let action_bytes =
             crate::jcs::to_vec(&self.action).map_err(GovernanceError::SerializationFailed)?;
-        // Stub — see SCP-331: the V1 identifier over `created_at`, not the
-        // §9.5.2 V2 identifier over `anchor_seq`.
+        // Stub — see RCTX-043: the V1 identifier over `created_at`, not the
+        // §9.5.2 V2 identifier over `anchor_seq` that `wire::proposal_id`
+        // computes.
         let recomputed = compute_proposal_id(
             &self.context_id,
             &self.proposer_did,
