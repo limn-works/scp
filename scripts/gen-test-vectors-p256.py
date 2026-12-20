@@ -5094,6 +5094,14 @@ def emit_submissions() -> None:
     emit_hex("vector_115.message.submission", message)
     emit_hex("vector_115.message.submission_hash", sha256(message))
 
+    # --- Vector 115: the admin operator's leaf 0 resubmits that message (kind 0x05).
+    admin = identifier_bytes(CTX_ADMIN)
+    resubmission = submission_bytes(0x05, 0, genesis_hash, admin, 0, 0, message, b"")
+    emit("vector_115.resubmission.submission_len", len(resubmission))
+    emit_hex("vector_115.resubmission.submission", resubmission)
+    emit_hex("vector_115.resubmission.refusal_hash", sha256(resubmission))
+    emit_hex("vector_115.resubmission.receipt_hash", sha256(message))
+
     # --- Vector 115: a kind-0x01 Commit's side and ad, class 3, sender_seq 1.
     welcome = b"SCP test vector welcome"
     commit_side = u32(len(welcome)) + welcome + u32(0) + u32(0)

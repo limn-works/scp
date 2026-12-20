@@ -311,6 +311,7 @@ fn every_aad_form_accepts_only_its_length() {
         (AadForm::ContextLeafCommit, 32_805),
         (AadForm::MemberApplication, 99),
     ] {
+        assert_eq!(form.aad_len(), len, "{form:?}");
         assert!(
             split_authenticated_data(form, &patterned(len)).is_ok(),
             "{form:?}"

@@ -48,6 +48,24 @@ const MESSAGE_SUBMISSION: &str = concat!(
 );
 const MESSAGE_SUBMISSION_HASH: &str =
     "0900dc08cce7ea381cea7d415dcc3299432ac18c0074f77e64073f4b8e7a8010";
+const RESUBMISSION: &str = concat!(
+    "0105001d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c",
+    "593bb7441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f6",
+    "5d23910000000000000000000000000000014d0102001d1418a48827d1564018",
+    "5b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7142516f4db11b332ec8b",
+    "26c5c241726e66993f9e473589bcd0bfff073143cd4000000001000000000000",
+    "000000000000000000f60001000220790c1b078b3404ac66ee4ae3f496b15af8",
+    "fa2742f42fe4672e52f2c2fe422c7900000000000000010140635343502d5355",
+    "424d49542d41442d56313a0200000000000000000263f17911181dfb60f9dc80",
+    "475018164d8645729d67e26c3dac98251d4283f5350000000000000000e3b0c4",
+    "4298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855208fc5",
+    "dbcb5c0697551aea259361686cf8d73de06a699e848d3aa1cd662b77a1ae4040",
+    "59a925b71b227d22142cfad486b68adbed5c2e628c345ef33f34c8b211ce2683",
+    "59a925b71b227d22142cfad486b68adbed5c2e628c345ef33f34c8b211ce2683",
+    "00000000",
+);
+const RESUBMISSION_REFUSAL_HASH: &str =
+    "ce24256f13adef81dad027db25c2c20b62badb5012c0390989cb93127b1d0528";
 const COMMIT_SIDE: &str = concat!(
     "00000017534350207465737420766563746f722077656c636f6d650000000000",
     "000000",
@@ -194,5 +212,42 @@ fn subscriber_digest_matches_vector_116() -> TestResult {
         submission.submission_hash()?,
         array(SUBSCRIBER_SUBMISSION_HASH)?
     );
+    Ok(())
+}
+
+/// The admin operator's identifier: SHA-256(`SCP test vector identifier
+/// genesis operator admin`).
+fn admin() -> Identifier {
+    Identifier::from_bytes(
+        Sha256::digest(b"SCP test vector identifier genesis operator admin").into(),
+    )
+}
+
+#[test]
+fn resubmission_matches_vector_115() -> TestResult {
+    let resubmission = Submission {
+        kind: SubmissionKind::Resubmission,
+        class: 0,
+        genesis_hash: array(GENESIS_HASH)?,
+        sender: admin(),
+        leaf_index: 0,
+        sender_seq: 0,
+        side: bytes(MESSAGE_SUBMISSION)?,
+        mls: Vec::new(),
+    };
+    assert_eq!(resubmission.encode()?, bytes(RESUBMISSION)?);
+    assert_eq!(Submission::decode(&bytes(RESUBMISSION)?)?, resubmission);
+    assert_eq!(
+        resubmission.refusal_hash()?,
+        array(RESUBMISSION_REFUSAL_HASH)?
+    );
+    assert_eq!(
+        resubmission.receipt_hash()?,
+        array(MESSAGE_SUBMISSION_HASH)?
+    );
+    let CheckedHeader::Resubmission { inner, .. } = resubmission.check_header()? else {
+        return Err("Vector 115's resubmission checks as a resubmission".into());
+    };
+    assert_eq!(inner.encode()?, bytes(MESSAGE_SUBMISSION)?);
     Ok(())
 }
