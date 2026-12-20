@@ -6000,6 +6000,7 @@ dependencies = [
  "quote",
  "rand 0.8.8",
  "rmp-serde",
+ "rmpv",
  "scp-clock",
  "scp-core",
  "scp-crypto",

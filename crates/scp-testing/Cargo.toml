@@ -93,6 +93,7 @@ serde_json = { workspace = true }
 bytes = "1"
 futures = "0.3"
 rmp-serde = { workspace = true }
+rmpv = { workspace = true }
 tls_codec = "0.5"
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
