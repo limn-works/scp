@@ -147,7 +147,7 @@ The response includes the Merkle inclusion proof (sibling hashes along the path 
 
 ## 10.4 Node Architecture
 
-Devices that aren't always online need nodes for message delivery. A node serves in two roles, and one node can serve in both (`09-security-model.md` §9.9). **As a host**, it runs running contexts (`05-contexts.md` §5.16.1): it gives each one storage, a network route, and its host computer's key custody, and it carries each context link as ciphertext. A running context, never its node, orders its context's Commits and application messages (`05-contexts.md` §5.16.2). **As a public-record store**, it stores and serves key-event logs, service records, witness cosignatures, conflict statements, node-list records and identity private state. Nodes are the availability layer — the thing that makes the protocol work when devices are asleep, offline, or behind NAT. A node hosts any number of running contexts and holds no key of any of them (`05-contexts.md` §5.16.1).
+Devices that aren't always online need nodes for message delivery. A node serves in two roles, and one node can serve in both (`09-security-model.md` §9.9). **As a host**, it runs running contexts (`05-contexts.md` §5.16.1): it gives each one storage, a network route, and its host computer's key custody, and it carries each context link as ciphertext. A running context, never its node, orders its context's Commits and application messages (`05-contexts.md` §5.16.2). **As a public-record store**, it stores and serves key-event logs, service records, node-list records and identity private state. Nodes are the availability layer — the thing that makes the protocol work when devices are asleep, offline, or behind NAT. A node hosts any number of running contexts and holds no key of any of them (`05-contexts.md` §5.16.1).
 
 **Design goals:**
 
@@ -183,7 +183,7 @@ The node protocol is ADR-004's §Wire Format (ADR-004, the SCP native relay prot
 `NodeClient`, the SDK's client of one node, sends:
 
 - `PUBLISH`, carrying `retain` (`09-security-model.md` §9.10.12), `delete_token_hash` (**Deletion is bound to the publisher** above) and `write_key` (**Identity private state** above);
-- `QUERY`, carrying `since`, `after_blob`, `limit` and `proof_nonce` (§9.10.12);
+- `QUERY`, carrying `since`, `after_blob` and `limit` (§9.10.12);
 - `SUBSCRIBE` and `UNSUBSCRIBE`;
 - `DELETE`, carrying `delete_token` or `write_key`;
 - `ACK` and `PING`;
@@ -192,9 +192,9 @@ The node protocol is ADR-004's §Wire Format (ADR-004, the SCP native relay prot
 It reads:
 
 - `OK`;
-- `ERR`, which carries `last_cosigned_head` on `4050`;
+- `ERR`;
 - `BLOB`;
-- `EVENT` `query_complete`, which carries `count` and `node_proof` (§9.10.12);
+- `EVENT` `query_complete`, which carries `count` (§9.10.12);
 - `EVENT` `backfill_complete`;
 - `PONG`.
 
@@ -810,14 +810,14 @@ The protocol uses two distinct routing ID derivation schemes for different purpo
 1. The self-hosted node behind symmetric NAT connects outbound to a bridge node (outbound connections are not blocked by NAT).
 2. The self-hosted node registers its routing ID with the bridge via `BRIDGE_REGISTER`, proving control of its identifier with a P-256 signature.
 3. The bridge node accepts incoming connections from peers. A peer opens a session to the registered self-hosted node with `BRIDGE_SESSION_OPEN` and exchanges node frames with it over the existing outbound connection (**Sessions**).
-4. The tier 3 address travels in the context's address record (`05-contexts.md` §5.16.5), under its operators' record signatures: a `NodeAddress` whose `bridge` carries the bridge node's `NodeId` as `via`, the identity routing ID (§10.12.4.1) the self-hosted node registered in step 2 as `bridge_target`, and the `wrapping_key` of the §10.7.1 **Tier 3 envelope**. A peer dials the bridge node's own URL and opens a session to `bridge_target`. A service record's `SCPNode` entry carries a URL alone and never a tier 3 address (`18-addressability-and-deployment.md` §18.2.1).
+4. The tier 3 address travels in the context's address record (`05-contexts.md` §5.16.5), under its operators' record signatures: a `NodeAddress` whose `url` is the bridge node's URL and whose `bridge` carries the identity routing ID (§10.12.4.1) the self-hosted node registered in step 2 as `bridge_target`, and the `wrapping_key` of the §10.7.1 **Tier 3 envelope**. A peer dials the bridge node's own URL and opens a session to `bridge_target`. A service record's `SCPNode` entry carries a URL alone and never a tier 3 address (`18-addressability-and-deployment.md` §18.2.1).
 5. When the self-hosted node disconnects, the bridge deregisters all its routing IDs and closes every session of its connection (**Connection loss**). A subsequent `BRIDGE_SESSION_OPEN` for those IDs returns `BRIDGE_TARGET_NOT_FOUND`.
 
 **Bridge properties:**
 
 - **Transparent.** The bridge node sees the same metadata as any node (§9.9.1): routing IDs, blob sizes, timing. MLS prevents content access, and the §10.7.1 **Tier 3 envelope** prevents access to a push registration or deregistration it forwards to a node behind it. The bridge CANNOT read, modify, or inject messages. It can drop, delay or forge the frames of a session (**What the bridge can do**), which carry no message the bridge can read or alter undetected.
 - **Substitutable.** If a bridge node goes down, the self-hosted node discovers another bridge node and re-registers. Members read the context's current address record and connect to the new bridge. No session state is lost — MLS sessions survive bridge changes.
-- **Multiple bridges.** A self-hosted node MAY register with multiple bridge nodes simultaneously for availability. The context's address record names one bridge in `via`, and its running context moves to another registered bridge by publishing a new address record at a higher sequence (`05-contexts.md` §5.16.5).
+- **Multiple bridges.** A self-hosted node MAY register with multiple bridge nodes simultaneously for availability. The context's address record names one bridge in its `url`, and its running context moves to another registered bridge by publishing a new address record at a higher sequence (`05-contexts.md` §5.16.5).
 - **Bridge node MAY offer this service selectively.** The broker role is a node configuration choice — a named selector with two states (brokering disabled or enabled), disabled by default (a node brokers nothing until explicitly enabled). This broker-role selection is independent of any internal node connection-admission secret. Bridge nodes MAY charge for bridge service via the node economic configuration (§19.8).
 
 **Honest constraint:** Tier 3 requires someone to operate a bridge node that is itself publicly reachable. This is not Limn-specific — any SCP node with a public address can serve as a bridge. But someone must operate one. This is the same pattern as bootstrap nodes: the protocol requires no specific operator, but it requires that operators exist. The node list (`09-security-model.md` §9.6.3) SHOULD include at least one node that supports bridging.
@@ -870,7 +870,7 @@ Tiers 1, 2 and 4 each produce a different node URL format for the service record
 |------|-----------|---------|
 | 1 (UPnP) | `ws://` with IP literal | `ws://203.0.113.42:8443/scp/v1` |
 | 2 (STUN) | `ws://` with IP literal | `ws://198.51.100.7:32891/scp/v1` |
-| 3 (Bridge) | No service-record URL: `NodeAddress.bridge` carries `via`, `bridge_target` and `wrapping_key` (§10.12.4) | A peer dials the bridge node's own URL, `wss://bridge.example.com/scp/v1` |
+| 3 (Bridge) | No service-record URL: `NodeAddress.bridge` carries `bridge_target` and `wrapping_key` (§10.12.4) | A peer dials the bridge node's own URL, `wss://bridge.example.com/scp/v1` |
 | 4 (Domain) | `wss://` with operator domain | `wss://node.example.com/scp/v1` |
 
 Every URL has a canonical form under the canonical node URL rule of `09-security-model.md` §9.18.2. A tier 3 address carries its routing target in `bridge_target`, never in a URL.
