@@ -218,17 +218,70 @@ pub async fn build_broadcast_envelope(
 }
 
 // ---------------------------------------------------------------------------
-// 4. verify_and_unwrap
+// Receive route
 // ---------------------------------------------------------------------------
 
-/// Binds the inner sender to the MLS sender, verifies the inner signature,
-/// and unwraps the access-key content layer. Pure helper.
+/// How [`verify_and_unwrap`] verified and unwrapped an inner envelope.
 ///
-/// `mls_sender_did` is the DID in the MLS sender's leaf credential, the only
-/// sender identity the receive path authenticates.
+/// [`verify_and_unwrap`] derives it from the envelope's own [`MessageType`]
+/// and returns it with the plaintext; no caller supplies one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiveRoute {
+    /// `Content`, `Signaling`, `KeyDistribution`, `ConsistencyCheckpoint` or
+    /// `Heartbeat`: the plaintext is access-key unwrapped. `deliver_incoming`
+    /// then hands a checkpoint (§9.9.3) or a heartbeat (§9.9.2) to its own
+    /// handler and everything else to the anti-replay and reorder machinery.
+    Application,
+    /// `Recovery`: the plaintext has no access-key layer, and the sender
+    /// holds `ContextClose`.
+    Recovery,
+}
+
+/// Chooses how `message_type` is verified and unwrapped, and refuses the
+/// types no receive path takes. The match names every [`MessageType`], so a
+/// new type fails to compile here until it has a route.
 ///
 /// # Errors
 ///
+/// [`ContextError::GovernanceFailed`] for `GovernanceProposal` (0x06) and
+/// `GovernanceVote` (0x07): `05-contexts.md` §5.9.1 "Receive path" hands
+/// them to the governance engine, which no receive path reaches yet, so the
+/// receiver refuses them before verifying or delivering anything.
+fn receive_route(message_type: MessageType) -> Result<ReceiveRoute, ContextError> {
+    match message_type {
+        MessageType::Content
+        | MessageType::Signaling
+        | MessageType::KeyDistribution
+        | MessageType::ConsistencyCheckpoint
+        | MessageType::Heartbeat => Ok(ReceiveRoute::Application),
+        MessageType::Recovery => Ok(ReceiveRoute::Recovery),
+        // Stub — see SCP-332
+        MessageType::GovernanceProposal | MessageType::GovernanceVote => {
+            Err(ContextError::GovernanceFailed(format!(
+                "no governance intake receives message type {:#04x}",
+                message_type.as_discriminator_byte()
+            )))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. verify_and_unwrap
+// ---------------------------------------------------------------------------
+
+/// Routes the inner envelope by its own message type, binds the inner
+/// sender to the MLS sender, verifies the inner signature, and unwraps the
+/// access-key content layer. Pure helper.
+///
+/// `mls_sender_did` is the DID in the MLS sender's leaf credential, the only
+/// sender identity the receive path authenticates. `sender_is_admin` answers
+/// whether that sender holds `ContextClose`; it is called only for a
+/// `Recovery` envelope. Returns the route with the plaintext.
+///
+/// # Errors
+///
+/// - [`ContextError::GovernanceFailed`] for a `GovernanceProposal` or
+///   `GovernanceVote` envelope, before anything else is checked.
 /// - [`ContextError::SenderMismatch`] when `inner.sender_did` differs from
 ///   `mls_sender_did`, before any key is resolved (§9.8.1).
 /// - [`ContextError::CryptoFailed`] when the key does not resolve, the
@@ -244,8 +297,9 @@ pub fn verify_and_unwrap(
     context_id: &str,
     local_member_did: &str,
     access_key: &AccessKey,
-    sender_is_admin: bool,
-) -> Result<Vec<u8>, ContextError> {
+    sender_is_admin: impl FnOnce() -> bool,
+) -> Result<(ReceiveRoute, Vec<u8>), ContextError> {
+    let route = receive_route(inner.message_type)?;
     // §9.8.1: the MLS leaf credential authenticates the sender. An inner
     // envelope that names anyone else is rejected before any key lookup, so a
     // member holding another member's sender key cannot replay that member's
@@ -283,13 +337,13 @@ pub fn verify_and_unwrap(
         ));
     }
 
-    if inner.message_type == MessageType::Recovery {
-        if !sender_is_admin {
+    if route == ReceiveRoute::Recovery {
+        if !sender_is_admin() {
             return Err(ContextError::PermissionDenied(
                 "only admins can send Recovery-type messages".into(),
             ));
         }
-        return Ok(stripped);
+        return Ok((route, stripped));
     }
 
     let wrapped: WrappedContent = rmp_serde::from_slice(&stripped)
@@ -304,6 +358,7 @@ pub fn verify_and_unwrap(
         0,
         0,
     )
+    .map(|plaintext| (route, plaintext))
     .map_err(|e| ContextError::CryptoFailed(e.to_string()))
 }
 
@@ -1351,27 +1406,24 @@ pub async fn deliver_incoming(
         )));
     }
 
-    // Recovery admin gate (only evaluated when message_type == Recovery).
-    let sender_is_admin = if inner.message_type == MessageType::Recovery {
-        view.role_state_class_c_mut()
-            .member_has_capability(&sender_did, &Capability::ContextClose)
-    } else {
-        false
-    };
-
     let ak = access_key.ok_or_else(|| {
         ContextError::CryptoFailed(format!(
             "no access key for {local_member_did} in context {context_id}"
         ))
     })?;
-    let plaintext = verify_and_unwrap(
+    // `verify_and_unwrap` refuses the governance types and reads the Recovery
+    // admin gate only for a Recovery message.
+    let (_, plaintext) = verify_and_unwrap(
         &deps.key_resolver,
         &inner,
         &sender_did,
         context_id,
         &local_member_did,
         &ak,
-        sender_is_admin,
+        || {
+            view.role_state_class_c_mut()
+                .member_has_capability(&sender_did, &Capability::ContextClose)
+        },
     )?;
 
     // Anti-replay floor (§9.8.2): advance the per-sender `(epoch, sequence)`
@@ -4867,5 +4919,92 @@ mod dropped_supervisor_tests {
             0,
             "no snapshot with empty floors may be persisted"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod receive_route_tests {
+    use scp_protocol::context::ContextError;
+    use scp_protocol::envelope::inner::MessageType;
+    use scp_runtime_core::crypto::mls::two_party_test_support::{
+        alice_signing_key, pair_resolver_for_test,
+    };
+
+    use super::{ReceiveRoute, verify_and_unwrap};
+
+    const ALICE: &str = "did:dht:z6MkReceiveRouteAliceReceiveRouteAliceRecv1";
+    const BOB: &str = "did:dht:z6MkReceiveRouteBobReceiveRouteBobReceiveRo1";
+    const CTX: &str = "receive-route-ctx";
+
+    /// Alice's correctly signed inner envelope of `message_type`.
+    fn alice_inner(message_type: MessageType) -> scp_runtime_core::envelope::inner::InnerEnvelope {
+        let params = scp_runtime_core::envelope::inner::InnerEnvelopeParams {
+            version: scp_protocol::envelope::SCP_PROTOCOL_VERSION,
+            context_id: CTX,
+            sender_did: ALICE,
+            epoch: 0,
+            generation: 0,
+            sequence: 0,
+            timestamp: 1_700_000_000,
+            message_type,
+            payload: b"recovery notification",
+            provenance: None,
+            signing_key_id: scp_did::SigningKeyId::Active,
+        };
+        scp_runtime_core::envelope::inner::sign::create_inner_envelope_raw(
+            &params,
+            &alice_signing_key(),
+        )
+        .expect("alice signs the inner envelope")
+    }
+
+    fn verify(
+        message_type: MessageType,
+        sender_is_admin: bool,
+    ) -> Result<(ReceiveRoute, Vec<u8>), ContextError> {
+        let access_key = scp_protocol::crypto::access_keys::generate_access_key(CTX, BOB);
+        verify_and_unwrap(
+            &pair_resolver_for_test(ALICE, BOB),
+            &alice_inner(message_type),
+            ALICE,
+            CTX,
+            BOB,
+            &access_key,
+            || sender_is_admin,
+        )
+    }
+
+    /// The route comes from the envelope: a Recovery envelope from a sender
+    /// the predicate says holds no `ContextClose` is refused, and the same
+    /// envelope from an admin is delivered on the Recovery route.
+    #[test]
+    fn recovery_from_a_non_admin_is_refused() {
+        assert!(
+            matches!(
+                verify(MessageType::Recovery, false),
+                Err(ContextError::PermissionDenied(_))
+            ),
+            "a non-admin's Recovery envelope must be refused"
+        );
+        let (route, plaintext) = verify(MessageType::Recovery, true).unwrap();
+        assert_eq!(route, ReceiveRoute::Recovery);
+        assert_eq!(plaintext, b"recovery notification");
+    }
+
+    /// A `GovernanceProposal` (0x06) or `GovernanceVote` (0x07) envelope is
+    /// refused by the public function itself, whatever the predicate says.
+    #[test]
+    fn governance_types_are_refused() {
+        for (message_type, byte) in [
+            (MessageType::GovernanceProposal, "0x06"),
+            (MessageType::GovernanceVote, "0x07"),
+        ] {
+            let result = verify(message_type, true);
+            assert!(
+                matches!(&result, Err(ContextError::GovernanceFailed(m)) if m.ends_with(byte)),
+                "{byte}: {result:?}"
+            );
+        }
     }
 }

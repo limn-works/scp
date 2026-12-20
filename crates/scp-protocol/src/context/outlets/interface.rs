@@ -1037,7 +1037,7 @@ const MAX_TRACKED_CALLERS: usize = 10_000;
 /// Per-caller rate limit state for a single DID (spec §6.2.0.2).
 ///
 /// Tracks the base call count, window start, and burst state for one caller.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallerState {
     /// Number of calls within the current base window.
     pub count: u64,
@@ -1059,7 +1059,7 @@ pub struct CallerState {
 ///
 /// Supports burst allowance: up to `burst_allowance` additional calls
 /// above `max_calls_per_caller` within the burst window (spec §6.2.0.2).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerCallerRateLimit {
     /// Maximum calls per caller within the window.
     pub max_calls_per_caller: u64,
@@ -1229,7 +1229,7 @@ impl PerCallerRateLimit {
 /// permitted. Dual rate limiting (per-interface + per-caller) is enforced.
 ///
 /// See ADR-010 section 6 and spec section 6.2, §6.2.0.1, §6.2.0.2.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutletInterface {
     /// The context exposing (sourcing) the outlet.
     pub source_context: ContextId,

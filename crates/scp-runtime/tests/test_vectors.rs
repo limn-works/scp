@@ -23,6 +23,7 @@
     clippy::cast_possible_truncation
 )]
 
+use std::str::FromStr;
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
@@ -38,9 +39,8 @@ use scp_kel::{
     OperatorProof, ResolutionInput, ResolutionVerdict, ResolvedState, SourceExhaustion, SourceRead,
     classify,
 };
-use scp_protocol::context::governance::{
-    GovernanceAction, VoteType, compute_proposal_id, vote_signing_digest,
-};
+use scp_protocol::context::governance::wire;
+use scp_protocol::context::governance::{GovernanceAction, VoteType, vote_signing_digest};
 use scp_protocol::context::outlets::interface::InterfaceOffer;
 use scp_protocol::crypto::anchored_key::AnchoredKeyError;
 use scp_protocol::crypto::canonical::{CanonicalField, canonical_hash_bytes};
@@ -70,7 +70,6 @@ use scp_protocol::trust::challenge::{
     challenge_response_signing_digest, challenge_suite_digest, challenge_verification_id,
     challenge_verification_signing_digest,
 };
-use scp_runtime_types::sync::weeks_offline::{ResetReason, ResetRequest};
 
 // ---------------------------------------------------------------------------
 // §25.2 Reference key material
@@ -111,6 +110,7 @@ const ID_SENDER: &str = "scp:hv6a3pfs4qcibthh3kaekzhfo2xxqlfnie7ups6hvcsqsmkipyl
 const ID_SYNC_MEMBER: &str = "scp:ufveadjgygwpujfense3z6e6jwthxmug26owvhrjnvzdfjkjrq5q";
 const ID_PROPOSER: &str = "scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa";
 const ID_NEW_MEMBER: &str = "scp:ykcz3x3dycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja";
+const ID_VOTER: &str = "scp:bbxkpyevxkco6odwvddqgluf3ug2a3qj3lacn4olgxtpshuk4a6a";
 const ID_HPKE_SENDER: &str = "scp:jx35aojrkpxu2pjy7k6v6blpsotz5iakm7yui2t3rc6lmthfcbpa";
 const ID_ISSUER: &str = "scp:mhe6nmpij74wrgb46ngrakeetnlycmnfmcgppkfqqufyl7kkl3ia";
 const ID_SUBJECT: &str = "scp:ktarg6aqtsju6mh2ws3hk7t5kmsvmckq7d5eqwsmaw5di3e3p4ta";
@@ -394,35 +394,106 @@ fn vector_7_vote_signature() {
 
 #[test]
 fn vector_8_reset_request() {
-    let request = ResetRequest {
-        context_id: "sync-test-context".to_owned(),
-        member_did: DID::from(ID_SYNC_MEMBER),
+    use scp_protocol::context::governance::wire::{ResetReason, ResetRequestPreimage};
+
+    let member = Identifier::from_str(ID_SYNC_MEMBER).unwrap();
+    let other_member = Identifier::from_str(ID_PROPOSER).unwrap();
+    let key_package_hash: [u8; 32] = Sha256::digest(b"SCP test vector reset key package").into();
+    let replaced_leaf_key_hash: [u8; 32] =
+        Sha256::digest(b"SCP test vector reset replaced leaf key").into();
+    let nonce: [u8; 16] = unhex("01020304050607080910111213141516")
+        .try_into()
+        .unwrap();
+    let request = ResetRequestPreimage {
+        context_id: "sync-test-context",
+        member_did: &member,
         last_known_epoch: 42,
-        reason: ResetReason::ExtendedOffline {
-            offline_duration_secs: 691_200,
-        },
-        nonce: unhex("01020304050607080910111213141516")
-            .try_into()
-            .unwrap(),
+        reset_counter: 3,
+        member_since: 7,
+        key_package_hash: &key_package_hash,
+        replaced_leaf_key_hash: &replaced_leaf_key_hash,
+        reason: ResetReason::extended_offline(691_200),
+        nonce: &nonce,
         timestamp: 1_700_000_000,
-        signature: Vec::new(),
     };
-    let hash = request.canonical_hash().unwrap();
+    assert_eq!(request.reason.to_string(), "extended offline (8 days)");
+    let hash = request.digest().unwrap();
     assert_eq!(
         hex::encode(hash),
-        "1c0dc57c74a1b6f1072d65aa87c8d2de3ed3ed921c22d6754e5d6f8137ae8b6e"
+        "297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e"
     );
     assert_spec_preimage(
         "vector 8",
-        "5343502d52455345542d524551554553542d56313a0000001173796e632d746573742d636f6e74657874000000387363703a7566766561646a6779677770756a66656e7365337a3665366a777468786d756732366f777668726a6e767a64666a6b6a72713571000000000000002a00000019657874656e646564206f66666c696e6520283820646179732901020304050607080910111213141516000000006553f100",
-        163,
+        "5343502d52455345542d524551554553542d56323a0000001173796e632d746573742d636f6e74657874000000387363703a7566766561646a6779677770756a66656e7365337a3665366a777468786d756732366f777668726a6e767a64666a6b6a72713571000000000000002a000000000000000300000000000000079359dcb9b37147e0c119e478f4d8b8c475c4fa31243e94027ca1077b1e71e8cbfb1e9bac7f42f1a3fe85d081ae5c5f32f1fc95ca63cb90b64fb2c5dd10c4748c00000019657874656e646564206f66666c696e6520283820646179732901020304050607080910111213141516000000006553f100",
+        243,
         &hash,
     );
     assert_reference_signature(
         "vector 8",
         &hash,
-        "adfb7ae6be806d4e7bef5f97a7e996d5b071e31d488ca331b144928119cd137a21071a52305eea42a704daef9cc498e09eec8dec0720ab76bcdb7d88f85dfed2",
+        "03864b3a13df44faf45bdc8d9a62b8cf0e93a4be819819809af5b5b121dad2782e7279246680d0a71411d0fa2c60563557d5e5c11747f67961456b79ccd81310",
     );
+    // Each field the preimage covers changes the hash, and so the signature.
+    let mut other_kp = key_package_hash;
+    other_kp[0] ^= 1;
+    let mut other_replaced = replaced_leaf_key_hash;
+    other_replaced[0] ^= 1;
+    let mut other_nonce = nonce;
+    other_nonce[0] ^= 1;
+    let changed = [
+        ResetRequestPreimage {
+            context_id: "sync-test-contextx",
+            ..request
+        },
+        ResetRequestPreimage {
+            member_did: &other_member,
+            ..request
+        },
+        ResetRequestPreimage {
+            last_known_epoch: 43,
+            ..request
+        },
+        ResetRequestPreimage {
+            reset_counter: 4,
+            ..request
+        },
+        ResetRequestPreimage {
+            member_since: 8,
+            ..request
+        },
+        ResetRequestPreimage {
+            key_package_hash: &other_kp,
+            ..request
+        },
+        ResetRequestPreimage {
+            replaced_leaf_key_hash: &other_replaced,
+            ..request
+        },
+        ResetRequestPreimage {
+            reason: ResetReason::extended_offline(9 * 86_400),
+            ..request
+        },
+        ResetRequestPreimage {
+            nonce: &other_nonce,
+            ..request
+        },
+        ResetRequestPreimage {
+            timestamp: 1_700_000_001,
+            ..request
+        },
+    ];
+    let key = reference_key();
+    let signature = sign_prehash_rfc6979(&key, &hash).unwrap();
+    for (i, changed) in changed.iter().enumerate() {
+        let changed_hash = changed.digest().unwrap();
+        assert_ne!(changed_hash, hash, "field {}", i + 1);
+        assert_ne!(
+            sign_prehash_rfc6979(&key, &changed_hash).unwrap(),
+            signature,
+            "field {}",
+            i + 1
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -606,28 +677,125 @@ fn vector_23_governance_proposal_id() {
         did: DID::from(ID_NEW_MEMBER),
         role: "member".to_owned(),
     };
-    let action_bytes = scp_protocol::jcs::to_vec(&action).unwrap();
+    let action_bytes = wire::encode_action(&action).unwrap();
     assert_eq!(
-        hex::encode(&action_bytes),
+        hex::encode(action_bytes.as_bytes()),
         "7b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d"
     );
-    assert_eq!(action_bytes.len(), 96);
+    assert_eq!(action_bytes.as_bytes().len(), 96);
 
-    let proposal_id = compute_proposal_id(
-        "gov-proposal-context",
-        &DID::from(ID_PROPOSER),
-        &action_bytes,
-        1_700_000_000,
-    );
+    let proposer = Identifier::from_str(ID_PROPOSER).unwrap();
+    // The proposal ID covers no leaf key, so any `leaf_key_hash` yields it.
+    let proposal_id = wire::ProposalPreimage {
+        context_id: "gov-proposal-context",
+        proposer_did: &proposer,
+        action: &action_bytes,
+        anchor_seq: 4,
+        expires_epoch: 7,
+        leaf_key_hash: &[0; 32],
+    }
+    .proposal_id()
+    .unwrap();
     assert_eq!(
         hex::encode(proposal_id),
-        "15ff55609885bc70e5c7828697ce978af7c09b8d12d058fee276822d1d34e7f6"
+        "2c837cf662a1f1c96736d6f5474d335156c85ff9cef56f458de7f54578873d1f"
     );
     assert_spec_preimage(
         "vector 23",
-        "5343502d50524f504f53414c2d56313a00000014676f762d70726f706f73616c2d636f6e74657874000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d000000006553f100",
-        208,
+        "5343502d50524f504f53414c2d56323a00000014676f762d70726f706f73616c2d636f6e74657874000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d00000000000000040000000000000007",
+        216,
         &proposal_id,
+    );
+}
+
+/// §25.2 reference key `index` (0, 1 or 2).
+fn reference_key_at(index: usize) -> P256SecretKey {
+    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &unhex32(REFERENCE_KEYS[index].0))
+}
+
+/// `25-test-vectors.md` Vector 104: the V2 proposal ID over `anchor_seq` and
+/// `expires_epoch`, the proposer's `"SCP-GOVERNANCE-PROPOSAL-V1:"` hash and
+/// signature, and the voter's `"SCP-VOTE-V2:"` hash and signature.
+#[test]
+fn vector_104_proposal_id_and_votes() {
+    const CONTEXT: &str = "ctx-c8f1d78906381578e81851791cd921bf0751992e4f19d34e52a96a725b8b78fc";
+    let action = GovernanceAction::AddMember {
+        did: DID::from(ID_NEW_MEMBER),
+        role: "member".to_owned(),
+    };
+    let proposer = Identifier::from_str(ID_PROPOSER).unwrap();
+    let action_bytes = wire::encode_action(&action).unwrap();
+    let proposer_key = reference_key_at(2);
+    let proposer_leaf = wire::leaf_key_hash(&unhex(REFERENCE_KEYS[2].3).try_into().unwrap());
+    let proposal = wire::ProposalPreimage {
+        context_id: CONTEXT,
+        proposer_did: &proposer,
+        action: &action_bytes,
+        anchor_seq: 4,
+        expires_epoch: 7,
+        leaf_key_hash: &proposer_leaf,
+    };
+    let proposal_id = proposal.proposal_id().unwrap();
+    assert_eq!(
+        hex::encode(proposal_id),
+        "1ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5"
+    );
+    assert_spec_preimage(
+        "vector 104 proposal",
+        "5343502d50524f504f53414c2d56323a000000446374782d63386631643738393036333831353738653831383531373931636439323162663037353139393265346631396433346535326139366137323562386237386663000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d00000000000000040000000000000007",
+        264,
+        &proposal_id,
+    );
+
+    assert_eq!(
+        hex::encode(proposer_leaf),
+        "ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86"
+    );
+    let proposal_digest = proposal.digest().unwrap();
+    assert_spec_preimage(
+        "vector 104 governance proposal",
+        "5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d633866316437383930363338313537386538313835313739316364393231626630373531393932653466313964333465353261393661373235623862373866631ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86",
+        163,
+        &proposal_digest,
+    );
+    assert_eq!(
+        hex::encode(proposal_digest),
+        "6a69f393ae575c39325970247b6ea465736f75e29482ac14f779550e7b7cde1e"
+    );
+    assert_eq!(
+        hex::encode(sign_prehash_rfc6979(&proposer_key, &proposal_digest).unwrap()),
+        "a05b142daf80e030189ff181f1127779535e95c1561f9a676a03e9ce77c51ec466e7d924dfde7b28246a1efcdb37d5881ee7d2588535c3a7fdc4d66ac95d2f91"
+    );
+
+    let voter_key = reference_key_at(1);
+    let voter_leaf = wire::leaf_key_hash(&unhex(REFERENCE_KEYS[1].3).try_into().unwrap());
+    assert_eq!(
+        hex::encode(voter_leaf),
+        "77a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d63"
+    );
+    let vote_digest = wire::VotePreimage {
+        context_id: CONTEXT,
+        proposal_id: &proposal_id,
+        vote: wire::VoteChoice::Approve,
+        voter_did: &Identifier::from_str(ID_VOTER).unwrap(),
+        leaf_key_hash: &voter_leaf,
+        expires_epoch: 7,
+    }
+    .digest()
+    .unwrap();
+    assert_spec_preimage(
+        "vector 104 vote",
+        "5343502d564f54452d56323a000000446374782d633866316437383930363338313537386538313835313739316364393231626630373531393932653466313964333465353261393661373235623862373866631ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a500000000387363703a6262786b70796576786b636f366f647776646471676c7566337567326133716a336c61636e346f6c677874707368756b3461366177a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d630000000000000007",
+        217,
+        &vote_digest,
+    );
+    assert_eq!(
+        hex::encode(vote_digest),
+        "302a6dab8e2e96571784080d0c9daac91e1e9433599c0e1ed9e9888f066c505e"
+    );
+    assert_eq!(
+        hex::encode(sign_prehash_rfc6979(&voter_key, &vote_digest).unwrap()),
+        "64f2f7b9df6370e06cdf4958879c2a08f9451e44b8549d8520a1d66dc945c5fd68549ff372d24d251416ce2c1d8100cc0c14dc151c5c901f72d13e615e01904d"
     );
 }
 
@@ -1382,7 +1550,9 @@ fn vector_61_challenge_request() {
     let expected = ExpectedOutput::SchemaMatch {
         schema: serde_json::json!({"type": "object", "required": ["name", "count"]}),
     };
-    let expected_jcs = hex::encode(scp_protocol::jcs::to_vec(&expected).unwrap());
+    let expected_jcs = hex::encode(
+        scp_protocol::jcs::to_vec(&expected, scp_protocol::jcs::IntegerBound::Exact).unwrap(),
+    );
     assert!(!VR_HEX.contains(&expected_jcs));
     assert_eq!(
         hex::encode(challenge_request_signing_digest(&request).unwrap()),
@@ -1981,7 +2151,10 @@ fn domain_separators_are_all_unique() {
     let hash_domains = [
         "SCP-INNER-ENVELOPE-V1:",
         "SCP-VOTE-V1:",
-        "SCP-RESET-REQUEST-V1:",
+        "SCP-RESET-REQUEST-V2:",
+        "SCP-PROPOSAL-V2:",
+        "SCP-GOVERNANCE-PROPOSAL-V1:",
+        "SCP-VOTE-V2:",
         "SCP-KEY-CONTINUITY-V1:",
         "SCP-PROPOSAL-V1:",
         "SCP-ATTESTATION-V1:",

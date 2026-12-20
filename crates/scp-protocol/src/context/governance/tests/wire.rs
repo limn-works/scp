@@ -1,0 +1,2444 @@
+//! Tests of the governance wire layer (SCP-331).
+//!
+//! Expected bytes come from `rmpv`, an independent `MessagePack` encoder that
+//! writes the shortest header for every item, or from hand-written bytes.
+//! Expected sizes and hashes are literals from `05-contexts.md` §5.9.1,
+//! `07-trust-validation-and-capabilities.md` §7.3.1.1, and
+//! `25-test-vectors.md` Vectors 8 and 104, or were computed outside this
+//! crate.
+
+use std::str::FromStr;
+
+use rmpv::Value;
+use scp_did::{DID, Identifier};
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::context::governance::DeadlockJustification;
+use crate::context::params::{ContextParams, GovernanceModel};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+/// The fixture proposer of `25-test-vectors.md` §25.1.
+const PROPOSER: &str = "scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa";
+/// The fixture new member of §25.1.
+const NEW_MEMBER: &str = "scp:ykcz3x3dycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja";
+/// The fixture voter of Vector 104.
+const VOTER: &str = "scp:bbxkpyevxkco6odwvddqgluf3ug2a3qj3lacn4olgxtpshuk4a6a";
+/// The identifier of Vector 8.
+const SYNC_MEMBER: &str = "scp:ufveadjgygwpujfense3z6e6jwthxmug26owvhrjnvzdfjkjrq5q";
+/// Vector 104's context.
+const V104_CONTEXT: &str = "ctx-c8f1d78906381578e81851791cd921bf0751992e4f19d34e52a96a725b8b78fc";
+
+/// The 96 bytes of Vector 23's `AddMember` action.
+const ADD_MEMBER_JSON: &str = r#"{"AddMember":{"did":"scp:ykcz3x3dycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja","role":"member"}}"#;
+
+/// The fixture identifiers, parsed once per test.
+#[derive(Clone, Copy)]
+struct Fx {
+    proposer: Identifier,
+    new_member: Identifier,
+    voter: Identifier,
+    sync_member: Identifier,
+}
+
+fn fx() -> BoxResult<Fx> {
+    Ok(Fx {
+        proposer: Identifier::from_str(PROPOSER)?,
+        new_member: Identifier::from_str(NEW_MEMBER)?,
+        voter: Identifier::from_str(VOTER)?,
+        sync_member: Identifier::from_str(SYNC_MEMBER)?,
+    })
+}
+
+impl Fx {
+    const fn vote(self, choice: VoteChoice, expires_epoch: u64) -> VoteRecord {
+        VoteRecord {
+            voter_did: self.voter,
+            vote: choice,
+            leaf_key_hash: [0x11; 32],
+            expires_epoch,
+            signature: [0x22; 64],
+        }
+    }
+
+    const fn block(self, anchor_seq: u64, expires_epoch: u64) -> BlockProposalRecord {
+        BlockProposalRecord {
+            proposer_did: self.proposer,
+            anchor_seq,
+            expires_epoch,
+            leaf_key_hash: [0x33; 32],
+            signature: [0x44; 64],
+        }
+    }
+
+    const fn approval(self, expires_epoch: u64) -> ApprovalRecord {
+        ApprovalRecord {
+            voter_did: self.voter,
+            leaf_key_hash: [0x11; 32],
+            expires_epoch,
+            signature: [0x22; 64],
+        }
+    }
+
+    const fn proposal(
+        self,
+        action: ActionBytes,
+        anchor_seq: u64,
+        expires_epoch: u64,
+    ) -> ProposalRecord {
+        ProposalRecord {
+            proposer_did: self.proposer,
+            action,
+            anchor_seq,
+            expires_epoch,
+            leaf_key_hash: [0x33; 32],
+            signature: [0x44; 64],
+            child_params: None,
+        }
+    }
+
+    const fn reset(self, reason: ResetReason, ints: u64) -> ResetRequestRecord {
+        ResetRequestRecord {
+            member_did: self.new_member,
+            last_known_epoch: ints,
+            reset_counter: ints,
+            member_since: ints,
+            key_package_hash: [0x55; 32],
+            replaced_leaf_key_hash: [0x66; 32],
+            reason,
+            nonce: [0x77; 16],
+            timestamp: ints,
+            signature: [0x88; 64],
+        }
+    }
+
+    fn max_votes_body(self) -> GovernanceBody {
+        GovernanceBody::Proposal {
+            proposal: self.block(u64::MAX, u64::MAX),
+            approvals: vec![self.approval(u64::MAX); MAX_GOVERNANCE_APPROVALS],
+            leaves: leaves_of_array_len(MAX_GOVERNANCE_LEAF_BYTES),
+        }
+    }
+
+    /// The largest reset-request record a member can sign: its 75-byte
+    /// reason is the longest text form, and every integer is a uint64.
+    fn max_reset(self) -> BoxResult<ResetRequestRecord> {
+        Ok(self.reset(every_source_failed()?, u64::MAX))
+    }
+}
+
+/// `catch-up failed (tried: relay-backfill, peer-request,
+/// welcome-fast-forward)`, the longest reason text form.
+fn every_source_failed() -> BoxResult<ResetReason> {
+    Ok(ResetReason::CatchUpFailed {
+        sources: CatchUpSources::new(&CatchUpSource::ALL)?,
+    })
+}
+
+const EIGHT_DAYS: ResetReason = ResetReason::extended_offline(691_200);
+
+fn mp(value: &Value) -> BoxResult<Vec<u8>> {
+    let mut out = Vec::new();
+    rmpv::encode::write_value(&mut out, value)?;
+    Ok(out)
+}
+
+fn bin(bytes: &[u8]) -> Value {
+    Value::Binary(bytes.to_vec())
+}
+
+fn text(s: &str) -> Value {
+    Value::String(s.into())
+}
+
+fn uint(n: u64) -> Value {
+    Value::Integer(n.into())
+}
+
+fn unhex(s: &str) -> BoxResult<Vec<u8>> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| Ok(u8::from_str_radix(s.get(i..i + 2).ok_or("odd hex")?, 16)?))
+        .collect()
+}
+
+fn arr32(hex: &str) -> BoxResult<[u8; 32]> {
+    unhex(hex)?.try_into().map_err(|_| "not 32 bytes".into())
+}
+
+/// Returns the error of `result`, or fails the test when it is `Ok`.
+fn err_of<T: std::fmt::Debug>(
+    result: Result<T, GovernanceWireError>,
+) -> BoxResult<GovernanceWireError> {
+    match result {
+        Ok(value) => Err(format!("expected an error, got {value:?}").into()),
+        Err(err) => Ok(err),
+    }
+}
+
+/// A `CloseContext` action whose RFC 8785 form is exactly `len` bytes.
+fn close_action_of_len(len: usize) -> BoxResult<ActionBytes> {
+    // {"CloseContext":{"reason":"…"}} is 30 bytes around the reason.
+    let action = encode_action(&GovernanceAction::CloseContext {
+        reason: Some("r".repeat(len - 30)),
+    })?;
+    assert_eq!(action.as_bytes().len(), len);
+    Ok(action)
+}
+
+fn child_action() -> BoxResult<ActionBytes> {
+    Ok(encode_action(&GovernanceAction::CreateChildContext {
+        params: Box::default(),
+    })?)
+}
+
+fn add_member_action() -> BoxResult<ActionBytes> {
+    Ok(encode_action(&add_member(NEW_MEMBER))?)
+}
+
+fn vote_value(record: &VoteRecord) -> Value {
+    Value::Array(vec![
+        text(&record.voter_did.to_string()),
+        uint(u64::from(record.vote.as_byte())),
+        bin(&record.leaf_key_hash),
+        uint(record.expires_epoch),
+        bin(&record.signature),
+    ])
+}
+
+fn block_value(record: &BlockProposalRecord) -> Value {
+    Value::Array(vec![
+        text(&record.proposer_did.to_string()),
+        uint(record.anchor_seq),
+        uint(record.expires_epoch),
+        bin(&record.leaf_key_hash),
+        bin(&record.signature),
+    ])
+}
+
+fn proposal_items(record: &ProposalRecord) -> Vec<Value> {
+    proposal_items_with_action(record, record.action.as_bytes())
+}
+
+/// The items of `record` with `action_bytes` in place of its action, for
+/// bytes no `ActionBytes` can hold.
+fn proposal_items_with_action(record: &ProposalRecord, action_bytes: &[u8]) -> Vec<Value> {
+    let mut items = vec![
+        text(&record.proposer_did.to_string()),
+        bin(action_bytes),
+        uint(record.anchor_seq),
+        uint(record.expires_epoch),
+        bin(&record.leaf_key_hash),
+        bin(&record.signature),
+    ];
+    if let Some(child_params) = &record.child_params {
+        items.push(bin(child_params));
+    }
+    items
+}
+
+fn reset_value(record: &ResetRequestRecord) -> Value {
+    reset_value_with_reason(record, &record.reason.to_string())
+}
+
+/// The items of `record` with `reason` in place of its reason's text form,
+/// for text no `ResetReason` writes.
+fn reset_value_with_reason(record: &ResetRequestRecord, reason: &str) -> Value {
+    Value::Array(vec![
+        text(&record.member_did.to_string()),
+        uint(record.last_known_epoch),
+        uint(record.reset_counter),
+        uint(record.member_since),
+        bin(&record.key_package_hash),
+        bin(&record.replaced_leaf_key_hash),
+        text(reason),
+        bin(&record.nonce),
+        uint(record.timestamp),
+        bin(&record.signature),
+    ])
+}
+
+fn body_value(body: &GovernanceBody) -> Value {
+    let leaves = Value::Array(body.leaves().iter().map(|l| bin(l)).collect());
+    match body {
+        GovernanceBody::Proposal {
+            proposal,
+            approvals,
+            ..
+        } => Value::Array(vec![
+            block_value(proposal),
+            Value::Array(
+                approvals
+                    .iter()
+                    .map(|a| vote_value(&VoteRecord::from(*a)))
+                    .collect(),
+            ),
+            leaves,
+            Value::Array(Vec::new()),
+        ]),
+        GovernanceBody::NoProposal { reset_requests, .. } => Value::Array(vec![
+            Value::Nil,
+            Value::Array(Vec::new()),
+            leaves,
+            Value::Array(reset_requests.iter().map(reset_value).collect()),
+        ]),
+    }
+}
+
+/// A body of the four given items, written by `rmpv`.
+fn raw_body(
+    proposal: Value,
+    votes: Vec<Value>,
+    leaves: Vec<Value>,
+    resets: Vec<Value>,
+) -> BoxResult<Vec<u8>> {
+    mp(&Value::Array(vec![
+        proposal,
+        Value::Array(votes),
+        Value::Array(leaves),
+        Value::Array(resets),
+    ]))
+}
+
+/// A vote message whose vote record is `items`, written by `rmpv`.
+fn raw_vote_message(items: Value) -> BoxResult<Vec<u8>> {
+    mp(&Value::Array(vec![bin(&[0; 32]), items]))
+}
+
+/// The items of a vote record with item `index` replaced by `value`.
+fn vote_items_with(f: Fx, index: usize, value: Value) -> Value {
+    let mut items = vote_value(&f.vote(VoteChoice::Approve, 7));
+    if let Value::Array(fields) = &mut items {
+        fields[index] = value;
+    }
+    items
+}
+
+/// Encodes `body`, checks the bytes against `rmpv`'s encoding of the same
+/// items, decodes them back, and returns them.
+fn round_trip(body: &GovernanceBody) -> BoxResult<Vec<u8>> {
+    let bytes = body.encode()?;
+    assert_eq!(bytes, mp(&body_value(body))?);
+    assert_eq!(&GovernanceBody::decode(&bytes)?, body);
+    Ok(bytes)
+}
+
+/// One leaf whose leaves array, header included, takes `array_len` bytes.
+fn leaves_of_array_len(array_len: usize) -> Vec<Vec<u8>> {
+    // fixarray (1) + bin16 header (3) + payload.
+    vec![vec![0xab; array_len - 4]]
+}
+
+/// The nil-proposal body of one leaf, with the leaf's `bin8` header at index 4.
+const SMALL_BODY: [u8; 8] = [0x94, 0xc0, 0x90, 0x91, 0xc4, 0x01, 0xaa, 0x90];
+
+// ---------------------------------------------------------------------------
+// Criterion 2: layouts, round trips and sizes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn body_with_nil_proposal_and_zero_votes_round_trips() -> TestResult {
+    let body = GovernanceBody::NoProposal {
+        leaves: vec![b"leaf".to_vec()],
+        reset_requests: Vec::new(),
+    };
+    // Hand-written: fixarray 4, nil, fixarray 0, fixarray 1 [bin8 4 "leaf"],
+    // fixarray 0.
+    let expected = [
+        0x94, 0xc0, 0x90, 0x91, 0xc4, 0x04, b'l', b'e', b'a', b'f', 0x90,
+    ];
+    assert_eq!(round_trip(&body)?, expected);
+    Ok(())
+}
+
+#[test]
+fn body_with_96_votes_round_trips() -> TestResult {
+    let f = fx()?;
+    let body = GovernanceBody::Proposal {
+        proposal: f.block(4, 7),
+        approvals: vec![f.approval(7); 96],
+        leaves: vec![b"leaf".to_vec()],
+    };
+    let bytes = round_trip(&body)?;
+    let mut block_bytes = Vec::new();
+    f.block(4, 7).write(&mut block_bytes)?;
+    // array16 header for 96 votes.
+    let votes_at = 1 + block_bytes.len();
+    assert_eq!(
+        bytes.get(votes_at..votes_at + 3),
+        Some(&[0xdc, 0x00, 0x60][..])
+    );
+    Ok(())
+}
+
+#[test]
+fn body_with_16_leaves_round_trips() -> TestResult {
+    let f = fx()?;
+    round_trip(&GovernanceBody::Proposal {
+        proposal: f.block(4, 7),
+        approvals: vec![f.approval(7)],
+        leaves: (0u8..16).map(|i| vec![i; 300]).collect(),
+    })?;
+    Ok(())
+}
+
+#[test]
+fn body_with_16_reset_requests_round_trips() -> TestResult {
+    let f = fx()?;
+    round_trip(&GovernanceBody::NoProposal {
+        leaves: (0u8..16).map(|i| vec![i; 40]).collect(),
+        reset_requests: vec![f.reset(EIGHT_DAYS, 42); 16],
+    })?;
+    Ok(())
+}
+
+#[test]
+fn vote_record_with_uint64_expiry_encodes_in_169_bytes() -> TestResult {
+    let f = fx()?;
+    let message = VoteMessage {
+        proposal_id: [0x99; 32],
+        vote: f.vote(VoteChoice::Withdraw, u64::MAX),
+    };
+    let bytes = message.encode()?;
+    assert_eq!(
+        bytes,
+        mp(&Value::Array(vec![
+            bin(&message.proposal_id),
+            vote_value(&message.vote)
+        ]))?
+    );
+    // Message: fixarray (1) + bin8 32 (34) + the vote record.
+    assert_eq!(bytes.len() - 1 - 34, 169);
+    assert_eq!(VoteMessage::decode(&bytes)?, message);
+    Ok(())
+}
+
+#[test]
+fn proposal_record_with_uint64_integers_encodes_in_180_plus_action_bytes() -> TestResult {
+    let record = fx()?.proposal(close_action_of_len(300)?, u64::MAX, u64::MAX);
+    let bytes = record.encode()?;
+    assert_eq!(bytes, mp(&Value::Array(proposal_items(&record)))?);
+    assert_eq!(bytes.len(), 180 + 300);
+    assert_eq!(ProposalRecord::decode(&bytes)?, record);
+    Ok(())
+}
+
+#[test]
+fn proposal_record_with_largest_action_encodes_in_180_plus_8192() -> TestResult {
+    let action = close_action_of_len(MAX_GOVERNANCE_ACTION_BYTES)?;
+    let record = fx()?.proposal(action, u64::MAX, u64::MAX);
+    let bytes = record.encode()?;
+    assert_eq!(bytes.len(), 180 + 8_192);
+    assert_eq!(ProposalRecord::decode(&bytes)?, record);
+    Ok(())
+}
+
+#[test]
+fn proposal_record_for_create_child_context_holds_seven_items() -> TestResult {
+    let mut record = fx()?.proposal(child_action()?, 4, 7);
+    record.child_params = Some(vec![0x5a; 200]);
+    let bytes = record.encode()?;
+    assert_eq!(bytes.first(), Some(&0x97));
+    assert_eq!(bytes, mp(&Value::Array(proposal_items(&record)))?);
+    assert_eq!(ProposalRecord::decode(&bytes)?, record);
+    Ok(())
+}
+
+#[test]
+fn proposal_record_rejects_child_params_over_limit() -> TestResult {
+    let mut record = fx()?.proposal(child_action()?, 4, 7);
+    record.child_params = Some(vec![0; MAX_CHILD_PARAMS_BYTES + 1]);
+    let expected = GovernanceWireError::ChildParamsTooLarge {
+        size: MAX_CHILD_PARAMS_BYTES + 1,
+        max: MAX_CHILD_PARAMS_BYTES,
+    };
+    assert_eq!(record.encode(), Err(expected.clone()));
+    let bytes = mp(&Value::Array(proposal_items(&record)))?;
+    assert_eq!(ProposalRecord::decode(&bytes), Err(expected));
+    Ok(())
+}
+
+#[test]
+fn block_proposal_record_with_uint64_integers_encodes_in_177_bytes() -> TestResult {
+    let f = fx()?;
+    let record = f.block(u64::MAX, u64::MAX);
+    let mut bytes = Vec::new();
+    record.write(&mut bytes)?;
+    assert_eq!(bytes, mp(&block_value(&record))?);
+    assert_eq!(bytes.len(), 177);
+    // The proposal record with the same values, less its action bytes.
+    let full = f.proposal(close_action_of_len(300)?, u64::MAX, u64::MAX);
+    assert_eq!(full.to_block_record(), record);
+    Ok(())
+}
+
+/// Spec 07 §7.3.1.1 sizes the reset-request record at its 256-byte `reason`
+/// bound: 506 bytes. No `ResetReason` writes 256 bytes (its longest text form
+/// is 75), so the 506 bytes are written by `rmpv`; the decoder accepts the
+/// length and then refuses the text, which is neither text form.
+#[test]
+fn reset_request_record_with_256_byte_reason_is_506_bytes_and_refused() -> TestResult {
+    let record = fx()?.max_reset()?;
+    let bytes = mp(&reset_value_with_reason(
+        &record,
+        &"x".repeat(MAX_RESET_REASON_BYTES),
+    ))?;
+    assert_eq!(bytes.len(), 506);
+    assert_eq!(
+        ResetRequestRecord::decode(&bytes),
+        Err(GovernanceWireError::InvalidReason(
+            ResetReasonError::NotATextForm
+        ))
+    );
+    Ok(())
+}
+
+/// The largest record a member signs: the 506-byte layout with a 75-byte
+/// reason in a `str8` header, 506 − (3 + 256) + (2 + 75) = 324 bytes.
+#[test]
+fn largest_signable_reset_request_record_encodes_in_324_bytes() -> TestResult {
+    let record = fx()?.max_reset()?;
+    let bytes = record.encode()?;
+    assert_eq!(bytes, mp(&reset_value(&record))?);
+    assert_eq!(bytes.len(), 324);
+    assert_eq!(ResetRequestRecord::decode(&bytes)?, record);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Criterion 3: one rejection each
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decoder_rejects_non_minimal_string_header() -> TestResult {
+    // voter_did written with str16 although str8 holds 56 bytes.
+    let message = VoteMessage {
+        proposal_id: [0; 32],
+        vote: fx()?.vote(VoteChoice::Approve, 7),
+    };
+    let mut bytes = message.encode()?;
+    let at = 1 + 34 + 1;
+    assert_eq!(bytes.get(at..at + 2), Some(&[0xd9, 56][..]));
+    bytes.splice(at..at + 2, [0xda, 0x00, 56]);
+    assert_eq!(
+        VoteMessage::decode(&bytes),
+        Err(GovernanceWireError::NonMinimalHeader { item: Item::String })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_non_minimal_binary_header() {
+    // A 1-byte leaf written with bin16.
+    let bytes = [0x94, 0xc0, 0x90, 0x91, 0xc5, 0x00, 0x01, 0xaa, 0x90];
+    assert_eq!(
+        GovernanceBody::decode(&bytes),
+        Err(GovernanceWireError::NonMinimalHeader { item: Item::Binary })
+    );
+}
+
+#[test]
+fn decoder_rejects_non_minimal_array_header() {
+    // The body array written with array16 although fixarray holds 4.
+    let mut bytes = SMALL_BODY.to_vec();
+    bytes.splice(0..1, [0xdc, 0x00, 0x04]);
+    assert_eq!(
+        GovernanceBody::decode(&bytes),
+        Err(GovernanceWireError::NonMinimalHeader { item: Item::Array })
+    );
+}
+
+#[test]
+fn decoder_rejects_non_minimal_integer_header() -> TestResult {
+    // expires_epoch 7 written as uint8 although a positive fixint holds it.
+    let mut bytes = VoteMessage {
+        proposal_id: [0; 32],
+        vote: fx()?.vote(VoteChoice::Approve, 7),
+    }
+    .encode()?;
+    let at = 1 + 34 + 1 + 58 + 1 + 34;
+    assert_eq!(bytes.get(at), Some(&0x07));
+    bytes.splice(at..=at, [0xcc, 0x07]);
+    assert_eq!(
+        VoteMessage::decode(&bytes),
+        Err(GovernanceWireError::NonMinimalHeader {
+            item: Item::Integer
+        })
+    );
+    Ok(())
+}
+
+/// A header of `marker` followed by the big-endian `value` in `width` bytes.
+fn header(marker: u8, width: usize, value: u64) -> Vec<u8> {
+    let mut out = vec![marker];
+    out.extend_from_slice(&value.to_be_bytes()[8 - width..]);
+    out
+}
+
+/// The decoder's answer to a header that is longer than its value needs.
+const fn non_minimal<T>(item: Item) -> Result<T, GovernanceWireError> {
+    Err(GovernanceWireError::NonMinimalHeader { item })
+}
+
+/// Every multi-byte header width, at the least value it may carry and one
+/// below it: the first is accepted, the second is `NonMinimalHeader`.
+#[test]
+fn every_header_width_rejects_a_value_one_below_its_minimum() -> TestResult {
+    for (marker, width, min) in [
+        (0xcc, 1, 1u64 << 7),
+        (0xcd, 2, 1 << 8),
+        (0xce, 4, 1 << 16),
+        (0xcf, 8, 1 << 32),
+    ] {
+        assert_eq!(
+            Reader::new(&header(marker, width, min)).uint(),
+            Ok(min),
+            "{marker:#x}"
+        );
+        assert_eq!(
+            Reader::new(&header(marker, width, min - 1)).uint(),
+            non_minimal(Item::Integer),
+            "{marker:#x}"
+        );
+    }
+    for (marker, width, min) in [(0xd9, 1, 32usize), (0xda, 2, 1 << 8), (0xdb, 4, 1 << 16)] {
+        for len in [min, min - 1] {
+            let mut bytes = header(marker, width, u64::try_from(len)?);
+            bytes.resize(bytes.len() + len, b'a');
+            let want = if len == min {
+                Ok(len)
+            } else {
+                non_minimal(Item::String)
+            };
+            assert_eq!(
+                Reader::new(&bytes).str(Field::Reason).map(str::len),
+                want,
+                "{marker:#x}"
+            );
+        }
+    }
+    for (marker, width, min) in [(0xc5, 2, 1usize << 8), (0xc6, 4, 1 << 16)] {
+        for len in [min, min - 1] {
+            let mut bytes = header(marker, width, u64::try_from(len)?);
+            bytes.resize(bytes.len() + len, 0xaa);
+            let want = if len == min {
+                Ok(len)
+            } else {
+                non_minimal(Item::Binary)
+            };
+            assert_eq!(
+                Reader::new(&bytes).bin().map(<[u8]>::len),
+                want,
+                "{marker:#x}"
+            );
+        }
+    }
+    for (marker, width, min) in [(0xdc, 2, 16usize), (0xdd, 4, 1 << 16)] {
+        let at_min = header(marker, width, u64::try_from(min)?);
+        assert_eq!(Reader::new(&at_min).array(), Ok(min), "{marker:#x}");
+        let below = header(marker, width, u64::try_from(min - 1)?);
+        assert_eq!(
+            Reader::new(&below).array(),
+            non_minimal(Item::Array),
+            "{marker:#x}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_vote_record_of_other_than_five_items() -> TestResult {
+    let mut items = vote_value(&fx()?.vote(VoteChoice::Approve, 7));
+    if let Value::Array(fields) = &mut items {
+        fields.pop();
+    }
+    assert_eq!(
+        VoteMessage::decode(&raw_vote_message(items)?),
+        Err(GovernanceWireError::ItemCount {
+            record: Record::Vote,
+            found: 4
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_vote_message_of_other_than_two_items() -> TestResult {
+    let vote = vote_value(&fx()?.vote(VoteChoice::Approve, 7));
+    let bytes = mp(&Value::Array(vec![bin(&[0; 32]), vote, Value::Nil]))?;
+    assert_eq!(
+        VoteMessage::decode(&bytes),
+        Err(GovernanceWireError::ItemCount {
+            record: Record::VoteMessage,
+            found: 3
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_reset_request_record_of_other_than_ten_items() -> TestResult {
+    let mut record = reset_value(&fx()?.reset(EIGHT_DAYS, 1));
+    if let Value::Array(items) = &mut record {
+        items.pop();
+    }
+    let bytes = raw_body(Value::Nil, Vec::new(), vec![bin(b"l")], vec![record])?;
+    assert_eq!(
+        GovernanceBody::decode(&bytes),
+        Err(GovernanceWireError::ItemCount {
+            record: Record::ResetRequest,
+            found: 9
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_trailing_bytes_after_body() {
+    let mut bytes = SMALL_BODY.to_vec();
+    bytes.push(0x00);
+    assert_eq!(
+        GovernanceBody::decode(&bytes),
+        Err(GovernanceWireError::TrailingBytes {
+            record: Record::Body,
+            count: 1
+        })
+    );
+}
+
+#[test]
+fn decoder_rejects_body_array_of_other_than_four_items() {
+    let three = [0x93, 0xc0, 0x90, 0x91, 0xc4, 0x01, 0xaa];
+    let five = [0x95, 0xc0, 0x90, 0x91, 0xc4, 0x01, 0xaa, 0x90, 0x90];
+    for (bytes, found) in [(&three[..], 3), (&five[..], 5)] {
+        assert_eq!(
+            GovernanceBody::decode(bytes),
+            Err(GovernanceWireError::ItemCount {
+                record: Record::Body,
+                found
+            })
+        );
+    }
+}
+
+#[test]
+fn decoder_rejects_leaf_key_hash_of_wrong_length() -> TestResult {
+    let bytes = raw_vote_message(vote_items_with(fx()?, 2, bin(&[0x11; 31])))?;
+    assert_eq!(
+        VoteMessage::decode(&bytes),
+        Err(GovernanceWireError::FieldLength {
+            field: Field::LeafKeyHash,
+            expected: 32,
+            found: 31
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_signature_of_wrong_length() -> TestResult {
+    let bytes = raw_vote_message(vote_items_with(fx()?, 4, bin(&[0x22; 65])))?;
+    assert_eq!(
+        VoteMessage::decode(&bytes),
+        Err(GovernanceWireError::FieldLength {
+            field: Field::Signature,
+            expected: 64,
+            found: 65
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_vote_choice_above_2() -> TestResult {
+    let bytes = raw_vote_message(vote_items_with(fx()?, 1, uint(3)))?;
+    assert_eq!(
+        VoteMessage::decode(&bytes),
+        Err(GovernanceWireError::VoteChoice { value: 3 })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_more_than_96_votes() -> TestResult {
+    let f = fx()?;
+    let votes = vec![vote_value(&f.vote(VoteChoice::Approve, 7)); 97];
+    let bytes = raw_body(
+        block_value(&f.block(4, 7)),
+        votes,
+        vec![bin(b"l")],
+        Vec::new(),
+    )?;
+    assert_eq!(
+        GovernanceBody::decode(&bytes),
+        Err(GovernanceWireError::TooManyVotes {
+            count: 97,
+            max: MAX_GOVERNANCE_APPROVALS
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_more_than_16_leaves() -> TestResult {
+    let leaves = (0..17).map(|_| bin(b"l")).collect();
+    let bytes = raw_body(Value::Nil, Vec::new(), leaves, Vec::new())?;
+    assert_eq!(
+        GovernanceBody::decode(&bytes),
+        Err(GovernanceWireError::TooManyLeaves {
+            count: 17,
+            max: MAX_GOVERNANCE_LEAVES_PER_COMMIT
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_action_bytes_longer_than_8192() -> TestResult {
+    let action = close_action_of_len(MAX_GOVERNANCE_ACTION_BYTES)?;
+    let record = fx()?.proposal(action, 4, 7);
+    let mut long = record.action.as_bytes().to_vec();
+    long.push(b' ');
+    let bytes = mp(&Value::Array(proposal_items_with_action(&record, &long)))?;
+    assert_eq!(
+        ProposalRecord::decode(&bytes),
+        Err(GovernanceWireError::ActionTooLarge {
+            size: 8_193,
+            max: MAX_GOVERNANCE_ACTION_BYTES
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_proposal_record_of_wrong_item_count() -> TestResult {
+    let f = fx()?;
+    let plain = f.proposal(add_member_action()?, 4, 7);
+    let mut child = f.proposal(child_action()?, 4, 7);
+    child.child_params = Some(vec![1, 2, 3]);
+
+    let mut five = proposal_items(&plain);
+    five.pop();
+    let mut eight = proposal_items(&child);
+    eight.push(bin(&[1]));
+    for (items, found) in [(five, 5), (eight, 8)] {
+        assert_eq!(
+            ProposalRecord::decode(&mp(&Value::Array(items))?),
+            Err(GovernanceWireError::ItemCount {
+                record: Record::Proposal,
+                found
+            }),
+            "{found} items"
+        );
+    }
+    Ok(())
+}
+
+/// Seven items for an action other than `CreateChildContext`, or six for
+/// one, is a `child_params` mismatch, not an item count the layout forbids.
+#[test]
+fn proposal_record_rejects_child_params_mismatch() -> TestResult {
+    let f = fx()?;
+    let plain = f.proposal(add_member_action()?, 4, 7);
+    let mut child = f.proposal(child_action()?, 4, 7);
+    child.child_params = Some(vec![1, 2, 3]);
+
+    let mut plain_seven = proposal_items(&plain);
+    plain_seven.push(bin(&[1, 2, 3]));
+    let mut child_six = proposal_items(&child);
+    child_six.pop();
+    for (items, create_child_context) in [(plain_seven, false), (child_six, true)] {
+        assert_eq!(
+            ProposalRecord::decode(&mp(&Value::Array(items))?),
+            Err(GovernanceWireError::ChildParamsMismatch {
+                create_child_context
+            }),
+            "CreateChildContext: {create_child_context}"
+        );
+    }
+    // The encoder refuses the same mismatches.
+    let mut plain_with_child = plain;
+    plain_with_child.child_params = Some(vec![1]);
+    assert_eq!(
+        plain_with_child.encode(),
+        Err(GovernanceWireError::ChildParamsMismatch {
+            create_child_context: false
+        })
+    );
+    child.child_params = None;
+    assert_eq!(
+        child.encode(),
+        Err(GovernanceWireError::ChildParamsMismatch {
+            create_child_context: true
+        })
+    );
+    Ok(())
+}
+
+/// `MAX_CHILD_PARAMS_BYTES` is the literal of `05-contexts.md` §5.9.1: a
+/// record carries 67,164 bytes of `child_params` and refuses 67,165.
+#[test]
+fn child_params_limit_is_67164_bytes() -> TestResult {
+    let mut record = fx()?.proposal(child_action()?, 4, 7);
+    record.child_params = Some(vec![0x5a; 67_164]);
+    let bytes = record.encode()?;
+    assert_eq!(ProposalRecord::decode(&bytes)?, record);
+    record.child_params = Some(vec![0x5a; 67_165]);
+    let expected = GovernanceWireError::ChildParamsTooLarge {
+        size: 67_165,
+        max: 67_164,
+    };
+    assert_eq!(record.encode(), Err(expected.clone()));
+    let bytes = mp(&Value::Array(proposal_items(&record)))?;
+    assert_eq!(ProposalRecord::decode(&bytes), Err(expected));
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_block_proposal_record_of_other_than_five_items() -> TestResult {
+    let mut record = block_value(&fx()?.block(4, 7));
+    if let Value::Array(items) = &mut record {
+        items.pop();
+    }
+    let bytes = raw_body(record, Vec::new(), vec![bin(b"l")], Vec::new())?;
+    assert_eq!(
+        GovernanceBody::decode(&bytes),
+        Err(GovernanceWireError::ItemCount {
+            record: Record::BlockProposal,
+            found: 4
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_reset_reason_longer_than_256() -> TestResult {
+    let record = fx()?.reset(EIGHT_DAYS, 1);
+    let bytes = raw_body(
+        Value::Nil,
+        Vec::new(),
+        vec![bin(b"l")],
+        vec![reset_value_with_reason(&record, &"x".repeat(257))],
+    )?;
+    assert_eq!(
+        GovernanceBody::decode(&bytes),
+        Err(GovernanceWireError::ResetReasonTooLong {
+            size: 257,
+            max: MAX_RESET_REASON_BYTES,
+        })
+    );
+    Ok(())
+}
+
+/// A reason of at most 256 bytes that is not one of the two text forms is
+/// refused at decode, with the parser's own error.
+#[test]
+fn decoder_rejects_reset_reason_of_neither_text_form() -> TestResult {
+    let record = fx()?.reset(EIGHT_DAYS, 1);
+    for (text, error) in [
+        ("governance action", ResetReasonError::NotATextForm),
+        (
+            "catch-up failed (tried: gossip)",
+            ResetReasonError::UnknownSource { position: 0 },
+        ),
+    ] {
+        let bytes = mp(&reset_value_with_reason(&record, text))?;
+        assert_eq!(
+            ResetRequestRecord::decode(&bytes),
+            Err(GovernanceWireError::InvalidReason(error)),
+            "{text:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_votes_with_nil_proposal() -> TestResult {
+    let votes = vec![vote_value(&fx()?.vote(VoteChoice::Approve, 7))];
+    let bytes = raw_body(Value::Nil, votes, vec![bin(b"l")], Vec::new())?;
+    assert_eq!(
+        GovernanceBody::decode(&bytes),
+        Err(GovernanceWireError::VotesWithoutProposal)
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_reset_requests_with_proposal() -> TestResult {
+    let f = fx()?;
+    let resets = vec![reset_value(&f.reset(EIGHT_DAYS, 1))];
+    let bytes = raw_body(
+        block_value(&f.block(4, 7)),
+        Vec::new(),
+        vec![bin(b"l")],
+        resets,
+    )?;
+    assert_eq!(
+        GovernanceBody::decode(&bytes),
+        Err(GovernanceWireError::ResetRequestsWithProposal)
+    );
+    Ok(())
+}
+
+#[test]
+fn body_rejects_votes_other_than_approve() -> TestResult {
+    let f = fx()?;
+    for choice in [VoteChoice::Reject, VoteChoice::Withdraw] {
+        let votes = vec![
+            vote_value(&f.vote(VoteChoice::Approve, 7)),
+            vote_value(&f.vote(choice, 7)),
+        ];
+        let bytes = raw_body(
+            block_value(&f.block(4, 7)),
+            votes,
+            vec![bin(b"l")],
+            Vec::new(),
+        )?;
+        let expected = GovernanceWireError::VoteNotApprove { choice };
+        assert_eq!(GovernanceBody::decode(&bytes), Err(expected.clone()));
+        assert_eq!(ApprovalRecord::try_from(f.vote(choice, 7)), Err(expected));
+    }
+    let approval = ApprovalRecord::try_from(f.vote(VoteChoice::Approve, 7))?;
+    assert_eq!(approval, f.approval(7));
+    assert_eq!(VoteRecord::from(approval), f.vote(VoteChoice::Approve, 7));
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_truncated_and_mistyped_items() -> TestResult {
+    assert_eq!(
+        GovernanceBody::decode(&SMALL_BODY[..5]),
+        Err(GovernanceWireError::Truncated { item: Item::Binary })
+    );
+    // A signed integer where the layout names an unsigned one.
+    let signed = Value::Integer((-1i64).into());
+    let bytes = raw_vote_message(vote_items_with(fx()?, 3, signed))?;
+    assert_eq!(
+        VoteMessage::decode(&bytes),
+        Err(GovernanceWireError::UnexpectedItem {
+            expected: Item::Integer,
+            marker: 0xff
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_identifier_not_in_text_form() -> TestResult {
+    let short = text(&NEW_MEMBER[..55]);
+    let bytes = raw_vote_message(vote_items_with(fx()?, 0, short))?;
+    assert!(matches!(
+        VoteMessage::decode(&bytes),
+        Err(GovernanceWireError::InvalidIdentifier {
+            field: Field::VoterDid,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Criteria 4, 12 and 16: body sizes and limits
+// ---------------------------------------------------------------------------
+
+#[test]
+fn body_max_votes_encodes_in_32022() -> TestResult {
+    let bytes = round_trip(&fx()?.max_votes_body())?;
+    assert_eq!(bytes.len(), 32_022);
+    assert!(bytes.len() <= MAX_GOVERNANCE_BODY_BYTES);
+    Ok(())
+}
+
+/// Spec 07 §7.3.1.1 sizes 16 reset-request records at the 256-byte `reason`
+/// bound and a full leaves array at 23,718 bytes. `rmpv` writes those bytes,
+/// because no `ResetReason` is 256 bytes long; the decoder accepts every
+/// limit they reach and refuses the first reason, which is neither text form.
+/// The largest body a member's records make, with 75-byte reasons, is
+/// 23,718 − 16 × (506 − 324) = 20,806 bytes, and it round-trips.
+#[test]
+fn body_16_resets_encodes_in_20806_and_refuses_23718() -> TestResult {
+    let f = fx()?;
+    let record = f.max_reset()?;
+    let reason = "x".repeat(MAX_RESET_REASON_BYTES);
+    let leaves = leaves_of_array_len(MAX_GOVERNANCE_LEAF_BYTES);
+    let bytes = raw_body(
+        Value::Nil,
+        Vec::new(),
+        leaves.iter().map(|l| bin(l)).collect(),
+        vec![reset_value_with_reason(&record, &reason); 16],
+    )?;
+    assert_eq!(bytes.len(), 23_718);
+    assert_eq!(
+        GovernanceBody::decode(&bytes),
+        Err(GovernanceWireError::InvalidReason(
+            ResetReasonError::NotATextForm
+        ))
+    );
+    let signable = GovernanceBody::NoProposal {
+        leaves,
+        reset_requests: vec![record; 16],
+    };
+    assert_eq!(round_trip(&signable)?.len(), 20_806);
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_97th_vote() -> TestResult {
+    // 97 maximum-size votes and a one-byte leaf fit in 32,764 bytes.
+    let f = fx()?;
+    let body = GovernanceBody::Proposal {
+        proposal: f.block(u64::MAX, u64::MAX),
+        approvals: vec![f.approval(u64::MAX); MAX_GOVERNANCE_APPROVALS + 1],
+        leaves: vec![vec![0xab]],
+    };
+    let bytes = mp(&body_value(&body))?;
+    assert!(bytes.len() <= MAX_GOVERNANCE_BODY_BYTES, "{}", bytes.len());
+    let expected = GovernanceWireError::TooManyVotes {
+        count: 97,
+        max: MAX_GOVERNANCE_APPROVALS,
+    };
+    assert_eq!(GovernanceBody::decode(&bytes), Err(expected.clone()));
+    assert_eq!(body.encode(), Err(expected));
+    Ok(())
+}
+
+#[test]
+fn encoder_rejects_body_over_limit() -> TestResult {
+    // 53 of the largest signable reset requests and a full leaves array:
+    // 1 + 1 + 1 + 15,616 + 3 + 53 × 324 = 32,794 bytes.
+    let body = GovernanceBody::NoProposal {
+        leaves: leaves_of_array_len(MAX_GOVERNANCE_LEAF_BYTES),
+        reset_requests: vec![fx()?.max_reset()?; 53],
+    };
+    let expected = GovernanceWireError::BodyTooLarge {
+        size: 32_794,
+        max: 32_764,
+    };
+    let err = err_of(body.encode())?;
+    assert_eq!(err, expected);
+    assert!(err.to_string().contains("32764"), "{err}");
+    // The decoder refuses the same bytes before reading them.
+    assert_eq!(
+        GovernanceBody::decode(&mp(&body_value(&body))?),
+        Err(expected)
+    );
+    Ok(())
+}
+
+/// The `Checkpoint` leaf of `07-trust-validation-and-capabilities.md`
+/// §7.3.1.1 ("The leaf bound") with 95 cosignatures and every integer a
+/// uint64, built from its positional layout with `rmpv`. Returns the
+/// `CheckpointPayload` bytes and the `rmp_serde(Event)` bytes.
+fn checkpoint_leaf() -> BoxResult<(Vec<u8>, Vec<u8>)> {
+    let cosignature = Value::Array(vec![text(VOTER), bin(&[0x01; 32]), bin(&[0x02; 64])]);
+    let payload = mp(&Value::Array(vec![
+        uint(u64::MAX),   // checkpoint_seq
+        bin(&[0x03; 32]), // merkle_root
+        uint(u64::MAX),   // event_count
+        bin(&[0x04; 32]), // last_event_hash
+        bin(&[0x05; 32]), // state_snapshot_hash
+        uint(u64::MAX),   // created_at
+        bin(&[0x06; 32]), // creator_key_state_head
+        bin(&[0x07; 64]), // signature
+        Value::Array(vec![cosignature; 95]),
+    ]))?;
+    let event = mp(&Value::Array(vec![
+        text("Checkpoint"),
+        text(PROPOSER),
+        uint(u64::MAX),
+        uint(u64::MAX),
+        Value::Array(vec![bin(&payload)]),
+        Value::Array(vec![uint(0xff); 32]),
+        bin(&[0x08; 64]),
+        text("#active"),
+        bin(&[0x09; 32]),
+    ]))?;
+    Ok((payload, event))
+}
+
+#[test]
+fn checkpoint_body_encodes_in_15613() -> TestResult {
+    let (payload, event) = checkpoint_leaf()?;
+    assert_eq!(payload.len(), 15_338);
+    assert_eq!(event.len(), 15_605);
+    let body = GovernanceBody::NoProposal {
+        leaves: vec![event.clone()],
+        reset_requests: Vec::new(),
+    };
+    let bytes = round_trip(&body)?;
+    assert_eq!(bytes.len(), 15_613);
+    // The leaves array, after the body header, the nil and the empty votes
+    // array and before the empty reset-request array: fixarray 1, a bin16
+    // header of 15,605, the leaf.
+    let leaves_array = bytes.get(3..bytes.len() - 1).ok_or("short body")?;
+    assert_eq!(
+        leaves_array,
+        mp(&Value::Array(vec![bin(&event)]))?.as_slice()
+    );
+    assert_eq!(leaves_array.get(..4), Some(&[0x91, 0xc5, 0x3c, 0xf5][..]));
+    assert_eq!(bytes.last(), Some(&0x90));
+    Ok(())
+}
+
+#[test]
+fn leaves_array_15617_rejected() -> TestResult {
+    let leaf = vec![bin(&vec![0xab; 15_617 - 4])];
+    let bytes = raw_body(Value::Nil, Vec::new(), leaf, Vec::new())?;
+    let expected = GovernanceWireError::LeavesTooLarge {
+        size: 15_617,
+        max: MAX_GOVERNANCE_LEAF_BYTES,
+    };
+    assert_eq!(GovernanceBody::decode(&bytes), Err(expected.clone()));
+    let over = GovernanceBody::NoProposal {
+        leaves: leaves_of_array_len(15_617),
+        reset_requests: Vec::new(),
+    };
+    assert_eq!(over.encode(), Err(expected));
+    Ok(())
+}
+
+#[test]
+fn empty_body_is_not_encoded() {
+    let empty = GovernanceBody::NoProposal {
+        leaves: Vec::new(),
+        reset_requests: Vec::new(),
+    };
+    assert_eq!(empty.encode(), Err(GovernanceWireError::EmptyBody));
+    assert_eq!(
+        GovernanceBody::decode(&[0x94, 0xc0, 0x90, 0x90, 0x90]),
+        Err(GovernanceWireError::EmptyBody)
+    );
+}
+
+#[test]
+fn body_is_a_four_item_array() -> TestResult {
+    let bytes = round_trip(&GovernanceBody::Proposal {
+        proposal: fx()?.block(1, 2),
+        approvals: Vec::new(),
+        leaves: Vec::new(),
+    })?;
+    assert_eq!(bytes.first(), Some(&0x94));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Criterion 5: preimages
+// ---------------------------------------------------------------------------
+
+/// `25-test-vectors.md` Vector 104's "SCP-PROPOSAL-V2:" preimage.
+const V104_PROPOSAL_PREIMAGE: &str = "5343502d50524f504f53414c2d56323a000000446374782d63386631643738393036333831353738653831383531373931636439323162663037353139393265346631396433346535326139366137323562386237386663000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d00000000000000040000000000000007";
+/// Vector 104's proposal ID.
+const V104_PROPOSAL_ID: &str = "1ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5";
+/// Vector 104's voter `leaf_key_hash`.
+const V104_LEAF_KEY_HASH: &str = "77a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d63";
+/// Vector 104's "SCP-VOTE-V2:" canonical hash.
+const V104_VOTE_HASH: &str = "302a6dab8e2e96571784080d0c9daac91e1e9433599c0e1ed9e9888f066c505e";
+/// Vector 104's proposer `leaf_key_hash`.
+const V104_PROPOSER_LEAF_KEY_HASH: &str =
+    "ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86";
+/// Vector 104's 163-byte "SCP-GOVERNANCE-PROPOSAL-V1:" preimage.
+const V104_GOVERNANCE_PROPOSAL_PREIMAGE: &str = "5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d633866316437383930363338313537386538313835313739316364393231626630373531393932653466313964333465353261393661373235623862373866631ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86";
+/// Vector 104's "SCP-GOVERNANCE-PROPOSAL-V1:" canonical hash.
+const V104_GOVERNANCE_PROPOSAL_HASH: &str =
+    "6a69f393ae575c39325970247b6ea465736f75e29482ac14f779550e7b7cde1e";
+/// SHA-256 of Vector 8's 243-byte "SCP-RESET-REQUEST-V2:" preimage.
+const V8_RESET_HASH: &str = "297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e";
+
+/// Vector 104's proposal by `proposer`, with `leaf_key_hash` `lkh`.
+const fn v104_proposal<'a>(
+    proposer: &'a Identifier,
+    action: &'a ActionBytes,
+    lkh: &'a [u8; 32],
+) -> ProposalPreimage<'a> {
+    ProposalPreimage {
+        context_id: V104_CONTEXT,
+        proposer_did: proposer,
+        action,
+        anchor_seq: 4,
+        expires_epoch: 7,
+        leaf_key_hash: lkh,
+    }
+}
+
+#[test]
+fn proposal_id_matches_vector_104() -> TestResult {
+    let preimage = unhex(V104_PROPOSAL_PREIMAGE)?;
+    assert_eq!(preimage.len(), 264);
+    let expected = arr32(V104_PROPOSAL_ID)?;
+    assert_eq!(<[u8; 32]>::from(Sha256::digest(&preimage)), expected);
+    let action = add_member_action()?;
+    assert_eq!(action.as_bytes(), ADD_MEMBER_JSON.as_bytes());
+    let lkh = arr32(V104_PROPOSER_LEAF_KEY_HASH)?;
+    assert_eq!(
+        v104_proposal(&fx()?.proposer, &action, &lkh).proposal_id()?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn proposal_id_changes_with_each_field() -> TestResult {
+    let f = fx()?;
+    let action = add_member_action()?;
+    let other_action = encode_action(&transfer_admin(NEW_MEMBER))?;
+    let lkh = arr32(V104_PROPOSER_LEAF_KEY_HASH)?;
+    let base = v104_proposal(&f.proposer, &action, &lkh);
+    let id = base.proposal_id()?;
+    let changed = [
+        ProposalPreimage {
+            context_id: "other",
+            ..base
+        },
+        ProposalPreimage {
+            proposer_did: &f.voter,
+            ..base
+        },
+        ProposalPreimage {
+            action: &other_action,
+            ..base
+        },
+        ProposalPreimage {
+            anchor_seq: 5,
+            ..base
+        },
+        ProposalPreimage {
+            expires_epoch: 8,
+            ..base
+        },
+    ];
+    for (i, other) in changed.iter().enumerate() {
+        assert_ne!(other.proposal_id()?, id, "field {}", i + 1);
+    }
+    // The proposal ID covers no leaf key, so a proposer that re-signs after a
+    // key change keeps its proposal ID (`09-security-model.md` §9.5.2).
+    let other_lkh = [0xee; 32];
+    let rekeyed = ProposalPreimage {
+        leaf_key_hash: &other_lkh,
+        ..base
+    };
+    assert_eq!(rekeyed.proposal_id()?, id);
+    Ok(())
+}
+
+#[test]
+fn governance_proposal_digest_matches_vector_104() -> TestResult {
+    let preimage = unhex(V104_GOVERNANCE_PROPOSAL_PREIMAGE)?;
+    assert_eq!(preimage.len(), 163);
+    let expected = arr32(V104_GOVERNANCE_PROPOSAL_HASH)?;
+    assert_eq!(<[u8; 32]>::from(Sha256::digest(&preimage)), expected);
+    let action = add_member_action()?;
+    let lkh = arr32(V104_PROPOSER_LEAF_KEY_HASH)?;
+    assert_eq!(
+        v104_proposal(&fx()?.proposer, &action, &lkh).digest()?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn governance_proposal_digest_changes_with_each_field() -> TestResult {
+    let f = fx()?;
+    let action = add_member_action()?;
+    let other_action = encode_action(&transfer_admin(NEW_MEMBER))?;
+    let lkh = arr32(V104_PROPOSER_LEAF_KEY_HASH)?;
+    let mut other_lkh = lkh;
+    other_lkh[31] ^= 1;
+    let base = v104_proposal(&f.proposer, &action, &lkh);
+    let digest = base.digest()?;
+    let changed = [
+        ProposalPreimage {
+            context_id: "other",
+            ..base
+        },
+        ProposalPreimage {
+            proposer_did: &f.voter,
+            ..base
+        },
+        ProposalPreimage {
+            action: &other_action,
+            ..base
+        },
+        ProposalPreimage {
+            anchor_seq: 5,
+            ..base
+        },
+        ProposalPreimage {
+            expires_epoch: 8,
+            ..base
+        },
+        ProposalPreimage {
+            leaf_key_hash: &other_lkh,
+            ..base
+        },
+    ];
+    for (i, other) in changed.iter().enumerate() {
+        assert_ne!(other.digest()?, digest, "field {}", i + 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn record_preimages_take_their_fields_from_the_record() -> TestResult {
+    let f = fx()?;
+    let record = f.proposal(add_member_action()?, 4, 7);
+    let from_record = record.preimage(V104_CONTEXT);
+    assert_eq!(
+        from_record,
+        ProposalPreimage {
+            context_id: V104_CONTEXT,
+            proposer_did: &f.proposer,
+            action: &record.action,
+            anchor_seq: 4,
+            expires_epoch: 7,
+            leaf_key_hash: &[0x33; 32],
+        }
+    );
+    let block = record.to_block_record();
+    assert_eq!(block.preimage(V104_CONTEXT, &record.action), from_record);
+    let pid = from_record.proposal_id()?;
+    let vote = f.vote(VoteChoice::Approve, 9);
+    let expected_vote = VotePreimage {
+        context_id: V104_CONTEXT,
+        proposal_id: &pid,
+        vote: VoteChoice::Approve,
+        voter_did: &f.voter,
+        leaf_key_hash: &[0x11; 32],
+        expires_epoch: 9,
+    };
+    assert_eq!(vote.preimage(V104_CONTEXT, &pid), expected_vote);
+    assert_eq!(f.approval(9).preimage(V104_CONTEXT, &pid), expected_vote);
+    Ok(())
+}
+
+#[test]
+fn vote_digest_matches_vector_104() -> TestResult {
+    let pid = arr32(V104_PROPOSAL_ID)?;
+    let lkh = arr32(V104_LEAF_KEY_HASH)?;
+    let digest = VotePreimage {
+        context_id: V104_CONTEXT,
+        proposal_id: &pid,
+        vote: VoteChoice::Approve,
+        voter_did: &fx()?.voter,
+        leaf_key_hash: &lkh,
+        expires_epoch: 7,
+    }
+    .digest()?;
+    assert_eq!(digest, arr32(V104_VOTE_HASH)?);
+    Ok(())
+}
+
+#[test]
+fn vote_digest_changes_with_each_field() -> TestResult {
+    let f = fx()?;
+    let pid = arr32(V104_PROPOSAL_ID)?;
+    let lkh = arr32(V104_LEAF_KEY_HASH)?;
+    let mut other_pid = pid;
+    other_pid[5] ^= 1;
+    let mut other_lkh = lkh;
+    other_lkh[9] ^= 1;
+    let base = VotePreimage {
+        context_id: V104_CONTEXT,
+        proposal_id: &pid,
+        vote: VoteChoice::Approve,
+        voter_did: &f.voter,
+        leaf_key_hash: &lkh,
+        expires_epoch: 7,
+    };
+    let digest = base.digest()?;
+    let changed = [
+        VotePreimage {
+            context_id: "other",
+            ..base
+        },
+        VotePreimage {
+            proposal_id: &other_pid,
+            ..base
+        },
+        VotePreimage {
+            vote: VoteChoice::Reject,
+            ..base
+        },
+        VotePreimage {
+            vote: VoteChoice::Withdraw,
+            ..base
+        },
+        VotePreimage {
+            voter_did: &f.proposer,
+            ..base
+        },
+        VotePreimage {
+            leaf_key_hash: &other_lkh,
+            ..base
+        },
+        VotePreimage {
+            expires_epoch: 8,
+            ..base
+        },
+    ];
+    for (i, other) in changed.iter().enumerate() {
+        assert_ne!(other.digest()?, digest, "change {}", i + 1);
+    }
+    Ok(())
+}
+
+fn v8_record(f: Fx) -> BoxResult<ResetRequestRecord> {
+    Ok(ResetRequestRecord {
+        member_did: f.sync_member,
+        last_known_epoch: 42,
+        reset_counter: 3,
+        member_since: 7,
+        key_package_hash: Sha256::digest(b"SCP test vector reset key package").into(),
+        replaced_leaf_key_hash: Sha256::digest(b"SCP test vector reset replaced leaf key").into(),
+        reason: EIGHT_DAYS,
+        nonce: unhex("01020304050607080910111213141516")?
+            .try_into()
+            .map_err(|_| "not 16 bytes")?,
+        timestamp: 1_700_000_000,
+        signature: [0; 64],
+    })
+}
+
+#[test]
+fn reset_request_digest_matches_vector_8() -> TestResult {
+    let record = v8_record(fx()?)?;
+    assert_eq!(record.reason.to_string(), "extended offline (8 days)");
+    assert_eq!(
+        record.preimage("sync-test-context").digest()?,
+        arr32(V8_RESET_HASH)?
+    );
+    Ok(())
+}
+
+#[test]
+fn reset_request_digest_changes_with_each_field() -> TestResult {
+    let f = fx()?;
+    let base = v8_record(f)?.preimage("sync-test-context").digest()?;
+    let proposer = f.proposer;
+    let edits: [&dyn Fn(&mut ResetRequestRecord); 9] = [
+        &|r| r.member_did = proposer,
+        &|r| r.last_known_epoch += 1,
+        &|r| r.reset_counter += 1,
+        &|r| r.member_since += 1,
+        &|r| r.key_package_hash[0] ^= 1,
+        &|r| r.replaced_leaf_key_hash[0] ^= 1,
+        &|r| r.reason = ResetReason::extended_offline(9 * 86_400),
+        &|r| r.nonce[15] ^= 1,
+        &|r| r.timestamp += 1,
+    ];
+    for (i, edit) in edits.into_iter().enumerate() {
+        let mut record = v8_record(f)?;
+        edit(&mut record);
+        let digest = record.preimage("sync-test-context").digest()?;
+        assert_ne!(digest, base, "field {}", i + 2);
+    }
+    let other_context = v8_record(f)?.preimage("other").digest()?;
+    assert_ne!(other_context, base, "context_id");
+    Ok(())
+}
+
+#[test]
+fn leaf_key_hash_is_sha256_of_the_signature_key() {
+    let key = [0x04; 65];
+    assert_eq!(leaf_key_hash(&key), <[u8; 32]>::from(Sha256::digest(key)));
+}
+
+// ---------------------------------------------------------------------------
+// Criterion 8: the I-JSON bound on actions
+// ---------------------------------------------------------------------------
+
+/// The canonical bytes of `action` under the wider 2^53 bound, which
+/// `encode_action` refuses to write for an action outside the action bound:
+/// the bytes a proposer that skipped the check would send.
+fn unchecked_action_bytes(action: &GovernanceAction) -> BoxResult<Vec<u8>> {
+    Ok(crate::jcs::to_vec(action, crate::jcs::IntegerBound::Exact)?)
+}
+
+/// Asserts that `encode_action` refuses `action` and that `decode_action`
+/// refuses its canonical bytes, each with `ActionNotIJson` at `path`.
+fn assert_action_out_of_range(action: &GovernanceAction, path: &str) -> TestResult {
+    let bytes = unchecked_action_bytes(action)?;
+    for err in [
+        err_of(encode_action(action))?,
+        err_of(decode_action(&bytes))?,
+    ] {
+        assert!(
+            matches!(&err, GovernanceWireError::ActionNotIJson(v) if v.path == path),
+            "{err:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Asserts that `action` encodes and that its bytes decode back to them.
+fn assert_action_in_range(action: &GovernanceAction) -> TestResult {
+    let encoded = encode_action(action)?;
+    assert_eq!(decode_action(encoded.as_bytes())?, encoded);
+    Ok(())
+}
+
+/// An outlet registration whose input schema holds `n` and whose every
+/// identifier is valid.
+fn outlet_with_schema_number(n: i64) -> GovernanceAction {
+    let mut registration = registration(PROPOSER, VOTER);
+    registration.schema.input_schema = serde_json::json!({ "maximum": n });
+    GovernanceAction::RegisterOutlet {
+        registration: Box::new(registration),
+    }
+}
+
+/// A `CreateChildContext` whose sybil policy's `min_weighted_strength` is
+/// `strength`.
+fn child_with_min_strength(strength: f64) -> GovernanceAction {
+    let params = ContextParams {
+        sybil_policy: Some(crate::trust::sybil::ContextSybilPolicy {
+            min_weighted_strength: Some(strength),
+            ..crate::trust::sybil::ContextSybilPolicy::casual()
+        }),
+        ..ContextParams::default()
+    };
+    GovernanceAction::CreateChildContext {
+        params: Box::new(params),
+    }
+}
+
+/// `05-contexts.md` §5.9.1 bounds every integer of an action at
+/// ±(2^53 − 1). 2^53 and −2^53 are refused by `encode_action` and by
+/// `decode_action`, through an unsigned field, a signed JSON value (an outlet
+/// schema) and a float (a child context's sybil policy).
+#[test]
+fn canonicalize_action_rejects_2pow53() -> TestResult {
+    assert_action_out_of_range(
+        &GovernanceAction::ExtendTtl {
+            additional_secs: 1 << 53,
+        },
+        "/ExtendTtl/additional_secs",
+    )?;
+    assert_action_out_of_range(
+        &outlet_with_schema_number(-9_007_199_254_740_992),
+        "/RegisterOutlet/registration/schema/input_schema/maximum",
+    )?;
+    assert_action_out_of_range(
+        &child_with_min_strength(-9_007_199_254_740_992.0),
+        "/CreateChildContext/params/sybil_policy/min_weighted_strength",
+    )
+}
+
+#[test]
+fn canonicalize_action_accepts_2pow53_minus_1() -> TestResult {
+    let encoded = encode_action(&GovernanceAction::ExtendTtl {
+        additional_secs: (1 << 53) - 1,
+    })?;
+    assert_eq!(
+        encoded.as_bytes(),
+        br#"{"ExtendTtl":{"additional_secs":9007199254740991}}"#
+    );
+    assert_eq!(decode_action(encoded.as_bytes())?, encoded);
+    assert_action_in_range(&outlet_with_schema_number(-9_007_199_254_740_991))?;
+    assert_action_in_range(&child_with_min_strength(-9_007_199_254_740_991.0))
+}
+
+/// `ActionBytes` compare by their bytes: two different actions are unequal,
+/// and the value `encode_action` returns equals the one `decode_action`
+/// returns for its bytes.
+#[test]
+fn action_bytes_equal_exactly_when_their_bytes_are() -> TestResult {
+    let add = add_member_action()?;
+    let close = close_action_of_len(40)?;
+    assert_ne!(add, close);
+    assert_eq!(decode_action(add.as_bytes())?, add);
+    assert_eq!(decode_action(close.as_bytes())?, close);
+    Ok(())
+}
+
+/// A child context whose first capacity tier's `min_weighted_strength`, a
+/// plain `f64`, is `strength`.
+fn child_with_tier_strength(strength: f64) -> BoxResult<GovernanceAction> {
+    let mut policy = crate::trust::sybil::ContextSybilPolicy::casual();
+    policy
+        .capacity_policy
+        .tiers
+        .first_mut()
+        .ok_or("the default capacity policy has no tier")?
+        .min_weighted_strength = strength;
+    Ok(GovernanceAction::CreateChildContext {
+        params: Box::new(ContextParams {
+            sybil_policy: Some(policy),
+            ..ContextParams::default()
+        }),
+    })
+}
+
+/// JSON writes a non-finite float as `null`. A `Some(NaN)` in an
+/// `Option<f64>` would decode to `None`, so the proposer would hold another
+/// action than every receiver under one proposal ID; `encode_action`
+/// refuses it.
+#[test]
+fn encode_action_refuses_some_nan() {
+    assert_eq!(
+        encode_action(&child_with_min_strength(f64::NAN)),
+        Err(GovernanceWireError::ActionChangedByEncoding)
+    );
+}
+
+/// A NaN or an infinity in a plain `f64` writes `null`, which no receiver
+/// decodes; `encode_action` refuses both instead of signing bytes every
+/// receiver rejects.
+#[test]
+fn encode_action_refuses_non_finite_plain_float() -> TestResult {
+    for strength in [f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            encode_action(&child_with_tier_strength(strength)?),
+            Err(GovernanceWireError::ActionChangedByEncoding),
+            "{strength}"
+        );
+    }
+    Ok(())
+}
+
+/// `-0.0` encodes as `0` and compares equal, so `encode_action` accepts it
+/// and returns the action every receiver decodes: one holding `+0.0`.
+#[test]
+fn encode_action_returns_the_decoded_action_for_negative_zero() -> TestResult {
+    let encoded = encode_action(&child_with_min_strength(-0.0))?;
+    let GovernanceAction::CreateChildContext { params } = encoded.action() else {
+        return Err("not a CreateChildContext".into());
+    };
+    let strength = params
+        .sybil_policy
+        .as_ref()
+        .and_then(|p| p.min_weighted_strength)
+        .ok_or("no strength")?;
+    assert!(strength == 0.0 && strength.is_sign_positive(), "{strength}");
+    assert_eq!(decode_action(encoded.as_bytes())?, encoded);
+    Ok(())
+}
+
+/// The bound reaches an integer inside an array: a capacity tier's
+/// `min_identity_age_secs` in a child context's sybil policy.
+#[test]
+fn canonicalize_action_checks_integers_inside_arrays() -> TestResult {
+    let mut policy = crate::trust::sybil::ContextSybilPolicy::casual();
+    let tier = policy
+        .capacity_policy
+        .tiers
+        .first_mut()
+        .ok_or("the default capacity policy has no tier")?;
+    tier.min_identity_age_secs = 1 << 53;
+    let params = ContextParams {
+        sybil_policy: Some(policy),
+        ..ContextParams::default()
+    };
+    assert_action_out_of_range(
+        &GovernanceAction::CreateChildContext {
+            params: Box::new(params),
+        },
+        "/CreateChildContext/params/sybil_policy/capacity_policy/tiers/0/min_identity_age_secs",
+    )
+}
+
+#[test]
+fn decode_action_rejects_non_canonical_and_undecodable_bytes() -> TestResult {
+    let spaced = ADD_MEMBER_JSON.replacen('{', "{ ", 1);
+    assert_eq!(
+        decode_action(spaced.as_bytes()),
+        Err(GovernanceWireError::ActionNotCanonical)
+    );
+    assert_eq!(
+        decode_action(b"not json"),
+        Err(GovernanceWireError::ActionUndecodable { line: 1, column: 1 })
+    );
+    let decoded = decode_action(ADD_MEMBER_JSON.as_bytes())?;
+    assert_eq!(decoded.as_bytes(), ADD_MEMBER_JSON.as_bytes());
+    assert!(matches!(
+        decoded.action(),
+        GovernanceAction::AddMember { did, role } if did.as_ref() == NEW_MEMBER && role == "member"
+    ));
+    Ok(())
+}
+
+/// No error carries text the sender chose: an unknown variant tag of control
+/// characters reaches neither `ActionUndecodable` nor its `Display`, and an
+/// object key reaches an `IJsonViolation` path only escaped.
+#[test]
+fn action_errors_carry_no_sender_text() -> TestResult {
+    let tagged = "{\"\\u001b[31mforged\\nline\":null}";
+    let err = err_of(decode_action(tagged.as_bytes()))?;
+    assert!(
+        matches!(err, GovernanceWireError::ActionUndecodable { .. }),
+        "{err:?}"
+    );
+    let shown = err.to_string();
+    assert!(
+        !shown.contains("forged") && !shown.contains('\u{1b}'),
+        "{shown}"
+    );
+
+    let mut registration = registration(PROPOSER, VOTER);
+    registration.schema.input_schema =
+        serde_json::json!({ "a\nb\u{1b}/~": 9_007_199_254_740_992_u64 });
+    let err = err_of(encode_action(&GovernanceAction::RegisterOutlet {
+        registration: Box::new(registration),
+    }))?;
+    let GovernanceWireError::ActionNotIJson(violation) = &err else {
+        return Err(format!("{err:?}").into());
+    };
+    assert_eq!(
+        violation.path,
+        "/RegisterOutlet/registration/schema/input_schema/a\\nb\\u{1b}~1~0"
+    );
+    assert!(!err.to_string().contains(['\n', '\u{1b}']), "{err}");
+    Ok(())
+}
+
+#[test]
+fn proposal_record_decoder_runs_the_action_checks() -> TestResult {
+    let f = fx()?;
+    let record = f.proposal(add_member_action()?, 4, 7);
+    let bad = br#"{"ExtendTtl":{"additional_secs":9007199254740992}}"#;
+    let bytes = mp(&Value::Array(proposal_items_with_action(&record, bad)))?;
+    assert!(matches!(
+        ProposalRecord::decode(&bytes),
+        Err(GovernanceWireError::ActionNotIJson(_))
+    ));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Criterion 9: reset reason text forms
+// ---------------------------------------------------------------------------
+
+#[test]
+fn catch_up_failed_with_every_source_is_75_bytes() -> TestResult {
+    let reason = ResetReason::CatchUpFailed {
+        sources: CatchUpSources::new(&[
+            CatchUpSource::WelcomeFastForward,
+            CatchUpSource::RunningContextCatchUp,
+            CatchUpSource::PeerRequest,
+        ])?,
+    };
+    let text = reason.to_string();
+    assert_eq!(
+        text,
+        "catch-up failed (tried: relay-backfill, peer-request, welcome-fast-forward)"
+    );
+    assert_eq!(text.len(), 75);
+    assert_eq!(text.parse::<ResetReason>(), Ok(reason));
+    Ok(())
+}
+
+#[test]
+fn longest_extended_offline_is_39_bytes() {
+    let reason = ResetReason::extended_offline(u64::MAX);
+    let text = reason.to_string();
+    assert_eq!(text, "extended offline (213503982334601 days)");
+    assert_eq!(text.len(), 39);
+    assert_eq!(text.parse::<ResetReason>(), Ok(reason));
+    assert_eq!(
+        "extended offline (213503982334602 days)".parse::<ResetReason>(),
+        Err(ResetReasonError::OfflineDaysOutOfRange {
+            digits: 15,
+            max: OfflineDays::MAX
+        })
+    );
+}
+
+#[test]
+fn reason_parser_rejects_empty_source_list() {
+    assert_eq!(
+        "catch-up failed (tried: )".parse::<ResetReason>(),
+        Err(ResetReasonError::NoSources)
+    );
+    assert_eq!(CatchUpSources::new(&[]), Err(ResetReasonError::NoSources));
+}
+
+#[test]
+fn reason_parser_rejects_repeated_source() {
+    let repeated = ResetReasonError::RepeatedSource {
+        catch_up_source: CatchUpSource::PeerRequest,
+    };
+    assert_eq!(
+        "catch-up failed (tried: peer-request, peer-request)".parse::<ResetReason>(),
+        Err(repeated.clone())
+    );
+    assert_eq!(
+        CatchUpSources::new(&[CatchUpSource::PeerRequest, CatchUpSource::PeerRequest]),
+        Err(repeated)
+    );
+}
+
+#[test]
+fn reason_parser_rejects_sources_out_of_order() {
+    assert_eq!(
+        "catch-up failed (tried: peer-request, relay-backfill)".parse::<ResetReason>(),
+        Err(ResetReasonError::SourcesOutOfOrder)
+    );
+}
+
+#[test]
+fn reason_parser_rejects_unknown_source_name() {
+    assert_eq!(
+        "catch-up failed (tried: gossip)".parse::<ResetReason>(),
+        Err(ResetReasonError::UnknownSource { position: 0 })
+    );
+    assert_eq!(
+        "catch-up failed (tried: relay-backfill, \u{1b}[2J)".parse::<ResetReason>(),
+        Err(ResetReasonError::UnknownSource { position: 1 })
+    );
+}
+
+#[test]
+fn reason_parser_rejects_text_of_neither_form() {
+    for text in [
+        "",
+        "offline",
+        "extended offline (8 days",
+        "extended offline ( days)",
+        "extended offline (08 days)",
+        "extended offline (-8 days)",
+        "Extended offline (8 days)",
+        "catch-up failed (tried: relay-backfill",
+    ] {
+        assert_eq!(
+            text.parse::<ResetReason>(),
+            Err(ResetReasonError::NotATextForm),
+            "{text:?}"
+        );
+    }
+    assert_eq!(
+        "extended offline (0 days)".parse::<ResetReason>(),
+        Ok(ResetReason::extended_offline(86_399))
+    );
+}
+
+#[test]
+fn reason_serde_goes_through_the_text_form() -> TestResult {
+    let reason = ResetReason::extended_offline(691_200);
+    let json = serde_json::to_string(&reason)?;
+    assert_eq!(json, r#""extended offline (8 days)""#);
+    assert_eq!(serde_json::from_str::<ResetReason>(&json)?, reason);
+    assert!(serde_json::from_str::<ResetReason>(r#""offline""#).is_err());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Criteria 10 and 11: identifiers in actions
+// ---------------------------------------------------------------------------
+
+fn add_member(did: &str) -> GovernanceAction {
+    GovernanceAction::AddMember {
+        did: DID::from(did),
+        role: "member".into(),
+    }
+}
+
+fn transfer_admin(did: &str) -> GovernanceAction {
+    GovernanceAction::TransferAdmin {
+        new_admin: DID::from(did),
+    }
+}
+
+/// Checks that `encode_action` refuses `text` in `did` and in `new_admin`
+/// with the parser's own error.
+fn assert_identifier_refused(text: &str) -> TestResult {
+    let Err(source) = Identifier::from_str(text) else {
+        return Err(format!("{text:?} parses").into());
+    };
+    for (action, member) in [
+        (add_member(text), "did"),
+        (transfer_admin(text), "new_admin"),
+    ] {
+        assert!(
+            matches!(
+                encode_action(&action),
+                Err(GovernanceWireError::InvalidActionIdentifier { member: m, source: s })
+                    if m == member && s == source
+            ),
+            "{member}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn action_identifier_of_55_bytes_is_rejected() -> TestResult {
+    assert_identifier_refused(&NEW_MEMBER[..55])
+}
+
+#[test]
+fn action_identifier_of_57_bytes_is_rejected() -> TestResult {
+    let long = format!("{NEW_MEMBER}a");
+    assert_eq!(long.len(), 57);
+    assert_identifier_refused(&long)
+}
+
+#[test]
+fn action_identifier_of_56_invalid_bytes_is_rejected() -> TestResult {
+    // 56 bytes, but the last character carries bits the 32-byte value
+    // cannot hold.
+    assert_eq!(INVALID_56.len(), 56);
+    assert_identifier_refused(INVALID_56)
+}
+
+#[test]
+fn action_identifier_of_56_valid_bytes_is_accepted() -> TestResult {
+    for action in [add_member(NEW_MEMBER), transfer_admin(NEW_MEMBER)] {
+        let encoded = encode_action(&action)?;
+        let decoded = decode_action(encoded.as_bytes())?;
+        assert_eq!(decoded, encoded);
+        assert_eq!(
+            encode_action(&decoded.into_action())?.as_bytes(),
+            encoded.as_bytes()
+        );
+    }
+    Ok(())
+}
+
+/// A 56-byte string whose last character carries bits the 32-byte value
+/// cannot hold: the length of an identifier, and not one.
+const INVALID_56: &str = "scp:ykcz3x3dycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmjb";
+
+/// An outlet registration operated by `operator` whose cost pays `payee`.
+fn registration(operator: &str, payee: &str) -> crate::context::outlets::OutletRegistration {
+    crate::context::outlets::OutletRegistration {
+        outlet_id: "outlet-1".into(),
+        kind: crate::context::outlets::OutletKind::Query,
+        name: "lookup".into(),
+        description: "looks things up".into(),
+        schema: crate::context::outlets::registry::OutletSchema::new(
+            serde_json::json!({}),
+            serde_json::json!({}),
+        ),
+        implementation_hash: [0x01; 32],
+        test_vectors: Vec::new(),
+        operator_did: DID::from(operator),
+        cost: Some(crate::context::outlets::registry::OutletCost {
+            amount: crate::economy::types::Amount(10),
+            currency: "USD".into(),
+            payee: DID::from(payee),
+            cost_formula: None,
+        }),
+        message_catalog: Vec::new(),
+        registered_at: 0,
+        signature: Vec::new(),
+    }
+}
+
+/// An economic policy that pays `payee`.
+fn economic_policy(payee: &str) -> crate::economy::types::EconomicPolicy {
+    crate::economy::types::EconomicPolicy {
+        locked: false,
+        cost_schedule: crate::economy::types::CostSchedule {
+            currency: "USD".into(),
+            per_message: None,
+            per_outlet_call: None,
+            per_join: None,
+            per_period: None,
+            per_byte_stored: None,
+        },
+        payment_adapters: Vec::new(),
+        pricing_formula: None,
+        payee: DID::from(payee),
+    }
+}
+
+/// An outlet interface whose outbound policy allows `allowed` and whose
+/// per-caller rate limit tracks `caller`.
+fn interface(allowed: &str, caller: &str) -> GovernanceAction {
+    use crate::context::outlets::interface::{
+        CallerState, OutboundPolicy, OutletInterface, PerCallerRateLimit,
+    };
+    let mut per_caller = PerCallerRateLimit::new(10, std::time::Duration::from_secs(60));
+    per_caller.callers.insert(
+        DID::from(caller),
+        CallerState {
+            count: 1,
+            window_start: 0,
+            burst_count: 0,
+            burst_window_start: 0,
+        },
+    );
+    GovernanceAction::EstablishOutletInterface {
+        interface: OutletInterface {
+            source_context: "ctx-a".into(),
+            target_context: "ctx-b".into(),
+            outlet_id: "outlet-1".into(),
+            rate_limit: None,
+            inbound_rate_limit: None,
+            per_caller_rate_limit: Some(per_caller),
+            approved_by_source: true,
+            approved_by_target: false,
+            outbound_policy: Some(OutboundPolicy {
+                allowed_callers: vec![DID::from(allowed)],
+                ..OutboundPolicy::default()
+            }),
+            inbound_policy: None,
+        },
+    }
+}
+
+/// A consequence rule whose enforcement names `did`.
+fn consequence_rule(did: &str, revoke: bool) -> crate::trust::consequence::ConsequenceRule {
+    use crate::trust::consequence::{
+        ConsequenceAction, ConsequenceRule, ConsequenceTrigger, EnforcementSeverity,
+    };
+    let did = DID::from(did);
+    ConsequenceRule {
+        trigger: ConsequenceTrigger::WarningCount,
+        action: ConsequenceAction::Enforcement(if revoke {
+            EnforcementSeverity::RevokeAccess {
+                did,
+                access: super::super::AccessScope::Both,
+            }
+        } else {
+            EnforcementSeverity::RemoveMember { did, reason: None }
+        }),
+        threshold: 3,
+        window: std::time::Duration::from_secs(60),
+    }
+}
+
+/// `ContextParams` whose identifier fields hold `valid` everywhere and `did`
+/// at the one site `site` names.
+fn params_with(site: &str, did: &str) -> ContextParams {
+    let at = |name: &str| if name == site { did } else { PROPOSER };
+    ContextParams {
+        governance: match site {
+            "eligible_voters" => GovernanceModel::Majority {
+                eligible_voters: vec![DID::from(at("eligible_voters"))],
+            },
+            "unanimity" => GovernanceModel::Unanimity {
+                eligible_voters: vec![DID::from(at("unanimity"))],
+            },
+            _ => GovernanceModel::Threshold {
+                threshold: 1,
+                signers: vec![DID::from(at("signers"))],
+            },
+        },
+        projection_policy: Some(crate::context::params::ProjectionPolicy {
+            default_rule: crate::context::params::ProjectionRule::Public,
+            overrides: vec![crate::context::params::ProjectionOverride {
+                did: DID::from(at("override")),
+                rule: crate::context::params::ProjectionRule::Gated,
+            }],
+        }),
+        outlets: vec![registration(at("outlet_operator"), at("outlet_payee"))],
+        economic_policy: Some(economic_policy(at("economic_payee"))),
+        consequence_rules: vec![
+            consequence_rule(at("revoke"), true),
+            consequence_rule(at("remove"), false),
+        ],
+        ..ContextParams::default()
+    }
+}
+
+/// One row per identifier site of the walk: a builder that puts its argument
+/// at that site and a valid identifier at every other, and the JSON member
+/// the error names.
+type SiteRow = (&'static str, fn(&str) -> GovernanceAction, &'static str);
+
+/// The sites a `GovernanceAction` holds outside `ContextParams`.
+fn action_identifier_sites() -> [SiteRow; 11] {
+    [
+        ("subject did", |d| add_member(d), "did"),
+        ("new_admin", |d| transfer_admin(d), "new_admin"),
+        (
+            "spender",
+            |d| GovernanceAction::ApproveSpend {
+                spender: DID::from(d),
+                amount: crate::economy::types::Amount(5),
+                purpose: "fees".into(),
+            },
+            "spender",
+        ),
+        (
+            "outlet operator_did",
+            |d| GovernanceAction::RegisterOutlet {
+                registration: Box::new(registration(d, PROPOSER)),
+            },
+            "operator_did",
+        ),
+        (
+            "outlet cost payee",
+            |d| GovernanceAction::RegisterOutlet {
+                registration: Box::new(registration(PROPOSER, d)),
+            },
+            "payee",
+        ),
+        (
+            "economic policy payee",
+            |d| GovernanceAction::SetEconomicPolicy {
+                policy: economic_policy(d),
+            },
+            "payee",
+        ),
+        (
+            "interface allowed_callers",
+            |d| interface(d, PROPOSER),
+            "allowed_callers",
+        ),
+        ("interface callers", |d| interface(PROPOSER, d), "callers"),
+        (
+            "removed inactive signer",
+            |d| GovernanceAction::ReconfigureGovernance {
+                changes: vec![GovernanceReconfigAction::RemoveInactiveSigner { did: DID::from(d) }],
+                justification: DeadlockJustification {
+                    unavailable_dids: Vec::new(),
+                    missed_windows: Vec::new(),
+                    detected_at: 0,
+                },
+            },
+            "did",
+        ),
+        (
+            "unavailable_dids",
+            |d| GovernanceAction::ReconfigureGovernance {
+                changes: Vec::new(),
+                justification: DeadlockJustification {
+                    unavailable_dids: vec![DID::from(d)],
+                    missed_windows: Vec::new(),
+                    detected_at: 0,
+                },
+            },
+            "unavailable_dids",
+        ),
+        (
+            "missed_windows",
+            |d| GovernanceAction::ReconfigureGovernance {
+                changes: Vec::new(),
+                justification: DeadlockJustification {
+                    unavailable_dids: Vec::new(),
+                    missed_windows: vec![(DID::from(d), 3)],
+                    detected_at: 0,
+                },
+            },
+            "missed_windows",
+        ),
+    ]
+}
+
+/// The sites inside `ContextParams`, reached through `CreateChildContext`
+/// and `ProposeContextMigration`.
+fn params_identifier_sites() -> [SiteRow; 10] {
+    [
+        (
+            "child signers",
+            |d| child(&params_with("signers", d)),
+            "signers",
+        ),
+        (
+            "child majority voters",
+            |d| child(&params_with("eligible_voters", d)),
+            "eligible_voters",
+        ),
+        (
+            "child unanimity voters",
+            |d| child(&params_with("unanimity", d)),
+            "eligible_voters",
+        ),
+        (
+            "child projection override",
+            |d| child(&params_with("override", d)),
+            "did",
+        ),
+        (
+            "child outlet operator_did",
+            |d| child(&params_with("outlet_operator", d)),
+            "operator_did",
+        ),
+        (
+            "child outlet cost payee",
+            |d| child(&params_with("outlet_payee", d)),
+            "payee",
+        ),
+        (
+            "child economic policy payee",
+            |d| child(&params_with("economic_payee", d)),
+            "payee",
+        ),
+        (
+            "child RevokeAccess consequence",
+            |d| child(&params_with("revoke", d)),
+            "did",
+        ),
+        (
+            "child RemoveMember consequence",
+            |d| child(&params_with("remove", d)),
+            "did",
+        ),
+        (
+            "migration signers",
+            |d| GovernanceAction::ProposeContextMigration {
+                new_context_params: Box::new(params_with("signers", d)),
+                reason: "move".into(),
+                grace_period_secs: 60,
+                auto_invite: true,
+            },
+            "signers",
+        ),
+    ]
+}
+
+fn child(params: &ContextParams) -> GovernanceAction {
+    GovernanceAction::CreateChildContext {
+        params: Box::new(params.clone()),
+    }
+}
+
+/// `05-contexts.md` §5.9.1 check 3 covers every identifier a
+/// `GovernanceAction` holds. For each site of the walk, the action with a
+/// valid identifier there encodes, and the action with a 56-byte invalid
+/// identifier there is refused by `encode_action` and, as bytes, by
+/// `decode_action`, naming that site's member. Removing a site from the walk
+/// fails its row.
+#[test]
+fn every_action_identifier_site_is_checked() -> TestResult {
+    let sites = action_identifier_sites()
+        .into_iter()
+        .chain(params_identifier_sites());
+    assert_eq!(sites.clone().count(), 21);
+    for (site, build, member) in sites {
+        encode_action(&build(NEW_MEMBER)).map_err(|e| format!("{site}: valid: {e}"))?;
+        let invalid = build(INVALID_56);
+        let bytes = unchecked_action_bytes(&invalid)?;
+        for err in [
+            err_of(encode_action(&invalid))?,
+            err_of(decode_action(&bytes))?,
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    GovernanceWireError::InvalidActionIdentifier { member: m, .. } if m == member
+                ),
+                "{site}: {err:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn add_member_action_bytes_hold_did_as_string() -> TestResult {
+    let encoded = encode_action(&add_member(NEW_MEMBER))?;
+    let json: serde_json::Value = serde_json::from_slice(encoded.as_bytes())?;
+    assert_eq!(
+        json["AddMember"]["did"],
+        serde_json::Value::String(NEW_MEMBER.into())
+    );
+    assert_eq!(fx()?.new_member.to_string(), NEW_MEMBER);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The signer entry (`09-security-model.md` §9.5.2 `nonce`)
+// ---------------------------------------------------------------------------
+
+fn reset_config(context_id: &str, f: Fx) -> ResetRequestConfig<'_> {
+    ResetRequestConfig {
+        context_id,
+        member_did: f.proposer,
+        last_known_epoch: 42,
+        reset_counter: 3,
+        member_since: 7,
+        key_package_hash: [0x55; 32],
+        replaced_leaf_key_hash: [0x66; 32],
+        reason: EIGHT_DAYS,
+        timestamp: 1_700_000_000,
+    }
+}
+
+/// Two requests created from identical fields carry different nonces, drawn
+/// from the CSPRNG.
+#[test]
+fn unsigned_reset_requests_from_identical_fields_carry_different_nonces() -> TestResult {
+    let config = reset_config("c", fx()?);
+    let a = UnsignedResetRequest::create(config)?;
+    let b = UnsignedResetRequest::create(config)?;
+    assert_ne!(a.nonce(), b.nonce());
+    assert_ne!(a.digest()?, b.digest()?);
+    Ok(())
+}
+
+/// A member resetting in two contexts creates one request per context, each
+/// with its own drawn nonce and a digest over its own context, so no nonce
+/// is shared between them.
+#[test]
+fn unsigned_reset_requests_for_two_contexts_carry_different_nonces_and_digests() -> TestResult {
+    let f = fx()?;
+    let a = UnsignedResetRequest::create(reset_config("ctx-a", f))?;
+    let b = UnsignedResetRequest::create(reset_config("ctx-b", f))?;
+    assert_eq!((a.context_id(), b.context_id()), ("ctx-a", "ctx-b"));
+    assert_ne!(a.nonce(), b.nonce());
+    assert_ne!(a.digest()?, b.digest()?);
+    let (nonce_a, digest_a) = (*a.nonce(), a.digest()?);
+    let record_a = a.signed([0x99; 64]);
+    assert_eq!(record_a.preimage("ctx-a").digest()?, digest_a);
+    assert_eq!(record_a.nonce(), &nonce_a);
+    Ok(())
+}
+
+/// The signed record holds the config's fields, the drawn nonce and the
+/// signature, its preimage hashes to the digest the signer signed, and it
+/// round-trips through the wire.
+#[test]
+fn signed_reset_request_is_the_record_the_signer_hashed() -> TestResult {
+    let config = reset_config("ctx", fx()?);
+    let unsigned = UnsignedResetRequest::create(config)?;
+    let digest = unsigned.digest()?;
+    let nonce = *unsigned.nonce();
+    let record = unsigned.signed([0x99; 64]);
+    assert_eq!(record.preimage("ctx").digest()?, digest);
+    assert_eq!(record.nonce(), &nonce);
+    assert_eq!(record.signature, [0x99; 64]);
+    assert_eq!(record.member_did, config.member_did);
+    assert_eq!(record.reason, config.reason);
+    assert_eq!(record.timestamp, config.timestamp);
+    assert_eq!(ResetRequestRecord::decode(&record.encode()?)?, record);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Property: every body the encoder accepts is rmpv's encoding and decodes back
+// ---------------------------------------------------------------------------
+
+fn fail(err: impl std::fmt::Display) -> proptest::test_runner::TestCaseError {
+    proptest::test_runner::TestCaseError::fail(err.to_string())
+}
+
+proptest::proptest! {
+    #[test]
+    fn any_body_matches_rmpv_and_round_trips(
+        with_proposal in proptest::bool::ANY,
+        anchor_seq in proptest::num::u64::ANY,
+        expires_epoch in proptest::num::u64::ANY,
+        vote_expiries in proptest::collection::vec(proptest::num::u64::ANY, 0..4),
+        leaves in proptest::collection::vec(
+            proptest::collection::vec(proptest::num::u8::ANY, 0..300),
+            1..17,
+        ),
+        reset_ints in proptest::collection::vec(proptest::num::u64::ANY, 0..3),
+        offline_secs in proptest::num::u64::ANY,
+    ) {
+        let f = fx().map_err(fail)?;
+        let reason = ResetReason::extended_offline(offline_secs);
+        let body = if with_proposal {
+            GovernanceBody::Proposal {
+                proposal: f.block(anchor_seq, expires_epoch),
+                approvals: vote_expiries.iter().map(|&e| f.approval(e)).collect(),
+                leaves,
+            }
+        } else {
+            GovernanceBody::NoProposal {
+                leaves,
+                reset_requests: reset_ints.iter().map(|&n| f.reset(reason, n)).collect(),
+            }
+        };
+        round_trip(&body).map_err(fail)?;
+        proptest::prop_assert_eq!(reason.to_string().parse::<ResetReason>(), Ok(reason));
+    }
+}

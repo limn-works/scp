@@ -484,7 +484,7 @@ pub struct OutletStreamChunk {
 ///
 /// Returns the JCS error string if `payload` cannot be canonicalized: it
 /// carries a JSON value with a number outside I-JSON (RFC 7493), such as an
-/// integer beyond 2^53 ([`crate::jcs::require_i_json`]).
+/// integer beyond 2^53 (`jcs::require_i_json`).
 pub fn compute_chunk_sig_preimage(
     context_id: &str,
     outlet_id: &str,
@@ -493,7 +493,7 @@ pub fn compute_chunk_sig_preimage(
     caveats_binding: &[u8; 32],
     payload: &ChunkPayload,
 ) -> Result<[u8; 32], String> {
-    let payload_jcs = crate::jcs::to_vec(payload)?;
+    let payload_jcs = crate::jcs::to_vec(payload, crate::jcs::IntegerBound::Exact)?;
     let payload_hash: [u8; 32] = Sha256::digest(&payload_jcs).into();
 
     let mut hasher = Sha256::new();
@@ -1072,9 +1072,9 @@ pub const CHUNK_MANIFEST_INTERIOR_TAG: u8 = 0x01;
 ///
 /// Returns the JCS canonicalization error string if the chunk cannot be
 /// canonicalized: its payload carries a number outside I-JSON (RFC 7493),
-/// such as an integer beyond 2^53 ([`crate::jcs::require_i_json`]).
+/// such as an integer beyond 2^53 (`jcs::require_i_json`).
 pub fn compute_chunk_leaf_hash(chunk: &OutletStreamChunk) -> Result<[u8; 32], String> {
-    let chunk_jcs = crate::jcs::to_vec(chunk)?;
+    let chunk_jcs = crate::jcs::to_vec(chunk, crate::jcs::IntegerBound::Exact)?;
     let mut hasher = Sha256::new();
     hasher.update(SCP_OUTLET_CHUNK_V1);
     hasher.update([CHUNK_MANIFEST_LEAF_TAG]);
@@ -2032,7 +2032,7 @@ mod tests {
         let payload = ChunkPayload::Data {
             value: serde_json::json!({"k": "v"}),
         };
-        let payload_jcs = crate::jcs::to_vec(&payload).unwrap();
+        let payload_jcs = crate::jcs::to_vec(&payload, crate::jcs::IntegerBound::Exact).unwrap();
         let payload_hash: [u8; 32] = Sha256::digest(&payload_jcs).into();
 
         let mut hasher = Sha256::new();
@@ -2469,14 +2469,14 @@ mod tests {
         let p = ChunkPayload::Data {
             value: serde_json::json!(""),
         };
-        let jcs = crate::jcs::to_string(&p).unwrap();
+        let jcs = crate::jcs::to_string(&p, crate::jcs::IntegerBound::Exact).unwrap();
         assert!(jcs.starts_with("{\"@type\":\"data\""), "got {jcs}");
     }
 
     #[test]
     fn chunk_payload_type_first_progress() {
         let p = ChunkPayload::Progress { pct: 0, note: None };
-        let jcs = crate::jcs::to_string(&p).unwrap();
+        let jcs = crate::jcs::to_string(&p, crate::jcs::IntegerBound::Exact).unwrap();
         assert!(jcs.starts_with("{\"@type\":\"progress\""), "got {jcs}");
     }
 
@@ -2487,7 +2487,7 @@ mod tests {
             provenance: sample_provenance(),
             execution_time_ms: 0,
         };
-        let jcs = crate::jcs::to_string(&p).unwrap();
+        let jcs = crate::jcs::to_string(&p, crate::jcs::IntegerBound::Exact).unwrap();
         assert!(jcs.starts_with("{\"@type\":\"end\""), "got {jcs}");
     }
 
@@ -2498,7 +2498,7 @@ mod tests {
             message: "x".into(),
             terminal: true,
         };
-        let jcs = crate::jcs::to_string(&p).unwrap();
+        let jcs = crate::jcs::to_string(&p, crate::jcs::IntegerBound::Exact).unwrap();
         assert!(jcs.starts_with("{\"@type\":\"error\""), "got {jcs}");
     }
 
@@ -2518,7 +2518,7 @@ mod tests {
             provenance: sample_provenance(),
             execution_time_ms: 0,
         };
-        let jcs_a = crate::jcs::to_string(&p_a).unwrap();
+        let jcs_a = crate::jcs::to_string(&p_a, crate::jcs::IntegerBound::Exact).unwrap();
         assert!(
             jcs_a.starts_with("{\"@type\":"),
             "End: @type not first, got {jcs_a}"
@@ -2529,7 +2529,7 @@ mod tests {
         let p_z = ChunkPayload::Data {
             value: serde_json::json!({"zeta_field": 1, "alpha_field": 2}),
         };
-        let jcs_z = crate::jcs::to_string(&p_z).unwrap();
+        let jcs_z = crate::jcs::to_string(&p_z, crate::jcs::IntegerBound::Exact).unwrap();
         assert!(
             jcs_z.starts_with("{\"@type\":"),
             "Data: @type not first, got {jcs_z}"
@@ -2540,7 +2540,7 @@ mod tests {
             pct: 5_000,
             note: Some("mid".to_owned()),
         };
-        let jcs_p = crate::jcs::to_string(&p_p).unwrap();
+        let jcs_p = crate::jcs::to_string(&p_p, crate::jcs::IntegerBound::Exact).unwrap();
         assert!(
             jcs_p.starts_with("{\"@type\":"),
             "Progress: @type not first, got {jcs_p}"
@@ -2553,7 +2553,7 @@ mod tests {
             message: "x".into(),
             terminal: false,
         };
-        let jcs_e = crate::jcs::to_string(&p_e).unwrap();
+        let jcs_e = crate::jcs::to_string(&p_e, crate::jcs::IntegerBound::Exact).unwrap();
         assert!(
             jcs_e.starts_with("{\"@type\":"),
             "Error: @type not first, got {jcs_e}"
@@ -2570,8 +2570,12 @@ mod tests {
             value: serde_json::json!(""),
         };
         let progress = ChunkPayload::Progress { pct: 0, note: None };
-        let h_data = Sha256::digest(crate::jcs::to_vec(&data).unwrap()).to_vec();
-        let h_progress = Sha256::digest(crate::jcs::to_vec(&progress).unwrap()).to_vec();
+        let h_data =
+            Sha256::digest(crate::jcs::to_vec(&data, crate::jcs::IntegerBound::Exact).unwrap())
+                .to_vec();
+        let h_progress =
+            Sha256::digest(crate::jcs::to_vec(&progress, crate::jcs::IntegerBound::Exact).unwrap())
+                .to_vec();
         assert_ne!(
             h_data, h_progress,
             "distinct variants must canonical-hash to different values"
@@ -2589,9 +2593,9 @@ mod tests {
     #[test]
     fn full_v2_open_jcs_roundtrip_byte_equal() {
         let open = fully_populated_open_fixture();
-        let jcs1 = crate::jcs::to_vec(&open).unwrap();
+        let jcs1 = crate::jcs::to_vec(&open, crate::jcs::IntegerBound::Exact).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&jcs1).unwrap();
-        let jcs2 = crate::jcs::to_vec(&parsed).unwrap();
+        let jcs2 = crate::jcs::to_vec(&parsed, crate::jcs::IntegerBound::Exact).unwrap();
         assert_eq!(jcs1, jcs2, "JCS re-canonicalization must be byte-equal");
         // Critical surviving fields.
         let parsed_open: OutletStreamOpen = serde_json::from_slice(&jcs1).unwrap();
@@ -3163,7 +3167,8 @@ mod tests {
     /// canonical_jcs(chunk))`. Computed with a raw hasher — never calls
     /// [`compute_chunk_leaf_hash`].
     fn indep_leaf(chunk: &OutletStreamChunk) -> [u8; 32] {
-        let jcs = crate::jcs::to_vec(chunk).expect("chunk canonicalizes");
+        let jcs = crate::jcs::to_vec(chunk, crate::jcs::IntegerBound::Exact)
+            .expect("chunk canonicalizes");
         let mut h = Sha256::new();
         h.update(b"SCP-OUTLET-CHUNK-V1:");
         h.update([0x00]);

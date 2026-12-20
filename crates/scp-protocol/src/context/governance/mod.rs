@@ -48,6 +48,7 @@ pub mod majority;
 pub mod mls_integration;
 pub mod multisig;
 pub mod unanimity;
+pub mod wire;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -95,24 +96,29 @@ pub type KeyResolver =
 // ProposalId
 // ---------------------------------------------------------------------------
 
-/// Unique identifier for a governance proposal.
+/// Unique identifier for a governance proposal: the 32-byte output of either
+/// proposal-ID construction.
 ///
-/// Computed as `SHA-256("SCP-PROPOSAL-V1:" || len(context_id) || context_id
-///   || len(proposer_did) || proposer_did || len(action_bytes) || action_bytes
-///   || timestamp_BE)`.
-/// Variable-length fields are prefixed with their length as a 4-byte big-endian
-/// u32 to prevent field-boundary ambiguity. The domain separator prevents
-/// cross-protocol hash confusion.
-/// Deterministic for identical inputs, collision-resistant across contexts.
+/// [`wire::ProposalPreimage::proposal_id`] computes the `"SCP-PROPOSAL-V2:"`
+/// construction of `09-security-model.md` §9.5.2, over the context, the
+/// proposer, the action bytes, `anchor_seq` and `expires_epoch`.
+/// [`compute_proposal_id`] computes the retired `"SCP-PROPOSAL-V1:"`
+/// construction over a timestamp, which the shipped engine still uses until
+/// RCTX-043 deletes it.
 pub type ProposalId = [u8; 32];
 
-/// Compute a deterministic proposal ID from its components.
+/// The retired `"SCP-PROPOSAL-V1:"` proposal ID.
+///
+/// `09-security-model.md` §9.5.2 replaces it with `"SCP-PROPOSAL-V2:"`. New code calls
+/// [`wire::ProposalPreimage::proposal_id`]; RCTX-043 deletes this function, and
+/// SCP-332 is the V2 intake.
 ///
 /// Uses SHA-256 with a domain separator and length-prefixed variable-length
 /// fields. Fixed-width fields (timestamp) need no prefix.
 ///
-/// **Canonicalization:** The `action_bytes` parameter MUST be produced by
-/// RFC 8785 JCS (via `crate::jcs::to_vec`). JCS is used — not
+/// **Canonicalization:** The `action_bytes` parameter is the RFC 8785 JCS form
+/// of the action under [`crate::jcs::IntegerBound::Exact`], which is what the
+/// shipped V1 engine hashes. JCS is used — not
 /// `MessagePack` — because `GovernanceAction` is a complex enum whose
 /// serialized form must be deterministic across all SDK implementations
 /// (Rust, Python, TypeScript, Kotlin, Swift). `MessagePack` has no canonical
@@ -157,7 +163,11 @@ pub fn compute_proposal_id(
 /// never be replayed as valid in another.
 const VOTE_DOMAIN_SEPARATOR: &[u8] = b"SCP-VOTE-V1:";
 
-/// Computes the canonical hash over vote fields for signing.
+/// The retired `"SCP-VOTE-V1:"` vote hash.
+///
+/// `09-security-model.md` §9.5.2 replaces it with `"SCP-VOTE-V2:"`. New code calls
+/// [`wire::VotePreimage::digest`]; RCTX-043 deletes this function, and SCP-332
+/// is the V2 intake.
 ///
 /// Uses SHA-256 with a domain separator and length-prefixed fields:
 /// ```text
@@ -192,7 +202,8 @@ pub fn vote_signing_digest(
     // deterministic vote hashing (§9.5.2). Both vote_type and action_bytes
     // (in compute_proposal_id) use JCS — not MessagePack — for canonical
     // hashing. See compute_proposal_id() doc comment for full rationale.
-    let vote_type_bytes = crate::jcs::to_vec(vote).map_err(GovernanceError::SerializationFailed)?;
+    let vote_type_bytes = crate::jcs::to_vec(vote, crate::jcs::IntegerBound::Exact)
+        .map_err(GovernanceError::SerializationFailed)?;
 
     let voter_did_bytes = voter_did.as_bytes();
 
@@ -355,7 +366,8 @@ pub(super) fn proposal_id_for(
     action: &GovernanceAction,
     context: &GovernanceContext,
 ) -> Result<ProposalId, GovernanceError> {
-    let action_bytes = crate::jcs::to_vec(action).map_err(GovernanceError::SerializationFailed)?;
+    let action_bytes = crate::jcs::to_vec(action, crate::jcs::IntegerBound::Exact)
+        .map_err(GovernanceError::SerializationFailed)?;
     Ok(compute_proposal_id(
         &context.context_id,
         proposer,
@@ -613,7 +625,7 @@ impl Default for PruningPolicy {
 /// When two conflicting proposals land at the same event log sequence,
 /// governance enters a freeze. A `ResolveConflict` action with this payload
 /// specifies how to lift the freeze.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConflictResolution {
     /// Accept one proposal, invalidate the other.
     AcceptProposal {
@@ -632,7 +644,7 @@ pub enum ConflictResolution {
 ///
 /// These modify governance parameters without changing the model type.
 /// Used by `ReconfigureGovernance`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GovernanceReconfigAction {
     /// Remove an inactive signer (Threshold model).
     RemoveInactiveSigner {
@@ -650,7 +662,7 @@ pub enum GovernanceReconfigAction {
 /// Justification for a deadlock recovery action (ADR-031 §10).
 ///
 /// Attached to `ReconfigureGovernance` to record evidence of deadlock.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeadlockJustification {
     /// DIDs that are unavailable.
     pub unavailable_dids: Vec<DID>,
@@ -670,7 +682,7 @@ pub struct DeadlockJustification {
 /// The governance engine evaluates proposals containing these actions. This
 /// covers: membership, roles, settings, ceiling, content access, outlet
 /// interfaces, pruning, conflict resolution, and deadlock recovery.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GovernanceAction {
     /// Add a member to the context with a specified role.
     AddMember {
@@ -1448,8 +1460,9 @@ impl GovernanceProposal {
     /// the stored one. That identifier is the `"SCP-PROPOSAL-V1:"` construction
     /// over the context, the proposer, the action bytes, and `created_at`, not
     /// the `"SCP-PROPOSAL-V2:"` construction over `anchor_seq` that
-    /// `09-security-model.md` §9.5.2 defines; SCP-331 moves the whole
-    /// identifier to V2. A proposal whose action does not hash to its own
+    /// `09-security-model.md` §9.5.2 defines, which
+    /// [`wire::ProposalPreimage::proposal_id`] computes. RCTX-043 deletes this
+    /// V1 identifier; SCP-332 is the V2 intake. A proposal whose action does not hash to its own
     /// identifier yields no bytes, so no leaf records an action other than the
     /// one the proposer and the voters signed (ADR-031 acceptance criterion 7,
     /// as ADR-066 amends it).
@@ -1461,10 +1474,11 @@ impl GovernanceProposal {
     /// - [`GovernanceError::ProposalIdMismatch`] when the recomputed
     ///   identifier differs from `proposal_id`.
     pub fn action_bytes(&self) -> Result<Vec<u8>, GovernanceError> {
-        let action_bytes =
-            crate::jcs::to_vec(&self.action).map_err(GovernanceError::SerializationFailed)?;
-        // Stub — see SCP-331: the V1 identifier over `created_at`, not the
-        // §9.5.2 V2 identifier over `anchor_seq`.
+        let action_bytes = crate::jcs::to_vec(&self.action, crate::jcs::IntegerBound::Exact)
+            .map_err(GovernanceError::SerializationFailed)?;
+        // Stub — see RCTX-043: the V1 identifier over `created_at`, not the
+        // §9.5.2 V2 identifier over `anchor_seq` that
+        // `wire::ProposalPreimage::proposal_id` computes.
         let recomputed = compute_proposal_id(
             &self.context_id,
             &self.proposer_did,
@@ -5113,7 +5127,7 @@ mod tests {
             payload.action_bytes,
             "control: serde's declaration-order JSON differs from RFC 8785"
         );
-        let jcs = crate::jcs::to_vec(&action).expect("jcs");
+        let jcs = crate::jcs::to_vec(&action, crate::jcs::IntegerBound::Exact).expect("jcs");
         assert_eq!(payload.proposal_id, proposal.proposal_id);
         // The bytes are the ones the proposal id commits to.
         assert_eq!(
@@ -5131,7 +5145,7 @@ mod tests {
         let decoded: GovernanceAction =
             serde_json::from_slice(&payload.action_bytes).expect("action decodes");
         assert_eq!(
-            crate::jcs::to_vec(&decoded).expect("jcs"),
+            crate::jcs::to_vec(&decoded, crate::jcs::IntegerBound::Exact).expect("jcs"),
             jcs,
             "the decoded action is the proposed one"
         );
@@ -5180,7 +5194,7 @@ mod tests {
         let payload = executed_payload_fixture(action.clone()).expect("fixture");
         assert_eq!(
             payload.action_bytes,
-            crate::jcs::to_vec(&action).expect("jcs")
+            crate::jcs::to_vec(&action, crate::jcs::IntegerBound::Exact).expect("jcs")
         );
         assert_eq!(payload.action_type, "RevokeAccess");
         assert_eq!(payload.target_did, bob().as_ref());

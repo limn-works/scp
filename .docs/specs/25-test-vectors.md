@@ -252,41 +252,50 @@ context_id is NOT included — the vote is bound to a context via the proposal_i
 
 ## 25.6 Reset Request Signing Vectors (§23.5.2)
 
-Domain: `"SCP-RESET-REQUEST-V1:"`
+Domain: `"SCP-RESET-REQUEST-V2:"`
 
 ### Vector 8: Reset Request
 
-**V1 vector.** This vector shows the `"SCP-RESET-REQUEST-V1:"` preimage that the code still implements. `09-security-model.md` §9.5.2 retires that form for `"SCP-RESET-REQUEST-V2:"`, which adds `reset_counter`, `member_since`, `key_package_hash` and `replaced_leaf_key_hash`, and SCP-331 replaces this vector with the V2 form when it changes the code. The V2 form takes `reset_counter` 3, `member_since` 7, then `key_package_hash` the fixture SHA-256(`SCP test vector reset key package`), 0x9359dcb9b37147e0c119e478f4d8b8c475c4fa31243e94027ca1077b1e71e8cb, and `replaced_leaf_key_hash` the fixture SHA-256(`SCP test vector reset replaced leaf key`), 0xfb1e9bac7f42f1a3fe85d081ae5c5f32f1fc95ca63cb90b64fb2c5dd10c4748c, after `member_since`, with the inputs above; its preimage is 243 bytes, its hash 0x297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e, and its RFC 6979 signature under the reference key above, as 64-byte raw `r ‖ s`, is 0x03864b3a13df44faf45bdc8d9a62b8cf0e93a4be819819809af5b5b121dad2782e7279246680d0a71411d0fa2c60563557d5e5c11747f67961456b79ccd81310.
-
 ```
 Input:
-  context_id:       "sync-test-context"
-  member_did:       "scp:ufveadjgygwpujfense3z6e6jwthxmug26owvhrjnvzdfjkjrq5q"
-                    (the identifier SHA-256("SCP test vector identifier sync member") in text form)
-  last_known_epoch: 42
-  reason:           "extended offline (8 days)" (ResetReason::ExtendedOffline { offline_duration_secs: 691200 } → Display string)
-  nonce:            0x01020304050607080910111213141516 (16 bytes)
-  timestamp:        1700000000
+  context_id:             "sync-test-context"
+  member_did:             "scp:ufveadjgygwpujfense3z6e6jwthxmug26owvhrjnvzdfjkjrq5q"
+                          (the identifier SHA-256("SCP test vector identifier sync member") in text form)
+  last_known_epoch:       42
+  reset_counter:          3
+  member_since:           7
+  key_package_hash:       the fixture SHA-256("SCP test vector reset key package")
+                          0x9359dcb9b37147e0c119e478f4d8b8c475c4fa31243e94027ca1077b1e71e8cb
+  replaced_leaf_key_hash: the fixture SHA-256("SCP test vector reset replaced leaf key")
+                          0xfb1e9bac7f42f1a3fe85d081ae5c5f32f1fc95ca63cb90b64fb2c5dd10c4748c
+  reason:                 "extended offline (8 days)" (691,200 seconds offline, the ExtendedOffline
+                          text form of 09-security-model.md §9.5.2)
+  nonce:                  0x01020304050607080910111213141516 (16 bytes)
+  timestamp:              1700000000
 
-Canonical hash input (per §23.5.2, field order from code):
-  "SCP-RESET-REQUEST-V1:"                     (21 bytes)
+Canonical hash input (per 09-security-model.md §9.5.2 ResetRequest):
+  "SCP-RESET-REQUEST-V2:"                     (21 bytes)
   || BE32(17) || "sync-test-context"           (4 + 17 = 21 bytes)
   || BE32(56) || member_did                    (4 + 56 = 60 bytes)
   || BE64(42)                                  (8 bytes — last_known_epoch)
+  || BE64(3)                                   (8 bytes — reset_counter)
+  || BE64(7)                                   (8 bytes — member_since)
+  || key_package_hash                          (32 bytes, fixed-length, no length prefix)
+  || replaced_leaf_key_hash                    (32 bytes, fixed-length, no length prefix)
   || BE32(25) || "extended offline (8 days)"   (4 + 25 = 29 bytes — reason)
   || nonce                                     (16 bytes, fixed-length, no length prefix)
   || BE64(1700000000)                          (8 bytes)
 
-Total: 21 + 21 + 60 + 8 + 29 + 16 + 8 = 163 bytes
+Total: 21 + 21 + 60 + 8 + 8 + 8 + 32 + 32 + 29 + 16 + 8 = 243 bytes
 
-Preimage (hex, 163 bytes):
-  5343502d52455345542d524551554553542d56313a0000001173796e632d746573742d636f6e74657874000000387363703a7566766561646a6779677770756a66656e7365337a3665366a777468786d756732366f777668726a6e767a64666a6b6a72713571000000000000002a00000019657874656e646564206f66666c696e6520283820646179732901020304050607080910111213141516000000006553f100
+Preimage (hex, 243 bytes):
+  5343502d52455345542d524551554553542d56323a0000001173796e632d746573742d636f6e74657874000000387363703a7566766561646a6779677770756a66656e7365337a3665366a777468786d756732366f777668726a6e767a64666a6b6a72713571000000000000002a000000000000000300000000000000079359dcb9b37147e0c119e478f4d8b8c475c4fa31243e94027ca1077b1e71e8cbfb1e9bac7f42f1a3fe85d081ae5c5f32f1fc95ca63cb90b64fb2c5dd10c4748c00000019657874656e646564206f66666c696e6520283820646179732901020304050607080910111213141516000000006553f100
 
 Canonical hash SHA-256(preimage) (32 bytes):
-  0x1c0dc57c74a1b6f1072d65aa87c8d2de3ed3ed921c22d6754e5d6f8137ae8b6e
+  0x297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e
 
 RFC 6979 signature over the canonical hash, reference key, 64-byte raw r || s:
-  0xadfb7ae6be806d4e7bef5f97a7e996d5b071e31d488ca331b144928119cd137a21071a52305eea42a704daef9cc498e09eec8dec0720ab76bcdb7d88f85dfed2
+  0x03864b3a13df44faf45bdc8d9a62b8cf0e93a4be819819809af5b5b121dad2782e7279246680d0a71411d0fa2c60563557d5e5c11747f67961456b79ccd81310
 
 Verification vector:
   public key: 0x033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027
@@ -295,7 +304,7 @@ Verification vector:
   verdict:    accept
 ```
 
-The `nonce` above carries 16 bytes, which is the width the field list states and the width the 163-byte total assumes. Before 2026-09-10 this vector printed a 17-byte literal beside the label "16 bytes", so an implementer following §25.17 step 3 would have measured one byte more than the stated total and read a correct encoding as wrong.
+The `nonce` above carries 16 bytes, which is the width the field list states and the width the 243-byte total assumes. Before 2026-09-10 this vector printed a 17-byte literal beside the label "16 bytes", so an implementer following §25.17 step 3 would have measured one byte more than the stated total and read a correct encoding as wrong.
 
 ## 25.7 Envelope Padding Vectors (§9.10)
 
@@ -759,11 +768,9 @@ An implementation that concatenates the caller's own block first computes two di
 
 ## 25.11 Proposal ID Vectors (§9.5.2)
 
-Domain: `"SCP-PROPOSAL-V1:"`
+Domain: `"SCP-PROPOSAL-V2:"`
 
 ### Vector 23: Governance Proposal ID
-
-**V1 vector.** This vector shows the `"SCP-PROPOSAL-V1:"` preimage that the code still implements, with the proposer-chosen `timestamp` in field 4. `09-security-model.md` §9.5.2 retires that form for `"SCP-PROPOSAL-V2:"`, which takes `anchor_seq` in field 4, and SCP-331 replaces this vector with the V2 form when it changes the code.
 
 ```
 Input:
@@ -774,28 +781,31 @@ Input:
                 (96 bytes — the compact JSON of GovernanceAction::AddMember, whose
                  "did" is the fixture identifier new member, §25.1)
                 hex: 0x7b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d
-  timestamp:    1700000000
+  anchor_seq:    4
+  expires_epoch: 7
 
 Canonical hash input (per §9.5.2 GovernanceProposal ID):
-  "SCP-PROPOSAL-V1:"                           (16 bytes)
+  "SCP-PROPOSAL-V2:"                           (16 bytes)
   || BE32(20) || "gov-proposal-context"         (4 + 20 = 24 bytes)
   || BE32(56) || proposer_did                  (4 + 56 = 60 bytes)
   || BE32(96) || action_bytes                   (4 + 96 = 100 bytes, length-prefixed)
-  || BE64(1700000000)                           (8 bytes)
+  || BE64(4)                                    (8 bytes — anchor_seq)
+  || BE64(7)                                    (8 bytes — expires_epoch)
 
-Total: 16 + 24 + 60 + 100 + 8 = 208 bytes
+Total: 16 + 24 + 60 + 100 + 8 + 8 = 216 bytes
 
-Preimage (hex, 208 bytes):
-  5343502d50524f504f53414c2d56313a00000014676f762d70726f706f73616c2d636f6e74657874000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d000000006553f100
+Preimage (hex, 216 bytes):
+  5343502d50524f504f53414c2d56323a00000014676f762d70726f706f73616c2d636f6e74657874000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d00000000000000040000000000000007
 
 Proposal ID:
-  0x15ff55609885bc70e5c7828697ce978af7c09b8d12d058fee276822d1d34e7f6
+  0x2c837cf662a1f1c96736d6f5474d335156c85ff9cef56f458de7f54578873d1f
 
 Note: action_bytes is the canonical JSON serialization of the GovernanceAction
 enum (compact, no whitespace — equivalent to serde_json::to_vec in Rust or
 json.dumps(separators=(',', ':')) in Python). JSON is used rather than
 MessagePack for cross-implementation determinism (see §9.5.2). Field order
-matches code: context_id, proposer_did, action_bytes, timestamp.
+matches §9.5.2: context_id, proposer_did, action_bytes, anchor_seq,
+expires_epoch.
 ```
 
 Before 2026-09-10 this vector carried `0xdeadbeef01020304` labelled a placeholder, together with a note telling a later author to substitute real JSON. Those eight bytes are not a JSON serialization of any `GovernanceAction`, so the vector pinned no proposal ID and its stated 85-byte total measured a preimage no conforming producer builds. The `AddMember` action above is a real variant of the enum §9.5.2 names, stated literally, so this vector now derives from its own printed inputs. The domain separator is 16 ASCII bytes, not the 17 the vector previously stated.
@@ -3181,7 +3191,7 @@ founding_confirmation (160 bytes):
 
 ### Vector 104: a proposal ID with `expires_epoch`, and a vote that approves it
 
-The proposal is Vector 23's `AddMember` action by the fixture proposer, in Vector 101's context, with `anchor_seq` 4 and `expires_epoch` 7. The fixture voter approves it with `expires_epoch` 7 under a leaf whose `signature_key` is the §25.2 secondary key, which signs.
+The proposal is Vector 23's `AddMember` action by the fixture proposer, in Vector 101's context, with `anchor_seq` 4 and `expires_epoch` 7. The proposer signs its proposal record under a leaf whose `signature_key` is the §25.2 tertiary key, over the `"SCP-GOVERNANCE-PROPOSAL-V1:"` preimage. The fixture voter approves it with `expires_epoch` 7 under a leaf whose `signature_key` is the §25.2 secondary key, which signs.
 
 ```
 "SCP-PROPOSAL-V2:" preimage (264 bytes):
@@ -3192,6 +3202,16 @@ The proposal is Vector 23's `AddMember` action by the fixture proposer, in Vecto
   0000000000000007
 proposal_id:
   0x1ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b5333ec5a5
+proposer leaf_key_hash:
+  0xac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86
+"SCP-GOVERNANCE-PROPOSAL-V1:" preimage (163 bytes):
+  5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d6338663164373839303633383135373865383138353137393163643932
+  31626630373531393932653466313964333465353261393661373235623862373866631ea509ec3887bc1c671e0a3e41d27f5b96c90f4e1a99c4210762a2b533
+  3ec5a5ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86
+canonical hash:
+  0x6a69f393ae575c39325970247b6ea465736f75e29482ac14f779550e7b7cde1e
+signature:
+  0xa05b142daf80e030189ff181f1127779535e95c1561f9a676a03e9ce77c51ec466e7d924dfde7b28246a1efcdb37d5881ee7d2588535c3a7fdc4d66ac95d2f91
 leaf_key_hash:
   0x77a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d63
 "SCP-VOTE-V2:" preimage (217 bytes):

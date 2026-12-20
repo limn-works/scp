@@ -38,8 +38,8 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use scp_did::DID;
-use scp_protocol::crypto::canonical::{CanonicalField, canonical_hash};
-use scp_protocol::sync::{ContextId, Ed25519Signature, SyncError, SyncOutcome};
+use scp_protocol::context::governance::wire::{ResetReason, ResetRequestRecord};
+use scp_protocol::sync::{ContextId, SyncError, SyncOutcome};
 
 /// Safely compare a `u64` against a `usize` without truncation.
 ///
@@ -78,7 +78,7 @@ pub const MAX_EPOCH_DRIFT: u64 = 1_000;
 pub const MAX_OFFLINE_DURATION_SECS: u64 = scp_protocol::sync::TIER_2_THRESHOLD_SECS;
 
 /// Timeout for waiting for a Welcome message after publishing a
-/// [`ResetRequest`], in seconds.
+/// [`ResetRequestRecord`], in seconds.
 ///
 /// See ADR-029 section 4, acceptance criterion 4.
 pub const RESET_WELCOME_TIMEOUT_SECS: u64 = 60;
@@ -89,13 +89,9 @@ pub const RESET_WELCOME_TIMEOUT_SECS: u64 = 60;
 /// Prevents unbounded memory growth if the transition stalls.
 pub const MAX_INFLIGHT_QUEUE_SIZE: usize = 500;
 
-/// Domain separator for `ResetRequest` canonical hash (§23, ADR-029).
-///
-/// Used in `SHA-256(domain_separator || field_1 || ... || field_N)` to produce
-/// the bytes that are signed and verified.
-pub const RESET_REQUEST_DOMAIN_SEPARATOR: &str = "SCP-RESET-REQUEST-V1:";
-
-/// Maximum age of a `ResetRequest` before it is rejected as stale (seconds).
+/// Largest distance between a reset request's `timestamp` and the
+/// receiver's clock before [`validate_reset_request`] rejects it as stale
+/// (seconds).
 ///
 /// A 30-second freshness window prevents replaying captured reset requests
 /// after the original processing window. Matches the multi-device
@@ -104,7 +100,7 @@ pub const RESET_REQUEST_DOMAIN_SEPARATOR: &str = "SCP-RESET-REQUEST-V1:";
 /// See §23.5.2, ADR-029 section 4.
 pub const RESET_REQUEST_FRESHNESS_SECS: u64 = 30;
 
-/// TTL for tracking seen `ResetRequest` nonces (seconds).
+/// TTL for tracking the nonces of seen reset requests (seconds).
 ///
 /// Nonces older than this are evicted from the in-memory tracker.
 /// Set to 60 seconds — 2x the freshness window — to ensure that replays
@@ -122,168 +118,12 @@ pub const RESET_REQUEST_NONCE_TTL_SECS: u64 = 60;
 pub const MAX_NONCE_CACHE_ENTRIES: usize = 10_000;
 
 // ---------------------------------------------------------------------------
-// ResetReason
-// ---------------------------------------------------------------------------
-
-/// Why a group state reset was triggered.
-///
-/// Carried in the member's signed [`ResetRequest`]. The event log records a
-/// reset in a `MemberReset` leaf whose payload is
-/// `scp_event_log::payload::MemberResetPayload`, which holds a requested
-/// reset's reason as text in its `reason` field
-/// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6). See ADR-029
-/// section 4.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ResetReason {
-    /// Offline duration exceeded the 7-day threshold.
-    ExtendedOffline {
-        /// How long the member was offline, in seconds.
-        offline_duration_secs: u64,
-    },
-    /// Epoch catch-up failed after exhausting all recovery sources.
-    CatchUpFailed {
-        /// Recovery sources that were attempted before giving up.
-        attempted_sources: Vec<String>,
-    },
-    /// Governance-initiated reset (future: ADR-031 governance action).
-    GovernanceAction {
-        /// The governance proposal ID that triggered the reset.
-        proposal_id: String,
-    },
-}
-
-impl std::fmt::Display for ResetReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ExtendedOffline {
-                offline_duration_secs,
-            } => {
-                let days = offline_duration_secs / 86_400;
-                write!(f, "extended offline ({days} days)")
-            }
-            Self::CatchUpFailed { attempted_sources } => {
-                write!(
-                    f,
-                    "catch-up failed (tried: {})",
-                    attempted_sources.join(", ")
-                )
-            }
-            Self::GovernanceAction { proposal_id } => {
-                write!(f, "governance action (proposal: {proposal_id})")
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ResetRequest
-// ---------------------------------------------------------------------------
-
-/// A request to reset a member's group state.
-///
-/// Published to the relay as a plaintext (not MLS-encrypted) message, since
-/// the member may not be able to encrypt at the current epoch. Signed by the
-/// member's Active Signing Key for authentication.
-///
-/// The `nonce` field provides anti-replay protection: each request carries a
-/// cryptographically random 16-byte nonce that is included in the canonical
-/// hash (at position 5) and checked for uniqueness by the processing admin.
-///
-/// See §23.5.2, ADR-029 section 4, step 1.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResetRequest {
-    /// The context in which the member needs to be reset.
-    pub context_id: ContextId,
-    /// The DID of the member requesting reset.
-    pub member_did: DID,
-    /// The member's last known MLS epoch before going offline.
-    pub last_known_epoch: u64,
-    /// Why the reset is being requested.
-    pub reason: ResetReason,
-    /// Cryptographically random 16-byte nonce for anti-replay protection.
-    ///
-    /// Included in the canonical hash at position 5. The processing admin
-    /// tracks seen nonces with a 60-second TTL to reject replays.
-    ///
-    /// See §23.5.2, ADR-029 section 4.
-    pub nonce: [u8; 16],
-    /// Unix timestamp (seconds) when the request was created.
-    pub timestamp: u64,
-    /// Ed25519 signature over the canonical hash of all fields (except
-    /// signature itself). Domain separator: `"SCP-RESET-REQUEST-V1:"`.
-    #[serde(with = "serde_bytes")]
-    pub signature: Ed25519Signature,
-}
-
-impl ResetRequest {
-    /// Creates a new `ResetRequest` with a cryptographically random nonce.
-    ///
-    /// The nonce is generated from `OsRng` (CSPRNG). The `signature` field is
-    /// left empty — the caller must sign `self.canonical_hash()` and set
-    /// `self.signature` before transmitting.
-    #[must_use]
-    pub fn new(
-        context_id: ContextId,
-        member_did: DID,
-        last_known_epoch: u64,
-        reason: ResetReason,
-        timestamp: u64,
-    ) -> Self {
-        use rand::RngCore;
-        let mut nonce = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        Self {
-            context_id,
-            member_did,
-            last_known_epoch,
-            reason,
-            nonce,
-            timestamp,
-            signature: Vec::new(),
-        }
-    }
-
-    /// Computes the canonical hash for this `ResetRequest`.
-    ///
-    /// The hash covers all fields except `signature` using the domain separator
-    /// `"SCP-RESET-REQUEST-V1:"`. Field order per §23.5.2:
-    ///
-    /// 1. `context_id` (`VarBytes`)
-    /// 2. `member_did` (`VarBytes`)
-    /// 3. `last_known_epoch` (`U64`)
-    /// 4. `reason` (`VarBytes` — Display string)
-    /// 5. `nonce` (`RawBytes` — 16 bytes, no length prefix)
-    /// 6. `timestamp` (`U64`)
-    ///
-    /// The result is the message to be signed/verified.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`scp_protocol::crypto::canonical::CanonicalError`] if any
-    /// variable-length field exceeds `u32::MAX` bytes.
-    pub fn canonical_hash(
-        &self,
-    ) -> Result<[u8; 32], scp_protocol::crypto::canonical::CanonicalError> {
-        let reason_str = self.reason.to_string();
-        canonical_hash(
-            RESET_REQUEST_DOMAIN_SEPARATOR,
-            &[
-                CanonicalField::VarBytes(self.context_id.as_bytes()),
-                CanonicalField::VarBytes(self.member_did.as_bytes()),
-                CanonicalField::U64(self.last_known_epoch),
-                CanonicalField::VarBytes(reason_str.as_bytes()),
-                CanonicalField::RawBytes(&self.nonce),
-                CanonicalField::U64(self.timestamp),
-            ],
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
 // ResetRequestNonceTracker
 // ---------------------------------------------------------------------------
 
-/// In-memory nonce deduplication tracker for `ResetRequest` anti-replay.
+/// In-memory nonce deduplication tracker for reset-request anti-replay: it
+/// records the nonce of each [`ResetRequestRecord`] that
+/// [`validate_reset_request`] accepts.
 ///
 /// Tracks seen `(member_did, nonce)` pairs with a configurable TTL. When a
 /// nonce is checked, expired entries are lazily evicted. Thread-safe via
@@ -469,7 +309,7 @@ impl Default for ResetRequestNonceTracker {
 // validate_reset_request
 // ---------------------------------------------------------------------------
 
-/// Validation result for a `ResetRequest`.
+/// Validation result for a [`ResetRequestRecord`].
 ///
 /// Returned by [`validate_reset_request`] when anti-replay checks pass.
 /// Contains both the canonical hash for signature verification and a
@@ -478,9 +318,8 @@ impl Default for ResetRequestNonceTracker {
 /// is automatically rolled back.
 #[derive(Debug)]
 pub struct ValidatedResetRequest<'a> {
-    /// The canonical hash that was validated. Verify the Ed25519 signature
-    /// over this hash using the member's DID verification method
-    /// (`#active` or `#agent`).
+    /// The canonical hash that was validated. Verify the member's `#active`
+    /// signature over this hash.
     pub canonical_hash: [u8; 32],
     /// RAII guard for the tentatively recorded nonce. Call
     /// [`NonceGuard::commit`] after signature verification succeeds.
@@ -488,7 +327,8 @@ pub struct ValidatedResetRequest<'a> {
     pub nonce_guard: NonceGuard<'a>,
 }
 
-/// Validates a `ResetRequest` for anti-replay (freshness + nonce dedup).
+/// Validates a reset request, a [`ResetRequestRecord`] received for
+/// `context_id`, for anti-replay (freshness + nonce dedup).
 ///
 /// This function performs two checks:
 ///
@@ -501,9 +341,10 @@ pub struct ValidatedResetRequest<'a> {
 ///    separate check-then-record pattern.
 ///
 /// On success, returns a [`ValidatedResetRequest`] containing both the
-/// canonical hash and a [`NonceGuard`]. The caller must:
-/// 1. Verify the Ed25519 signature over `canonical_hash` using the member's
-///    DID verification method (`#active` or `#agent`).
+/// canonical hash, the `"SCP-RESET-REQUEST-V2:"` preimage of
+/// `09-security-model.md` §9.5.2 over `context_id` and the record's fields,
+/// and a [`NonceGuard`]. The caller must:
+/// 1. Verify the member's `#active` signature over `canonical_hash`.
 /// 2. Call [`NonceGuard::commit`] on `nonce_guard` if signature verification
 ///    succeeds.
 ///
@@ -516,7 +357,8 @@ pub struct ValidatedResetRequest<'a> {
 /// Returns [`WeeksOfflineError::StaleResetRequest`] if the request is too old.
 /// Returns [`WeeksOfflineError::ReplayedResetRequest`] if the nonce was seen.
 pub fn validate_reset_request<'a>(
-    request: &ResetRequest,
+    context_id: &str,
+    request: &ResetRequestRecord,
     now: u64,
     nonce_tracker: &'a ResetRequestNonceTracker,
 ) -> Result<ValidatedResetRequest<'a>, WeeksOfflineError> {
@@ -525,7 +367,7 @@ pub fn validate_reset_request<'a>(
     let diff = now.abs_diff(request.timestamp);
     if diff > RESET_REQUEST_FRESHNESS_SECS {
         return Err(WeeksOfflineError::StaleResetRequest {
-            context_id: request.context_id.clone(),
+            context_id: context_id.to_owned(),
             age_secs: diff,
             max_age_secs: RESET_REQUEST_FRESHNESS_SECS,
         });
@@ -536,14 +378,14 @@ pub fn validate_reset_request<'a>(
     // eliminating the TOCTOU window. The returned NonceGuard auto-rolls-back
     // on drop if not committed.
     let nonce_guard = nonce_tracker
-        .check_and_tentatively_record(request.member_did.as_ref(), &request.nonce, now)
+        .check_and_tentatively_record(&request.member_did.to_string(), request.nonce(), now)
         .ok_or_else(|| WeeksOfflineError::ReplayedResetRequest {
-            context_id: request.context_id.clone(),
-            nonce: request.nonce,
+            context_id: context_id.to_owned(),
+            nonce: *request.nonce(),
         })?;
 
     Ok(ValidatedResetRequest {
-        canonical_hash: request.canonical_hash().map_err(|e| {
+        canonical_hash: request.preimage(context_id).digest().map_err(|e| {
             WeeksOfflineError::CanonicalizationFailed {
                 reason: e.to_string(),
             }
@@ -869,11 +711,15 @@ pub fn assess_bilateral_recovery(params: &BilateralRecoveryParams<'_>) -> Bilate
 /// See ADR-029 section 4, steps 2-3.
 #[allow(async_fn_in_trait)]
 pub trait ReJoinExecutor: Send + Sync {
-    /// Publishes a [`ResetRequest`] to the relay.
+    /// Publishes a reset request for `context_id` to the relay.
     ///
     /// The request is sent as plaintext (not MLS-encrypted) since the member
     /// may not be able to encrypt at the current epoch.
-    async fn publish_reset_request(&self, request: &ResetRequest) -> Result<(), WeeksOfflineError>;
+    async fn publish_reset_request(
+        &self,
+        context_id: &str,
+        request: &ResetRequestRecord,
+    ) -> Result<(), WeeksOfflineError>;
 
     /// Processes a reset request on the admin side: removes the stale member
     /// and re-adds them with a fresh `KeyPackage`.
@@ -926,12 +772,12 @@ pub enum WeeksOfflineError {
     },
 
     /// No shipped path can complete a Tier 3 re-join: none publishes the
-    /// member's `ResetRequest`, none has an admin process one, and none
+    /// member's reset request, none has an admin process one, and none
     /// applies a re-add Welcome to a context the member already holds
     /// (ADR-029 reconnection-driver addendum).
     #[error(
         "Tier 3 re-join of context {context_id} is unavailable: no shipped path \
-         publishes a ResetRequest, has an admin process it, or applies a re-add \
+         publishes a reset request, has an admin process it, or applies a re-add \
          Welcome to an existing context"
     )]
     ReJoinUnavailable {
@@ -975,7 +821,7 @@ pub enum WeeksOfflineError {
         reason: String,
     },
 
-    /// The `ResetRequest` is too old (exceeds freshness window).
+    /// The reset request's `timestamp` is outside the freshness window.
     ///
     /// See §23.5.2, ADR-029 section 4.
     #[error(
@@ -991,7 +837,7 @@ pub enum WeeksOfflineError {
         max_age_secs: u64,
     },
 
-    /// The `ResetRequest` nonce was already seen (replay attempt).
+    /// The reset request's nonce was already seen (replay attempt).
     ///
     /// See §23.5.2, ADR-029 section 4.
     #[error("replayed reset request for context {context_id}: nonce already seen")]
@@ -1083,7 +929,7 @@ pub fn create_rejoin_plan(params: &ReJoinPlanParams<'_>) -> ReJoinPlan {
         context_id: params.context_id.to_owned(),
         member_did: params.member_did.clone(),
         last_known_epoch: params.last_known_epoch,
-        reason: params.reason.clone(),
+        reason: params.reason,
         state_preservation: params.preservation.clone(),
         inflight_handling,
     }
@@ -1257,8 +1103,8 @@ impl<T: ResetTransport> RelayBackedReJoinExecutor<T> {
     /// Validates an inbound reset request for anti-replay before processing.
     ///
     /// Performs freshness check and nonce dedup via [`validate_reset_request`].
-    /// The caller must verify the Ed25519 signature on the returned canonical
-    /// hash and call [`NonceGuard::commit`] if signature verification succeeds.
+    /// The caller must verify the member's `#active` signature on the returned
+    /// canonical hash and call [`NonceGuard::commit`] if signature verification succeeds.
     ///
     /// # Errors
     ///
@@ -1266,26 +1112,30 @@ impl<T: ResetTransport> RelayBackedReJoinExecutor<T> {
     /// [`WeeksOfflineError::ReplayedResetRequest`] on validation failure.
     pub fn validate_inbound_request<'a>(
         &'a self,
-        request: &ResetRequest,
+        context_id: &str,
+        request: &ResetRequestRecord,
         now: u64,
     ) -> Result<ValidatedResetRequest<'a>, WeeksOfflineError> {
-        validate_reset_request(request, now, &self.nonce_tracker)
+        validate_reset_request(context_id, request, now, &self.nonce_tracker)
     }
 }
 
 impl<T: ResetTransport> ReJoinExecutor for RelayBackedReJoinExecutor<T> {
-    async fn publish_reset_request(&self, request: &ResetRequest) -> Result<(), WeeksOfflineError> {
-        // Serialize the reset request as MessagePack for wire transport.
-        let data = rmp_serde::to_vec_named(request).map_err(|e| {
-            WeeksOfflineError::ResetRequestFailed {
-                context_id: request.context_id.clone(),
-                reason: format!("serialization failed: {e}"),
-            }
-        })?;
+    async fn publish_reset_request(
+        &self,
+        context_id: &str,
+        request: &ResetRequestRecord,
+    ) -> Result<(), WeeksOfflineError> {
+        // The frame carries the reset-request record's one encoding
+        // (`07-trust-validation-and-capabilities.md` §7.3.1.1).
+        let data = request
+            .encode()
+            .map_err(|e| WeeksOfflineError::ResetRequestFailed {
+                context_id: context_id.to_owned(),
+                reason: format!("encoding failed: {e}"),
+            })?;
 
-        self.transport
-            .publish_plaintext(&request.context_id, &data)
-            .await
+        self.transport.publish_plaintext(context_id, &data).await
     }
 
     async fn process_reset(
@@ -1323,7 +1173,15 @@ impl<T: ResetTransport> ReJoinExecutor for RelayBackedReJoinExecutor<T> {
 )]
 mod tests {
     use super::*;
+    use scp_did::Identifier;
+    use scp_protocol::context::governance::wire::{CatchUpSource, CatchUpSources};
+    use scp_protocol::context::governance::wire::{ResetRequestConfig, UnsignedResetRequest};
     use scp_protocol::sync::SyncPolicy;
+    use std::str::FromStr;
+
+    /// A member identifier in its 56-byte text form
+    /// (`25-test-vectors.md` §25.6, Vector 8).
+    const MEMBER: &str = "scp:ufveadjgygwpujfense3z6e6jwthxmug26owvhrjnvzdfjkjrq5q";
 
     // -----------------------------------------------------------------------
     // Constants
@@ -1504,9 +1362,7 @@ mod tests {
             context_id: "ctx-bilateral",
             member_did: &DID::from("did:dht:z6MkBob"),
             last_known_epoch: 50,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
+            reason: ResetReason::extended_offline(EIGHT_DAYS_SECS),
             role_name: "member",
             preservation: StatePreservation {
                 role_to_restore: "member".to_owned(),
@@ -1546,7 +1402,11 @@ mod tests {
             member_did: &DID::from("did:dht:z6MkBob"),
             last_known_epoch: 50,
             reason: ResetReason::CatchUpFailed {
-                attempted_sources: vec!["relay".to_owned(), "peer".to_owned()],
+                sources: CatchUpSources::new(&[
+                    CatchUpSource::RunningContextCatchUp,
+                    CatchUpSource::PeerRequest,
+                ])
+                .unwrap(),
             },
             role_name: "member",
             preservation: StatePreservation {
@@ -1579,9 +1439,7 @@ mod tests {
             context_id: "ctx-1",
             member_did: &DID::from("did:dht:z6MkBob"),
             last_known_epoch: 50,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: THIRTY_DAYS_SECS,
-            },
+            reason: ResetReason::extended_offline(THIRTY_DAYS_SECS),
             role_name: "admin",
             preservation: StatePreservation {
                 role_to_restore: "admin".to_owned(),
@@ -1746,60 +1604,6 @@ mod tests {
         });
 
         assert!(!recovery.online_member_can_reset);
-    }
-
-    // -----------------------------------------------------------------------
-    // ResetReason Display tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn reset_reason_display_extended_offline() {
-        let reason = ResetReason::ExtendedOffline {
-            offline_duration_secs: FOURTEEN_DAYS_SECS,
-        };
-        let display = reason.to_string();
-        assert!(display.contains("14 days"));
-        assert!(display.contains("extended offline"));
-    }
-
-    #[test]
-    fn reset_reason_display_catch_up_failed() {
-        let reason = ResetReason::CatchUpFailed {
-            attempted_sources: vec!["relay".to_owned(), "peer".to_owned(), "welcome".to_owned()],
-        };
-        let display = reason.to_string();
-        assert!(display.contains("catch-up failed"));
-        assert!(display.contains("relay, peer, welcome"));
-    }
-
-    #[test]
-    fn reset_reason_display_governance_action() {
-        let reason = ResetReason::GovernanceAction {
-            proposal_id: "prop-42".to_owned(),
-        };
-        assert!(reason.to_string().contains("prop-42"));
-    }
-
-    // -----------------------------------------------------------------------
-    // ResetRequest serialization tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn reset_request_serializable() {
-        let request = ResetRequest {
-            context_id: "ctx-1".to_owned(),
-            member_did: DID::from("did:dht:z6MkBob"),
-            last_known_epoch: 42,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
-            nonce: [0xAB; 16],
-            timestamp: BASE_TIMESTAMP,
-            signature: vec![0u8; 64],
-        };
-        let json = serde_json::to_string(&request).unwrap();
-        let deserialized: ResetRequest = serde_json::from_str(&json).unwrap();
-        assert_eq!(request, deserialized);
     }
 
     // -----------------------------------------------------------------------
@@ -1983,9 +1787,7 @@ mod tests {
             context_id: "ctx-large-group",
             member_did: &DID::from("did:member-42"),
             last_known_epoch: 100,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: FOURTEEN_DAYS_SECS,
-            },
+            reason: ResetReason::extended_offline(FOURTEEN_DAYS_SECS),
             role_name: "member",
             preservation: StatePreservation {
                 role_to_restore: "member".to_owned(),
@@ -2039,77 +1841,135 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // ResetRequest canonical hash tests
+    // Reset-request hash tests
     // -----------------------------------------------------------------------
 
+    /// The hash covers the receiving context: one record validated for two
+    /// contexts yields two hashes, so a signature for one context does not
+    /// verify for another.
     #[test]
-    fn canonical_hash_is_deterministic() {
-        let request = ResetRequest {
-            context_id: "ctx-1".to_owned(),
-            member_did: DID::from("did:dht:z6MkBob"),
-            last_known_epoch: 42,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
-            nonce: [0xAB; 16],
-            timestamp: BASE_TIMESTAMP,
-            signature: vec![0u8; 64],
-        };
-        let hash1 = request.canonical_hash().unwrap();
-        let hash2 = request.canonical_hash().unwrap();
-        assert_eq!(hash1, hash2);
+    fn validated_hash_covers_the_receiving_context() {
+        let request = make_test_request(BASE_TIMESTAMP);
+        let tracker = ResetRequestNonceTracker::with_default_ttl();
+        let here = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP, &tracker).unwrap();
+        let here_hash = here.canonical_hash;
+        drop(here);
+        let there =
+            validate_reset_request("ctx-other", &request, BASE_TIMESTAMP, &tracker).unwrap();
+        assert_ne!(here_hash, there.canonical_hash);
+        assert_eq!(
+            there.canonical_hash,
+            request.preimage("ctx-other").digest().unwrap()
+        );
     }
 
-    #[test]
-    fn canonical_hash_differs_with_different_nonce() {
-        let mut request = ResetRequest {
-            context_id: "ctx-1".to_owned(),
-            member_did: DID::from("did:dht:z6MkBob"),
-            last_known_epoch: 42,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
-            nonce: [0xAA; 16],
-            timestamp: BASE_TIMESTAMP,
-            signature: vec![0u8; 64],
-        };
-        let hash1 = request.canonical_hash().unwrap();
-        request.nonce = [0xBB; 16];
-        let hash2 = request.canonical_hash().unwrap();
-        assert_ne!(hash1, hash2);
+    /// Records the one plaintext frame the executor publishes, and fails a
+    /// second publish.
+    #[derive(Default)]
+    struct RecordingTransport {
+        published: std::sync::OnceLock<(String, Vec<u8>)>,
     }
 
-    #[test]
-    fn canonical_hash_uses_correct_domain_separator() {
-        use scp_protocol::crypto::canonical::{CanonicalField as CF, canonical_hash as ch};
+    impl ResetTransport for RecordingTransport {
+        async fn publish_plaintext(
+            &self,
+            context_id: &str,
+            data: &[u8],
+        ) -> Result<(), WeeksOfflineError> {
+            self.published
+                .set((context_id.to_owned(), data.to_vec()))
+                .map_err(|_| WeeksOfflineError::ResetRequestFailed {
+                    context_id: context_id.to_owned(),
+                    reason: "published twice".into(),
+                })
+        }
 
-        let request = ResetRequest {
-            context_id: "ctx-1".to_owned(),
-            member_did: DID::from("did:dht:z6MkBob"),
+        async fn remove_and_readd_member(
+            &self,
+            context_id: &str,
+            _member_did: &DID,
+            _role_to_restore: &str,
+        ) -> Result<u64, WeeksOfflineError> {
+            Err(WeeksOfflineError::ResetRequestFailed {
+                context_id: context_id.to_owned(),
+                reason: "not exercised".into(),
+            })
+        }
+
+        async fn subscribe_and_await_welcome(
+            &self,
+            context_id: &str,
+            _timeout_secs: u64,
+        ) -> Result<u64, WeeksOfflineError> {
+            Err(WeeksOfflineError::ResetRequestFailed {
+                context_id: context_id.to_owned(),
+                reason: "not exercised".into(),
+            })
+        }
+    }
+
+    /// The executor publishes the record's one wire encoding
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1) to the named
+    /// context, and the receiver's decoder reads the same record back.
+    #[tokio::test]
+    async fn publish_reset_request_sends_the_wire_record() {
+        let executor = RelayBackedReJoinExecutor::new(RecordingTransport::default());
+        let request = make_test_request(BASE_TIMESTAMP);
+        executor
+            .publish_reset_request("ctx-test", &request)
+            .await
+            .unwrap();
+        let (context_id, data) = executor.transport.published.get().unwrap();
+        assert_eq!(context_id, "ctx-test");
+        assert_eq!(data, &request.encode().unwrap());
+        assert_eq!(ResetRequestRecord::decode(data).unwrap(), request);
+    }
+
+    /// `25-test-vectors.md` §25.6 Vector 8: the hash `validate_reset_request`
+    /// returns is the "SCP-RESET-REQUEST-V2:" hash of these fields. The nonce
+    /// of a record is written only by the signer entry or by the decoder, so
+    /// the vector's nonce reaches the record through the wire.
+    #[test]
+    fn canonical_hash_is_the_v2_preimage_of_vector_8() {
+        use sha2::{Digest, Sha256};
+
+        const VECTOR_NONCE: [u8; 16] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x10, 0x11, 0x12, 0x13, 0x14,
+            0x15, 0x16,
+        ];
+        let drawn = UnsignedResetRequest::create(ResetRequestConfig {
+            context_id: "sync-test-context",
+            member_did: Identifier::from_str(MEMBER).unwrap(),
             last_known_epoch: 42,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
-            nonce: [0xAB; 16],
-            timestamp: BASE_TIMESTAMP,
-            signature: vec![],
-        };
-        let hash = request.canonical_hash().unwrap();
-        // Verify by manual construction using the same canonical_hash utility.
-        let reason_str = request.reason.to_string();
-        let expected = ch(
-            "SCP-RESET-REQUEST-V1:",
-            &[
-                CF::VarBytes(b"ctx-1"),
-                CF::VarBytes(b"did:dht:z6MkBob"),
-                CF::U64(42),
-                CF::VarBytes(reason_str.as_bytes()),
-                CF::RawBytes(&[0xAB; 16]),
-                CF::U64(BASE_TIMESTAMP),
-            ],
-        )
-        .unwrap();
-        assert_eq!(hash, expected);
+            reset_counter: 3,
+            member_since: 7,
+            key_package_hash: Sha256::digest(b"SCP test vector reset key package").into(),
+            replaced_leaf_key_hash: Sha256::digest(b"SCP test vector reset replaced leaf key")
+                .into(),
+            reason: ResetReason::extended_offline(691_200),
+            timestamp: 1_700_000_000,
+        })
+        .unwrap()
+        .signed([0; 64]);
+        // The nonce is a bin8 of 16 bytes: `c4 10` and the nonce.
+        let mut drawn_field = vec![0xc4, 0x10];
+        drawn_field.extend_from_slice(drawn.nonce());
+        let mut bytes = drawn.encode().unwrap();
+        let at = bytes
+            .windows(drawn_field.len())
+            .position(|w| w == drawn_field.as_slice())
+            .expect("the encoded nonce");
+        bytes[at + 2..at + 18].copy_from_slice(&VECTOR_NONCE);
+        let request = ResetRequestRecord::decode(&bytes).unwrap();
+        assert_eq!(request.nonce(), &VECTOR_NONCE);
+
+        let tracker = ResetRequestNonceTracker::with_default_ttl();
+        let validated =
+            validate_reset_request("sync-test-context", &request, 1_700_000_000, &tracker).unwrap();
+        assert_eq!(
+            hex::encode(validated.canonical_hash),
+            "297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2223,37 +2083,44 @@ mod tests {
     // validate_reset_request tests
     // -----------------------------------------------------------------------
 
-    fn make_test_request(nonce: [u8; 16], timestamp: u64) -> ResetRequest {
-        ResetRequest {
-            context_id: "ctx-test".to_owned(),
-            member_did: DID::from("did:dht:z6MkBob"),
+    /// A request built through the signer entry, so its nonce is drawn from
+    /// the CSPRNG; a test that needs a nonce reads it back.
+    fn make_test_request(timestamp: u64) -> ResetRequestRecord {
+        UnsignedResetRequest::create(ResetRequestConfig {
+            context_id: "ctx-test",
+            member_did: Identifier::from_str(MEMBER).unwrap(),
             last_known_epoch: 100,
-            reason: ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
-            nonce,
+            reset_counter: 3,
+            member_since: 7,
+            key_package_hash: [0x55; 32],
+            replaced_leaf_key_hash: [0x66; 32],
+            reason: ResetReason::extended_offline(EIGHT_DAYS_SECS),
             timestamp,
-            signature: vec![0u8; 64],
-        }
+        })
+        .unwrap()
+        .signed([0u8; 64])
     }
 
     #[test]
     fn validate_accepts_fresh_unique_request() {
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let request = make_test_request([0x01; 16], BASE_TIMESTAMP);
-        let result = validate_reset_request(&request, BASE_TIMESTAMP + 5, &tracker);
+        let request = make_test_request(BASE_TIMESTAMP);
+        let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 5, &tracker);
         assert!(result.is_ok());
         let validated = result.unwrap();
-        assert_eq!(validated.canonical_hash, request.canonical_hash().unwrap());
+        assert_eq!(
+            validated.canonical_hash,
+            request.preimage("ctx-test").digest().unwrap()
+        );
         validated.nonce_guard.commit();
     }
 
     #[test]
     fn validate_rejects_stale_request() {
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let request = make_test_request([0x01; 16], BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
         // 31 seconds later — exceeds 30-second freshness window.
-        let result = validate_reset_request(&request, BASE_TIMESTAMP + 31, &tracker);
+        let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 31, &tracker);
         assert!(result.is_err());
         match result.unwrap_err() {
             WeeksOfflineError::StaleResetRequest {
@@ -2271,9 +2138,9 @@ mod tests {
     #[test]
     fn validate_accepts_request_at_exact_freshness_boundary() {
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let request = make_test_request([0x01; 16], BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
         // Exactly 30 seconds — NOT exceeded (must be strictly >).
-        let result = validate_reset_request(&request, BASE_TIMESTAMP + 30, &tracker);
+        let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 30, &tracker);
         assert!(result.is_ok());
         result.unwrap().nonce_guard.commit();
     }
@@ -2281,23 +2148,22 @@ mod tests {
     #[test]
     fn validate_rejects_replayed_request() {
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let nonce = [0x42; 16];
-        let request = make_test_request(nonce, BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
 
         // First submission succeeds — nonce is tentatively recorded atomically.
-        let result = validate_reset_request(&request, BASE_TIMESTAMP + 1, &tracker);
+        let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 1, &tracker);
         assert!(result.is_ok());
         result.unwrap().nonce_guard.commit();
 
         // Second submission with same nonce is rejected — no TOCTOU window.
-        let result = validate_reset_request(&request, BASE_TIMESTAMP + 2, &tracker);
+        let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 2, &tracker);
         assert!(result.is_err());
         match result.unwrap_err() {
             WeeksOfflineError::ReplayedResetRequest {
                 nonce: replayed_nonce,
                 ..
             } => {
-                assert_eq!(replayed_nonce, nonce);
+                assert_eq!(replayed_nonce, *request.nonce());
             }
             other => panic!("expected ReplayedResetRequest, got {other:?}"),
         }
@@ -2308,8 +2174,8 @@ mod tests {
         // A stale request should be rejected even if the nonce is new.
         // This verifies that freshness is checked first (fail fast).
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let request = make_test_request([0xFF; 16], BASE_TIMESTAMP);
-        let result = validate_reset_request(&request, BASE_TIMESTAMP + 100, &tracker);
+        let request = make_test_request(BASE_TIMESTAMP);
+        let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 100, &tracker);
         assert!(matches!(
             result,
             Err(WeeksOfflineError::StaleResetRequest { .. })
@@ -2322,8 +2188,8 @@ mod tests {
         // rejected — §23.5.2 requires |relay_clock - timestamp| <= 30s.
         let tracker = ResetRequestNonceTracker::with_default_ttl();
         let future_ts = BASE_TIMESTAMP + 31;
-        let request = make_test_request([0xFE; 16], future_ts);
-        let result = validate_reset_request(&request, BASE_TIMESTAMP, &tracker);
+        let request = make_test_request(future_ts);
+        let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP, &tracker);
         assert!(result.is_err());
         match result.unwrap_err() {
             WeeksOfflineError::StaleResetRequest {
@@ -2343,8 +2209,8 @@ mod tests {
         // A request 30 seconds in the future is at the boundary — should pass.
         let tracker = ResetRequestNonceTracker::with_default_ttl();
         let future_ts = BASE_TIMESTAMP + 30;
-        let request = make_test_request([0xFD; 16], future_ts);
-        let result = validate_reset_request(&request, BASE_TIMESTAMP, &tracker);
+        let request = make_test_request(future_ts);
+        let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP, &tracker);
         assert!(result.is_ok());
         result.unwrap().nonce_guard.commit();
     }
@@ -2354,16 +2220,15 @@ mod tests {
         // validate_reset_request atomically records the nonce to prevent
         // TOCTOU replay. Second call with same nonce must be rejected.
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let nonce = [0xCC; 16];
-        let request = make_test_request(nonce, BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
 
         // First validation succeeds — nonce tentatively recorded.
-        let result = validate_reset_request(&request, BASE_TIMESTAMP + 1, &tracker);
+        let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 1, &tracker);
         assert!(result.is_ok());
         result.unwrap().nonce_guard.commit();
 
         // Second validation with same nonce is rejected (nonce already recorded).
-        let result = validate_reset_request(&request, BASE_TIMESTAMP + 2, &tracker);
+        let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 2, &tracker);
         assert!(matches!(
             result,
             Err(WeeksOfflineError::ReplayedResetRequest { .. })
@@ -2376,11 +2241,10 @@ mod tests {
         // (which drops the NonceGuard) auto-rolls-back the nonce so the
         // legitimate request can still succeed.
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let nonce = [0xCC; 16];
-        let request = make_test_request(nonce, BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
 
         // First validation succeeds — nonce tentatively recorded.
-        let result = validate_reset_request(&request, BASE_TIMESTAMP + 1, &tracker);
+        let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 1, &tracker);
         assert!(result.is_ok());
 
         // Simulate signature verification failure — drop without committing.
@@ -2388,40 +2252,9 @@ mod tests {
         drop(result);
 
         // Same nonce can now be accepted again (legitimate request).
-        let result = validate_reset_request(&request, BASE_TIMESTAMP + 2, &tracker);
+        let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 2, &tracker);
         assert!(result.is_ok());
         result.unwrap().nonce_guard.commit();
-    }
-
-    #[test]
-    fn reset_request_new_generates_random_nonce() {
-        let r1 = ResetRequest::new(
-            "ctx-test".to_owned(),
-            DID::from("did:dht:z6MkBob"),
-            100,
-            ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
-            BASE_TIMESTAMP,
-        );
-        let r2 = ResetRequest::new(
-            "ctx-test".to_owned(),
-            DID::from("did:dht:z6MkBob"),
-            100,
-            ResetReason::ExtendedOffline {
-                offline_duration_secs: EIGHT_DAYS_SECS,
-            },
-            BASE_TIMESTAMP,
-        );
-        // Nonces must differ (CSPRNG).
-        assert_ne!(r1.nonce, r2.nonce);
-        // Signature must be empty (caller signs after construction).
-        assert!(r1.signature.is_empty());
-        // Other fields match inputs.
-        assert_eq!(r1.context_id, "ctx-test");
-        assert_eq!(r1.member_did.as_ref(), "did:dht:z6MkBob");
-        assert_eq!(r1.last_known_epoch, 100);
-        assert_eq!(r1.timestamp, BASE_TIMESTAMP);
     }
 
     #[test]

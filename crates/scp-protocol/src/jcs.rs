@@ -22,35 +22,43 @@
 //! # I-JSON
 //!
 //! [`to_vec`] and [`to_string`] are the only canonicalization paths in the
-//! workspace, and both run [`require_i_json`] first, so no JCS preimage or
+//! workspace, and both run `require_i_json` first, so no JCS preimage or
 //! hash can carry a number whose canonical bytes also stand for another
-//! number. A typed `u64` field whose values can exceed 2^53 must be
-//! string-encoded, as `economy::types::Amount` is.
+//! number. Every one of the three takes the [`IntegerBound`] its caller's
+//! spec row names, and none applies a bound its caller did not name. A typed
+//! `u64` field whose values can exceed 2^53 must be string-encoded, as
+//! `economy::types::Amount` is.
 
-/// Serializes a value to canonical JSON bytes per RFC 8785.
+/// Serializes a value to canonical JSON bytes per RFC 8785, after
+/// `require_i_json` accepts it under `bound`.
 ///
 /// # Errors
 ///
 /// Returns an error string if serialization fails, or if the value carries a
-/// number that [`require_i_json`] rejects.
-pub fn to_vec(value: &impl serde::Serialize) -> Result<Vec<u8>, String> {
-    serde_json_canonicalizer::to_vec(&i_json_value(value)?).map_err(|e| e.to_string())
+/// number that `require_i_json` rejects under `bound`.
+pub fn to_vec(value: &impl serde::Serialize, bound: IntegerBound) -> Result<Vec<u8>, String> {
+    serde_json_canonicalizer::to_vec(&i_json_value(value, bound)?).map_err(|e| e.to_string())
 }
 
-/// Serializes a value to a canonical JSON string per RFC 8785.
+/// Serializes a value to a canonical JSON string per RFC 8785, after
+/// `require_i_json` accepts it under `bound`.
 ///
 /// # Errors
 ///
 /// Returns an error string if serialization fails, or if the value carries a
-/// number that [`require_i_json`] rejects.
-pub fn to_string(value: &impl serde::Serialize) -> Result<String, String> {
-    serde_json_canonicalizer::to_string(&i_json_value(value)?).map_err(|e| e.to_string())
+/// number that `require_i_json` rejects under `bound`.
+pub fn to_string(value: &impl serde::Serialize, bound: IntegerBound) -> Result<String, String> {
+    serde_json_canonicalizer::to_string(&i_json_value(value, bound)?).map_err(|e| e.to_string())
 }
 
-/// The JSON value of `value`, after [`require_i_json`] accepts it.
-fn i_json_value(value: &impl serde::Serialize) -> Result<serde_json::Value, String> {
+/// The JSON value of `value`, after `require_i_json` accepts it under
+/// `bound`.
+fn i_json_value(
+    value: &impl serde::Serialize,
+    bound: IntegerBound,
+) -> Result<serde_json::Value, String> {
     let json = serde_json::to_value(value).map_err(|e| e.to_string())?;
-    require_i_json(&json).map_err(|v| v.to_string())?;
+    require_i_json(&json, bound).map_err(|v| v.to_string())?;
     Ok(json)
 }
 
@@ -61,11 +69,65 @@ fn i_json_value(value: &impl serde::Serialize) -> Result<serde_json::Value, Stri
 /// canonicalize to the same bytes.
 pub const I_JSON_MAX_INTEGER: u64 = 1 << 53;
 
+/// The largest integer magnitude RFC 7493 §2.2 admits: 2^53 − 1.
+///
+/// `05-contexts.md` §5.9.1, "The I-JSON bound on `action_bytes`", holds every
+/// integer of a `GovernanceAction` to the range −(2^53 − 1) to 2^53 − 1, and
+/// §5.12.3.5 holds every integer of a context's genesis parameters to the same
+/// range.
+pub const I_JSON_SAFE_MAX_INTEGER: u64 = (1 << 53) - 1;
+
+/// The integer range a JCS value is checked against, which every caller of
+/// [`to_vec`], [`to_string`] and `require_i_json` names.
+///
+/// `09-security-model.md` §9.5.2 bounds an attestation `claim` at
+/// [`Exact`](Self::Exact), and `27-attestations.md` §27.3.2 quotes it;
+/// `05-contexts.md` §5.9.1 bounds a `GovernanceAction` and §5.12.3.5 general
+/// rule 3 bounds a context's genesis parameters, and every value of their
+/// kinds that §5.13.3 hashes, at [`Safe`](Self::Safe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegerBound {
+    /// Magnitude at most 2^53 ([`I_JSON_MAX_INTEGER`]).
+    Exact,
+    /// Magnitude at most 2^53 − 1 ([`I_JSON_SAFE_MAX_INTEGER`]).
+    Safe,
+}
+
+impl IntegerBound {
+    /// The largest integer magnitude the bound admits.
+    #[must_use]
+    pub const fn max(self) -> u64 {
+        match self {
+            Self::Exact => I_JSON_MAX_INTEGER,
+            Self::Safe => I_JSON_SAFE_MAX_INTEGER,
+        }
+    }
+
+    /// [`max`](Self::max) as a double. Both values are exact doubles.
+    const fn max_f64(self) -> f64 {
+        match self {
+            Self::Exact => 9_007_199_254_740_992.0,
+            Self::Safe => 9_007_199_254_740_991.0,
+        }
+    }
+
+    /// The bound as the error text writes it.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Exact => "2^53",
+            Self::Safe => "2^53 - 1",
+        }
+    }
+}
+
 /// A JSON value that breaks the I-JSON numeric constraint (RFC 7493 §2.2).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("I-JSON violation at {path}: {reason}")]
 pub struct IJsonViolation {
-    /// RFC 6901 JSON Pointer to the offending number (`""` is the root).
+    /// RFC 6901 JSON Pointer to the offending number (`""` is the root), with
+    /// every character of an object key that is not printable ASCII written
+    /// as its Rust escape (`\n`, `\u{1b}`), so a key the value's author
+    /// chose cannot place control characters in a log line.
     pub path: String,
     /// What the number breaks.
     pub reason: String,
@@ -74,8 +136,10 @@ pub struct IJsonViolation {
 /// Rejects a value whose RFC 8785 canonical bytes could stand for another value.
 ///
 /// Walks `value` at every depth and fails on the first number that is:
-/// - an integer of magnitude above 2^53 ([`I_JSON_MAX_INTEGER`]), whether held
-///   as an integer or as an integral double;
+/// - an integer of magnitude above `bound` ([`I_JSON_MAX_INTEGER`] for
+///   [`IntegerBound::Exact`], [`I_JSON_SAFE_MAX_INTEGER`] for
+///   [`IntegerBound::Safe`]), whether held as an integer or as an integral
+///   double;
 /// - a double that is not finite.
 ///
 /// RFC 8785 serializes numbers as ES6 doubles, so integers above 2^53 are not
@@ -83,31 +147,38 @@ pub struct IJsonViolation {
 /// same bytes, and a signature over one covers the other. [`to_vec`] and
 /// [`to_string`] call this on every value they canonicalize. The
 /// `Attestation.claim` field (`09-security-model.md` §9.5.2), a challenge
-/// case's `input` and `expected`, and a challenge response's `result` (spec 07
-/// §7.3.4) also call it directly, to report the violation as their own typed
-/// error.
+/// case's `input` and `expected`, a challenge response's `result` (spec 07
+/// §7.3.4), and a `GovernanceAction` (`05-contexts.md` §5.9.1) also call it
+/// directly, to report the violation as their own typed error.
 ///
 /// # Errors
 ///
-/// Returns [`IJsonViolation`] naming the JSON Pointer of the first offending
-/// number.
-pub fn require_i_json(value: &serde_json::Value) -> Result<(), IJsonViolation> {
+/// Returns [`IJsonViolation`] naming the JSON Pointer of the first number that
+/// is not finite or whose integer magnitude exceeds `bound`.
+pub(crate) fn require_i_json(
+    value: &serde_json::Value,
+    bound: IntegerBound,
+) -> Result<(), IJsonViolation> {
     let mut path = String::new();
-    walk_i_json(value, &mut path)
+    walk_i_json(value, &mut path, bound)
 }
 
-fn walk_i_json(value: &serde_json::Value, path: &mut String) -> Result<(), IJsonViolation> {
+fn walk_i_json(
+    value: &serde_json::Value,
+    path: &mut String,
+    bound: IntegerBound,
+) -> Result<(), IJsonViolation> {
     match value {
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {
             Ok(())
         }
-        serde_json::Value::Number(n) => check_number(n, path),
+        serde_json::Value::Number(n) => check_number(n, path, bound),
         serde_json::Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
                 let len = path.len();
                 path.push('/');
                 path.push_str(&i.to_string());
-                walk_i_json(item, path)?;
+                walk_i_json(item, path, bound)?;
                 path.truncate(len);
             }
             Ok(())
@@ -116,9 +187,8 @@ fn walk_i_json(value: &serde_json::Value, path: &mut String) -> Result<(), IJson
             for (key, item) in members {
                 let len = path.len();
                 path.push('/');
-                // RFC 6901 §3: `~` becomes `~0` and `/` becomes `~1`.
-                path.push_str(&key.replace('~', "~0").replace('/', "~1"));
-                walk_i_json(item, path)?;
+                push_pointer_key(path, key);
+                walk_i_json(item, path, bound)?;
                 path.truncate(len);
             }
             Ok(())
@@ -126,20 +196,40 @@ fn walk_i_json(value: &serde_json::Value, path: &mut String) -> Result<(), IJson
     }
 }
 
-fn check_number(n: &serde_json::Number, path: &str) -> Result<(), IJsonViolation> {
+/// Appends `key` as one RFC 6901 reference token: `~` becomes `~0` and `/`
+/// becomes `~1` (RFC 6901 §3), and every other character that is not
+/// printable ASCII becomes its Rust escape, because the key comes from the
+/// value's author and the path reaches error text.
+fn push_pointer_key(path: &mut String, key: &str) {
+    for c in key.chars() {
+        match c {
+            '~' => path.push_str("~0"),
+            '/' => path.push_str("~1"),
+            ' '..='~' => path.push(c),
+            _ => path.extend(c.escape_default()),
+        }
+    }
+}
+
+fn check_number(
+    n: &serde_json::Number,
+    path: &str,
+    bound: IntegerBound,
+) -> Result<(), IJsonViolation> {
     let violation = |reason: String| IJsonViolation {
         path: path.to_owned(),
         reason,
     };
+    let name = bound.name();
     if let Some(u) = n.as_u64() {
-        if u > I_JSON_MAX_INTEGER {
-            return Err(violation(format!("integer {u} has magnitude above 2^53")));
+        if u > bound.max() {
+            return Err(violation(format!("integer {u} has magnitude above {name}")));
         }
         return Ok(());
     }
     if let Some(i) = n.as_i64() {
-        if i.unsigned_abs() > I_JSON_MAX_INTEGER {
-            return Err(violation(format!("integer {i} has magnitude above 2^53")));
+        if i.unsigned_abs() > bound.max() {
+            return Err(violation(format!("integer {i} has magnitude above {name}")));
         }
         return Ok(());
     }
@@ -149,12 +239,10 @@ fn check_number(n: &serde_json::Number, path: &str) -> Result<(), IJsonViolation
     if !f.is_finite() {
         return Err(violation(format!("number {n} is not finite")));
     }
-    // 2^53 is exactly representable, so the comparison is exact.
-    #[allow(clippy::cast_precision_loss)]
-    let max = I_JSON_MAX_INTEGER as f64;
-    if f.fract() == 0.0 && f.abs() > max {
+    // Both bounds are exact doubles, so the comparison is exact.
+    if f.fract() == 0.0 && f.abs() > bound.max_f64() {
         return Err(violation(format!(
-            "integral number {n} has magnitude above 2^53"
+            "integral number {n} has magnitude above {name}"
         )));
     }
     Ok(())
@@ -167,33 +255,97 @@ mod i_json_tests {
 
     #[test]
     fn accepts_integers_at_2_53_in_both_signs() {
-        require_i_json(&serde_json::json!(9_007_199_254_740_992_u64)).unwrap();
-        require_i_json(&serde_json::json!(-9_007_199_254_740_992_i64)).unwrap();
-        require_i_json(&serde_json::json!({"a": [1, 2.5, null, "x", true]})).unwrap();
+        require_i_json(
+            &serde_json::json!(9_007_199_254_740_992_u64),
+            IntegerBound::Exact,
+        )
+        .unwrap();
+        require_i_json(
+            &serde_json::json!(-9_007_199_254_740_992_i64),
+            IntegerBound::Exact,
+        )
+        .unwrap();
+        require_i_json(
+            &serde_json::json!({"a": [1, 2.5, null, "x", true]}),
+            IntegerBound::Exact,
+        )
+        .unwrap();
     }
 
     #[test]
     fn rejects_integer_beyond_2_53_at_depth_with_pointer() {
-        let err =
-            require_i_json(&serde_json::json!({"a/b": [0, {"n": 9_007_199_254_740_993_u64}]}))
-                .unwrap_err();
+        let err = require_i_json(
+            &serde_json::json!({"a/b": [0, {"n": 9_007_199_254_740_993_u64}]}),
+            IntegerBound::Exact,
+        )
+        .unwrap_err();
         assert_eq!(err.path, "/a~1b/1/n");
     }
 
     #[test]
     fn rejects_negative_integer_beyond_2_53() {
-        let err = require_i_json(&serde_json::json!([-9_007_199_254_740_993_i64])).unwrap_err();
+        let err = require_i_json(
+            &serde_json::json!([-9_007_199_254_740_993_i64]),
+            IntegerBound::Exact,
+        )
+        .unwrap_err();
         assert_eq!(err.path, "/0");
     }
 
     #[test]
     fn rejects_integral_double_beyond_2_53() {
-        let err = require_i_json(&serde_json::json!({"x": 1e20})).unwrap_err();
+        let err = require_i_json(&serde_json::json!({"x": 1e20}), IntegerBound::Exact).unwrap_err();
         assert_eq!(err.path, "/x");
         // A fractional double is the double it parsed to: accepted.
-        require_i_json(&serde_json::json!(0.1)).unwrap();
+        require_i_json(&serde_json::json!(0.1), IntegerBound::Exact).unwrap();
         // 2^53 held as a double is still exact.
-        require_i_json(&serde_json::json!(9_007_199_254_740_992.0_f64)).unwrap();
+        require_i_json(
+            &serde_json::json!(9_007_199_254_740_992.0_f64),
+            IntegerBound::Exact,
+        )
+        .unwrap();
+    }
+
+    /// RFC 7493 §2.2: under [`IntegerBound::Safe`], 2^53 − 1 passes in both
+    /// signs and 2^53 fails in both signs, as an integer and as a double.
+    #[test]
+    fn safe_bound_rejects_2_53_and_accepts_2_53_minus_1() {
+        let safe = IntegerBound::Safe;
+        require_i_json(&serde_json::json!(9_007_199_254_740_991_u64), safe).unwrap();
+        require_i_json(&serde_json::json!(-9_007_199_254_740_991_i64), safe).unwrap();
+        require_i_json(&serde_json::json!(9_007_199_254_740_991.0_f64), safe).unwrap();
+        for (value, path) in [
+            (serde_json::json!({"p": 9_007_199_254_740_992_u64}), "/p"),
+            (serde_json::json!({"n": -9_007_199_254_740_992_i64}), "/n"),
+            (serde_json::json!({"d": 9_007_199_254_740_992.0_f64}), "/d"),
+        ] {
+            let err = require_i_json(&value, safe).unwrap_err();
+            assert_eq!(err.path, path);
+            // The exact bound admits the same value.
+            require_i_json(&value, IntegerBound::Exact).unwrap();
+        }
+    }
+
+    /// The bound a caller names reaches an integer inside an array: 2^53 at
+    /// `/a/0` passes the exact bound and fails the safe one there.
+    #[test]
+    fn safe_bound_reaches_integers_inside_arrays() {
+        let value = serde_json::json!({"a": [9_007_199_254_740_992_u64]});
+        require_i_json(&value, IntegerBound::Exact).unwrap();
+        let err = require_i_json(&value, IntegerBound::Safe).unwrap_err();
+        assert_eq!(err.path, "/a/0");
+        assert!(to_vec(&value, IntegerBound::Safe).is_err());
+        assert!(to_string(&value, IntegerBound::Safe).is_err());
+    }
+
+    /// An object key's control characters reach the pointer only escaped, and
+    /// `~` and `/` keep their RFC 6901 escapes.
+    #[test]
+    fn pointer_escapes_keys_the_value_author_chose() {
+        let value = serde_json::json!({"x\n\u{1b}/~é": 1e300});
+        let err = require_i_json(&value, IntegerBound::Exact).unwrap_err();
+        assert_eq!(err.path, "/x\\n\\u{1b}~1~0\\u{e9}");
+        assert!(!err.to_string().contains(['\n', '\u{1b}']), "{err}");
     }
 
     /// The hazard the check exists for: both values canonicalize identically
@@ -206,8 +358,8 @@ mod i_json_tests {
             serde_json_canonicalizer::to_vec(&a).unwrap(),
             serde_json_canonicalizer::to_vec(&b).unwrap()
         );
-        assert!(require_i_json(&a).is_ok());
-        assert!(require_i_json(&b).is_err());
+        assert!(require_i_json(&a, IntegerBound::Exact).is_ok());
+        assert!(require_i_json(&b, IntegerBound::Exact).is_err());
     }
 
     /// Both canonicalization entry points refuse a number beyond 2^53, at any
@@ -219,17 +371,30 @@ mod i_json_tests {
             count: u64,
         }
 
-        let err = to_vec(&serde_json::json!({"n": 9_007_199_254_740_993_u64})).unwrap_err();
+        let err = to_vec(
+            &serde_json::json!({"n": 9_007_199_254_740_993_u64}),
+            IntegerBound::Exact,
+        )
+        .unwrap_err();
         assert!(err.contains("/n") && err.contains("2^53"), "{err}");
-        assert!(to_string(&serde_json::json!([[-9_007_199_254_740_993_i64]])).is_err());
         assert!(
-            to_vec(&Typed {
-                count: (1 << 53) + 1
-            })
+            to_string(
+                &serde_json::json!([[-9_007_199_254_740_993_i64]]),
+                IntegerBound::Exact
+            )
+            .is_err()
+        );
+        assert!(
+            to_vec(
+                &Typed {
+                    count: (1 << 53) + 1
+                },
+                IntegerBound::Exact
+            )
             .is_err()
         );
         assert_eq!(
-            to_vec(&Typed { count: 1 << 53 }).unwrap(),
+            to_vec(&Typed { count: 1 << 53 }, IntegerBound::Exact).unwrap(),
             b"{\"count\":9007199254740992}".to_vec()
         );
     }
@@ -283,7 +448,7 @@ mod tests {
             "a": 2,
             "m": 3
         });
-        let canonical = to_string(&value).unwrap();
+        let canonical = to_string(&value, IntegerBound::Exact).unwrap();
         assert_eq!(canonical, r#"{"a":2,"m":3,"z":1}"#);
     }
 
@@ -294,7 +459,7 @@ mod tests {
             "b": {"z": 1, "a": 2},
             "a": 1
         });
-        let canonical = to_string(&value).unwrap();
+        let canonical = to_string(&value, IntegerBound::Exact).unwrap();
         assert_eq!(canonical, r#"{"a":1,"b":{"a":2,"z":1}}"#);
     }
 
@@ -303,7 +468,7 @@ mod tests {
     #[test]
     fn integer_serialization() {
         let value = serde_json::json!(42);
-        let canonical = to_string(&value).unwrap();
+        let canonical = to_string(&value, IntegerBound::Exact).unwrap();
         assert_eq!(canonical, "42");
     }
 
@@ -312,13 +477,19 @@ mod tests {
     /// outside I-JSON, so it has no canonical form here.
     #[test]
     fn float_serialization() {
-        assert_eq!(to_string(&serde_json::json!(1.0e-7)).unwrap(), "1e-7");
         assert_eq!(
-            to_string(&serde_json::json!(0.000_001)).unwrap(),
+            to_string(&serde_json::json!(1.0e-7), IntegerBound::Exact).unwrap(),
+            "1e-7"
+        );
+        assert_eq!(
+            to_string(&serde_json::json!(0.000_001), IntegerBound::Exact).unwrap(),
             "0.000001"
         );
-        assert_eq!(to_string(&serde_json::json!(1.5e-300)).unwrap(), "1.5e-300");
-        let err = to_string(&serde_json::json!(1.0e20)).unwrap_err();
+        assert_eq!(
+            to_string(&serde_json::json!(1.5e-300), IntegerBound::Exact).unwrap(),
+            "1.5e-300"
+        );
+        let err = to_string(&serde_json::json!(1.0e20), IntegerBound::Exact).unwrap_err();
         assert!(err.contains("2^53"), "{err}");
     }
 
@@ -327,7 +498,7 @@ mod tests {
     fn negative_zero_becomes_zero() {
         // serde_json parses -0.0 as -0.0 but JCS requires "0".
         let value: serde_json::Value = serde_json::from_str("-0.0").unwrap();
-        let canonical = to_string(&value).unwrap();
+        let canonical = to_string(&value, IntegerBound::Exact).unwrap();
         assert_eq!(canonical, "0");
     }
 
@@ -335,7 +506,7 @@ mod tests {
     #[test]
     fn string_escaping() {
         let value = serde_json::json!("hello\nworld");
-        let canonical = to_string(&value).unwrap();
+        let canonical = to_string(&value, IntegerBound::Exact).unwrap();
         assert_eq!(canonical, r#""hello\nworld""#);
     }
 
@@ -343,7 +514,7 @@ mod tests {
     #[test]
     fn array_order_preserved() {
         let value = serde_json::json!([3, 1, 2]);
-        let canonical = to_string(&value).unwrap();
+        let canonical = to_string(&value, IntegerBound::Exact).unwrap();
         assert_eq!(canonical, "[3,1,2]");
     }
 
@@ -351,8 +522,8 @@ mod tests {
     #[test]
     fn to_vec_matches_to_string() {
         let value = serde_json::json!({"key": "value", "num": 123});
-        let vec_result = to_vec(&value).unwrap();
-        let str_result = to_string(&value).unwrap();
+        let vec_result = to_vec(&value, IntegerBound::Exact).unwrap();
+        let str_result = to_string(&value, IntegerBound::Exact).unwrap();
         assert_eq!(vec_result, str_result.as_bytes());
     }
 
@@ -368,7 +539,7 @@ mod tests {
             z_field: 1,
             a_field: "hello".to_owned(),
         };
-        let canonical = to_string(&value).unwrap();
+        let canonical = to_string(&value, IntegerBound::Exact).unwrap();
         // serde serializes struct fields in declaration order, but JCS
         // re-sorts by key name.
         assert_eq!(canonical, r#"{"a_field":"hello","z_field":1}"#);
@@ -400,7 +571,7 @@ mod tests {
             let text = format!("{x:e}");
             let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(parsed.as_f64().unwrap().to_bits(), x.to_bits(), "{text}");
-            let canonical = to_string(&parsed).unwrap();
+            let canonical = to_string(&parsed, IntegerBound::Exact).unwrap();
             let back: serde_json::Value = serde_json::from_str(&canonical).unwrap();
             assert_eq!(back.as_f64().unwrap().to_bits(), x.to_bits(), "{canonical}");
         }

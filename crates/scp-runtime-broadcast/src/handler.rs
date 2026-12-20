@@ -2436,7 +2436,8 @@ mod tests {
         assert_eq!(payload.proposal_id, proposal_id);
         assert_eq!(
             payload.action_bytes,
-            scp_protocol::jcs::to_vec(&action).expect("jcs"),
+            scp_protocol::jcs::to_vec(&action, scp_protocol::jcs::IntegerBound::Exact)
+                .expect("jcs"),
             "the RFC 8785 bytes of the executed action"
         );
         assert_eq!(
@@ -2452,7 +2453,8 @@ mod tests {
         let replayed: GovernanceAction =
             serde_json::from_slice(&payload.action_bytes).expect("the action decodes");
         assert_eq!(
-            scp_protocol::jcs::to_vec(&replayed).expect("jcs"),
+            scp_protocol::jcs::to_vec(&replayed, scp_protocol::jcs::IntegerBound::Exact)
+                .expect("jcs"),
             payload.action_bytes,
             "the leaf decodes to the executed action, scope included"
         );

@@ -75,7 +75,8 @@ impl SchemaGate {
                 "depth {depth} exceeds {MAX_CHALLENGE_JSON_DEPTH}"
             )));
         }
-        let bytes = crate::jcs::to_vec(schema).map_err(|e| reject(format!("not I-JSON: {e}")))?;
+        let bytes = crate::jcs::to_vec(schema, crate::jcs::IntegerBound::Exact)
+            .map_err(|e| reject(format!("not I-JSON: {e}")))?;
         if bytes.len() > MAX_CHALLENGE_SCHEMA_BYTES {
             return Err(reject(format!(
                 "{} canonical bytes exceed {MAX_CHALLENGE_SCHEMA_BYTES}",
