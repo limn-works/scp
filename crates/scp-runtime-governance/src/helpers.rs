@@ -4748,18 +4748,29 @@ pub async fn vote_on_proposal_inner(
         VoteIntent::NoOp(status) => (status, Vec::new(), resolved_bootstrap),
     };
 
-    if status == ProposalStatus::Approved {
-        // Quorum-approval path: the executor is THIS voter — the member whose
-        // approval crossed quorum and therefore committed the action (ADR-031
-        // §7.3.1 "committing member"). Stamping the proposer here made the
-        // leaf diverge whenever proposer != quorum-crossing voter.
-        Box::pin(execute_approved_proposal(
+    if status == ProposalStatus::Approved
+        && Box::pin(clear_approved_proposal(
             cell,
             deps,
             context_id,
             proposal_id,
             voter_did,
+        ))
+        .await?
+    {
+        // Quorum-approval path: the executor is THIS voter — the member whose
+        // approval crossed quorum and therefore committed the action (ADR-031
+        // §7.3.1 "committing member"). Stamping the proposer here made the
+        // leaf diverge whenever proposer != quorum-crossing voter.
+        Box::pin(execute_governance_action(
+            cell,
+            deps,
+            context_id,
+            proposal_id,
             Some(voter_did),
+            // The quorum-approval path never carries an invitee KeyPackage
+            // (deferred governed invite is issue #2027).
+            None,
             bootstrap,
         ))
         .await?;
@@ -4772,33 +4783,29 @@ pub async fn vote_on_proposal_inner(
     Ok((status, events))
 }
 
-/// Runs conflict detection on the `Approved` proposal `proposal_id`, then
-/// executes it unless a governance freeze holds it back or the conflict
-/// detection made it the loser.
+/// Runs conflict detection on the `Approved` proposal `proposal_id`, appends
+/// its conflict leaves, and returns whether the proposal may execute: `false`
+/// when a governance freeze holds it back, when the conflict detection made it
+/// the loser, or when the engine no longer holds it.
 ///
-/// Every path that leaves a proposal `Approved` runs this step: a vote that
-/// completes the approval set (`vote_on_proposal_inner`) and the governance
-/// timeout tick, which resolves a proposal when a voter departs
-/// (`evaluate_governance_timeouts`). `actor_did` signs the conflict leaves;
-/// `executor` is the committing voter, or `None` for the tracked proposer
-/// that `execute_governance_action` resolves (ADR-031 §8).
+/// Every path that leaves a proposal `Approved` runs this step and then
+/// `execute_governance_action` when it returns `true`: a vote that completes
+/// the approval set (`vote_on_proposal_inner`) and the governance timeout
+/// tick, which resolves a proposal when a voter departs
+/// (`evaluate_governance_timeouts`). `actor_did` signs the conflict leaves.
 ///
 /// # Errors
 ///
-/// Returns the error of a conflict-leaf append or of
-/// `execute_governance_action`.
-pub async fn execute_approved_proposal(
+/// Returns the error of a conflict-leaf append.
+pub async fn clear_approved_proposal(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: &str,
     proposal_id: &ProposalId,
     actor_did: &DID,
-    executor: Option<&DID>,
-    bootstrap: Option<MigrationBootstrap>,
-) -> Result<(), ContextError> {
+) -> Result<bool, ContextError> {
     let Some(proposal) = cell.governance().engine.get_proposal(proposal_id).cloned() else {
-        drop(bootstrap);
-        return Ok(());
+        return Ok(false);
     };
     let conflict_events = detect_and_handle_conflicts(cell, deps, &proposal);
 
@@ -4837,23 +4844,7 @@ pub async fn execute_approved_proposal(
     });
     // A freeze, standing or set by the conflict detection above, holds the
     // execution back.
-    if cell.governance().freeze.is_some() || invalidated_by_conflict {
-        drop(bootstrap);
-        return Ok(());
-    }
-    Box::pin(execute_governance_action(
-        cell,
-        deps,
-        context_id,
-        proposal_id,
-        executor,
-        // An approval never carries an invitee KeyPackage (deferred governed
-        // invite is issue #2027).
-        None,
-        bootstrap,
-    ))
-    .await?;
-    Ok(())
+    Ok(cell.governance().freeze.is_none() && !invalidated_by_conflict)
 }
 
 // The unchecked actor-shape twin of `vote_on_proposal` is not provided
