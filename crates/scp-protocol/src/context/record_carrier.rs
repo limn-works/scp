@@ -1,8 +1,8 @@
 //! The carrier for records larger than one node blob.
 //!
 //! Source: `05-contexts.md` §5.16.7, "Records larger than one blob". A
-//! publisher posts a record `R` as `0x00 ‖ R` when that form, sealed, fits one
-//! blob. Otherwise it splits `R` into `k = ⌈len(R) / MAX_RECORD_CHUNK_BYTES⌉`
+//! publisher posts a record `R` as `0x00 ‖ R` when `len(R)` is at most
+//! `MAX_RECORD_CHUNK_BYTES`. Otherwise it splits `R` into `k = ⌈len(R) / MAX_RECORD_CHUNK_BYTES⌉`
 //! chunks, seals each chunk as the blob `s_i`, posts `s_i` at `chunk_route_i`,
 //! and posts the first blob `0x01 ‖ BE32(len(A)) ‖ A ‖ manifest`:
 //!
@@ -16,10 +16,10 @@
 //! `scp-protocol` holds no I/O, so the reader is a state machine: the caller
 //! opens each blob it fetches and hands the bytes in.
 //!
-//! "Fits one blob" is `len(0x00 ‖ R) ≤ MAX_RECORD_CHUNK_BYTES`:
-//! `09-security-model.md` §9.18.11 defines that constant as the room for a
-//! first blob before its seal, `Max blob size` less the seal and the padding
-//! suffix.
+//! One predicate, [`travels_single`], decides the form for the writer and
+//! the reader alike: `R` travels as `0x00 ‖ R` when `len(R)` is at most
+//! `MAX_RECORD_CHUNK_BYTES`, and chunked otherwise, so a chunked record has
+//! `k ≥ 2`.
 
 use sha2::{Digest, Sha256};
 
@@ -144,8 +144,9 @@ pub enum CarrierError {
     /// The form byte is neither 0x00 nor 0x01.
     #[error("opened blob has form {0:#04x}, neither 0x00 nor 0x01")]
     UnknownForm(u8),
-    /// A single-blob post is longer than one blob's room.
-    #[error("single-blob record of {0} bytes exceeds one blob's room")]
+    /// A single-blob post carries an `R` longer than
+    /// [`MAX_RECORD_CHUNK_BYTES`].
+    #[error("single-blob record of {0} bytes is longer than MAX_RECORD_CHUNK_BYTES")]
     SingleTooLarge(usize),
     /// `A` does not hold exactly the kind's fields.
     #[error("A holds {found} fields where its kind names {expected}")]
@@ -178,9 +179,11 @@ pub enum CarrierError {
     /// `len(R)` exceeds the kind's bound.
     #[error("record is {0} bytes, over its kind's bound")]
     RecordTooLarge(u64),
-    /// `k` is below 2: a record of one chunk travels in one blob.
-    #[error("manifest names {0} chunks, fewer than 2")]
-    TooFewChunks(u32),
+    /// A first blob's `len(R)` is at most [`MAX_RECORD_CHUNK_BYTES`], so the
+    /// record travels in one blob; every first blob whose `k` is below 2
+    /// meets this.
+    #[error("first blob names a record of {0} bytes, which travels in one blob")]
+    RecordFitsOneBlob(u64),
     /// The record's seal failed.
     #[error("record seal: {0}")]
     Seal(#[from] RecordSealError),
@@ -295,6 +298,14 @@ fn chunk_route(manifest_hash: &[u8; 32], index: u32) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Whether a record of `record_len` bytes travels as `0x00 ‖ R`: its length
+/// is at most [`MAX_RECORD_CHUNK_BYTES`] (§5.16.7). The writer and the reader
+/// both call this, so they cannot disagree on a form, and a chunked record has
+/// `⌈len(R) / MAX_RECORD_CHUNK_BYTES⌉ ≥ 2` chunks.
+const fn travels_single(record_len: u64) -> bool {
+    record_len <= MAX_RECORD_CHUNK_BYTES as u64
+}
+
 /// `⌈len(R) / MAX_RECORD_CHUNK_BYTES⌉`.
 const fn chunk_count_for(record_len: u64) -> u64 {
     record_len.div_ceil(MAX_RECORD_CHUNK_BYTES as u64)
@@ -329,8 +340,8 @@ pub enum PostedRecord {
 
 /// Seals `record` for posting.
 ///
-/// The record goes in one blob when `0x00 ‖ R` fits one blob's room, and
-/// otherwise as a first blob and chunks. `head_fields` are `A`'s fields,
+/// The record goes in one blob when [`travels_single`] holds for its length,
+/// and otherwise as a first blob and at least two chunks. `head_fields` are `A`'s fields,
 /// the kind's fields of `record` in the order the §5.16.7 table lists.
 ///
 /// # Errors
@@ -344,7 +355,8 @@ pub fn post(
     head_fields: &[&[u8]],
     seal: &dyn RecordSeal,
 ) -> Result<PostedRecord, CarrierError> {
-    if record.len() < MAX_RECORD_CHUNK_BYTES {
+    let record_len = u64::try_from(record.len()).map_err(|_| CarrierError::FieldTooLong)?;
+    if travels_single(record_len) {
         return Ok(PostedRecord::Single {
             blob: seal.seal(&encode_single(record))?,
         });
@@ -365,7 +377,6 @@ pub fn post(
             u64::try_from(head.len()).map_err(|_| CarrierError::FieldTooLong)?,
         ));
     }
-    let record_len = u64::try_from(record.len()).map_err(|_| CarrierError::FieldTooLong)?;
     if record_len > kind.max_record_len() {
         return Err(CarrierError::RecordTooLarge(record_len));
     }
@@ -424,10 +435,11 @@ pub fn read_post(kind: CarrierKind, opened: &[u8]) -> Result<ReadPost, CarrierEr
     match opened.first() {
         None => Err(CarrierError::Empty),
         Some(&SINGLE_FORM) => {
-            if opened.len() > MAX_RECORD_CHUNK_BYTES {
-                return Err(CarrierError::SingleTooLarge(opened.len()));
+            let record = &opened[1..];
+            if !u64::try_from(record.len()).is_ok_and(travels_single) {
+                return Err(CarrierError::SingleTooLarge(record.len()));
             }
-            Ok(ReadPost::Single(opened[1..].to_vec()))
+            Ok(ReadPost::Single(record.to_vec()))
         }
         Some(&FIRST_BLOB_FORM) => FirstBlob::parse(kind, opened).map(ReadPost::First),
         Some(&other) => Err(CarrierError::UnknownForm(other)),
@@ -474,8 +486,8 @@ impl FirstBlob {
         if u64::from(k) != expected {
             return Err(CarrierError::ChunkCountMismatch { expected, found: k });
         }
-        if k < 2 {
-            return Err(CarrierError::TooFewChunks(k));
+        if travels_single(record_len) {
+            return Err(CarrierError::RecordFitsOneBlob(record_len));
         }
         let hashes_len = usize::try_from(k)
             .ok()
@@ -1063,21 +1075,71 @@ mod tests {
     }
 
     #[test]
-    fn first_blob_rejects_fewer_than_two_chunks() {
+    fn first_blob_rejects_a_record_that_travels_in_one_blob() {
         assert_eq!(
             FirstBlob::parse(
                 CarrierKind::FoundingEvidence,
                 &first_blob_bytes(&head_of(5), 261_120, 1, 1)
             ),
-            Err(CarrierError::TooFewChunks(1))
+            Err(CarrierError::RecordFitsOneBlob(261_120))
         );
         assert_eq!(
             FirstBlob::parse(
                 CarrierKind::FoundingEvidence,
                 &first_blob_bytes(&head_of(5), 0, 0, 0)
             ),
-            Err(CarrierError::TooFewChunks(0))
+            Err(CarrierError::RecordFitsOneBlob(0))
         );
+    }
+
+    /// The writer and the reader at each chunk boundary: a record of each
+    /// length posts, opens, reads, authorizes, takes its chunks and comes
+    /// back whole, in the form and chunk count the length fixes.
+    #[test]
+    fn post_then_read_round_trips_at_each_chunk_boundary() -> TestResult {
+        let key = fixture_key();
+        let seal = evidence_seal(&key);
+        let head = evidence_head();
+        let refs: Vec<&[u8]> = head.iter().map(<[u8; 32]>::as_slice).collect();
+        let max = MAX_RECORD_CHUNK_BYTES;
+        for (len, chunks) in [
+            (max - 1, 0),
+            (max, 0),
+            (max + 1, 2),
+            (2 * max, 2),
+            (2 * max + 1, 3),
+        ] {
+            let record = evidence_record(&head, len - 277)?;
+            assert_eq!(record.len(), len);
+            match post(CarrierKind::FoundingEvidence, &record, &refs, &seal)? {
+                PostedRecord::Single { blob } => {
+                    assert_eq!(chunks, 0, "{len} bytes went in one blob");
+                    assert_eq!(
+                        read_post(CarrierKind::FoundingEvidence, &seal.open(&blob)?)?,
+                        ReadPost::Single(record),
+                        "{len}"
+                    );
+                }
+                PostedRecord::Chunked {
+                    first_blob,
+                    chunks: posted,
+                } => {
+                    assert_eq!(posted.len(), chunks, "{len} bytes chunked");
+                    let ReadPost::First(first) =
+                        read_post(CarrierKind::FoundingEvidence, &seal.open(&first_blob)?)?
+                    else {
+                        return Err(format!("{len}: first blob read as a single blob").into());
+                    };
+                    let check = RecordingCheck::new(CarrierKind::FoundingEvidence, true);
+                    let mut authorized = first.authorize(&check, None)?;
+                    for (index, chunk) in (0u32..).zip(&posted) {
+                        authorized.accept_chunk(index, &chunk.blob, &seal)?;
+                    }
+                    assert_eq!(authorized.finish()?, record, "{len}");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `post` refuses a record one byte past its kind's bound before it reads
@@ -1695,7 +1757,7 @@ mod tests {
 
     #[test]
     fn read_post_rejects_a_single_blob_over_max_record_chunk_bytes() {
-        let mut blob = vec![0x62; MAX_RECORD_CHUNK_BYTES + 1];
+        let mut blob = vec![0x62; MAX_RECORD_CHUNK_BYTES + 2];
         blob[0] = 0x00;
         assert_eq!(
             read_post(CarrierKind::FoundingEvidence, &blob),
@@ -1704,7 +1766,7 @@ mod tests {
         blob.pop();
         assert!(matches!(
             read_post(CarrierKind::FoundingEvidence, &blob),
-            Ok(ReadPost::Single(record)) if record.len() == 261_119
+            Ok(ReadPost::Single(record)) if record.len() == 261_120
         ));
     }
 
