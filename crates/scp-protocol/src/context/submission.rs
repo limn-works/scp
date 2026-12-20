@@ -366,7 +366,25 @@ pub enum SenderRole<'a> {
         /// The subscriber's resolved key state, under which the envelope's
         /// signature is verified at its `key_state_head`.
         key_state: &'a ResolvedState,
+        /// Whether the caller holds a first-seen record for this item.
+        first_seen: FirstSeen,
     },
+}
+
+/// Whether the verifier holds `09-security-model.md` §9.7.1's first-seen
+/// record for a subscriber item.
+///
+/// A record means it verified the item against an adopted chain for the
+/// subscriber that did not list the signing key `Compromised`, and recorded
+/// it with that verification, before it adopted the event that lists the
+/// key `Compromised`. Holding the bytes earlier is not a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstSeen {
+    /// The caller recorded the item with such a verification.
+    Recorded,
+    /// The caller holds no such record, as a running context checking a
+    /// submission live does not.
+    Unrecorded,
 }
 
 /// What [`Submission::check`] takes besides the submission.
@@ -848,7 +866,9 @@ impl Submission {
     /// A subscriber: kind 0x02, `leaf_index` 0, `mls` one subscriber
     /// envelope whose `ad` equals the submission's header, and whose
     /// signature verifies under `sender`'s `#active` key at its
-    /// `key_state_head` (`09-security-model.md` §9.7.1, log-anchored).
+    /// `key_state_head` (`09-security-model.md` §9.7.1, log-anchored). A key
+    /// `sender`'s chain lists `Compromised` passes only with
+    /// [`FirstSeen::Recorded`].
     ///
     /// `class` is the one its kind carries by decoding.
     ///
@@ -887,8 +907,11 @@ impl Submission {
         }
         let kind = match input.sender_role {
             SenderRole::Member => self.check_member(input.genesis)?,
-            SenderRole::Subscriber { key_state } => CheckedKind::Subscriber {
-                envelope: self.verify_subscriber(input.genesis, key_state)?,
+            SenderRole::Subscriber {
+                key_state,
+                first_seen,
+            } => CheckedKind::Subscriber {
+                envelope: self.verify_subscriber(input.genesis, key_state, first_seen)?,
             },
         };
         Ok(CheckedSubmission {

@@ -3,7 +3,7 @@
 
 use proptest::prelude::*;
 use scp_crypto::p256::{P256Error, sign_prehash_rfc6979};
-use scp_did::Identifier;
+use scp_did::{Identifier, KeyCondition};
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -104,10 +104,15 @@ fn sign(
 }
 
 fn signed(side: &[u8]) -> TestResult<Signed> {
+    signed_dropping(side, KeyCondition::Superseded)
+}
+
+/// [`signed`] with the signing key dropped in `condition` by the rotation.
+fn signed_dropping(side: &[u8], condition: KeyCondition) -> TestResult<Signed> {
     let identity = incept(0x01, 0x02, 0x03)?;
     let sender = identity.identifier;
     let envelope = sign(side, &GENESIS, &sender, identity.head)?;
-    let identity = identity.rotate(0x04)?;
+    let identity = identity.rotate_dropping(0x04, condition)?;
     Ok(Signed {
         submission: Submission {
             sender,
@@ -121,11 +126,23 @@ fn signed(side: &[u8]) -> TestResult<Signed> {
 }
 
 /// `submission` checked as a subscriber's under `key_state`, against
-/// [`GENESIS`].
+/// [`GENESIS`], by a caller with no first-seen record.
 fn subscriber(submission: Submission, key_state: &ResolvedState) -> Result<CheckedSubmission> {
+    subscriber_seen(submission, key_state, FirstSeen::Unrecorded)
+}
+
+/// [`subscriber`] with the caller's `first_seen`.
+fn subscriber_seen(
+    submission: Submission,
+    key_state: &ResolvedState,
+    first_seen: FirstSeen,
+) -> Result<CheckedSubmission> {
     submission.check(CheckInput {
         genesis: &HeldGenesis::for_testing(GENESIS),
-        sender_role: SenderRole::Subscriber { key_state },
+        sender_role: SenderRole::Subscriber {
+            key_state,
+            first_seen,
+        },
     })
 }
 
@@ -378,6 +395,69 @@ fn subscriber_signature_is_log_anchored() -> TestResult {
     Ok(())
 }
 
+/// §9.7.1's first-seen test: a key the subscriber's chain later lists
+/// `Compromised` verifies an item signed at a head where it was `Current`
+/// only for a caller that recorded first-seen for the item.
+#[test]
+fn later_compromised_key_needs_a_first_seen_record() -> TestResult {
+    let signed = signed_dropping(b"side", KeyCondition::Compromised)?;
+    let checked = subscriber_seen(
+        signed.submission.clone(),
+        &signed.key_state,
+        FirstSeen::Recorded,
+    )?;
+    assert_eq!(
+        checked.kind(),
+        &CheckedKind::Subscriber {
+            envelope: signed.envelope.clone()
+        }
+    );
+    assert_eq!(
+        subscriber(signed.submission, &signed.key_state),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::CompromisedUnrecorded { from: 1 }
+        ))
+    );
+    Ok(())
+}
+
+/// A recorded first-seen does not admit a bad signature under a
+/// compromised key: the signature is still verified.
+#[test]
+fn first_seen_record_does_not_skip_the_signature() -> TestResult {
+    let signed = signed_dropping(b"side", KeyCondition::Compromised)?;
+    let mut changed = signed.envelope;
+    changed.payload.push(0);
+    let mut submission = signed.submission;
+    submission.mls = envelope_wire(&changed);
+    assert_eq!(
+        subscriber_seen(submission, &signed.key_state, FirstSeen::Recorded),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::Signature(P256Error::VerificationFailed)
+        ))
+    );
+    Ok(())
+}
+
+/// A key the chain later drops `Superseded` needs no first-seen record,
+/// and a recorded one changes nothing. `Retired` cannot drop an `#active`
+/// key: every snapshot lists a `Current` `#active` (§9.7.4.2 R3) and
+/// `Retired` names no successor.
+#[test]
+fn superseded_key_needs_no_first_seen_record() -> TestResult {
+    let signed = signed(b"side")?;
+    for first_seen in [FirstSeen::Unrecorded, FirstSeen::Recorded] {
+        let checked = subscriber_seen(signed.submission.clone(), &signed.key_state, first_seen)?;
+        assert_eq!(
+            checked.kind(),
+            &CheckedKind::Subscriber {
+                envelope: signed.envelope.clone()
+            }
+        );
+    }
+    Ok(())
+}
+
 /// The high-S twin of a valid signature (`n − s`) is refused: the check is
 /// strict (`09-security-model.md` §9.5.1).
 #[test]
@@ -429,7 +509,8 @@ fn member_submission_in_the_subscriber_role_refused() -> TestResult {
         message.check(CheckInput {
             genesis: &held,
             sender_role: SenderRole::Subscriber {
-                key_state: &signed.key_state
+                key_state: &signed.key_state,
+                first_seen: FirstSeen::Unrecorded,
             },
         }),
         Err(SubmissionError::SubscriberLeafIndex(leaf_index))
