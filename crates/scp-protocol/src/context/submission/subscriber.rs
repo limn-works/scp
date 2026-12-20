@@ -144,15 +144,14 @@ impl SubscriberEnvelope {
 }
 
 impl Submission {
-    /// Checks a subscriber submission's header (§5.16.5): kind 0x02,
-    /// `class` 0, `leaf_index` 0 (a subscriber holds no leaf), `mls` one
+    /// Checks a subscriber submission's header (§5.16.5): kind 0x02, whose
+    /// `class` is 0 by decoding, `leaf_index` 0 (a subscriber holds no leaf), `mls` one
     /// subscriber envelope, and that envelope's `ad` fields equal the
     /// submission's `kind`, `class`, `sender_seq` and SHA-256(`side`).
     ///
     /// # Errors
     ///
     /// [`SubmissionError::SubscriberKind`],
-    /// [`SubmissionError::ClassOutOfRange`],
     /// [`SubmissionError::SubscriberLeafIndex`], an envelope error from
     /// [`SubscriberEnvelope::decode`], or
     /// [`SubmissionError::HeaderMismatch`]; a running context refuses each
@@ -160,12 +159,6 @@ impl Submission {
     pub fn check_subscriber(&self) -> Result<SubscriberEnvelope, SubmissionError> {
         if self.kind != SubmissionKind::ApplicationMessage {
             return Err(SubmissionError::SubscriberKind(self.kind));
-        }
-        if self.class != 0 {
-            return Err(SubmissionError::ClassOutOfRange {
-                kind_byte: self.kind.byte(),
-                class: self.class,
-            });
         }
         if self.leaf_index != 0 {
             return Err(SubmissionError::SubscriberLeafIndex(self.leaf_index));
