@@ -126,13 +126,30 @@ mod sealed {
     /// The one [`Token`].
     pub(super) const TOKEN: Token = Token(());
 
+    /// Which blob of a record a seal call is for. A kind seals its chunks
+    /// apart from the blob at its route, so a chunk never opens as a single
+    /// blob or a first blob.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Part {
+        /// A single blob or a first blob: the blob at the record's route.
+        Route,
+        /// A chunk, at a chunk route.
+        Chunk,
+    }
+
     /// Seals and opens the blobs of one record kind.
     pub trait SealBlobs {
         /// Seals one blob's plaintext.
-        fn seal(&self, token: Token, plaintext: &[u8]) -> Result<Vec<u8>, RecordSealError>;
+        fn seal(
+            &self,
+            token: Token,
+            part: Part,
+            plaintext: &[u8],
+        ) -> Result<Vec<u8>, RecordSealError>;
 
         /// Opens one sealed blob.
-        fn open(&self, token: Token, sealed: &[u8]) -> Result<Vec<u8>, RecordSealError>;
+        fn open(&self, token: Token, part: Part, sealed: &[u8])
+        -> Result<Vec<u8>, RecordSealError>;
     }
 
     /// Runs one record kind's check on `A`.
@@ -142,7 +159,7 @@ mod sealed {
     }
 }
 
-use sealed::TOKEN;
+use sealed::{Part, TOKEN};
 
 /// The seal every blob of a `K` record posts under.
 ///
@@ -200,9 +217,12 @@ pub trait ConsentCheck {
     fn accept(&self, structural: &[u8]) -> Result<(), HeadRefusal>;
 }
 
-/// Founding evidence's seal: the old context's join-time key with label
-/// `SCP-CONTEXT-EVIDENCE-SEAL-V1` (§5.16.7, "Join-time key"), bound to that
+/// Founding evidence's seal: the old context's join-time key, bound to that
 /// context's genesis hash.
+///
+/// It seals with label `SCP-CONTEXT-EVIDENCE-SEAL-V1` for the
+/// blob at the head route and `SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1` for each
+/// chunk (§5.16.7, "Join-time key").
 #[derive(Debug, Clone, Copy)]
 pub struct EvidenceSeal<'a>(JoinKeySeal<'a>);
 
@@ -215,16 +235,34 @@ impl<'a> EvidenceSeal<'a> {
     }
 }
 
+/// The label of each part of founding evidence.
+const fn evidence_label(part: Part) -> SealLabel {
+    match part {
+        Part::Route => SealLabel::Evidence,
+        Part::Chunk => SealLabel::EvidenceChunk,
+    }
+}
+
 impl sealed::SealBlobs for EvidenceSeal<'_> {
-    fn seal(&self, _: sealed::Token, plaintext: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+    fn seal(
+        &self,
+        _: sealed::Token,
+        part: Part,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, RecordSealError> {
         self.0
-            .seal(SealLabel::Evidence, plaintext)
+            .seal(evidence_label(part), plaintext)
             .map_err(|_| RecordSealError)
     }
 
-    fn open(&self, _: sealed::Token, sealed: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+    fn open(
+        &self,
+        _: sealed::Token,
+        part: Part,
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, RecordSealError> {
         self.0
-            .open(SealLabel::Evidence, sealed)
+            .open(evidence_label(part), sealed)
             .map_err(|_| RecordSealError)
     }
 }
@@ -333,10 +371,10 @@ pub enum CarrierError {
     /// A field `A` holds differs from that field of the reassembled record.
     #[error("A's field {0} differs from the reassembled record's")]
     FieldMismatch(usize),
-    /// The reader cannot yet split an invitation bundle into its fields, so
-    /// it holds no reassembled bundle.
-    #[error("the invitation bundle's field check is not implemented")]
-    KindCheckNotImplemented,
+    /// The reader refuses an invitation bundle's first blob before it names
+    /// any chunk route, until the bundle's seal and check exist (RCTX-013).
+    #[error("invitation bundles are refused until their seal and check exist")]
+    InvitationBundleRefused,
 }
 
 /// `0x00 ‖ R`, a record's single-blob form before its seal.
@@ -485,7 +523,7 @@ pub(crate) fn post_record(
     if travels_single(record_len) {
         return Ok(PostedRecord::Single {
             blob: seal
-                .seal(TOKEN, &encode_single(record))
+                .seal(TOKEN, Part::Route, &encode_single(record))
                 .map_err(|RecordSealError| CarrierError::Seal)?,
         });
     }
@@ -505,7 +543,7 @@ pub(crate) fn post_record(
     let mut sealed_chunks = Vec::new();
     for chunk in record.chunks(MAX_RECORD_CHUNK_BYTES) {
         sealed_chunks.push(
-            seal.seal(TOKEN, chunk)
+            seal.seal(TOKEN, Part::Chunk, chunk)
                 .map_err(|RecordSealError| CarrierError::Seal)?,
         );
     }
@@ -532,7 +570,7 @@ pub(crate) fn post_record(
     }
     Ok(PostedRecord::Chunked {
         first_blob: seal
-            .seal(TOKEN, &first)
+            .seal(TOKEN, Part::Route, &first)
             .map_err(|RecordSealError| CarrierError::Seal)?,
         chunks,
     })
@@ -629,7 +667,7 @@ impl<'a> CarrierRead<'a> {
     pub fn read(self, sealed: &[u8]) -> Result<ReadPost<'a>, CarrierError> {
         let opened = self
             .seal()
-            .open(TOKEN, sealed)
+            .open(TOKEN, Part::Route, sealed)
             .map_err(|RecordSealError| CarrierError::Open)?;
         self.read_opened(&opened)
     }
@@ -764,12 +802,8 @@ impl<'a> FirstBlob<'a> {
     }
 }
 
-/// The index of `metadata_snapshot.structural` in an invitation bundle's `A`.
-const BUNDLE_STRUCTURAL_FIELD: usize = 3;
-
 impl<'a> FirstBlob<'a> {
-    /// Runs the kind's check on `A`, and for an invitation bundle the
-    /// invitee's consent check, then yields the chunk-naming head.
+    /// Runs the kind's check on `A`, then yields the chunk-naming head.
     ///
     /// Only the [`AuthorizedHead`] it returns names chunk routes. `FirstBlob`
     /// itself has no method that names a chunk route:
@@ -791,24 +825,32 @@ impl<'a> FirstBlob<'a> {
     /// # Errors
     ///
     /// [`CarrierError::HeadCheckFailed`] when the kind's check refuses `A`,
-    /// and [`CarrierError::ConsentRefused`] when the invitee does not
-    /// consent.
+    /// and [`CarrierError::InvitationBundleRefused`] for an invitation
+    /// bundle, before its check or the invitee's consent runs.
     pub fn authorize(self) -> Result<AuthorizedHead<'a>, CarrierError> {
-        match self.read {
-            CarrierRead::FoundingEvidence { check, .. } => check
-                .check(&self.head_fields)
-                .map_err(|HeadRefusal| CarrierError::HeadCheckFailed)?,
-            CarrierRead::InvitationBundle { check, consent, .. } => {
+        let seal: &'a dyn sealed::SealBlobs = match self.read {
+            CarrierRead::FoundingEvidence { check, seal } => {
                 check
                     .check(&self.head_fields)
                     .map_err(|HeadRefusal| CarrierError::HeadCheckFailed)?;
-                consent
-                    .accept(&self.head_fields[BUNDLE_STRUCTURAL_FIELD])
-                    .map_err(|HeadRefusal| CarrierError::ConsentRefused)?;
+                seal
             }
-        }
+            // Stub — see RCTX-013: the bundle's per-blob HPKE seal
+            // (§5.12.3.1) and its check on `A` are built by the part that
+            // builds the bundle. Until then a bundle is refused here, before
+            // its check, the invitee's consent, or any chunk route.
+            CarrierRead::InvitationBundle { .. } => {
+                return Err(CarrierError::InvitationBundleRefused);
+            }
+        };
         let chunks = vec![None; self.manifest.chunk_hashes.len()];
-        Ok(AuthorizedHead { head: self, chunks })
+        Ok(AuthorizedHead {
+            seal,
+            head_fields: self.head_fields,
+            manifest: self.manifest,
+            manifest_hash: self.manifest_hash,
+            chunks,
+        })
     }
 }
 
@@ -821,12 +863,25 @@ pub struct ChunkProgress {
     pub total: usize,
 }
 
-/// A first blob whose `A` passed its kind's check, and for a bundle the
-/// consent check. Only this type names chunk routes and accepts chunks.
-#[derive(Debug)]
+/// A first blob of founding evidence whose `A` passed its check.
+///
+/// Only this type names chunk routes and accepts chunks, and it opens each chunk under
+/// the seal its first blob was read under.
 pub struct AuthorizedHead<'a> {
-    head: FirstBlob<'a>,
+    seal: &'a dyn sealed::SealBlobs,
+    head_fields: Vec<Vec<u8>>,
+    manifest: Manifest,
+    manifest_hash: [u8; 32],
     chunks: Vec<Option<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for AuthorizedHead<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizedHead")
+            .field("record_len", &self.manifest.record_len)
+            .field("progress", &self.progress())
+            .finish_non_exhaustive()
+    }
 }
 
 impl AuthorizedHead<'_> {
@@ -834,15 +889,15 @@ impl AuthorizedHead<'_> {
     #[must_use]
     pub fn chunk_routes(&self) -> Vec<[u8; 32]> {
         (0u32..)
-            .zip(&self.head.manifest.chunk_hashes)
-            .map(|(index, _)| chunk_route(&self.head.manifest_hash, index))
+            .zip(&self.manifest.chunk_hashes)
+            .map(|(index, _)| chunk_route(&self.manifest_hash, index))
             .collect()
     }
 
     /// Hands in one blob fetched from `chunk_route_i`.
     ///
     /// The blob's SHA-256 is compared with the manifest's hash at `index`
-    /// before the read's seal opens it, and the opened chunk must be
+    /// before the chunk seal opens it, and the opened chunk must be
     /// `MAX_RECORD_CHUNK_BYTES` long, or the remainder for the last chunk.
     ///
     /// # Errors
@@ -859,7 +914,6 @@ impl AuthorizedHead<'_> {
     ) -> Result<ChunkProgress, CarrierError> {
         let slot = usize::try_from(index).map_err(|_| CarrierError::ChunkIndex(index))?;
         let expected_hash = self
-            .head
             .manifest
             .chunk_hashes
             .get(slot)
@@ -869,10 +923,8 @@ impl AuthorizedHead<'_> {
         }
         if self.chunks[slot].is_none() {
             let opened = self
-                .head
-                .read
-                .seal()
-                .open(TOKEN, sealed)
+                .seal
+                .open(TOKEN, Part::Chunk, sealed)
                 .map_err(|RecordSealError| CarrierError::ChunkOpen(index))?;
             let expected_len = self.chunk_len(slot);
             if u64::try_from(opened.len()).ok() != Some(expected_len) {
@@ -894,7 +946,7 @@ impl AuthorizedHead<'_> {
             full
         } else {
             let before = u64::try_from(slot).map_or(u64::MAX, |s| s.saturating_mul(full));
-            self.head.manifest.record_len.saturating_sub(before)
+            self.manifest.record_len.saturating_sub(before)
         }
     }
 
@@ -907,16 +959,16 @@ impl AuthorizedHead<'_> {
 
     /// Reassembles `R` and compares its fields with `A`'s.
     ///
-    /// It concatenates the `k` chunks in order into `R`, splits `R` into its
-    /// kind's fields, and compares each with the same field of `A`.
+    /// It concatenates the `k` chunks in order into `R`, decodes `R` as
+    /// founding evidence, and compares each of its `g`, `c`, `si`, `se` and
+    /// `bh` with the same field of `A`.
     ///
     /// # Errors
     ///
     /// [`CarrierError::MissingChunks`] while any chunk is missing,
     /// [`CarrierError::RecordFields`] or
-    /// [`CarrierError::NotFoundingEvidence`] when `R` does not split into its
-    /// kind's fields, [`CarrierError::FieldMismatch`] when a field differs,
-    /// and [`CarrierError::KindCheckNotImplemented`] for an invitation bundle.
+    /// [`CarrierError::NotFoundingEvidence`] when `R` is not founding
+    /// evidence, and [`CarrierError::FieldMismatch`] when a field differs.
     pub fn finish(self) -> Result<Vec<u8>, CarrierError> {
         let progress = self.progress();
         if progress.held != progress.total {
@@ -926,29 +978,19 @@ impl AuthorizedHead<'_> {
             });
         }
         let record: Vec<u8> = self.chunks.into_iter().flatten().flatten().collect();
-        match self.head.read {
-            CarrierRead::FoundingEvidence { .. } => {
-                let Evidence::Founding(founding) =
-                    Evidence::decode(&record).map_err(CarrierError::RecordFields)?
-                else {
-                    return Err(CarrierError::NotFoundingEvidence);
-                };
-                for (index, (from_r, from_a)) in founding
-                    .head_fields()
-                    .into_iter()
-                    .zip(&self.head.head_fields)
-                    .enumerate()
-                {
-                    if from_r != from_a.as_slice() {
-                        return Err(CarrierError::FieldMismatch(index));
-                    }
-                }
-            }
-            // Stub — see RCTX-010: the spec `InvitationBundle` decoder that
-            // splits a bundle into A's four fields is RCTX-010's. Until it
-            // lands, a reassembled bundle is refused, never returned unchecked.
-            CarrierRead::InvitationBundle { .. } => {
-                return Err(CarrierError::KindCheckNotImplemented);
+        let Evidence::Founding(founding) =
+            Evidence::decode(&record).map_err(CarrierError::RecordFields)?
+        else {
+            return Err(CarrierError::NotFoundingEvidence);
+        };
+        for (index, (from_r, from_a)) in founding
+            .head_fields()
+            .into_iter()
+            .zip(&self.head_fields)
+            .enumerate()
+        {
+            if from_r != from_a.as_slice() {
+                return Err(CarrierError::FieldMismatch(index));
             }
         }
         Ok(record)
@@ -974,11 +1016,21 @@ pub mod testing {
     pub struct PlainSeal;
 
     impl sealed::SealBlobs for PlainSeal {
-        fn seal(&self, _: sealed::Token, plaintext: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+        fn seal(
+            &self,
+            _: sealed::Token,
+            _: sealed::Part,
+            plaintext: &[u8],
+        ) -> Result<Vec<u8>, RecordSealError> {
             Ok(plaintext.to_vec())
         }
 
-        fn open(&self, _: sealed::Token, sealed: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+        fn open(
+            &self,
+            _: sealed::Token,
+            _: sealed::Part,
+            sealed: &[u8],
+        ) -> Result<Vec<u8>, RecordSealError> {
             Ok(sealed.to_vec())
         }
     }
@@ -1578,31 +1630,21 @@ mod tests {
         Ok((first, chunks))
     }
 
+    /// Until the bundle's seal and check exist, `authorize` refuses a
+    /// bundle's first blob before its check or the invitee's consent runs,
+    /// so no chunk route is named.
     #[test]
-    fn consent_failure_blocks_chunks() -> TestResult {
+    fn invitation_bundle_is_refused_before_any_chunk_route() -> TestResult {
         let check = RecordingCheck::new(true);
-        let refusing = RecordingConsent::new(false);
-        let (first, _) = bundle_first(&check, &refusing)?;
+        let consent = RecordingConsent::new(true);
+        let (first, _) = bundle_first(&check, &consent)?;
+        assert_eq!(first.head_fields()[3], b"structural");
         assert_eq!(
             first.authorize().map(|h| h.chunk_routes()).err(),
-            Some(CarrierError::ConsentRefused)
+            Some(CarrierError::InvitationBundleRefused)
         );
-        assert_eq!(*refusing.seen.borrow(), vec![b"structural".to_vec()]);
-
-        let refusing_check = RecordingCheck::new(false);
-        let consenting = RecordingConsent::new(true);
-        let (first, _) = bundle_first(&refusing_check, &consenting)?;
-        assert_eq!(
-            first.authorize().map(|h| h.chunk_routes()).err(),
-            Some(CarrierError::HeadCheckFailed)
-        );
-        assert!(
-            consenting.seen.borrow().is_empty(),
-            "consent ran before the check passed"
-        );
-
-        let (first, _) = bundle_first(&check, &consenting)?;
-        assert_eq!(first.authorize()?.chunk_routes().len(), 2);
+        assert!(check.seen.borrow().is_empty(), "the bundle check ran");
+        assert!(consent.seen.borrow().is_empty(), "consent was asked");
         Ok(())
     }
 
@@ -1614,11 +1656,21 @@ mod tests {
     }
 
     impl sealed::SealBlobs for CountingSeal {
-        fn seal(&self, _: sealed::Token, plaintext: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+        fn seal(
+            &self,
+            _: sealed::Token,
+            _: Part,
+            plaintext: &[u8],
+        ) -> Result<Vec<u8>, RecordSealError> {
             Ok(plaintext.to_vec())
         }
 
-        fn open(&self, _: sealed::Token, sealed: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+        fn open(
+            &self,
+            _: sealed::Token,
+            _: Part,
+            sealed: &[u8],
+        ) -> Result<Vec<u8>, RecordSealError> {
             self.opened.set(self.opened.get() + 1);
             Ok(sealed.to_vec())
         }
@@ -1801,20 +1853,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn invitation_bundle_finish_is_refused_until_its_decoder_lands() -> TestResult {
-        let (first, chunks) = bundle_first(&PassingCheck, &Consenting)?;
-        let mut authorized = first.authorize()?;
-        for (index, chunk) in (0u32..).zip(&chunks) {
-            authorized.accept_chunk(index, &chunk.blob)?;
-        }
-        assert_eq!(
-            authorized.finish(),
-            Err(CarrierError::KindCheckNotImplemented)
-        );
-        Ok(())
-    }
-
     /// Spec 25, read for the two inputs of Vector 120 too long to repeat
     /// here: Vector 101's genesis record and Vector 111's `c`.
     const SPEC_25: &str = include_str!("../../../../.docs/specs/25-test-vectors.md");
@@ -1831,7 +1869,8 @@ mod tests {
             .collect::<String>())
     }
 
-    /// The EVIDENCE seal under salts fixed in the order a post seals: every
+    /// Founding evidence's seal, EVIDENCE-CHUNK for each chunk and EVIDENCE
+    /// for the first blob, under salts fixed in the order a post seals: every
     /// chunk, then the first blob.
     struct FixedSaltSeal<'a> {
         seal: JoinKeySeal<'a>,
@@ -1839,14 +1878,24 @@ mod tests {
     }
 
     impl sealed::SealBlobs for FixedSaltSeal<'_> {
-        fn seal(&self, _: sealed::Token, plaintext: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+        fn seal(
+            &self,
+            _: sealed::Token,
+            part: Part,
+            plaintext: &[u8],
+        ) -> Result<Vec<u8>, RecordSealError> {
             let salt = self.salts.borrow_mut().pop_front().ok_or(RecordSealError)?;
             self.seal
-                .seal_with_fixed_salt(SealLabel::Evidence, &salt, plaintext)
+                .seal_with_fixed_salt(evidence_label(part), &salt, plaintext)
                 .map_err(|_| RecordSealError)
         }
 
-        fn open(&self, _: sealed::Token, _sealed: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+        fn open(
+            &self,
+            _: sealed::Token,
+            _: Part,
+            _sealed: &[u8],
+        ) -> Result<Vec<u8>, RecordSealError> {
             Err(RecordSealError)
         }
     }
@@ -1916,18 +1965,18 @@ mod tests {
         assert_eq!(first_blob.len(), 2967);
         assert_eq!(
             sha256_hex(&first_blob),
-            "9c742c5381b800b28a66e8be3e69d69e7f82308af2d1e4de1a43715b303834a9"
+            "d453107ac0e98e7b6003d3bb2b2b35d38f6f06c45c58cc3030b0f7758974bff4"
         );
         let expected_chunks = [
             (
-                "5359bc036d029d4059c60977c086b6c123ff14504185c4e60be74b7d80882210",
+                "7baed21dbe1565df3f06cf6a5d6849555dd12bbf75b40057c76b218cef1ba27a",
                 261_168,
-                "0179216499a86dd42b24d59a6ae66997bffcf0255bfad858cc9e77759edcd266",
+                "4575bf0ea5ef7c8547cf9b2fbe5aea40ea6cabef9b6b2b0ad56dd143a4cd8d4e",
             ),
             (
-                "0fcaa762cdc4f8f03a7a622fadcffcc41b6ba825c17f6f5142a145df07430d73",
+                "ca9623b6da900cf1effc81913f397921989490d8e4b94d75609ccc04e50937e5",
                 49,
-                "3631871cf3a5a849a8b3e123880a79c0ff15fb8b2a70967e3129fc9182e8b537",
+                "5b9f3311af7d6f5317a500d6cc319b96735d018bf3585bc138753fd0e95db922",
             ),
         ];
         assert_eq!(chunks.len(), expected_chunks.len());
@@ -1944,19 +1993,19 @@ mod tests {
         assert_eq!(opened.len(), 2919);
         assert_eq!(
             sha256_hex(&opened),
-            "69f748597808f78c2509ba9c9ef882b15af51546dadee561581287a6543f974c"
+            "1e2759397ed64e003b56d13ad71b168f74ed4243fe42321ac87ccd28f90c627b"
         );
         let ReadPost::First(first) = evidence_read(&seal).read(&first_blob)? else {
             return Err("Vector 120's first blob read as a single blob".into());
         };
         assert_eq!(
             hex::encode(first.manifest.encode()?),
-            "000000000003fc01000000020179216499a86dd42b24d59a6ae66997bffcf0255bfad858cc9e77759edcd266\
-             3631871cf3a5a849a8b3e123880a79c0ff15fb8b2a70967e3129fc9182e8b537"
+            "000000000003fc01000000024575bf0ea5ef7c8547cf9b2fbe5aea40ea6cabef9b6b2b0ad56dd143a4cd8d4e\
+             5b9f3311af7d6f5317a500d6cc319b96735d018bf3585bc138753fd0e95db922"
         );
         assert_eq!(
             hex::encode(first.manifest_hash),
-            "e575f0900a68a0271d246d7dc2a558fad3beb7077481ef5f8bb832c4119a1079"
+            "693e1cf5425fd730351783c909d6117326e5954dca56b0a7a7c9bccb705c90d3"
         );
         let head: Vec<Vec<u8>> = evidence.head_fields().iter().map(|f| f.to_vec()).collect();
         assert_eq!(first.head_fields(), head.as_slice());
@@ -2013,15 +2062,53 @@ mod tests {
         Ok(())
     }
 
+    /// A chunk sealed under EVIDENCE-CHUNK opens under no head-route label:
+    /// handed to the reader as the blob at the head route, it is refused, and
+    /// the first blob handed in as a chunk fails the chunk seal.
+    #[test]
+    fn a_chunk_does_not_open_as_the_blob_at_the_route() -> TestResult {
+        let key = fixture_key();
+        let seal = evidence_seal(&key);
+        let evidence = evidence(&evidence_head(), 260_844)?;
+        let PostedRecord::Chunked { first_blob, chunks } = CarrierRecord::FoundingEvidence {
+            evidence: &evidence,
+            seal: &seal,
+        }
+        .post()?
+        else {
+            return Err("a record past one blob was posted whole".into());
+        };
+        for chunk in &chunks {
+            assert_eq!(
+                evidence_read(&seal).read(&chunk.blob).err(),
+                Some(CarrierError::Open)
+            );
+        }
+        let opened = seal.0.open(SealLabel::EvidenceChunk, &chunks[1].blob)?;
+        assert_eq!(opened.len(), 1);
+        assert!(seal.0.open(SealLabel::EvidenceChunk, &first_blob).is_err());
+        Ok(())
+    }
+
     /// A seal that refuses to seal or open anything.
     struct RefusingSeal;
 
     impl sealed::SealBlobs for RefusingSeal {
-        fn seal(&self, _: sealed::Token, _plaintext: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+        fn seal(
+            &self,
+            _: sealed::Token,
+            _: Part,
+            _plaintext: &[u8],
+        ) -> Result<Vec<u8>, RecordSealError> {
             Err(RecordSealError)
         }
 
-        fn open(&self, _: sealed::Token, _sealed: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+        fn open(
+            &self,
+            _: sealed::Token,
+            _: Part,
+            _sealed: &[u8],
+        ) -> Result<Vec<u8>, RecordSealError> {
             Err(RecordSealError)
         }
     }
