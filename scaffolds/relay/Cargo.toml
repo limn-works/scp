@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 scp-alloc = { path = "../../crates/scp-alloc" }
 scp-node = { path = "../../crates/scp-node" }
+scp-sqlite-pools = { path = "../../crates/scp-sqlite-pools" }
 scp-transport = { path = "../../crates/scp-transport", features = ["sqlite-blob"] }
 scp-core = { path = "../../crates/scp-core" }
 tokio = { version = "1", features = ["full"] }

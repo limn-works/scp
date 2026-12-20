@@ -53,6 +53,7 @@ use scp_node::self_host::{
 };
 use scp_platform::sqlite::{SqliteKeyCustody, SqliteStorage};
 use scp_platform::{CustodySigner, KeyCustody, PlatformError};
+use scp_sqlite_pools::ConnectionFence;
 use scp_transport::native::adapter::{CoverTraffic, NativeRelayAdapter};
 use scp_transport::native::TransportRelayQuerier;
 use scp_transport::profile::TransportProfile;
@@ -161,15 +162,18 @@ struct ClientStorage {
 }
 
 /// Creates the storage directory, resolves its key once, and opens the key
-/// custody and the MLS store.
-async fn open_storage(config: &ClientConfig) -> Result<ClientStorage, ClientError> {
+/// custody and the MLS store under `fence`.
+async fn open_storage(
+    fence: &ConnectionFence,
+    config: &ClientConfig,
+) -> Result<ClientStorage, ClientError> {
     validate_storage_path(&config.storage_path)
         .await
         .map_err(ClientError::Storage)?;
     let key = resolve_storage_key(&config.storage_path)
         .await
         .map_err(ClientError::Storage)?;
-    let custody_store = open_sqlite(&config.storage_path.join("custody"), &key)
+    let custody_store = open_sqlite(fence, &config.storage_path.join("custody"), &key)
         .await
         .map_err(ClientError::Storage)?;
     let custody = SqliteKeyCustody::new(custody_store)
@@ -178,7 +182,7 @@ async fn open_storage(config: &ClientConfig) -> Result<ClientStorage, ClientErro
     // MLS state, the saga journal, context snapshots and the event log share
     // one SQLCipher store, so a restart replays them together (§17.6, §17.16).
     let mls = Arc::new(
-        open_sqlite(&config.storage_path.join("mls"), &key)
+        open_sqlite(fence, &config.storage_path.join("mls"), &key)
             .await
             .map_err(ClientError::Storage)?,
     );
@@ -419,8 +423,8 @@ async fn run_session(
     }
 }
 
-async fn run(config: &ClientConfig) -> Result<(), ClientError> {
-    let storage = open_storage(config).await?;
+async fn run(fence: &ConnectionFence, config: &ClientConfig) -> Result<(), ClientError> {
+    let storage = open_storage(fence, config).await?;
     let identity = create_identity(&storage.custody).map_err(ClientError::Identity)?;
     println!("Identity: {}", identity.did);
     let transport_url = config
@@ -432,16 +436,22 @@ async fn run(config: &ClientConfig) -> Result<(), ClientError> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let config = ClientConfig::from_env();
-    match run(&config).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::FAILURE
+/// Runs the client through [`scp_sqlite_pools::run_executable`], which builds the
+/// runtime and the `SQLCipher` connection fence, catches a panic, shuts the
+/// runtime down, and fences before `main` returns, so no store connection is
+/// still in use when `SQLCipher` tears down at exit (persistence spec §17.6,
+/// Connections at Process Exit). No path calls `std::process::exit`.
+fn main() -> ExitCode {
+    scp_sqlite_pools::run_executable(|fence| async move {
+        let config = ClientConfig::from_env();
+        match run(&fence, &config).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -454,6 +464,7 @@ mod tests {
     use scp_node::self_host::{build_production_did_method, StorageSequenceStore};
     use scp_platform::testing::InMemoryPreRotationCustody;
     use scp_platform::Storage;
+    use scp_sqlite_pools::ConnectionFence;
     use scp_transport::native::server::{RelayConfig, RelayServer};
     use scp_transport::native::storage::BlobStorageBackend;
     use scp_transport::relay::push_gate::{LiveRelayUrl, PushReservation};
@@ -486,7 +497,8 @@ mod tests {
             storage_path: dir.path().join("client"),
             transport_url: None,
         };
-        let storage = open_storage(&config).await.expect("open storage");
+        let fence = ConnectionFence::new().expect("connection fence");
+        let storage = open_storage(&fence, &config).await.expect("open storage");
         assert_eq!(
             create_identity(&storage.custody).map(|_| ()),
             Err(IdentityError::NoIndependentSubstrate)
@@ -510,7 +522,8 @@ mod tests {
             storage_path: dir.path().join("client"),
             transport_url: None,
         };
-        let storage = open_storage(&config).await.expect("open storage");
+        let fence = ConnectionFence::new().expect("connection fence");
+        let storage = open_storage(&fence, &config).await.expect("open storage");
         let sequences: Arc<dyn SequenceStore> =
             Arc::new(StorageSequenceStore::new(Arc::clone(&storage.mls)));
         let did_method = build_production_did_method(

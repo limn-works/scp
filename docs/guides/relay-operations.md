@@ -387,7 +387,12 @@ global Mainline DHT, a location disclosure, even under `SCP_NODE_DOMAIN=localhos
 
 `Node::start` takes one flat `NodeConfig`. `NodeConfig::defaults` fills every optional
 field, and a struct update sets the ones a deployment changes. The production wiring
-below is the one `templates/personal-relay/src/main.rs` runs:
+below is the one `templates/personal-relay/src/main.rs` runs. It runs inside
+`scp_sqlite_pools::run_executable(|fence| async move { .. })`, which `main` returns:
+every SQLCipher store opens under that `fence`, and the function fences them before
+`main` returns, so none is in use when SQLCipher tears down at exit (persistence spec
+§17.6, Connections at Process Exit). A `main` that calls `std::process::exit` skips
+that fence.
 
 ```rust
 use std::sync::Arc;
@@ -404,8 +409,8 @@ use scp_transport::native::storage::BlobStorageBackend;
 let dir = std::path::Path::new("/var/lib/scp-node");
 validate_storage_path(dir).await?;
 let key = resolve_storage_key(dir).await?; // SCP_STORAGE_KEY, else {dir}/.key
-let storage = Arc::new(open_sqlite(dir, &key).await?);
-let custody = Arc::new(SqliteKeyCustody::new(open_sqlite(&dir.join("custody"), &key).await?).await?);
+let storage = Arc::new(open_sqlite(&fence, dir, &key).await?);
+let custody = Arc::new(SqliteKeyCustody::new(open_sqlite(&fence, &dir.join("custody"), &key).await?).await?);
 let sequences: Arc<dyn SequenceStore> = Arc::new(StorageSequenceStore::new(Arc::clone(&storage)));
 let did_method = build_production_did_method(Arc::clone(&custody), Arc::new(DidCache::new()), sequences, &[])?;
 
@@ -417,7 +422,7 @@ let node = Node::start(NodeConfig {
         Reach::Domain { domain: "relay.example.com".to_owned() },
         IdentitySource::Persisted { custody, did_method },
         storage,
-        BlobStorageBackend::sqlite(&dir.join("blobs.db")).await?,
+        BlobStorageBackend::sqlite(&fence, &dir.join("blobs.db")).await?,
     )
 })
 .await?;

@@ -13,6 +13,7 @@ scp-did = { path = "../../crates/scp-did" }
 scp-identity = { path = "../../crates/scp-identity" }
 scp-node = { path = "../../crates/scp-node" }
 scp-platform = { path = "../../crates/scp-platform", features = ["sqlite"] }
+scp-sqlite-pools = { path = "../../crates/scp-sqlite-pools" }
 scp-transport = { path = "../../crates/scp-transport" }
 hex = "0.4"
 rand = "0.8"
