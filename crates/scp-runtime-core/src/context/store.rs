@@ -92,6 +92,8 @@ use scp_platform::traits::KeyHandle;
 use scp_protocol::context::state_wrap::{self, StateWrapError, StorageKeyWrap};
 use scp_protocol::crypto::hpke::p256::auth::AuthDh;
 use scp_protocol::crypto::hpke::p256::{P256Point, ValidatedEnc};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 pub use self::sealed::{ContextStoreError, FreshStorageKey, ObjectKind, WRITE_BOUND};
@@ -248,14 +250,23 @@ fn wrap_error(error: StateWrapError) -> ContextStoreError {
 ///
 /// A running context's actor owns its store and calls
 /// `store.put(..).await`, `store.get(..).await`, `store.delete(..).await`
-/// and `store.delete_prefix(..).await` from its handlers, each to
-/// completion; no synchronous call exists. An operation whose future is
-/// dropped before its file work finishes takes the body with it: that work
-/// commits or rolls back its own transaction and then closes the
-/// connection, and every later operation returns
-/// [`ContextStoreError::StoreClosed`] until the owner reopens the store.
+/// and `store.delete_prefix(..).await` from its handlers; no synchronous
+/// call exists. An operation whose future is dropped before its file work
+/// finishes loses only its own result: the work runs to its end and commits
+/// or rolls back its own transaction, the store keeps that work's task, and
+/// the next operation awaits the task and takes the body back before it
+/// starts. The accessors report the state the last completed operation
+/// left, so after a dropped rotation they report the old seq until the next
+/// operation takes the body back.
+///
+/// The body, which holds the storage key and the id key inline, is boxed, so
+/// a move to or from the blocking pool copies a pointer and leaves no key
+/// bytes on a stack.
 pub struct ContextSealedStorage {
-    body: Option<SealedStore>,
+    body: Option<Box<SealedStore>>,
+    /// The blocking task of an operation whose future was dropped; it
+    /// returns the body when its work ends.
+    in_flight: Option<JoinHandle<Box<SealedStore>>>,
     genesis_hash: [u8; 32],
     state_key_seq: u64,
     write_count: u64,
@@ -265,6 +276,7 @@ impl std::fmt::Debug for ContextSealedStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContextSealedStorage")
             .field("open", &self.body.is_some())
+            .field("in_flight", &self.in_flight.is_some())
             .field("state_key_seq", &self.state_key_seq)
             .field("write_count", &self.write_count)
             .finish_non_exhaustive()
@@ -281,34 +293,73 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl ContextSealedStorage {
-    const fn new(body: SealedStore) -> Self {
+    fn new(body: Box<SealedStore>) -> Self {
         Self {
             genesis_hash: *body.genesis_hash(),
             state_key_seq: body.state_key_seq(),
             write_count: body.write_count(),
             body: Some(body),
+            in_flight: None,
         }
     }
 
+    /// Keeps `body` and the seq and count it holds.
+    fn adopt(&mut self, body: Box<SealedStore>) {
+        self.state_key_seq = body.state_key_seq();
+        self.write_count = body.write_count();
+        self.body = Some(body);
+    }
+
+    /// The body, after taking it back from the task of an operation whose
+    /// future was dropped. Dropping this future while it awaits that task
+    /// keeps the task, so a later call awaits it again.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::BlockingTaskFailed`] when that task panicked,
+    /// which drops the body, and [`ContextStoreError::StoreClosed`] on every
+    /// call after it.
+    async fn settle(&mut self) -> Result<&mut SealedStore, ContextStoreError> {
+        if let Some(task) = self.in_flight.as_mut() {
+            let joined = task.await;
+            self.in_flight = None;
+            self.adopt(joined.map_err(ContextStoreError::BlockingTaskFailed)?);
+        }
+        self.body
+            .as_deref_mut()
+            .ok_or(ContextStoreError::StoreClosed)
+    }
+
     /// Moves the body onto the blocking pool, runs `work` on it there, and
-    /// takes it back with the seq and count it left. Named apart from the
-    /// runtime's actor `run`, because `pipeline_wiring.rs`'s actor-turn scan
-    /// resolves calls by name.
+    /// takes it back with the seq and count it left. The store keeps the
+    /// task until it returns the body, and `work`'s result comes back over a
+    /// oneshot, so a dropped future loses only that result. Named apart from
+    /// the runtime's actor `run`, because `pipeline_wiring.rs`'s actor-turn
+    /// scan resolves calls by name.
     async fn on_blocking_pool<T: Send + 'static>(
         &mut self,
         work: impl FnOnce(&mut SealedStore) -> Result<T, ContextStoreError> + Send + 'static,
     ) -> Result<T, ContextStoreError> {
+        self.settle().await?;
         let mut body = self.body.take().ok_or(ContextStoreError::StoreClosed)?;
-        let (body, result) = tokio::task::spawn_blocking(move || {
-            let result = work(&mut body);
-            (body, result)
-        })
-        .await
-        .map_err(ContextStoreError::BlockingTaskFailed)?;
-        self.state_key_seq = body.state_key_seq();
-        self.write_count = body.write_count();
-        self.body = Some(body);
-        result
+        let (sender, mut receiver) = oneshot::channel();
+        let task = self.in_flight.insert(tokio::task::spawn_blocking(move || {
+            // A send fails only when the operation's future was dropped, and
+            // that operation's result then has no reader.
+            if sender.send(work(&mut body)).is_err() {
+                tracing::debug!("context store operation finished after its caller dropped it");
+            }
+            body
+        }));
+        let joined = task.await;
+        self.in_flight = None;
+        self.adopt(joined.map_err(ContextStoreError::BlockingTaskFailed)?);
+        // The task sends before it returns the body, and this future holds
+        // the receiver, so a task that returned the body has sent. A task
+        // that did not send panicked, which the join above already reported.
+        receiver
+            .try_recv()
+            .map_err(|_| ContextStoreError::StoreClosed)?
     }
 
     /// The current `state_key_seq`.
@@ -387,18 +438,19 @@ impl ContextSealedStorage {
     }
 
     /// Every stored name of `kind` that starts with `prefix`, in byte order.
-    /// It reads the in-memory index and touches no file.
+    /// It reads the in-memory index and touches no file; it is async only to
+    /// take the body back first from an operation whose future was dropped.
     ///
     /// # Errors
     ///
-    /// [`ContextStoreError::StoreClosed`].
-    pub fn list_names(
-        &self,
+    /// [`ContextStoreError::BlockingTaskFailed`] and
+    /// [`ContextStoreError::StoreClosed`] after a panicked operation.
+    pub async fn list_names(
+        &mut self,
         kind: ObjectKind,
         prefix: &str,
     ) -> Result<Vec<String>, ContextStoreError> {
-        let body = self.body.as_ref().ok_or(ContextStoreError::StoreClosed)?;
-        Ok(body.list_names(kind, prefix))
+        Ok(self.settle().await?.list_names(kind, prefix))
     }
 
     /// Deletes every name of `kind` that starts with `prefix`, in one
@@ -446,7 +498,8 @@ pub async fn create_context_store(
     let wrap = host.wrap(&config.genesis_hash, 0, &storage_key).await?;
     let ContextStoreConfig { path, genesis_hash } = config;
     let store =
-        blocking(move || SealedStore::create(&path, genesis_hash, storage_key, wrap)).await?;
+        blocking(move || SealedStore::create(&path, genesis_hash, storage_key, wrap).map(Box::new))
+            .await?;
     Ok(ContextSealedStorage::new(store))
 }
 
@@ -475,7 +528,8 @@ pub async fn open_context_store(
     let storage_key = host
         .open(&genesis_hash, file.state_key_seq, &file.wrap)
         .await?;
-    let store = blocking(move || SealedStore::load(file, genesis_hash, storage_key)).await?;
+    let store =
+        blocking(move || SealedStore::load(file, genesis_hash, storage_key).map(Box::new)).await?;
     Ok(ContextSealedStorage::new(store))
 }
 
@@ -497,11 +551,7 @@ pub async fn rotate_context_store(
     store: &mut ContextSealedStorage,
     host: &HostWrapping<'_>,
 ) -> Result<FreshStorageKey, ContextStoreError> {
-    let new_seq = store
-        .body
-        .as_ref()
-        .ok_or(ContextStoreError::StoreClosed)?
-        .next_seq();
+    let new_seq = store.settle().await?.next_seq();
     let new_key = StorageKey::random();
     let new_wrap = host.wrap(&store.genesis_hash, new_seq, &new_key).await?;
     // `&mut store` is held from reading the next seq to the rotation's end,

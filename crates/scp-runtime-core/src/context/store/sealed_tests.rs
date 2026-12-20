@@ -684,9 +684,63 @@ fn name_length_boundary() -> TestResult {
     let (_, store) = reopen(&fixture.path, &[(fixture.wrap0, fixture.key0)])?;
     for (len, stored) in [(65_534, true), (65_535, true), (65_536, false)] {
         let value = store.get(ObjectKind::Chain, &"n".repeat(len))?;
-        assert_eq!(value.is_some(), stored, "{len}");
+        assert_eq!(
+            value.as_deref().map(Vec::as_slice),
+            stored.then_some(&b"v"[..]),
+            "{len}"
+        );
     }
-    assert_eq!(store.list_names(ObjectKind::Chain, "").len(), 2);
+    // The reader parses each name from the row back to its full length.
+    assert_eq!(
+        store.list_names(ObjectKind::Chain, ""),
+        ["n".repeat(65_534), "n".repeat(65_535)]
+    );
+    Ok(())
+}
+
+/// Wrap lengths at their bounds, through the writer and the reader: a wrap
+/// row whose `enc` is 64 or 66 bytes or whose `ct` is 47 or 49 bytes is
+/// refused at open as `MalformedWrap` at its seq, and 65 and 48 open.
+#[test]
+fn wrap_length_boundary() -> TestResult {
+    for (enc_len, ct_len) in [(64, 48), (65, 48), (66, 48), (65, 47), (65, 49)] {
+        let (fixture, store) = fresh_store()?;
+        drop(store);
+        let conn = raw(&fixture.path)?;
+        let (enc, ct): (Vec<u8>, Vec<u8>) = conn.query_row(
+            "SELECT enc, ct FROM wraps WHERE state_key_seq = 0",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut enc = enc;
+        let mut ct = ct;
+        enc.resize(enc_len, 0);
+        ct.resize(ct_len, 0);
+        conn.execute(
+            "UPDATE wraps SET enc = ?1, ct = ?2 WHERE state_key_seq = 0",
+            rusqlite::params![enc, ct],
+        )?;
+        drop(conn);
+        let opened = SealedStore::open_file(&fixture.path);
+        let label = format!("enc {enc_len}, ct {ct_len}");
+        if (enc_len, ct_len) == (65, 48) {
+            let file = opened?;
+            assert_eq!(file.state_key_seq, 0, "{label}");
+            assert_eq!(file.wrap.enc, fixture.wrap0.enc, "{label}");
+            assert_eq!(file.wrap.ct, fixture.wrap0.ct, "{label}");
+        } else {
+            assert!(
+                matches!(
+                    opened,
+                    Err(ContextStoreError::MalformedWrap {
+                        state_key_seq: 0,
+                        ..
+                    })
+                ),
+                "{label}"
+            );
+        }
+    }
     Ok(())
 }
 
