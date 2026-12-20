@@ -151,6 +151,10 @@ jobs:
             dict: fuzz_context_submission.dict
             max_len: 131072
             time: 900
+          - target: fuzz_context_chain
+            dict: fuzz_context_chain.dict
+            max_len: 8192
+            time: 900
           # Tier 2 — Parsers & Content Trust Boundaries — 5 min each
           - target: fuzz_parse_ucan
             dict: ucan_jwt.dict
