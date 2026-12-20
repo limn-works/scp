@@ -20,6 +20,8 @@
 //!
 //! - [`EventLog`] -- The append-only Merkle tree per context.
 //! - [`Event`] -- A protocol event with actor, type, payload, and signature.
+//! - [`leaf::Event`] -- The `"SCP-EVENT-V2:"` leaf of spec 09 §9.5.2, which a
+//!   running context appends.
 //! - [`EventType`] -- The 78 event type variants.
 //! - [`EventPayload`] -- Type-specific event data.
 //! - [`EventLogError`] -- Error type for event log operations.
@@ -32,6 +34,7 @@
 //! - [`tree::event_count`] -- Get the number of events in the log.
 
 pub mod checkpoint;
+pub mod leaf;
 pub mod metrics;
 pub mod payload;
 pub mod proof;
