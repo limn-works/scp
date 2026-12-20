@@ -70,12 +70,14 @@ member intruder \
 
 run_deny() {
   # run_deny OUTPUT-FILE EXTRA-GLOBAL-ARGS...; prints the exit code.
+  # `--config` is a global argument from cargo-deny 0.20 on, the version the
+  # rust-deny job in .github/workflows/ci.yml installs; `check` refuses it.
   local out="$1"
   shift
   set +e
   CARGO_NET_OFFLINE=true cargo deny --log-level error --offline \
-    --manifest-path "$work/Cargo.toml" --workspace "$@" \
-    check --config "$config" bans > "$out" 2>&1
+    --manifest-path "$work/Cargo.toml" --workspace --config "$config" "$@" \
+    check bans > "$out" 2>&1
   local code=$?
   set -e
   printf '%s' "$code"
