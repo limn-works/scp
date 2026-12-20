@@ -601,18 +601,30 @@ pub fn compute_v1_rejected_preimage(reg: &OutletRegistration) -> Vec<u8> {
     buf.extend_from_slice(reg.name.as_bytes());
     buf.extend_from_slice(reg.description.as_bytes());
 
-    let input_json = scp_protocol::jcs::to_vec(&reg.schema.input_schema).unwrap_or_default();
+    let input_json = scp_protocol::jcs::to_vec(
+        &reg.schema.input_schema,
+        scp_protocol::jcs::IntegerBound::Exact,
+    )
+    .unwrap_or_default();
     buf.extend_from_slice(&input_json);
-    let output_json = scp_protocol::jcs::to_vec(&reg.schema.output_schema).unwrap_or_default();
+    let output_json = scp_protocol::jcs::to_vec(
+        &reg.schema.output_schema,
+        scp_protocol::jcs::IntegerBound::Exact,
+    )
+    .unwrap_or_default();
     buf.extend_from_slice(&output_json);
 
     buf.extend_from_slice(&reg.implementation_hash);
 
     // No 4-byte test_vector count under V1; bare iteration.
     for tv in &reg.test_vectors {
-        let input_bytes = scp_protocol::jcs::to_vec(&tv.input).unwrap_or_default();
+        let input_bytes =
+            scp_protocol::jcs::to_vec(&tv.input, scp_protocol::jcs::IntegerBound::Exact)
+                .unwrap_or_default();
         buf.extend_from_slice(&input_bytes);
-        let output_bytes = scp_protocol::jcs::to_vec(&tv.expected_output).unwrap_or_default();
+        let output_bytes =
+            scp_protocol::jcs::to_vec(&tv.expected_output, scp_protocol::jcs::IntegerBound::Exact)
+                .unwrap_or_default();
         buf.extend_from_slice(&output_bytes);
         buf.extend_from_slice(tv.description.as_bytes());
     }

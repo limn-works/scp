@@ -261,8 +261,9 @@ impl CrossContextOutletReceipt {
     /// Fields needed to construct and sign a [`CrossContextOutletReceipt`].
     ///
     /// `output_jcs` MUST already be the JCS-canonical serialization of the outlet
-    /// output (`jcs::to_string(output).into_bytes()`); the receipt carries those
-    /// exact bytes so the verifier can recompute `output_hash` without
+    /// output (`jcs::to_string(output, IntegerBound::Exact)` as bytes); the
+    /// receipt carries those exact bytes so the verifier can recompute
+    /// `output_hash` without
     /// re-canonicalizing (§6.2.4 Output canonicalization obligation).
     ///
     /// # Errors

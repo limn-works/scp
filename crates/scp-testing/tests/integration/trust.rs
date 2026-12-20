@@ -191,7 +191,8 @@ fn make_signed_attestation(
 
     // Claim is compact JSON (RFC 8785 JCS) per §9.5.2 Attestation row 5;
     // evidence/revocation_status stay MessagePack per the §9.5.2 note.
-    let claim_bytes = scp_core::jcs::to_vec(&att.claim).unwrap();
+    let claim_bytes =
+        scp_core::jcs::to_vec(&att.claim, scp_core::jcs::IntegerBound::Exact).unwrap();
     let evidence_bytes = att
         .evidence
         .as_ref()

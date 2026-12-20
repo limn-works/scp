@@ -2066,11 +2066,14 @@ async fn build_signed_receipt(
              for the receipt: {e}"
         ))
     })?;
-    let output_jcs = scp_protocol::jcs::to_vec(&output_value).map_err(|e| {
-        ContextError::CryptoFailed(format!(
-            "SCP-SAGA-13033: Commit-B receipt output JCS canonicalization failed: {e}"
-        ))
-    })?;
+    let output_jcs =
+        scp_protocol::jcs::to_vec(&output_value, scp_protocol::jcs::IntegerBound::Exact).map_err(
+            |e| {
+                ContextError::CryptoFailed(format!(
+                    "SCP-SAGA-13033: Commit-B receipt output JCS canonicalization failed: {e}"
+                ))
+            },
+        )?;
 
     let unsigned = CrossContextOutletReceipt::unsigned(CrossContextOutletReceiptFields {
         caller_context_id: prepared.caller_context_id,
@@ -2094,7 +2097,7 @@ async fn build_signed_receipt(
 
 /// JCS-encode a [`CrossContextOutletReceipt`] to the wire bytes the FSM forwards.
 fn jcs_receipt_bytes(receipt: &CrossContextOutletReceipt) -> Result<Vec<u8>, ContextError> {
-    scp_protocol::jcs::to_vec(receipt).map_err(|e| {
+    scp_protocol::jcs::to_vec(receipt, scp_protocol::jcs::IntegerBound::Exact).map_err(|e| {
         ContextError::CryptoFailed(format!(
             "SCP-SAGA-13035: Commit-B receipt serialization failed: {e}"
         ))
@@ -2930,7 +2933,7 @@ async fn build_signed_stream_receipt(
 fn jcs_stream_receipt_bytes(
     receipt: &CrossContextOutletStreamReceipt,
 ) -> Result<Vec<u8>, ContextError> {
-    scp_protocol::jcs::to_vec(receipt).map_err(|e| {
+    scp_protocol::jcs::to_vec(receipt, scp_protocol::jcs::IntegerBound::Exact).map_err(|e| {
         ContextError::CryptoFailed(format!(
             "SCP-SAGA-13045: streaming Commit-B receipt serialization failed: {e}"
         ))

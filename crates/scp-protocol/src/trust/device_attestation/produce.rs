@@ -151,13 +151,16 @@ impl VerdictRequest {
                 len: input.token.len(),
             });
         }
-        let body = crate::jcs::to_vec(&RequestWire {
-            challenge: URL_SAFE_NO_PAD.encode(challenge),
-            context_id: input.context_id,
-            package_name: input.package_name,
-            subject: input.subject.to_string(),
-            token: input.token,
-        })
+        let body = crate::jcs::to_vec(
+            &RequestWire {
+                challenge: URL_SAFE_NO_PAD.encode(challenge),
+                context_id: input.context_id,
+                package_name: input.package_name,
+                subject: input.subject.to_string(),
+                token: input.token,
+            },
+            crate::jcs::IntegerBound::Exact,
+        )
         .map_err(|reason| VerdictRequestError::Serialization { reason })?;
         if body.len() > MAX_VERDICT_REQUEST_LEN {
             return Err(VerdictRequestError::BodyTooLong { len: body.len() });
@@ -278,8 +281,8 @@ impl VerdictResponse {
         // "Canonical encodings"). This also refuses whitespace, member order,
         // escapes and number forms JCS does not write, and timestamps past
         // 2^53, which JCS refuses.
-        let canonical =
-            crate::jcs::to_vec(&wire).map_err(|_| VerdictResponseError::NotCanonical)?;
+        let canonical = crate::jcs::to_vec(&wire, crate::jcs::IntegerBound::Exact)
+            .map_err(|_| VerdictResponseError::NotCanonical)?;
         if canonical != body {
             return Err(VerdictResponseError::NotCanonical);
         }

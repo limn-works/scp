@@ -452,8 +452,10 @@ fn encode(domain: &[u8], fields: &[CanonicalField<'_>], what: &str) -> Result<Ve
 /// RFC 8785 bytes of a JSON value after the I-JSON check; `what` names the
 /// value in the error.
 fn jcs(value: &impl Serialize, what: &str) -> Result<Vec<u8>, TrustError> {
-    crate::jcs::to_vec(value).map_err(|e| TrustError::CanonicalizationFailed {
-        reason: format!("{what}: {e}"),
+    crate::jcs::to_vec(value, crate::jcs::IntegerBound::Exact).map_err(|e| {
+        TrustError::CanonicalizationFailed {
+            reason: format!("{what}: {e}"),
+        }
     })
 }
 
@@ -951,7 +953,7 @@ fn check_suite_rules(test_cases: &[TestCase]) -> Result<u32, TrustError> {
             ))
         })?;
         for (field, value) in [("input", &case.input), ("expected", &expected)] {
-            crate::jcs::require_i_json(value)
+            crate::jcs::require_i_json(value, crate::jcs::IntegerBound::Exact)
                 .map_err(|v| invalid(format!("test case {:?} {field}: {v}", case.test_id)))?;
         }
     }
@@ -1589,7 +1591,10 @@ pub fn grade(
         let output = &output.output;
         let result = match expected {
             ExpectedOutput::ExactMatch { value } => {
-                match (crate::jcs::to_vec(output), crate::jcs::to_vec(value)) {
+                match (
+                    crate::jcs::to_vec(output, crate::jcs::IntegerBound::Exact),
+                    crate::jcs::to_vec(value, crate::jcs::IntegerBound::Exact),
+                ) {
                     (Ok(a), Ok(b)) if a == b => CaseResult::pass(),
                     _ => CaseResult::fail("mismatch"),
                 }
@@ -2229,7 +2234,7 @@ mod tests {
         let expected = ExpectedOutput::SchemaMatch {
             schema: json!({"type": "object", "required": ["name", "count"]}),
         };
-        let expected = crate::jcs::to_vec(&expected).unwrap();
+        let expected = crate::jcs::to_vec(&expected, crate::jcs::IntegerBound::Exact).unwrap();
         assert!(!r.windows(expected.len()).any(|w| w == expected));
     }
 

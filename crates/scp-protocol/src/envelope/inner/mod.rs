@@ -773,6 +773,30 @@ mod tests {
         assert_eq!(MessageType::try_from(0x08), Err(UnknownMessageType(0x08)));
     }
 
+    /// Each of the eight bytes decodes to its own type, written out as
+    /// literals, and that type writes the byte back; every other byte is
+    /// refused.
+    #[test]
+    fn message_type_decodes_all_eight_bytes() {
+        let table = [
+            (0x00, MessageType::Content),
+            (0x01, MessageType::Signaling),
+            (0x02, MessageType::KeyDistribution),
+            (0x03, MessageType::Recovery),
+            (0x04, MessageType::ConsistencyCheckpoint),
+            (0x05, MessageType::Heartbeat),
+            (0x06, MessageType::GovernanceProposal),
+            (0x07, MessageType::GovernanceVote),
+        ];
+        for (byte, message_type) in table {
+            assert_eq!(MessageType::try_from(byte), Ok(message_type), "{byte:#04x}");
+            assert_eq!(message_type.as_discriminator_byte(), byte);
+        }
+        for byte in 0x08..=u8::MAX {
+            assert_eq!(MessageType::try_from(byte), Err(UnknownMessageType(byte)));
+        }
+    }
+
     #[test]
     fn domain_separator_changes_canonical_hash() {
         let payload_hash: [u8; 32] = Sha256::digest(b"test").into();

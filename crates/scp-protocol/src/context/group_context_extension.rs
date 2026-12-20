@@ -398,7 +398,8 @@ impl ScpContextExtension {
     /// Returns [`ScpContextBindingError::SerializationFailed`] on canonical
     /// serialization failure.
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ScpContextBindingError> {
-        crate::jcs::to_vec(self).map_err(ScpContextBindingError::SerializationFailed)
+        crate::jcs::to_vec(self, crate::jcs::IntegerBound::Safe)
+            .map_err(ScpContextBindingError::SerializationFailed)
     }
 
     /// Deserializes an extension from canonical bytes produced by
@@ -586,7 +587,8 @@ impl ScpContextExtension {
 /// JCS canonicalization for cross-implementation determinism, then SHA-256 over
 /// the canonical bytes.
 fn jcs_sha256<T: Serialize>(value: &T) -> Result<[u8; 32], ScpContextBindingError> {
-    let bytes = crate::jcs::to_vec(value).map_err(ScpContextBindingError::SerializationFailed)?;
+    let bytes = crate::jcs::to_vec(value, crate::jcs::IntegerBound::Safe)
+        .map_err(ScpContextBindingError::SerializationFailed)?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     let digest = hasher.finalize();
@@ -788,7 +790,7 @@ mod tests {
         })
         .unwrap();
 
-        let bytes = crate::jcs::to_vec(&gov).unwrap();
+        let bytes = crate::jcs::to_vec(&gov, crate::jcs::IntegerBound::Safe).unwrap();
         let mut h = Sha256::new();
         h.update(&bytes);
         let mut expected = [0u8; 32];
@@ -812,7 +814,7 @@ mod tests {
         })
         .unwrap();
 
-        let bytes = crate::jcs::to_vec(&cap).unwrap();
+        let bytes = crate::jcs::to_vec(&cap, crate::jcs::IntegerBound::Safe).unwrap();
         let mut h = Sha256::new();
         h.update(&bytes);
         let mut expected = [0u8; 32];
@@ -970,7 +972,7 @@ mod tests {
         parents.sort_by(|a, b| a.context_id.cmp(&b.context_id));
         let configs: Vec<&ParentGovernanceConfig> =
             parents.iter().map(|p| &p.governance_config).collect();
-        let bytes = crate::jcs::to_vec(&configs).unwrap();
+        let bytes = crate::jcs::to_vec(&configs, crate::jcs::IntegerBound::Safe).unwrap();
         let mut h = Sha256::new();
         h.update(&bytes);
         let mut expected = [0u8; 32];
@@ -1305,7 +1307,7 @@ mod tests {
             .unwrap()
             .remove("creation_timestamp_secs")
             .expect("the fixture carries the field");
-        let bytes = crate::jcs::to_vec(&json).unwrap();
+        let bytes = crate::jcs::to_vec(&json, crate::jcs::IntegerBound::Safe).unwrap();
         let err = ScpContextExtension::from_canonical_bytes(&bytes).unwrap_err();
         assert!(
             matches!(&err, ScpContextBindingError::DeserializationFailed(reason)

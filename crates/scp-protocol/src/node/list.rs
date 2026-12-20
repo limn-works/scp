@@ -409,7 +409,7 @@ fn entry_from_wire(wire: WireEntry) -> Result<NodeListEntry, NodeListError> {
 /// [`NodeListError::Encode`] when serialization fails.
 pub fn entries_canonical_json(entries: &[NodeListEntry]) -> Result<Vec<u8>, NodeListError> {
     let wire: Vec<WireEntry> = entries.iter().map(wire_entry).collect();
-    crate::jcs::to_vec(&wire).map_err(|_| NodeListError::Encode)
+    crate::jcs::to_vec(&wire, crate::jcs::IntegerBound::Exact).map_err(|_| NodeListError::Encode)
 }
 
 impl NodeListRecord {
@@ -480,7 +480,8 @@ impl NodeListRecord {
             entries: self.entries.iter().map(wire_entry).collect(),
             signature: hex::encode(self.signature),
         };
-        let bytes = crate::jcs::to_vec(&wire).map_err(|_| NodeListError::Encode)?;
+        let bytes = crate::jcs::to_vec(&wire, crate::jcs::IntegerBound::Exact)
+            .map_err(|_| NodeListError::Encode)?;
         if bytes.len() > MAX_NODE_LIST_VALUE_LEN {
             return Err(NodeListError::TooLarge(bytes.len()));
         }
