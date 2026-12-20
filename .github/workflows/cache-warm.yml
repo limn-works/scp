@@ -622,6 +622,7 @@ jobs:
           cargo nextest run --no-run -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --lib
           cargo nextest run --no-run -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --lib
           cargo nextest run --no-run -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing
+          cargo nextest run --no-run -p scp-sqlite-pools
 
   apple-uniffi-ci-bridge:
     name: Warm apple-uniffi-ci-bridge
@@ -669,3 +670,30 @@ jobs:
           pip install --require-hashes -r .github/requirements/maturin.txt
           cd bindings/python
           maturin develop --profile ci-bridge --features testing
+
+  sqlite-exit-windows:
+    name: Warm sqlite-exit-windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    # ci.yml's sqlite-exit-windows sets this at its job level; rust-cache hashes it into
+    # the key, so the writer sets the same value.
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: nasm
+      - uses: ./.github/actions/rust-toolchain
+      - id: cache
+        uses: ./.github/actions/rust-cache
+        with:
+          shared-key: sqlite-exit-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/cargo-fetch
+      # sqlite-exit-windows, in pwsh for the openssl-src reason that job states.
+      - name: Compile the Windows exit-fence test
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: cargo test -p scp-sqlite-pools --profile ci-bridge --features rusqlite/bundled-sqlcipher-vendored-openssl --test exit_windows --no-run

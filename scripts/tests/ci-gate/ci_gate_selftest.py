@@ -840,6 +840,7 @@ RUST_ONLY = {
     "code": "true",
     "rust-prose": "false",
     "native-c": "false",
+    "sqlite-exit": "false",
 }
 DOCS_ONLY = dict.fromkeys(RUST_ONLY, "false")
 
@@ -883,14 +884,11 @@ PULL_REQUEST_ONLY_FILTER_JOBS = ("fix-round-check-selftest",)
 NATIVE_C_JOBS = ("native-c-manylinux-aarch64", "native-c-universal2", "native-c-windows")
 PULL_REQUEST_ONLY_FILTER_JOBS += NATIVE_C_JOBS
 
-# Jobs the `rust` and `python` outputs select whose `if:` also reads
-# `github.event_name == 'merge_group' && …`. sqlite-exit-windows runs the Windows
-# exit-fence test and records how `python.exe` children end. It compiles OpenSSL
-# and SQLCipher from source on a Windows runner with no cargo cache, past a pull
-# request's wall-time bound, so the merge queue runs it before every merge and a
-# pull_request or push run skips it.
+# The job the `sqlite-exit` output selects, with `if: github.event_name != 'push' &&
+# needs.changes.outputs.sqlite-exit == 'true'`: it runs the Windows exit-fence test,
+# which builds scp-sqlite-pools alone, so only a change to what that build reads
+# selects it.
 SQLITE_EXIT_JOBS = ("sqlite-exit-windows",)
-MERGE_GROUP_ONLY_FILTER_JOBS = SQLITE_EXIT_JOBS
 
 # Jobs a `changes` filter output selects whose `if:` also reads
 # `github.event_name == 'push' && …`.
@@ -964,6 +962,7 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "rust-test-prose",
     "scaffold-typescript-web-check",
     "shipped-feature-graph",
+    "sqlite-exit-windows",
     "standalone-crates",
     "swift-build-test",
     "swift-lint",
@@ -984,8 +983,6 @@ def on_event(filter_runs: dict[str, bool], event: str) -> dict[str, bool]:
     runs |= dict.fromkeys(NOT_ON_PUSH_FILTER_JOBS if push else PUSH_ONLY_FILTER_JOBS, False)
     if event != "pull_request":
         runs |= dict.fromkeys(PULL_REQUEST_ONLY_FILTER_JOBS, False)
-    if event != "merge_group":
-        runs |= dict.fromkeys(MERGE_GROUP_ONLY_FILTER_JOBS, False)
     return (
         runs
         | dict.fromkeys(EVENT_ONLY_JOBS, event == "pull_request")
@@ -1034,7 +1031,7 @@ RUST_ONLY_RUNS = {
     "uniffi-cdylib-linux": True,
     "xcframework": True,
 } | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(NATIVE_C_JOBS, False) | dict.fromkeys(
-    SQLITE_EXIT_JOBS, True
+    SQLITE_EXIT_JOBS, False
 )
 DOCS_ONLY_RUNS = dict.fromkeys(RUST_ONLY_RUNS, False)
 # A Rust-only pull request skips the four macOS bridge jobs, while a Rust-only
@@ -1064,7 +1061,6 @@ PYTHON_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromke
         "python-test",
         "python-wheel-build",
         "rust-build-pyo3-production",
-        "sqlite-exit-windows",
         # Producer of the UniFFI cdylib and Kotlin bindings kotlin-test and
         # bridge-parity-kotlin download.
         "uniffi-cdylib-linux",
@@ -1121,6 +1117,11 @@ NATIVE_C_ONLY = DOCS_ONLY | {"native-c": "true", "code": "true"}
 NATIVE_C_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(
     NATIVE_C_JOBS, True
 )
+# A change to scp-sqlite-pools: `crates/**` sets `rust` as well, so every Rust job runs,
+# and `sqlite-exit` adds the Windows exit-fence job. RUST_ONLY leaves `sqlite-exit`
+# false, so dropping that clause from the job's `if:` changes one of the two answers.
+SQLITE_EXIT_ONLY = RUST_ONLY | {"sqlite-exit": "true"}
+SQLITE_EXIT_JOB_RUNS = dict.fromkeys(SQLITE_EXIT_JOBS, True)
 
 SCENARIOS = {
     "rust-only, pull_request": Scenario(
@@ -1191,6 +1192,18 @@ SCENARIOS = {
         filters=RUST_PROSE_ONLY,
         event=event,
         runs=on_event(RUST_PROSE_ONLY_RUNS, event),
+    )
+    for event in ("pull_request", "merge_group", "push")
+} | {
+    f"sqlite-exit, {event}": Scenario(
+        name=f"sqlite-exit, {event}",
+        filters=SQLITE_EXIT_ONLY,
+        event=event,
+        runs=on_event(
+            (RUST_ONLY_PR_RUNS if event == "pull_request" else RUST_ONLY_RUNS)
+            | SQLITE_EXIT_JOB_RUNS,
+            event,
+        ),
     )
     for event in ("pull_request", "merge_group", "push")
 } | {
@@ -9119,6 +9132,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
                 f"{NEXTEST} -p scp-platform --features {APPLE_FEATURES} "
                 "-E 'not (test(/^apple::/) | test(/^syncable::tests::/))'"
             ),
+            f"{NEXTEST} -p scp-sqlite-pools",
         ),
     ),
     (
