@@ -345,14 +345,16 @@ pub(crate) mod tests {
     }
 
     /// The operator's chain later drops the signing `#active` key
-    /// `Compromised`: a binding verifier holds no first-seen record, so the
+    /// `Compromised`, and rotates again after that: a binding verifier holds no first-seen record, so the
     /// binding is refused (§9.7.1); a key dropped `Superseded` still
     /// verifies, as `the_operator_key_is_the_one_at_key_state_head` shows.
     #[test]
     fn a_later_compromised_operator_key_is_refused() -> TestResult {
         let op = operator()?;
         let binding = signed_binding(&op, &key(1), &key(2), &url()?)?;
-        let compromised = op.rotate_dropping(4, scp_did::KeyCondition::Compromised)?;
+        let compromised = op
+            .rotate_dropping(4, scp_did::KeyCondition::Compromised)?
+            .rotate(5)?;
         assert_eq!(
             check(&binding, &compromised.resolved()?),
             Err(NodeBindingError::OperatorKeyCompromised { from: 1 })

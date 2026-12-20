@@ -109,6 +109,50 @@ fn spec_25_chains_are_valid() -> TestResult {
     Ok(())
 }
 
+/// `09-security-model.md` §9.7.1, "The class reads that entry wherever on
+/// the chain it sits": the chain records Vector 69's `Compromised{from: 1}`
+/// entry for Vector 41's `#active` and answers it with a `KeyState`
+/// standing above Vector 69, where the head snapshot no longer names that
+/// key; a prefix before Vector 69 records none, and no other key reads as
+/// compromised.
+#[test]
+fn a_compromised_entry_is_found_below_the_head() -> TestResult {
+    let ring = Ring::new()?;
+    let base = v41_v69()?;
+    let v41_active: [u8; 33] = array(V41_ACTIVE)?;
+    let v69_active: [u8; 33] = array(V69_ACTIVE)?;
+    let mut above = super::chain_support::snapshot(
+        vec![
+            current(array(V41_ROOT)?, EntryRole::RootMember),
+            current(v69_active, EntryRole::Active),
+        ],
+        1,
+    )?;
+    above.witnessing_interval = 7200;
+    let next = sign_on(&ring, &base, &key_state_on(&base, above))?;
+    let (chain, discarded) = valid(&base.identifier, &base.with(&next))?;
+    assert!(discarded.is_empty(), "{discarded:?}");
+    assert_eq!(chain.head_sequence(), 2);
+    assert_eq!(chain.compromised_from(&v41_active), Some(1));
+    assert_eq!(chain.compromised_from(&v69_active), None);
+    assert_eq!(
+        chain
+            .prefix(1)
+            .ok_or("no prefix")?
+            .compromised_from(&v41_active),
+        Some(1)
+    );
+    assert_eq!(
+        chain
+            .prefix(0)
+            .ok_or("no prefix")?
+            .compromised_from(&v41_active),
+        None
+    );
+    assert_eq!(chain_of(&v41()?)?.compromised_from(&v41_active), None);
+    Ok(())
+}
+
 /// The root a `RootRecovery` installs anchors the next event: K′ signs a
 /// key state after Vector 54, and Vector 41's root signs nothing there.
 #[test]

@@ -110,6 +110,15 @@ impl RetainedChain {
         self.chain.event_digests()
     }
 
+    /// The `from` of the `Compromised` entry an event of the retained chain
+    /// lists for `key`, read as
+    /// [`ResolvedState::compromised_from`](crate::ResolvedState::compromised_from)
+    /// reads it.
+    #[must_use]
+    pub fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
+        self.chain.compromised_from(key)
+    }
+
     /// Whether the retained chain's event at `sequence` has the preimage
     /// digest `digest`.
     #[must_use]

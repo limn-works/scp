@@ -104,15 +104,33 @@ fn sign(
 }
 
 fn signed(side: &[u8]) -> TestResult<Signed> {
-    signed_dropping(side, KeyCondition::Superseded)
-}
-
-/// [`signed`] with the signing key dropped in `condition` by the rotation.
-fn signed_dropping(side: &[u8], condition: KeyCondition) -> TestResult<Signed> {
     let identity = incept(0x01, 0x02, 0x03)?;
     let sender = identity.identifier;
     let envelope = sign(side, &GENESIS, &sender, identity.head)?;
-    let identity = identity.rotate_dropping(0x04, condition)?;
+    signed_by(side, sender, envelope, &identity.rotate(0x04)?)
+}
+
+/// [`signed`] with the signing key dropped `Compromised` by the rotation,
+/// and one more rotation after it, so the dropping event sits below the
+/// head.
+fn signed_compromised(side: &[u8]) -> TestResult<Signed> {
+    let identity = incept(0x01, 0x02, 0x03)?;
+    let sender = identity.identifier;
+    let envelope = sign(side, &GENESIS, &sender, identity.head)?;
+    let identity = identity
+        .rotate_dropping(0x04, KeyCondition::Compromised)?
+        .rotate(0x05)?;
+    signed_by(side, sender, envelope, &identity)
+}
+
+/// The [`Signed`] of `envelope` over `side` from `sender`, whose log is
+/// now `identity`'s.
+fn signed_by(
+    side: &[u8],
+    sender: Identifier,
+    envelope: SubscriberEnvelope,
+    identity: &crate::test_kel::Identity,
+) -> TestResult<Signed> {
     Ok(Signed {
         submission: Submission {
             sender,
@@ -400,7 +418,7 @@ fn subscriber_signature_is_log_anchored() -> TestResult {
 /// only for a caller that recorded first-seen for the item.
 #[test]
 fn later_compromised_key_needs_a_first_seen_record() -> TestResult {
-    let signed = signed_dropping(b"side", KeyCondition::Compromised)?;
+    let signed = signed_compromised(b"side")?;
     let checked = subscriber_seen(
         signed.submission.clone(),
         &signed.key_state,
@@ -425,7 +443,7 @@ fn later_compromised_key_needs_a_first_seen_record() -> TestResult {
 /// compromised key: the signature is still verified.
 #[test]
 fn first_seen_record_does_not_skip_the_signature() -> TestResult {
-    let signed = signed_dropping(b"side", KeyCondition::Compromised)?;
+    let signed = signed_compromised(b"side")?;
     let mut changed = signed.envelope;
     changed.payload.push(0);
     let mut submission = signed.submission;
