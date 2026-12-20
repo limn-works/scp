@@ -1935,7 +1935,24 @@ packages_built_by_shipping_lines() {
 # ---------------------------------------------------------------------------
 # THE CLOSED CARGO-LINE GRAMMAR. Half 2 of assert_shipping_invocations_are_gated
 # holds every undeclared cargo line of a shipping file to it, whether or not the
-# line selects a feature.
+# line selects a feature. A cargo line is one of three kinds of line
+# (lines_judged_by_grammar):
+#
+#   judged   := cargo-word-line | expanded-command-line | package-line
+#     cargo-word-line        a token names `cargo` (is_cargo_line)
+#     expanded-command-line  a word naming a subcommand this grammar knows
+#                            (CARGO_GRAMMAR_SUBCOMMANDS) stands right after a
+#                            word holding a shell expansion (`$X`, `"$X"`,
+#                            `${…}`, `$(…)`, a backtick), so the expansion stands
+#                            in cargo's command position
+#     package-line           half 1 reads an SCP package value from it
+#                            (packages_built_by_shipping_lines)
+#
+# Comment lines are none of the three. An expanded-command line never reaches
+# the `"cargo"` token of `line` below, so it always fails; a package line that is
+# not a whole cargo line, such as a `-p scp-x` that YAML folds onto the line
+# above it, fails the same way, so every continuation form YAML admits fails
+# without a reader for each.
 #
 # CRITERION: a line passes only when every one of its tokens (split on
 # whitespace, after join_continued_lines) belongs to one production below, in
@@ -2009,6 +2026,7 @@ packages_built_by_shipping_lines() {
 # preflight job runs and no feature option.
 # ---------------------------------------------------------------------------
 CARGO_GRAMMAR_BUILD_FLAGS="--release --offline --locked --frozen --no-default-features --all-features"
+CARGO_GRAMMAR_SUBCOMMANDS="build run publish chef clippy fmt"
 CARGO_GRAMMAR_PKG='^scp-[a-z0-9-]+$'
 CARGO_GRAMMAR_TRIPLE='^[a-z0-9_]+(-[a-z0-9_.]+)+$'
 CARGO_GRAMMAR_PATH='^[A-Za-z0-9_][A-Za-z0-9_./-]*$'
@@ -2131,9 +2149,9 @@ cargo_line_artifact_entry() {
 #   with any leading `(`, `{`, quote, backtick or `$(` and any leading directory
 #   path removed, is `cargo` or starts with `cargo+`, compared case-insensitively
 #   because a case-insensitive file system runs `Cargo` as cargo. This is the
-#   set of lines half 2 holds to the grammar whether or not they select a
+#   first kind of line half 2 holds to the grammar whether or not it selects a
 #   feature. A line that runs cargo through an expansion (`"$CARGO" build`) is not
-#   one; half 2 still reads its feature-selection flags, as main's gate does.
+#   one; has_expanded_command_word admits it as the second kind.
 is_cargo_line() {
   local tok
   local -a toks
@@ -2144,6 +2162,42 @@ is_cargo_line() {
     [[ "$tok" == cargo || "$tok" == cargo+* ]] && return 0
   done
   return 1
+}
+
+# has_expanded_command_word <line>
+#   Pure. Succeed when <line> is not a comment and a word in it naming a
+#   subcommand of CARGO_GRAMMAR_SUBCOMMANDS follows a word that holds `$` or a
+#   backtick, or ends in `)`, `}` or `"`: the end of a shell expansion such as
+#   `$CARGO`, `"$CARGO"`, `${CARGO:-cargo}` or `$(which cargo)`. That reads
+#   more lines than the shell runs cargo on, and each extra line fails closed.
+has_expanded_command_word() {
+  local i prev
+  local -a toks
+  [[ "$1" =~ ^[[:space:]]*# ]] && return 1
+  read -r -a toks <<<"$1"
+  for ((i = 1; i < ${#toks[@]}; i++)); do
+    [[ " $CARGO_GRAMMAR_SUBCOMMANDS " == *" ${toks[i]} "* ]] || continue
+    prev="${toks[i - 1]}"
+    [[ "$prev" == *'$'* || "$prev" == *'`'* || "$prev" == *')' || "$prev" == *'}' || "$prev" == *'"' ]] && return 0
+  done
+  return 1
+}
+
+# lines_judged_by_grammar <lines>
+#   Pure. Emit each line of <lines> that the grammar comment above calls a
+#   judged line: is_cargo_line admits it, has_expanded_command_word admits it,
+#   or it is not a comment and packages_built_by_shipping_lines reads an SCP
+#   package from it.
+lines_judged_by_grammar() {
+  local line
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    if is_cargo_line "$line" || has_expanded_command_word "$line"; then
+      printf '%s\n' "$line"
+    elif [[ ! "$line" =~ ^[[:space:]]*# && -n "$(packages_built_by_shipping_lines "$line" "")" ]]; then
+      printf '%s\n' "$line"
+    fi
+  done <<<"$(printf '%s\n' "$1" | grep -i -E "cargo|scp-|[[:space:]]($(tr ' ' '|' <<<"$CARGO_GRAMMAR_SUBCOMMANDS"))([[:space:]]|\$)" || true)"
 }
 
 # cargo_matrix_target_lines_outside_grammar <lines>
@@ -2164,23 +2218,21 @@ cargo_matrix_target_lines_outside_grammar() {
 #   Pure. Emit, normalized, each line half 2 rejects:
 #     - every line carrying a feature-selection flag
 #       (lines_carrying_cargo_feature_selection, main's reader) that
-#       <declared-flag-lines> does not carry, and every cargo line (is_cargo_line)
-#       that neither declaration list carries, when cargo_line_artifact_entry
+#       <declared-flag-lines> does not carry, and every line
+#       lines_judged_by_grammar emits that neither declaration list carries, when cargo_line_artifact_entry
 #       derives no string for it, or derives a feature-selecting string that
 #       <artifact-specs> (one `crate|args` per line, as ARTIFACTS holds them)
 #       does not carry exactly;
 #     - every `target:` line cargo_matrix_target_lines_outside_grammar emits.
 #   A line both declaration lists omit and the flag reader reads is judged even
-#   when is_cargo_line does not see it, so this set contains every line main's
+#   when lines_judged_by_grammar does not emit it, so this set contains every line main's
 #   half 2 reports apart from a grammar line building an ARTIFACTS entry.
 shipping_lines_outside_grammar() {
   local judged line entry
   judged="$(
     comm -23 <(normalize_shipping_lines "$(lines_carrying_cargo_feature_selection "$1")") \
              <(normalize_shipping_lines "$3")
-    while IFS= read -r line; do
-      is_cargo_line "$line" && printf '%s\n' "$line"
-    done <<<"$(printf '%s\n' "$1" | grep -i cargo || true)" | normalize_shipping_lines "$(cat)" \
+    lines_judged_by_grammar "$1" | normalize_shipping_lines "$(cat)" \
       | comm -23 - <(normalize_shipping_lines "$3") \
       | comm -23 - <(normalize_shipping_lines "$4")
   )"
@@ -3201,6 +3253,10 @@ two packages whose entries both exist (F3)	run: cargo build --release -p scp-ffi
 a feature selection naming no package	run: cargo build --release --features scp-ffi-uniffi/vendored-openssl
 a default-members build	run: cargo build --release --target ${{ matrix.target }}
 a Dockerfile build naming no package	RUN cargo build --release --offline
+cargo through a bare variable	RUN $CARGO build --release --offline
+cargo through a quoted variable, two packages	run: "$CARGO" build --release -p scp-relay -p scp-node
+cargo through a defaulted variable	run: ${CARGO:-cargo} build --release
+cargo through a command substitution	run: $(command -v cargo) build --release -p scp-relay
 a package outside the package form	run: cargo build --release -p "$pkg" --features vendored-openssl
 a featureless line whose package is a variable	run: cargo build --release -p $PKG
 a quoted package	run: cargo build --release -p "scp-ffi-uniffi" --features vendored-openssl
@@ -3297,6 +3353,19 @@ ROWS
   g_out="$(shipping_lines_outside_grammar "$g_row" "$g_specs" "" "$g_row")"
   same_string "$g_out" "$g_row"; rc=$?
   expect "(shipping-drift, grammar) REJECT a feature-selection line that only the package declaration names" "PASS" "$rc"
+
+  # A package value that YAML folds onto the line after its cargo command is a
+  # line half 1 reads a package from; the grammar judges it on its own and
+  # rejects it, whichever YAML form folds it. The one-line build beside it is
+  # the ACCEPT row "a featureless one-package build" above.
+  g_probe="$(printf '%s\n' 'run: cargo build --release -p scp-ffi-napi --features vendored-openssl' '  -p scp-ffi-uniffi')"
+  g_out="$(shipping_lines_outside_grammar "$g_probe" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+  same_string "$g_out" '-p scp-ffi-uniffi'; rc=$?
+  expect "(shipping-drift, grammar) REJECT a -p value a YAML plain scalar continues onto the next line, and only that line" "PASS" "$rc"
+  g_probe="$(printf '%s\n' '        run: >' '          cargo build --release -p scp-relay' '          -p scp-node')"
+  g_out="$(shipping_lines_outside_grammar "$g_probe" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+  same_string "$g_out" '-p scp-node'; rc=$?
+  expect "(shipping-drift, grammar) REJECT a -p value on the second line of a run: > folded block, and only that line" "PASS" "$rc"
 
   # A compiling line that names no package passes only by its declaration in
   # DECLARED_NON_SHIPPING_PACKAGE_LINES, and that declaration fails once no
