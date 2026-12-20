@@ -43,12 +43,7 @@ fn envelope_wire(envelope: &SubscriberEnvelope) -> Vec<u8> {
     let mut out = envelope.ad.encode().to_vec();
     out.extend_from_slice(&envelope.key_state_head);
     out.extend_from_slice(&envelope.signature);
-    out.extend_from_slice(
-        &u32::try_from(envelope.payload.len())
-            .unwrap_or(u32::MAX)
-            .to_be_bytes(),
-    );
-    out.extend_from_slice(&envelope.payload);
+    out.extend(super::tests::prefixed(&envelope.payload));
     out
 }
 

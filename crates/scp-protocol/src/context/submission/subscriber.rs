@@ -91,13 +91,7 @@ impl SubscriberEnvelope {
         let ad = SubmitAd::decode(&reader.array().ok_or(Cut(F::Ad))?)?;
         let key_state_head = reader.array().ok_or(Cut(F::KeyStateHead))?;
         let signature = reader.array().ok_or(Cut(F::Signature))?;
-        let payload = reader.prefixed().map_err(|in_prefix| {
-            Cut(if in_prefix {
-                F::PayloadLength
-            } else {
-                F::Payload
-            })
-        })?;
+        let payload = reader.prefixed(Cut(F::PayloadLength), Cut(F::Payload))?;
         if reader.remaining() != 0 {
             return Err(SubmissionError::TrailingBytes(reader.remaining()));
         }
