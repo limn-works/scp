@@ -42,14 +42,14 @@ See `.docs/scaffold/shared.md` for the full cross-language casing table. Summary
 
 **Each row below states the criterion in full — the spec's spelling, verbatim, which is PascalCase — rather than the spelling clause alone**, because a row reading "the spec's spelling, verbatim" beside a spec sentence asserting PascalCase left a binding author two instructions and no test for which governs.
 
-| Language | Enum variant spelling | Example, from the spec's `WitnessRead` |
+| Language | Enum variant spelling | Example, from the spec's `FloorRead` |
 |---|---|---|
-| Rust | the spec's spelling, verbatim: PascalCase | `HeadProvenance::WitnessRead` |
-| Python | the spec's spelling, verbatim: PascalCase, not `SCREAMING_SNAKE_CASE` | `HeadProvenance.WitnessRead` |
-| TypeScript | the spec's spelling, verbatim: PascalCase | `HeadProvenance.WitnessRead` |
-| Swift | the spec's spelling, verbatim: PascalCase, not `lowerCamelCase` | `HeadProvenance.WitnessRead` |
-| Kotlin | the spec's spelling, verbatim: PascalCase | `HeadProvenance.WitnessRead` |
-| Every other language | the spec's spelling, verbatim: PascalCase | `HeadProvenance.WitnessRead` |
+| Rust | the spec's spelling, verbatim: PascalCase | `HeadProvenance::FloorRead` |
+| Python | the spec's spelling, verbatim: PascalCase, not `SCREAMING_SNAKE_CASE` | `HeadProvenance.FloorRead` |
+| TypeScript | the spec's spelling, verbatim: PascalCase | `HeadProvenance.FloorRead` |
+| Swift | the spec's spelling, verbatim: PascalCase, not `lowerCamelCase` | `HeadProvenance.FloorRead` |
+| Kotlin | the spec's spelling, verbatim: PascalCase | `HeadProvenance.FloorRead` |
+| Every other language | the spec's spelling, verbatim: PascalCase | `HeadProvenance.FloorRead` |
 
 **No binding recases a variant, and no rule splits one on word boundaries**, so a fixture comparing a variant across languages compares one string. The rule overrides a language's own enum convention wherever the two differ, Python's `SCREAMING_SNAKE_CASE` and Swift's `lowerCamelCase` included: a split-and-recase rule spells `Fido2Token`, `EcdsaP256Sha256`, `Rank1Terminal`, `Rank2Terminal` and `Rank3Pending` two or three defensible ways each, which is the choice a binding author must not be left to make. The rule reaches every language, so a language this table does not name needs no row of its own
 

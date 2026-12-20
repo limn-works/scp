@@ -28,7 +28,7 @@ The **service record** (`03-identity.md` §3.10.13) carries the entries that dec
 
 ### 18.2.1 SCPNode
 
-An `SCPNode` entry names, by URL, one node that holds the identity's public records: its key-event log, its service record, its witness heads where it is a witness, and its KeyPackages (`09-security-model.md` §9.7.4). The entry carries the URL and nothing else.
+An `SCPNode` entry names, by URL, one node that holds the identity's public records: its key-event log, its service record and its KeyPackages (`09-security-model.md` §9.7.4). The entry carries the URL and nothing else.
 
 ```json
 {
@@ -40,7 +40,7 @@ An `SCPNode` entry names, by URL, one node that holds the identity's public reco
 
 - **URL format:** `wss://<host>/scp/v1`, the canonical SCP WebSocket endpoint (ADR-004), over TLS 1.3 (§9.13). A self-hosted node with no domain MAY use `ws://` with an address literal where the URL came from a verified service record (§10.12.7); the SDK MUST reject a `ws://` URL from `.well-known/scp` or any other source.
 - **`serviceEndpoint` has a canonical form.** `serviceEndpoint` has a canonical form under the canonical URL rule of `09-security-model.md` §9.18.2, and that canonical form's path ends in `/scp/v1`. A reader rejects an entry whose URL has no canonical form (a query, a fragment, or user information among the causes) or whose canonical path does not end in `/scp/v1`, routes to no such entry, and keeps the record's other entries in their order. The rejection reaches the entry and not the record.
-- **No key rides in the entry.** An `SCPNode` entry binds no node key. A node proves its key through the node proof it returns to a QUERY carrying a `proof_nonce`, and only a `NodeBinding` an accepted node list carries gives that key standing (`09-security-model.md` §9.6.3). An identity's own node therefore counts toward no first-contact floor unless the list carries it (`03-identity.md` §3.10.8).
+- **No key rides in the entry.** No key rides in an `SCPNode` entry, because a node holds no key; the service record's signature under the designated key authenticates the URL (`09-security-model.md` §9.6.3). An identity's own node counts toward no first-contact floor unless the node list carries it (`03-identity.md` §3.10.8).
 - **Signed by the designated operational key.** Node URLs ride in the service record, which the operational key the identity's key state designates for that role signs (`03-identity.md` §3.10.13, `09-security-model.md` §9.6.3). Substituting a node URL therefore takes that key, and substituting the designation takes a threshold of the identity's standing root.
 
 When a peer resolves an identity, the `SCPNode` entries and the fallback set together form the identity's publication set (`03-identity.md` §3.10.5), which the peer queries for the identity's public records. An out-of-band identifier exchange leads to a key-event log replay, which yields the designated key, which authenticates the record and its node URLs.
@@ -51,7 +51,7 @@ When a peer resolves an identity, the `SCPNode` entries and the fallback set tog
 |------|---------|----------|-----------|
 | `SCPNode` | URL of one node that holds the identity's public records | `NodeNetwork` (`03-identity.md` §3.10.10) | §18.2.1 |
 | `SCPCapabilities` | The identity's self-asserted capability URIs | Discovery Engine (§6.2.2) | ADR-020 |
-| `IdentityPrivateState` | Node URL and derivation id of one node storing identity private-state blobs; the JSON form carries the derivation id as `derivationId`, 64 lowercase hex digits | Identity actor | §3.7 |
+| `IdentityPrivateState` | URL of one node storing identity private-state blobs; every device derives that node's identifier from the URL, so the entry carries no other field (`03-identity.md` §3.7, "Derivation id") | Identity actor | §3.7 |
 | `SCPBroadcastContext` | Broadcast context identifier and relay URLs for author discovery | Discovery Engine | §5.14.11 |
 | `ParticipationStatements` | Where a verifier fetches the identity's participation statements | Participation Admission | §7.3.2.1 |
 | `AttestationRevocations` | Where a verifier checks attestation revocation status | Attestation Verification | §7.4.4 |
@@ -65,13 +65,13 @@ When a peer resolves an identity, the `SCPNode` entries and the fallback set tog
 
 ### 18.2.2A The identity publishes no W3C DID Core document
 
-**An identity publishes no W3C DID Core document.** The identifier is the inception event's digest and encodes no key (`09-security-model.md` §9.7.4.2 R13); key material, each key's condition, the witness set and its interval, the delegator, and the service-key designation are fields of the key-event log a resolver replays (`09-security-model.md` §9.7.4.2 R2, R3 and R8); every transport and service field is an entry of the service record (`03-identity.md` §3.10.13); and every attestation the document once carried is its own signed object (`27-attestations.md` §27.1.3). KERI publishes no such document for an autonomic identifier either.
+**An identity publishes no W3C DID Core document.** The identifier is the inception event's digest and encodes no key (`09-security-model.md` §9.7.4.2 R13); key material, each key's condition, the delegator, and the service-key designation are fields of the key-event log a resolver replays (`09-security-model.md` §9.7.4.2 R2, R3 and R8); every transport and service field is an entry of the service record (`03-identity.md` §3.10.13); and every attestation the document once carried is its own signed object (`27-attestations.md` §27.1.3). KERI publishes no such document for an autonomic identifier either.
 
 **Two fields of the retired document are dropped rather than re-homed.** `@context` was W3C framing, relevant only inside the deferred `did:scp` facade that ADR-063, the inception-derived key-event-log identity substrate, records. The `devices` roster was non-authoritative, because MLS group state is the device list a verifier can check.
 
 ### 18.2.3 Multiple Node Entries
 
-An identity names the nodes that hold its public records; the fallback set guarantees first contact without them (`03-identity.md` §3.10.5, `09-security-model.md` §9.7.4.2 definitions). An identity MAY therefore name no `SCPNode` entry, and a phone-only identity names none: every publish cycle still reaches every fallback-set entry, and a resolver still finds the identity's records there. Each `SCPNode` entry adds one node to the publication set, and two entries whose nodes one operator runs add one operator, not two (`09-security-model.md` §9.7.4.2 R11). Adding or removing an entry is a fresh service record under the designated key at an incremented sequence (`03-identity.md` §3.10.13): no key event is appended and no root key is warmed.
+An identity names the nodes that hold its public records; the fallback set guarantees first contact without them (`03-identity.md` §3.10.5, `09-security-model.md` §9.7.4.2 definitions). An identity MAY therefore name no `SCPNode` entry, and a phone-only identity names none: every publish cycle still reaches every fallback-set entry, and a resolver still finds the identity's records there. Each `SCPNode` entry adds one node to the publication set, and counts toward no first-contact floor unless the node list carries its URL (`09-security-model.md` §9.7.4.2 R11). Adding or removing an entry is a fresh service record under the designated key at an incremented sequence (`03-identity.md` §3.10.13): no key event is appended and no root key is warmed.
 
 ## 18.3 .well-known/scp
 
@@ -251,33 +251,23 @@ How a new identity learns its first nodes, and how a reader reaches an identity 
 
 ### 18.5.1 The Node List and the Bootstrap Pointer
 
-**The SDK ships no node list. It ships one pointer, the release constant `NODE_LIST_POINTER`** (`09-security-model.md` §9.6.4): the node-list context's governor, that context's identifier, the canonical URLs of the bootstrap nodes, and `min_list_sequence`, the lowest list sequence a party accepts. The constant is identical in every language binding of one release. Limn governs the node-list context, so the governor identifier the SDK pins is Limn's. Every rule that reads the node list reads the `NodeListRecord` the reading party last accepted under `09-security-model.md` §9.6.3.
+**The SDK ships no node list. It ships one pointer, the release constant `NODE_LIST_POINTER`** (`09-security-model.md` §9.6.4), which names the node-list context's genesis hash, the bootstrap nodes and a minimum list sequence; the node-list record carries the context's operator set, which the reader checks against that genesis hash. The constant is identical in every language binding of one release. Every rule that reads the node list reads the `NodeListRecord` the reading party last accepted under `09-security-model.md` §9.6.3.
 
-**The fetch.** The governor publishes each record as a retained public record at the routing id `SHA-256("scp:nls:" ‖ context_id)` on every bootstrap node and every listed node. A party fetches it with a QUERY at that routing id on every launch, and at least once per `DEFAULT_WITNESSING_INTERVAL` (`09-security-model.md` §9.18.17) after that, from every bootstrap node and every node of its held list (`09-security-model.md` §9.6.3). No outlet serves the list and no party reads it through the node-list context, because a party at first launch has joined no context and holds no key-event log a context could resolve.
+**The fetch.** The node-list context's running context publishes each record as a retained public record at the routing id `SHA-256("scp:nls:" ‖ genesis_hash)` on every bootstrap node and every listed node. A party fetches it with a QUERY at that routing id on every launch, and at least once per `SELF_OBSERVATION_INTERVAL` (`09-security-model.md` §9.18.17) after that, from every bootstrap node and every node of its held list (`09-security-model.md` §9.6.3). No outlet serves the list and no party reads it through the node-list context, because a party at first launch has joined no context and holds no key-event log a context could resolve.
 
-**The first-launch limit.** A party that reaches no bootstrap node cannot fetch the list. A party holding no accepted record has no fallback set and no default recognized set, so it reaches no first contact, because R11's floor takes two listed entries of distinct operators (`09-security-model.md` §9.7.4.2 R11), and it keeps resolving every identity whose baseline it already holds. It also creates no identity: `create` refuses with `SCP-IDENT-1102` before it generates any key (`03-identity.md` §3.10.10).
+**The first-launch limit.** A party that reaches no bootstrap node cannot fetch the list. A party holding no accepted record has no fallback set, so it reaches no first contact, because R11's floor takes `FIRST_CONTACT_FLOOR` listed URLs read to exhaustion (`09-security-model.md` §9.7.4.2 R11), and it keeps resolving every identity whose baseline it already holds. It also creates no identity: `create` refuses with `SCP-IDENT-1102` before it generates any key (`03-identity.md` §3.10.10).
 
-**The entries.** Each `NodeListEntry` carries a `NodeBinding`, the node's canonical URL and the `free` flag, and the entry's name is the `NodeId` of its binding's node key (`09-security-model.md` §9.6.3). The binding binds one node key to one operator identity under two signatures, the operator's `#active` and the node key's own, so no operator lists a node key whose private half it does not hold. The record names `signing_key_state_head`, the governor's position whose `#active` signed it, so a party finds the signing key without trying every key the governor held.
+Each entry of the record is a canonical node URL and nothing else. A party accepts a record under `09-security-model.md` §9.6.3's three steps. The floor counts URLs, so one party running three listed URLs meets it alone, and the node-list context's curation is the control on that residual.
 
-**Key uniqueness.** A node key carried by two entries of one record voids both entries. The governor refuses to list a node key that any list record has ever carried, with one exception: after an operator's `#active` is marked `Compromised`, the operator re-signs each of its bindings under its new `#active` with the same node key, and the governor lists that re-signed binding, which attributes the key to the same operator (`09-security-model.md` §9.6.3). A node key therefore names one operator for as long as any record carrying it exists.
+**A listed node validates the public records it stores**, which makes it a validating node under `09-security-model.md` §9.10.12.
 
-**Acceptance.** A party accepts a record under the four steps of `09-security-model.md` §9.6.3: it resolves the governor from every bootstrap and listed source and takes the highest settlement; it verifies the record under the governor's current `#active` and refuses a record whose `context_id` or `governor` differs from the pointer's, or whose sequence is below its persisted floor or below `min_list_sequence`; it verifies each entry's binding and treats an entry whose binding fails as void, while the record stays accepted; and it adopts the highest-sequence survivor and persists it and each operator's adopted head as floors. An adopted record replaces the party's whole list.
+**Limn curates the list, outside the protocol, and nothing in the protocol detects a curation breach.** Curation is the only control on the single-party floor residual of `09-security-model.md` §9.7.4.2 R11.
 
-**Compromise, per signing key.** A party takes standing only from a record that verifies under the key the governor's current key state lists `Current` in `#active`, so a record whose signing key the governor's key state later lists `Compromised` gives no standing, and the governor re-signs the current list under its new key on every rotation. Attribution follows §9.7.1's first-seen rule against the signing key at `signing_key_state_head`, so a later compromise marking of the governor's or an operator's key ends standing and never voids an attribution a record committed before the party adopted the marking (`09-security-model.md` §9.6.3).
-
-**Independent sources are distinct operators.** A rule that counts independent sources counts distinct `binding.operator` identifiers among proven node keys, and never entries, URLs or node keys (`09-security-model.md` §9.7.4.2 definitions, R11). Two nodes one operator runs are one operator and satisfy no floor of two. Each node is still one witness, named by its `NodeId` (`09-security-model.md` §9.7.4.3).
-
-**A listed node validates the public records it stores**, which makes it a validating node under `09-security-model.md` §9.10.12, and MUST answer a QUERY carrying a `proof_nonce` with a node proof under its node key, which R11 reads.
-
-**The list carries two roles, and neither decides a verdict**: the source of the fallback set, and a relying party's default recognized set, both of which `09-security-model.md` §9.7.4.2's definitions define. The rules that read it are the first-contact floor of R11 and the SDK's default witness set, which `09-security-model.md` §9.7.4.3 draws from it.
-
-**Limn curates the list, outside the protocol, and nothing in the protocol detects a curation breach.** Curation is what would deliver operator independence, and `09-security-model.md` §9.7.4.3 records the supply-chain risk a badly curated list carries.
-
-**An air-gapped deployment reaches no first contact and loses no act** for an identity whose baseline it already holds, because a mirrored entry cannot produce a node proof under the node key it mirrors and counts toward no floor.
+An air-gapped or eclipsed party reads whatever its reachable nodes serve. Every record it accepts verifies under its own signatures, so a party between it and the nodes can withhold or delay records and cannot forge one. Because no node signs, one network position that answers for every URL the first-contact floor counts can serve a chain cut before a `Compromised` mark, and a first-contact reader then adopts a key state in which that key is still `Current` (`09-security-model.md` §9.7.4.3, "The residual").
 
 ### 18.5.2 Agent Deployment Case
 
-An agent deploying through `ApplicationNode` (§18.6) self-hosts its node: the node serves `wss://<domain>/scp/v1`, the identity publishes a service record carrying that URL as an `SCPNode` entry signed by its designated operational key (`03-identity.md` §3.10.13), and `.well-known/scp` is served at that domain.
+An agent deploying through `ApplicationNode` (§18.6) self-hosts its node: the node serves `wss://<domain>/scp/v1`, and the operator's identity, an identity of the `SCP` instance that started the node, writes that URL into its own service record as an `SCPNode` entry signed by its designated operational key (`03-identity.md` §3.10.13), and `.well-known/scp` is served at that domain.
 
 ### 18.5.3 Client Discovery Case
 
@@ -285,11 +275,11 @@ A client that knows only a domain fetches `https://<domain>/.well-known/scp` for
 
 ## 18.6 Application Node
 
-`ApplicationNode` is a concrete SDK type in the `scp-node` crate that composes an SCP relay, an identity, and an HTTP server into a single deployable unit. It is the "one box" deployment pattern — relay + participant + HTTP server on one machine.
+`ApplicationNode` is a concrete SDK type in the `scp-node` crate that composes an SCP relay and an HTTP server into a single deployable unit that an `SCP` instance starts. It holds no key, has no identity and signs nothing; the instance's identities are the participants on that machine.
 
 `ApplicationNode` is NOT an HTTP framework. It exposes components (relay router, `.well-known` router, TLS configuration) that integrate with existing HTTP frameworks (axum, actix-web, etc.). Applications build their HTTP layer on top; `ApplicationNode` provides the SCP-specific pieces.
 
-When `.no_domain()` is set (§10.12.8), `ApplicationNode` skips ACME TLS provisioning, does not serve `.well-known/scp`, and instead probes NAT type via STUN to determine the appropriate reachability tier (UPnP, STUN hole punch, or relay bridge). The service record is published with a `ws://` relay URL. This is the zero-config deployment path for self-hosted relays behind residential NAT.
+When `.no_domain()` is set (§10.12.8), `ApplicationNode` skips ACME TLS provisioning, does not serve `.well-known/scp`, and instead probes NAT type via STUN to determine the appropriate reachability tier (UPnP, STUN hole punch, or relay bridge). The operator's service record carries a `ws://` node URL. This is the zero-config deployment path for self-hosted relays behind residential NAT.
 
 ### 18.6.1 Components
 
@@ -298,10 +288,11 @@ An `ApplicationNode` composes:
 | Component | Description |
 |-----------|-------------|
 | **SCP Relay** | A relay server listening at `wss://<domain>/scp/v1` (ADR-004). Handles PUBLISH, SUBSCRIBE, QUERY, DELETE for all contexts hosted on this node. |
-| **Identity** | An inception-derived identity (§3) whose service record carries `SCPNode` entries pointing to this node's relay URL. The key-event record and the service record are published to the relay network on startup (`03-identity.md` §3.10.5, §3.10.13). |
-| **Storage** | `ProtocolRepository` (§17.4) backed by `SqliteStorage` (§17.6). Stores identity state, context state, relay blobs, and TLS certificates. |
+| **Storage** | `ProtocolRepository` (§17.4) backed by `SqliteStorage` (§17.6). Stores context state, relay blobs, and TLS certificates. |
 | **HTTP Server** | Serves `.well-known/scp` (§18.3) and provides WebSocket upgrade at `/scp/v1`. Merges with application-provided routes. |
 | **TLS** | ACME-provisioned TLS certificates (§18.6.3). TLS 1.3 required (§9.13). |
+
+A node has no identity component. Its operator, an identity of the `SCP` instance that started it, carries the node's URL as an `SCPNode` entry in its own service record (`03-identity.md` §3.10.13).
 
 ### 18.6.2 SDK Surface
 
@@ -317,14 +308,11 @@ impl<S: Storage> ApplicationNode<S> {
     /// The relay handle — for direct relay operations.
     pub fn relay(&self) -> &RelayHandle;
 
-    /// The identity handle — for DID operations, context creation, messaging.
-    pub fn identity(&self) -> &IdentityHandle;
-
     /// The storage handle — for direct ProtocolRepository access (§17.4).
     pub fn storage(&self) -> &ProtocolRepository<S>;
 
     /// Returns an axum Router serving GET /.well-known/scp.
-    /// Dynamically generated from node state (DID, relay URL, registered contexts).
+    /// Generated from the operator's identifier, the node's URL and the registered contexts (§18.3).
     pub fn well_known_router(&self) -> axum::Router;
 
     /// Returns an axum Router handling WebSocket upgrade at /scp/v1.
@@ -344,32 +332,29 @@ impl<S: Storage> ApplicationNode<S> {
     ) -> Result<(), NodeError>;
 }
 
-/// Type-state builder — generic over key custody (K), identity backend (D),
-/// storage backend (S), domain state, and identity state. The type system
-/// enforces that `.build()` is only callable when both domain mode and
-/// identity have been configured.
-pub struct ApplicationNodeBuilder<K, D, S, Dom, Id> { /* ... */ }
+/// Type-state builder — generic over storage backend (S) and domain state.
+/// The type system enforces that `.build()` is only callable when domain
+/// mode has been configured.
+pub struct ApplicationNodeBuilder<S, Dom> { /* ... */ }
 
 impl ApplicationNodeBuilder {
     pub fn new() -> Self;
 }
 
-impl<...> ApplicationNodeBuilder<K, D, S, Dom, Id> {
+impl<...> ApplicationNodeBuilder<S, Dom> {
     pub fn domain(self, domain: &str) -> ApplicationNodeBuilder<..., HasDomain, ...>;
     pub fn no_domain(self) -> ApplicationNodeBuilder<..., HasNoDomain, ...>;
-    pub fn generate_identity(self, ...) -> ApplicationNodeBuilder<..., HasIdentity>;
-    pub fn explicit_identity(self, ...) -> ApplicationNodeBuilder<..., HasIdentity>;
     pub fn storage<S2: Storage>(self, storage: S2) -> ApplicationNodeBuilder<..., S2, ...>;
     pub fn bind_addr(self, addr: SocketAddr) -> Self;
     pub fn acme_email(self, email: &str) -> Self;
     pub fn projection_rate_limit(self, rate: u32) -> Self;
 
-    /// Build the ApplicationNode (available when domain + identity are set):
+    /// Build the ApplicationNode (available when the domain mode is set):
     /// 1. Initialize storage (create if needed)
-    /// 2. Load or generate identity
-    /// 3. Start relay server
-    /// 4. Publish the service record with its SCPNode entry
-    /// 5. Provision TLS certificate via ACME (domain mode) or probe NAT (no-domain mode)
+    /// 2. Start relay server
+    /// 3. Provision TLS certificate via ACME (domain mode) or probe NAT (no-domain mode)
+    /// The node publishes nothing; the starting instance's operator identity
+    /// writes the node's URL into its service record.
     pub async fn build(self) -> Result<ApplicationNode<S>, NodeError>;
 }
 ```
@@ -388,10 +373,10 @@ impl<...> ApplicationNodeBuilder<K, D, S, Dom, Id> {
 ### 18.6.4 Properties and Invariants
 
 - `ApplicationNode` does not mandate a specific HTTP framework. The `well_known_router()` and `relay_router()` methods return axum `Router` instances that can be composed with any axum-compatible application.
-- The relay started by `ApplicationNode` is a standard SCP relay (ADR-004). It accepts connections from any SCP client, not just the local identity. Other identities can use this relay for their contexts.
-- The node publishes its key-event record and its service record on `.build()` and on relay URL changes. **It does not continuously re-publish**, and it runs the conditional re-publication `09-security-model.md` §9.7.4.2 R10 states on the cadence that rule sets. The operator configuring a node therefore budgets a fetch per publication-set entry per cadence, which is the set R10's cadence ranges over and which is the union of the entries the node's own accepted service record names and the fallback set, and a publish at none of them until an entry stops holding the record.
+- The relay started by `ApplicationNode` is a standard SCP relay (ADR-004). It accepts connections from any SCP client, including the starting instance's own identities. Other identities can use this relay for their contexts.
+- The node publishes no record of its own. The operator's identity publishes its key-event log and its service record, with the node's `SCPNode` entry, when the node starts and when the node's URL changes, and runs the conditional re-publication `09-security-model.md` §9.7.4.2 R10 states on the cadence that rule sets. **It does not continuously re-publish.** The operator therefore budgets a fetch per publication-set entry per cadence, which is the set R10's cadence ranges over and which is the union of the entries the operator's own accepted service record names and the fallback set, and a publish at none of them until an entry stops holding the record.
 - `.well-known/scp` is dynamically generated from node state. Registering a broadcast context on the node automatically makes it appear in `.well-known/scp` responses.
-- The node's identity is a full SCP identity. It can create contexts, join contexts, send messages — it is a protocol participant, not just infrastructure.
+- A node is infrastructure and never a participant: it holds no key, has no identity and signs nothing. The `SCP` instance that starts it creates contexts, joins contexts and sends messages under its own identities.
 
 ## 18.7 Federation
 
@@ -425,20 +410,18 @@ End-to-end deployment of an SCP-enabled agent on a dedicated machine:
 2. Agent runs:
    let node = ApplicationNode::builder()
        .domain("agent.example.com")
-       .generate_identity()
        .build()
        .await?;
 
    This:
    a. Creates SqliteStorage at default path
-   b. Generates a new identity
-   c. Starts relay server at wss://agent.example.com/scp/v1
-   d. Publishes the key-event record and the service record, whose SCPNode entry names this relay, to the relay network
-   e. Provisions TLS certificate via ACME
-   f. Serves .well-known/scp at https://agent.example.com/.well-known/scp
+   b. Starts relay server at wss://agent.example.com/scp/v1
+   c. The agent's identity, held by its `SCP` instance, writes this relay's URL into its service record as an SCPNode entry and publishes it
+   d. Provisions TLS certificate via ACME
+   e. Serves .well-known/scp at https://agent.example.com/.well-known/scp
 
 3. Agent creates contexts:
-   let broadcast = node.identity().create_context(
+   let broadcast = scp.create_context(   // the agent's SCP instance, not the node
        template: "public-broadcast",
    ).await?;
 
@@ -467,7 +450,7 @@ End-to-end deployment of an SCP-enabled agent on a dedicated machine:
 | `ScpUri` type | Phase 2 | Context URI parsing is foundational for addressability. No external dependencies. |
 | `WellKnownScp` type | Phase 2 | Data type for `.well-known/scp` serialization. No external dependencies. |
 | `TransportConfig` + relay bootstrap | Phase 2 | Extends `TransportManager` (ADR-012, multi-transport routing). Requires service-record publication. |
-| `scp-node` crate + `ApplicationNode` | Phase 2 | Requires relay server (ADR-004, the SCP native relay protocol), identity (ADR-063, the inception-derived key-event-log identity substrate), and transport (ADR-012). |
+| `scp-node` crate + `ApplicationNode` | Phase 2 | Requires relay server (ADR-004, the SCP native relay protocol) and transport (ADR-012). |
 | TLS provisioning (ACME) | Phase 2 | Required for `ApplicationNode` HTTPS. |
 | HTTP server (`.well-known` + relay upgrade) | Phase 2 | Required for web discovery and WebSocket relay. |
 

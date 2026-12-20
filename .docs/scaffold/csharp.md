@@ -170,7 +170,7 @@ public sealed class Identity : IAsyncDisposable
     // KeyCustodyConfig and carries no default, because that slot decides where
     // an identity's private key lives. Only Scp.IdentityCreateAsync calls
     // this, passing its own instance handle, because the instance's
-    // Supervisor owns the identity store; no public static create exists.
+    // The bridge instance's identity registry owns the identity store; no public static create exists.
     internal static async Task<Identity> CreateAsync(nint instance, IdentityConfig config)
     {
         // Task.Run offloads blocking FFI to thread pool. If FFI throughput becomes

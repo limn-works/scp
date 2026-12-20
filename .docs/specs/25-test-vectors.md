@@ -1455,6 +1455,8 @@ A software signer under RFC 6979 reproduces these exact signature bytes on every
 
 ### Vector 80: key positions, `KeyHistoryAdvance` bodies and `KeyPositionRecorded` (§9.7.1, §9.10.12; §5.13.3 "Key positions")
 
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+
 Every value comes from `scripts/gen-test-vectors-p256.py`, which builds it from the §9.7.1, §9.10.12 and §5.13.3 tables. The fixture identity is Vector 41's inception, `scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq`. Its two branch events are Vector 53's `CommitmentRollover` and Vector 54's `RootRecovery{CoSigns}`, both at `seq` 1 after the inception, signed as Vectors 53 and 54 sign them. Under R6 each carries a root signature under the root standing at the fork point, so both rank 1 and a position that holds both is Contested.
 
 ```
@@ -1595,6 +1597,8 @@ The regenerator is `#[ignore]` by default so the default `cargo test` run does n
 **These vectors are gone and this heading records why.** The identity-substrate plan of record marks the custody-violation record and the counter-attestation CUT, on Alec's ruling of 2026-08-25 reconfirmed on 2026-08-31, and its Track U4 owns the teardown of their §9.5.2 preimage tables and of the code that still carries them. Re-signing those preimages onto P-256 would widen a teardown already scoped, so the vectors were deleted rather than carried forward and the generator builds neither.
 
 ## 25.26 Key-Event Preimage and Indexed-Signature Vectors (§9.7.4.2 definitions, §9.5)
+
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
 
 **What these vectors pin.** §9.7.4.2's definitions fix the key-event preimage's field order, so these vectors pin an inception event's own bytes, the digest of those bytes, the identifier that digest derives, and the four routing ids that identifier derives under `09-security-model.md` §9.7.4.2 R13, then the indexed signature each of the two forms produces over the same event.
 
@@ -1928,6 +1932,8 @@ indexed signature (raw form, 64):  a4019804cb0447f3bcdce281022550e04e7b887905077
 
 ## 25.27 Witness-Layer and Node Vectors (§9.6.3, §9.7.4.2 definitions, §9.7.4.3, §9.18.2)
 
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+
 The witness objects below name Vector 41's identity as their subject and Vector 41's event as the event a witness seeded at. **No witness object or node proof below names a position in a signer's own key state**: a witness is a listed node, and a node signs with its node key (§9.7.4.3), which never rotates and has no position to name. A verifier reads a node key from the node's list entry, which Vector 49 pins. The node binding and the node-list record do name positions, the operator's and the governor's.
 
 ### Vector 43: a witness's first cosigned head after a seed
@@ -2190,6 +2196,8 @@ The commitment is `SHA-256("SCP-PREROTATION-COMMITMENT-V1:" || pre_rotation_publ
 
 ### Vector 48: a service record signed by the designated operational key
 
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+
 A service record is `(identifier, sequence, entries)`, and `03-identity.md` §3.10.13 states its preimage. The signer is the operational key Vector 41's key state designates for the service-record role, which is §25.2's secondary key. The record's sequence is its own and is unrelated to the key-event log's. Entry 3 is a tier 3 bridge entry (`18-addressability-and-deployment.md` §18.2.1) whose `bridgeTarget` is the identity routing ID of `10-infrastructure-and-self-hosting.md` §10.12.4.1 over Vector 41's identifier, and whose `wrappingKey` is the 33-byte SEC1 compressed public key of a fixture keypair, derived from the seed `SHA-256("scp-25-service-record-wrapping-key")` under the §25.2 seed-to-scalar rule. Vector 41's key state carries no wrapping-key entry, so this vector pins the entry's bytes and no key-state lookup. Entries 0 and 1 are `SCPRelay` entries carrying no `bridgeTarget` and no `wrappingKey`, so each signs the absent value `SHA-256(0x00)` bare for the target and under a 4-byte length for the key. Entry 2 is an `IdentityPrivateState` entry, which signs three strings and no further bytes.
 
 ```
@@ -2262,6 +2270,8 @@ Signature, secondary key (579 bytes on the wire):
 ```
 
 ### Vector 70: push signing bytes and push routing IDs
+
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
 
 `09-security-model.md` §9.5.2 states the `PushRegistration` and `PushDeregistration` signature preimages, and §9.18.2 states the two push routing ID derivations. A signer signs, and a relay verifies, the SHA-256 of a preimage. The registrant is the §25.1 sender fixture in its 56-byte `scp:` text form. The token is the 8 bytes `0123456789abcdef`. The registration carries the two routing IDs `SHA-256("SCP test vector push routing id 1")` and `SHA-256("SCP test vector push routing id 2")`, platform APNs (`0x01`) and timestamp 1700000000; the deregistration carries platform FCM (`0x02`) and timestamp 1700000300. Each preimage ends with the canonical relay URL under a 4-byte length and then `bridge_target`, 32 bare bytes.
 
@@ -2339,6 +2349,8 @@ Relays A and B are reached at their `"scp-push-registration"` IDs, so each of th
 **Conformance procedure.** An implementation that omits `bridge_target` produces preimages 32 bytes shorter: 193 bytes for relay A's registration and 127 for its deregistration. One that signs the absent value for the bridge entry produces 70c's preimages with their last 32 bytes replaced by `SHA-256(0x00)`, and a relay holding that entry rejects the signature with `4060`. One that appends the target to the `"scp-push-registration"` form produces `SHA-256("scp-push-registration" || url || target)`, which differs from 70c's tier 3 ID, and when the target is 32 printable ASCII bytes it equals the `"scp-push-registration"` ID of a longer URL.
 
 ## 25.29 Reveal-Authorized Event, Ranking and Identifier Text-Form Vectors (§9.7.4.2 definitions, R3, R6, `03-identity.md` §3.1)
+
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
 
 Vectors 53 through 55, 68 and 69 each extend Vector 41's identity at sequence 1, so each reveal consumes the commitment Vector 41's inception fixed over §25.2's tertiary key, and the standing root at each event's predecessor is Vector 41's one-member root, §25.2's reference key. Every indexed signature takes the raw form, and each vector prints the signature field as the concatenation of its groups' indexed signatures in the kind's group order (§9.7.4.2 R3). The generator derives each fresh key from `SHA-256` of the ASCII seed string it names, under §25.2's test-vector key label.
 
@@ -3172,6 +3184,8 @@ genesis_record: 446 bytes, SHA-256
 
 ### Vector 102: the founding key positions
 
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+
 Each genesis operator's position at position 2 has its genesis `key_state_head` as its one head: the member operator's at `seq` 0 and the admin operator's at `seq` 3. Neither chain holds a `RootRecovery`, so `recovered_at` and `reseat` are `null`. `node_list_sequence` is 0.
 
 ```
@@ -3330,6 +3344,8 @@ K5, K5:              K5 accepted run=1; K5 rejected run=1
 
 ### Vector 111: the founding region
 
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+
 Vector 101's context, founded with one genesis outlet. Its genesis `ContextParams` are the RFC 8785 form `c` below (2253 bytes), whose 38 members `05-contexts.md` §5.12.3.5 fixes, and `params_hash` is SHA-256(`c`), so this vector exercises `05-contexts.md` §5.16.6 check 1. The values the founding region reads from `c` are: `ttl` 3600, so `ttl_deadline` is 1700003600; `promotion_policy` 0, `context_mode` 0, `ceiling_policy` 0; no economic policy and no parent; the ceiling `governance:propose`, `governance:vote`, `member:invite`, `member:remove`, `messages:read`, `messages:write`, `metadata:edit`, `outlet:call:*`, `outlet:query:*`, `role:assign`; `roles` `[]`, so the context has the four built-in roles of §5.5.1 and no custom role; voters the admin operator, whose `admin` role holds `governance:vote`; `outlet_registration_policy` `{"rules":[]}`; `memory_scope` `"Full"`; `pseudonym_rotation` `null`; and one outlet, whose header `outlets` lists. `context_metadata_key` is the fixture "context metadata key", and every other field holds its §9.18.B default or its empty value.
 
 The outlet's `OutletRegistrationHeader` (§5.4.1) has `outlet_id` `kat-outlet`, kind Query (0), `reads_context` 0x01, no declared capabilities, `name` `KAT outlet`, `description_hash` SHA-256(`KAT outlet description`), `operator_did` the admin operator, `schema_hash` and `implementation_hash` the fixtures "outlet schema" and "outlet implementation", `test_vectors_hash` and `catalog_hash` SHA-256(0x90), no `cost`, `registered_at` 1700000000, and `key_state_head` the admin operator's genesis head. The §25.2 reference key signs its V3 digest.
@@ -3469,6 +3485,8 @@ Baseline frame body: 3078 bytes, SHA-256
 
 ### Vector 112: a close notice
 
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+
 Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key the first 16 bytes of SHA-256(`SCP test vector governance leaf key`) in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The seal's salt is the fixture "close notice seal salt".
 
 A vector built from the Rust implementation must cover what this one cannot: a TTL-close Commit of a group its context leaf founded, processed by a second member, with the governance-leaf key taken from that group's MLS exporter before the merge and the notice built from that member's state; and the founding Commit's item at position 2, whose `entry_digest_2` replaces Vector 103's fixture.
@@ -3502,6 +3520,8 @@ sealed notice: 33889 bytes, SHA-256
 ```
 
 ### Vector 113: founding evidence over an off-shape baseline
+
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
 
 Founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) against Vector 111's context. `g` is Vector 101's genesis record and `c` Vector 111's. `si` is the start record item `0x01 ‖ BE32(2) ‖` both of Vector 111's host assignments, and `se` its chain entry at position 1: `genesis_hash`, position 1, the item hash of `si` under kind 0x11, the `entry_digest` of position 0, whose item hash is `genesis_hash` and whose previous-entry digest is SHA-256(0x00) (`05-contexts.md` §5.16.5), and both operators' record signatures. The off-shape baseline differs from Vector 111's only in `capability_ceiling`, which adds `media:voice`, and both operators sign it. `bh` is its hash form: `p_add` 2, `entry_digest_2`, `BE32(9)`, the nine field hashes, and both record signatures; `v` is `BE32(0)`, because the first condition compares hashes and reads no field. The evidence proves misconduct: `bh`'s `p_add` is 2, and its hash at index 3, `capability_ceiling`, differs from SHA-256 of `c`'s `ceiling` in the form `05-contexts.md` §5.13.3 rule 4 gives. It names both operators, because `bh` carries both record signatures. The honest negative takes Vector 111's baseline in the same hash form; every hash it holds equals the one "Founding region" gives, so it proves no misconduct. Both evidences have one length, because the hash form holds only fixed-width hashes.
 

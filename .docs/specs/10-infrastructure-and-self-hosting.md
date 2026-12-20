@@ -147,7 +147,7 @@ The response includes the Merkle inclusion proof (sibling hashes along the path 
 
 ## 10.4 Node Architecture
 
-Devices that aren't always online need nodes for message delivery. A node serves in two roles, and one node can serve in both (`09-security-model.md` §9.9). **As a host**, it runs running contexts (`05-contexts.md` §5.16.1): it gives each one storage, a network route, and its host computer's key custody, and it carries each context link as ciphertext. A running context, never its node, orders its context's Commits and application messages (`05-contexts.md` §5.16.2). **As a public-record store**, it stores and serves key-event logs, service records, witness cosignatures, conflict statements, node-list records and identity private state. Nodes are the availability layer — the thing that makes the protocol work when devices are asleep, offline, or behind NAT. A node hosts any number of running contexts and holds no key of any of them (`05-contexts.md` §5.16.1).
+Devices that aren't always online need nodes for message delivery. A node serves in two roles, and one node can serve in both (`09-security-model.md` §9.9). **As a host**, it runs running contexts (`05-contexts.md` §5.16.1): it gives each one storage, a network route, and its host computer's key custody, and it carries each context link as ciphertext. A running context, never its node, orders its context's Commits and application messages (`05-contexts.md` §5.16.2). **As a public-record store**, it stores and serves key-event logs, service records, node-list records and identity private state. Nodes are the availability layer — the thing that makes the protocol work when devices are asleep, offline, or behind NAT. A node hosts any number of running contexts and holds no key of any of them (`05-contexts.md` §5.16.1).
 
 **Design goals:**
 
@@ -183,7 +183,7 @@ The node protocol is ADR-004's §Wire Format (ADR-004, the SCP native relay prot
 `NodeClient`, the SDK's client of one node, sends:
 
 - `PUBLISH`, carrying `retain` (`09-security-model.md` §9.10.12), `delete_token_hash` (**Deletion is bound to the publisher** above) and `write_key` (**Identity private state** above);
-- `QUERY`, carrying `since`, `after_blob`, `limit` and `proof_nonce` (§9.10.12);
+- `QUERY`, carrying `since`, `after_blob` and `limit` (§9.10.12);
 - `SUBSCRIBE` and `UNSUBSCRIBE`;
 - `DELETE`, carrying `delete_token` or `write_key`;
 - `ACK` and `PING`;
@@ -192,9 +192,9 @@ The node protocol is ADR-004's §Wire Format (ADR-004, the SCP native relay prot
 It reads:
 
 - `OK`;
-- `ERR`, which carries `last_cosigned_head` on `4050`;
+- `ERR`;
 - `BLOB`;
-- `EVENT` `query_complete`, which carries `count` and `node_proof` (§9.10.12);
+- `EVENT` `query_complete`, which carries `count` (§9.10.12);
 - `EVENT` `backfill_complete`;
 - `PONG`.
 
@@ -481,7 +481,7 @@ These rules validate public, self-certifying records, defense in depth under the
 - **Framing.** The PUBLISH payload is `enc || ct`: `enc` is the 65-byte uncompressed SEC1 encapsulated key, and `ct` is `Seal(aad, padded_plaintext)`, the padded plaintext followed by the 16-byte AEAD tag. The payload is therefore 65 + bucket + 16 bytes. It carries no version byte and no type byte, because the tier 3 push routing ID it arrives at fixes its format.
 - **Opening, and what a failure does.** The node validates `enc` as `09-security-model.md` §9.16.2 **Open** step 1 does, opens `ct`, strips the padding under §9.10.3, decodes the message, and then applies the freshness checks and step 3. It rejects with `4060` PUSH_REGISTRATION_REJECTED (ADR-004) a payload whose length is not 65 + 16 + a §9.10.3 bucket size of 64 KB or less (**Size ceiling**), an `enc` that fails validation, a `ct` that fails to open, a length suffix larger than the bytes before it, and an opened blob that does not decode. A rejected envelope changes no stored registration and no stored timestamp, and **No blob storage** applies to it. On a listener connection the node sends the code this section assigns to each rejection. On a bridge session (§10.12.4 **Sessions**) it sends one of three frames, each with an empty `msg`: `OK` without `blob_id` for a message it accepts; `ERR` `4060` PUSH_REGISTRATION_REJECTED for a message it rejects with any `4xxx` code of this section, `4061` to `4064` among them; and `ERR` `5000` INTERNAL_ERROR for a message it rejects with any `5xxx` code, `5003` and `5004` among them. The answer crosses the bridge node in the clear, where a bridge node that breaks the rule of §10.12.4 **What the bridge reads** can parse it, and the detailed codes would tell it about the sealed message: `4061` names a platform the node sends no wakes on, `4062` that the message's `timestamp` was stale, and `4064` that the registrant already holds the per-node cap of registrations. The three frames tell the bridge node only that the node accepted the message, rejected it, or could not decide and may be asked again, together with how long the node took to answer. The registrant learns no more than the bridge node: a client that receives `4060` through a bridge node cannot tell an unconfigured platform from a bad signature, and it retries after `5000` as ADR-004 states for every `5xxx` code.
 - **What the bridge node sees.** The bridge node reads the session frames' own fields (§10.12.4 **What the bridge reads**): the `target_routing_id` of the client's `BRIDGE_SESSION_OPEN`, which is the `bridgeTarget` it registered, and the length and arrival time of each `BRIDGE_DATA` in each direction. A bridge node that parses the session's frames anyway also reads the tier 3 push routing ID of the PUBLISH frame and the node's answer, which **Opening, and what a failure does** limits to accepted, rejected, or ask again. Either way it reads no identifier, platform, token, routing ID or timestamp from the registration, and it cannot tell a registration from a deregistration that fills the same bucket.
-- **Sign, then seal.** The client signs the message under `09-security-model.md` §9.5.2 exactly as it would for a node it reaches directly, then seals the signed message; the signature travels inside the envelope. The signature preimage does not bind `pkR`. It binds the address's `url` and `bridge_target`, which the node rebuilds from the bridge registration the PUBLISH arrived at (step 3), so a node that opens a registration and re-seals it to another node's key presents a message whose signature fails at every other node. Binding `pkR` would add no check that the URL and target do not already make, and would invalidate every signed message on each wrapping-key rotation.
+- **Sign, then seal.** The client signs the message under `09-security-model.md` §9.5.2 exactly as it would for a node it reaches directly, then seals the signed message; the signature travels inside the envelope. The signature preimage does not bind `pkR`. It binds the address's `url` and `bridge_target`, which the node rebuilds from the bridge registration the PUBLISH arrived at (step 3), so a node that opens a registration and re-seals it to the wrapping key of another address's bridge presents a message whose signature fails at every other node. Binding `pkR` would add no check that the URL and target do not already make, and would invalidate every signed message on each wrapping-key rotation.
 
 The node's answer reaches the client as a `BRIDGE_DATA` on the session that carried the message (§10.12.4 **Sessions**). The bridge node forwards every registration for a node behind it and can read none of them, which **Node-side storage** below states.
 
@@ -496,7 +496,7 @@ The node's answer reaches the client as a `BRIDGE_DATA` on the session that carr
 
 **VAPID key.** Before it subscribes for a node, the client reads that node's VAPID public key from where ADR-004 has the node publish it: the `webpush_vapid_key` field of `node_config` in the node's `.well-known/scp` document, read under the rules of `18-addressability-and-deployment.md` §18.3.3. A node whose document carries no `webpush_vapid_key` sends no WebPush wakes, and the client registers no WebPush token with it. A node that serves no `.well-known/scp` document, such as a node reached through NAT traversal (§10.12), sends no WebPush wakes either. The client reads the key again each time a page of the application starts the client. When the key differs from the `applicationServerKey` of its subscription for that node, the client unsubscribes, subscribes again with the new key, and replaces the old token with the new one as **Token refresh** states. A `pushsubscriptionchange` event is also a token refresh: the client subscribes again with that node's current VAPID key and replaces the old token.
 
-**What a substituted VAPID key can do.** No signature binds the VAPID key to the node's identity: the client trusts the key as far as it trusts the TLS connection to the node's host, which is the connection it already publishes and subscribes over (`18-addressability-and-deployment.md` §18.3.3). Nodes are untrusted, so this paragraph assumes the operator, or a party serving the document in the operator's place, publishes a key of its choosing.
+**What a substituted VAPID key can do.** No signature binds the VAPID key to the node or to its operator's identity: the client trusts the key as far as it trusts the TLS connection to the node's host, which is the connection it already publishes and subscribes over (`18-addressability-and-deployment.md` §18.3.3). Nodes are untrusted, so this paragraph assumes the operator, or a party serving the document in the operator's place, publishes a key of its choosing.
 - **A key the node does not hold.** The push service answers the node's wakes with `403`, the 3-failure rule removes the registration, and the browser receives no wakes from that node. A node can already withhold every wake, so the substitution costs availability only.
 - **A key a third party holds.** That party, given the token the node stores (endpoint, `p256dh`, `auth`), can push to the browser at any rate, outside any limit the node applies to its own wakes. Each push makes the service worker show the constant notification, and each push carrying `{"scp":"1"}` makes an open page pull from its nodes. The node operator holds the same power with its real key and the stored token, so the substitution hands that power to whoever the operator chooses and to no one the operator did not choose.
 - **What no key gives.** The notification text is constant, so no key holder chooses what the screen shows. A push carries nothing the client reads beyond the receipt rule, and the client verifies every record it pulls, so no key holder learns a context, forges a record or impersonates a sender.
@@ -810,14 +810,14 @@ The protocol uses two distinct routing ID derivation schemes for different purpo
 1. The self-hosted node behind symmetric NAT connects outbound to a bridge node (outbound connections are not blocked by NAT).
 2. The self-hosted node registers its routing ID with the bridge via `BRIDGE_REGISTER`, proving control of its identifier with a P-256 signature.
 3. The bridge node accepts incoming connections from peers. A peer opens a session to the registered self-hosted node with `BRIDGE_SESSION_OPEN` and exchanges node frames with it over the existing outbound connection (**Sessions**).
-4. The tier 3 address travels in the context's address record (`05-contexts.md` §5.16.5), under its operators' record signatures: a `NodeAddress` whose `bridge` carries the bridge node's `NodeId` as `via`, the identity routing ID (§10.12.4.1) the self-hosted node registered in step 2 as `bridge_target`, and the `wrapping_key` of the §10.7.1 **Tier 3 envelope**. A peer dials the bridge node's own URL and opens a session to `bridge_target`. A service record's `SCPNode` entry carries a URL alone and never a tier 3 address (`18-addressability-and-deployment.md` §18.2.1).
+4. The tier 3 address travels in the context's address record (`05-contexts.md` §5.16.5), under its operators' record signatures: a `NodeAddress` whose `url` is the bridge node's URL and whose `bridge` carries the identity routing ID (§10.12.4.1) the self-hosted node registered in step 2 as `bridge_target`, and the `wrapping_key` of the §10.7.1 **Tier 3 envelope**. A peer dials the bridge node's own URL and opens a session to `bridge_target`. A service record's `SCPNode` entry carries a URL alone and never a tier 3 address (`18-addressability-and-deployment.md` §18.2.1).
 5. When the self-hosted node disconnects, the bridge deregisters all its routing IDs and closes every session of its connection (**Connection loss**). A subsequent `BRIDGE_SESSION_OPEN` for those IDs returns `BRIDGE_TARGET_NOT_FOUND`.
 
 **Bridge properties:**
 
 - **Transparent.** The bridge node sees the same metadata as any node (§9.9.1): routing IDs, blob sizes, timing. MLS prevents content access, and the §10.7.1 **Tier 3 envelope** prevents access to a push registration or deregistration it forwards to a node behind it. The bridge CANNOT read, modify, or inject messages. It can drop, delay or forge the frames of a session (**What the bridge can do**), which carry no message the bridge can read or alter undetected.
 - **Substitutable.** If a bridge node goes down, the self-hosted node discovers another bridge node and re-registers. Members read the context's current address record and connect to the new bridge. No session state is lost — MLS sessions survive bridge changes.
-- **Multiple bridges.** A self-hosted node MAY register with multiple bridge nodes simultaneously for availability. The context's address record names one bridge in `via`, and its running context moves to another registered bridge by publishing a new address record at a higher sequence (`05-contexts.md` §5.16.5).
+- **Multiple bridges.** A self-hosted node MAY register with multiple bridge nodes simultaneously for availability. The context's address record names one bridge in its `url`, and its running context moves to another registered bridge by publishing a new address record at a higher sequence (`05-contexts.md` §5.16.5).
 - **Bridge node MAY offer this service selectively.** The broker role is a node configuration choice — a named selector with two states (brokering disabled or enabled), disabled by default (a node brokers nothing until explicitly enabled). This broker-role selection is independent of any internal node connection-admission secret. Bridge nodes MAY charge for bridge service via the node economic configuration (§19.8).
 
 **Honest constraint:** Tier 3 requires someone to operate a bridge node that is itself publicly reachable. This is not Limn-specific — any SCP node with a public address can serve as a bridge. But someone must operate one. This is the same pattern as bootstrap nodes: the protocol requires no specific operator, but it requires that operators exist. The node list (`09-security-model.md` §9.6.3) SHOULD include at least one node that supports bridging.
@@ -870,7 +870,7 @@ Tiers 1, 2 and 4 each produce a different node URL format for the service record
 |------|-----------|---------|
 | 1 (UPnP) | `ws://` with IP literal | `ws://203.0.113.42:8443/scp/v1` |
 | 2 (STUN) | `ws://` with IP literal | `ws://198.51.100.7:32891/scp/v1` |
-| 3 (Bridge) | No service-record URL: `NodeAddress.bridge` carries `via`, `bridge_target` and `wrapping_key` (§10.12.4) | A peer dials the bridge node's own URL, `wss://bridge.example.com/scp/v1` |
+| 3 (Bridge) | No service-record URL: `NodeAddress.bridge` carries `bridge_target` and `wrapping_key` (§10.12.4) | A peer dials the bridge node's own URL, `wss://bridge.example.com/scp/v1` |
 | 4 (Domain) | `wss://` with operator domain | `wss://node.example.com/scp/v1` |
 
 Every URL has a canonical form under the canonical node URL rule of `09-security-model.md` §9.18.2. A tier 3 address carries its routing target in `bridge_target`, never in a URL.
@@ -892,7 +892,7 @@ Peers that fail to connect to a stale node address re-resolve the identity's ser
 ```rust
 impl ApplicationNodeBuilder {
     /// Zero-config NAT-traversed mode. No domain, no TLS, no .well-known/scp.
-    /// Probes NAT, attempts Tiers 1-3, publishes a ws:// node URL in the service record.
+    /// Probes NAT, attempts Tiers 1-3, and the operator's identity writes a ws:// node URL into its service record.
     pub fn no_domain(mut self) -> Self;
 
     /// Override the STUN endpoint used for NAT type probing.
@@ -912,14 +912,14 @@ impl ApplicationNodeBuilder {
 3. Attempt Tier 1 (UPnP/NAT-PMP port mapping).
 4. If Tier 1 fails and NAT is non-symmetric, attempt Tier 2 (STUN hole punching).
 5. If Tier 2 fails or NAT is symmetric, register with a bridge node (Tier 3).
-6. Publish the service record with a `ws://` node URL (Tiers 1-2) or a `wss://` bridge URL (Tier 3).
-7. Do NOT serve `.well-known/scp` — there is no domain to serve it from. Discovery runs through the identity's service record on the SCP node network alone (`03-identity.md` §3.10.13).
+6. The operator's identity writes a `ws://` node URL (Tiers 1-2) or a `wss://` bridge URL (Tier 3) into its service record.
+7. Do NOT serve `.well-known/scp` — there is no domain to serve it from. Discovery runs through the operator's service record on the SCP node network alone (`03-identity.md` §3.10.13).
 
 **Behavior when `.domain()` is set:**
 
 1. Attempt domain-based deployment first: ACME TLS provisioning, `wss://` WebSocket endpoint, `.well-known/scp` generation.
 2. Verify DNS resolves correctly and the ACME challenge completes.
-3. If domain-based deployment succeeds, use Tier 4. Serve `.well-known/scp`. Publish a `wss://` node URL in the service record.
+3. If domain-based deployment succeeds, use Tier 4. Serve `.well-known/scp`. The operator's identity writes a `wss://` node URL into its service record.
 4. If domain-based deployment fails (DNS misconfigured, ACME challenge fails, port 80/443 unreachable), log the failure and fall through to `.no_domain()` behavior (steps 1-7 above).
 5. The SDK re-attempts domain-based deployment periodically (recommended: every 30 minutes) in case conditions change (DNS propagation completes, port becomes reachable).
 

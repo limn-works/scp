@@ -172,9 +172,8 @@ extension SCP {
 |---------|-------|
 | Canonical node URL, validated at construction | `NodeUrl` |
 | A context's node address, read-only: `url` and optional `bridge` | `NodeAddress` |
-| The accepted node list, read-only: `entries` and `nodeListSequence` | `AcceptedNodeList` |
+| The accepted node list, read-only: `sequence` and `urls` | `AcceptedNodeList` |
 | Read the accepted node list, `nil` where the instance holds none | `scp.identityNodeList()` |
-| Witness choice, name-bound | `WitnessChoice.CommunityDefault`, `.Designated(witnesses:)`, `.NoWitness` |
 | One identity's handle, returned by `scp.identityCreate` (as `Created.identity`) and `scp.identityLoad` | `Identity` |
 
 ### Error types

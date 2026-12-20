@@ -85,13 +85,12 @@ A name-bound enumeration is one `09-security-model.md` §9.7.4.2's definitions s
 
 ```ts
 export enum HeadProvenance {
-  WitnessRead = "WitnessRead",
-  TwoOperatorRead = "TwoOperatorRead",
-  SingleRelay = "SingleRelay",
+  FloorRead = "FloorRead",
+  SingleNode = "SingleNode",
 }
 ```
 
-TypeScript fixes no single convention for enum members, so a rule naming none would leave `WitnessRead`, `witnessRead`, `WITNESS_READ` and the string-literal union `'WitnessRead'` all defensible for one variant, and a conformance fixture comparing a variant across languages would compare two strings. Writing the member's name and its value as one spelling makes the value a TypeScript author serializes identical to the name a Rust author matches on.
+TypeScript fixes no single convention for enum members, so a rule naming none would leave `FloorRead`, `floorRead`, `FLOOR_READ` and the string-literal union `'FloorRead'` all defensible for one variant, and a conformance fixture comparing a variant across languages would compare two strings. Writing the member's name and its value as one spelling makes the value a TypeScript author serializes identical to the name a Rust author matches on.
 
 ### Naming
 

@@ -81,7 +81,6 @@ All keys follow `{namespace}/{entity_id}/{sub_key}` with `/` as the hierarchy se
 
 ```
 _meta/schema_version
-scp/identity
 
 identity/{did}/key_event_log
 identity/{did}/service_record
@@ -150,7 +149,7 @@ tls/private_key
 mls/{context_id}/...
 ```
 
-**Identity bootstrap key.** The `scp/identity` key stores a `StoredValue<PersistedIdentity>` for the node's own identity. This is a top-level singleton key (no entity ID) because it is read during identity bootstrap before any DID is known. Written via the `Storage` trait directly, not through `ProtocolRepository` domain methods (see §17.4 for the exception rationale).
+No key holds a node identity: a node has none (`18-addressability-and-deployment.md` §18.6), and a node binary that finds an `scp/identity` value from an earlier build ignores it.
 
 **Push relay ledger.** Each `push_relay/{sha256_hex(relay_url)}/{sha256_hex(token)}` key holds a `StoredValue<PushRelayRecord>` (canonical relay URL, push platform, device token): a relay that may hold a push registration of that token (§10.7.1). The push registrar writes the record before its first publish to the relay and deletes it only when the relay accepts a `PushDeregistration` of the token or answers `4061` or `4063`, so a registration whose OK was lost, or a restart, still leaves a record, and the registrar deregisters every recorded relay that hosts no context of this device. Both key components are SHA-256 hex, so neither the URL nor the token appears in a key. A record that does not decode fails the whole ledger load, because skipping it would leave its relay never deregistered. The token is a secret, so the serialized buffer is zeroized after the write.
 
@@ -166,13 +165,15 @@ mls/{context_id}/...
 0x01
 ‖ u8 n_root (1..=16)    ‖ n_root × (BE16 root index ‖ BE64 KeyHandle)
 ‖ u8 n_active (0..=1)   ‖ n_active × BE64 KeyHandle
-‖ u8 n_next (0..=16)    ‖ n_next × BE64 NextSetKeyHandle
+‖ u8 n_next (0..=16)    ‖ n_next × (u8 member ‖ BE64 NextSetKeyHandle ‖ commitment (32))
 ‖ BE16 n_kept           ‖ n_kept × KeptComposition
 ‖ BE16 n_pending        ‖ n_pending × PendingSignatureRecord
 ‖ BE16 n_own_host       ‖ n_own_host × OwnHostKeyRecord
 ```
 
-Each `KeptComposition` and each `PendingSignatureRecord` is 72 bytes, the 32-byte identifier, the 8-byte big-endian sequence and the 32-byte preimage digest (`KEPT_COMPOSITION_BYTES` and `PENDING_SIGNATURE_RECORD_BYTES`, `09-security-model.md` §9.18.17). Each `OwnHostKeyRecord` is 73 bytes: the 33-byte host key, the 8-byte big-endian sequence and the 32-byte preimage digest. The bounds 16 are `MAX_ROOT_SET_SIZE` and `MAX_NEXT_SET_SIZE`. The decoder refuses, and never substitutes a default for, a value with an unknown version; a truncated value or one with trailing bytes; a count outside its range; a root index at or above `MAX_ROOT_SET_SIZE`, or one that repeats; an entry whose identifier differs from the key's; and two entries of one list that carry the same digest.
+`member` is the entry's index in `IdentityConfig.next_set` and in the inception's commitment list, and `commitment` is that key's pre-rotation commitment.
+
+Each `KeptComposition` and each `PendingSignatureRecord` is 72 bytes, the 32-byte identifier, the 8-byte big-endian sequence and the 32-byte preimage digest (`KEPT_COMPOSITION_BYTES` and `PENDING_SIGNATURE_RECORD_BYTES`, `09-security-model.md` §9.18.17). Each `OwnHostKeyRecord` is 73 bytes: the 33-byte host key, the 8-byte big-endian sequence and the 32-byte preimage digest. The bounds 16 are `MAX_ROOT_SET_SIZE` and `MAX_NEXT_SET_SIZE`. The decoder refuses, and never substitutes a default for, a value with an unknown version; a truncated value or one with trailing bytes; a count outside its range; a root index at or above `MAX_ROOT_SET_SIZE`, or one that repeats; a `member` at or above `MAX_NEXT_SET_SIZE`, or one that repeats; an entry whose identifier differs from the key's; and two entries of one list that carry the same digest.
 
 The device's whole state for an identity sits under one key because a put of a single key is the only atomic write every `Storage` backend offers (the Merkle event log entries below rely on the same property), and R10 clears a `KeptComposition` in the same transaction as the device's `PendingSignatureRecord`. `Identity::create` writes the record once, holding the key handles and the inception's `KeptComposition`, before it returns. `Identity::abandon_pending` on an inception composition destroys the keys that composition minted and then writes the record without the entry, which for an inception deletes the key: a crash between the two steps leaves a record naming destroyed keys, which a retry clears, where the reverse order would leave keys no record names. `Identity::cosign` writes the `PendingSignatureRecord` list. The handles are key ids and carry no secret: a `NextSetKeyHandle` reaches its key only through the next-set custody's own authority, so a reader of this store gains no recovery authority from the record (`09-security-model.md` §9.7.4.1 item 3a). A device that only cosigns with a root member writes a record with no `#active` handle and no next-set handle.
 
@@ -184,11 +185,13 @@ The device's whole state for an identity sits under one key because a put of a s
 
 ```
 0x01
-‖ u8 n_next (0..=1)   ‖ n_next × BE64 NextSetKeyHandle
+‖ u8 n_next (0..=32)  ‖ n_next × (u8 member ‖ BE64 NextSetKeyHandle)
 ‖ u8 n_keys (0..=2)   ‖ n_keys × BE64 KeyHandle
 ```
 
-The decoder refuses, and never substitutes a default for, a value with an unknown version, a truncated value or one with trailing bytes, and a count outside its range. `create` writes the record with both counts 0 before it generates any key. After each generation, it rewrites the record with the new handle before it starts the next generation: the next-set member, then `#0`, then `#active`. After it writes the device record, it deletes the creation record, and the device record then names every key. A failure at any step, or a panic, makes `create` destroy every key it minted, delete the device record where it wrote one, and then delete the creation record; a key it fails to destroy stays named in the creation record and in the error `create` returns (`03-identity.md` §3.10.10). A creation record that a crash, a runtime shutdown or a failed cleanup left behind is what `Identity::unfinished` lists as `Unfinished::Creation`, and `Identity::abandon_unfinished` destroys every key it names and then deletes it, treating a handle its custody no longer holds as destroyed. `create` reads the record back before each rewrite and before its delete, and fails where the record is gone, because `abandon_unfinished` has destroyed the keys it named. A crash after a custody generates a key and before the rewrite that names it leaves that one key named by no record. No write can close that window, because no write can name a key before its custody returns the handle.
+A copyable member names two handles, the generated one and the one its probe restore returned, so the count reaches twice `MAX_NEXT_SET_SIZE`. The record carries no commitment, because a copyable key has no public key until its seal.
+
+The decoder refuses, and never substitutes a default for, a value with an unknown version, a truncated value or one with trailing bytes, and a count outside its range. `create` writes the record with both counts 0 before it generates any key. After each generation, it rewrites the record with the new handle before it starts the next generation: each next-set member in list order, each copyable member's probe handle after its seal, then `#0`, then `#active`. After it writes the device record, it deletes the creation record, and the device record then names every key. A failure at any step, or a panic, makes `create` destroy every key it minted, delete the device record where it wrote one, and then delete the creation record; a key it fails to destroy stays named in the creation record and in the error `create` returns (`03-identity.md` §3.10.10). A creation record that a crash, a runtime shutdown or a failed cleanup left behind is what `Identity::unfinished` lists as `Unfinished::Creation`, and `Identity::abandon_unfinished` destroys every key it names and then deletes it, treating a handle its custody no longer holds as destroyed. `create` reads the record back before each rewrite and before its delete, and fails where the record is gone, because `abandon_unfinished` has destroyed the keys it named. A crash after a custody generates a key and before the rewrite that names it leaves that one key named by no record. No write can close that window, because no write can name a key before its custody returns the handle.
 
 **Zero-padded sequences.** Event sequence numbers and private state sequence numbers use `:020d` formatting (20-digit zero-padded decimal). This ensures lexicographic ordering matches numeric ordering, enabling efficient range queries via `list_keys`. Example: event 42 is stored at `context/{id}/event/00000000000000000042`.
 
@@ -413,10 +416,6 @@ impl<S: Storage> ProtocolRepository<S> {
 ```
 
 Most `ProtocolRepository` methods translate to one or two `Storage` trait calls using the key convention from section 17.3. Some make more: an event log replace makes one put per unit plus the `head` put, and a load lists and reads every unit. There is no query optimizer, no batch API, and no transaction boundary; no method relies on `delete_prefix` being atomic. If performance profiling reveals hot paths, batch writes can be added to `Storage` as an optional method with a default implementation that loops (Phase 6).
-
-**Exception to `ProtocolRepository` as the single interface.** One subsystem accesses `Storage` directly rather than through `ProtocolRepository` domain methods:
-
-1. **Identity bootstrap persistence.** `ApplicationNode` reads/writes the `scp/identity` key via `Storage` directly because identity bootstrap is a pre-DID operation — the identity must be loaded before any DID is known, before contexts exist, and before `ProtocolRepository` domain methods can be used (since they are keyed by DID or context_id). This is infrastructure-level metadata, not protocol state. The value is still wrapped in a `StoredValue` version envelope and serialized with MessagePack, consistent with §17.5.
 
 ### Module Structure
 
@@ -1273,7 +1272,7 @@ For each unresolved saga:
 
 ## 17.17 Capability Selection Is Mandatory, Fails Closed, and Never Defaults
 
-Storage (§17.6) is one instance of a rule that governs **every provider capability** in SCP. A *provider capability* is any pluggable dependency the system resolves to a concrete implementation at construction time and that carries a runtime "which implementation?" choice: client storage (§17.6), relay blob storage (§17.7), identity resolution (`03-identity.md` §3.10), the witness per-subject store (§17.17.4), key custody (§17.8), device attestation, the relay querier, and the three relay push capabilities of §17.17.5 (the push registration store, the push senders, and the push signature verifier) are the current set. Each such capability falls under the normative rule stated here.
+Storage (§17.6) is one instance of a rule that governs **every provider capability** in SCP. A *provider capability* is any pluggable dependency the system resolves to a concrete implementation at construction time and that carries a runtime "which implementation?" choice: client storage (§17.6), relay blob storage (§17.7), identity resolution (`03-identity.md` §3.10), key custody (§17.8), device attestation, the relay querier, and the three relay push capabilities of §17.17.5 (the push registration store, the push senders, and the push signature verifier) are the current set. Each such capability falls under the normative rule stated here.
 
 §17.6 ("First-Party Storage Adapters") is the **first and canonical instance** of this rule. The sub-rules it states for storage — *Storage Selection Is Mandatory*, *Storage Selection Fails Closed*, *The Runtime Never Defaults Storage*, and *In-Memory Storage Is Dev/Test-Only* — are the storage specialization of the general requirements below. Storage got this discipline first; every other provider capability is held to the same standard.
 
@@ -1291,7 +1290,7 @@ These three requirements are exactly the three §17.6 states for storage, lifted
 
 ### 17.17.2 Security Classification of Development Arms
 
-Many capabilities ship a development/in-memory arm — an implementation intended for testing, CI, or local development. Every such arm MUST be classified, and its classification decides how — and whether — it may exist in a shipped production artifact. The classification is **mandatory before the capability ships**: every provider capability enumerated in §17.17 (client storage, relay blob storage, identity resolution, the witness per-subject store, key custody, device attestation, relay querier, and the three relay push capabilities of §17.17.5) MUST have its development arm classified as durability-only or nullifier before that capability is present on any shipped path. A capability shipping with an *unclassified* development arm — one whose classification has never been recorded, so no one has decided whether it is a nullifier — is itself a violation of this section, independent of what the arm later turns out to be: the absence of a classification is a decision not made, which SCP-CAPSEL-8000's "no silent selection" forbids at the classification level.
+Many capabilities ship a development/in-memory arm — an implementation intended for testing, CI, or local development. Every such arm MUST be classified, and its classification decides how — and whether — it may exist in a shipped production artifact. The classification is **mandatory before the capability ships**: every provider capability enumerated in §17.17 (client storage, relay blob storage, identity resolution, key custody, device attestation, relay querier, and the three relay push capabilities of §17.17.5) MUST have its development arm classified as durability-only or nullifier before that capability is present on any shipped path. A capability shipping with an *unclassified* development arm — one whose classification has never been recorded, so no one has decided whether it is a nullifier — is itself a violation of this section, independent of what the arm later turns out to be: the absence of a classification is a decision not made, which SCP-CAPSEL-8000's "no silent selection" forbids at the classification level.
 
 **SCP-CAPSEL-8010 — Every development arm carries exactly one of two classifications.** A capability's in-memory/development arm is either:
 
@@ -1313,25 +1312,11 @@ Identity resolution (`03-identity.md` §3.10) — reading an identity's key-even
 **SCP-CAPSEL-8013 — An in-memory identity-resolution backend is a security nullifier, categorically more dangerous than in-memory storage.** Such a backend preserves the self-certification of any key-event record it happens to hold — the resolver still recomputes the identifier from the inception event and verifies every event (`09-security-model.md` §9.6.1) — but **reachability and freshness are network properties**, and an in-memory backend destroys both: a publish reaches no peer, and a resolve sees no peer's writes. Under it, publishing a key event silently no-ops — a rotation or a `Compromised{from: N}` assertion (`09-security-model.md` §9.7.1) lands in a process-local map no other resolver ever consults. The harm is twofold and precise:
 
 - **Silent false success.** The SDK reports a successful publish while no relay received the record. The identity spec's anti-segmentation invariant makes publication to the identity's own relays and to the bootstrap fallback set a MUST and requires a cycle that no fallback relay accepted to be reported to the caller as a failed publication (`03-identity.md` §3.10); an in-memory arm reports the opposite, so the controller believes a chain is resolvable that no stranger can reach. The nullifier is the *silence*, not the reduced reach.
-- **Loss of the suppression resistance the relay layer supplies.** Against real relays an attacker must reduce the entries that still serve a chain — across an identity's own relays and the fallback set together, because a resolver reads both — below the two R11's first-contact floor requires, and a first contact that does not meet that floor returns `Inconclusive{SingleSource}` rather than a key state (`09-security-model.md` §9.7.4.2 R11). An in-memory arm contributes nothing to that redundancy: it presents one process-local source as though it were the network, so a resolver reads a stale-or-absent key state that still verifies by signature and a first contact never learns it had one source.
+- **Loss of the suppression resistance the relay layer supplies.** Against real relays an attacker must reduce the entries that still serve a chain — across an identity's own relays and the fallback set together, because a resolver reads both — below the `FIRST_CONTACT_FLOOR` listed URLs R11's first-contact floor requires, and a first contact that does not meet that floor returns `Inconclusive{BelowFloor}` rather than a key state (`09-security-model.md` §9.7.4.2 R11). An in-memory arm contributes nothing to that redundancy: it presents one process-local source as though it were the network, so a resolver reads a stale-or-absent key state that still verifies by signature and a first contact never learns it had one source.
 
 Because its publish reports success while doing nothing and its resolve contributes no freshness, an in-memory identity-resolution arm fails **open**. That is the sharp contrast with in-memory storage (§17.6), which fails **closed**: a restarted node with lost state cannot silently present a false guarantee, it simply has no state. An in-memory identity-resolution arm is therefore a **security nullifier**, not a durability-only affordance, and is governed by SCP-CAPSEL-8012 (provably absent from shipped production artifacts), not SCP-CAPSEL-8011.
 
 This is the determination the general rule exists to force. Two capabilities can each offer an "in-memory" arm, and one (storage) is a legitimate development affordance while the other (identity resolution) is a shipped-artifact security hole. Uniformly treating both as "just the dev backend" is the error §17.17 closes: the durability-only-vs-nullifier classification MUST be made explicitly, per capability, against the property that capability is responsible for — never assumed uniform across capabilities because they share the label "in-memory."
-
-
-### 17.17.4 The Witness's Per-Subject Store Is an Instance — and Its In-Memory Arm Is a Nullifier
-
-A relay an identity designates as a witness keeps the durable per-subject record `09-security-model.md` §9.7.4.3 states, for at most the subjects §9.18.17's `MAX_SUBJECTS_PER_WITNESS` row registers. A witness that lost one field of that record cosigns a fork it would otherwise refuse, so the record's durability is what this section governs. That store is a provider capability, so §17.17.1 governs its backend selection exactly as it governs storage.
-
-**SCP-CAPSEL-8014 — an in-memory witness per-subject store is a security nullifier.** The store is the input to the one check that carries the witness layer's security property: a witness refuses to cosign a chain that does not carry the head it last cosigned. A witness that lost that record and cosigns anyway signs a fork, so the arm keeps producing signatures while those signatures stop meaning what they claim. The harm has the two parts SCP-CAPSEL-8013 names for identity resolution:
-
-- **Silent false success.** The requester receives a valid signature and nothing in the exchange reports that the check ran against an empty store. The nullifier is the silence.
-- **Loss of the equivocation evidence the layer supplies.** Against a durable store a party that forks a subject's chain below a cosigned head is refused and a conflict statement records the attempt; against a store that restarts empty that party waits for a restart, and no conflict statement records anything.
-
-**The arm fails open**, so SCP-CAPSEL-8012 governs it — provably absent from a shipped production artifact — rather than SCP-CAPSEL-8011, and the shipped-feature-graph gate of ADR-062, capability injection, therefore sees the witness store as a classified capability.
-
-**Re-seeding rescues no in-memory arm.** A witness that lost its store cannot enumerate the subjects whose heads it published, because each head's address derives from its subject's identifier, so §9.7.4.3's case 1 seeds it from the chain the requester offers. An arm that starts empty takes that path on every restart, refuses nothing, and re-seeds from the next divergent chain. A durable arm carries its floor across a restart and refuses it.
 
 
 ### 17.17.5 The Relay's Push Capabilities Are Instances

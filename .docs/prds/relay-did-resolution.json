@@ -75,23 +75,17 @@
     {
       "id": "gate-relayres-11",
       "name": "Witness (one check, durable state, scp:wit: and scp:wcf: publication)",
-      "stories": [
-        "SCP-RELAYRES-011"
-      ]
+      "stories": []
     },
     {
       "id": "gate-relayres-12",
       "name": "Relay-list record and relay_list outlet",
-      "stories": [
-        "SCP-RELAYRES-012"
-      ]
+      "stories": []
     },
     {
       "id": "gate-relayres-13",
       "name": "Relay-list pointer reader replacing FALLBACK_RELAYS",
-      "stories": [
-        "SCP-RELAYRES-013"
-      ]
+      "stories": []
     }
   ],
   "stories": [
@@ -311,7 +305,7 @@
         "crates/scp-ffi/napi/src/server.rs",
         "crates/scp-ffi/uniffi/src/server.rs"
       ],
-      "description": "The WRITE-path MACHINERY for relay resolution (§3.10.5 step 4) — NOT relay reachability. Read the scope boundary first: this story builds the publisher, fixes the republish loop, constructs the production `RepublishManager`, and fixes the root-cause defects in the node's publish path that the write path structurally depends on. It does NOT make DID records reach relays, because nothing in it establishes a relay-CLIENT connection to bind onto the publisher. That binding is SCP-RELAYRES-006, for which this story is a prerequisite and which delivers the end-to-end reachability. An earlier revision of this description claimed the story wired the manager \"so a node actually publishes its own key-event record to relays\" and was \"the story that makes DID records reach relays at all\" — that claim was FALSE and is retracted: with zero bound relays every relay publish fails closed with the empty-relay-set variant `IdentityError::NoRelayBound` (as distinct from `IdentityError::RelayPublishFailed`, which is returned only when relays ARE bound and every one of them rejects). \n\nREJECTED DESIGN — the one-shot relay latch. An interim revision of this story (and the code it governed) gated the relay arm on a `bound_relay_count()` readiness sample taken ONCE at `RepublishManager` construction, and called `RepublishConfig::disable_relay()` when the sample was zero. That was unfixable by construction: the sample necessarily ran before any relay-client connection could exist, so the arm could never be true and — being latched off — could never be woken. A later revision proposed re-evaluating the sample on every relay tick; that is ALSO rejected, because it keeps a readiness gate the arm does not need. Both are superseded by the shipped design below. No accessor named `bound_relay_count` exists in the shipped code, and no scheduling decision reads a relay count. \n\nSHIPPED DESIGN — schedule unconditionally, fail closed per tick, self-heal. The relay arm is scheduled whenever the node has a published signed record, with NO readiness sample of any kind. `TransportRelayPublisher::publish` fails closed with a typed `IdentityError::NoRelayBound` while no relay is bound (reserving `IdentityError::RelayPublishFailed` for the case where relays ARE bound and all of them reject); `relay_republish_loop` treats that as a failure and backs off 30s doubling to a 30-minute cap, so an unbound relay costs at most one no-op wakeup per 30 minutes, and fires `RelayPublishDegraded` through the warning callback once consecutive total failures reach `DEGRADED_THRESHOLD`. A relay bound LATER — by SCP-RELAYRES-006, on the same shared publisher instance — self-heals the arm on its next tick, with no manager reconstruction and no re-drive. `RepublishConfig::disable_relay()` is reserved for a DELIBERATE user opt-out (§3.10.6, which mandates a warning); an unbound layer is not one, so the production path MUST NOT call it and no §3.10.6 layer-disabled warning is emitted while merely unbound. \n\nThis story delivers: (a) a real production `RelayPublisher` in scp-transport that encodes an already-validated `KeyEventRecordV2` (SCP-RELAYRES-001) and PUBLISHes the frame bytes at the key-event routing_id via the `publish_raw` transport path (SCP-RELAYRES-002) — the relay blob MUST be the KeyEventRecordV2 frame, not the bare chain bytes and not an OuterEnvelope (§9.10.12 publish contract) — fanning out to every bound relay, reporting `RelayPublishOutcome { accepted, attempted }` so a PARTIAL accept is surfaced as §3.10.8 suppression rather than counted as success, and failing closed when zero relays accept; (b) the relay-republish loop building and publishing the full frame from the `RepublishEntry`'s (public_key, signature, sequence, document_bytes), so signature and sequence are no longer dropped; (c) the production `RepublishManager` at the node/self-host construction site (crates/scp-node/src/self_host.rs), running the self-observation cadence of `09-security-model.md` §9.7.4.2 R10 — no less often than the witnessing interval the key state names and on every launch — as the one republish arm. **That cadence fetches from every entry of the publication set and takes the act `09-security-model.md` §9.7.4.2 R10 names for each reach and each relation; SCP-007 owns the cadence.** \n\nROOT-CAUSE FIXES the write path required (all shipped in this story, not a separate one — see `details.scopeException`). The write path cannot publish a frame it cannot build, and cannot keep publishing the right frame if its source is a build-time snapshot: (d) `IdentityBackend::publish` returns a `PublishOutcome` (`03-identity.md` §3.10.10) and the signing step returns the signed key event it already computed, so the chain segment is an OUTPUT of signing and re-deriving it by resolving the node's own record back off the network is structurally impossible — the read-back made republishing depend on a remote read succeeding, pinned whatever a responder returned, and froze at the first read so an in-lifetime rotation was never re-seeded; (e) the node's published state — the signed record, the service record the dev API serves, and the relay URL `.well-known/scp` advertises — is read from LIVE slots rather than build-time snapshots, with a single object-safe publish seam as the only production writer, so a NAT tier change (§10.12.1 \"Tier changes are transparent — the service record is rewritten with the new relay address at an incremented sequence\") re-points every consumer instead of leaving the relay arm pushing a superseded frame, which a validating relay rejects and the arm miscounts as a publish failure; the tier-change endpoint is routed through that same seam rather than publishing around it; (f) `HealingPublisher::heal` takes an indivisible `&KeyEventRecordV2` rather than loose positional fields, so §3.10.7 protocol-level healing cannot silently reorder or mix them, and a framing failure is the typed `IdentityError::DidRecordFramingFailed`; (g) the DID routing-ID derivations are defined exactly once and shared by all three consumers — the relay WRITE path, relay DID-record ADMISSION, and `BRIDGE_REGISTER` — so the write path and the admission check cannot drift (§10.12.4.1 forbids conflating derivations). \n\nThe InMemoryRelayPublisher default was already severed and demoted to test-harness-only by SCP-CAPINJECT-011 (cross-PRD dependency); this story supplies the real `R` the severed API now requires, and is the first production `RepublishManager` construction site to exist — which supersedes that story's AC4 (see the CAPINJECT PRD `details`). Relay PUBLISH at DID create/update (§3.10.5 step 3a) is SCP-RELAYRES-008, not this story: this story owns the REPUBLISH cycle only.",
+      "description": "The WRITE-path MACHINERY for relay resolution (§3.10.5 step 4) — NOT relay reachability. Read the scope boundary first: this story builds the publisher, fixes the republish loop, constructs the production `RepublishManager`, and fixes the root-cause defects in the node's publish path that the write path structurally depends on. It does NOT make DID records reach relays, because nothing in it establishes a relay-CLIENT connection to bind onto the publisher. That binding is SCP-RELAYRES-006, for which this story is a prerequisite and which delivers the end-to-end reachability. An earlier revision of this description claimed the story wired the manager \"so a node actually publishes its own key-event record to relays\" and was \"the story that makes DID records reach relays at all\" — that claim was FALSE and is retracted: with zero bound relays every relay publish fails closed with the empty-relay-set variant `IdentityError::NoRelayBound` (as distinct from `IdentityError::RelayPublishFailed`, which is returned only when relays ARE bound and every one of them rejects). \n\nREJECTED DESIGN — the one-shot relay latch. An interim revision of this story (and the code it governed) gated the relay arm on a `bound_relay_count()` readiness sample taken ONCE at `RepublishManager` construction, and called `RepublishConfig::disable_relay()` when the sample was zero. That was unfixable by construction: the sample necessarily ran before any relay-client connection could exist, so the arm could never be true and — being latched off — could never be woken. A later revision proposed re-evaluating the sample on every relay tick; that is ALSO rejected, because it keeps a readiness gate the arm does not need. Both are superseded by the shipped design below. No accessor named `bound_relay_count` exists in the shipped code, and no scheduling decision reads a relay count. \n\nSHIPPED DESIGN — schedule unconditionally, fail closed per tick, self-heal. The relay arm is scheduled whenever the node has a published signed record, with NO readiness sample of any kind. `TransportRelayPublisher::publish` fails closed with a typed `IdentityError::NoRelayBound` while no relay is bound (reserving `IdentityError::RelayPublishFailed` for the case where relays ARE bound and all of them reject); `relay_republish_loop` treats that as a failure and backs off 30s doubling to a 30-minute cap, so an unbound relay costs at most one no-op wakeup per 30 minutes, and fires `RelayPublishDegraded` through the warning callback once consecutive total failures reach `DEGRADED_THRESHOLD`. A relay bound LATER — by SCP-RELAYRES-006, on the same shared publisher instance — self-heals the arm on its next tick, with no manager reconstruction and no re-drive. `RepublishConfig::disable_relay()` is reserved for a DELIBERATE user opt-out (§3.10.6, which mandates a warning); an unbound layer is not one, so the production path MUST NOT call it and no §3.10.6 layer-disabled warning is emitted while merely unbound. \n\nThis story delivers: (a) a real production `RelayPublisher` in scp-transport that encodes an already-validated `KeyEventRecordV2` (SCP-RELAYRES-001) and PUBLISHes the frame bytes at the key-event routing_id via the `publish_raw` transport path (SCP-RELAYRES-002) — the relay blob MUST be the KeyEventRecordV2 frame, not the bare chain bytes and not an OuterEnvelope (§9.10.12 publish contract) — fanning out to every bound relay, reporting `RelayPublishOutcome { accepted, attempted }` so a PARTIAL accept is surfaced as §3.10.8 suppression rather than counted as success, and failing closed when zero relays accept; (b) the relay-republish loop building and publishing the full frame from the `RepublishEntry`'s (public_key, signature, sequence, document_bytes), so signature and sequence are no longer dropped; (c) the production `RepublishManager` at the node/self-host construction site (crates/scp-node/src/self_host.rs), running the self-observation cadence of `09-security-model.md` §9.7.4.2 R10 — at least once per `SELF_OBSERVATION_INTERVAL` and on every launch — as the one republish arm. **That cadence fetches from every entry of the publication set and takes the act `09-security-model.md` §9.7.4.2 R10 names for each reach and each relation; SCP-007 owns the cadence.** \n\nROOT-CAUSE FIXES the write path required (all shipped in this story, not a separate one — see `details.scopeException`). The write path cannot publish a frame it cannot build, and cannot keep publishing the right frame if its source is a build-time snapshot: (d) `IdentityBackend::publish` returns a `PublishOutcome` (`03-identity.md` §3.10.10) and the signing step returns the signed key event it already computed, so the chain segment is an OUTPUT of signing and re-deriving it by resolving the node's own record back off the network is structurally impossible — the read-back made republishing depend on a remote read succeeding, pinned whatever a responder returned, and froze at the first read so an in-lifetime rotation was never re-seeded; (e) the node's published state — the signed record, the service record the dev API serves, and the relay URL `.well-known/scp` advertises — is read from LIVE slots rather than build-time snapshots, with a single object-safe publish seam as the only production writer, so a NAT tier change (§10.12.1 \"Tier changes are transparent — the service record is rewritten with the new relay address at an incremented sequence\") re-points every consumer instead of leaving the relay arm pushing a superseded frame, which a validating relay rejects and the arm miscounts as a publish failure; the tier-change endpoint is routed through that same seam rather than publishing around it; (f) `HealingPublisher::heal` takes an indivisible `&KeyEventRecordV2` rather than loose positional fields, so §3.10.7 protocol-level healing cannot silently reorder or mix them, and a framing failure is the typed `IdentityError::DidRecordFramingFailed`; (g) the DID routing-ID derivations are defined exactly once and shared by all three consumers — the relay WRITE path, relay DID-record ADMISSION, and `BRIDGE_REGISTER` — so the write path and the admission check cannot drift (§10.12.4.1 forbids conflating derivations). \n\nThe InMemoryRelayPublisher default was already severed and demoted to test-harness-only by SCP-CAPINJECT-011 (cross-PRD dependency); this story supplies the real `R` the severed API now requires, and is the first production `RepublishManager` construction site to exist — which supersedes that story's AC4 (see the CAPINJECT PRD `details`). Relay PUBLISH at DID create/update (§3.10.5 step 3a) is SCP-RELAYRES-008, not this story: this story owns the REPUBLISH cycle only.",
       "acceptanceCriteria": [
         "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Real production RelayPublisher in scp-transport: `grep -rn 'impl RelayPublisher for' crates/scp-transport/src` matches a real (non-InMemory, non-test) publisher; it encodes the already-validated frame itself and publishes the ENCODED bytes — `grep -n 'record.encode()' crates/scp-transport/src/native/relay_publisher.rs` matches and `grep -n 'record.value()' crates/scp-transport/src/native/relay_publisher.rs` returns 0 (never the bare document bytes, §9.10.12) — addresses the blob via the shared `did_record_routing_id` derivation, and calls `publish_raw`; the module is registered in native/mod.rs. A test asserts the published blob decodes and is admitted by the relay-side DID-record validation path (`published_frame_is_admitted_by_relay_validation`). (Note 2026-10-21: SCP-RELAYRES-010 replaces `crates/scp-transport/src/relay/did_record_validation.rs` with `crates/scp-transport/src/relay/key_event_validation.rs`, and the admission path this test exercises is the one that file implements.))",
         "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Republish loop publishes the full frame (signature/sequence no longer dropped): a test drives the relay-republish path with a recording publisher and asserts the published blob decodes via `KeyEventRecordV2::decode` into the SAME identifier and chain segment as the source `RepublishEntry` (`relay_republish_publishes_full_frame_not_bare_document_bytes`, crates/scp-identity/src/republish.rs); an entry that cannot be framed fails closed with the relay arm disabled for that identity rather than publishing something else (`relay_republish_fails_closed_on_unframeable_entry`).)",
@@ -530,11 +524,11 @@
         "crates/scp-node/src/lib.rs",
         "crates/scp-transport/src/config.rs"
       ],
-      "description": "SCP-RELAYRES-006 binds the ONE relay the self-host node runs itself (§18.5.2). This story adds the relays it does NOT run: the identity's own external relays and the bootstrap/fallback set, which is what §3.10.2 \"Multi-relay\" requires (\"Identity owners SHOULD publish to multiple relays — their own relays plus bootstrap relays from the fallback relay list (§18.5.1) — for availability and suppression resistance\") and what §3.10.4 step 3a queries (\"identity's published relays if known, else bootstrap relays from §18.5.1\"). Two independent gaps make the §18.5.1 chain dead today: (1) `NodeConfig` (crates/scp-node/src/config.rs) has NO relay-URL field — `bind_addr` is the relay SERVER's listen address, not a client relay set — so §18.5.1 level 1 (\"Explicit configuration. Relay URLs provided directly in TransportConfig at SDK initialization\") is unreachable from the node surface; (2) `DefaultRelayResolver` and `FALLBACK_RELAYS` (crates/scp-transport/src/config.rs) implement all five levels and are unit-tested, and `DefaultRelayResolver`/`ResolveRelays` are re-exported from crates/scp-transport/src/lib.rs — but the resolver is never CONSTRUCTED outside its own unit tests, so no shipped code path ever runs the chain. This story: (a) add an explicit `relay_urls: Vec<String>` field to `NodeConfig`, defaulted to empty by `NodeConfig::defaults` and threaded END-TO-END — explicitly NOT the carried-but-dropped shape `dht_gateways` currently has (that field is documented as \"carried but not yet threaded end-to-end\" and dropped in `split_config`; repeating it here would ship a config knob that silently does nothing); (b) drive `DefaultRelayResolver` from the node with level 1 = the new field and levels 2-5 wired to their real providers, logging the §18.5.1 warning when the chain falls through to the community relay list, which SCP-RELAYRES-013 supplies from the relay-list context in place of the hardcoded `FALLBACK_RELAYS`; (c) open one `NativeRelayAdapter` connection per resolved relay URL and bind each onto the SAME shared `TransportRelayPublisher` and `TransportRelayQuerier` instances SCP-RELAYRES-006 established — one connection set feeding both halves, additively with the loopback binding; (d) pass the full resolved set (loopback + external + bootstrap) as the `DualLayerResolver`'s bootstrap-relay list. A relay that fails to connect is skipped and logged, never bound and never fatal (§3.10.8 \"Relay unresponsive, slow, or withholding\": a single bad relay must not block resolution or startup). Scope boundary: WHEN a DID record is published (create/update vs the republish cycle) is SCP-RELAYRES-004 (republish) and SCP-RELAYRES-008 (create/update); this story owns WHICH relays receive it.",
+      "description": "SCP-RELAYRES-006 binds the ONE relay the self-host node runs itself (§18.5.2). This story adds the relays it does NOT run: the identity's own external relays and the bootstrap/fallback set, which is what §3.10.2 \"Multi-relay\" requires (\"Identity owners SHOULD publish to multiple relays — their own relays plus bootstrap relays from the fallback relay list (§18.5.1) — for availability and suppression resistance\") and what §3.10.4 step 3a queries (\"identity's published relays if known, else bootstrap relays from §18.5.1\"). Two independent gaps make the §18.5.1 chain dead today: (1) `NodeConfig` (crates/scp-node/src/config.rs) has NO relay-URL field — `bind_addr` is the relay SERVER's listen address, not a client relay set — so §18.5.1 level 1 (\"Explicit configuration. Relay URLs provided directly in TransportConfig at SDK initialization\") is unreachable from the node surface; (2) `DefaultRelayResolver` and `FALLBACK_RELAYS` (crates/scp-transport/src/config.rs) implement all five levels and are unit-tested, and `DefaultRelayResolver`/`ResolveRelays` are re-exported from crates/scp-transport/src/lib.rs — but the resolver is never CONSTRUCTED outside its own unit tests, so no shipped code path ever runs the chain. This story: (a) add an explicit `relay_urls: Vec<String>` field to `NodeConfig`, defaulted to empty by `NodeConfig::defaults` and threaded END-TO-END — explicitly NOT the carried-but-dropped shape `dht_gateways` currently has (that field is documented as \"carried but not yet threaded end-to-end\" and dropped in `split_config`; repeating it here would ship a config knob that silently does nothing); (b) drive `DefaultRelayResolver` from the node with level 1 = the new field and levels 2-5 wired to their real providers, logging the §18.5.1 warning when the chain falls through to the community relay list, which the node list of SCP-368 replaces together with the hardcoded `FALLBACK_RELAYS`; (c) open one `NativeRelayAdapter` connection per resolved relay URL and bind each onto the SAME shared `TransportRelayPublisher` and `TransportRelayQuerier` instances SCP-RELAYRES-006 established — one connection set feeding both halves, additively with the loopback binding; (d) pass the full resolved set (loopback + external + bootstrap) as the `DualLayerResolver`'s bootstrap-relay list. A relay that fails to connect is skipped and logged, never bound and never fatal (§3.10.8 \"Relay unresponsive, slow, or withholding\": a single bad relay must not block resolution or startup). Scope boundary: WHEN a DID record is published (create/update vs the republish cycle) is SCP-RELAYRES-004 (republish) and SCP-RELAYRES-008 (create/update); this story owns WHICH relays receive it.",
       "acceptanceCriteria": [
         "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: `NodeConfig` gains an explicit relay-URL field: `grep -n 'pub relay_urls' crates/scp-node/src/config.rs` matches a `Vec<String>` field, `NodeConfig::defaults` initialises it to an empty vec (grep the initialiser), and the field is threaded end-to-end — a test builds a node with `relay_urls: vec![reachable_url]` and asserts that URL is bound on BOTH the shared publisher and the shared querier after start (it is not dropped in `split_config` the way `dht_gateways` is).)",
         "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: §18.5.1 chain has a production caller: `grep -rn 'DefaultRelayResolver' crates/scp-node/src` matches at least one non-test line; a test asserts level 1 (explicit `relay_urls`) short-circuits levels 2-5 (no DID-document, `.well-known`, or peer lookup is performed when explicit URLs are supplied).)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Level-5 fallback warns: a test with no explicit URLs and no level 2-4 provider result asserts the resolver returns the URLs of the community relay list the SDK holds (SCP-RELAYRES-013) AND emits the §18.5.1 warning (\"the community relay list, last, with a warning\").)",
+        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Level-5 fallback warns: a test with no explicit URLs and no level 2-4 provider result asserts the resolver returns the URLs of the community relay list the SDK holds AND emits the §18.5.1 warning (\"the community relay list, last, with a warning\").)",
         "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Every resolved relay is bound, not just the first: a test with three reachable resolved relay URLs asserts the shared `TransportRelayPublisher`'s observability count accessor (SCP-RELAYRES-006) reports exactly 3, all three URLs are bound on the querier, and a single `RelayPublisher::publish` reaches all three — the returned `RelayPublishOutcome` is `accepted == 3, attempted == 3` and every one of the three recording relays holds the frame (§3.10.2 \"Multi-relay\", multi-relay publishing for suppression resistance).)",
         "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Resolver queries the resolved set, not just the loopback: the node's `DualLayerResolver` is constructed with the full resolved relay URL set — a test where a DID's record exists ONLY on an external relay asserts it resolves with `ResolutionSource::ScpRelay { relay_url }` equal to that external relay's URL (§3.10.4 step 3a).)",
         "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: A failing relay is skipped, never phantom-bound, never fatal: a test with one reachable and one unreachable relay URL asserts the node still starts, the observability count accessor reports exactly 1, the unreachable URL has NO binding on either the publisher or the querier, and the connect failure is logged (§3.10.8 — one bad relay cannot block a result from another).)",
@@ -543,14 +537,13 @@
       ],
       "actionItems": [
         "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Add `pub relay_urls: Vec<String>` to `NodeConfig` (crates/scp-node/src/config.rs), initialise it to an empty vec in `NodeConfig::defaults`, and thread it through `split_config` and the node build path end-to-end — do not repeat the carried-but-dropped `dht_gateways` shape.)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Construct and drive `DefaultRelayResolver` (crates/scp-transport/src/config.rs) from the node: level 1 from the new `relay_urls`, levels 2-4 from the node's DID resolver / `.well-known` fetcher / peer provider, level 5 the community relay list SCP-RELAYRES-013 supplies, with the §18.5.1 warning.)",
+        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Construct and drive `DefaultRelayResolver` (crates/scp-transport/src/config.rs) from the node: level 1 from the new `relay_urls`, levels 2-4 from the node's DID resolver / `.well-known` fetcher / peer provider, level 5 the community relay list, with the §18.5.1 warning.)",
         "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Open one `NativeRelayAdapter` connection per resolved relay URL and bind each onto the SAME shared `TransportRelayPublisher` and `TransportRelayQuerier` instances from SCP-RELAYRES-006 (additive to the loopback binding); skip and log any URL that fails to connect.)",
         "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Pass the full resolved relay URL set (loopback + external + bootstrap) as the `DualLayerResolver` bootstrap-relay argument in crates/scp-node/src/self_host.rs.)",
         "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Write the config-threading, level-1-short-circuit, level-5-warning, multi-bind, external-relay-resolution, and unreachable-relay tests; run full CI + review roster.)"
       ],
       "blockedBy": [
-        "SCP-RELAYRES-006",
-        "SCP-RELAYRES-013"
+        "SCP-RELAYRES-006"
       ],
       "sources": [
         {
@@ -573,7 +566,7 @@
       "details": {
         "phase": "2",
         "feature": "issue #482 — relay-based DID resolution (Model B)",
-        "revives_dead_code": "DefaultRelayResolver (crates/scp-transport/src/config.rs) — written, unit-tested and re-exported from scp-transport's lib.rs, but never constructed outside its own unit tests before this story. FALLBACK_RELAYS is not revived: SCP-RELAYRES-013 deletes it, because the SDK ships no relay list (§18.5.1).",
+        "revives_dead_code": "DefaultRelayResolver (crates/scp-transport/src/config.rs) — written, unit-tested and re-exported from scp-transport's lib.rs, but never constructed outside its own unit tests before this story. FALLBACK_RELAYS is not revived: SCP-368 deletes it, because the SDK ships no relay list (§18.5.1).",
         "anti_pattern_to_avoid": "NodeConfig.dht_gateways is carried but dropped in split_config; relay_urls MUST be threaded end-to-end, not shape-complete-only",
         "superseded_by": [
           "SCP-368",
@@ -779,199 +772,6 @@
         {
           "file": ".docs/adrs/ADR-063-inception-derived-identity-key-event-log.md",
           "section": "### The relay's storage policy moved to the relay ADR on 2026-09-21"
-        }
-      ],
-      "details": {
-        "superseded_by": [
-          "SCP-368",
-          "SCP-007",
-          "SCP-378"
-        ],
-        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them; the status field records what shipped before the withdrawal."
-      }
-    },
-    {
-      "id": "SCP-RELAYRES-011",
-      "title": "Implement the witness: the one check, durable per-subject state, seeding, and publication of cosigned heads and conflict statements",
-      "gate": "gate-relayres-11",
-      "priority": "P1",
-      "severity": "major",
-      "status": "pending",
-      "files": [
-        "crates/scp-transport/src/witness/mod.rs",
-        "crates/scp-transport/src/witness/store.rs",
-        "crates/scp-kel/src/witness.rs"
-      ],
-      "description": "Architecture slice S6. A witness runs the one check `09-security-model.md` §9.7.4.3 states, persists its per-subject record before it releases a cosignature, seeds under case 1, and publishes each cosigned head at the subject's `scp:wit:` address and each conflict statement at `scp:wcf:`. A controller submits by publishing its key-event frames to the witness's relay, and the relay answers a refusal with ADR-004's `ERR` carrying one of the codes §9.7.4.3 states.",
-      "acceptanceCriteria": [
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: The witness persists its per-subject record before it releases the cosignature that record accounts for: a test injects a crash between the persist and the release and asserts the restarted witness holds the record (`09-security-model.md` §9.7.4.3))",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: The one check cosigns a chain carrying the last cosigned digest at that sequence, refuses a proper prefix naming staleness with its last cosigned head and no conflict statement, and refuses a chain carrying a different event at that sequence with a conflict statement: one test per case (`09-security-model.md` §9.7.4.3))",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: A witness whose store fails to read a subject's record refuses, reports the condition and does not re-seed, and a witness whose store holds no record for a subject seeds under case 1: a test per case (`09-security-model.md` §9.7.4.3))",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: The first head after a seed sets `seed` to `0x01` and every later head sets `0x00`, and every head carries the digest of the event the witness last seeded at as `seed_event` and that seed's `observed_at` as `seed_observed_at`: a known-answer test reproduces Vector 43 of `25-test-vectors.md` §25.27)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: The conflict statement reproduces Vector 45, and `is_fault_proof` accepts Vector 46's pair, rejects a pair in which either head sets `seed`, rejects a pair whose (`seed_event`, `seed_observed_at`) seeds differ, and treats a head whose `seed_event` names an event the checker holds that does not designate its witness as proof of that witness's misbehavior: known-answer and negative tests (`09-security-model.md` §9.7.4.3))",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: The witness publishes each cosigned head at `SHA-256(\"scp:wit:\" ‖ subject)` and each conflict statement at `SHA-256(\"scp:wcf:\" ‖ subject)`, in the frames §9.10.12 states and with `retain: true`: a test per object)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: A witness at `MAX_SUBJECTS_PER_WITNESS` refuses a new subject and names capacity, and evicts a subject only where a chain extending its last cosigned head reaches a key state that no longer names it: a test per case (`09-security-model.md` §9.7.4.3))",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: A PUBLISH the witness cosigns receives `OK` and a cosigned head at `scp:wit:`; a proper prefix and a conflicting chain each receive `ERR` `4050` WITNESS_STALE carrying `last_cosigned_head`, the second also producing a conflict statement at `scp:wcf:`; a relay at capacity answers `4051`, a key state not naming the witness `4052`, a stored `observed_at` past the skew tolerance `4053`, and a store that fails to read `5000`: one test per code (`09-security-model.md` §9.7.4.3, ADR-004))",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: No unrecoverable panic path: no unwrap() or expect() in library code)"
-      ],
-      "actionItems": [
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Implement `Witness<W: WitnessStore>` with the one check, the durable record and case-1 seeding.)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Publish cosigned heads and conflict statements in their frames with `retain: true`.)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Answer each refusal with the `ERR` code §9.7.4.3 states, after the relay stored the frame.)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Write the known-answer and crash tests the acceptance criteria name.)"
-      ],
-      "blockedBy": [
-        "SCP-RELAYRES-010"
-      ],
-      "sources": [
-        {
-          "file": ".docs/specs/09-security-model.md",
-          "section": "### 9.7.4.3 Witness and Watcher Layer (Layer B)"
-        },
-        {
-          "file": ".docs/specs/09-security-model.md",
-          "section": "### 9.10.12 Node Record Frames"
-        },
-        {
-          "file": ".docs/specs/09-security-model.md",
-          "section": "### 9.7.4.2 Root-Authority Recovery and Fork Precedence"
-        },
-        {
-          "file": ".docs/adrs/phase-1.md",
-          "section": "## ADR-004: SCP Native Relay Protocol"
-        }
-      ],
-      "details": {
-        "superseded_by": [
-          "SCP-368",
-          "SCP-007",
-          "SCP-378"
-        ],
-        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them; the status field records what shipped before the withdrawal."
-      }
-    },
-    {
-      "id": "SCP-RELAYRES-012",
-      "title": "Implement the relay-list record: its type, the governor's signature under SCP-RELAY-LIST-V1, the five acceptance checks, and the relay_list Query outlet that serves it",
-      "gate": "gate-relayres-12",
-      "priority": "P0",
-      "severity": "major",
-      "status": "pending",
-      "files": [
-        "crates/scp-protocol/src/relay_list.rs",
-        "crates/scp-protocol/src/lib.rs",
-        "crates/scp-protocol/tests/relay_list_vector.rs",
-        "crates/scp-node/src/relay_list_outlet.rs",
-        "crates/scp-node/src/lib.rs"
-      ],
-      "description": "`18-addressability-and-deployment.md` §18.5.1 replaces the relay list the SDK shipped with a pointer to a relay-list context that Limn governs, under Alec's ruling of 2026-09-27, which ADR-063's register records. This story builds the record that context serves and the outlet that serves it; SCP-RELAYRES-013 builds the reader. The record carries `context_id` (32 bytes), `sequence` (u64, 1 on the first record), `governor` (32 bytes), `entries` (the entries document, a JSON array whose entries carry `operator`, `key`, `url` and `free` in that order, lowercase hexadecimal, no insignificant whitespace) and a 64-byte signature by the governor's `#active` key over `SHA-256(\"SCP-RELAY-LIST-V1:\" ‖ context_id ‖ sequence ‖ governor ‖ SHA-256(entries))`, which `09-security-model.md` §9.18.2 registers and §9.7.1 classifies under the attestation class. The `relay_list` outlet is a Query outlet (`05-contexts.md` §5.4.2) with empty input that returns the context's current record, and it answers a request carrying no requester signature because a first-launch reader has published no key-event log. The five acceptance checks are §18.5.1's: `context_id` equals the pointer's, `governor` equals the pinned identifier, the signature verifies against the governor's `Current` `#active` key, `sequence` exceeds the highest accepted, and `entries` parses.",
-      "acceptanceCriteria": [
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: `crates/scp-protocol/src/relay_list.rs` declares `RelayListRecord` with the fields `context_id: [u8; 32]`, `sequence: u64`, `governor: Identifier`, `entries: String` and `signature: [u8; 64]`, and `RelayListEntry` with `operator: Identifier`, `key: [u8; 33]`, `url: String` and `free: bool`, where the `entries` JSON string writes each `operator` as its 32 bytes in lowercase hexadecimal (`18-addressability-and-deployment.md` §18.5.1): `grep -n 'pub struct RelayListRecord' crates/scp-protocol/src/relay_list.rs` matches)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: The signature preimage function returns the 122 bytes Vector 49 of `25-test-vectors.md` prints, its canonical hash, and a signature that verifies under §25.2's secondary key: a known-answer test in `crates/scp-protocol/tests/relay_list_vector.rs` reproduces the preimage, the canonical hash and the entries digest byte for byte (`18-addressability-and-deployment.md` §18.5.1))",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: The entries encoder emits the 415-byte document Vector 49 prints for its two fixture entries, and the parser rejects a document whose members appear out of order, whose hexadecimal is uppercase, or that carries insignificant whitespace: one test per case)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: `accept_relay_list_record` returns a typed rejection for each of the five §18.5.1 checks: a record for another context id, a record naming another governor, a signature that fails against the governor's `Current` `#active` key, a sequence at or below the highest accepted, and an unparseable `entries`; one test per check asserts the rejection variant and that the held list is unchanged)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: A record signed by a key the governor's key state lists `Superseded` or `Retired` fails the signature check on arrival, because the attestation class of `09-security-model.md` §9.7.1 admits the current key alone: a test asserts it)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: The `relay_list` outlet registers as `OutletKind::Query` with an empty input schema, returns the context's current record, and answers a request that carries no requester signature: a test invokes it with no signature and decodes a record that passes the five checks)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: `scp-protocol` gains no tokio dependency: `cargo tree -p scp-protocol -e normal` lists no `tokio`)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: No unwrap() or expect() in library code)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: `python3.12 scripts/validate-prd.py` exits 0 with this story present)"
-      ],
-      "actionItems": [
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Add `relay_list.rs` to scp-protocol with the record and entry types, the entries encoder and strict parser, the preimage function under `SCP-RELAY-LIST-V1:`, and `accept_relay_list_record` with one typed rejection per check.)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Reproduce Vector 49 in a known-answer test.)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Register the `relay_list` Query outlet in scp-node so a governor's node serves the context's current record, answering unsigned requests.)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Write the rejection tests and the outlet round-trip test.)"
-      ],
-      "blockedBy": [],
-      "sources": [
-        {
-          "file": ".docs/specs/18-addressability-and-deployment.md",
-          "section": "### 18.5.1 The Node List and the Bootstrap Pointer"
-        },
-        {
-          "file": ".docs/specs/09-security-model.md",
-          "section": "#### 9.18.2 Domain Separators"
-        },
-        {
-          "file": ".docs/specs/25-test-vectors.md",
-          "section": "### Vector 49: the node-list record"
-        },
-        {
-          "file": ".docs/specs/05-contexts.md",
-          "section": "### 5.4.2 Outlet Classification (Query vs Action)"
-        },
-        {
-          "file": ".docs/adrs/ADR-063-inception-derived-identity-key-event-log.md",
-          "section": "### Executor calls on record"
-        }
-      ],
-      "details": {
-        "superseded_by": [
-          "SCP-368",
-          "SCP-007",
-          "SCP-378"
-        ],
-        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them; the status field records what shipped before the withdrawal."
-      }
-    },
-    {
-      "id": "SCP-RELAYRES-013",
-      "title": "Ship the relay-list pointer in place of FALLBACK_RELAYS: fetch and accept the governor-signed record, resolve the governor at first launch, void a record signed by a compromised governor key, and delete the free-relay check",
-      "gate": "gate-relayres-13",
-      "priority": "P0",
-      "severity": "major",
-      "status": "pending",
-      "files": [
-        "crates/scp-transport/src/config.rs",
-        "crates/scp-identity/src/relay_list_reader.rs",
-        "crates/scp-identity/src/lib.rs",
-        "crates/scp-transport/src/relay/wellknown.rs",
-        "crates/scp-runtime/tests/economy_integration.rs"
-      ],
-      "description": "`18-addressability-and-deployment.md` §18.5.1: the SDK ships no relay list, only a pointer — the `scp://context/<id>?relay=…` address of the relay-list context and Limn's identifier pinned as its governor — identical in every binding because every binding reaches it through the Rust core. This story replaces `FALLBACK_RELAYS` (crates/scp-transport/src/config.rs) with that pointer and the list the reader accepts through it. The reader fetches the record from the `relay_list` outlet (SCP-RELAYRES-012) on every launch and at least once per `DEFAULT_WITNESSING_INTERVAL`, from every relay the pointer names and every relay its held list names; accepts a record only under the five checks; replaces its whole list on acceptance; resolves the governor at first launch from the pointer's relays with `03-identity.md` §3.10.4 step 5 omitted and records no baseline from that resolution, then resolves the governor again under R11's floor against the accepted list; and, where a later key state for the governor lists the key that signed the held record `Compromised`, discards the record and its sequence floor. A reader that reaches none of the pointer's relays holds no list and reaches no first contact. The pointer's two values are the ones Limn's created relay-list context carries: a build without them fails closed with a typed error and never ships a placeholder. The story also deletes `validate_bootstrap_has_free_relay` (crates/scp-transport/src/relay/wellknown.rs) and the `invariant_8_bootstrap_list_has_free_relay` test, because `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay.",
-      "acceptanceCriteria": [
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: `FALLBACK_RELAYS` is gone: `git grep -n FALLBACK_RELAYS -- crates` returns nothing, and level 5 of `DefaultRelayResolver` returns the URLs of the list the reader holds)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: The pointer is one Rust value carrying the relay-list context's `scp://context/` address and the governor identifier, and a build that lacks either value returns a typed error from the reader rather than a list: a test builds the reader with no pointer and asserts the error)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: A reader holding no accepted record yields an empty fallback set and a first-contact resolution returns `Inconclusive{SingleSource}`: a test serves no relay-list record and asserts both (`09-security-model.md` §9.7.4.2 R11))",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: The reader accepts a valid record and replaces its whole list, and discards each of the five rejected cases while keeping its held list: one test per case, driven through the `relay_list` outlet of SCP-RELAYRES-012)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: At first launch the reader resolves the governor from the pointer's relays without R11's floor and records no accepted baseline, then resolves the governor again with R11's floor against the accepted list: a test asserts the first resolution adopts a chain served by one relay and that the governor's stored baseline is absent until the second resolution)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: A later governor key state that lists the held record's signing key `Compromised` makes the reader discard the record and its sequence floor and accept a lower-sequence record signed under the current key; a key state listing that key `Superseded` or `Retired` leaves the held record and floor in place: one test per case)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: The reader fetches on launch and again after `DEFAULT_WITNESSING_INTERVAL` under an injected clock, from every pointer relay and every held-list relay: a test counts the fetches per relay)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: `validate_bootstrap_has_free_relay` and `invariant_8_bootstrap_list_has_free_relay` are deleted: `git grep -n 'validate_bootstrap_has_free_relay\\|invariant_8_bootstrap_list_has_free_relay' -- crates` returns nothing)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: No unwrap() or expect() in library code)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: `python3.12 scripts/validate-prd.py` exits 0 with this story present)"
-      ],
-      "actionItems": [
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Replace `FALLBACK_RELAYS` with the relay-list pointer and route level 5 of `DefaultRelayResolver` through the reader's held list.)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Implement the reader in scp-identity: fetch from the `relay_list` outlet, run SCP-RELAYRES-012's acceptance checks, persist the held record and its floor, and refresh on the injected clock.)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Implement the first-launch governor resolution with step 5 omitted and no stored baseline, and the second resolution under R11.)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Implement the compromised-key rule on every governor key-state adoption.)",
-        "Withdrawn 2026-11-02: superseded by SCP-368 (node list) and SCP-007/SCP-378 (publish, resolve). (was: Delete `validate_bootstrap_has_free_relay` and the invariant-8 test.)"
-      ],
-      "blockedBy": [
-        "SCP-RELAYRES-012",
-        "SCP-241"
-      ],
-      "sources": [
-        {
-          "file": ".docs/specs/18-addressability-and-deployment.md",
-          "section": "### 18.5.1 The Node List and the Bootstrap Pointer"
-        },
-        {
-          "file": ".docs/specs/09-security-model.md",
-          "section": "### 9.7.4.2 Root-Authority Recovery and Fork Precedence"
-        },
-        {
-          "file": ".docs/specs/03-identity.md",
-          "section": "### 3.10.4 Resolution Protocol"
-        },
-        {
-          "file": ".docs/specs/19-economic-governance.md",
-          "section": "## 19.14 Invariants"
-        },
-        {
-          "file": ".docs/adrs/ADR-063-inception-derived-identity-key-event-log.md",
-          "section": "### Executor calls on record"
         }
       ],
       "details": {

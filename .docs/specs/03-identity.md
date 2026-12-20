@@ -79,7 +79,7 @@ Every rejection message names `encrypted_file` and `os_keystore` as the values t
 - **Social recovery:** trusted contacts confirm the person's identity, the recovering device is enrolled as a new device (§3.7.2), and it receives the PSK from an existing enrolled device. Where no enrolled device remains, PSK recovery requires re-keying: a new PSK is generated, the private state history encrypted under the old PSK is permanently inaccessible under the forward-only property of §9.17.5, and the identity starts a fresh private state log.
 - **Platform-backed recovery:** where custody sits in an Apple or Google account, that platform's recovery mechanisms apply. The PSK is stored in the platform's secure key store (Keychain, Keystore — §17.8) and may be recoverable through platform backup and restore, such as iCloud Keychain sync and Google Cloud Key Vault. That path does not depend on another SCP device being available.
 
-**Every recovery path above ends at confirmed publication.** A recovery that re-establishes custody appends a key event, and that event takes effect at each relying party the moment that party resolves the extended chain from the nodes it queries under `09-security-model.md` §9.7.4.2 (§3.10.1, `09-security-model.md` §9.7.4.3). The recovering device still submits the event to the identity's witness set, for a separate reason: a cosigned head is portable evidence, where a peer's own read from a node is not, and the SDK records which of the two it used in the `HeadProvenance` record §9.7.4.2's definitions state. No rule reads that record, so an identity whose witnesses are silent keeps its standing and every grant at every peer. A controller that wants the portable half of that evidence back replaces a silent set with a `KeyState` naming a fresh one (`09-security-model.md` §9.7.4.2 R10), which spends no pre-rotation commitment. Every relying party sets `PendingReverify` on an observed `RootRecovery`, and the exit is the out-of-band fingerprint comparison of `09-security-model.md` §9.11.
+**Every recovery path above ends at confirmed publication.** A recovery that re-establishes custody appends a key event, and that event takes effect at each relying party the moment that party resolves the extended chain from the nodes it queries under `09-security-model.md` §9.7.4.2 (§3.10.1, `09-security-model.md` §9.7.4.3). Every relying party sets `PendingReverify` on an observed `RootRecovery`, and the exit is the out-of-band fingerprint comparison of `09-security-model.md` §9.11.
 
 For new users with a single device and no SCP contacts, platform-backed recovery is the practical safety net. Social and device recovery grow in value over time as users add devices and build connections. Apps should prompt for trusted recovery contacts during onboarding — the same pattern Google and Apple use today.
 
@@ -391,11 +391,11 @@ Decryption (per event):
 
 1. the targets the `IdentityPrivateState` entries of the identity's service record name (§3.10.13);
 2. the identity's `SCPNode` entries (§3.10.13);
-3. up to three entries of the node list the SDK holds (`09-security-model.md` §9.6.3), which are entries the identity's record does not name and which are not void, taken in the governor's list order, one per distinct `binding.operator`.
+3. up to three entries of the node list the SDK holds (`09-security-model.md` §9.6.3), which are entries the identity's record does not name, taken in ascending byte order of `SHA-256("SCP-PRIVATE-STATE-NODE-RANK-V1:" ‖ identifier_bytes ‖ url)` over the identifier's 32 raw bytes and the entry's canonical URL, so that identities spread across the list and every device that computes the choice gets one set.
 
 On the first write the SDK publishes a service record carrying one `IdentityPrivateState` entry per chosen node, so every enrolled device reads one set from source 1. A phone-only identity names no node of its own, so its blobs sit on listed nodes under the private-state quota class of `09-security-model.md` §9.18.B.
 
-**Derivation id.** Each target node has a 32-byte derivation id, which is the `node_id` input of the three per-node derivations below. For a node the held list names, the derivation id is that entry's `NodeId` (`09-security-model.md` §9.7.4.2 definitions). For a node the list does not name, it is `SHA-256("SCP-NODE-URL-ID-V1:" || canonical URL)`, under the canonical URL rule of `09-security-model.md` §9.18.2. The SDK records each target's derivation id in that target's `IdentityPrivateState` entry, directly after the target's URL (§3.10.13). Every device derives from the recorded bytes and never from the current list, so a node joining, leaving or moving in the list changes no routing id and no write key.
+**Derivation id.** Each target node's 32-byte derivation id is its node identifier, `SHA-256("SCP-NODE-URL-ID-V1:" ‖ canonical URL)` (`09-security-model.md` §9.7.4.2 definitions), which is the `node_id` input of the three per-node derivations below. Every device derives it from the URL that target's `IdentityPrivateState` entry carries (§3.10.13), and never from the current list, so a node joining, leaving or moving in the list changes no routing id and no write key.
 
 **Routing ID derivation.** The SDK addresses the blobs on each target node at a per-node `routing_id`:
 
@@ -455,7 +455,7 @@ The domain separator `"SCP-PRIVATE-LOG-V1:"` prevents cross-domain hash collisio
 - **Size constraints.** Less constrained than context state. The single-owner case allows growth (block lists, annotations, agent memory, draft attestations) without imposing storage on other participants. A node MAY enforce a per-routing-id quota under the private-state class of `09-security-model.md` §9.18.B, but the protocol does not mandate minimalism for identity private state.
 - **Node obligations.** A node retains the blobs at a private-state routing id until a delete that presents that routing id's `write_key` succeeds, and refuses any append or delete whose `write_key` does not hash to the value the first write stored. A node serves the blobs to any reader, because the encryption is the access control.
 - **Key rotation.** On identity key rotation (§9.12), the PSK is rotated: generate a new PSK, re-encrypt private state events, distribute the new PSK to all enrolled devices via HPKE (§3.7.2). The old PSK is destroyed on all devices after re-encryption completes. Before it destroys the old PSK, each device derives and keeps, for every target node, the old `(routing_id, write_key)` pair, and keeps each pair until the delete of that old routing id succeeds at that node, so a node that is offline at rotation time loses the old blobs on a later delete. A device keeps no old PSK. For large private state, re-encryption is incremental: most recent events first, backfill in background. Each re-encrypted event receives a fresh random nonce.
-- **Discovery pointer.** Explicit. The identity's service record (§3.10.13) carries one `IdentityPrivateState` entry per node that stores its private state, each with the derivation id that node's first write used. A device therefore fetches private state from the nodes the record names and never guesses. The key-event log carries no private-state location: the location is transport metadata, so it rides the service record, and changing it appends no key event (`09-security-model.md` §9.6.3).
+- **Discovery pointer.** Explicit. The identity's service record (§3.10.13) carries one `IdentityPrivateState` entry per node that stores its private state, each naming that node's URL, from which every device derives the node's derivation id. A device therefore fetches private state from the nodes the record names and never guesses. The key-event log carries no private-state location: the location is transport metadata, so it rides the service record, and changing it appends no key event (`09-security-model.md` §9.6.3).
 - **Node entries.** The identity's service record (§3.10.13) carries `SCPNode` entries, each naming by URL a node that holds the identity's public records. The designated service key signs that record and the key-event log carries only the designation of that key, so changing a node entry warms no root key (`09-security-model.md` §9.6.3, §3.10.13).
 
 ### 3.7.1 Block List Storage
@@ -710,9 +710,7 @@ The resolver recomputes the identifier from the inception event, verifies every 
 
 ### 3.10.1 Which Nodes a Resolution Queries
 
-A resolver queries two disjoint node sets, in parallel: the identity's own nodes, which are the `SCPNode` entries of the service record this resolver last accepted (§3.10.13, `09-security-model.md` §9.6.3), and the fallback set, which `09-security-model.md` §9.7.4.2's definitions state over the node list of `09-security-model.md` §9.6.3. The resolver's recognized set is that same list, the one in the `NodeListRecord` the resolver last accepted, read in its second role. Only the fallback set is available on day one, because a reader learns an identity's own nodes only from that identity's service record. The fallback set is where a resolver fetches, which is a reachability property of its own query plan; the recognized set is whose cosigned heads it reads as evidence, which is a policy of its own.
-
-**Every node a first-contact resolution queries carries a proof-of-control obligation**, and the resolver's own QUERY triggers it: the resolver sets `proof_nonce`, the node answers with a node proof of control signed under the node key its list entry's `NodeBinding` binds, and `09-security-model.md` §9.7.4.2 R11 counts only the nodes whose proof this resolver verified. Steps 2, 3d and 5 of §3.10.4 carry that obligation through the procedure.
+A resolver queries two disjoint node sets, in parallel: the identity's own nodes, which are the `SCPNode` entries of the service record this resolver last accepted (§3.10.13, `09-security-model.md` §9.6.3), and the fallback set, which `09-security-model.md` §9.7.4.2's definitions state over the node list of `09-security-model.md` §9.6.3. Only the fallback set is available on day one, because a reader learns an identity's own nodes only from that identity's service record.
 
 Parallel query makes resolution latency the latency of the fastest node that answers. A resolver holding an accepted baseline cancels its remaining queries once one valid response arrives; a resolver holding none satisfies R11's first-contact floor before it ends the resolution.
 
@@ -720,7 +718,7 @@ Parallel query makes resolution latency the latency of the fastest node that ans
 
 An identity's key-event log rides in the key-event record frame `09-security-model.md` §9.10.12 states, at `routing_id = SHA-256("scp:did:" ‖ identifier_bytes)` over the identifier's 32 raw digest bytes (`09-security-model.md` §9.7.4.2 R13). That separator keeps the address from colliding with every other routing derivation the protocol runs (§9.10.4, §5.14), and it is why the frame carries no record-kind byte: the address is the type discriminant.
 
-**Witnessing is a separate role a listed node takes only where an identity's key state designates it by `NodeId`** (`09-security-model.md` §9.7.4.3). **First contact and resolution require SCP-native listed nodes**, because R11's floor counts only node-list entries serving a node proof of control (`09-security-model.md` §9.7.4.2 R11), so a party whose only transport is a foreign adapter adopts no head on any first contact. **A verifier still depends on no node for correctness, because it verifies every event itself**; KERI calls that property end-verifiability in `spec-body` §End-verifiable, "KERI has no security dependency on any other infrastructure".
+**First contact and resolution require SCP-native listed nodes**, because R11's floor counts only entries of the accepted node list (`09-security-model.md` §9.7.4.2 R11), so a party whose only transport is a foreign adapter adopts no head on any first contact. **A verifier still depends on no node for correctness, because it verifies every event itself**; KERI calls that property end-verifiability in `spec-body` §End-verifiable, "KERI has no security dependency on any other infrastructure".
 
 **A resolver MAY QUERY any node that stores the target identity's key-event log**, whether or not the node list or that identity's service record names it. A node outside the node list counts toward neither the first-contact floor nor the fallback set.
 
@@ -729,11 +727,11 @@ An identity's key-event log rides in the key-event record frame `09-security-mod
 The resolution protocol runs seven steps.
 
 1. **Compute the routing id**, `SHA-256("scp:did:" ‖ identifier_bytes)`.
-2. **QUERY in parallel** on the identity's own nodes and on the fallback set. The identity's own nodes come from the service-record copy the backend holds; `resolve` refreshes that copy through `read_service_record` where it holds none or where the copy is past §9.10.7's caching bound, and where that read returns any `ServiceRecordVerdict` other than `Adopted` — `Rejected`, `Absent` or `Inconclusive` — this step queries the fallback set alone. **One source serves a chain as an ordered sequence of frames, so one QUERY does not necessarily return a whole chain**: the resolver pages the routing id, takes every frame each page returns, and assembles frames into chains itself by predecessor digest. **The walk's cursor, its exhaustion condition and its fetch bound are `09-security-model.md` §9.7.4.2 R9's**, and this step states none of its own. A resolver holding no accepted baseline MUST set `proof_nonce` on every query of that walk, including every page it re-issues, to 32 bytes it drew freshly for that query (`09-security-model.md` §9.10.12); a node answers with a proof only where the query carried one, and step 5 counts an operator proven only while every page its node served carried a proof the resolver verified. A resolver holding a baseline MAY omit the field. The two sets go out together and never one after the other: a resolver holding no service record knows no node of the identity's own, and a resolver holding one still needs a listed node of a second operator to reach R11's floor.
-3. **For each response**: (a) decode the frame and assemble the chain segments the node served, trusting no framing byte; (b) recompute the identifier from the inception event and discard the response where it differs (`09-security-model.md` §9.7.4.2 R2); (c) verify every event in `09-security-model.md` §9.7.4.2 R3's check order, so the resolver discards a defective event at any sequence past the inception and treats its position as unserved, and returns `Invalid` only where the inception recomputes to the served identifier and fails R2 or R3; (d) where the response carried a node proof, apply the five checks `09-security-model.md` §9.7.4.2's definitions state, which include that the entry's `NodeBinding` has standing in the list the resolver accepted, and record whether this node counts as a proven source.
-4. **Settle the surviving chains from the sources the walk read to exhaustion.** A source the walk did not exhaust yields `Inconclusive{MissingEvents}`, and R9's rank-1 early stop is the one exception (`09-security-model.md` §9.7.4.2 R9). Where one chain is a prefix of another, take the longer, and discard a head of the accepted chain at a strictly lower sequence without changing accepted state (`09-security-model.md` §9.7.4.2 R12). Where two chains diverge from a shared prefix, apply fork precedence (R6) and return `Contested` where it ties (R7).
-5. **Satisfy the first-contact floor** where the resolver holds no accepted baseline, **counting a node only where the walk read it to exhaustion, it served a chain that survived step 3, and step 3d recorded it as a proven source**, and counting distinct `binding.operator` identifiers among those nodes and never node keys (`09-security-model.md` §9.7.4.2 R11). A node that answered with an empty response failed nothing and served nothing, so it counts toward neither number. A resolver that runs a node counts its own store as one unproven source. Where the count falls below two operators the resolver returns `Inconclusive{SingleSource}` and adopts no head, and that payload separates the nodes reached, the operators proven, and the proofs its own clock rejected (`09-security-model.md` §9.7.4.2 R11). A resolver holding an accepted baseline resolves against one node and this step does not bind it. The resolutions that omit this step are the ones `09-security-model.md` §9.6.3's acceptance procedure runs, of the node-list governor in its step 1 and of each entry's operator in its step 3, because a floor there would need the list the party is accepting; §9.6.3 states the residual that leaves.
-6. **Optionally read cosigned heads as evidence**, by querying `SHA-256("scp:wit:" ‖ identifier_bytes)`; a resolver that skips it returns the same key state (`09-security-model.md` §9.7.4.3).
+2. **QUERY in parallel** on the identity's own nodes and on the fallback set. The identity's own nodes come from the service-record copy the backend holds; `resolve` refreshes that copy through `read_service_record` where it holds none or where the copy is past §9.10.7's caching bound, and where that read returns any `ServiceRecordVerdict` other than `Adopted` — `Rejected`, `Absent` or `Inconclusive` — this step queries the fallback set alone. **One source serves a chain as an ordered sequence of frames, so one QUERY does not necessarily return a whole chain**: the resolver pages the routing id, takes every frame each page returns, and assembles frames into chains itself by predecessor digest. **The walk's cursor, its exhaustion condition and its fetch bound are `09-security-model.md` §9.7.4.2 R9's**, and this step states none of its own. The two sets go out together and never one after the other: a resolver holding no service record knows no node of the identity's own, and a resolver holding one still needs `FIRST_CONTACT_FLOOR` listed URLs to reach R11's floor.
+3. **For each response**: (a) decode the frame and assemble the chain segments the node served, trusting no framing byte; (b) recompute the identifier from the inception event and discard the response where it differs (`09-security-model.md` §9.7.4.2 R2); (c) verify every event in `09-security-model.md` §9.7.4.2 R3's check order, so the resolver discards a defective event at any sequence past the inception and treats its position as unserved, and returns `Invalid` only where the inception recomputes to the served identifier and fails R2 or R3.
+4. **Settle the surviving chains from the sources the walk read to exhaustion.** The resolver settles only after every queried source is exhausted, has failed, or has left a QUERY page unanswered past `RESOLUTION_SOURCE_DEADLINE_SECS` (`09-security-model.md` §9.18.17), and it ranks every chain any source served by then. A source the walk did not exhaust yields `Inconclusive{MissingEvents}`, and R9's rank-1 early stop is the one exception (`09-security-model.md` §9.7.4.2 R9). Where one chain is a prefix of another, take the longer, and discard a head of the accepted chain at a strictly lower sequence without changing accepted state (`09-security-model.md` §9.7.4.2 R12). Where two chains diverge from a shared prefix, apply fork precedence (R6) and return `Contested` where it ties (R7).
+5. **Satisfy the first-contact floor** where the resolver holds no accepted baseline, **counting a node only where it is an entry of the accepted node list, the walk read it to exhaustion, and it served a chain that survived step 3**, and counting distinct canonical URLs (`09-security-model.md` §9.7.4.2 R11). A node that answered with an empty response failed nothing and served nothing, so it counts toward no floor. A resolver that runs a node counts its own store toward no floor. Where the count falls below `FIRST_CONTACT_FLOOR` the resolver returns `Inconclusive{BelowFloor}` and adopts no head, and that payload separates the listed URLs that answered from the listed URLs read to exhaustion that served a valid chain (`09-security-model.md` §9.7.4.2 R11). A resolver holding an accepted baseline resolves against one node and this step does not bind it. The resolutions that omit this step are the ones `09-security-model.md` §9.6.3's acceptance procedure runs, of the node-list context's operators in its step 2, because a floor there would need the list the party is accepting; §9.6.3 states the residual that leaves.
+6. **Report every branch it did not adopt.** The resolver fills `unadopted_heads` and raises one `IdentityForkObserved` per newly seen branch head (`09-security-model.md` §9.7.4.3).
 7. **Derive the key state** from the latest state-carrying event at or before the adopted head (`09-security-model.md` §9.7.4.2 R8) and cache it under the §9.10.7 caching policy. Resolution yields key state, and the service record settles under its own rules at its own address (§3.10.13).
 
 **Two nodes serving heads of one chain at one sequence** are compared event by event over each event's preimage digest, never over the chain bytes and never over the framing. Where every position's digests agree the two records are one chain, whether or not their bytes match, because §9.5 admits a hardware signer and a platform signer that each draw their own nonce, and two encodings of one event are then ordinary. Where the digests differ at any position the two heads are divergent events at one sequence, and step 4 settles them. KERI identifies an event by its digest in the same way, under `spec-body` §SAID fields.
@@ -742,21 +740,19 @@ The resolution protocol runs seven steps.
 
 ### 3.10.5 Publishing Protocol
 
-On appending a key event the owner builds the chain from the inception event to the new head, hands that chain to `publish` (§3.10.10), and submits the new head to its witness set. **`publish` and `publish_service_record` each address the publication set, which is the union of the `SCPNode` entries the identity's own accepted service record names and the fallback set** (`09-security-model.md` §9.7.4.2 definitions state the fallback set, and §3.10.13 states the record). The controller chooses its own nodes, the node-list governor chooses the list the fallback set comes from, and the SDK computes the union. The SDK never adds the node that runs a context to the publication set because the identity belongs to that context (§3.10.9). **A publisher that holds no accepted service record of its own holds a publication set equal to the fallback set**, which is the case at an identity's first publish. **R10's self-observation cadence fetches over that same set**, and `PublishOutcome` carries one entry per member of it (§3.10.10). Without the union the first of the two node sets §3.10.1 makes a resolver query would be empty for the life of every identity, and step 3 of §3.2.1 would name an act no method performs. **The backend segments per entry**: it reads each entry's declared `max_blob_size` through `read_policy` and splits the chain into contiguous segments each fitting one frame at that entry, then publishes those frames to that entry in sequence order. `18-addressability-and-deployment.md` §18.3.3 states that the value is the node's own, so one segmentation for the whole publication set costs the publisher every entry that declares a smaller frame. **Where that entry's declared `max_blob_size` admits no segment of the chain** — a segment carries at least one whole event, so a ceiling below one frame's fixed prefix plus one maximal event admits none — **the publisher sends nothing to that entry and records `EntryResult::NotSent { reason: SegmentTooLarge }` for it**, because `PublishOutcome` names every entry of the publication set exactly once (§3.10.10). **`publish` sends each entry only the events that entry does not hold, starting at the first event it lacks**, which the publisher learns by querying the routing id rather than from its own memory of an acknowledgement, because `09-security-model.md` §9.7.4.2 R10's frame-admission rule refuses a frame that repeats a held event. Submission to a witness gates nothing: the event takes effect at each relying party the moment that party resolves the extended chain, and an identity that designates no witness skips that step (`09-security-model.md` §9.7.4.2 R10, §9.7.4.3). **Appending a key event is not the only publication**: `09-security-model.md` §9.7.4.2 R10's self-observation cadence re-reads every entry of the publication set and states which relation carries a publication and what each one publishes.
+On appending a key event the owner builds the chain from the inception event to the new head, and hands that chain to `publish` (§3.10.10). **`publish` and `publish_service_record` each address the publication set, which is the union of the `SCPNode` entries the identity's own accepted service record names and the fallback set** (`09-security-model.md` §9.7.4.2 definitions state the fallback set, and §3.10.13 states the record). The controller chooses its own nodes, the node-list context's operators choose the list the fallback set comes from, and the SDK computes the union. The SDK never adds the node that runs a context to the publication set because the identity belongs to that context (§3.10.9). **A publisher that holds no accepted service record of its own holds a publication set equal to the fallback set**, which is the case at an identity's first publish. **R10's self-observation cadence fetches over that same set**, and `PublishOutcome` carries one entry per member of it (§3.10.10). Without the union the first of the two node sets §3.10.1 makes a resolver query would be empty for the life of every identity, and step 3 of §3.2.1 would name an act no method performs. **The backend segments per entry**: it reads each entry's declared `max_blob_size` through `read_policy` and splits the chain into contiguous segments each fitting one frame at that entry, then publishes those frames to that entry in sequence order. `18-addressability-and-deployment.md` §18.3.3 states that the value is the node's own, so one segmentation for the whole publication set costs the publisher every entry that declares a smaller frame. **Where that entry's declared `max_blob_size` admits no segment of the chain** — a segment carries at least one whole event, so a ceiling below one frame's fixed prefix plus one maximal event admits none — **the publisher sends nothing to that entry and records `EntryResult::NotSent { reason: SegmentTooLarge }` for it**, because `PublishOutcome` names every entry of the publication set exactly once (§3.10.10). **`publish` sends each entry only the events that entry does not hold, starting at the first event it lacks**, which the publisher learns by querying the routing id rather than from its own memory of an acknowledgement, because `09-security-model.md` §9.7.4.2 R10's frame-admission rule refuses a frame that repeats a held event. **Appending a key event is not the only publication**: `09-security-model.md` §9.7.4.2 R10's self-observation cadence re-reads every entry of the publication set and states which relation carries a publication and what each one publishes.
 
-**Confirmed publication is durable self-retention plus acceptance by any entry of the publication set** (`09-security-model.md` §9.7.4.2 R10). Every ceremony that destroys a spent key waits on confirmed publication and on nothing else (§3.2.1 step 5). Whether a cycle reached the fallback set is a separate report, `PublishOutcome.fallback_reached` (§3.10.6), and it gates no ceremony. A gate on a fallback-set acceptance would let a node-list governor whose listed nodes all refuse an identity freeze every reveal of an identity that runs its own node.
+**Confirmed publication is durable self-retention plus acceptance by any entry of the publication set** (`09-security-model.md` §9.7.4.2 R10). Every ceremony that destroys a spent key waits on confirmed publication and on nothing else (§3.2.1 step 5). Whether a cycle reached the fallback set is a separate report, `PublishOutcome.fallback_reached` (§3.10.6), and it gates no ceremony. A gate on a fallback-set acceptance would let the listed nodes, by all refusing an identity, freeze every reveal of an identity that runs its own node.
 
-**A PUBLISH carrying a key-event record, a service record, a cosigned head or a conflict statement sets the wire's `retain` flag**, and `09-security-model.md` §9.10.12 states what a node does with that flag. **A node may stop holding such a record on terms its operator declares** (`09-security-model.md` §9.7.4.2 R9), and R10's self-observation cadence is what returns it.
+**A PUBLISH carrying a key-event record, a service record or a node-list record sets the wire's `retain` flag**, and `09-security-model.md` §9.10.12 states what a node does with that flag. **A node may stop holding such a record on terms its operator declares** (`09-security-model.md` §9.7.4.2 R9), and R10's self-observation cadence is what returns it.
 
 ### 3.10.6 Anti-Segmentation Invariant
 
-**Publishing to the fallback set is a MUST of attempt and report.** An identity that published only to nodes of its own would be resolvable only by a party that already holds its service record, because a first-contact reader knows no node of that identity to query, so identities would partition into islands reachable by their existing contacts and by nobody else. **Every publish cycle MUST send to every entry of the fallback set, and `PublishOutcome.fallback_reached` MUST report whether any fallback-set entry accepted the write** (§3.10.10). A cycle that no fallback-set entry accepted MUST be reported as degraded, and the report gates nothing. **A publish cycle that no entry of the publication set accepted MUST be reported to the caller as a failed publication**, never as a success. Acceptance and not reachability is the term, and **an entry whose result is `Accepted` or `WitnessRefused` accepted the write** (§3.10.10), because a node that answers a publisher and refuses the write stores nothing, while a witness refusal follows a stored write, and `09-security-model.md` §9.7.4.2 R10 gates confirmed publication on acceptance by at least one publication-set entry. **An acceptance records that the entry stored the bytes and never that the entry still holds them at a later moment**, because a node may stop holding what it once held on terms its operator declares (`09-security-model.md` §9.7.4.2 R9). What the controller runs against a later displacement is R10's self-observation cadence, whose arms decide which entries carry a publication and what each one publishes (§3.10.5). The ceremony that destroys spent keys rests on the other half of R10's confirmed publication, the controller's durable retention of the signed event, which no displacement at any node reaches.
+**Publishing to the fallback set is a MUST of attempt and report.** An identity that published only to nodes of its own would be resolvable only by a party that already holds its service record, because a first-contact reader knows no node of that identity to query, so identities would partition into islands reachable by their existing contacts and by nobody else. **Every publish cycle MUST send to every entry of the fallback set, and `PublishOutcome.fallback_reached` MUST report whether any fallback-set entry accepted the write** (§3.10.10). A cycle that no fallback-set entry accepted MUST be reported as degraded, and the report gates nothing. **A publish cycle that no entry of the publication set accepted MUST be reported to the caller as a failed publication**, never as a success. Acceptance and not reachability is the term, and **an entry whose result is `Accepted` accepted the write** (§3.10.10), because a node that answers a publisher and refuses the write stores nothing, and `09-security-model.md` §9.7.4.2 R10 gates confirmed publication on acceptance by at least one publication-set entry. **An acceptance records that the entry stored the bytes and never that the entry still holds them at a later moment**, because a node may stop holding what it once held on terms its operator declares (`09-security-model.md` §9.7.4.2 R9). What the controller runs against a later displacement is R10's self-observation cadence, whose arms decide which entries carry a publication and what each one publishes (§3.10.5). The ceremony that destroys spent keys rests on the other half of R10's confirmed publication, the controller's durable retention of the signed event, which no displacement at any node reaches.
 
 **A refusal is never a verdict about the identity**, which `09-security-model.md` §9.7.4.2 R9 states with the recourse it names. The recourse is mechanical here because the fallback set comes from the node list, which the identity did not choose (`09-security-model.md` §9.6.3). **Where every entry of the publication set refuses**, the SDK reports the failed publication with the ceiling each entry declared and the retry interval the publisher's own counter measured, and surfaces the entries to the controller. **The two figures are the ones `EntryResult::Refused` carries** (§3.10.10), and each has its own source: an entry declares `rate_limit_publish` in the `node_config` object it publishes at `.well-known/scp` (`18-addressability-and-deployment.md` §18.3.3), and no entry sends a retry interval at any point of the exchange, because ADR-004's `ERR` message carries no ceiling and no interval. A controller holding a signed reveal-authorized event retains it and resumes the ceremony from `PublishSent` when an entry accepts (`09-security-model.md` §9.7.4.2 R10).
 
 **The three MUSTs above read `PublishOutcome`'s per-entry list**, which §3.10.10 declares along with the variants an entry's result takes and the rule that picks one where a cycle sent an entry several frames. A reader of this section therefore learns from that section what a mixed cycle reports, and takes no reading of its own: without one declared rule, an entry that stored the first three frames of a five-frame chain and refused the fourth read as accepted under one binding and as refused under another, and the accepting reading reported a confirmed publication for a chain no node holds whole.
-
-**A publish cycle that reached no witness MUST be reported as degraded and never as a failure.** An identity that publishes everywhere and submits to no witness is still resolvable by every stranger and keeps its `09-security-model.md` §9.11 standing at every peer (§9.7.4.3). What it gives up is portability: a cosigned head travels to a party that did not perform the read, and a peer's own read from a node does not.
 
 ### 3.10.7 Version Resolution
 
@@ -766,23 +762,23 @@ The sequence orders one chain against its own prefixes, because an event's seque
 
 ### 3.10.8 Security Analysis
 
-**What a node-list entry carries, and what a party may conclude from its `NodeBinding`, are `09-security-model.md` §9.6.3's**, so an analysis here of what a misbehaving node reaches rests on that section's statement of what the list binds.
+**What a node-list entry carries is `09-security-model.md` §9.6.3's**: a canonical URL and nothing else, so no analysis here of what a misbehaving node reaches rests on who runs a listed node.
 
 **Node misbehavior is availability-only and never integrity on a warm-cache or multi-node resolution.** Three controls hold that together, each covering one failure mode: the resolver's own chain verification rejects a forged record (`09-security-model.md` §9.6.1, §9.7.4.2 R2 and R3); its sequence check plus fork precedence across nodes rejects a stale or replayed genuine record (§3.10.4, §3.10.7); and a node that verifies a chain before it stores one raises the cost of the cold-cache purge-then-replay rollback.
 
-**On a single-node first contact the integrity control is the two-proven-operator floor and nothing on the node.** The last two controls above are node-side code, so they close nothing against a node whose operator omits them, and a reader holding no accepted service record takes every non-void entry of the node list as its fallback set. R11's floor is therefore a count of proven operators and never a test against a record that reader has not accepted.
+**On a single-node first contact the integrity control is R11's floor of `FIRST_CONTACT_FLOOR` listed URLs read to exhaustion, and nothing on the node.** The last two controls above are node-side code, so they close nothing against a node whose operator omits them, and a reader holding no accepted service record takes every entry of the node list as its fallback set. R11's floor is therefore a count of listed URLs and never a test against a record that reader has not accepted.
 
-**Two proven operators are two distinct `binding.operator` identifiers among the proven nodes** (`09-security-model.md` §9.7.4.2 R11), so one operator running two listed nodes counts once. **A resolver that runs a node counts its own store as one unproven source**: that store's chain enters R6's ranking as any served chain does and counts toward no floor, because no proof of control from another operator backs it.
+**The floor counts distinct canonical URLs of entries of the accepted node list** (`09-security-model.md` §9.7.4.2 R11), and no party can check which operator runs a URL, so one party running `FIRST_CONTACT_FLOOR` listed URLs meets the floor alone. **A resolver that runs a node counts its own store toward no floor**: that store's chain enters R6's ranking as any served chain does.
 
-**What two proven operators deliver, and what they do not.** They defeat one dishonest node. Three inputs defeat them, because a genuine prefix truncated before the event the reader most needs verifies clean at each source and forks nothing for R6 to rank: two genuinely independent operators colluding; one adversary occupying this reader's network path to both; and one party holding the private node keys of listed nodes of two operators, which sign conforming node proofs of control from wherever that party answers and is neither of the first two. `09-security-model.md` §9.7.4.3 states the first of those as a supply-chain risk no protocol check covers, and the resolver-supplied nonce in the node proof stops a replay and does not stop the on-path party.
+**What the floor delivers, and what it does not.** It defeats fewer than `FIRST_CONTACT_FLOOR` dishonest listed nodes. Three inputs defeat it, because a genuine prefix truncated before the event the reader most needs verifies clean at each source and forks nothing for R6 to rank: the parties behind `FIRST_CONTACT_FLOOR` listed URLs colluding; one party running that many listed URLs; and one adversary occupying this reader's network path to each of them. The node-list context's curation is the only control on the second (`09-security-model.md` §9.7.4.2 definitions, "Source count").
 
-**Suppression takes an identity's nodes down to the floor R11 sets.** To deny every first contact an attacker must reduce the entries that still serve a chain, across the identity's own nodes and the fallback set together because a resolver reads both, below the two operators `09-security-model.md` §9.7.4.2 R11's first-contact floor requires. Over a foreign transport that accumulates many blobs at one address, suppression resistance is best-effort: such storage contributes availability, and the resolver's own chain verification discards the junk. **A discarded byte is a byte the fetch bound counted**, because a resolver cannot tell which class a byte belongs to until it has read it (§9.7.4.2 R9), so junk at a routing id spends a first-contact resolver's download allowance whatever the verification then does with it.
+**Suppression takes an identity's nodes down to the floor R11 sets.** To deny every first contact an attacker must reduce the entries that still serve a chain, across the identity's own nodes and the fallback set together because a resolver reads both, below the `FIRST_CONTACT_FLOOR` listed URLs `09-security-model.md` §9.7.4.2 R11's first-contact floor requires. Over a foreign transport that accumulates many blobs at one address, suppression resistance is best-effort: such storage contributes availability, and the resolver's own chain verification discards the junk. **A discarded byte is a byte the fetch bound counted**, because a resolver cannot tell which class a byte belongs to until it has read it (§9.7.4.2 R9), so junk at a routing id spends a first-contact resolver's download allowance whatever the verification then does with it.
 
 ### 3.10.9 Privacy Properties
 
 **What a resolver can conclude from the nodes that answered it is `09-security-model.md` §9.7.4.2 R11's**, and `03-identity.md` §3.10.10's `ResolutionSources` is the value it surfaces, so the exposure this section analyses is the exposure that value records.
 
-A node operator that answers a resolution learns that the resolver's network address queried one routing id, and it computes the same derivation, so it can name the identity for any identity it already knows. The operator of an identity's own node learns nothing it did not already hold, because that node already stores and serves the identity's public records. R11's floor sends a first contact's queries to listed nodes of distinct operators, so no single operator observes a whole first contact.
+A node operator that answers a resolution learns that the resolver's network address queried one routing id, and it computes the same derivation, so it can name the identity for any identity it already knows. The operator of an identity's own node learns nothing it did not already hold, because that node already stores and serves the identity's public records. R11's floor sends a first contact's queries to at least `FIRST_CONTACT_FLOOR` listed URLs, so one node operator observes a whole first contact only where one party runs every listed URL the resolver reads.
 
 **The SDK never adds the node that runs a context to an identity's publication set because the identity belongs to that context.** Under that addition each context's node would learn that identifier X belongs to its context, which is the cross-context linkage the per-context pseudonyms of `09-security-model.md` §9.10.4 exist to prevent. A context's node that the node list does not carry also counts toward no floor (`09-security-model.md` §9.7.4.2 R11). A resolver that requires network-address anonymity takes the transport-layer measures §9.10.11 states, and the §9.10.7 caching policy bounds how often it queries at all.
 
@@ -790,39 +786,38 @@ A node operator that answers a resolution learns that the resolver's network add
 
 **`IdentityBackend` is a sealed trait carrying ten methods and no others, and `NodeNetwork` is its one implementor.** ADR-063, the inception-derived key-event-log identity substrate, names that seam. The trait's supertrait is `sealed::Sealed`, the pattern `scp-protocol`'s `CaveatResolver: sealed::Sealed` already uses, so no crate outside `scp-identity` implements it and no caller supplies a backend of its own. **`IdentityBackend::resolve` takes the identifier's 32 raw digest bytes and returns a `ResolutionOutcome`**, which carries key state and no document. **`IdentityBackend::read_service_record` performs the service-record read** every resolution's node discovery depends on (§3.10.1); it returns a `ServiceRecordVerdict`, whose four variants are `Adopted` carrying the record, `Rejected{cause}` carrying why the reader refused it, `Absent`, and `Inconclusive` where the reader holds no accepted record and cannot meet the first-contact floor on its `scp:svc:` query (§3.10.13). **`publish` and `publish_service_record` each return a `PublishOutcome`, defined below beside the other types the trait returns**: a publish cycle addresses every entry of the publication set §3.10.5 names, so its result is a per-entry list and a single error variant carrying one scope cannot express it. **`resolve` performs the service-record read itself**, through `read_service_record`, at the point §3.10.4 step 2 names, and the backend holds the accepted copy, so a caller never sequences two calls to resolve an identifier and calls `read_service_record` only to read the record's own entries. **`read_policy` takes one node's `NodeUrl` and returns the `DeclaredWritePolicy` that node declares, and `None` where it declares none**, which is what `publish` segments the chain against. **`node_list` returns the `AcceptedNodeList` the network last accepted under `09-security-model.md` §9.6.3, and `None` where it holds none.** **The free function `fallback_set` computes the fallback set** of `09-security-model.md` §9.7.4.2's definitions from an accepted list and the identity's accepted service record; it is pure, so it is no method of the trait. **`observe` runs the network half of one pass of the self-observation cadence** `09-security-model.md` §9.7.4.2 R10 states: it fetches every entry of the publication set and compares what each served against the retained log the caller passes, so the pass reaches the network through the trait and never around it. **`publish_private` and `read_private` write and read identity private state at one node** under §3.7's per-node routing id and write proof. **`publish_key_packages` publishes an identity's KeyPackages as public records** (`09-security-model.md` §9.7.4). Every type name and every variant name below is name-bound under the criterion `09-security-model.md` §9.7.4.2's definitions state. `.docs/architecture.md` cites this section for the method set and states which crate implements the seam.
 
-**Construction.** The SCP instance owns the one `NodeNetwork`. `CoreFields::new` takes the instance's storage and node client as required arguments and builds the Supervisor before it returns. Its storage argument carries the `EncryptedStorage` bound that ADR-052, the unified construction pattern, states as its acceptance criterion 9, so an instance whose storage is not encrypted cannot exist and no identity is persisted unencrypted. The Supervisor holds one `Arc<NodeNetwork>` and one `IdentityRegistry`, a map from identifier to the identity's actor. **`NodeNetwork::new(storage, client)` is `pub` and takes no URL, no list and no pointer**, because the pointer is the release constant `NODE_LIST_POINTER` (`09-security-model.md` §9.6.4) and every piece of network state lives in the instance store; any call therefore builds the one correct network. The test constructor `NodeNetwork::with_pointer(storage, client, pointer)` is `#[cfg(any(test, feature = "testing"))]`, and `scripts/check-shipped-feature-graph.sh` keeps the `testing` feature out of every shipped artifact. **`IdentityConfig` carries no store, no record lock and no type parameter**: the Supervisor holds the instance's one `RecordLock`, which serializes this process's read-modify-writes of the device and creation records (`17-persistence-and-storage.md` §17.3), so no caller can hand two identities over one store two locks. The identity's creation record, its `KeptComposition`, its retained log, its verifier baselines, its held node list and its witness heads all live in the instance's one store.
+**Construction.** `CoreFields::new` takes the instance's encrypted storage and node client as required arguments and builds, in the bridge instance, one `IdentityRegistry`, one `Arc<NodeNetwork>` and the instance's one `RecordLock`. Its storage argument carries the `EncryptedStorage` bound that ADR-052, the unified construction pattern, states as its acceptance criterion 9, so an instance whose storage is not encrypted cannot exist and no identity is persisted unencrypted. `IdentityRegistry` is a map from identifier to the identity's actor. **The identity actor lives in the bridge instance, not in the Supervisor**, and it runs on `scp-identity` alone, because ADR-071, a running context is its context's authority, keeps the runtime crates out of phone and browser builds, and phones hold identities. No `dispatch_identity_*` method exists. A bridge's identity export calls `check_ready`, then the registry method of the same operation, which reaches the identity's actor; the table below names each operation's registry method and what the `scp-identity` helper it reaches does. **`NodeNetwork::new(storage, client)` is `pub` and takes no URL, no list and no pointer**, because the pointer is the release constant `NODE_LIST_POINTER` (`09-security-model.md` §9.6.4) and every piece of network state lives in the instance store; any call therefore builds the one correct network. The test constructor `NodeNetwork::with_pointer(storage, client, pointer)` is `#[cfg(any(test, feature = "testing"))]`, and `scripts/check-shipped-feature-graph.sh` keeps the `testing` feature out of every shipped artifact. **`IdentityConfig` carries no store, no record lock and no type parameter**: the bridge instance holds the instance's one `RecordLock`, which serializes this process's read-modify-writes of the device and creation records (`17-persistence-and-storage.md` §17.3), so no caller can hand two identities over one store two locks. The identity's creation record, its `KeptComposition`, its retained log, its verifier baselines, its held node list and its reported fork heads all live in the instance's one store.
 
-**The handle.** `IdentityHandle { identifier: Identifier, supervisor: SupervisorHandle }`, defined in `crates/scp-runtime/src/context/supervisor/identity_actor.rs`, names one identity the instance's `IdentityRegistry` holds. It holds no store, no network and no key. Its constructor is `pub(in crate::context)`, and only `IdentityRegistry` calls it, after `create` or `load` finds the identity in its map, so no caller builds a handle for an identifier the registry does not hold. **Every handle method calls one `Supervisor::dispatch_identity_*` method, and every `dispatch_identity_*` method calls `SupervisorHandle::live()` at entry**, which refuses a dropped Supervisor and one whose shutdown has begun with `ContextError::SupervisorShutDown`. An identity-domain failure returns `ContextError::Identity(IdentityError)`, carrying the code unchanged. The SDK `Identity` object of each binding wraps the bridge's handle id, and each bridge export calls `check_ready` before the dispatch, so an act on a suspended or shut-down instance returns the bridge's lifecycle error.
+**The handle.** `IdentityHandle { identifier: Identifier, registry: RegistryHandle }` names one identity the bridge instance's `IdentityRegistry` holds. It holds no store, no network and no key. Only `IdentityRegistry` constructs it, after `create` or `load` finds the identity in its map, so no caller builds a handle for an identifier the registry does not hold. **Every handle method reaches the identity's actor through `RegistryHandle`, and `RegistryHandle` refuses every call once the bridge instance has begun shutdown, with `IdentityError::InstanceShutDown`**, so a handle never acts on a closed store. An identity-domain failure returns `ContextError::Identity(IdentityError)`, carrying the code unchanged. The SDK `Identity` object of each binding wraps the bridge's handle id, and each bridge export calls `check_ready` before the registry method, so an act on a suspended or shut-down instance returns the bridge's lifecycle error.
 
-**The entry points.** Each dispatch below runs `dispatch_identity_*` → the identity's actor mailbox in `crates/scp-runtime/src/context/supervisor/identity_actor.rs` → its handler in `identity_actor/handlers.rs` → the helper in `crates/scp-runtime/src/context/supervisor/identity_helpers.rs`, which is generic over `B: IdentityBackend` and which the Supervisor instantiates with `NodeNetwork`. A dispatch marked "registry" goes to a Supervisor-level `IdentityRegistry` command, because its subject may have no actor.
+**The entry points.** Each operation below runs from the bridge export, through `check_ready`, to the `IdentityRegistry` method the table names, then to the identity's actor mailbox, its handler, and the helper in `scp-identity`, which is generic over `B: IdentityBackend` and which the bridge instance instantiates with `NodeNetwork`. An operation marked "registry" runs in the registry itself, because its subject may have no actor.
 
-| Dispatch | Target | What the helper does |
+| Registry method | Target | What the helper does |
 |---|---|---|
-| `dispatch_identity_create(config, signers)` | registry | Runs the method-by-profile check; reads `node_list()`, with one bounded fetch where the network holds none; refuses with `SCP-IDENT-1102` before any key where it holds no list or the publication probe of `09-security-model.md` §9.7.4.2 R10 reaches no entry for both read and publish; then writes the creation record, generates the keys, composes the inception, writes the `KeptComposition`, publishes, submits to the witnesses, spawns the actor, and returns `Created` |
-| `dispatch_identity_load(identifier)` | registry | Returns the `IdentityHandle` of an identity the instance store holds, spawning its actor; refuses an identifier the store does not hold with `SCP-IDENT-1127` `IdentityUnknown` |
-| `dispatch_identity_cosign(identifier, pending)` | the actor of the identity whose member this device holds | Checks the chain against the actor's retained log and signs; no network |
-| `dispatch_identity_attach(identifier, pending, signatures)` | actor | Verifies the set, appends, publishes, submits to the witnesses |
-| `dispatch_identity_rotate_active`, `dispatch_identity_set_witnesses`, `dispatch_identity_add_host_key`, `dispatch_identity_rotate_host_key`, `dispatch_identity_retire_host_key` | actor | Composes, then signs or returns the `PendingEvent`, then publishes |
-| `dispatch_identity_abandon_pending(identifier, pending)` | actor | `abandon_pending`'s body, below |
-| `dispatch_identity_unfinished()`, `dispatch_identity_abandon_unfinished(item)` | registry | The creation-record walk of `17-persistence-and-storage.md` §17.3 |
-| `dispatch_identity_observe_self(identifier)` | actor, and the cadence task | Calls `observe` with the actor's retained log, then publishes what R10's arms name |
-| `dispatch_identity_witness_status(identifier)` | actor | Returns the `WitnessStatus` the cadence recorded (`09-security-model.md` §9.7.4.3) |
-| `dispatch_identity_recovery_begin(identifier, kind, signers)`, `dispatch_identity_recovery_resume(handle)` | actor | `begin` runs `observe` first, then the recovery helper in `crates/scp-runtime/src/identity/recovery.rs` |
-| `dispatch_identity_recovery_load_pending(identifier)`, `dispatch_identity_recovery_abort(identifier, composing_device)` | actor | `load_pending_recovery` and `abort_recovery` of `09-security-model.md` §9.7.4.2 R10, whose refusals `SCP-IDENT-1107` and `SCP-IDENT-1110` are unchanged |
-| `dispatch_identity_publish_service_record(identifier, entries)` | actor | Signs under the designated key, then calls `publish_service_record` |
-| `dispatch_identity_private_append(identifier, event)`, `dispatch_identity_private_sync(identifier)` | actor | §3.7, through `publish_private` and `read_private` |
-| `dispatch_identity_resolve(identifier)` | registry | `resolve` |
-| `dispatch_identity_node_list()`, `dispatch_identity_fallback_set(identifier)`, `dispatch_identity_read_policy(url)` | registry | Read-only |
-| `dispatch_scpid_verify(challenge, response)` | registry | §3.11.4 against `resolve` (§3.11.8) |
+| `create(config, signers)` | registry | Runs the method-by-profile check; reads `node_list()`, with one bounded fetch where the network holds none; refuses with `SCP-IDENT-1102` before any key where it holds no list or the publication probe of `09-security-model.md` §9.7.4.2 R10 reaches no entry for both read and publish; then writes the creation record, generates the keys, composes the inception, writes the `KeptComposition`, publishes, spawns the actor, and returns `Created` |
+| `load(identifier)` | registry | Returns the `IdentityHandle` of an identity the instance store holds, spawning its actor; refuses an identifier the store does not hold with `SCP-IDENT-1127` `IdentityUnknown` |
+| `cosign(identifier, pending)` | the actor of the identity whose member this device holds | Checks the chain against the actor's retained log and signs; no network |
+| `attach(identifier, pending, signatures)` | actor | Verifies the set, appends, publishes |
+| `rotate_active`, `add_host_key`, `rotate_host_key`, `retire_host_key` | actor | Composes, then signs or returns the `PendingEvent`, then publishes |
+| `abandon_pending(identifier, pending)` | actor | `abandon_pending`'s body, below |
+| `unfinished()`, `abandon_unfinished(item)` | registry | The creation-record walk of `17-persistence-and-storage.md` §17.3 |
+| `observe_self(identifier)` | actor, and the cadence task | Calls `observe` with the actor's retained log, then publishes what R10's arms name |
+| `recovery_begin(identifier, kind, signers)`, `recovery_resume(handle)` | actor | `begin` runs `observe` first, then the recovery helper in `scp-identity` |
+| `recovery_load_pending(identifier)`, `recovery_abort(identifier, composing_device)` | actor | `load_pending_recovery` and `abort_recovery` of `09-security-model.md` §9.7.4.2 R10, whose refusals `SCP-IDENT-1107` and `SCP-IDENT-1110` are unchanged |
+| `publish_service_record(identifier, entries)` | actor | Signs under the designated key, then calls `publish_service_record` |
+| `private_append(identifier, event)`, `private_sync(identifier)` | actor | §3.7, through `publish_private` and `read_private` |
+| `resolve(identifier)` | registry | `resolve` |
+| `node_list()`, `fallback_set(identifier)`, `read_policy(url)` | registry | Read-only |
+| `scpid_verify(challenge, response)` | registry | §3.11.4 against `resolve` (§3.11.8) |
 
-**`observe_self` sits on the identity handle, and the fetch it runs sits on `IdentityBackend` as `observe`**, because the duty compares what an entry served against the controller's own retained log, which the identity's actor holds, and because the fetch needs the network, which only the trait reaches. One pass returns one `SelfObservation`, which carries one `EntryObservation` for every entry of the publication set, how far the SDK reached that entry and, for an entry it read to exhaustion, one `ChainObservation` per chain the entry served, one `DiscardedOwnEvent` for every event of the controller's own retained log that R3's check order discards, and one `WitnessWithoutStanding` for every designated witness whose node key has no standing in the accepted list (`09-security-model.md` §9.7.4.3).
+**`observe_self` sits on the identity handle, and the fetch it runs sits on `IdentityBackend` as `observe`**, because the duty compares what an entry served against the controller's own retained log, which the identity's actor holds, and because the fetch needs the network, which only the trait reaches. One pass returns one `SelfObservation`, which carries one `EntryObservation` for every entry of the publication set, how far the SDK reached that entry and, for an entry it read to exhaustion, one `ChainObservation` per chain the entry served, and one `DiscardedOwnEvent` for every event of the controller's own retained log that R3's check order discards.
 
 ```rust
-/// One identity the instance's `IdentityRegistry` holds. Every method
-/// calls the `dispatch_identity_*` method the table above names, and each
-/// returns `ContextError::SupervisorShutDown` once the Supervisor has shut
-/// down or dropped.
-pub struct IdentityHandle { identifier: Identifier, supervisor: SupervisorHandle }
+/// One identity the bridge instance's `IdentityRegistry` holds. Every
+/// method reaches the identity's actor through `RegistryHandle`, and each
+/// returns `ContextError::Identity(IdentityError::InstanceShutDown)` once
+/// the bridge instance has begun shutdown.
+pub struct IdentityHandle { identifier: Identifier, registry: RegistryHandle }
 
 impl IdentityHandle {
     pub fn identifier(&self) -> &Identifier;
@@ -833,37 +828,32 @@ impl IdentityHandle {
     /// every entry and may publish to some of them.
     pub fn observe_self(&self)
         -> impl Future<Output = Result<SelfObservation, ContextError>> + Send;
-
-    /// The latest answer the cadence recorded for each designated witness
-    /// (`09-security-model.md` §9.7.4.3).
-    pub fn witness_status(&self)
-        -> impl Future<Output = Result<WitnessStatus, ContextError>> + Send;
 }
 ```
 
-**The write API is one method per consequential act on the identity handle, and every event that needs a root threshold goes through one collection flow**: `create`'s inception, `rotate_active`, `set_witnesses`, `add_host_key`, `rotate_host_key` and `retire_host_key`, and the rollover, recovery and abandonment `Recovery::begin` composes. **Under `SignerPlan::ThisSdk` the composing method signs every group with the members this SDK's custody holds, publishes, and returns `EventOutcome::Published` in one call**, refusing with `IdentityError::SignatureSetIncomplete` where those members fall short of a group's threshold. **Under `SignerPlan::Groups` it returns `EventOutcome::AwaitingSignatures`** carrying the unsigned `PendingEvent`, whose preimage binds the signer index list and form list the plan names for each group the kind carries; a group the kind does not carry is empty, and an inception's one group is `installed_root`. **Each holder of a named member, the composer included, calls `cosign` on its own instance's handle for that identity**, which runs the display confirmation `09-security-model.md` §9.7.4.2 R10's device-boundary paragraph states and returns the `IndexedSignature` of the one member its custody holds, after it refuses a `PendingEvent` whose `chain` ends at a head other than the one this device holds, and refuses with `IdentityError::SignaturePending` an event at a sequence where this device's `PendingSignatureRecord` names a different event (`09-security-model.md` §9.7.4.2 R10). **`abandon_pending` is local**: the device's own user discards that device's own `PendingSignatureRecord` for the `PendingEvent` and, on the composing device, its `KeptComposition`, after which that device's `attach` refuses the composition with `IdentityError::NoPendingSignature`; no other device's state changes, and the call refuses with `IdentityError::NoPendingSignature` where the device holds neither (R10). **On the composing device of an inception, `abandon_pending` destroys the keys that composition minted, the next-set member, the root member `#0` and `#active`, before it writes the device record without the `KeptComposition`** (`17-persistence-and-storage.md` §17.3), because an inception that is never published installs those keys on no chain. Destroying them is safe only while no signature over that event has been released: a released signature can complete the event, publishing it fixes the commitment list, and `09-security-model.md` §9.7.4.1 item 8 then requires every standing next-set key to be retained. **`cosign` and `abandon_pending` each reach the identity's actor through the handle**, and each works after a restart, because `dispatch_identity_load` returns a handle for any identity the instance store holds and the device record lives in that store. **`cosign` and `attach` each compute the event digest as SHA-256 of `PendingEvent::preimage` and refuse a `PendingEvent` whose `event_digest` differs with `IdentityError::PendingDigestMismatch`.** **`attach` verifies each signature against its group and index, refuses with `IdentityError::SignatureSetIncomplete` where a group falls short of the plan, publishes the signed event, and returns the cycle's `PublishOutcome`**; for a reveal-authorized event it runs R10's ceremony from the `Signed` write through the removal. The application carries a `PendingEvent` and each `IndexedSignature` between the holders' devices, and the protocol defines no transport for them. `create` composes the inception event, writes its `KeptComposition` into the device record before it returns (`09-security-model.md` §9.7.4.2 R10), and returns the handle beside the flow's outcome and any witness warning, as `Created`. **`create`'s first check is the method-by-profile check** (`09-security-model.md` §9.7.4.1 item 4): a config whose next-set method its profile does not admit is refused with `IdentityError::NoIndependentSubstrate` or `IdentityError::MethodNotOfferedOnProfile` before the signer plan is read, so a `Headless` caller learns the substrate requirement whatever plan it passed. **`create` then refuses with `IdentityError::NoFallbackSourceReachable` (`SCP-IDENT-1102`) under every `WitnessChoice`, and before it generates any key, where the network holds no accepted node list after one bounded fetch, or where the publication probe of `09-security-model.md` §9.7.4.2 R10 reaches no entry of the publication set for both read and publish.** At inception the identity has no service record, so its publication set is the fallback set, which is empty without a list. `SCP-IDENT-1102` is a refusal before composition: no event is signed and no key is generated or destroyed, so a caller that reads it as "nothing happened, retry" reads it correctly, and a failure after signing reports `SCP-IDENT-1103` or `SCP-IDENT-1107`. **`IdentityConfig.witnesses` is a required `WitnessChoice` with no default**: `CommunityDefault` installs the default set `09-security-model.md` §9.7.4.3 states, which `default_witness_set` computes from the `AcceptedNodeList` the network holds; `Designated` installs the `NodeId`s the caller names; `NoWitness` installs none. A designated set that names one `NodeId` twice, or names more than `MAX_WITNESS_SET_SIZE` witnesses, is refused with `IdentityError::IllegalKeyEvent{stage: Content}` before any key, because one node key is one witness (`09-security-model.md` §9.7.4.2 definitions). A designated `NodeId` counts as listed only where a non-void entry of the accepted list carries it. Where the installed set is empty, or names a `NodeId` that does not count as listed, `Created.witness_warning` carries a `WitnessWarning` whose `consequence` states the terms `09-security-model.md` §9.7.4.3 requires; the warning for a set that answers capacity to every submission is `WitnessStatus.all_at_capacity`, which the cadence computes after `create` returns. **No failure leaves a key no call reaches**: `create` names each key it mints in a creation record (`17-persistence-and-storage.md` §17.3) before it generates the next, and on a failure or a panic destroys every key it minted; a failed cleanup returns `CreateError` with the original error and `CleanupFailure::Incomplete` naming the creation and every key left live. Where the runtime cancels `create`'s task, no cleanup runs, and `CleanupFailure::NotAttempted` names the creation, the inception's `KeptComposition` where the device record was written, and every key minted, each of which may be live. **`unfinished` lists every creation record and every `KeptComposition` the instance store holds**, and `abandon_unfinished` abandons one: for a creation it destroys every key the record names and deletes the record, and for a composition it runs `abandon_pending`'s body. **`abandon_pending` on an inception destroys keys only where the record holds no `PendingSignatureRecord`, the inception's own included, and no other `KeptComposition`**; otherwise it removes only the abandoned event's entries and destroys no key, because a `PendingSignatureRecord` records a signature this device released, and a released signature forbids destroying a standing next-set key (`09-security-model.md` §9.7.4.1 item 8). `rotate_active` composes a `KeyState` that installs a fresh `#active` key, and its `RotationReason` decides the replaced key's condition: `Routine` drops it as `Superseded`, and `Compromised` drops it as `Compromised{from: N}`, where N is the rotating event's own sequence. `set_witnesses` composes a `KeyState` that names the witness set and its witnessing interval. **Three methods list and drop host keys** (`09-security-model.md` §9.7.4, "Host keys"; `05-contexts.md` §5.16.5, "Host key"). `create` lists no host key, and a controller installs a host key only through `add_host_key` or `rotate_host_key`, the two methods that check its fingerprint; `Recovery::begin` keeps only host keys the key state already lists (`09-security-model.md` §9.7.4.2 R10) and installs none. Each composes one `KeyState`, which the standing root signs at its threshold under the collection flow above, as it signs `rotate_active`'s (`09-security-model.md` §9.7.4.2 R3). Each keeps every other entry of the key state unchanged, its `host_wrap_key` included, and keeps the root threshold, the witness set, the witnessing interval, the service-key designation, the delegator and the standing commitment. Each takes the public keys only: a host computer's custody generates the private halves, and the controller's device composes the event, so the host computer need hold no root member. Nothing in the event authenticates where those public keys came from, so `add_host_key` and `rotate_host_key` each take, as a required argument, the `HostKeyFingerprint` that the caller obtained from the generating host computer (`05-contexts.md` §5.16.5, "Host key"). That argument asserts that the caller read the value from the host computer over a channel it trusts; a caller that derives it from the pair it received has verified nothing. A fingerprint that reached the caller over the same route as the `NewHostKey` bytes authenticates nothing against a party that controls that route. Each of the two methods computes `host_key_fingerprint` of the pair it is asked to list, for the listing identity, and on a mismatch signs nothing and refuses with `IdentityError::HostKeyFingerprintMismatch` (`SCP-IDENT-1130`) before any sign call. Where a signing device runs the display confirmation of `09-security-model.md` §9.7.4.2 R10, that confirmation also shows the `host_key_fingerprint` of every `Host` entry the event installs, and a declined confirmation signs nothing and returns `IdentityError::UserVerificationDeclined`. `add_host_key` installs `NewHostKey.host_key` `Current` in the `Host` role, with `NewHostKey.host_wrap_key` as its `host_wrap_key` and `NewHostKey.custody_type` as its custody type, and drops no key. `rotate_host_key` installs the successor the same way and drops `HostKeyRotation.replaced`; because the key the event installs takes the replaced key's role, `Routine` drops the replaced key as `Superseded` and `Compromised` drops it as `Compromised{from: N}`, N being the event's own sequence (`09-security-model.md` §9.7.4.2 R8). `retire_host_key` drops `HostKeyRetirement.key` and installs no key; `Routine` drops it as `Retired` and `Compromised` drops it as `Compromised{from: N}`, N being the event's own sequence. No method changes a kept host key's `host_wrap_key`, so a new host wrapping key takes a new host key, which `rotate_host_key` installs (`09-security-model.md` §9.7.4.2 R3). `rotate_host_key` and `retire_host_key` refuse with `IdentityError::HostKeyNotCurrent` (`SCP-IDENT-1128`), before they read any key from custody and before any sign call, where the key they name is not listed `Current` in the `Host` role at the head the composing device holds. All three refuse with `IdentityError::IllegalKeyEvent { stage }` before any sign call where the composed candidate fails `09-security-model.md` §9.7.4.2 R3's check order, for example on a key that is not a P-256 point; a `Host` entry the event installs whose key an earlier event on the chain listed, in any role; a `Host` entry the event installs whose `host_wrap_key` an earlier event on the chain listed; a `host_wrap_key` equal to any key or to another entry's `host_wrap_key` in the snapshot; a host key whose commitment equals a commitment fixed on the chain; or an event over `MAX_EVENT_BYTES`. A running context reads these events in each operator's own key-event log: `05-contexts.md` §5.16.2 item 9 replaces its storage key on a rotation, retirement or compromise mark of a host key that the operator's current host assignment names, and §5.16.2 "Start" stops a running context whose host key stops being `Current` in a host role. Every composing method refuses a threshold that breaks `09-security-model.md` §9.7.4.1's quorum-overlap rule. `Recovery::begin` (R10) composes the reveal-authorized events, and a compromised root member leaves the root set under a `RootRecovery`, because a `KeyState` drops no root member (R3).
+**The write API is one method per consequential act on the identity handle, and every event that needs a root threshold goes through one collection flow**: `create`'s inception, `rotate_active`, `add_host_key`, `rotate_host_key` and `retire_host_key`, and the rollover, recovery and abandonment `Recovery::begin` composes. **Under `SignerPlan::ThisSdk` the composing method signs every group with the members this SDK's custody holds, publishes, and returns `EventOutcome::Published` in one call**, refusing with `IdentityError::SignatureSetIncomplete` where those members fall short of a group's threshold. **Under `SignerPlan::Groups` it returns `EventOutcome::AwaitingSignatures`** carrying the unsigned `PendingEvent`, whose preimage binds the signer index list and form list the plan names for each group the kind carries; a group the kind does not carry is empty, and an inception's one group is `installed_root`. **Each holder of a named member, the composer included, calls `cosign` on its own instance's handle for that identity**, which runs the display confirmation `09-security-model.md` §9.7.4.2 R10's device-boundary paragraph states and returns the `IndexedSignature` of the one member its custody holds, after it refuses a `PendingEvent` whose `chain` ends at a head other than the one this device holds, and refuses with `IdentityError::SignaturePending` an event at a sequence where this device's `PendingSignatureRecord` names a different event (`09-security-model.md` §9.7.4.2 R10). **`abandon_pending` is local**: the device's own user discards that device's own `PendingSignatureRecord` for the `PendingEvent` and, on the composing device, its `KeptComposition`, after which that device's `attach` refuses the composition with `IdentityError::NoPendingSignature`; no other device's state changes, and the call refuses with `IdentityError::NoPendingSignature` where the device holds neither (R10). **On the composing device of an inception, `abandon_pending` destroys the keys that composition minted, each next-set member, the root member `#0` and `#active`, before it writes the device record without the `KeptComposition`** (`17-persistence-and-storage.md` §17.3), because an inception that is never published installs those keys on no chain. Destroying them is safe only while no signature over that event has been released: a released signature can complete the event, publishing it fixes the commitment list, and `09-security-model.md` §9.7.4.1 item 8 then requires every standing next-set key to be retained. **`cosign` and `abandon_pending` each reach the identity's actor through the handle**, and each works after a restart, because the registry's `load` returns a handle for any identity the instance store holds and the device record lives in that store. **`cosign` and `attach` each compute the event digest as SHA-256 of `PendingEvent::preimage` and refuse a `PendingEvent` whose `event_digest` differs with `IdentityError::PendingDigestMismatch`.** **`attach` verifies each signature against its group and index, refuses with `IdentityError::SignatureSetIncomplete` where a group falls short of the plan, publishes the signed event, and returns the cycle's `PublishOutcome`**; for a reveal-authorized event it runs R10's ceremony from the `Signed` write through the removal. The application carries a `PendingEvent` and each `IndexedSignature` between the holders' devices, and the protocol defines no transport for them. `create` composes the inception event, writes its `KeptComposition` into the device record before it returns (`09-security-model.md` §9.7.4.2 R10), and returns the handle beside the flow's outcome, as `Created`. **`create`'s first check is the next-set check, before it reads the signer plan and before it generates any key**, so a `Headless` caller learns the substrate requirement whatever plan it passed. It refuses a `next_set` outside 1 to `MAX_NEXT_SET_SIZE` entries, or a `next_threshold` outside 1 to that count, with `IdentityError::IllegalKeyEvent{stage: Content}`. It refuses a member whose method, read from `NextSetCustody::custody_kind()`, its profile does not admit with `IdentityError::NoIndependentSubstrate` or `IdentityError::MethodNotOfferedOnProfile`, under the rule `09-security-model.md` §9.7.4.1 item 4 states. It refuses a `next_threshold` at or below half the member count with `IdentityError::ThresholdAdmitsDisjointQuorums`. On `Headless` it then applies the headless floor rule of `09-security-model.md` §9.7.4.1 item 4 to the members' methods, refusing a member the table does not offer on `Headless` with `IdentityError::MethodNotOfferedOnProfile`, and a set with no `Hsm` member, or with non-`Hsm` members at or above `next_threshold`, with `IdentityError::NoIndependentSubstrate`. It refuses a copyable member in a `Custom` slot, and a member of any other method in a `Copyable` slot, with `IdentityError::BackupCeremonyMismatch`. **`create` generates the members in list order, and confirms each before it generates the next** (`09-security-model.md` §9.7.4.1 item 5, steps (c) and (d)). For a `Custom` member it generates the key, names it in the creation record, and has that key sign a fresh `CustodyProbe`. For a `Copyable` member it generates the key, names it in the creation record, calls `seal_backup` with the ceremony's `request()`, hands the artifact to `hand_over`, restores the returned material under `RestorePurpose::Probe` against the commitment of the sealed key's public key, names the restored handle in the creation record, has that handle sign a fresh `CustodyProbe`, and destroys it once the probe verifies. A probe that does not verify against the member's public key fails `create` with `IdentityError::CustodySigningFailed`; a ceremony error or a `restore` refusal fails it with `IdentityError::BackupNotConfirmed { member }`; each failure destroys every key `create` minted. **`create` then refuses with `IdentityError::NoFallbackSourceReachable` (`SCP-IDENT-1102`), before it generates any key, where the network holds no accepted node list after one bounded fetch, or where the publication probe of `09-security-model.md` §9.7.4.2 R10 reaches no entry of the publication set for both read and publish.** At inception the identity has no service record, so its publication set is the fallback set, which is empty without a list. `SCP-IDENT-1102` is a refusal before composition: no event is signed and no key is generated or destroyed, so a caller that reads it as "nothing happened, retry" reads it correctly, and a failure after signing reports `SCP-IDENT-1103` or `SCP-IDENT-1107`. **No failure leaves a key no call reaches**: `create` names each key it mints in a creation record (`17-persistence-and-storage.md` §17.3) before it generates the next, and on a failure or a panic destroys every key it minted; a failed cleanup returns `CreateError` with the original error and `CleanupFailure::Incomplete` naming the creation and every key left live. Where the runtime cancels `create`'s task, no cleanup runs, and `CleanupFailure::NotAttempted` names the creation, the inception's `KeptComposition` where the device record was written, and every key minted, each of which may be live. **`unfinished` lists every creation record and every `KeptComposition` the instance store holds**, and `abandon_unfinished` abandons one: for a creation it destroys every key the record names and deletes the record, and for a next-set member whose device-record entry carries a commitment it first checks that the config's slot at that member's index reveals a key with that commitment, destroys nothing for that member otherwise, and returns `IdentityError::NextSetConfigMismatch { member }`, and for a composition it runs `abandon_pending`'s body. **`abandon_pending` on an inception destroys keys only where the record holds no `PendingSignatureRecord`, the inception's own included, and no other `KeptComposition`**; otherwise it removes only the abandoned event's entries and destroys no key, because a `PendingSignatureRecord` records a signature this device released, and a released signature forbids destroying a standing next-set key (`09-security-model.md` §9.7.4.1 item 8). `rotate_active` composes a `KeyState` that installs a fresh `#active` key, and its `RotationReason` decides the replaced key's condition: `Routine` drops it as `Superseded`, and `Compromised` drops it as `Compromised{from: N}`, where N is the rotating event's own sequence. **Three methods list and drop host keys** (`09-security-model.md` §9.7.4, "Host keys"; `05-contexts.md` §5.16.5, "Host key"). `create` lists no host key, and a controller installs a host key only through `add_host_key` or `rotate_host_key`, the two methods that check its fingerprint; `Recovery::begin` keeps only host keys the key state already lists (`09-security-model.md` §9.7.4.2 R10) and installs none. Each composes one `KeyState`, which the standing root signs at its threshold under the collection flow above, as it signs `rotate_active`'s (`09-security-model.md` §9.7.4.2 R3). Each keeps every other entry of the key state unchanged, its `host_wrap_key` included, and keeps the root threshold, the service-key designation, the delegator and the standing commitment. Each takes the public keys only: a host computer's custody generates the private halves, and the controller's device composes the event, so the host computer need hold no root member. Nothing in the event authenticates where those public keys came from, so `add_host_key` and `rotate_host_key` each take, as a required argument, the `HostKeyFingerprint` that the caller obtained from the generating host computer (`05-contexts.md` §5.16.5, "Host key"). That argument asserts that the caller read the value from the host computer over a channel it trusts; a caller that derives it from the pair it received has verified nothing. A fingerprint that reached the caller over the same route as the `NewHostKey` bytes authenticates nothing against a party that controls that route. Each of the two methods computes `host_key_fingerprint` of the pair it is asked to list, for the listing identity, and on a mismatch signs nothing and refuses with `IdentityError::HostKeyFingerprintMismatch` (`SCP-IDENT-1130`) before any sign call. Where a signing device runs the display confirmation of `09-security-model.md` §9.7.4.2 R10, that confirmation also shows the `host_key_fingerprint` of every `Host` entry the event installs, and a declined confirmation signs nothing and returns `IdentityError::UserVerificationDeclined`. `add_host_key` installs `NewHostKey.host_key` `Current` in the `Host` role, with `NewHostKey.host_wrap_key` as its `host_wrap_key` and `NewHostKey.custody_type` as its custody type, and drops no key. `rotate_host_key` installs the successor the same way and drops `HostKeyRotation.replaced`; because the key the event installs takes the replaced key's role, `Routine` drops the replaced key as `Superseded` and `Compromised` drops it as `Compromised{from: N}`, N being the event's own sequence (`09-security-model.md` §9.7.4.2 R8). `retire_host_key` drops `HostKeyRetirement.key` and installs no key; `Routine` drops it as `Retired` and `Compromised` drops it as `Compromised{from: N}`, N being the event's own sequence. No method changes a kept host key's `host_wrap_key`, so a new host wrapping key takes a new host key, which `rotate_host_key` installs (`09-security-model.md` §9.7.4.2 R3). `rotate_host_key` and `retire_host_key` refuse with `IdentityError::HostKeyNotCurrent` (`SCP-IDENT-1128`), before they read any key from custody and before any sign call, where the key they name is not listed `Current` in the `Host` role at the head the composing device holds. All three refuse with `IdentityError::IllegalKeyEvent { stage }` before any sign call where the composed candidate fails `09-security-model.md` §9.7.4.2 R3's check order, for example on a key that is not a P-256 point; a `Host` entry the event installs whose key an earlier event on the chain listed, in any role; a `Host` entry the event installs whose `host_wrap_key` an earlier event on the chain listed; a `host_wrap_key` equal to any key or to another entry's `host_wrap_key` in the snapshot; a host key whose commitment equals a commitment fixed on the chain; or an event over `MAX_EVENT_BYTES`. A running context reads these events in each operator's own key-event log: `05-contexts.md` §5.16.2 item 9 replaces its storage key on a rotation, retirement or compromise mark of a host key that the operator's current host assignment names, and §5.16.2 "Start" stops a running context whose host key stops being `Current` in a host role. Every composing method refuses a threshold that breaks `09-security-model.md` §9.7.4.1's quorum-overlap rule. `Recovery::begin` (R10) composes the reveal-authorized events, and a compromised root member leaves the root set under a `RootRecovery`, because a `KeyState` drops no root member (R3).
 
 ```rust
-impl Supervisor {
+impl IdentityRegistry {
     /// Composes the inception event under the collection flow above, and
     /// writes its `KeptComposition` into this device's record
     /// (`17-persistence-and-storage.md` §17.3) before it returns
     /// (`09-security-model.md` §9.7.4.2 R10).
-    pub fn dispatch_identity_create(&self, config: IdentityConfig, signers: SignerPlan)
+    pub fn create(&self, config: IdentityConfig, signers: SignerPlan)
         -> impl Future<Output = Result<Created, CreateError>> + Send;
 
     /// The handle of an identity the instance store holds.
-    pub fn dispatch_identity_load(&self, identifier: &Identifier)
+    pub fn load(&self, identifier: &Identifier)
         -> impl Future<Output = Result<IdentityHandle, ContextError>> + Send;
 
     /// Lists every creation record and every `KeptComposition` the instance
     /// store holds (`17-persistence-and-storage.md` §17.3).
-    pub fn dispatch_identity_unfinished(&self)
+    pub fn unfinished(&self)
         -> impl Future<Output = Result<Vec<Unfinished>, ContextError>> + Send;
 
     /// Abandons one listed item: a creation's keys are destroyed and its
     /// record deleted; a composition is abandoned as `abandon_pending` does.
-    pub fn dispatch_identity_abandon_unfinished(&self, item: &Unfinished)
+    pub fn abandon_unfinished(&self, item: &Unfinished)
         -> impl Future<Output = Result<(), ContextError>> + Send;
 }
 
@@ -871,14 +861,6 @@ impl IdentityHandle {
     /// Composes a `KeyState` under the collection flow above.
     pub fn rotate_active(&self, reason: RotationReason, signers: SignerPlan)
         -> impl Future<Output = Result<EventOutcome, ContextError>> + Send;
-
-    /// Composes a `KeyState` under the collection flow above.
-    pub fn set_witnesses(
-        &self,
-        witnesses: Vec<NodeId>,
-        witnessing_interval: u32,
-        signers: SignerPlan,
-    ) -> impl Future<Output = Result<EventOutcome, ContextError>> + Send;
 
     /// Composes a `KeyState` that installs `key.host_key` `Current` in the
     /// `Host` role with `key.host_wrap_key`, under the collection flow above,
@@ -922,34 +904,66 @@ impl IdentityHandle {
         -> impl Future<Output = Result<(), ContextError>> + Send;
 }
 
-/// What `dispatch_identity_create` takes. Every field is required, and none
+/// What the registry's `create` takes. Every field is required, and none
 /// has a default (`.docs/standards/construction.md`). The identity's store
 /// is the instance's, so the config names none.
 #[derive(Clone)]
 pub struct IdentityConfig {
     /// Holds the root members and `#active`.
     pub custody: KeyCustodySlot,
-    /// Holds each next-set member, apart from `custody`
-    /// (`09-security-model.md` §9.7.4.1 item 3).
-    pub next_set_custody: NextSetCustodySlot,
+    /// One custody per next-set member, in the order of the inception's
+    /// commitment list, each apart from `custody` (`09-security-model.md`
+    /// §9.7.4.1 item 3). It holds between 1 and `MAX_NEXT_SET_SIZE` entries,
+    /// and two entries may hold one custody.
+    pub next_set: Vec<NextSetCustodySlot>,
+    /// The next threshold n over `next_set` (`09-security-model.md` §9.7.4.2
+    /// definitions).
+    pub next_threshold: u32,
     /// The `CustodyProfile` `09-security-model.md` §9.7.4.1 states, against
-    /// which `create` checks the next-set custody's method.
+    /// which `create` checks each next-set member's method and, on
+    /// `Headless`, the floor rule of §9.7.4.1 item 4.
     pub profile: CustodyProfile,
-    /// The witness set `create` installs in the inception.
-    pub witnesses: WitnessChoice,
+}
+
+/// The custody of one next-set member (`.docs/standards/construction.md`).
+pub enum NextSetCustodySlot {
+    /// A custody whose key signs where it resides.
+    Custom(ErasedNextSetCustody),
+    /// A custody of one of the three copyable methods
+    /// (`09-security-model.md` §9.7.4.1 item 4), with the ceremony that hands
+    /// its artifact to the host.
+    Copyable { custody: ErasedNextSetCustody, ceremony: ErasedBackupCeremony },
+}
+
+/// The host's part of steps (c) and (d) of `09-security-model.md` §9.7.4.1
+/// item 5 for a copyable next-set member.
+pub trait BackupCeremony: Send + Sync {
+    /// The request `create` passes to `NextSetCustody::seal_backup`.
+    fn request(&self) -> BackupRequest;
+    /// Takes the sealed artifact, keeps it where the custody's declared
+    /// condition places it, and returns the material re-entered or re-scanned
+    /// from that place.
+    fn hand_over(&self, artifact: BackupArtifact)
+        -> impl Future<Output = Result<RestoreMaterial, BackupCeremonyError>> + Send;
+}
+
+/// Why a host's ceremony returned no material.
+pub enum BackupCeremonyError {
+    /// The host's user declined.
+    Declined,
+    /// The host could not keep or re-read the artifact. The message carries
+    /// no artifact byte.
+    Failed(String),
 }
 
 /// What `create` returns once the device record holds the composition.
 pub struct Created {
     pub identity: IdentityHandle,
     pub outcome: EventOutcome,
-    /// `Some` where the installed witness set is empty or names a `NodeId`
-    /// the accepted list does not carry (`09-security-model.md` §9.7.4.3).
-    pub witness_warning: Option<WitnessWarning>,
 }
 
 /// Why `create` failed: the error of the failing step, which is
-/// `ContextError::SupervisorShutDown` or `ContextError::Identity`, and the
+/// `ContextError::Identity` carrying the `IdentityError`, and the
 /// cleanup that did not complete, if any.
 pub struct CreateError { pub error: ContextError, pub cleanup: Option<Box<CleanupFailure>> }
 
@@ -965,7 +979,7 @@ pub enum CleanupFailure {
 }
 
 /// One key a cleanup failed to destroy.
-pub enum UndestroyedKey { NextSetMember(NextSetKeyHandle), Key(KeyHandle) }
+pub enum UndestroyedKey { NextSetMember { member: u8, handle: NextSetKeyHandle }, Key(KeyHandle) }
 
 /// The 16 random bytes naming one creation record.
 pub struct CreationId(pub [u8; 16]);
@@ -973,67 +987,19 @@ pub struct CreationId(pub [u8; 16]);
 /// One item `unfinished` lists.
 pub enum Unfinished { Creation(CreationId), Composition(KeptComposition) }
 
-/// Which witnesses `create` installs. No variant is a default.
-pub enum WitnessChoice {
-    /// The default set `default_witness_set` computes from the
-    /// `AcceptedNodeList` the network holds.
-    CommunityDefault,
-    /// The witnesses the controller designates, each by `NodeId`.
-    Designated { witnesses: Vec<NodeId> },
-    /// No witness.
-    NoWitness,
-}
-
-/// `09-security-model.md` §9.7.4.3's default set: the entries in the
-/// governor's list order, skipping every void entry, taking the first entry
-/// of each distinct `binding.operator`, capped at `MAX_WITNESS_SET_SIZE`.
-/// Pure.
-pub fn default_witness_set(list: &AcceptedNodeList) -> Vec<NodeId>;
-
-/// The warning `09-security-model.md` §9.7.4.3 requires. `consequence`
-/// returns "the identity's freshness then rests on that peer's own node
-/// reads".
-pub enum WitnessWarning { NoWitness, UnlistedNodes(Vec<NodeId>) }
-
-/// `SHA-256("SCP-NODE-ID-V1:" ‖ node_key)` (`09-security-model.md`
-/// §9.7.4.2 definitions). Defined in `scp-did`.
-pub struct NodeId(pub [u8; 32]);
+/// A node's identifier, `SHA-256("SCP-NODE-URL-ID-V1:" ‖ canonical URL)`
+/// (`09-security-model.md` §9.7.4.2 definitions). `NodeId::of(&NodeUrl)`
+/// is its one constructor.
+pub struct NodeId([u8; 32]);
 
 /// A node's canonical URL under `09-security-model.md` §9.18.2's canonical
 /// URL rule, whose path ends in `/scp/v1`.
 pub struct NodeUrl(String);
 
-/// The `NodeListRecord` the network accepted under `09-security-model.md`
-/// §9.6.3's acceptance procedure, with each entry's verified `NodeBinding`
-/// and whether the entry is void. Only that procedure constructs it.
-pub struct AcceptedNodeList { /* the record, its entries in the governor's order, and the void flags; private */ }
-
-/// One designated witness's latest answer (`09-security-model.md`
-/// §9.7.4.3).
-pub struct WitnessAnswer { pub node_id: NodeId, pub answer: WitnessAnswerKind }
-
-pub enum WitnessAnswerKind {
-    /// The witness's node answered `OK` and the SDK fetched the head from
-    /// the subject's `scp:wit:` address.
-    Cosigned { head_digest: [u8; 32], sequence: u64 },
-    /// One of `IdentityError::WitnessStale`, `WitnessCapacity`,
-    /// `WitnessNotDesignated` and `WitnessClock`, mapped from `4050`
-    /// through `4053`.
-    Refused(IdentityError),
-    /// The cycle received neither `OK` nor one of those four codes.
-    Unreached,
-}
-
-/// What `witness_status` returns: one answer per designated `NodeId`.
-/// `all_at_capacity` is true exactly when every designated witness's latest
-/// answer is `WitnessCapacity`, and it carries the capacity warning
-/// `09-security-model.md` §9.7.4.3 requires.
-pub struct WitnessStatus { pub answers: Vec<WitnessAnswer>, pub all_at_capacity: bool }
-
-/// A designated witness whose node key has no standing in the accepted list,
-/// which the self-observation pass reports so the controller designates a
-/// new witness set in a `KeyState` (`09-security-model.md` §9.7.4.3).
-pub struct WitnessWithoutStanding { pub node_id: NodeId }
+/// The node list a party last accepted (`09-security-model.md` §9.6.3):
+/// its sequence and its URLs in ascending byte order. Only that section's
+/// acceptance procedure constructs it.
+pub struct AcceptedNodeList { pub sequence: u64, pub urls: Vec<NodeUrl> }
 
 /// A lock clones share.
 pub struct RecordLock(Arc<tokio::sync::Mutex<()>>);
@@ -1188,7 +1154,9 @@ pub trait IdentityBackend: sealed::Sealed + Send + Sync {
         -> impl Future<Output = Result<SelfObservation, IdentityError>> + Send;
 
     /// Appends one encrypted private-state blob at `routing_id` on the node
-    /// `node` names, presenting `proof` (§3.7).
+    /// `node` names, presenting `proof` (§3.7). `node` is the target's
+    /// identifier, which derives from the URL the target's
+    /// `IdentityPrivateState` entry carries (§3.7, "Derivation id").
     fn publish_private(&self, routing_id: &RoutingId, node: &NodeId, blob: &[u8], proof: WriteProof)
         -> impl Future<Output = Result<EntryResult, IdentityError>> + Send;
 
@@ -1204,8 +1172,8 @@ pub trait IdentityBackend: sealed::Sealed + Send + Sync {
 }
 
 /// The fallback set of `09-security-model.md` §9.7.4.2's definitions: the
-/// non-void entries of `list` that `record` does not name, or every non-void
-/// entry where that set is empty or `record` is `None`. Pure.
+/// entries of `list` that `record` does not name, or every entry where that
+/// set is empty or `record` is `None`. Pure.
 pub fn fallback_set(list: &AcceptedNodeList, record: Option<&ServiceRecord>) -> Vec<NodeUrl>;
 
 /// The first write to a private-state routing id carries `FirstWrite`, which
@@ -1213,9 +1181,9 @@ pub fn fallback_set(list: &AcceptedNodeList, record: Option<&ServiceRecord>) -> 
 /// delete carries `Key` (§3.7).
 pub enum WriteProof { FirstWrite { write_key_hash: [u8; 32] }, Key { write_key: [u8; 32] } }
 
-/// The error half of this trait's ten methods, of the identity handle's
-/// dispatches and of the recovery entry points `09-security-model.md`
-/// §9.7.4.2 R10 declares. The type carries thirty
+/// The error half of this trait's ten methods, of the registry and handle
+/// methods and of the recovery entry points `09-security-model.md`
+/// §9.7.4.2 R10 declares. The type carries thirty-one
 /// variants and no others, and `SCP-IDENT-1105` is reserved and names none. A refusal the protocol mandates carries one of these
 /// variants, so four bindings mint one code rather than four and a caller tells
 /// a custody choice from a network condition. **The identity half's one refusal reaches a caller through
@@ -1336,24 +1304,7 @@ pub enum IdentityError {
     /// store holds no creation record (`17-persistence-and-storage.md`
     /// §17.3), so nothing was destroyed.
     NoUnfinishedCreation,
-    /// SCP-IDENT-1123. A designated witness answered `4050` WITNESS_STALE:
-    /// the offered chain does not carry that witness's last cosigned head at
-    /// that head's sequence, whose digest `last_cosigned_head` carries
-    /// (`09-security-model.md` §9.7.4.3).
-    WitnessStale { last_cosigned_head: [u8; 32] },
-    /// SCP-IDENT-1124. A designated witness answered `4051` WITNESS_CAPACITY:
-    /// it holds `MAX_SUBJECTS_PER_WITNESS` subjects and this identity is not
-    /// among them (`09-security-model.md` §9.7.4.3).
-    WitnessCapacity,
-    /// SCP-IDENT-1125. A designated witness answered `4052`
-    /// WITNESS_NOT_DESIGNATED: the key state at the offered head does not
-    /// name it (`09-security-model.md` §9.7.4.3).
-    WitnessNotDesignated,
-    /// SCP-IDENT-1126. A designated witness answered `4053` WITNESS_CLOCK:
-    /// its stored `observed_at` for this identity exceeds its own clock past
-    /// the skew tolerance (`09-security-model.md` §9.7.4.3).
-    WitnessClock,
-    /// SCP-IDENT-1127. `dispatch_identity_load` named an identifier the
+    /// SCP-IDENT-1127. The registry's `load` named an identifier the
     /// instance store holds no identity for (§3.10.10).
     IdentityUnknown,
     /// SCP-IDENT-1128. `rotate_host_key` or `retire_host_key` named a key,
@@ -1372,6 +1323,30 @@ pub enum IdentityError {
     /// was asked to list, for this identity, so nothing was composed or
     /// signed (§3.10.10, `05-contexts.md` §5.16.5).
     HostKeyFingerprintMismatch { key: [u8; 33] },
+    /// SCP-IDENT-1131. The bridge instance has begun shutdown, so
+    /// `RegistryHandle` refused the call and no identity's actor ran it
+    /// (§3.10.10, "The handle").
+    InstanceShutDown,
+    /// SCP-IDENT-1132. The device was asked to sign a log-anchored artifact
+    /// while its `HeldHeadMarker` names no head, or while its signing key is
+    /// not the key that the latest state-carrying event at or before the
+    /// marked head lists `Current` in the artifact's role, so nothing was
+    /// signed (`09-security-model.md` §9.7.4.2 R10). SCP-IDENT-1123 through
+    /// SCP-IDENT-1126 are assigned to no variant and are never reused.
+    NoAdoptedHead,
+    /// SCP-IDENT-1133. A copyable next-set member sits in a `Custom` slot,
+    /// or a member of another method in a `Copyable` slot, so `create`
+    /// generated no key (§3.10.10).
+    BackupCeremonyMismatch { member: u8 },
+    /// SCP-IDENT-1134. A copyable member's ceremony returned no material, or
+    /// `restore` refused what it returned, so `create` destroyed every key it
+    /// minted (`09-security-model.md` §9.7.4.1 item 5, step (d)).
+    BackupNotConfirmed { member: u8 },
+    /// SCP-IDENT-1135. An abandonment found that the config's slot at
+    /// `member` reveals no key with the commitment the device record names,
+    /// so it destroyed nothing for that member (`17-persistence-and-storage.md`
+    /// §17.3).
+    NextSetConfigMismatch { member: u8 },
 }
 
 /// The step of `09-security-model.md` §9.7.4.2 R3's check order at which an
@@ -1465,11 +1440,6 @@ pub struct PublishOutcome {
     /// nodes answered, and a cycle where this is false is degraded and gates
     /// nothing (§3.10.5, §3.10.6).
     pub fallback_reached: bool,
-    /// False where no designated witness accepted the head this cycle, which
-    /// includes a cycle whose witnesses each answered `WitnessRefused`. The SDK
-    /// reports such a cycle as degraded and never as a failure, which is the
-    /// third MUST of §3.10.6 and the one a value on an error arm cannot carry.
-    pub witnessed: bool,
 }
 
 /// One publication-set entry's answer. `entry` holds the node URL, which is
@@ -1521,11 +1491,6 @@ pub enum EntryResult {
     /// The publisher sent the entry nothing (§3.10.5), so the entry sent no
     /// code.
     NotSent { reason: NotSentReason },
-    /// The entry stored the write and its witness refused to cosign, with one
-    /// of the codes `09-security-model.md` §9.7.4.3 states, `4050` through
-    /// `4053`. `last_cosigned_head` carries the digest a `4050` answer carries
-    /// and is absent otherwise. §3.10.6 counts this variant as an acceptance.
-    WitnessRefused { code: u16, last_cosigned_head: Option<[u8; 32]> },
 }
 
 /// Why the publisher sent an entry nothing.
@@ -1541,9 +1506,6 @@ pub struct SelfObservation {
     /// Every event of the controller's own retained log that R3's check
     /// order discards. The SDK alerted on each and republishes none of them.
     pub discarded_own: Vec<DiscardedOwnEvent>,
-    /// Every designated witness whose node key has no standing in the
-    /// accepted list (`09-security-model.md` §9.7.4.3).
-    pub witnesses_without_standing: Vec<WitnessWithoutStanding>,
 }
 
 /// An event of the controller's own retained log that R3's check order
@@ -1638,6 +1600,18 @@ pub struct ResolutionOutcome {
     /// `Contested`'s `residue` where the verdict is `Contested`, and it
     /// carries the count beside every other verdict.
     pub residue: u32,
+    /// The head digest of each valid branch the resolver collected and did
+    /// not adopt, in ascending byte order (`09-security-model.md` §9.7.4.3).
+    pub unadopted_heads: Vec<[u8; 32]>,
+}
+
+/// The event the SDK raises on the instance's event stream for each branch
+/// head it has not reported before for `identifier`
+/// (`09-security-model.md` §9.7.4.3).
+pub struct IdentityForkObserved {
+    pub identifier: Identifier,
+    pub adopted_head: [u8; 32],
+    pub branch_head: [u8; 32],
 }
 
 /// The key state a resolution accepted: the state replaying the validated
@@ -1756,40 +1730,22 @@ impl KeyStateView {
 }
 
 /// What a resolution learned about its sources, in the unit R11's
-/// first-contact floor counts: distinct `binding.operator` identifiers among
-/// proven node keys (`09-security-model.md` §9.7.4.2 definitions), never
-/// node URLs and never node keys.
+/// first-contact floor counts: distinct canonical URLs of accepted-list
+/// entries (`09-security-model.md` §9.7.4.2 R11).
 pub struct ResolutionSources {
     /// The node URLs the resolver reached.
-    pub nodes_reached: Vec<String>,
-    /// The nodes the resolver reached and did not read to exhaustion
-    /// (`09-security-model.md` §9.7.4.2 R9's page walk). R11's floor counts
-    /// none of them.
-    pub unexhausted: Vec<String>,
-    /// The `NodeId` and the `binding.operator` the accepted node list
-    /// (`09-security-model.md` §9.6.3) carries for each non-void entry the
-    /// resolver reached. That list is the field's source, so a node the
-    /// resolver reached that the list does not carry contributes no value
-    /// here. R11's floor reads `proven` and never this field.
-    pub declared: Vec<SourceNode>,
-    /// The `NodeId` each verified node proof of control verified under, with
-    /// the `binding.operator` of the list entry carrying that node key,
-    /// checked by the checks `09-security-model.md` §9.7.4.2's definitions
-    /// state, for a source the walk read to exhaustion alone. R11's floor
-    /// counts the distinct `operator` values here.
-    pub proven: Vec<SourceNode>,
-    /// The record the party assigned from the source it used for the head it
-    /// adopted. On the cached return §3.10.4 states — every node failed and a
-    /// cached key state comes back `Confirmed` — this carries the value an
-    /// earlier resolution recorded, beside an empty `nodes_reached` and an
-    /// empty `proven`. No rule reads the record, so the difference is a
-    /// reader's and not a verifier's.
+    pub nodes_reached: Vec<NodeUrl>,
+    /// The listed URLs the resolver read to exhaustion and that served a
+    /// valid chain. R11's floor counts the distinct entries here.
+    pub exhausted: Vec<NodeUrl>,
+    /// The nodes the resolver reached and did not read to exhaustion. R11's
+    /// floor counts none of them.
+    pub unexhausted: Vec<NodeUrl>,
+    /// The record the party assigned for the head it adopted. On the cached
+    /// return §3.10.4 states, this carries the value an earlier resolution
+    /// recorded, beside an empty `nodes_reached` and an empty `exhausted`.
     pub head_provenance: HeadProvenance,
 }
-
-/// One listed node a resolution reached: its `NodeId` and the operator its
-/// verified `NodeBinding` names (`09-security-model.md` §9.6.3).
-pub struct SourceNode { pub node_id: NodeId, pub operator: Identifier }
 
 /// What a service-record read returned (§3.10.13). `Adopted` carries the
 /// record's encoded bytes, which is the form the designated key's signature
@@ -1803,18 +1759,14 @@ pub enum ServiceRecordVerdict {
     Rejected { cause: ServiceRecordRejection },
     Absent,
     /// The reader holds no accepted record and could not meet the
-    /// first-contact floor on its `scp:svc:` query (§3.10.13). The three
+    /// first-contact floor on its `scp:svc:` query (§3.10.13). The two
     /// fields are the payload `09-security-model.md` §9.7.4.2 R14's
-    /// `SingleSource` cause carries, written here directly and under no
+    /// `BelowFloor` cause carries, written here directly and under no
     /// `InconclusiveCause` discriminator: a service record occupies no
     /// position on any chain, so `MissingEvents`'s sequence range has no
     /// referent in this read and an exhaustive match would handle an arm
     /// no rule can reach.
-    Inconclusive {
-        reached_sources: u32,
-        proven_sources: u32,
-        clock_skew_rejected: u32,
-    },
+    Inconclusive { exhausted: u32, reached: u32 },
 }
 
 /// Why a reader refused a service record it verified (§3.10.13). Each variant
@@ -1879,12 +1831,10 @@ pub enum InconclusiveCause {
     /// `failed_sources` holds the node URLs that failed to serve, and it is
     /// empty where R9's fetch bound stopped the verifier itself.
     MissingEvents { range: SequenceRange, failed_sources: Vec<String> },
-    /// The resolution did not meet R11's first-contact floor.
-    SingleSource {
-        reached_sources: u32,
-        proven_sources: u32,
-        clock_skew_rejected: u32,
-    },
+    /// The resolution did not meet R11's first-contact floor. `exhausted`
+    /// counts the distinct listed URLs read to exhaustion that served a valid
+    /// chain; `reached` counts the listed URLs that answered.
+    BelowFloor { exhausted: u32, reached: u32 },
 }
 
 /// How R7 classified a tie (`09-security-model.md` §9.7.4.2 R7).
@@ -1905,24 +1855,24 @@ pub struct SequenceRange {
 }
 ```
 
-`HeadProvenance` is the type `09-security-model.md` §9.7.4.2's definitions fix. A resolver assigns `head_provenance` from the source of the head it adopted, under the assignment those definitions state, so `TwoOperatorRead` counts the distinct `binding.operator` identifiers in `proven` and never node keys or node URLs.
+`HeadProvenance` is the type `09-security-model.md` §9.7.4.2's definitions fix. A resolver assigns `head_provenance` from the source of the head it adopted, under the assignment those definitions state: `FloorRead` where the resolution that adopted the head met R11's first-contact floor, and `SingleNode` otherwise.
 
-**The outcome carries the verdict rather than an `Option`**, because `09-security-model.md` §9.6.4 maps `Contested`, `Inconclusive` and `Invalid` to three different standings and a caller holding one absent value cannot tell them apart. **It records the operator each reached entry's binding names and the `NodeId` each proof verified under**, because R11 counts a source only where its proof verified, and two node URLs, or two `NodeId`s, may sit under one operator.
+**The outcome carries the verdict rather than an `Option`**, because `09-security-model.md` §9.6.4 maps `Contested`, `Inconclusive` and `Invalid` to three different standings and a caller holding one absent value cannot tell them apart. **It records the listed URLs the resolver read to exhaustion**, because R11 counts a source only where the walk read it to exhaustion and it served a valid chain.
 
 ### 3.10.11 Bootstrap and Network Growth
 
-On day one the SDK fetches the node list at its `scp:nls:` routing id from the bootstrap nodes the release constant `NODE_LIST_POINTER` names, and accepts it under the procedure of `09-security-model.md` §9.6.3 (`18-addressability-and-deployment.md` §18.5.1). An identity then publishes its chain to the fallback set that list yields and names no node of its own, so every first contact reads two entries of that list whose bindings name distinct operators. As identities name nodes of their own in `SCPNode` entries, a resolver holding a baseline reaches one of those first and the fallback set carries less of the load. A first contact still reads listed nodes whatever the identity's service record names (`09-security-model.md` §9.7.4.2 R11), so growth changes what R11's floor costs in latency and never whether an identity can meet it.
+On day one the SDK fetches the node list at its `scp:nls:` routing id from the bootstrap nodes the release constant `NODE_LIST_POINTER` names, and accepts it under the procedure of `09-security-model.md` §9.6.3 (`18-addressability-and-deployment.md` §18.5.1). An identity then publishes its chain to the fallback set that list yields and names no node of its own, so every first contact reads `FIRST_CONTACT_FLOOR` entries of that list, counted by URL. As identities name nodes of their own in `SCPNode` entries, a resolver holding a baseline reaches one of those first and the fallback set carries less of the load. A first contact still reads listed nodes whatever the identity's service record names (`09-security-model.md` §9.7.4.2 R11), so growth changes what R11's floor costs in latency and never whether an identity can meet it.
 
 ### 3.10.12 Phase Integration
 
-The routing derivation is a pure function in `scp-core`; the key-event record frame is a deterministic encoder and decoder in `scp-protocol` (`09-security-model.md` §9.10.12); publication, multi-node QUERY, node-list acceptance and the `IdentityBackend` of §3.10.10 are `NodeNetwork` in `scp-identity`, and the identity's actor and helpers in `scp-runtime` drive it. `.docs/architecture.md` states the crate layout, and this section adds no rule.
+The routing derivation is a pure function in `scp-core`; the key-event record frame is a deterministic encoder and decoder in `scp-protocol` (`09-security-model.md` §9.10.12); publication, multi-node QUERY, node-list acceptance and the `IdentityBackend` of §3.10.10 are `NodeNetwork` in `scp-identity`. The identity actor lives in the bridge instance and runs on `scp-identity`; no runtime crate holds it (§3.10.10, "Construction"). `.docs/architecture.md` states the crate layout, and this section adds no rule.
 
 ### 3.10.13 The Service Record
 
 
 **The wire frame that carries this record, and the two further retained frames beside it, are `09-security-model.md` §9.10.12's**, so an implementer reading this section for the record's contents reads that one for the bytes it travels in.
 
-**What the record carries.** An identity's service record carries at most `MAX_SERVICE_RECORD_ENTRIES` entries (`09-security-model.md` §9.18.17). **The record's reader is what enforces that cap**: it rejects a record carrying more entries, whatever its signature, and returns `ServiceRecordVerdict::Rejected{TooManyEntries}` (§3.10.10). The cap binds this reader and no key event, because the record is separately addressed, separately signed, and occupies no position on any chain, so `09-security-model.md` §9.7.4.2 R3 carries no service-record clause. A resolver therefore opens no more concurrent queries against an identity's own nodes than the cap admits; without it a signed record naming one third-party host in five thousand `SCPNode` entries is a fan-out primitive every resolution fires. It carries every transport and service field that identity publishes: its `SCPNode` entries, the nodes holding its encrypted private state, its broadcast-context advertisements, its self-asserted capability URIs, the pointer to its context-hosted participation statements, and the pointer to its attestation revocation status (`18-addressability-and-deployment.md` §18.2.2 enumerates the entry types). Those capability URIs are the self-asserted third of what the retired `SCPCapabilities` entry carried (`18-addressability-and-deployment.md` §18.2.2A); a verifier-signed challenge-verification record is an attestation (§7.3.4), and economic metadata belongs to `19-economic-governance.md` §19.9. **The record carries no key condition, no witness parameter, and no key that grants anything**: a root signature covers each of those in the key-event log, and a reader that found one here would be reading key state from a key weaker than the root. **No entry binds a node key**: an `SCPNode` entry carries a URL alone, and a node's key reaches a reader through the node proof that node returns and the `NodeBinding` the node list carries (`09-security-model.md` §9.6.3), never through the identity's own record. KERI draws the same line, carrying endpoint and role metadata in signed reply records outside the log (`spec-body` §Reply Message Body).
+**What the record carries.** An identity's service record carries at most `MAX_SERVICE_RECORD_ENTRIES` entries (`09-security-model.md` §9.18.17). **The record's reader is what enforces that cap**: it rejects a record carrying more entries, whatever its signature, and returns `ServiceRecordVerdict::Rejected{TooManyEntries}` (§3.10.10). The cap binds this reader and no key event, because the record is separately addressed, separately signed, and occupies no position on any chain, so `09-security-model.md` §9.7.4.2 R3 carries no service-record clause. A resolver therefore opens no more concurrent queries against an identity's own nodes than the cap admits; without it a signed record naming one third-party host in five thousand `SCPNode` entries is a fan-out primitive every resolution fires. It carries every transport and service field that identity publishes: its `SCPNode` entries, the nodes holding its encrypted private state, its broadcast-context advertisements, its self-asserted capability URIs, the pointer to its context-hosted participation statements, and the pointer to its attestation revocation status (`18-addressability-and-deployment.md` §18.2.2 enumerates the entry types). Those capability URIs are the self-asserted third of what the retired `SCPCapabilities` entry carried (`18-addressability-and-deployment.md` §18.2.2A); a verifier-signed challenge-verification record is an attestation (§7.3.4), and economic metadata belongs to `19-economic-governance.md` §19.9. **The record carries no key condition and no key that grants anything**: a root signature covers each of those in the key-event log, and a reader that found one here would be reading key state from a key weaker than the root. **No entry binds a node key**, because a node holds no key: an `SCPNode` entry carries a URL alone, and the record's signature under the designated key authenticates that URL (`09-security-model.md` §9.6.3). KERI draws the same line, carrying endpoint and role metadata in signed reply records outside the log (`spec-body` §Reply Message Body).
 
 **The record's bytes.** A service record is `(identifier, sequence, entries)`, and its signature preimage is
 
@@ -1930,13 +1880,13 @@ The routing derivation is a pure function in `scp-core`; the key-event record fr
 SHA-256("SCP-SERVICE-RECORD-V1:" ‖ identifier ‖ sequence ‖ entries)
 ```
 
-under the `09-security-model.md` §9.5.1 construction: the 32-byte identifier raw, `sequence` as an 8-byte big-endian `u64`, and `entries` under the repeated-field rule. **Each entry encodes as its three strings under the variable-length rule, in the order `id`, `type`, `serviceEndpoint`; an `IdentityPrivateState` entry then carries 32 bytes under the fixed-length rule, which are its derivation id (§3.7), directly after the URL string and with no length prefix.** An `SCPNode` entry and every other type carry nothing after the three strings. The derivation id is always present and always 32 bytes, so the fixed-length rule needs no absent form. No entry carries a type discriminator, because `type` is that discriminator: `type` precedes the field whose layout it decides, so a reader parses an `IdentityPrivateState` entry's trailing derivation id only after it has read `IdentityPrivateState`, and the entry list re-parses one way. The binary reader rejects the whole record where an entry's bytes do not parse, because the signature covers every entry. This change to the entry encoding came before the first release and keeps the `-V1:` suffix (`09-security-model.md` §9.5.1). Without this encoding two bindings compute two preimages over one record and neither's signature verifies at the other. `09-security-model.md` §9.18.2 registers the separator, `09-security-model.md` §9.7.1 classifies the record in the attestation class, and `25-test-vectors.md` §25.28 pins the bytes.
+under the `09-security-model.md` §9.5.1 construction: the 32-byte identifier raw, `sequence` as an 8-byte big-endian `u64`, and `entries` under the repeated-field rule. **Every entry type carries its `id`, `type` and `serviceEndpoint` under the variable-length rule, in that order, and nothing after them.** An `IdentityPrivateState` entry carries no derivation id, because every device derives it from the entry's URL (§3.7, "Derivation id"). The binary reader rejects the whole record where an entry's bytes do not parse or bytes follow the last entry, because the signature covers every entry. Without this encoding two bindings compute two preimages over one record and neither's signature verifies at the other. `09-security-model.md` §9.18.2 registers the separator, `09-security-model.md` §9.7.1 classifies the record in the attestation class, and `25-test-vectors.md` §25.28 pins the bytes.
 
 **Where the record lives.** A service record is addressed at `SHA-256("scp:svc:" ‖ identifier_bytes)` over the identifier's 32 raw digest bytes (`09-security-model.md` §9.7.4.2 R13), distinct from the key-event record's address, so one QUERY returns records of one kind. **A reader refuses a record whose `identifier` is not the identifier it read**, whatever its signature, and returns `ServiceRecordVerdict::Rejected{IdentifierMismatch}` (§3.10.10). A node chooses what it serves at an address, so the address does not prove which identity a record names; the identifier inside the signed bytes does.
 
 **Who signs it.** The record carries a signature by the operational key the latest state-carrying key event designates for the service-record role, never by a root member. A reader verifies in two steps and never one: it verifies the key-event log under `09-security-model.md` §9.7.4.2 R2 and R3, reads the designation out of the verified chain, then verifies the record's signature against the designated key (`09-security-model.md` §9.6.3). R3 discards a state-carrying event whose designation names a key that event does not list `Current`, so the designated key is always one the current key state lists.
 
-**A reader holding no accepted service record applies the first-contact floor to the record**, setting `proof_nonce` on its `scp:svc:` query as §3.10.4 step 2 requires on the key-event one, and returns the verdict §3.10.10 declares for a reader that cannot meet the floor. §3.10.10 states that verdict's shape and this paragraph states no field of it. A single node can serve a genuine record truncated to an older sequence exactly as it can serve a truncated chain, and such a reader holds no high-water mark to compare against.
+**A reader holding no accepted service record applies the first-contact floor to the record**, as §3.10.4 step 5 does to the key-event log, and returns the verdict §3.10.10 declares for a reader that cannot meet the floor. §3.10.10 states that verdict's shape and this paragraph states no field of it. A single node can serve a genuine record truncated to an older sequence exactly as it can serve a truncated chain, and such a reader holds no high-water mark to compare against.
 
 **How a reader settles two copies: last writer wins on the record's own sequence**, which is monotonic and unrelated to the log's. A reader rejects a record at the maximum representable value, so no writer exhausts the space. **The high-water mark is keyed to the pair (identifier, the 33 public-key bytes the designation resolved to)**: a mark scoped to the identifier alone would let one record written at a high sequence by a briefly held key block the controller's own recovery record forever. **The mark resets when the key state lists different bytes `Current` in the designated role**, so a routine rotation resets it and the reader accepts the first record the new key signs at any sequence. **This pair key is a reader's acceptance test**, so a party designating a fresh key on every `KeyState` plants no second stored record while each reader still refuses a stale one. The reset is sound because a root signature covers the event listing those bytes and the replaced key's holder cannot produce one. **Fork precedence does not apply here and MUST NOT be applied**: a service record has no reveal-authorized event class, so no legitimate update lowers the sequence, and two signature-valid records at one sequence are the designated key's holder equivocating. A reader holding two such records rejects both and reports the identity's transport metadata as unresolved.
 
@@ -1946,9 +1896,9 @@ under the `09-security-model.md` §9.5.1 construction: the 32-byte identifier ra
 
 **What changing the record costs, and what it does not.** A node-entry change, a move of private state to other nodes, and a capability-URI edit are each one service-record write signed by the designated operational key. Each appends no key event and changes no key state, so the root set stays cold across every change to an identity's transport configuration, which is the property the split exists to deliver. KERI draws the same line: changing an endpoint is a reply record and not a key event.
 
-**What an attacker holding the designated key can and cannot do.** It can substitute the identity's `SCPNode` entries and re-point traffic. It cannot empty the fallback set of a first-contact resolver, which the accepted node list supplies, and it cannot change a key, a key's condition, the witness set, or the designation itself. Re-pointing is fail-closed rather than a substitution of identity, because MLS group keys and not node reachability enforce membership. **It can also deny the identity's transport metadata**: two signature-valid records at one sequence make every reader that holds both report the metadata unresolved, under the settlement rule above. That denial reaches transport metadata and reaches no key, no condition, and no membership, and a first-contact resolver still reads the fallback set the accepted node list supplies.
+**What an attacker holding the designated key can and cannot do.** It can substitute the identity's `SCPNode` entries and re-point traffic. It cannot empty the fallback set of a first-contact resolver, which the accepted node list supplies, and it cannot change a key, a key's condition, or the designation itself. Re-pointing is fail-closed rather than a substitution of identity, because MLS group keys and not node reachability enforce membership. **It can also deny the identity's transport metadata**: two signature-valid records at one sequence make every reader that holds both report the metadata unresolved, under the settlement rule above. That denial reaches transport metadata and reaches no key, no condition, and no membership, and a first-contact resolver still reads the fallback set the accepted node list supplies.
 
-**The witness layer covers the key-event log alone and covers this record not at all** (`09-security-model.md` §9.7.4.3). Four things defend the record against a node serving a genuine copy truncated to an older sequence: the record's own signature under the designated key, its monotonic sequence read against the reader's high-water mark, the first-contact floor above, and the caching bound above.
+Four things defend the record against a node serving a genuine copy truncated to an older sequence: the record's own signature under the designated key, its monotonic sequence read against the reader's high-water mark, the first-contact floor above, and the caching bound above.
 
 ## 3.11 Identity Authentication for External Services (SCPID)
 
@@ -2220,13 +2170,13 @@ pub async fn scpid_sign(
 /// and P-256 signature verification.
 ///
 /// The caller MUST ensure the challenge has not been previously consumed
-/// (single-use enforcement). The dispatch checks the response against the
+/// (single-use enforcement). The method checks the response against the
 /// challenge but does not track cross-request nonce state. The SDK exposes
 /// it as the instance operation `scp.scpid_verify`, and it resolves through
 /// the instance's one `NodeNetwork` (§3.10.10), so no caller hands it a
 /// backend.
-impl Supervisor {
-    pub fn dispatch_scpid_verify(
+impl IdentityRegistry {
+    pub fn scpid_verify(
         &self,
         challenge: &ScpIdChallenge,
         response: &ScpIdResponse,
@@ -2252,7 +2202,7 @@ That list is the whole dependency set, so a service with no other relationship t
 
 A service that wants to accept SCP identity authentication without running SCP software:
 
-1. **Key-state resolution.** QUERY the identity's routing ID, `SHA-256("scp:did:" || identifier_bytes)`, on the SCP nodes the identity's service record names in `SCPNode` entries (§3.10.13) and on the listed nodes of the node list (`18-addressability-and-deployment.md` §18.5.1); each stored blob is a key-event record frame (§9.10.12) whose `value` carries a segment of the identity's key-event log. Assemble the chain, recompute the identifier from its inception event, verify every event, and derive the key state from the latest state-carrying event (§9.6.1). A relying party that holds no prior chain for the identity reads two node-list entries whose verified `NodeBinding`s name **distinct `binding.operator` identifiers**, each answering with a node proof that verifies under the entry's node key, because two nodes of one operator are one operator (`09-security-model.md` §9.7.4.2 R11); one of the two is in the fallback set. For SCPID verification, a resolved key state MUST be cached for no more than 300 seconds. The general §3.10.4 caching policy (24h/7d) does NOT apply to SCPID verification — authentication requires current key state.
+1. **Key-state resolution.** QUERY the identity's routing ID, `SHA-256("scp:did:" || identifier_bytes)`, on the SCP nodes the identity's service record names in `SCPNode` entries (§3.10.13) and on the listed nodes of the node list (`18-addressability-and-deployment.md` §18.5.1); each stored blob is a key-event record frame (§9.10.12) whose `value` carries a segment of the identity's key-event log. Assemble the chain, recompute the identifier from its inception event, verify every event, and derive the key state from the latest state-carrying event (§9.6.1). A relying party that holds no prior chain for the identity reads at least `FIRST_CONTACT_FLOOR` node-list entries, counted by distinct canonical URL, each read to exhaustion and each serving a valid chain (`09-security-model.md` §9.7.4.2 R11). For SCPID verification, a resolved key state MUST be cached for no more than 300 seconds. The general §3.10.4 caching policy (24h/7d) does NOT apply to SCPID verification — authentication requires current key state.
 
 2. **Reading the key from the key state.** The key state lists every key `Current` at the adopted position, by role and by condition, and lists no other key (`09-security-model.md` §9.7.4.2 definitions). Match `signing_key_id` to the role the key state names, confirm the key state lists that key `Current`, and read its 33-byte SEC1 compressed P-256 public key. A relying party needing an earlier key's condition replays the log instead (`09-security-model.md` §9.7.4.2 R8). It parses no identity document and needs none, because the protocol publishes an identity's keys in the key-event log alone (ADR-063, the inception-derived key-event-log identity substrate).
 
