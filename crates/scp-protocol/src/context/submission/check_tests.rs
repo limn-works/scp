@@ -804,3 +804,24 @@ fn context_commit_item_round_trips_and_rejects_bad_framing() -> Result<(), Submi
     );
     Ok(())
 }
+
+/// §5.16.5 "Receipt and refusal": a receipt for a resubmission names its
+/// inner `submission_hash`, and a refusal names the resubmission's own;
+/// every other kind's receipt and refusal name its own hash.
+#[test]
+fn resubmission_receipt_names_inner_hash_refusal_names_outer() -> Result<(), SubmissionError> {
+    let inner = commit();
+    let outer = resubmission(encoded(&inner));
+    let inner_hash: [u8; 32] = Sha256::digest(encoded(&inner)).into();
+    let outer_hash: [u8; 32] = Sha256::digest(encoded(&outer)).into();
+    assert_ne!(inner_hash, outer_hash);
+    assert_eq!(outer.receipt_hash()?, inner_hash);
+    assert_eq!(outer.receipt_hash()?, inner.submission_hash()?);
+    assert_eq!(outer.refusal_hash()?, outer_hash);
+    for submission in [commit(), message(SubmissionKind::Governance), reseat()] {
+        let own: [u8; 32] = Sha256::digest(encoded(&submission)).into();
+        assert_eq!(submission.receipt_hash()?, own);
+        assert_eq!(submission.refusal_hash()?, own);
+    }
+    Ok(())
+}
