@@ -3538,3 +3538,102 @@ leaf (303 bytes):
 leaf_hash:
   0x06e56f919810a3187c202f33d3aa2a17a83265fce7138ff771848f88b0da8788
 ```
+
+## 25.39 Join-Time Keys, Head Routes, Large Records, Context Records and Proofs (`05-contexts.md` §5.16.3, §5.16.6, §5.16.7; `09-security-model.md` §9.5, §9.9.3, §9.18.11)
+
+Both vectors use §25.37's context. `genesis_hash` is Vector 101's, `join_key` is the fixture "join key" that Vector 111 commits, and every other 32-byte input named "fixture" is SHA-256 of `"SCP test vector "` followed by the label in quotes. The generator computes `genesis_hash`, the genesis record and `c` by calling Vector 101's and Vector 111's own functions, so a change to the genesis construction reaches both vectors.
+
+### Vector 119: the join-time key, its six seals and its grant
+
+`join_key_hash` = SHA-256(`"SCP-CONTEXT-JOIN-KEY-V1:"` ‖ `join_key`) and `head_route` = SHA-256(`"SCP-CONTEXT-HEADS-V1:"` ‖ `join_key` ‖ `genesis_hash`). Each label `L` of the six seals HEAD, DIVERGENCE, RESUBMIT, EVIDENCE, FOUNDING and CLOSE seals the 29 ASCII bytes "SCP test vector sealed record" under the salt fixture "seal salt `l`", where `l` is `L` in lower case: the seal key is HKDF-SHA256(salt, `join_key`, `"SCP-CONTEXT-L-SEAL-V1"`, 32), and the sealed value is salt ‖ AES-256-GCM(seal key, nonce 0^96, aad = `genesis_hash`, plaintext), 77 bytes.
+
+The grant seals `join_key` to the joiner "genesis operator member" at `p_add` 3. The recipient key, standing for the `0xFF01` key of the joiner's leaf, is the §25.2 reference key; the HPKE ephemeral key is the §25.2 secondary key. `info` = `"SCP-CONTEXT-JOIN-KEY-GRANT-V1:"` ‖ `genesis_hash` ‖ BE64(3) ‖ joiner, 102 bytes, and `aad` is empty. `join_key_seal` = `enc` (65) ‖ `ct` (48), 113 bytes, under RFC 9180 Base mode with DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and AES-128-GCM. The generator computes the grant from RFC 9180's key schedule and first reproduces RFC 9180 Appendix A.3.1's `enc` and sequence-0 ciphertext with the same code.
+
+```
+join_key:
+  0x41f2655f9a17433c1d5ea6308213609792672150e8e4fb49afbde30e3f111cda
+genesis_hash:
+  0x1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7
+join_key_hash:
+  0x4750d291653b408c99b4756f40259f135136235180855a9ddfa181252f734b0c
+head_route:
+  0x7c9854ddda33a62ed1367387f0270626784fe216a37b495096734f9cedff407f
+HEAD seal key:
+  0x06138b730d4f3fc38337ce3dd3a74a484c621ca6499067fd0c60252254a1886b
+HEAD sealed (77 bytes):
+  6c2b0c25be1497968669f010247d891bd07e84fe1260e35646a6f70be463b64d701fdc13970d277d7fba64d12ee19d387e3f7c3f2e37622ab550fc1cbc1e3d48
+  6b2b9cc82ba8d93bacff81a951
+DIVERGENCE seal key:
+  0x469fcf431e32b3d275292c343733a32b54eb03e7836e56f1f80b5b0b541be57c
+DIVERGENCE sealed (77 bytes):
+  6ff8e3caaeda0a33c42385077d73951770d5cc7d4bdf323c269a7193d7eabcda53fe1d8dddac25367b5beffb0a81ee67ab6dd7f0bb4662d54806a930136b82c1
+  8088e61e4a9e3beffd2da3a440
+RESUBMIT seal key:
+  0x8f5a267f6317a396f0c025e3147292f053291f3b65eee1fc3e37f5790b871290
+RESUBMIT sealed (77 bytes):
+  f7a5a2dcaae768941a8d089f2fab05825d1d3d5096656085956dc67cecc547f170c05cd98a2de92d2cc22c5773c15998d930a1bf163da53a2ebc8bb478d8a69f
+  c5f7626ee6c8fddbb6153f2bb0
+EVIDENCE seal key:
+  0x5c841a42617a68ee75282dcf6b8382aac04a0d56d9bd8c68530e43c561c1b88c
+EVIDENCE sealed (77 bytes):
+  57ddfa9b1870c8a14b60d0a7e6f07e0d3163edc5bb04da68a62b07c17c43b6d2fc264f01c0fe2a162693fca9d504476b27964b21ea0c3387fa52f7f14115bfb4
+  041cc63ba1518a3f8a4d3e9a86
+FOUNDING seal key:
+  0xe059a7ef194b24c94c296be49095bc726694d80edc81d1a77edbd50d9e2f7161
+FOUNDING sealed (77 bytes):
+  ee06afe91446aa39001da645028b480582f13aef07570a493a15eb12ca3edaf0b28326d8c83392a43a7d1ba6d8b0c8bc19c60bcf1b3b3b8eae6a6b9025228707
+  0c13a284041b82508db0f36fea
+CLOSE seal key:
+  0x88c1f4c1a06c5b6367a31d76e9a3b9fdebc71e1da7677a9582903013979d8ff6
+CLOSE sealed (77 bytes):
+  456cb8d548295b12a6573af22381f7d504f7bf0c44be01dcbf98dab11b0ab3fc1734b1e5f9ceaa278e5e26e500b06de36afa73bf0f244ebe1da33f6868d76dc3
+  a07c79b17e5cb7a42936e0f9d7
+joiner:
+  0x142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40
+recipient public key:
+  043b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027471695574e78728df503a0c21dd1da9f7b77252d8398527a1b2177c78224f0
+  51
+ephemeral scalar:
+  0x0fed5549df222a5cf0b537e423fbd60875c6fb2b334b381a0c0a6c89eae9ac6a
+info (102 bytes):
+  5343502d434f4e544558542d4a4f494e2d4b45592d4752414e542d56313a1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb70000
+  000000000003142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40
+join_key_seal (113 bytes):
+  0423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6d
+  a60e0c2b58a1aa86dd041159ccdee322459a764cfb5db8151043840c838d7204ca8694faefa2160bae54be47119912cda1
+```
+
+### Vector 120: founding evidence one byte past one chunk
+
+The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si`, `se` and `bh` are the fixtures "carrier start item", "carrier start entry" and "carrier baseline hash form". `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 258186 bytes of 0x6f. `A` is BE32-length-prefixed `g`, `c`, `si`, `se` and `bh`, 2838 bytes. `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
+
+```
+genesis record (g, 469 bytes):
+  5343502d434f4e544558542d47454e455349532d56323ace53710517d10eaa650cfd6846329fe13d68cc7f15611d02c48c835612eda77d000000020000000214
+  2516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd407baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc0806
+  6d656d626572441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d23919ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d504
+  18c4012d6db10561646d696e441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391441ce1330047569fe7460b348820a07bdd40aadd
+  97f543c5a99b00e9f65d2391000000000000000000000000000000000000000000000000000000000000000000000000006553f100744a79e626ffe0718ca9b4
+  a2b2119e7afffd9f110dcb25625ac2af87860830cb2864ff54a7d69ebda2abdcde611849c03111b8893bc22df3a0734fa7a6406b2353579f9b7c501e0e03a677
+  debd89ffae94509b726424d9fdbe3e74b10a9f9e0d16b0ff8a771156b600a74932399bf1674b1ce041e699a8b1f3be15e5cfdfd2f55576ae89a768ea3fc51db8
+  47a46f216042b5d8ec934c7e19be1d0b6000632f34
+evidence_hash of R:
+  0xad1ecd22cc3442347479dcc9d924cc811f5fb827d524fd6e5010e2f82513ce67
+manifest (76 bytes):
+  000000000003fc01000000024575bf0ea5ef7c8547cf9b2fbe5aea40ea6cabef9b6b2b0ad56dd143a4cd8d4e5b9f3311af7d6f5317a500d6cc319b96735d01
+  8bf3585bc138753fd0e95db922
+manifest_hash:
+  0x693e1cf5425fd730351783c909d6117326e5954dca56b0a7a7c9bccb705c90d3
+chunk_route_0:
+  0x7baed21dbe1565df3f06cf6a5d6849555dd12bbf75b40057c76b218cef1ba27a
+chunk_route_1:
+  0xca9623b6da900cf1effc81913f397921989490d8e4b94d75609ccc04e50937e5
+sealed chunk 0: 261168 bytes, SHA-256
+  0x4575bf0ea5ef7c8547cf9b2fbe5aea40ea6cabef9b6b2b0ad56dd143a4cd8d4e
+sealed chunk 1: 49 bytes, SHA-256
+  0x5b9f3311af7d6f5317a500d6cc319b96735d018bf3585bc138753fd0e95db922
+first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 2919 bytes, SHA-256
+  0x1e2759397ed64e003b56d13ad71b168f74ed4243fe42321ac87ccd28f90c627b
+sealed first blob: 2967 bytes, SHA-256
+  0xd453107ac0e98e7b6003d3bb2b2b35d38f6f06c45c58cc3030b0f7758974bff4
+```

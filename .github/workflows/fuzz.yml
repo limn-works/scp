@@ -139,6 +139,14 @@ jobs:
             dict: msgpack_credential.dict
             max_len: 32768
             time: 900
+          - target: fuzz_record_carrier
+            dict: record_carrier.dict
+            max_len: 262144
+            time: 900
+          - target: fuzz_context_evidence
+            dict: context_evidence.dict
+            max_len: 262144
+            time: 900
           # Tier 2 — Parsers & Content Trust Boundaries — 5 min each
           - target: fuzz_parse_ucan
             dict: ucan_jwt.dict
