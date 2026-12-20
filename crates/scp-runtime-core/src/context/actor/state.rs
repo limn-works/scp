@@ -2841,6 +2841,30 @@ impl PerContextState {
         }
     }
 
+    /// [`Self::encrypted_crypto_mut`] together with the context's text id,
+    /// whose UTF-8 bytes are the exporter context of every governance leaf
+    /// block this actor seals (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1.1 "Encryption"). The text id is the one the context was created
+    /// with, never a hexadecimal encoding of [`Self::context_id`]: a text id
+    /// that is not 64 lowercase hexadecimal characters maps to the SHA-256 of
+    /// its text, whose encoding names another exporter context.
+    ///
+    /// # Errors
+    ///
+    /// The provider's `"no MLS group for this context"` error when this actor
+    /// is a broadcast context.
+    fn encrypted_crypto_and_text_id(
+        &mut self,
+    ) -> Result<(&mut ContextCryptoState, &str), ContextError> {
+        let text_id = self.handle.context_id();
+        match &mut self.mode {
+            ContextModeState::Encrypted(crypto) => Ok((crypto.as_mut(), text_id)),
+            ContextModeState::Broadcast(_) => Err(ContextError::CryptoFailed(
+                "no MLS group for this context".to_string(),
+            )),
+        }
+    }
+
     /// Seed this actor state's encrypted-mode crypto from the owned material
     /// that the provider's birth/restore seams (`create_mls_group_with_context`
     /// / `install_joined_group` / `build_restored_owned`) hand out (#2148
@@ -3051,15 +3075,14 @@ impl PerContextState {
         wrapping_public_key: [u8; 65],
         clock: &dyn Clock,
     ) -> Result<AdvanceEpochOutput, ContextError> {
-        let context_id = hex::encode(self.context_id);
-        let crypto = self.encrypted_crypto_mut()?;
+        let (crypto, context_id) = self.encrypted_crypto_and_text_id()?;
         let mls_group = crypto.mls_group.as_mut().ok_or_else(|| {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
         let update = scp_mls::ratchet::propose_update_with_wrapping_key(
             mls_group,
             &wrapping_public_key,
-            &scp_mls::GovernanceLeafBlockInput::empty(&context_id),
+            &scp_mls::GovernanceLeafBlockInput::empty(context_id),
             clock,
         )
         .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
@@ -3175,8 +3198,7 @@ impl PerContextState {
             )));
         }
 
-        let context_id = hex::encode(self.context_id);
-        let crypto = self.encrypted_crypto_mut()?;
+        let (crypto, context_id) = self.encrypted_crypto_and_text_id()?;
         let mls_group = crypto.mls_group.as_mut().ok_or_else(|| {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
@@ -3184,7 +3206,7 @@ impl PerContextState {
         let result = scp_mls::group::add_member(
             mls_group,
             kp_in,
-            &scp_mls::GovernanceLeafBlockInput::empty(&context_id),
+            &scp_mls::GovernanceLeafBlockInput::empty(context_id),
             clock,
         )
         .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
@@ -3218,8 +3240,7 @@ impl PerContextState {
             return Ok(RemoveMemberOutput::default());
         }
 
-        let context_id = hex::encode(self.context_id);
-        let crypto = self.encrypted_crypto_mut()?;
+        let (crypto, context_id) = self.encrypted_crypto_and_text_id()?;
         let mls_group = crypto.mls_group.as_mut().ok_or_else(|| {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
@@ -3240,7 +3261,7 @@ impl PerContextState {
         let result = scp_mls::group::remove_member(
             mls_group,
             leaf_index,
-            &scp_mls::GovernanceLeafBlockInput::empty(&context_id),
+            &scp_mls::GovernanceLeafBlockInput::empty(context_id),
             clock,
         )
         .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
@@ -3300,9 +3321,8 @@ impl PerContextState {
                 "key package credential names '{credential_did}', not the reset member '{member_did}'"
             )));
         }
-        let context_id = hex::encode(self.context_id);
 
-        let crypto = self.encrypted_crypto_mut()?;
+        let (crypto, context_id) = self.encrypted_crypto_and_text_id()?;
         let mls_group = crypto.mls_group.as_mut().ok_or_else(|| {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
@@ -3313,7 +3333,7 @@ impl PerContextState {
             mls_group,
             leaf_index,
             kp_in,
-            &scp_mls::GovernanceLeafBlockInput::empty(&context_id),
+            &scp_mls::GovernanceLeafBlockInput::empty(context_id),
             clock,
         )
         .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
@@ -4923,5 +4943,92 @@ mod tests {
                 .contains_key(&spend_nonce),
             "restored spending-nonce tracker retains the recorded nonce"
         );
+    }
+
+    /// `07-trust-validation-and-capabilities.md` §7.3.1.1 "Encryption": the
+    /// exporter context of the block on every Commit the actor builds is the
+    /// UTF-8 bytes of the context's text id. This text id is not 64 lowercase
+    /// hexadecimal characters, so the actor's 32-byte id is the SHA-256 of the
+    /// text, and the hexadecimal encoding of those bytes names another exporter
+    /// context. Bob opens the block of an add, a reset, a remove, and an epoch
+    /// advance under the text id.
+    #[test]
+    fn every_commit_the_actor_builds_seals_its_block_under_the_context_text_id() {
+        use openmls::prelude::tls_codec::Serialize as _;
+
+        const TEXT_ID: &str = "ctx-governance-leaf-block-text-id";
+        let id_bytes = crate::context::state::context_id_to_bytes(TEXT_ID);
+        assert_ne!(hex::encode(id_bytes), TEXT_ID);
+
+        let alice_did = "did:dht:z6MkTextIdAlice";
+        let alice_wrapping = scp_crypto::p256::testing::uncompressed_point_for(alice_did);
+        let owned = crate::crypto::mls::provider::NodeMlsFactory::new(
+            alice_did.to_owned(),
+            Arc::new(SystemClock),
+        )
+        .create_bare_group_owned(&alice_wrapping)
+        .unwrap();
+        let mut alice = PerContextState::new_for_test_with_mode(
+            id_bytes,
+            0,
+            DID(alice_did.to_owned()),
+            TEXT_ID,
+            ContextModeState::Encrypted(Box::<ContextCryptoState>::default()),
+        );
+        alice.seed_encrypted_crypto_from_owned(owned);
+
+        let key_package = |did: &str| {
+            let credential = scp_mls::credential::ScpCredential::new(
+                did.to_owned(),
+                None,
+                scp_did::SigningKeyId::Active,
+            )
+            .unwrap();
+            let (bundle, signer, provider) = scp_mls::group::generate_key_package(
+                &credential,
+                &scp_crypto::p256::testing::uncompressed_point_for(did),
+                &SystemClock,
+            )
+            .unwrap();
+            let bytes = bundle.key_package().tls_serialize_detached().unwrap();
+            (bytes, signer, provider)
+        };
+        let bob_did = "did:dht:z6MkTextIdBob";
+        let (bob_kp, bob_signer, bob_provider) = key_package(bob_did);
+        let add_bob = alice
+            .add_member(bob_did, Some(&bob_kp), &SystemClock)
+            .unwrap();
+        let mut bob = scp_mls::group::join_group_from_bytes(
+            &add_bob.welcome_bytes,
+            bob_provider,
+            bob_signer,
+            &SystemClock,
+        )
+        .unwrap();
+        let mut bob_receives = |commit: &[u8]| {
+            let staged =
+                scp_mls::governance_leaf_block::receive_commit(&mut bob, TEXT_ID, commit).unwrap();
+            assert!(staged.body().is_empty());
+            staged.merge(&mut bob).unwrap();
+        };
+
+        let carol_did = "did:dht:z6MkTextIdCarol";
+        let (carol_kp, _, _) = key_package(carol_did);
+        let add = alice
+            .add_member(carol_did, Some(&carol_kp), &SystemClock)
+            .unwrap();
+        bob_receives(&add.commit_bytes);
+        let (carol_new_kp, _, _) = key_package(carol_did);
+        let reset = alice
+            .reset_member(alice_did, carol_did, Some(&carol_new_kp), &SystemClock)
+            .unwrap();
+        bob_receives(&reset.commit_bytes);
+        let remove = alice
+            .remove_member(alice_did, carol_did, &SystemClock)
+            .unwrap();
+        bob_receives(&remove.commit_bytes);
+        let advance = alice.advance_epoch(alice_wrapping, &SystemClock).unwrap();
+        bob_receives(&advance.commit_bytes);
+        assert_eq!(bob.epoch().unwrap(), 5);
     }
 }

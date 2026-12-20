@@ -582,7 +582,7 @@ mod tests {
     };
     use crate::ratchet::{propose_update, propose_update_with_wrapping_key};
 
-    const CTX: &str = "4f1c0e9a5b7d3e2f";
+    const CTX: &str = "ctx-4f1c0e9a5b7d3e2f";
 
     fn cred(name: &str) -> ScpCredential {
         ScpCredential::new(
@@ -1089,6 +1089,36 @@ mod tests {
         // The context id is the exporter context: another one's key fails.
         assert!(matches!(
             open_block(&f.bob, "another-context", own_index(&f.alice), &from_alice),
+            Err(MlsError::GovernanceLeafBlock(
+                GovernanceLeafBlockError::TagMismatch
+            ))
+        ));
+    }
+
+    /// §7.3.1.1 "Encryption": the exporter context is the UTF-8 bytes of the
+    /// text form of `context_id`. A block sealed under the hexadecimal
+    /// encoding of the context's 32-byte id opens under that encoding and not
+    /// under the text form, so the two never name one key.
+    #[test]
+    fn a_block_sealed_under_the_hex_encoded_id_does_not_open_under_the_text_form() {
+        const TEXT_ID: &str = "ctx-4f1c0e9a5b7d3e2f";
+        let hex_id = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(TEXT_ID));
+        let f = fixture();
+        let alice = own_index(&f.alice);
+        let b = body(64);
+        let under_hex = GovernanceLeafBlockInput {
+            context_id: &hex_id,
+            body: &b,
+        };
+        let sealed = seal_block(&f.alice, &under_hex).unwrap();
+        assert_eq!(
+            open_block(&f.bob, &hex_id, alice, &sealed)
+                .unwrap()
+                .as_slice(),
+            b.as_slice()
+        );
+        assert!(matches!(
+            open_block(&f.bob, TEXT_ID, alice, &sealed),
             Err(MlsError::GovernanceLeafBlock(
                 GovernanceLeafBlockError::TagMismatch
             ))
