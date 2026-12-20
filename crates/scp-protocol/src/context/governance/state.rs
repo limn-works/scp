@@ -31,7 +31,10 @@ use crate::context::roles::{
     check_threshold_counts, genesis_role_definitions, prune_member_suspensions, restore_member,
     suspend_member,
 };
-use crate::economy::types::EconomicPolicy;
+use crate::economy::types::{
+    CostSchedule, CurrencyCode, EconomicPolicy, PricingFormula, PricingVariable, SubscriptionCost,
+};
+use crate::jcs;
 
 // ---------------------------------------------------------------------------
 // Conflict keys
@@ -318,6 +321,218 @@ pub enum GovernanceStateError {
     /// The pseudonym rotation policy fails `09-security-model.md` §9.10.4.1.
     #[error(transparent)]
     PseudonymRotation(#[from] PseudonymRotationPolicyError),
+    /// The economic policy has no form under the general rules of
+    /// `05-contexts.md` §5.12.3.5, so no `economic_policy_hash` exists for
+    /// it.
+    #[error("economic policy has no canonical form: {0}")]
+    EconomicPolicyForm(#[from] EconomicPolicyFormError),
+}
+
+/// Why an [`EconomicPolicy`] has no form under the general rules of
+/// `05-contexts.md` §5.12.3.5.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EconomicPolicyFormError {
+    /// A `CurrencyCode` is not 3 or 4 ASCII characters followed only by NUL
+    /// padding (general rule 3).
+    #[error("currency code {0:?} is not 3 or 4 ASCII characters with NUL padding")]
+    CurrencyCode([u8; 4]),
+    /// A list is not in ascending order of its elements' RFC 8785 forms, or
+    /// repeats one (general rule 7).
+    #[error("{field} is not in ascending order of RFC 8785 forms with no repeat")]
+    ListOrder {
+        /// The list.
+        field: &'static str,
+    },
+    /// The payee is not an identifier in its 56-byte text form (general rule
+    /// 1).
+    #[error("payee is not an identifier in text form: {0:?}")]
+    Payee(String),
+    /// The value has no RFC 8785 form, such as an integer outside the I-JSON
+    /// range (general rule 3).
+    #[error("{0}")]
+    NoRfc8785Form(String),
+}
+
+// ---------------------------------------------------------------------------
+// Economic policy
+// ---------------------------------------------------------------------------
+
+/// An economic policy with its form under the general rules of
+/// `05-contexts.md` §5.12.3.5. The state holds a policy only with its form,
+/// so every policy it holds has a hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PolicyInEffect {
+    policy: EconomicPolicy,
+    form: Vec<u8>,
+}
+
+impl PolicyInEffect {
+    fn new(policy: EconomicPolicy) -> Result<Self, EconomicPolicyFormError> {
+        let form = economic_policy_form(&policy)?;
+        Ok(Self { policy, form })
+    }
+}
+
+/// The `economic_policy_hash` of `state` (`05-contexts.md` §5.13.3).
+///
+/// It is the SHA-256 of the RFC 8785 form of the state's `economic_policy`
+/// under the general rules of §5.12.3.5, or of the 4 bytes `null` when there
+/// is none.
+#[must_use]
+pub fn economic_policy_hash(state: &GovernanceState) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let form: &[u8] = state
+        .economic_policy
+        .as_ref()
+        .map_or(b"null", |held| held.form.as_slice());
+    Sha256::digest(form).into()
+}
+
+/// The RFC 8785 bytes of `policy` under the general rules of
+/// `05-contexts.md` §5.12.3.5: a `CurrencyCode` is its 3 or 4 characters, an
+/// `Amount` or a `Coefficient` its ADR-060 string, the payee an identifier,
+/// and every list in ascending order of its elements' RFC 8785 forms with no
+/// repeat. Each struct is destructured whole, so a new field does not
+/// compile until it takes a place in the form.
+fn economic_policy_form(policy: &EconomicPolicy) -> Result<Vec<u8>, EconomicPolicyFormError> {
+    let EconomicPolicy {
+        locked,
+        cost_schedule,
+        payment_adapters,
+        pricing_formula,
+        payee,
+    } = policy;
+    if Identifier::from_str(payee.as_ref()).is_err() {
+        return Err(EconomicPolicyFormError::Payee(payee.as_ref().to_owned()));
+    }
+    let value = serde_json::json!({
+        "locked": locked,
+        "cost_schedule": cost_schedule_form(cost_schedule)?,
+        "payment_adapters": ascending_list(
+            "payment_adapters",
+            payment_adapters.iter().map(|adapter| serde_json::json!(adapter)),
+        )?,
+        "pricing_formula": pricing_formula.as_ref().map(pricing_formula_form).transpose()?,
+        "payee": payee.as_ref(),
+    });
+    canonical(&value)
+}
+
+fn cost_schedule_form(
+    schedule: &CostSchedule,
+) -> Result<serde_json::Value, EconomicPolicyFormError> {
+    let CostSchedule {
+        currency,
+        per_message,
+        per_outlet_call,
+        per_join,
+        per_period,
+        per_byte_stored,
+    } = schedule;
+    Ok(serde_json::json!({
+        "currency": currency_form(*currency)?,
+        "per_message": per_message,
+        "per_outlet_call": per_outlet_call,
+        "per_join": per_join,
+        "per_period": per_period.as_ref().map(subscription_form).transpose()?,
+        "per_byte_stored": per_byte_stored,
+    }))
+}
+
+fn subscription_form(
+    cost: &SubscriptionCost,
+) -> Result<serde_json::Value, EconomicPolicyFormError> {
+    let SubscriptionCost {
+        amount,
+        period,
+        currency,
+    } = cost;
+    Ok(serde_json::json!({
+        "amount": amount,
+        "period": period,
+        "currency": currency_form(*currency)?,
+    }))
+}
+
+fn pricing_formula_form(
+    formula: &PricingFormula,
+) -> Result<serde_json::Value, EconomicPolicyFormError> {
+    let PricingFormula {
+        base_cost,
+        variables,
+        cap,
+        floor,
+    } = formula;
+    let variables = variables
+        .iter()
+        .map(|variable| match variable {
+            PricingVariable::Linear {
+                metric,
+                coefficient,
+            } => Ok(serde_json::json!({
+                "Linear": { "metric": metric, "coefficient": coefficient },
+            })),
+            PricingVariable::Step { metric, thresholds } => Ok(serde_json::json!({
+                "Step": {
+                    "metric": metric,
+                    "thresholds": ascending_list(
+                        "thresholds",
+                        thresholds
+                            .iter()
+                            .map(|(at, amount)| serde_json::json!([at, amount])),
+                    )?,
+                },
+            })),
+        })
+        .collect::<Result<Vec<_>, EconomicPolicyFormError>>()?;
+    Ok(serde_json::json!({
+        "base_cost": base_cost,
+        "variables": ascending_list("variables", variables)?,
+        "cap": cap,
+        "floor": floor,
+    }))
+}
+
+/// A `CurrencyCode` as its 3 or 4 ASCII characters (general rule 3).
+fn currency_form(code: CurrencyCode) -> Result<String, EconomicPolicyFormError> {
+    let bytes = code.0;
+    let len = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    let (text, padding) = bytes.split_at(len);
+    if !(3..=4).contains(&len)
+        || !text.iter().all(u8::is_ascii_graphic)
+        || padding.iter().any(|&byte| byte != 0)
+    {
+        return Err(EconomicPolicyFormError::CurrencyCode(bytes));
+    }
+    Ok(text.iter().map(|&byte| char::from(byte)).collect())
+}
+
+/// `elements` as a JSON array, when their RFC 8785 forms are strictly
+/// ascending (general rule 7).
+fn ascending_list(
+    field: &'static str,
+    elements: impl IntoIterator<Item = serde_json::Value>,
+) -> Result<serde_json::Value, EconomicPolicyFormError> {
+    let mut previous: Option<Vec<u8>> = None;
+    let mut list = Vec::new();
+    for element in elements {
+        let form = canonical(&element)?;
+        if previous.as_ref().is_some_and(|before| *before >= form) {
+            return Err(EconomicPolicyFormError::ListOrder { field });
+        }
+        previous = Some(form);
+        list.push(element);
+    }
+    Ok(serde_json::Value::Array(list))
+}
+
+/// The RFC 8785 bytes of `value`, whose integers lie in the range
+/// −(2^53 − 1) to 2^53 − 1 of general rule 3.
+fn canonical(value: &serde_json::Value) -> Result<Vec<u8>, EconomicPolicyFormError> {
+    jcs::to_vec(value, jcs::IntegerBound::Safe).map_err(EconomicPolicyFormError::NoRfc8785Form)
 }
 
 // ---------------------------------------------------------------------------
@@ -434,8 +649,8 @@ pub struct GovernanceState {
     closed_at: Option<u64>,
     /// The executed-proposal set (`05-contexts.md` §5.9 invariant 2).
     executed: BTreeSet<ProposalId>,
-    /// The economic policy in effect.
-    economic_policy: Option<EconomicPolicy>,
+    /// The economic policy in effect, with its RFC 8785 form.
+    economic_policy: Option<PolicyInEffect>,
     /// The recorded proposals, keyed by proposer and recorded action kind.
     recorded_proposals: BTreeMap<(String, RecordedActionKind), RecordedProposal>,
     /// The pseudonym rotation policy in effect.
@@ -458,7 +673,9 @@ impl GovernanceState {
     /// that is not an identifier; [`GovernanceStateError::DuplicateSigner`];
     /// [`GovernanceStateError::SignerCounts`] for a signer count or threshold
     /// out of bounds; [`GovernanceStateError::PseudonymRotation`] for an
-    /// invalid pseudonym rotation policy.
+    /// invalid pseudonym rotation policy;
+    /// [`GovernanceStateError::EconomicPolicyForm`] for an economic policy
+    /// with no canonical form.
     pub fn genesis(genesis: GenesisGovernance) -> Result<Self, GovernanceStateError> {
         let GenesisGovernance {
             custom_roles,
@@ -474,6 +691,7 @@ impl GovernanceState {
         if let Some(policy) = &pseudonym_rotation {
             policy.validate()?;
         }
+        let economic_policy = economic_policy.map(PolicyInEffect::new).transpose()?;
         Ok(Self {
             members: BTreeMap::new(),
             model,
@@ -677,8 +895,8 @@ impl GovernanceState {
 
     /// The economic policy in effect.
     #[must_use]
-    pub const fn economic_policy(&self) -> Option<&EconomicPolicy> {
-        self.economic_policy.as_ref()
+    pub fn economic_policy(&self) -> Option<&EconomicPolicy> {
+        self.economic_policy.as_ref().map(|held| &held.policy)
     }
 
     /// The recorded proposals, keyed by proposer and recorded action kind.
@@ -944,7 +1162,7 @@ impl GovernanceState {
                 Ok(())
             }
             GovernanceAction::SetEconomicPolicy { policy } => {
-                self.economic_policy = Some(policy.clone());
+                self.economic_policy = Some(PolicyInEffect::new(policy.clone())?);
                 self.recorded_proposals
                     .retain(|_, entry| entry.proposal_id != *proposal_id);
                 Ok(())
