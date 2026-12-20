@@ -114,7 +114,7 @@ pub use submission::{
     ReceiptSubject, RejoinProof, ReseatRequest, SUBMISSION_VERSION, SUBMIT_AD_LEN, SUBMIT_AD_TAG,
     SUBSCRIBER_SUBMIT_TAG, SenderRole, SideError, SideField, Submission, SubmissionError,
     SubmissionField, SubmissionKind, SubmitAd, SubmitAdFields, SubscriberEnvelope,
-    SubscriberSignatureError,
+    SubscriberEnvelopeFields, SubscriberSignatureError, UnsignedSubscriberEnvelope,
 };
 pub use templates::{TemplateError, template_params, validate_against_template};
 
