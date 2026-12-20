@@ -314,7 +314,7 @@ fn filler_sig(record_digest: [u8; 32], b: u8) -> RecordSig {
     }
 }
 
-/// RCTX-008 criterion 7: 15 and 16 record signatures are read; a count of
+/// RCTX-008 criterion 6: 15 and 16 record signatures are read; a count of
 /// 17 is refused before any signature byte is read, so a buffer holding
 /// only the header and `BE32(17)` gives `TooManySignatures`. A built entry
 /// refuses a 17th signature too.
@@ -604,7 +604,7 @@ fn record_sig_rejected_with_other_operators_state() -> TestResult {
     Ok(())
 }
 
-/// RCTX-008 criterion 8: a signature at a head where the host key was
+/// RCTX-008 criterion 7: a signature at a head where the host key was
 /// `Current` counts, and names the `Compromised` mark a later event wrote.
 ///
 /// Mutant (run, then restored): `standing()` always `Uncompromised`.
