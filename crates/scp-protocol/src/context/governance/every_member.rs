@@ -6,8 +6,9 @@
 //! §5.10.1 step 2; `07-trust-validation-and-capabilities.md` §7.3.1.1, the
 //! approvals table and step 1.4). ADR-031 §4d enforces the override in the
 //! running context, outside the model engine, so the rule lives here once:
-//! [`missing_approvers`] and [`check_every_member_approved`] decide whether the
-//! approvals meet it, [`check_context_admits`] whether the context admits the
+//! [`missing_approvers`] and [`GovernanceAction::check_every_member_approved`]
+//! decide whether the approvals meet it,
+//! [`GovernanceAction::check_context_admits`] whether the context admits the
 //! action at all, and [`EveryMemberStore`] holds the proposals of both actions
 //! and resolves them by that rule. [`GovernanceEngines`] wraps the context's
 //! model engine and the store and implements [`GovernanceEngine`], sending a
@@ -66,61 +67,66 @@ pub(crate) fn may_approve(voter: &DID, members: &[(DID, String)]) -> bool {
     members.iter().any(|(did, _)| did == voter)
 }
 
-/// Refuses `action` unless every current member holds an approval among
-/// `approvals`.
-///
-/// # Errors
-///
-/// [`ContextError::PermissionDenied`] naming how many members have not
-/// approved.
-pub fn check_every_member_approved(
-    action: &GovernanceAction,
-    members: &[(DID, String)],
-    approvals: &[SignedVote],
-) -> Result<(), ContextError> {
-    let missing = missing_approvers(members, approvals).len();
-    if missing == 0 {
-        return Ok(());
+impl GovernanceAction {
+    /// Refuses this action unless every current member holds an approval
+    /// among `approvals`. Only an action whose
+    /// [`requires_every_member`](GovernanceAction::requires_every_member) is
+    /// true is checked; every other action passes.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextError::PermissionDenied`] naming how many members have not
+    /// approved.
+    pub fn check_every_member_approved(
+        &self,
+        members: &[(DID, String)],
+        approvals: &[SignedVote],
+    ) -> Result<(), ContextError> {
+        if !self.requires_every_member() {
+            return Ok(());
+        }
+        let missing = missing_approvers(members, approvals).len();
+        if missing == 0 {
+            return Ok(());
+        }
+        Err(ContextError::PermissionDenied(format!(
+            "{} needs an approval from every current member: {missing} of {} members have not approved",
+            action_name(self),
+            members.len()
+        )))
     }
-    Err(ContextError::PermissionDenied(format!(
-        "{} needs an approval from every current member: {missing} of {} members have not approved",
-        action_name(action),
-        members.len()
-    )))
-}
 
-/// Refuses an `ExtendTtl` or `PromoteContext` the context can never execute.
-///
-/// Either action fails in a context with no TTL, and a `PromoteContext` fails
-/// in a context whose promotion policy is not `Promotable`
-/// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6). Every other
-/// action passes.
-///
-/// # Errors
-///
-/// [`ContextError::PermissionDenied`] naming the missing TTL or the
-/// promotion policy.
-pub fn check_context_admits(
-    action: &GovernanceAction,
-    params: &ContextParams,
-) -> Result<(), ContextError> {
-    if !action.requires_every_member() {
-        return Ok(());
+    /// Refuses an `ExtendTtl` or `PromoteContext` the context can never
+    /// execute.
+    ///
+    /// Either action fails in a context with no TTL, and a `PromoteContext`
+    /// fails in a context whose promotion policy is not `Promotable`
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6). Every
+    /// other action passes.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextError::PermissionDenied`] naming the missing TTL or the
+    /// promotion policy.
+    pub fn check_context_admits(&self, params: &ContextParams) -> Result<(), ContextError> {
+        if !self.requires_every_member() {
+            return Ok(());
+        }
+        if params.ttl.is_none() {
+            return Err(ContextError::PermissionDenied(format!(
+                "{} needs a context with a TTL, and this context has none",
+                action_name(self)
+            )));
+        }
+        if matches!(self, Self::PromoteContext)
+            && params.promotion_policy != PromotionPolicy::Promotable
+        {
+            return Err(ContextError::PermissionDenied(
+                "PromoteContext needs a context whose promotion_policy is Promotable".to_owned(),
+            ));
+        }
+        Ok(())
     }
-    if params.ttl.is_none() {
-        return Err(ContextError::PermissionDenied(format!(
-            "{} needs a context with a TTL, and this context has none",
-            action_name(action)
-        )));
-    }
-    if matches!(action, GovernanceAction::PromoteContext)
-        && params.promotion_policy != PromotionPolicy::Promotable
-    {
-        return Err(ContextError::PermissionDenied(
-            "PromoteContext needs a context whose promotion_policy is Promotable".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 const fn action_name(action: &GovernanceAction) -> &'static str {
@@ -431,6 +437,12 @@ impl EveryMemberStore {
                 id: hex::encode(proposal_id),
             }
         })?;
+        // An approval stands only while its voter's membership does, so it
+        // leaves an `Approved` proposal too; the execute re-check then finds
+        // the member's approval missing.
+        if proposal.status == ProposalStatus::Approved {
+            drop_votes_of(proposal, |did| did == voter);
+        }
         if !proposal.status.is_pending() {
             return Ok((None, Vec::new()));
         }
@@ -439,11 +451,17 @@ impl EveryMemberStore {
         Ok((status.is_terminal().then_some(status), events))
     }
 
-    /// Drops `voter`'s votes from every pending proposal, so a member removed
-    /// and added again approves again.
-    fn discard_votes_of(&mut self, voter: &DID) {
+    /// Drops `voter`'s votes from every proposal that has not executed,
+    /// `Pending` or `Approved`, without resolving any, so a member removed
+    /// and added again approves again. An `Approved` proposal that loses an
+    /// approval fails the execute re-check, as it does when a member joins
+    /// after the approvals.
+    fn discard_votes_of_departed_member(&mut self, voter: &DID) {
         for proposal in self.proposals.values_mut() {
-            if proposal.status.is_pending() {
+            if matches!(
+                proposal.status,
+                ProposalStatus::Pending | ProposalStatus::Approved
+            ) {
                 drop_votes_of(proposal, |did| did == voter);
             }
         }
@@ -498,6 +516,18 @@ impl GovernanceEngines {
             model,
             every_member: EveryMemberStore::new(every_member_window_secs, key_resolver),
         }
+    }
+
+    /// `voter` left the membership: its votes leave every proposal of both
+    /// halves. The store drops them from every `ExtendTtl` and
+    /// `PromoteContext` that has not executed, since those votes count by
+    /// membership (spec 07 §7.3.1.1 step 1.4), and the model engine drops
+    /// them as it does for a departed signer. A departure from the signer set
+    /// alone is [`GovernanceEngine::discard_votes_of_departed_signer`], which
+    /// leaves the store untouched.
+    pub fn discard_votes_of_departed_member(&mut self, voter: &DID) {
+        self.every_member.discard_votes_of_departed_member(voter);
+        self.model.discard_votes_of_departed_signer(voter);
     }
 
     /// The model engine, which holds every proposal but those of the actions
@@ -702,9 +732,11 @@ impl GovernanceEngine for GovernanceEngines {
         }
     }
 
-    fn discard_votes_of(&mut self, voter: &DID) {
-        self.every_member.discard_votes_of(voter);
-        self.model.discard_votes_of(voter);
+    /// The signer form reaches the model engine only: a vote on an
+    /// `ExtendTtl` or `PromoteContext` counts by membership, which a signer
+    /// removal leaves unchanged.
+    fn discard_votes_of_departed_signer(&mut self, voter: &DID) {
+        self.model.discard_votes_of_departed_signer(voter);
     }
 
     fn checkpoint_cosignature_requirements(&self, quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
@@ -941,7 +973,7 @@ mod tests {
             vec![&bob()]
         );
         assert!(missing_approvers(&members, &[vote(bob()), vote(alice())]).is_empty());
-        let refused = check_every_member_approved(&extend(), &members, &[vote(alice())]);
+        let refused = extend().check_every_member_approved(&members, &[vote(alice())]);
         assert!(
             matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("1 of 2 members")),
             "{refused:?}"
@@ -990,6 +1022,93 @@ mod tests {
         assert!(
             matches!(late, Err(GovernanceError::ProposalNotPending { .. })),
             "{late:?}"
+        );
+        Ok(())
+    }
+
+    /// A vote cast at or after the voting deadline is refused even when no
+    /// resolution has yet marked the proposal `Expired`: the late approval
+    /// that would complete the set and the late withdrawal both fail, and
+    /// the proposal stays `Pending` with its earlier approvals.
+    #[test]
+    fn a_vote_at_the_deadline_is_refused_before_any_resolution() -> Result<(), GovernanceError> {
+        let mut engine = single_admin();
+        let ctx = context(&abc(), NOW);
+        let id = propose(&mut engine, &ctx)?.proposal_id;
+        engine.approve(&id, &bob(), &ctx, &key(&bob()))?;
+        let late = context(&abc(), NOW + WINDOW);
+        let approval = engine.approve(&id, &carol(), &late, &key(&carol()));
+        assert!(
+            matches!(approval, Err(GovernanceError::VotingWindowExpired { .. })),
+            "{approval:?}"
+        );
+        let withdrawal = engine.withdraw_vote(&id, &bob(), &late);
+        assert!(
+            matches!(withdrawal, Err(GovernanceError::VotingWindowExpired { .. })),
+            "{withdrawal:?}"
+        );
+        let proposal =
+            engine
+                .get_proposal(&id)
+                .ok_or_else(|| GovernanceError::ProposalNotFound {
+                    id: hex::encode(id),
+                })?;
+        assert_eq!(proposal.status, ProposalStatus::Pending);
+        assert_eq!(
+            proposal.approvals.len(),
+            2,
+            "Alice's and Bob's approvals stay"
+        );
+        Ok(())
+    }
+
+    /// The model engine still decides who may propose either action: under
+    /// `SingleAdmin`, Bob, a member who is not the admin, cannot propose an
+    /// `ExtendTtl` or a `PromoteContext`, and the store records nothing.
+    #[test]
+    fn only_a_proposer_the_model_admits_proposes_either_action() {
+        let mut engine = single_admin();
+        let ctx = context(&abc(), NOW);
+        for action in [extend(), GovernanceAction::PromoteContext] {
+            let refused = engine.propose(&bob(), action.clone(), &ctx, &key(&bob()));
+            assert!(refused.is_err(), "{action:?}: {refused:?}");
+        }
+        assert!(
+            engine.list_proposals().is_empty(),
+            "no proposal is recorded"
+        );
+    }
+
+    /// A member's departure takes its approval off an `Approved` proposal
+    /// that has not executed, so the proposal no longer covers every member
+    /// once the member is back; the signer form leaves it.
+    #[test]
+    fn a_departed_members_approval_leaves_an_approved_proposal() -> Result<(), GovernanceError> {
+        let mut engine = single_admin();
+        let ctx = context(&abc(), NOW);
+        let id = propose(&mut engine, &ctx)?.proposal_id;
+        engine.approve(&id, &bob(), &ctx, &key(&bob()))?;
+        let (status, _) = engine.approve(&id, &carol(), &ctx, &key(&carol()))?;
+        assert_eq!(status, ProposalStatus::Approved);
+        engine.discard_votes_of_departed_signer(&carol());
+        let approvals = |engine: &GovernanceEngines| {
+            engine
+                .get_proposal(&id)
+                .map(|p| p.approvals.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            extend()
+                .check_every_member_approved(&ctx.members, &approvals(&engine))
+                .is_ok(),
+            "a signer departure leaves the approval"
+        );
+        engine.discard_votes_of_departed_member(&carol());
+        assert_eq!(status_of(&engine, &id), Some(ProposalStatus::Approved));
+        let refused = extend().check_every_member_approved(&ctx.members, &approvals(&engine));
+        assert!(
+            matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("1 of 3 members")),
+            "{refused:?}"
         );
         Ok(())
     }
@@ -1056,15 +1175,22 @@ mod tests {
         Ok(())
     }
 
-    /// `discard_votes_of` drops a member's votes from every pending proposal
-    /// without resolving it.
+    /// `discard_votes_of_departed_member` drops a member's votes from every
+    /// pending proposal without resolving it; the signer form leaves them.
     #[test]
     fn discarding_a_members_votes_leaves_the_proposal_pending() -> Result<(), GovernanceError> {
         let mut engine = single_admin();
         let ctx = context(&abc(), NOW);
         let id = propose(&mut engine, &ctx)?.proposal_id;
         engine.approve(&id, &carol(), &ctx, &key(&carol()))?;
-        engine.discard_votes_of(&carol());
+        engine.discard_votes_of_departed_signer(&carol());
+        assert!(
+            engine
+                .get_proposal(&id)
+                .is_some_and(|p| p.approvals.iter().any(|v| v.voter_did == carol())),
+            "a signer departure leaves an every-member approval"
+        );
+        engine.discard_votes_of_departed_member(&carol());
         assert_eq!(status_of(&engine, &id), Some(ProposalStatus::Pending));
         engine.approve(&id, &bob(), &ctx, &key(&bob()))?;
         assert_eq!(status_of(&engine, &id), Some(ProposalStatus::Pending));
