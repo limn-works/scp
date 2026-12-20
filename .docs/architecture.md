@@ -461,7 +461,7 @@ Responsibilities:
   • Identity inception — compose and publish the inception event, whose digest is the identifier (`09-security-model.md` §9.7.4.2 R2, R13)
   • Resolution with security verification (§9.6)
     - Replay the key-event log, recompute the identifier, derive the key state (`09-security-model.md` §9.7.4.2 R2, R8)
-    - Apply the node proof of control's five checks against listed nodes and R11's first-contact floor
+    - Apply R11's first-contact floor over listed node URLs read to exhaustion, and report every valid branch it does not adopt (`09-security-model.md` §9.7.4.2 R11, §9.7.4.3)
   • Key rotation (triggers MLS Update in all active contexts — §9.7.4)
   • Key Continuity Verification — safety numbers (§9.11)
   • Compromise recovery flow orchestration (§9.12)
@@ -803,10 +803,10 @@ Each replaceable trait imposes invariants that every implementation must uphold.
 
 **`IdentityBackend`** (scp-identity) — `Send + Sync`, async, sealed. `03-identity.md` §3.10.10 declares the trait's methods with their return types and their error type, and this entry lists none of its own. ADR-063 names the seam.
 
-**Identity ownership and crate edges.** Each SCP instance owns its identities. `CoreFields::new` takes the instance's encrypted storage and node client and builds the Supervisor before it returns. The Supervisor holds the instance's `IdentityRegistry`, its one `Arc<NodeNetwork>` and its one `RecordLock` (`03-identity.md` §3.10.10). Every identity operation is a `dispatch_identity_*` method, which the registry serves or which the identity's `IdentityActor` in `scp-runtime-core/src/context/supervisor/` serves (ADR-049, the actor-per-context concurrency model, Decision 17). The crate edges:
+**Identity ownership and crate edges.** Each SCP instance owns its identities. `CoreFields::new` takes the instance's encrypted storage and node client and builds, in the bridge instance, the instance's `IdentityRegistry`, its one `Arc<NodeNetwork>` and its one `RecordLock` (`03-identity.md` §3.10.10). Every identity operation is a registry method, which the registry serves or which the identity's actor in the bridge instance serves, on `scp-identity` alone, with no Supervisor (ADR-049, the actor-per-context concurrency model, Decision 17 as amended 2026-12-20). The crate edges:
 - `NodeNetwork` and the sealed `IdentityBackend` live in `scp-identity`, which depends on `scp-kel`, `scp-platform` and the node client crate.
 - `scp-runtime` depends on `scp-identity`, an edge that already exists.
-- The `NodeId` newtype lives in `scp-did`, which depends on no SCP crate, and `NodeId`'s derivation lives in `scp-kel`.
+- `NodeId`, the URL-derived node identifier, lives in `scp-did`, which depends on no SCP crate.
 - `scp-protocol` gains only pure types: `NodeAddress`, the node record structs and their preimage builders. It gains no async dependency, so `scripts/check-protocol-deps.sh` holds.
 - The node's public-record store is built in `scp-node`, which already depends on `scp-identity`, so the store adds no crate edge.
 
@@ -943,7 +943,7 @@ import scp
 # One SCP instance; its storage argument is encrypted (ADR-052, acceptance criterion 9)
 instance = scp.SCP(storage=storage)
 
-# Create an identity: IdentityConfig carries custody, next_set_custody, profile and witnesses
+# Create an identity: IdentityConfig carries custody, next_set_custody and profile
 created = await instance.identity_create(config, signers)
 identity = created.identity
 
@@ -1002,7 +1002,7 @@ agent.invoke({"input": "Schedule a meeting with Bob"})
 ```
 Python (scp_sdk/)              PyO3 (crates/scp-ffi/pyo3/)  Rust (scp-core/)
 
-scp.identity_create()    →    PyScp::identity_create() →    Supervisor::dispatch_identity_create()
+scp.identity_create()    →    PyScp::identity_create() →    IdentityRegistry::create()
 scp.Context.create()     →    py_context_create()      →    Supervisor::create_context()
 ctx.send()               →    py_context_send()        →    Context::send()
 ctx.invoke()             →    outlet_invoke()          →    Context::invoke_outlet()
@@ -1324,7 +1324,7 @@ This is a hard requirement, not an aspiration. Every protocol mechanism must be 
 | Infrastructure | Who runs it | Why it works without Limn |
 |---|---|---|
 | Transport relays | Users, communities, anyone | SCP native relay is trivially self-hostable. Existing infrastructure (Nostr relays, Hyperswarm, libp2p, Matrix homeservers) also works. Multiple transports, no single dependency. |
-| Identity resolution | The SCP relay network and the community relay list, which a relay-list context serves | Every relay is untrusted, and a verifier recomputes the identifier from the inception bytes, so **correctness** rests on no relay and any relay substitutes for any other. **Reaching a first contact** is the one exception: a party holding no baseline for an identifier obtains the chain from two entries of the community relay list under distinct operator keys, and a relay outside that list counts for nothing (`09-security-model.md` §9.7.4.2 R11). The SDK ships a pointer to the relay-list context and no list; Limn governs that context and curates the list, and a party accepts a list record only under the governor's signature (§18.5.1). **This row depends on Limn in one respect:** a party keeps the list it last accepted if Limn stops, and a party that has never fetched the list reaches no first contact once no relay the pointer names serves the context. |
+| Identity resolution | The SCP node network and the node list, which the node-list context's operators sign | Every node is untrusted and signs nothing, and a verifier recomputes the identifier from the inception bytes, so **correctness** rests on no node and any node substitutes for any other. **Reaching a first contact** is the one exception: a party holding no baseline for an identifier obtains the chain from at least `FIRST_CONTACT_FLOOR` distinct URLs of the node list, each read to exhaustion, and a node outside that list counts for nothing (`09-security-model.md` §9.7.4.2 R11). The SDK ships a pointer to the node-list context and no list; Limn governs that context and curates the list, and a party accepts a list record only under the record signatures of that context's operators (`09-security-model.md` §9.6.3). **This row depends on Limn in one respect:** a party keeps the list it last accepted if Limn stops, and a party that has never fetched the list reaches no first contact once no bootstrap node the pointer names serves the record. |
 | SDK packages | PyPI, npm, crates.io | Standard open-source package distribution. Forkable. |
 | Key storage | User devices | Secure Enclave, Android Keystore, WebCrypto. On-device. |
 

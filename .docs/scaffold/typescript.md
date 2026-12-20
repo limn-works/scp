@@ -159,7 +159,6 @@ Every identity operation is a method on one `SCP` instance or on an `Identity` i
 | A context's node address, read-only: `url` and optional `bridge` | `NodeAddress` |
 | The accepted node list, read-only: `entries` and `nodeListSequence` | `AcceptedNodeList` |
 | Read the accepted node list, `null` where the instance holds none | `scp.identityNodeList()` |
-| Witness choice, name-bound | `{ kind: "CommunityDefault" }`, `{ kind: "Designated", witnesses }`, `{ kind: "NoWitness" }` |
 | One identity's handle, returned by `scp.identityCreate` (as `Created.identity`) and `scp.identityLoad` | `Identity` |
 
 ## Error Handling

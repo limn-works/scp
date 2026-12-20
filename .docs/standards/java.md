@@ -35,7 +35,7 @@ Java conventions, toolchain, and CI for the SCP Java SDK. References `sdk-common
 
 ```java
 // storage is encrypted (ADR-052 acceptance criterion 9); config names custody,
-// next-set custody, profile and witnesses, and no store (.docs/standards/construction.md)
+// next-set custody and profile, and no store (.docs/standards/construction.md)
 try (var scp = SCP.create(storage).join();
      var identity = scp.identityCreate(config, signers).join().identity();
      var ctx = scp.createContext(identity, params).join()) {
