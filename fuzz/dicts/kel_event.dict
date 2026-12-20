@@ -27,6 +27,10 @@
 # plus the absent root:
 "\x00"
 
+# KeyRole (each key-state entry): RootMember 0x01, Active 0x02, Host 0x03,
+# whose entry is 78 bytes with its host wrapping key, and the first
+# unregistered value 0x04. All reuse the bytes above.
+
 # Counts at their caps: one, MAX_NEXT_SET_SIZE, one over
 "\x00\x00\x00\x01"
 "\x00\x00\x00\x10"

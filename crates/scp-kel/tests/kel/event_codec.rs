@@ -429,7 +429,7 @@ fn consecutive_units_read_at_each_consumed_offset() -> TestResult {
 }
 
 /// The seeds `fuzz_kel_decode_event`'s corpus tracks, by file name.
-const SEEDS: [&str; 9] = [
+const SEEDS: [&str; 10] = [
     "vector_41",
     "vector_42",
     "vector_50",
@@ -438,6 +438,7 @@ const SEEDS: [&str; 9] = [
     "vector_53",
     "vector_54",
     "vector_55",
+    "vector_114",
     "vectors_41_then_50",
 ];
 

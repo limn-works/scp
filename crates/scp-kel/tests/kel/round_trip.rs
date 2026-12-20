@@ -22,7 +22,8 @@ use scp_kel::{
 };
 
 use crate::fixtures::{
-    V41_PREIMAGE, V42_PREIMAGE, V50_PREIMAGE, V51_INCEPTION_PREIMAGE, V51_PREIMAGE, fields,
+    V41_PREIMAGE, V42_PREIMAGE, V50_PREIMAGE, V51_INCEPTION_PREIMAGE, V51_PREIMAGE, V114_PREIMAGE,
+    fields,
 };
 
 /// §9.7.4.2 R13's event separator, written out: the crate keeps its own
@@ -428,12 +429,13 @@ fn arbitrary_preimage() -> impl Strategy<Value = EventPreimage> {
 // Spec 25 vectors, mutated.
 // ---------------------------------------------------------------------------
 
-const VECTORS: [&str; 5] = [
+const VECTORS: [&str; 6] = [
     V41_PREIMAGE,
     V42_PREIMAGE,
     V50_PREIMAGE,
     V51_PREIMAGE,
     V51_INCEPTION_PREIMAGE,
+    V114_PREIMAGE,
 ];
 
 #[derive(Debug, Clone)]

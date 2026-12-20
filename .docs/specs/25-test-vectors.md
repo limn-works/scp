@@ -1860,6 +1860,58 @@ indexed signature (raw form, 64):  e06a292f1bb82840708833e72107fee5e97c7344feb53
 
 **Conformance procedure.** Rebuild the snapshot from the key-entry order §9.7.4.2's definitions state, read byte 43 of each key entry, and compare the nine values against the table above. An implementation that numbers `CustodyType` from `0x00`, or that orders the nine variants differently, produces a different snapshot, a different preimage, a different digest, and a different identifier.
 
+### Vector 114: a `KeyState` whose snapshot lists two `Host` entries
+
+Every other vector's key entries are 45 bytes, so none pins the `Host` entry `09-security-model.md` §9.7.4.2's definitions state: 78 bytes, the role byte `0x03`, and the 33-byte `host_wrap_key` after `key_algorithm`. This `KeyState` is Vector 50's event with two host keys added. It sits at sequence 1 of Vector 41's identity, keeps Vector 41's root member and `#active` `Current`, and installs two host keys `Current`, so it also shows an identity listing several keys `Current` in the `Host` role at once. Its host keys are Vector 109's and its host wrapping keys Vector 111's.
+
+```
+kind:                       0x02  (KeyState)
+sequence:                   1
+identifier:                 d5adb473c01283dc9a7e7e998c1d312b3a353acf4863c13fe77efe304ad38bb3
+predecessor_digest:         fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763   (Vector 41's preimage digest)
+witnessing_interval:        7200
+key count:                  4   (root member, #active, two Host entries, in that order)
+host key (admin):           03c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e
+host wrapping key (admin):  03fdeba79445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d6
+host key (member):          03ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c9
+host wrapping key (member): 026a67d189fe170b3b647b4102d77cddcafeacd1a3f56b8a24f6a3297c8966e55b
+key_state_bytes:            327   (Vector 50's 171 plus 2 × 78)
+preimage_len:               476
+```
+
+**The admin `Host` entry (78 bytes):** key (33) ‖ role `0x03` ‖ condition `0x01` (`Current`) ‖ `compromised_from` `BE64(0)` ‖ custody type `0x01` ‖ key algorithm `0x01` ‖ `host_wrap_key` (33).
+
+```
+  03c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e03010000000000000000010103fdeba79445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d6
+```
+
+**Preimage (476 bytes), including the `"SCP-KEL-EVENT-V1:"` separator:**
+
+```
+  5343502d4b454c2d4556454e542d56313a02d5adb473c01283dc9a7e7e998c1d
+  312b3a353acf4863c13fe77efe304ad38bb30000000000000001fcd42118a686
+  64c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763000000000100
+  000000010100000000000000000000000100000004033b1cac23f45cf1cdfdf0
+  b32f8f777b99166c1b69649c2295b1517883d47f302701010000000000000000
+  01010223702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412
+  b20aea02010000000000000000010103c68778428c14523e6b1ee0a0e46dfb30
+  97cbcb385e485ce12908de822877d25e03010000000000000000010103fdeba7
+  9445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d603ccb2
+  36e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c90301
+  00000000000000000101026a67d189fe170b3b647b4102d77cddcafeacd1a3f5
+  6b8a24f6a3297c8966e55b00000001575d27a9d81af87b505b07f00c00031382
+  c4ca1f3b9bf03e874f25179e21bcae00001c2002000000000000000000000000
+  000000000000000000000000000000000000000000000001caf80a0c2332b8a2
+  e1454c355f84142f34d24e92b45db3c0948d90adbd76248800000000
+```
+
+```
+preimage_digest:                   badd07369c7ba60481cfe022655fc8cb7d61918372e305c3ab2e282855f6e394
+indexed signature (raw form, 64):  a4019804cb0447f3bcdce281022550e04e7b887905077047c6b8bac68e0e58490db7e507646047f78a02a0e746e9a1dc121683a0a3ee549bfd727b6d9417f9e4
+```
+
+**Conformance procedure.** Rebuild the snapshot from the key-entry order §9.7.4.2's definitions state, compare the preimage byte for byte, recompute the digest, and verify the signature under Vector 41's root member. An implementation that writes a `Host` entry in 45 bytes, puts the wrapping key anywhere but after `key_algorithm`, or reads a wrapping key for a role other than `Host`, produces a different snapshot and a different digest.
+
 ### Vector 52: the context-export signature preimage — deleted 2026-12-19
 
 **This vector is gone and this heading records why.** A member's SDK exports and imports no context state (`05-contexts.md` §5.16.7, "What it keeps"; ADR-071, "What not to build"), so the `SCP-CONTEXT-EXPORT-V3:` preimage this vector pinned belongs to no construct. A running context moves by the move export of `05-contexts.md` §5.16.2, "Move". That export is an HPKE Auth seal with info `"SCP-CONTEXT-MOVE-V1:" ‖ genesis_hash ‖ new_host_key` and signs no preimage, so this vector cannot pin it. The number 52 is not reused.
