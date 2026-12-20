@@ -1268,12 +1268,25 @@ mod exit {
         unsafe { libc::getpid() }
     }
 
+    /// What [`register`] did to keep the exit handler's code mapped until
+    /// the process exits.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum HandlerImage {
+        /// The handler is in the main executable, which is never unloaded,
+        /// so nothing was pinned.
+        MainExecutable,
+        /// The handler is in a shared library, which is now pinned with
+        /// `RTLD_NODELETE`.
+        PinnedLibrary,
+    }
+
     /// Pins the handler's image, then registers the handler with a weak
     /// reference to `shared` as its argument, so the state is freed when the
     /// last clone and connection drop and the handler then finds nothing.
+    /// Returns what the pin did.
     #[allow(unsafe_code)]
-    pub fn register(shared: &Arc<PoolShared>) -> Result<(), PoolsError> {
-        pin_handler_image()?;
+    pub fn register(shared: &Arc<PoolShared>) -> Result<HandlerImage, PoolsError> {
+        let image = pin_handler_image()?;
         let arg = Weak::into_raw(Arc::downgrade(shared));
         // SAFETY: `pool_exit_handler` has the signature `__cxa_atexit` takes,
         // and `arg` is a pointer `Weak::into_raw` produced, which stays valid
@@ -1292,7 +1305,7 @@ mod exit {
             drop(unsafe { Weak::from_raw(arg) });
             return Err(PoolsError::ExitRegistration { code });
         }
-        Ok(())
+        Ok(image)
     }
 
     /// Runs at `exit` with the weak reference [`register`] leaked, and
@@ -1322,16 +1335,16 @@ mod exit {
     /// Keeps the library image that holds [`pool_exit_handler`] loaded until
     /// the process exits, so the registered function pointer stays mapped
     /// after a host `dlclose`.
-    fn pin_handler_image() -> Result<(), PoolsError> {
+    fn pin_handler_image() -> Result<HandlerImage, PoolsError> {
         pin_image_containing(handler_address())
     }
 
     /// Keeps the image that holds `address` loaded until the process exits.
     /// The main executable is never unloaded, so it needs no pin.
     #[allow(unsafe_code)]
-    fn pin_image_containing(address: *const c_void) -> Result<(), PoolsError> {
+    fn pin_image_containing(address: *const c_void) -> Result<HandlerImage, PoolsError> {
         if is_main_executable(address) {
-            return Ok(());
+            return Ok(HandlerImage::MainExecutable);
         }
         // SAFETY: `Dl_info` holds only raw pointers, for which all-zero bytes
         // are a valid value, and `dladdr` overwrites it on success.
@@ -1358,7 +1371,7 @@ mod exit {
                 reason: "dlopen with RTLD_NOLOAD | RTLD_NODELETE returned null",
             });
         }
-        Ok(())
+        Ok(HandlerImage::PinnedLibrary)
     }
 
     /// The image holding `address` is the main executable when it is the
@@ -1447,6 +1460,21 @@ mod exit {
             assert!(super::is_main_executable(super::handler_address()));
         }
 
+        /// `register` reports how it kept the handler's image mapped: the
+        /// handler is linked into this test executable, so the report is
+        /// the main executable. A `register` that skips the pin cannot
+        /// produce that report without running the image check.
+        #[test]
+        fn register_reports_that_the_handler_is_in_the_main_executable()
+        -> Result<(), super::PoolsError> {
+            let fence = super::super::ConnectionFence::new()?;
+            assert_eq!(
+                super::register(&fence.shared)?,
+                super::HandlerImage::MainExecutable
+            );
+            Ok(())
+        }
+
         /// A shared library this crate does not link, so only the test's own
         /// `dlopen` keeps it loaded.
         #[cfg(target_os = "linux")]
@@ -1492,7 +1520,11 @@ mod exit {
             let symbol = unsafe { libc::dlsym(handle, UNLINKED_SYMBOL.as_ptr()) };
             assert!(!symbol.is_null(), "{UNLINKED_SYMBOL:?} must resolve");
             if pin {
-                super::pin_image_containing(symbol.cast_const())?;
+                assert_eq!(
+                    super::pin_image_containing(symbol.cast_const())?,
+                    super::HandlerImage::PinnedLibrary,
+                    "a symbol in {UNLINKED_LIBRARY:?} is in a shared library"
+                );
             }
             // SAFETY: `handle` is the reference this function's `dlopen` took,
             // and nothing reads `symbol` after this call.
