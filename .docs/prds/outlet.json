@@ -2632,7 +2632,6 @@
         "crates/scp-testing/tests/integration/outlet_stream_conformance.rs",
         "crates/scp-testing/tests/integration/outlet_stream_vectors_common.rs",
         "crates/scp-testing/tests/integration/outlet_stream_vectors_through_open_path.rs",
-        "crates/scp-testing/tests/integration/sdk_wrapper.rs",
         "crates/scp-transport/src/relay/config.rs",
         "crates/scp-transport/src/relay/wellknown.rs",
         "docs/examples/kotlin/README.md",
