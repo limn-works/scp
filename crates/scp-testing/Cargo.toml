@@ -203,6 +203,10 @@ http-body-util = "0.1"
 hyper = "1"
 
 [[test]]
+name = "void_reader_callers"
+path = "tests/void_reader_callers.rs"
+
+[[test]]
 name = "outlet_stream_conformance"
 path = "tests/integration/outlet_stream_conformance.rs"
 
