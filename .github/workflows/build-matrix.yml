@@ -119,26 +119,18 @@ jobs:
         shell: pwsh
         run: cargo build --release --target ${{ matrix.target }} -p scp-ffi-uniffi --features vendored-openssl
 
-      # Fails when a DLL loads a libcrypto or libssl, or leaves an OpenSSL symbol for
-      # the loading machine to supply, and prints its dependency list either way.
-      - name: Check the Windows DLLs carry their own OpenSSL
+      # The action fails unless each DLL's imports are all on the Windows list in
+      # scripts/assert-no-dynamic-libcrypto.sh, and none imports or exports an OpenSSL
+      # symbol; it prints each DLL's import list, then uploads exactly those two files.
+      - name: Check and upload the Windows DLLs
         if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          bash scripts/assert-no-dynamic-libcrypto.sh \
-            target/${{ matrix.target }}/release/scp_ffi_napi.dll \
-            target/${{ matrix.target }}/release/scp_ffi_uniffi.dll
-
-      - name: Upload Rust artifacts (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: rust-${{ matrix.target }}
+          triple: ${{ matrix.target }}
           path: |
             target/${{ matrix.target }}/release/scp_ffi_napi.dll
             target/${{ matrix.target }}/release/scp_ffi_uniffi.dll
-          if-no-files-found: error
-          retention-days: 7
 
       - name: Provide the host OpenSSL the server crates link
         uses: ./.github/actions/server-openssl
@@ -316,12 +308,16 @@ jobs:
           maturin build --release --out dist --target $env:TARGET
           -i python3.10 python3.11 python3.12 python3.13
 
-      - name: Upload Python wheel
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The action opens each wheel and fails unless its extension module's
+      # dependencies are all on its platform's list in
+      # scripts/assert-no-dynamic-libcrypto.sh, and it neither imports nor exports an
+      # OpenSSL symbol; it prints each dependency list, then uploads the wheels.
+      - name: Check and upload the Python wheels
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: python-wheel-${{ matrix.target }}
+          triple: ${{ matrix.target }}
           path: bindings/python/dist/*.whl
-          retention-days: 7
 
   # ---------------------------------------------------------------------------
   # Python wheels for Linux, built in the pypa manylinux_2_28 image of the
@@ -438,12 +434,16 @@ jobs:
             "$IMAGE" \
             bash -euo pipefail -c "$IN_CONTAINER"
 
-      - name: Upload Python wheel
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The action opens each wheel and fails unless its extension module's
+      # dependencies are all on its platform's list in
+      # scripts/assert-no-dynamic-libcrypto.sh, and it neither imports nor exports an
+      # OpenSSL symbol; it prints each dependency list, then uploads the wheels.
+      - name: Check and upload the Python wheels
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: python-wheel-${{ matrix.target }}
+          triple: ${{ matrix.target }}
           path: bindings/python/dist/*.whl
-          retention-days: 7
 
   python-sdist:
     name: Python sdist
@@ -553,18 +553,15 @@ jobs:
           New-Item -ItemType Directory -Force napi-out | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/scp_ffi_napi.dll" napi-out/index.node
 
-      # Fails when the library loads a libcrypto or libssl, or leaves an OpenSSL symbol
-      # for the loading machine to supply, and prints its dependency list either way.
-      - name: Check index.node carries its own OpenSSL
-        shell: bash
-        run: bash scripts/assert-no-dynamic-libcrypto.sh napi-out/index.node
-
-      - name: Upload NAPI artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The action fails unless index.node's dependencies are all on its platform's
+      # list in scripts/assert-no-dynamic-libcrypto.sh, and it neither imports nor
+      # exports an OpenSSL symbol; it prints the dependency list, then uploads the file.
+      - name: Check and upload the NAPI artifact
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: napi-${{ matrix.target }}
+          triple: ${{ matrix.target }}
           path: napi-out/index.node
-          retention-days: 7
 
   # ---------------------------------------------------------------------------
   # Swift — XCFramework (macOS universal2 + iOS arm64 + iOS Simulator)
@@ -677,22 +674,15 @@ jobs:
           cp "$modulemap" bindings/swift/Headers/module.modulemap
           cat bindings/swift/Headers/module.modulemap
 
-      # Fails when the library loads a libcrypto or libssl, or leaves an OpenSSL symbol
-      # for the loading machine to supply, and prints its dependency list either way.
-      # The static archives hold LLVM bitcode from rustc's LLVM, which Xcode's older
-      # LLVM rejects, so `NM` names the llvm-nm of the pinned Rust toolchain's
-      # `llvm-tools` component, the same LLVM that wrote them.
-      - name: Check the XCFramework libraries carry no dynamic OpenSSL
+      # The XCFramework's static archives hold LLVM bitcode from rustc's LLVM, which
+      # Xcode's older LLVM rejects, so `NM` names the llvm-nm of the pinned Rust
+      # toolchain's `llvm-tools` component, the same LLVM that wrote them, for the
+      # check the upload step below runs.
+      - name: Point NM at the Rust toolchain's llvm-nm
         shell: bash
         run: |
           rustup component add llvm-tools
-          NM="$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-nm"
-          export NM
-          bash scripts/assert-no-dynamic-libcrypto.sh \
-            target/aarch64-apple-darwin/release/libscp_ffi_uniffi.dylib \
-            target/universal-macos/release/libscp_ffi_uniffi.a \
-            target/aarch64-apple-ios/release/libscp_ffi_uniffi.a \
-            target/universal-ios-sim/release/libscp_ffi_uniffi.a
+          echo "NM=$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-nm" >> "$GITHUB_ENV"
 
       - name: Build XCFramework
         run: |
@@ -706,12 +696,15 @@ jobs:
             -headers bindings/swift/Headers \
             -output bindings/swift/ScpFFI.xcframework
 
-      - name: Upload XCFramework
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The action fails unless every archive in the XCFramework names no OpenSSL
+      # symbol in its global symbol table, on any architecture it holds; the archives
+      # take their cipher from CommonCrypto. It then uploads the XCFramework directory.
+      - name: Check and upload the XCFramework
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: swift-xcframework
+          triple: aarch64-apple-darwin
           path: bindings/swift/ScpFFI.xcframework/
-          retention-days: 7
 
       # SwiftPM runs the DocC plugin in a sandbox that may write only under `.build`
       # unless the command grants it another directory, so `docs` is granted by name.
@@ -817,9 +810,6 @@ jobs:
             --language kotlin \
             --out-dir bindings/kotlin/src/main/kotlin
 
-      # The check after the copies fails when a `.so` loads a libcrypto or libssl, or
-      # leaves an OpenSSL symbol for the device to supply, and prints each `.so`'s
-      # DT_NEEDED entries either way.
       - name: Stage native libraries for AAR
         run: |
           JNILIBS=bindings/kotlin/scp-kt-android/src/main/jniLibs
@@ -828,7 +818,6 @@ jobs:
           cp target/armv7-linux-androideabi/release/libscp_ffi_uniffi.so "$JNILIBS/armeabi-v7a/"
           cp target/x86_64-linux-android/release/libscp_ffi_uniffi.so "$JNILIBS/x86_64/"
           cp target/i686-linux-android/release/libscp_ffi_uniffi.so "$JNILIBS/x86/"
-          bash scripts/assert-no-dynamic-libcrypto.sh "$JNILIBS"/*/libscp_ffi_uniffi.so
 
       - name: Build Android AAR
         working-directory: bindings/kotlin
@@ -838,14 +827,17 @@ jobs:
         working-directory: bindings/kotlin
         run: ./gradlew :scp-kt:jar
 
-      - name: Upload Kotlin AAR
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The action opens the AAR and the JAR and fails unless every `.so` inside needs
+      # only Android's libc, libm, libdl and liblog and neither imports nor exports an
+      # OpenSSL symbol; it prints each `.so`'s DT_NEEDED entries, then uploads both files.
+      - name: Check and upload the Kotlin AAR
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: kotlin-aar
+          triple: aarch64-linux-android
           path: |
             bindings/kotlin/scp-kt-android/build/outputs/aar/*-release.aar
             bindings/kotlin/scp-kt/build/libs/*.jar
-          retention-days: 7
 
   # ---------------------------------------------------------------------------
   # C ABI — cbindgen shared library for Go, C#, Java JNA consumers
@@ -867,9 +859,11 @@ jobs:
           - target: x86_64-apple-darwin
             runner: macos-latest
             lib-ext: dylib
+            archive: target/x86_64-apple-darwin/release/libscp_ffi_uniffi.a
           - target: aarch64-apple-darwin
             runner: macos-latest
             lib-ext: dylib
+            archive: target/aarch64-apple-darwin/release/libscp_ffi_uniffi.a
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
             lib-ext: dll
@@ -909,20 +903,21 @@ jobs:
         shell: pwsh
         run: cargo build --release --target ${{ matrix.target }} -p scp-ffi-uniffi --features vendored-openssl
 
-      # Fails when the library loads a libcrypto or libssl, or leaves an OpenSSL symbol
-      # for the loading machine to supply, and prints its dependency list either way.
-      - name: Check the C ABI library carries its own OpenSSL
-        shell: bash
-        run: bash scripts/assert-no-dynamic-libcrypto.sh target/${{ matrix.target }}/release/*scp_ffi_uniffi*.${{ matrix.lib-ext }}
-
-      - name: Upload C ABI artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The action fails unless the library's dependencies are all on its platform's
+      # list in scripts/assert-no-dynamic-libcrypto.sh, and it neither imports nor
+      # exports an OpenSSL symbol; it prints the dependency list, then uploads the files.
+      # A static archive ships for an Apple target only (`matrix.archive`): a Linux or
+      # Windows archive would carry the OpenSSL it embeds as global symbols, which collide
+      # with a linking program's own OpenSSL (`.docs/standards/sdk-common.md` §OpenSSL in
+      # Prebuilt Client Artifacts), and the check rejects an archive for those targets.
+      - name: Check and upload the C ABI library
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: cbindgen-${{ matrix.target }}
+          triple: ${{ matrix.target }}
           path: |
             target/${{ matrix.target }}/release/*scp_ffi_uniffi*.${{ matrix.lib-ext }}
-            target/${{ matrix.target }}/release/*scp_ffi_uniffi*.a
-          retention-days: 7
+            ${{ matrix.archive }}
 
   # ---------------------------------------------------------------------------
   # Aggregate — collect all artifacts into a single summary

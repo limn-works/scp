@@ -3607,6 +3607,78 @@ def check_signing_guard(documents: list[tuple[Path, dict]]) -> None:
     )
 
 
+# CRITERION for check_client_uploads: build-matrix.yml uploads a client library
+# (a wheel, the npm addon, the AAR, the XCFramework, the C ABI library, the Windows
+# DLLs release.yml signs) only through CLIENT_UPLOAD_ACTION, which checks exactly
+# the files it uploads with scripts/assert-no-dynamic-libcrypto.sh. A direct
+# `actions/upload-artifact` step there fails unless its artifact name is on this
+# closed list of artifacts that hold no client library: the source distribution,
+# the Swift documentation archive, and the release bundle, which collects artifacts
+# the action already checked.
+CLIENT_UPLOAD_ACTION = "./.github/actions/upload-client-artifact"
+NON_CLIENT_UPLOADS = {"python-sdist", "docs-swift", "scp-release-bundle"}
+
+
+def direct_client_uploads(doc: dict) -> list[str]:
+    """Return `job: name` for each direct upload whose name is not on the list."""
+    found = []
+    for job_id, job in sorted((doc.get("jobs") or {}).items()):
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            if not str(step.get("uses") or "").startswith("actions/upload-artifact"):
+                continue
+            name = str((step.get("with") or {}).get("name", ""))
+            if name not in NON_CLIENT_UPLOADS:
+                found.append(f"{job_id}: {name}")
+    return found
+
+
+def action_uploads(doc: dict) -> list[str]:
+    """Return the artifact name of each step that uploads through the action."""
+    return [
+        str((step.get("with") or {}).get("name", ""))
+        for job in (doc.get("jobs") or {}).values()
+        for step in job.get("steps") or []
+        if isinstance(step, dict) and step.get("uses") == CLIENT_UPLOAD_ACTION
+    ]
+
+
+def check_client_uploads(documents: list[tuple[Path, dict]]) -> None:
+    """build-matrix.yml uploads every client library through the checking action."""
+    # Looked up by key, so a renamed workflow raises here rather than passing over
+    # nothing.
+    doc = {path.name: doc for path, doc in documents}["build-matrix.yml"]
+    direct = direct_client_uploads(doc)
+    check(
+        f"build-matrix.yml uploads no client library except through {CLIENT_UPLOAD_ACTION}",
+        not direct,
+        f"direct actions/upload-artifact steps outside {sorted(NON_CLIENT_UPLOADS)}: {direct}",
+    )
+    names = action_uploads(doc)
+    for prefix in ("rust-", "python-wheel-", "napi-", "swift-xcframework", "kotlin-aar", "cbindgen-"):
+        check(
+            f"build-matrix.yml uploads {prefix}… through {CLIENT_UPLOAD_ACTION}",
+            any(name.startswith(prefix) for name in names),
+            f"action uploads: {names}",
+        )
+    planted = {
+        "jobs": {
+            "napi": {
+                "steps": [
+                    {"uses": "actions/upload-artifact@x", "with": {"name": "napi-x86_64-unknown-linux-gnu"}},
+                    {"uses": "actions/upload-artifact@x", "with": {"name": "python-sdist"}},
+                ]
+            }
+        }
+    }
+    check(
+        "a direct upload of a client artifact name is reported, and a listed one is not",
+        direct_client_uploads(planted) == ["napi: napi-x86_64-unknown-linux-gnu"],
+        f"{direct_client_uploads(planted)}",
+    )
+
+
 def cargo_doc_commands(doc: dict) -> list[tuple[str, str]]:
     """Return (job_id, command) for every `cargo doc` a workflow's steps run."""
     found = []
@@ -15551,6 +15623,14 @@ def run_empty_input(inputs: Inputs) -> None:
     check_signing_guard(documents)
 
 
+def run_client_upload(inputs: Inputs) -> None:
+    print(
+        "client-upload — build-matrix.yml uploads every client library through the "
+        "action that checks exactly what it uploads"
+    )
+    check_client_uploads(inputs.documents)
+
+
 def run_downloaded_module(inputs: Inputs) -> None:
     workflow = inputs.workflow
     print(
@@ -16723,6 +16803,7 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
     "linted-features": run_linted_features,
     "release-test-features": run_release_test_features,
     "empty-input": run_empty_input,
+    "client-upload": run_client_upload,
     "downloaded-module": run_downloaded_module,
     "downloaded-addon": run_downloaded_addon,
     "retention": run_retention,
@@ -16787,6 +16868,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "linted-features",
         "release-test-features",
         "empty-input",
+        "client-upload",
         "downloaded-module",
         "downloaded-addon",
         "retention",

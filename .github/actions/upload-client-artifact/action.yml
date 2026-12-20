@@ -1,0 +1,73 @@
+name: Check client libraries, then upload them
+description: >-
+  The one way `.github/workflows/build-matrix.yml` uploads a client artifact (a wheel,
+  the npm addon, the AAR, the XCFramework, the C ABI library, the Windows DLLs
+  release.yml signs). It resolves `path` to a list of files and directories,
+  runs `scripts/assert-no-dynamic-libcrypto.sh` on exactly that list for the platform
+  `triple` names (opening each wheel, AAR or JAR and walking each directory), then
+  uploads exactly that list, so no file reaches the artifact unchecked.
+  `.docs/standards/sdk-common.md` §OpenSSL in Prebuilt Client Artifacts states the rule
+  the check holds. `scripts/tests/ci-gate/ci_gate_selftest.py` fails a direct
+  `actions/upload-artifact` step in build-matrix.yml whose artifact name is not on its
+  closed list of artifacts that hold no client library.
+inputs:
+  name:
+    description: Artifact name.
+    required: true
+  triple:
+    description: >-
+      The Rust target triple the libraries were built for; it names the platform whose
+      formats and dependency list the check applies.
+    required: true
+  path:
+    description: >-
+      One file, directory, or pattern per line. A pattern may use `*` only, and each
+      line must match at least one path.
+    required: true
+  retention-days:
+    description: Days to keep the artifact.
+    default: "7"
+runs:
+  using: composite
+  steps:
+    - name: Check every library the upload holds
+      id: files
+      shell: bash
+      env:
+        UPLOAD_PATHS: ${{ inputs.path }}
+        UPLOAD_TARGET: ${{ inputs.triple }}
+      run: |
+        set -euo pipefail
+        files=()
+        while IFS= read -r pattern; do
+          pattern="${pattern#"${pattern%%[![:space:]]*}"}"
+          pattern="${pattern%"${pattern##*[![:space:]]}"}"
+          [[ -n "$pattern" ]] || continue
+          case "$pattern" in
+            *'**'*|'!'*|*'?'*|*'['*|*'{'*)
+              echo "::error::upload-client-artifact takes \`*\` patterns only, so the list it checks is the list it uploads: $pattern"
+              exit 1 ;;
+          esac
+          matched=0
+          while IFS= read -r match; do
+            [[ -n "$match" ]] || continue
+            files+=("$match"); matched=1
+          done < <(compgen -G "$pattern" || true)
+          [[ "$matched" -eq 1 ]] || { echo "::error::no path matches $pattern"; exit 1; }
+        done <<< "$UPLOAD_PATHS"
+        [[ "${#files[@]}" -gt 0 ]] || { echo "::error::path names nothing to upload"; exit 1; }
+        bash scripts/assert-no-dynamic-libcrypto.sh --target "$UPLOAD_TARGET" "${files[@]}"
+        delimiter="files_$RANDOM$RANDOM"
+        {
+          echo "list<<$delimiter"
+          printf '%s\n' "${files[@]}"
+          echo "$delimiter"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Upload exactly the checked paths
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ steps.files.outputs.list }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}

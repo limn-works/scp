@@ -6105,10 +6105,12 @@ jobs:
       - run: bash scripts/tests/signing-guard/run-tests.sh
       # The criterion that decides whether the native-c-* jobs run.
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
-      # Job typescript-napi, kotlin-aar, swift-xcframework and cbindgen of
-      # build-matrix.yml run scripts/assert-no-dynamic-libcrypto.sh on each library
-      # before they upload it. Its self-test plants each library format with stub
-      # listing tools and proves every rejection fires on any runner.
+      # Jobs rust-build, python-wheels, python-wheels-linux, typescript-napi,
+      # swift-xcframework, kotlin-aar and cbindgen of build-matrix.yml upload each
+      # client library through .github/actions/upload-client-artifact, which runs
+      # scripts/assert-no-dynamic-libcrypto.sh on exactly the files it uploads. Its
+      # self-test plants each library format with stub listing tools and proves every
+      # rejection fires on any runner.
       - run: bash scripts/assert-no-dynamic-libcrypto.sh --self-test
       # Two fuzz.yml jobs size `timeout-minutes` by selecting a whole-minute
       # budget per `fuzz_time` option, because GitHub expressions carry no
