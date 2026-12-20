@@ -159,7 +159,7 @@ pub struct CommonContextParams {
     ///
     /// A non-empty value is REFUSED: a name cannot carry the operator DID,
     /// schemas, implementation hash, and operator signature a §5.4.1
-    /// `OutletRegistrationTerms` requires, and the creator installs
+    /// `OutletRegistration` requires, and the creator installs
     /// `ContextParams.outlets` straight into the live authorization registry.
     /// See [`build_outlets`] for the refusal and what to call instead.
     pub outlets: Vec<String>,
@@ -438,7 +438,7 @@ fn build_roles(roles: &[(String, Vec<String>)]) -> Result<Vec<RoleDefinition>, S
 /// Refuses a name-only genesis outlet declaration, and accepts an empty one.
 ///
 /// `CommonContextParams::outlets` carries one string per outlet. A §5.4.1
-/// `OutletRegistrationTerms` carries an operator DID, an input schema, an output
+/// `OutletRegistration` carries an operator DID, an input schema, an output
 /// schema, an implementation hash, and the operator's signature over the
 /// canonical digest — none of which a name can supply. This function used to
 /// fabricate them: `did:key:placeholder` for the operator, `{}` for both
@@ -462,7 +462,7 @@ fn build_outlets(outlets: &[String]) -> Result<Vec<OutletRegistrationTerms>, Str
     if let Some(first) = outlets.first() {
         return Err(format!(
             "cannot declare genesis outlet {first:?}: the bridge's outlet parameter carries \
-             names only, and a §5.4.1 OutletRegistrationTerms also requires an operator DID, an \
+             names only, and a §5.4.1 OutletRegistration also requires an operator DID, an \
              input schema, an output schema, an implementation hash, and the operator's \
              signature. Create the context with no outlets and register each one through the \
              outlet-registration governance action, which carries the full registration."
@@ -925,7 +925,7 @@ mod tests {
 
     /// A name-only genesis outlet declaration is refused rather than fabricated
     /// (GitHub #2250). Before the refusal this call returned one
-    /// `OutletRegistrationTerms` whose operator DID was the literal
+    /// `OutletRegistration` whose operator DID was the literal
     /// `did:key:placeholder`, whose schemas were both `{}`, and whose signature
     /// was empty — values the creator now installs into the live authorization
     /// registry.
