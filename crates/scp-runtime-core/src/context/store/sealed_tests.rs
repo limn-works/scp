@@ -57,7 +57,10 @@ fn reopen_as(
     genesis_hash: [u8; 32],
     table: &[(StoredWrap, [u8; 32])],
 ) -> (Option<u64>, Result<SealedStore, ContextStoreError>) {
-    let file = match SealedStore::open_file(path) {
+    let file = match ConnectionFence::new()
+        .map_err(ContextStoreError::Connection)
+        .and_then(|fence| SealedStore::open_file(&fence, path))
+    {
         Ok(file) => file,
         Err(e) => return (None, Err(e)),
     };
@@ -84,6 +87,8 @@ fn reopen(
 struct Fixture {
     _dir: tempfile::TempDir,
     path: PathBuf,
+    /// The fence the store opened under, for a further open of its file.
+    fence: ConnectionFence,
     wrap0: StoredWrap,
     key0: [u8; 32],
 }
@@ -93,11 +98,13 @@ fn fresh_store() -> Result<(Fixture, SealedStore), Box<dyn std::error::Error>> {
     let path = dir.path().join("context.db");
     let (key, key0) = random_key();
     let wrap0 = random_wrap();
-    let store = SealedStore::create(&path, GENESIS, key, wrap0)?;
+    let fence = ConnectionFence::new()?;
+    let store = SealedStore::create(&fence, &path, GENESIS, key, wrap0)?;
     Ok((
         Fixture {
             _dir: dir,
             path,
+            fence,
             wrap0,
             key0,
         },
@@ -105,13 +112,19 @@ fn fresh_store() -> Result<(Fixture, SealedStore), Box<dyn std::error::Error>> {
     ))
 }
 
-fn raw(path: &Path) -> Result<rusqlite::Connection, rusqlite::Error> {
-    rusqlite::Connection::open(path)
+/// A second, unkeyed connection to `path` under a fence of its own, which
+/// reads and writes the file as a party other than the store.
+fn raw(path: &Path) -> Result<GuardedConnection, PoolsError> {
+    scp_sqlite_pools::open(OpenConfig {
+        fence: &ConnectionFence::new()?,
+        location: Location::File(path),
+        at_rest: AtRest::Unkeyed,
+    })
 }
 
 /// One count over `conn`: the store's own connection while it is open,
 /// because the store holds the file's lock, or a raw one after it closes.
-fn count(conn: &rusqlite::Connection, sql: &str) -> Result<i64, rusqlite::Error> {
+fn count(conn: &Connection, sql: &str) -> Result<i64, SqliteError> {
     conn.query_row(sql, [], |row| row.get(0))
 }
 
@@ -189,19 +202,19 @@ fn object_id_matches_keyed_hmac() {
 fn object_id_is_keyed() -> TestResult {
     let (_fixture, mut store) = fresh_store()?;
     store.put(ObjectKind::EventLog, VECTOR_NAME, b"leaf")?;
-    let stored_id = |conn: &rusqlite::Connection| -> Result<Vec<u8>, rusqlite::Error> {
+    let stored_id = |conn: &Connection| -> Result<Vec<u8>, SqliteError> {
         conn.query_row(
             "SELECT object_id FROM objects WHERE object_kind = 3",
             [],
             |row| row.get(0),
         )
     };
-    let before = stored_id(&store.conn)?;
+    let before = stored_id(&*store.conn.lock()?)?;
     assert_ne!(hex::encode(&before), VECTOR_NAME_SHA256);
 
     let (new_key, new_wrap, _) = rotation();
     store.rotate(new_key, new_wrap)?;
-    let after = stored_id(&store.conn)?;
+    let after = stored_id(&*store.conn.lock()?)?;
     assert_ne!(before, after, "a rotation re-keys every object id");
     assert_eq!(
         store
@@ -216,7 +229,7 @@ fn object_id_is_keyed() -> TestResult {
 #[test]
 fn nonce_fresh_per_write() -> TestResult {
     let (_fixture, mut store) = fresh_store()?;
-    let nonce = |conn: &rusqlite::Connection| -> Result<Vec<u8>, rusqlite::Error> {
+    let nonce = |conn: &Connection| -> Result<Vec<u8>, SqliteError> {
         conn.query_row(
             "SELECT nonce FROM objects WHERE object_kind = 2",
             [],
@@ -224,9 +237,9 @@ fn nonce_fresh_per_write() -> TestResult {
         )
     };
     store.put(ObjectKind::Chain, "entry/0", b"same")?;
-    let first = nonce(&store.conn)?;
+    let first = nonce(&*store.conn.lock()?)?;
     store.put(ObjectKind::Chain, "entry/0", b"same")?;
-    let second = nonce(&store.conn)?;
+    let second = nonce(&*store.conn.lock()?)?;
     assert_eq!(first.len(), 12);
     assert_ne!(first, second);
     Ok(())
@@ -240,11 +253,12 @@ fn nonce_fresh_per_write() -> TestResult {
 fn sealed_row_aad_binds_genesis_seq_kind_id() -> TestResult {
     let (fixture, mut store) = fresh_store()?;
     store.put(ObjectKind::Snapshot, "snapshot", b"state")?;
-    let (object_id, nonce, ciphertext): (Vec<u8>, Vec<u8>, Vec<u8>) = store.conn.query_row(
-        "SELECT object_id, nonce, ciphertext FROM objects WHERE object_kind = 4",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
+    let (object_id, nonce, ciphertext): (Vec<u8>, Vec<u8>, Vec<u8>) =
+        store.conn.lock()?.query_row(
+            "SELECT object_id, nonce, ciphertext FROM objects WHERE object_kind = 4",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
     let object_id: [u8; 32] = object_id.try_into().map_err(|_| "id length")?;
     let key = StorageKey::from_bytes(Zeroizing::new(fixture.key0));
     let object_key = SealedStore::object_key(&key, 0x04, &object_id);
@@ -347,7 +361,7 @@ fn reopen_returns_every_value() -> TestResult {
     drop(store);
     let (asked, store) = reopen(&fixture.path, &[(fixture.wrap0, fixture.key0)])?;
     assert_eq!(
-        store.list_names(ObjectKind::Chain, "entry/"),
+        store.list_names(ObjectKind::Chain, "entry/")?,
         ["entry/0", "entry/1"]
     );
     assert_eq!(
@@ -376,7 +390,7 @@ fn crash_after_wrap_resumes_at_new_seq() -> TestResult {
     let _resealed = store.reseal_under(new_key, &wrap1)?;
     drop(store);
     assert_eq!(
-        count(&raw(&fixture.path)?, "SELECT COUNT(*) FROM wraps")?,
+        count(&*raw(&fixture.path)?.lock()?, "SELECT COUNT(*) FROM wraps")?,
         2
     );
 
@@ -390,10 +404,13 @@ fn crash_after_wrap_resumes_at_new_seq() -> TestResult {
         store.get(ObjectKind::Chain, "entry/0")?.map(|v| v.to_vec()),
         Some(b"zero".to_vec())
     );
-    assert_eq!(count(&store.conn, "SELECT COUNT(*) FROM wraps")?, 1);
+    assert_eq!(
+        count(&*store.conn.lock()?, "SELECT COUNT(*) FROM wraps")?,
+        1
+    );
     assert_eq!(
         count(
-            &store.conn,
+            &*store.conn.lock()?,
             "SELECT COUNT(*) FROM objects WHERE state_key_seq = 0"
         )?,
         0
@@ -412,10 +429,12 @@ fn rows_without_wrap_are_deleted_on_open() -> TestResult {
     let (new_key, wrap1, key1) = rotation();
     let _resealed = store.reseal_under(new_key, &wrap1)?;
     drop(store);
-    raw(&fixture.path)?.execute("DELETE FROM wraps WHERE state_key_seq = 1", [])?;
+    raw(&fixture.path)?
+        .lock()?
+        .execute("DELETE FROM wraps WHERE state_key_seq = 1", [])?;
     assert!(
         count(
-            &raw(&fixture.path)?,
+            &*raw(&fixture.path)?.lock()?,
             "SELECT COUNT(*) FROM objects WHERE state_key_seq = 1"
         )? > 0
     );
@@ -432,7 +451,7 @@ fn rows_without_wrap_are_deleted_on_open() -> TestResult {
     );
     assert_eq!(
         count(
-            &store.conn,
+            &*store.conn.lock()?,
             "SELECT COUNT(*) FROM objects WHERE state_key_seq = 1"
         )?,
         0
@@ -450,7 +469,10 @@ fn open_refuses_unopenable_highest_wrap_and_keeps_rows() -> TestResult {
     let (new_key, new_wrap, _) = rotation();
     let _resealed = store.reseal_under(new_key, &new_wrap)?;
     drop(store);
-    let rows_before = count(&raw(&fixture.path)?, "SELECT COUNT(*) FROM objects")?;
+    let rows_before = count(
+        &*raw(&fixture.path)?.lock()?,
+        "SELECT COUNT(*) FROM objects",
+    )?;
 
     let (asked, result) = reopen_as(&fixture.path, GENESIS, &[(fixture.wrap0, fixture.key0)]);
     assert!(matches!(
@@ -462,11 +484,14 @@ fn open_refuses_unopenable_highest_wrap_and_keeps_rows() -> TestResult {
     ));
     assert_eq!(asked, Some(1), "no lower seq is tried");
     assert_eq!(
-        count(&raw(&fixture.path)?, "SELECT COUNT(*) FROM wraps")?,
+        count(&*raw(&fixture.path)?.lock()?, "SELECT COUNT(*) FROM wraps")?,
         2
     );
     assert_eq!(
-        count(&raw(&fixture.path)?, "SELECT COUNT(*) FROM objects")?,
+        count(
+            &*raw(&fixture.path)?.lock()?,
+            "SELECT COUNT(*) FROM objects"
+        )?,
         rows_before
     );
     Ok(())
@@ -479,7 +504,10 @@ fn open_refuses_rows_of_another_genesis_hash() -> TestResult {
     let (fixture, mut store) = fresh_store()?;
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
     drop(store);
-    let rows_before = count(&raw(&fixture.path)?, "SELECT COUNT(*) FROM objects")?;
+    let rows_before = count(
+        &*raw(&fixture.path)?.lock()?,
+        "SELECT COUNT(*) FROM objects",
+    )?;
     let (_, result) = reopen_as(&fixture.path, [0x48; 32], &[(fixture.wrap0, fixture.key0)]);
     assert!(matches!(
         result,
@@ -489,7 +517,10 @@ fn open_refuses_rows_of_another_genesis_hash() -> TestResult {
         })
     ));
     assert_eq!(
-        count(&raw(&fixture.path)?, "SELECT COUNT(*) FROM objects")?,
+        count(
+            &*raw(&fixture.path)?.lock()?,
+            "SELECT COUNT(*) FROM objects"
+        )?,
         rows_before
     );
     Ok(())
@@ -519,22 +550,25 @@ fn rotate_reseals_every_row_then_deletes_old() -> TestResult {
     );
     assert_eq!(
         count(
-            &store.conn,
+            &*store.conn.lock()?,
             "SELECT COUNT(*) FROM wraps WHERE state_key_seq = 1"
         )?,
         1
     );
-    assert_eq!(count(&store.conn, "SELECT COUNT(*) FROM wraps")?, 1);
+    assert_eq!(
+        count(&*store.conn.lock()?, "SELECT COUNT(*) FROM wraps")?,
+        1
+    );
     assert_eq!(
         count(
-            &store.conn,
+            &*store.conn.lock()?,
             "SELECT COUNT(*) FROM objects WHERE state_key_seq = 0"
         )?,
         0
     );
     assert_eq!(
         count(
-            &store.conn,
+            &*store.conn.lock()?,
             "SELECT COUNT(*) FROM objects WHERE state_key_seq = 1"
         )?,
         7
@@ -593,7 +627,7 @@ impl SealedStore {
     /// writes.
     fn set_write_count_for_test(&mut self, count: u64) -> Result<(), ContextStoreError> {
         let meta_row = self.sealed_meta(&self.keys, self.state_key_seq, count)?;
-        Self::insert_row(&self.conn, self.state_key_seq, META_KIND, &meta_row)?;
+        Self::insert_row(&*self.guard()?, self.state_key_seq, META_KIND, &meta_row)?;
         self.write_count = count;
         Ok(())
     }
@@ -653,7 +687,13 @@ fn storage_key_debug_redacts() {
 fn create_refuses_existing_store() -> TestResult {
     let (fixture, store) = fresh_store()?;
     drop(store);
-    let result = SealedStore::create(&fixture.path, GENESIS, random_key().0, random_wrap());
+    let result = SealedStore::create(
+        &fixture.fence,
+        &fixture.path,
+        GENESIS,
+        random_key().0,
+        random_wrap(),
+    );
     assert!(matches!(
         result,
         Err(ContextStoreError::StoreExists { state_key_seq: 0 })
@@ -692,7 +732,7 @@ fn name_length_boundary() -> TestResult {
     }
     // The reader parses each name from the row back to its full length.
     assert_eq!(
-        store.list_names(ObjectKind::Chain, ""),
+        store.list_names(ObjectKind::Chain, "")?,
         ["n".repeat(65_534), "n".repeat(65_535)]
     );
     Ok(())
@@ -706,7 +746,8 @@ fn wrap_length_boundary() -> TestResult {
     for (enc_len, ct_len) in [(64, 48), (65, 48), (66, 48), (65, 47), (65, 49)] {
         let (fixture, store) = fresh_store()?;
         drop(store);
-        let conn = raw(&fixture.path)?;
+        let guarded = raw(&fixture.path)?;
+        let conn = guarded.lock()?;
         let (enc, ct): (Vec<u8>, Vec<u8>) = conn.query_row(
             "SELECT enc, ct FROM wraps WHERE state_key_seq = 0",
             [],
@@ -718,10 +759,11 @@ fn wrap_length_boundary() -> TestResult {
         ct.resize(ct_len, 0);
         conn.execute(
             "UPDATE wraps SET enc = ?1, ct = ?2 WHERE state_key_seq = 0",
-            rusqlite::params![enc, ct],
+            params![enc, ct],
         )?;
         drop(conn);
-        let opened = SealedStore::open_file(&fixture.path);
+        drop(guarded);
+        let opened = SealedStore::open_file(&fixture.fence, &fixture.path);
         let label = format!("enc {enc_len}, ct {ct_len}");
         if (enc_len, ct_len) == (65, 48) {
             let file = opened?;
@@ -750,7 +792,7 @@ fn open_refuses_unregistered_kind() -> TestResult {
     let (fixture, mut store) = fresh_store()?;
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
     drop(store);
-    raw(&fixture.path)?.execute(
+    raw(&fixture.path)?.lock()?.execute(
         "UPDATE objects SET object_kind = 5 WHERE object_kind = 2",
         [],
     )?;
@@ -770,9 +812,9 @@ fn open_refuses_unregistered_kind() -> TestResult {
 // ---------------------------------------------------------------------------
 
 /// Number of wraps, and of rows at `seq`, over the store's own connection.
-fn wraps_and_rows(store: &SealedStore, seq: u64) -> Result<(i64, i64), rusqlite::Error> {
-    let wraps = count(&store.conn, "SELECT COUNT(*) FROM wraps")?;
-    let rows = store.conn.query_row(
+fn wraps_and_rows(store: &SealedStore, seq: u64) -> Result<(i64, i64), Box<dyn std::error::Error>> {
+    let wraps = count(&*store.conn.lock()?, "SELECT COUNT(*) FROM wraps")?;
+    let rows = store.conn.lock()?.query_row(
         "SELECT COUNT(*) FROM objects WHERE state_key_seq = ?1",
         [seq],
         |row| row.get(0),
@@ -789,7 +831,7 @@ fn wraps_and_rows(store: &SealedStore, seq: u64) -> Result<(i64, i64), rusqlite:
 fn rotate_cleanup_failure_keeps_new_seq() -> TestResult {
     let (fixture, mut store) = fresh_store()?;
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
-    store.conn.execute_batch(
+    store.conn.lock()?.execute_batch(
         "CREATE TRIGGER keep_wraps BEFORE DELETE ON wraps \
          BEGIN SELECT RAISE(ABORT, 'kept'); END;",
     )?;
@@ -811,7 +853,10 @@ fn rotate_cleanup_failure_keeps_new_seq() -> TestResult {
     );
     store.put(ObjectKind::Chain, "entry/1", b"one")?;
     assert_eq!(wraps_and_rows(&store, 0)?, (2, 2), "the old seq is kept");
-    store.conn.execute_batch("DROP TRIGGER keep_wraps;")?;
+    store
+        .conn
+        .lock()?
+        .execute_batch("DROP TRIGGER keep_wraps;")?;
     drop(store);
 
     let (asked, mut store) = reopen(&fixture.path, &[(wrap1, key1)])?;
@@ -840,7 +885,7 @@ fn rotate_cleanup_failure_keeps_new_seq() -> TestResult {
 fn reseal_failure_commits_nothing() -> TestResult {
     let (_fixture, mut store) = fresh_store()?;
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
-    store.conn.execute_batch(
+    store.conn.lock()?.execute_batch(
         "CREATE TRIGGER refuse_wraps BEFORE INSERT ON wraps \
          BEGIN SELECT RAISE(ABORT, 'refused'); END;",
     )?;
@@ -869,9 +914,9 @@ fn planted_next_wrap_refuses_rotation() -> TestResult {
     let (_fixture, mut store) = fresh_store()?;
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
     let planted = random_wrap();
-    store.conn.execute(
+    store.conn.lock()?.execute(
         "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (1, ?1, ?2)",
-        rusqlite::params![planted.enc.as_slice(), planted.ct.as_slice()],
+        params![planted.enc.as_slice(), planted.ct.as_slice()],
     )?;
     let (new_key, wrap1, _) = rotation();
     assert!(matches!(
@@ -879,12 +924,11 @@ fn planted_next_wrap_refuses_rotation() -> TestResult {
         Err(ContextStoreError::Sqlite { .. })
     ));
     assert_eq!(store.state_key_seq(), 0);
-    let stored: Vec<u8> =
-        store
-            .conn
-            .query_row("SELECT enc FROM wraps WHERE state_key_seq = 1", [], |row| {
-                row.get(0)
-            })?;
+    let stored: Vec<u8> = store.conn.lock()?.query_row(
+        "SELECT enc FROM wraps WHERE state_key_seq = 1",
+        [],
+        |row| row.get(0),
+    )?;
     assert_eq!(
         stored,
         planted.enc.to_vec(),
@@ -904,24 +948,35 @@ fn planted_next_wrap_refuses_rotation() -> TestResult {
 fn second_open_of_store_file_is_refused() -> TestResult {
     let (fixture, store) = fresh_store()?;
     assert!(matches!(
-        SealedStore::open_file(&fixture.path),
+        SealedStore::open_file(&fixture.fence, &fixture.path),
         Err(ContextStoreError::StoreInUse)
     ));
     assert!(matches!(
-        SealedStore::create(&fixture.path, GENESIS, random_key().0, random_wrap()),
+        SealedStore::create(
+            &fixture.fence,
+            &fixture.path,
+            GENESIS,
+            random_key().0,
+            random_wrap()
+        ),
         Err(ContextStoreError::StoreInUse)
     ));
-    let raw_read = raw(&fixture.path).and_then(|conn| {
-        conn.busy_timeout(std::time::Duration::ZERO)?;
-        count(&conn, "SELECT COUNT(*) FROM wraps")
-    });
+    let guarded = raw(&fixture.path)?;
+    let raw_read = guarded
+        .lock()
+        .map_err(ContextStoreError::Connection)
+        .and_then(|conn| {
+            conn.busy_timeout(std::time::Duration::ZERO)
+                .map_err(sql("busy timeout"))?;
+            count(&conn, "SELECT COUNT(*) FROM wraps").map_err(sql("count"))
+        });
     assert!(raw_read.is_err(), "a raw reader is locked out");
     drop(store);
     // A reopened store, whose open writes nothing new, holds the file too.
     let (_, store) = reopen(&fixture.path, &[(fixture.wrap0, fixture.key0)])?;
     assert_eq!(store.state_key_seq(), 0);
     assert!(matches!(
-        SealedStore::open_file(&fixture.path),
+        SealedStore::open_file(&fixture.fence, &fixture.path),
         Err(ContextStoreError::StoreInUse)
     ));
     Ok(())
@@ -936,16 +991,20 @@ fn failed_wal_truncate_leaves_every_name_readable() -> TestResult {
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
     store.put(ObjectKind::MlsState, "group", b"mls")?;
     {
-        let mut stmt = store.conn.prepare("SELECT object_id FROM objects")?;
+        let conn = store.conn.lock()?;
+        let mut stmt = conn.prepare("SELECT object_id FROM objects")?;
         let mut rows = stmt.query([])?;
         assert!(rows.next()?.is_some());
         assert!(matches!(
-            store.truncate_wal(),
+            SealedStore::truncate_wal(&conn),
             Err(ContextStoreError::Sqlite {
                 operation: "wal checkpoint",
                 ..
             })
         ));
+        drop(rows);
+        drop(stmt);
+        drop(conn);
     }
     for (kind, name, value) in [
         (ObjectKind::Chain, "entry/0", &b"zero"[..]),
@@ -957,7 +1016,7 @@ fn failed_wal_truncate_leaves_every_name_readable() -> TestResult {
         );
     }
     // Positive control: with the statement released the truncate completes.
-    store.truncate_wal()?;
+    SealedStore::truncate_wal(&*store.conn.lock()?)?;
     drop(store);
     let (_, store) = reopen(&fixture.path, &[(fixture.wrap0, fixture.key0)])?;
     assert_eq!(
@@ -1066,13 +1125,14 @@ fn store_at_seq(seq: u64) -> Result<(Fixture, SealedStore), Box<dyn std::error::
     let (fixture, mut store) = fresh_store()?;
     store
         .conn
+        .lock()?
         .execute_batch("DELETE FROM objects; DELETE FROM wraps;")?;
     store.state_key_seq = seq;
     let meta = store.sealed_meta(&store.keys, seq, 1)?;
-    SealedStore::insert_row(&store.conn, seq, META_KIND, &meta)?;
-    store.conn.execute(
+    SealedStore::insert_row(&*store.conn.lock()?, seq, META_KIND, &meta)?;
+    store.conn.lock()?.execute(
         "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (?1, ?2, ?3)",
-        rusqlite::params![
+        params![
             seq,
             fixture.wrap0.enc.as_slice(),
             fixture.wrap0.ct.as_slice()
@@ -1103,7 +1163,10 @@ fn state_key_seq_boundary() -> TestResult {
         Err(ContextStoreError::Sqlite { .. })
     ));
     assert_eq!(store.state_key_seq(), top);
-    assert_eq!(count(&store.conn, "SELECT COUNT(*) FROM wraps")?, 1);
+    assert_eq!(
+        count(&*store.conn.lock()?, "SELECT COUNT(*) FROM wraps")?,
+        1
+    );
     store.put(ObjectKind::Chain, "entry/1", b"one")?;
     assert_eq!(
         store.get(ObjectKind::Chain, "entry/0")?.map(|v| v.to_vec()),
@@ -1120,7 +1183,7 @@ fn delete_then_rotate_keeps_other_names() -> TestResult {
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
     store.put(ObjectKind::Chain, "entry/1", b"one")?;
     assert!(store.delete(ObjectKind::Chain, "entry/0")?);
-    assert_eq!(store.list_names(ObjectKind::Chain, "entry/"), ["entry/1"]);
+    assert_eq!(store.list_names(ObjectKind::Chain, "entry/")?, ["entry/1"]);
     let (new_key, new_wrap, _) = rotation();
     store.rotate(new_key, new_wrap)?;
     assert_eq!(
@@ -1142,8 +1205,8 @@ fn delete_prefix_reaches_disk() -> TestResult {
     assert_eq!(store.delete_prefix(ObjectKind::Chain, "a/")?, 2);
     drop(store);
     let (_, store) = reopen(&fixture.path, &[(fixture.wrap0, fixture.key0)])?;
-    assert!(store.list_names(ObjectKind::Chain, "a/").is_empty());
-    assert_eq!(store.list_names(ObjectKind::Chain, "b/"), ["b/0"]);
+    assert!(store.list_names(ObjectKind::Chain, "a/")?.is_empty());
+    assert_eq!(store.list_names(ObjectKind::Chain, "b/")?, ["b/0"]);
     Ok(())
 }
 
@@ -1158,17 +1221,17 @@ fn delete_prefix_after_rotate_reaches_disk() -> TestResult {
     assert_eq!(store.delete_prefix(ObjectKind::Chain, "a/")?, 1);
     drop(store);
     let (_, store) = reopen(&fixture.path, &[(wrap1, key1)])?;
-    assert!(store.list_names(ObjectKind::Chain, "a/").is_empty());
+    assert!(store.list_names(ObjectKind::Chain, "a/")?.is_empty());
     Ok(())
 }
 
 /// The stored ciphertext of the one `OpenMLS` state row.
-fn mls_ciphertext(store: &SealedStore) -> Result<Vec<u8>, rusqlite::Error> {
-    store.conn.query_row(
+fn mls_ciphertext(store: &SealedStore) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    Ok(store.conn.lock()?.query_row(
         "SELECT ciphertext FROM objects WHERE object_kind = 1",
         [],
         |row| row.get(0),
-    )
+    )?)
 }
 
 /// A delete of an `OpenMLS` state object leaves its ciphertext in none of
@@ -1206,9 +1269,9 @@ fn reseal_failure_mid_transaction_commits_nothing() -> TestResult {
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
     store.put(ObjectKind::Chain, "entry/1", b"one")?;
     let last = store.index[&(ObjectKind::Chain, "entry/1".to_owned())];
-    store.conn.execute(
+    store.conn.lock()?.execute(
         "UPDATE objects SET ciphertext = zeroblob(length(ciphertext)) WHERE object_id = ?1",
-        rusqlite::params![last.as_slice()],
+        params![last.as_slice()],
     )?;
     let (new_key, new_wrap, _) = rotation();
     assert!(matches!(
@@ -1221,14 +1284,14 @@ fn reseal_failure_mid_transaction_commits_nothing() -> TestResult {
     assert_eq!(store.state_key_seq(), 0);
     assert_eq!(
         count(
-            &store.conn,
+            &*store.conn.lock()?,
             "SELECT COUNT(*) FROM wraps WHERE state_key_seq = 1"
         )?,
         0
     );
     assert_eq!(
         count(
-            &store.conn,
+            &*store.conn.lock()?,
             "SELECT COUNT(*) FROM objects WHERE state_key_seq = 1"
         )?,
         0
@@ -1284,7 +1347,7 @@ fn crash_between_delete_and_truncate_leaves_no_old_wrap_bytes() -> TestResult {
     let (new_key, wrap1, key1) = rotation();
     let resealed = store.reseal_under(new_key, &wrap1)?;
     store.adopt(resealed);
-    store.conn.execute_batch(
+    store.conn.lock()?.execute_batch(
         "BEGIN; DELETE FROM objects WHERE state_key_seq = 0; \
          DELETE FROM wraps WHERE state_key_seq = 0; COMMIT;",
     )?;
@@ -1312,11 +1375,13 @@ fn crash_between_delete_and_truncate_leaves_no_old_wrap_bytes() -> TestResult {
 /// A file `SQLite` cannot put in WAL mode (an in-memory database answers
 /// `memory`) is refused with the mode it kept, not opened in another mode.
 #[test]
-fn journal_mode_other_than_wal_is_refused() {
+fn journal_mode_other_than_wal_is_refused() -> TestResult {
+    let fence = ConnectionFence::new()?;
     assert!(matches!(
-        SealedStore::open_file(Path::new(":memory:")),
+        SealedStore::open_file(&fence, Path::new(":memory:")),
         Err(ContextStoreError::WalUnavailable { mode }) if mode == "memory"
     ));
+    Ok(())
 }
 
 /// `changes` refuses a statement whose parameter count differs from the
@@ -1327,14 +1392,17 @@ fn changes_refuses_a_parameter_count_mismatch() -> TestResult {
     let (_fixture, store) = fresh_store()?;
     let sql = "DELETE FROM wraps WHERE state_key_seq = ?1";
     assert!(matches!(
-        changes(&store.conn, sql, &[]),
-        Err(rusqlite::Error::InvalidParameterCount(0, 1))
+        changes(&*store.conn.lock()?, sql, &[]),
+        Err(SqliteError::InvalidParameterCount(0, 1))
     ));
     assert!(matches!(
-        changes(&store.conn, sql, rusqlite::params![7_u64, 8_u64]),
-        Err(rusqlite::Error::InvalidParameterCount(2, 1))
+        changes(&*store.conn.lock()?, sql, params![7_u64, 8_u64]),
+        Err(SqliteError::InvalidParameterCount(2, 1))
     ));
-    assert_eq!(count(&store.conn, "SELECT COUNT(*) FROM wraps")?, 1);
-    assert_eq!(changes(&store.conn, sql, rusqlite::params![0_u64])?, 1);
+    assert_eq!(
+        count(&*store.conn.lock()?, "SELECT COUNT(*) FROM wraps")?,
+        1
+    );
+    assert_eq!(changes(&*store.conn.lock()?, sql, params![0_u64])?, 1);
     Ok(())
 }

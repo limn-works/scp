@@ -65,21 +65,23 @@
 //! ```no_run
 //! # use scp_platform::traits::KeyHandle;
 //! # use scp_runtime_core::crypto::wrapping::KeyAgreementCustody;
+//! # use scp_sqlite_pools::ConnectionFence;
 //! use scp_runtime_core::context::store::{
 //!     ContextStoreConfig, HostWrapping, ObjectKind, create_context_store, open_context_store,
 //!     rotate_context_store,
 //! };
-//! # async fn f(custody: &dyn KeyAgreementCustody, handle: &KeyHandle) -> Result<(), Box<dyn std::error::Error>> {
+//! # async fn f(custody: &dyn KeyAgreementCustody, handle: &KeyHandle, fence: ConnectionFence) -> Result<(), Box<dyn std::error::Error>> {
 //! let host = HostWrapping::new(custody, handle).await?;
 //! let config = ContextStoreConfig {
 //!     path: "context.db".into(),
 //!     genesis_hash: [0x47; 32],
+//!     fence,
 //! };
 //! let mut store = create_context_store(&host, config.clone()).await?;
 //! store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
 //! let fresh = rotate_context_store(&mut store, &host).await?;
 //! assert_eq!(fresh.state_key_seq(), 1);
-//! drop(store);
+//! store.close().await?;
 //! let store = open_context_store(&host, config).await?;
 //! assert_eq!(store.state_key_seq(), 1);
 //! # Ok(())
@@ -92,6 +94,7 @@ use scp_platform::traits::KeyHandle;
 use scp_protocol::context::state_wrap::{self, StateWrapError, StorageKeyWrap};
 use scp_protocol::crypto::hpke::p256::auth::AuthDh;
 use scp_protocol::crypto::hpke::p256::{P256Point, ValidatedEnc};
+use scp_sqlite_pools::ConnectionFence;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -102,7 +105,7 @@ use crate::crypto::wrapping::{KeyAgreementCustody, custody_bounded};
 
 mod sealed;
 
-/// Which store to create or open.
+/// Which store to create or open, and the connection fence it opens under.
 #[derive(Clone, Debug)]
 pub struct ContextStoreConfig {
     /// The store file.
@@ -110,6 +113,13 @@ pub struct ContextStoreConfig {
     /// The context's genesis hash, bound into every row's `aad` and every
     /// wrap's `info`.
     pub genesis_hash: [u8; 32],
+    /// The connection fence of the process's SDK instance or node, which
+    /// tracks the store's connection. The store keeps it for as long as the
+    /// connection is open; once the process begins to exit, every open and
+    /// operation returns [`ContextStoreError::StoreClosed`] without running
+    /// `SQLCipher` code (`17-persistence-and-storage.md` §17.6, Connections at
+    /// Process Exit).
+    pub fence: ConnectionFence,
 }
 
 /// The host wrapping key that seals and opens a store's wraps: its custody,
@@ -438,19 +448,40 @@ impl ContextSealedStorage {
     }
 
     /// Every stored name of `kind` that starts with `prefix`, in byte order.
-    /// It reads the in-memory index and touches no file; it is async only to
-    /// take the body back first from an operation whose future was dropped.
+    /// It reads the in-memory index and runs no statement; it is async only
+    /// to take the body back first from an operation whose future was
+    /// dropped.
     ///
     /// # Errors
     ///
-    /// [`ContextStoreError::BlockingTaskFailed`] and
-    /// [`ContextStoreError::StoreClosed`] after a panicked operation.
+    /// [`ContextStoreError::StoreClosed`] after [`Self::close`], once the
+    /// process has begun to exit, and after a panicked operation;
+    /// [`ContextStoreError::BlockingTaskFailed`]; and
+    /// [`ContextStoreError::Connection`] when the connection's lock was
+    /// poisoned.
     pub async fn list_names(
         &mut self,
         kind: ObjectKind,
         prefix: &str,
     ) -> Result<Vec<String>, ContextStoreError> {
-        Ok(self.settle().await?.list_names(kind, prefix))
+        self.settle().await?.list_names(kind, prefix)
+    }
+
+    /// Truncates the write-ahead log and closes the store's connection, so
+    /// its connection fence stops tracking it; every later operation returns
+    /// [`ContextStoreError::StoreClosed`]. It never fences the fence: only
+    /// process exit does (`17-persistence-and-storage.md` §17.6). A close of
+    /// a closed store returns `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::WalNotTruncated`] and the `SQLite` errors of the
+    /// truncate, after which the store stays open;
+    /// [`ContextStoreError::Connection`] when `SQLite` refuses the close;
+    /// [`ContextStoreError::StoreClosed`] after a panicked operation; and
+    /// [`ContextStoreError::BlockingTaskFailed`].
+    pub async fn close(&mut self) -> Result<(), ContextStoreError> {
+        self.on_blocking_pool(|body| body.close()).await
     }
 
     /// Deletes every name of `kind` that starts with `prefix`, in one
@@ -488,7 +519,8 @@ impl ContextSealedStorage {
 /// [`ContextStoreError::StoreExists`] when the file already holds a store;
 /// [`ContextStoreError::StoreInUse`] when the file is open as a store
 /// elsewhere; [`ContextStoreError::WalUnavailable`] when the file does not
-/// take the write-ahead log; [`ContextStoreError::BlockingTaskFailed`]; and
+/// take the write-ahead log; [`ContextStoreError::StoreClosed`] once the
+/// process has begun to exit; [`ContextStoreError::BlockingTaskFailed`]; and
 /// the connection and `SQLite` errors.
 pub async fn create_context_store(
     host: &HostWrapping<'_>,
@@ -496,10 +528,15 @@ pub async fn create_context_store(
 ) -> Result<ContextSealedStorage, ContextStoreError> {
     let storage_key = StorageKey::random();
     let wrap = host.wrap(&config.genesis_hash, 0, &storage_key).await?;
-    let ContextStoreConfig { path, genesis_hash } = config;
-    let store =
-        blocking(move || SealedStore::create(&path, genesis_hash, storage_key, wrap).map(Box::new))
-            .await?;
+    let ContextStoreConfig {
+        path,
+        genesis_hash,
+        fence,
+    } = config;
+    let store = blocking(move || {
+        SealedStore::create(&fence, &path, genesis_hash, storage_key, wrap).map(Box::new)
+    })
+    .await?;
     Ok(ContextSealedStorage::new(store))
 }
 
@@ -515,16 +552,20 @@ pub async fn create_context_store(
 /// [`ContextStoreError::StoreInUse`] when the file is open as a store
 /// elsewhere; [`ContextStoreError::WalUnavailable`] when the file does not
 /// take the write-ahead log; [`ContextStoreError::WalNotTruncated`] when the
-/// open's
-/// write-ahead log truncate does not complete;
+/// open's write-ahead log truncate does not complete;
+/// [`ContextStoreError::StoreClosed`] once the process has begun to exit;
 /// [`ContextStoreError::BlockingTaskFailed`]; and every refusal of the
 /// store's open.
 pub async fn open_context_store(
     host: &HostWrapping<'_>,
     config: ContextStoreConfig,
 ) -> Result<ContextSealedStorage, ContextStoreError> {
-    let ContextStoreConfig { path, genesis_hash } = config;
-    let file = blocking(move || SealedStore::open_file(&path)).await?;
+    let ContextStoreConfig {
+        path,
+        genesis_hash,
+        fence,
+    } = config;
+    let file = blocking(move || SealedStore::open_file(&fence, &path)).await?;
     let storage_key = host
         .open(&genesis_hash, file.state_key_seq, &file.wrap)
         .await?;

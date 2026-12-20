@@ -5599,7 +5599,6 @@ dependencies = [
  "rand 0.8.8",
  "rmp-serde",
  "rmpv",
- "rusqlite",
  "scp-clock",
  "scp-crypto",
  "scp-did",

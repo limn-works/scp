@@ -19,7 +19,7 @@ categories = ["cryptography", "network-programming"]
 # It reaches `scp-dht/testing` through `scp-runtime-types/testing`. No shipped artifact
 # resolves `scp-runtime-core/testing`, so `scripts/check-shipped-feature-graph.sh` keeps
 # proving `InMemoryDhtClient` absent from every shipped feature graph.
-testing = ["allow_unencrypted_storage", "scp-runtime-types/testing", "scp-crypto/testing", "scp-protocol/testing", "scp-platform/testing", "scp-mls/testing"]
+testing = ["allow_unencrypted_storage", "scp-runtime-types/testing", "scp-crypto/testing", "scp-protocol/testing", "scp-platform/testing", "scp-mls/testing", "scp-sqlite-pools?/testing"]
 # Gates `ProtocolRepository::new_for_testing()` — accepts any `Storage` backend
 # without the `EncryptedStorage` bound. Production `ProtocolRepository::new()`
 # requires `EncryptedStorage`. Follows the test-harness feature-gating pattern
@@ -57,7 +57,7 @@ outlet-capability-test-grant = ["scp-protocol/testing"]
 # `scp-sqlite-pools`, per-object AES-256-GCM, and keys derived by HMAC-SHA-256.
 # Only a crate that hosts a running context enables it, so no other crate that
 # depends on this one compiles SQLCipher for it.
-context-store = ["dep:rusqlite", "dep:scp-sqlite-pools", "dep:aes-gcm", "dep:aes", "dep:polyval", "dep:hmac-zeroize", "dep:sha2-zeroize"]
+context-store = ["dep:scp-sqlite-pools", "dep:aes-gcm", "dep:aes", "dep:polyval", "dep:hmac-zeroize", "dep:sha2-zeroize"]
 
 [dependencies]
 scp-runtime-types = { workspace = true }
@@ -98,8 +98,8 @@ futures = { workspace = true }
 
 # `context-store` dependencies. The store's connection comes from
 # `scp-sqlite-pools`, the Layer 0 crate that opens every SQLCipher connection
-# with SQLite's reusable pools off (spec 17 §17.6).
-rusqlite = { workspace = true, optional = true }
+# with SQLite's reusable pools off and tracks it in a connection fence (spec 17
+# §17.6); its re-exports are the store's only `SQLite` types.
 scp-sqlite-pools = { path = "../scp-sqlite-pools", version = "=0.1.0-beta.2", optional = true }
 # aes-gcm 0.10's `zeroize` feature wipes only the GHASH key block it derives at
 # construction. `aes/zeroize` makes `aes::Aes256` wipe its round keys on drop,

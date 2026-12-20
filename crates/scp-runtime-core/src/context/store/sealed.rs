@@ -46,7 +46,12 @@
 //! One connection holds the file: it runs in `EXCLUSIVE` locking mode and
 //! takes the write lock when it opens, so a second open of the same file
 //! returns [`ContextStoreError::StoreInUse`] instead of reading rows a
-//! rotation is replacing.
+//! rotation is replacing. The connection opens through
+//! `scp_sqlite_pools::open` under the connection fence its caller passes,
+//! and every statement runs through the connection's guard, so once the
+//! process begins to exit every operation is refused with
+//! [`ContextStoreError::StoreClosed`] and runs no `SQLCipher` code
+//! (`17-persistence-and-storage.md` §17.6, Connections at Process Exit).
 //!
 //! What a reader of the file without the host wrapping key learns: the
 //! number of rows of each kind, their sizes, when they change, and, through
@@ -61,9 +66,12 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use hmac_zeroize::Mac;
 use rand::RngCore;
 use rand::rngs::OsRng;
-use rusqlite::{Connection, OptionalExtension, params};
 use scp_protocol::context::ContextError;
 use scp_protocol::crypto::hpke::HpkeError;
+use scp_sqlite_pools::{
+    AtRest, Connection, ConnectionFence, ConnectionGuard, ErrorCode, GuardedConnection, Location,
+    OpenConfig, OptionalExtension, PoolsError, SqliteError, ToSql, Transaction, params,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 /// HMAC-SHA-256 whose inner and outer hash states and block buffer wipe on
@@ -239,9 +247,9 @@ impl FreshStorageKey {
 #[derive(Debug, thiserror::Error)]
 pub enum ContextStoreError {
     /// The file did not open as an `SQLCipher` connection with memory
-    /// security on.
-    #[error("context store did not open: {0}")]
-    Connection(#[source] scp_sqlite_pools::PoolsError),
+    /// security on, or `SQLite` refused to close it.
+    #[error("context store connection failed: {0}")]
+    Connection(#[source] PoolsError),
 
     /// An `SQLite` statement failed.
     #[error("context store {operation} failed: {source}")]
@@ -250,7 +258,7 @@ pub enum ContextStoreError {
         operation: &'static str,
         /// The `SQLite` error.
         #[source]
-        source: rusqlite::Error,
+        source: SqliteError,
     },
 
     /// `SQLite` kept the journal mode `mode` instead of switching the file
@@ -297,10 +305,14 @@ pub enum ContextStoreError {
         source: Box<Self>,
     },
 
-    /// The store has no body: an earlier operation's blocking task panicked
-    /// (reported once as [`Self::BlockingTaskFailed`]), and the body, with its
-    /// connection, dropped as the task unwound. The owner reopens the store.
-    #[error("context store is closed: an earlier operation's task panicked")]
+    /// The store is closed: its connection was closed by the store's own
+    /// close, or its connection fence refused the operation because the
+    /// process has begun to exit, or the store's body and connection dropped
+    /// with an operation's blocking task, which reported that task's failure
+    /// once as [`Self::BlockingTaskFailed`]. It is the store's one
+    /// closed-store error, and it runs no `SQLCipher` code
+    /// (`17-persistence-and-storage.md` §17.6, Connections at Process Exit).
+    #[error("context store is closed")]
     StoreClosed,
 
     /// A blocking task that ran the store's file work did not complete: it
@@ -439,18 +451,11 @@ pub enum ContextStoreError {
 /// returns: `pipeline_wiring.rs`'s actor-turn scan resolves calls by name,
 /// and a direct `execute` call there reads as a call of the runtime's
 /// governance `execute`.
-fn changes(
-    conn: &Connection,
-    sql: &str,
-    values: &[&dyn rusqlite::ToSql],
-) -> rusqlite::Result<usize> {
+fn changes(conn: &Connection, sql: &str, values: &[&dyn ToSql]) -> Result<usize, SqliteError> {
     let mut statement = conn.prepare_cached(sql)?;
     let expected = statement.parameter_count();
     if expected != values.len() {
-        return Err(rusqlite::Error::InvalidParameterCount(
-            values.len(),
-            expected,
-        ));
+        return Err(SqliteError::InvalidParameterCount(values.len(), expected));
     }
     for (index, value) in values.iter().enumerate() {
         statement.raw_bind_parameter(index + 1, value)?;
@@ -459,19 +464,29 @@ fn changes(
 }
 
 /// Maps an `SQLite` error to [`ContextStoreError::Sqlite`].
-fn sql(operation: &'static str) -> impl Fn(rusqlite::Error) -> ContextStoreError {
+fn sql(operation: &'static str) -> impl Fn(SqliteError) -> ContextStoreError {
     move |source| ContextStoreError::Sqlite { operation, source }
 }
 
 /// Maps an `SQLite` error met while taking the file's lock: a busy or
 /// locked file is [`ContextStoreError::StoreInUse`], anything else
 /// [`ContextStoreError::Sqlite`].
-fn lock(operation: &'static str) -> impl Fn(rusqlite::Error) -> ContextStoreError {
+fn lock(operation: &'static str) -> impl Fn(SqliteError) -> ContextStoreError {
     move |source| match source.sqlite_error_code() {
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
-            ContextStoreError::StoreInUse
-        }
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => ContextStoreError::StoreInUse,
         _ => ContextStoreError::Sqlite { operation, source },
+    }
+}
+
+/// Maps an error of the fenced connection: the fence's refusal at process
+/// exit and a closed connection are the store's one closed-store error,
+/// [`ContextStoreError::StoreClosed`], and every other error is
+/// [`ContextStoreError::Connection`] (`17-persistence-and-storage.md` §17.6,
+/// Connections at Process Exit).
+fn pools(error: PoolsError) -> ContextStoreError {
+    match error {
+        PoolsError::ProcessExiting | PoolsError::Closed => ContextStoreError::StoreClosed,
+        other => ContextStoreError::Connection(other),
     }
 }
 
@@ -549,7 +564,9 @@ struct RawRow {
 /// Every write takes `&mut self`, so no write runs under the old storage key
 /// while a rotation runs.
 pub(super) struct SealedStore {
-    conn: Connection,
+    /// The one connection, tracked by the fence it opened under, which it
+    /// keeps; every statement runs through its guard.
+    conn: GuardedConnection,
     genesis_hash: [u8; 32],
     state_key_seq: u64,
     keys: Keys,
@@ -706,21 +723,27 @@ impl SealedStore {
         Ok(plaintext)
     }
 
-    /// Opens `path` as an unkeyed `SQLCipher` connection with memory security
-    /// on, `secure_delete` on, `EXCLUSIVE` locking and the write-ahead log,
-    /// creates the two tables when they are absent, and takes the file's
-    /// write lock, which the connection holds until it closes.
-    fn connect(path: &Path) -> Result<Connection, ContextStoreError> {
-        let conn = scp_sqlite_pools::open(path).map_err(ContextStoreError::Connection)?;
+    /// Opens `path` under `fence` as an unkeyed `SQLCipher` connection, which
+    /// `scp_sqlite_pools::open` opens with memory security set and read back
+    /// before any statement reads a page, then sets `secure_delete`,
+    /// `EXCLUSIVE` locking and the write-ahead log, creates the two tables
+    /// when they are absent, and takes the file's write lock, which the
+    /// connection holds until it closes. The connection runs no key
+    /// statement: the store seals every row itself.
+    fn connect(
+        fence: &ConnectionFence,
+        path: &Path,
+    ) -> Result<GuardedConnection, ContextStoreError> {
+        let guarded = scp_sqlite_pools::open(OpenConfig {
+            fence,
+            location: Location::File(path),
+            at_rest: AtRest::Unkeyed,
+        })
+        .map_err(pools)?;
+        let conn = guarded.lock().map_err(pools)?;
         // A held lock is refused at once, not after rusqlite's default wait.
         conn.busy_timeout(std::time::Duration::ZERO)
             .map_err(sql("busy timeout"))?;
-        // Memory security is set and read back before any statement reads a
-        // page (spec 17 §17.6), as every SQLCipher connection in scp-platform
-        // does; this connection runs no key statement.
-        conn.execute_batch("PRAGMA cipher_memory_security = ON;")
-            .map_err(sql("memory security pragma"))?;
-        scp_sqlite_pools::require_memory_security(&conn).map_err(ContextStoreError::Connection)?;
         // `secure_delete` overwrites deleted cells and freed pages with zeros,
         // so a deleted wrap or row leaves no bytes in the database file.
         conn.execute_batch("PRAGMA secure_delete = ON;")
@@ -758,7 +781,8 @@ impl SealedStore {
         // connection's life.
         conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;")
             .map_err(lock("take write lock"))?;
-        Ok(conn)
+        drop(conn);
+        Ok(guarded)
     }
 
     /// The highest stored `state_key_seq` and its wrap.
@@ -796,14 +820,70 @@ impl SealedStore {
     ///
     /// [`ContextStoreError::WalNotTruncated`] when the checkpoint reports a
     /// lock or frames it did not remove, and the `SQLite` errors.
-    fn truncate_wal(&self) -> Result<(), ContextStoreError> {
-        let (busy, log, checkpointed) = self
-            .conn
+    fn truncate_wal(conn: &Connection) -> Result<(), ContextStoreError> {
+        let (busy, log, checkpointed) = conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .map_err(sql("wal checkpoint"))?;
         checkpoint_verdict(busy, log, checkpointed)
+    }
+
+    /// The connection's guard, under which every statement runs.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::StoreClosed`] after [`Self::close`] or once the
+    /// process has begun to exit, and [`ContextStoreError::Connection`] when
+    /// the connection's lock was poisoned.
+    fn guard(&self) -> Result<ConnectionGuard<'_>, ContextStoreError> {
+        self.conn.lock().map_err(pools)
+    }
+
+    /// Runs `body` in one transaction on the connection's guard and commits
+    /// it; the guard is released at the commit. A `body` error rolls the
+    /// transaction back.
+    fn in_transaction<T>(
+        &self,
+        begin: &'static str,
+        commit: &'static str,
+        body: impl FnOnce(&Transaction<'_>) -> Result<T, ContextStoreError>,
+    ) -> Result<T, ContextStoreError> {
+        let conn = self.guard()?;
+        let tx = conn.unchecked_transaction().map_err(sql(begin))?;
+        let out = body(&tx)?;
+        tx.commit().map_err(sql(commit))?;
+        drop(conn);
+        Ok(out)
+    }
+
+    /// Refuses with [`ContextStoreError::StoreClosed`] when the store is
+    /// closed, as every operation on the file does; it runs no statement.
+    fn ensure_open(&self) -> Result<(), ContextStoreError> {
+        self.guard().map(drop)
+    }
+
+    /// Truncates the write-ahead log and closes the connection through its
+    /// guard, so the fence stops tracking it; every later operation returns
+    /// [`ContextStoreError::StoreClosed`]. It never fences the fence. A store
+    /// already closed, or whose fence has begun, skips the truncate and runs
+    /// no `SQLCipher` code: `GuardedConnection::close` then returns `Ok`, and
+    /// after the fence has begun it leaks the connection instead of closing
+    /// it (`17-persistence-and-storage.md` §17.6).
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::WalNotTruncated`] and the `SQLite` errors of the
+    /// truncate, after which the connection stays open;
+    /// [`ContextStoreError::Connection`] when the connection's lock was
+    /// poisoned or `SQLite` refuses to close it.
+    pub(super) fn close(&self) -> Result<(), ContextStoreError> {
+        match self.guard() {
+            Ok(conn) => Self::truncate_wal(&conn)?,
+            Err(ContextStoreError::StoreClosed) => {}
+            Err(other) => return Err(other),
+        }
+        self.conn.close().map_err(pools)
     }
 
     /// Creates a store at `state_key_seq` 0 in a file that holds no wrap,
@@ -818,17 +898,19 @@ impl SealedStore {
     /// [`ContextStoreError::Sqlite`] when the file does not open or a
     /// statement fails.
     pub(super) fn create(
+        fence: &ConnectionFence,
         path: &Path,
         genesis_hash: [u8; 32],
         storage_key: StorageKey,
         wrap: StoredWrap,
     ) -> Result<Self, ContextStoreError> {
-        let conn = Self::connect(path)?;
-        if let Some((state_key_seq, _)) = Self::highest_wrap(&conn)? {
+        let guarded = Self::connect(fence, path)?;
+        let highest = Self::highest_wrap(&*guarded.lock().map_err(pools)?)?;
+        if let Some((state_key_seq, _)) = highest {
             return Err(ContextStoreError::StoreExists { state_key_seq });
         }
         let mut store = Self {
-            conn,
+            conn: guarded,
             genesis_hash,
             state_key_seq: 0,
             keys: Keys::new(storage_key),
@@ -836,18 +918,15 @@ impl SealedStore {
             index: BTreeMap::new(),
         };
         let meta_row = store.sealed_meta(&store.keys, 0, 1)?;
-        let tx = store
-            .conn
-            .unchecked_transaction()
-            .map_err(sql("begin create"))?;
-        changes(
-            &tx,
-            "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (0, ?1, ?2)",
-            params![wrap.enc.as_slice(), wrap.ct.as_slice()],
-        )
-        .map_err(sql("insert wrap"))?;
-        Self::insert_row(&tx, 0, META_KIND, &meta_row)?;
-        tx.commit().map_err(sql("commit create"))?;
+        store.in_transaction("begin create", "commit create", |tx| {
+            changes(
+                tx,
+                "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (0, ?1, ?2)",
+                params![wrap.enc.as_slice(), wrap.ct.as_slice()],
+            )
+            .map_err(sql("insert wrap"))?;
+            Self::insert_row(tx, 0, META_KIND, &meta_row)
+        })?;
         store.write_count = 1;
         Ok(store)
     }
@@ -862,10 +941,13 @@ impl SealedStore {
     /// elsewhere, [`ContextStoreError::NoStorageKeyWrap`] when the file holds
     /// no wrap, [`ContextStoreError::MalformedWrap`] when the wrap's columns
     /// have the wrong length, and the connection and `SQLite` errors.
-    pub(super) fn open_file(path: &Path) -> Result<StoreFile, ContextStoreError> {
-        let conn = Self::connect(path)?;
-        let (state_key_seq, wrap) =
-            Self::highest_wrap(&conn)?.ok_or(ContextStoreError::NoStorageKeyWrap)?;
+    pub(super) fn open_file(
+        fence: &ConnectionFence,
+        path: &Path,
+    ) -> Result<StoreFile, ContextStoreError> {
+        let conn = Self::connect(fence, path)?;
+        let (state_key_seq, wrap) = Self::highest_wrap(&*conn.lock().map_err(pools)?)?
+            .ok_or(ContextStoreError::NoStorageKeyWrap)?;
         Ok(StoreFile {
             conn,
             state_key_seq,
@@ -916,7 +998,7 @@ impl SealedStore {
     /// the index and the write count.
     fn load_current_rows(&mut self) -> Result<(), ContextStoreError> {
         let state_key_seq = self.state_key_seq;
-        let rows = self.rows_of(state_key_seq)?;
+        let rows = Self::rows_of(&*self.guard()?, state_key_seq)?;
         let mut write_count = None;
         let mut index = BTreeMap::new();
         for row in &rows {
@@ -961,9 +1043,8 @@ impl SealedStore {
     }
 
     /// Every row stored under `state_key_seq`.
-    fn rows_of(&self, state_key_seq: u64) -> Result<Vec<RawRow>, ContextStoreError> {
-        let mut stmt = self
-            .conn
+    fn rows_of(conn: &Connection, state_key_seq: u64) -> Result<Vec<RawRow>, ContextStoreError> {
+        let mut stmt = conn
             .prepare(
                 "SELECT object_kind, object_id, nonce, ciphertext FROM objects \
                  WHERE state_key_seq = ?1",
@@ -987,24 +1068,25 @@ impl SealedStore {
     /// one, in one transaction, then truncates the write-ahead log. Running
     /// it again after a failure, or when nothing is left to delete, is safe.
     fn delete_other_seqs(&self) -> Result<(), ContextStoreError> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(sql("begin delete of other seqs"))?;
-        changes(
-            &tx,
-            "DELETE FROM objects WHERE state_key_seq != ?1",
-            params![self.state_key_seq],
-        )
-        .map_err(sql("delete rows of other seqs"))?;
-        changes(
-            &tx,
-            "DELETE FROM wraps WHERE state_key_seq != ?1",
-            params![self.state_key_seq],
-        )
-        .map_err(sql("delete wraps of other seqs"))?;
-        tx.commit().map_err(sql("commit delete of other seqs"))?;
-        self.truncate_wal()
+        self.in_transaction(
+            "begin delete of other seqs",
+            "commit delete of other seqs",
+            |tx| {
+                changes(
+                    tx,
+                    "DELETE FROM objects WHERE state_key_seq != ?1",
+                    params![self.state_key_seq],
+                )
+                .map_err(sql("delete rows of other seqs"))?;
+                changes(
+                    tx,
+                    "DELETE FROM wraps WHERE state_key_seq != ?1",
+                    params![self.state_key_seq],
+                )
+                .map_err(sql("delete wraps of other seqs"))
+            },
+        )?;
+        Self::truncate_wal(&*self.guard()?)
     }
 
     /// The meta row for `count` under `keys` at `state_key_seq`.
@@ -1103,13 +1185,10 @@ impl SealedStore {
             &plaintext,
         )?;
         let meta_row = self.sealed_meta(&self.keys, self.state_key_seq, count)?;
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(sql("begin write"))?;
-        Self::insert_row(&tx, self.state_key_seq, kind.byte(), &row)?;
-        Self::insert_row(&tx, self.state_key_seq, META_KIND, &meta_row)?;
-        tx.commit().map_err(sql("commit write"))?;
+        self.in_transaction("begin write", "commit write", |tx| {
+            Self::insert_row(tx, self.state_key_seq, kind.byte(), &row)?;
+            Self::insert_row(tx, self.state_key_seq, META_KIND, &meta_row)
+        })?;
         self.write_count = count;
         self.index.insert((kind, name.to_owned()), object_id);
         Ok(())
@@ -1128,7 +1207,8 @@ impl SealedStore {
         name: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, ContextStoreError> {
         let object_id = Self::object_id(&self.keys.id_key, name.as_bytes());
-        let Some(row) = self.read_raw(self.state_key_seq, kind.byte(), &object_id)? else {
+        let row = Self::read_raw(&*self.guard()?, self.state_key_seq, kind.byte(), &object_id)?;
+        let Some(row) = row else {
             return Ok(None);
         };
         let (_, plaintext) = self.open_row(&self.keys.storage_key, self.state_key_seq, &row)?;
@@ -1149,7 +1229,7 @@ impl SealedStore {
     ) -> Result<bool, ContextStoreError> {
         let object_id = Self::object_id(&self.keys.id_key, name.as_bytes());
         let deleted = changes(
-            &self.conn,
+            &*self.guard()?,
             "DELETE FROM objects \
              WHERE state_key_seq = ?1 AND object_kind = ?2 AND object_id = ?3",
             params![self.state_key_seq, kind.byte(), object_id.as_slice()],
@@ -1157,17 +1237,27 @@ impl SealedStore {
         .map_err(sql("delete row"))?;
         self.index.remove(&(kind, name.to_owned()));
         if deleted > 0 && kind == ObjectKind::MlsState {
-            self.truncate_wal()?;
+            Self::truncate_wal(&*self.guard()?)?;
         }
         Ok(deleted > 0)
     }
 
-    /// Every stored name of `kind` that starts with `prefix`, in byte order.
-    #[must_use]
-    pub(super) fn list_names(&self, kind: ObjectKind, prefix: &str) -> Vec<String> {
-        self.with_prefix(kind, prefix)
+    /// Every stored name of `kind` that starts with `prefix`, in byte order,
+    /// from the index; a closed store refuses as every operation does.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::StoreClosed`] when the store is closed.
+    pub(super) fn list_names(
+        &self,
+        kind: ObjectKind,
+        prefix: &str,
+    ) -> Result<Vec<String>, ContextStoreError> {
+        self.ensure_open()?;
+        Ok(self
+            .with_prefix(kind, prefix)
             .map(|(name, _)| name.clone())
-            .collect()
+            .collect())
     }
 
     /// Every indexed name of `kind` that starts with `prefix`, with its
@@ -1198,25 +1288,23 @@ impl SealedStore {
             .with_prefix(kind, prefix)
             .map(|(name, id)| (name.clone(), *id))
             .collect();
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(sql("begin prefix delete"))?;
-        for (_, object_id) in &doomed {
-            changes(
-                &tx,
-                "DELETE FROM objects \
-                 WHERE state_key_seq = ?1 AND object_kind = ?2 AND object_id = ?3",
-                params![self.state_key_seq, kind.byte(), object_id.as_slice()],
-            )
-            .map_err(sql("delete row"))?;
-        }
-        tx.commit().map_err(sql("commit prefix delete"))?;
+        self.in_transaction("begin prefix delete", "commit prefix delete", |tx| {
+            for (_, object_id) in &doomed {
+                changes(
+                    tx,
+                    "DELETE FROM objects \
+                     WHERE state_key_seq = ?1 AND object_kind = ?2 AND object_id = ?3",
+                    params![self.state_key_seq, kind.byte(), object_id.as_slice()],
+                )
+                .map_err(sql("delete row"))?;
+            }
+            Ok(())
+        })?;
         for (name, _) in &doomed {
             self.index.remove(&(kind, name.clone()));
         }
         if !doomed.is_empty() && kind == ObjectKind::MlsState {
-            self.truncate_wal()?;
+            Self::truncate_wal(&*self.guard()?)?;
         }
         Ok(doomed.len() as u64)
     }
@@ -1283,42 +1371,40 @@ impl SealedStore {
                 state_key_seq: new_seq,
             });
         }
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(sql("begin re-seal"))?;
-        let mut new_index = BTreeMap::new();
-        for ((kind, name), old_id) in &self.index {
-            // The index names only stored rows, so a row it names and the
-            // disk lacks was deleted by a party that writes the disk.
-            let row = self.read_raw(current, kind.byte(), old_id)?.ok_or(
-                ContextStoreError::ObjectOpenFailed {
-                    state_key_seq: current,
-                    object_kind: kind.byte(),
-                    object_id: *old_id,
-                },
-            )?;
-            let (_, plaintext) = self.open_row(&self.keys.storage_key, current, &row)?;
-            let new_id = Self::object_id(&new_keys.id_key, name.as_bytes());
-            let row = self.seal(
-                &new_keys.storage_key,
-                new_seq,
-                kind.byte(),
-                &new_id,
-                &plaintext,
-            )?;
-            Self::insert_row(&tx, new_seq, kind.byte(), &row)?;
-            new_index.insert((*kind, name.clone()), new_id);
-        }
-        let meta_row = self.sealed_meta(&new_keys, new_seq, count)?;
-        Self::insert_row(&tx, new_seq, META_KIND, &meta_row)?;
-        changes(
-            &tx,
-            "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (?1, ?2, ?3)",
-            params![new_seq, new_wrap.enc.as_slice(), new_wrap.ct.as_slice()],
-        )
-        .map_err(sql("insert wrap"))?;
-        tx.commit().map_err(sql("commit re-seal"))?;
+        let new_index = self.in_transaction("begin re-seal", "commit re-seal", |tx| {
+            let mut new_index = BTreeMap::new();
+            for ((kind, name), old_id) in &self.index {
+                // The index names only stored rows, so a row it names and the
+                // disk lacks was deleted by a party that writes the disk.
+                let row = Self::read_raw(tx, current, kind.byte(), old_id)?.ok_or(
+                    ContextStoreError::ObjectOpenFailed {
+                        state_key_seq: current,
+                        object_kind: kind.byte(),
+                        object_id: *old_id,
+                    },
+                )?;
+                let (_, plaintext) = self.open_row(&self.keys.storage_key, current, &row)?;
+                let new_id = Self::object_id(&new_keys.id_key, name.as_bytes());
+                let row = self.seal(
+                    &new_keys.storage_key,
+                    new_seq,
+                    kind.byte(),
+                    &new_id,
+                    &plaintext,
+                )?;
+                Self::insert_row(tx, new_seq, kind.byte(), &row)?;
+                new_index.insert((*kind, name.clone()), new_id);
+            }
+            let meta_row = self.sealed_meta(&new_keys, new_seq, count)?;
+            Self::insert_row(tx, new_seq, META_KIND, &meta_row)?;
+            changes(
+                tx,
+                "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (?1, ?2, ?3)",
+                params![new_seq, new_wrap.enc.as_slice(), new_wrap.ct.as_slice()],
+            )
+            .map_err(sql("insert wrap"))?;
+            Ok(new_index)
+        })?;
         Ok(Resealed {
             keys: new_keys,
             state_key_seq: new_seq,
@@ -1329,27 +1415,26 @@ impl SealedStore {
 
     /// One stored row of `state_key_seq`, or `None`.
     fn read_raw(
-        &self,
+        conn: &Connection,
         state_key_seq: u64,
         object_kind: u8,
         object_id: &[u8; 32],
     ) -> Result<Option<RawRow>, ContextStoreError> {
-        self.conn
-            .query_row(
-                "SELECT nonce, ciphertext FROM objects \
+        conn.query_row(
+            "SELECT nonce, ciphertext FROM objects \
                  WHERE state_key_seq = ?1 AND object_kind = ?2 AND object_id = ?3",
-                params![state_key_seq, object_kind, object_id.as_slice()],
-                |row| {
-                    Ok(RawRow {
-                        object_kind,
-                        object_id: object_id.to_vec(),
-                        nonce: row.get(0)?,
-                        ciphertext: row.get(1)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(sql("read row"))
+            params![state_key_seq, object_kind, object_id.as_slice()],
+            |row| {
+                Ok(RawRow {
+                    object_kind,
+                    object_id: object_id.to_vec(),
+                    nonce: row.get(0)?,
+                    ciphertext: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(sql("read row"))
     }
 
     /// Installs a completed re-seal; the old keys drop here and wipe.
@@ -1363,7 +1448,7 @@ impl SealedStore {
 
 /// A store file opened and its highest wrap read, before that wrap opens.
 pub(super) struct StoreFile {
-    conn: Connection,
+    conn: GuardedConnection,
     /// The highest stored `state_key_seq`.
     pub(super) state_key_seq: u64,
     /// That seq's wrap.

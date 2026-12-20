@@ -33,12 +33,13 @@ fn key_of(byte: u8) -> StorageKey {
     StorageKey::from_bytes(Zeroizing::new([byte; 32]))
 }
 
-/// A config for a store file in `dir`.
-fn config_in(dir: &tempfile::TempDir) -> ContextStoreConfig {
-    ContextStoreConfig {
+/// A config for a store file in `dir`, under a fence of its own.
+fn config_in(dir: &tempfile::TempDir) -> Result<ContextStoreConfig, scp_sqlite_pools::PoolsError> {
+    Ok(ContextStoreConfig {
         path: dir.path().join("context.db"),
         genesis_hash: GENESIS,
-    }
+        fence: ConnectionFence::new()?,
+    })
 }
 
 impl ContextSealedStorage {
@@ -127,7 +128,7 @@ async fn wrap_is_opened_before_it_is_returned() -> TestResult {
     let host = HostWrapping::new(&erased, &handle).await?;
 
     custody.corrupt_next_dh();
-    let result = create_context_store(&host, config_in(&dir)).await;
+    let result = create_context_store(&host, config_in(&dir)?).await;
     assert!(
         matches!(
             result,
@@ -137,7 +138,7 @@ async fn wrap_is_opened_before_it_is_returned() -> TestResult {
     );
     assert!(!dir.path().join("context.db").exists());
     // Positive control: the same call with a correct DH creates the store.
-    create_context_store(&host, config_in(&dir)).await?;
+    create_context_store(&host, config_in(&dir)?).await?;
     Ok(())
 }
 
@@ -150,10 +151,10 @@ async fn open_refuses_handle_custody_does_not_hold() -> TestResult {
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
     let host = HostWrapping::new(&erased, &handle).await?;
-    drop(create_context_store(&host, config_in(&dir)).await?);
+    drop(create_context_store(&host, config_in(&dir)?).await?);
     custody.destroy_key(&handle).await?;
     assert!(matches!(
-        open_context_store(&host, config_in(&dir)).await,
+        open_context_store(&host, config_in(&dir)?).await,
         Err(ContextStoreError::Custody(ContextError::Custody(_)))
     ));
     Ok(())
@@ -170,7 +171,7 @@ async fn custody_timeout_is_one_typed_error() -> TestResult {
     let host = HostWrapping::new(&erased, &handle).await?;
 
     custody.set_dh_hang(true);
-    let created = create_context_store(&host, config_in(&dir)).await;
+    let created = create_context_store(&host, config_in(&dir)?).await;
     assert!(
         created.as_ref().is_err_and(is_custody_timeout),
         "{created:?}"
@@ -178,7 +179,7 @@ async fn custody_timeout_is_one_typed_error() -> TestResult {
     assert!(!dir.path().join("context.db").exists());
 
     custody.set_dh_hang(false);
-    let mut store = create_context_store(&host, config_in(&dir)).await?;
+    let mut store = create_context_store(&host, config_in(&dir)?).await?;
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
 
     custody.set_dh_hang(true);
@@ -190,7 +191,7 @@ async fn custody_timeout_is_one_typed_error() -> TestResult {
     assert_eq!(store.state_key_seq(), 0);
     drop(store);
 
-    let opened = open_context_store(&host, config_in(&dir)).await;
+    let opened = open_context_store(&host, config_in(&dir)?).await;
     assert!(opened.as_ref().is_err_and(is_custody_timeout), "{opened:?}");
 
     custody.set_public_key_fault(Some(PublicKeyFault::Hang));
@@ -201,7 +202,7 @@ async fn custody_timeout_is_one_typed_error() -> TestResult {
     );
 
     custody.set_dh_hang(false);
-    let mut store = open_context_store(&host, config_in(&dir)).await?;
+    let mut store = open_context_store(&host, config_in(&dir)?).await?;
     assert_eq!(store.state_key_seq(), 0);
     assert_eq!(
         store
@@ -226,17 +227,17 @@ async fn store_created_rotated_and_reopened_through_custody() -> TestResult {
     let host_a = HostWrapping::new(&erased, &handle_a).await?;
     let host_b = HostWrapping::new(&erased, &handle_b).await?;
 
-    let mut store = create_context_store(&host_a, config_in(&dir)).await?;
+    let mut store = create_context_store(&host_a, config_in(&dir)?).await?;
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
     let fresh = rotate_context_store(&mut store, &host_b).await?;
     assert_eq!(fresh.state_key_seq(), 1);
     drop(store);
 
     assert!(matches!(
-        open_context_store(&host_a, config_in(&dir)).await,
+        open_context_store(&host_a, config_in(&dir)?).await,
         Err(ContextStoreError::WrapOpenFailed { state_key_seq: 1 })
     ));
-    let mut store = open_context_store(&host_b, config_in(&dir)).await?;
+    let mut store = open_context_store(&host_b, config_in(&dir)?).await?;
     assert_eq!(store.state_key_seq(), 1);
     assert_eq!(
         store
@@ -259,8 +260,8 @@ async fn rotation_and_second_store_draw_new_keys() -> TestResult {
     let erased = ErasedCustody(Arc::clone(&custody));
     let host = HostWrapping::new(&erased, &handle).await?;
 
-    let mut store_a = create_context_store(&host, config_in(&dir_a)).await?;
-    let store_b = create_context_store(&host, config_in(&dir_b)).await?;
+    let mut store_a = create_context_store(&host, config_in(&dir_a)?).await?;
+    let store_b = create_context_store(&host, config_in(&dir_b)?).await?;
     let first = store_a.storage_key_bytes_for_test().ok_or("closed")?;
     assert_ne!(first, store_b.storage_key_bytes_for_test().ok_or("closed")?);
     rotate_context_store(&mut store_a, &host).await?;
@@ -286,7 +287,7 @@ async fn async_operations_reach_the_file() -> TestResult {
     let erased = ErasedCustody(Arc::clone(&custody));
     let host = HostWrapping::new(&erased, &handle).await?;
 
-    let mut store = create_context_store(&host, config_in(&dir)).await?;
+    let mut store = create_context_store(&host, config_in(&dir)?).await?;
     assert_eq!(store.write_count(), 1);
     for name in ["group/a", "group/b", "other"] {
         store
@@ -309,7 +310,7 @@ async fn async_operations_reach_the_file() -> TestResult {
     assert_eq!((store.state_key_seq(), store.write_count()), (1, 1));
     drop(store);
 
-    let mut store = open_context_store(&host, config_in(&dir)).await?;
+    let mut store = open_context_store(&host, config_in(&dir)?).await?;
     assert!(store.get(ObjectKind::MlsState, "group/a").await?.is_none());
     assert_eq!(store.genesis_hash(), &GENESIS);
     Ok(())
@@ -327,7 +328,7 @@ async fn dropped_operation_leaves_store_usable() -> TestResult {
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
     let host = HostWrapping::new(&erased, &handle).await?;
-    let mut store = create_context_store(&host, config_in(&dir)).await?;
+    let mut store = create_context_store(&host, config_in(&dir)?).await?;
 
     // The work waits for `release`, so the first poll finds it running.
     let (release, wait) = std::sync::mpsc::channel::<()>();
@@ -380,7 +381,7 @@ async fn rotation_first_after_dropped_operation() -> TestResult {
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
     let host = HostWrapping::new(&erased, &handle).await?;
-    let mut store = create_context_store(&host, config_in(&dir)).await?;
+    let mut store = create_context_store(&host, config_in(&dir)?).await?;
 
     // The work waits for `release`, so the first poll finds it running.
     let (release, wait) = std::sync::mpsc::channel::<()>();
@@ -404,7 +405,7 @@ async fn rotation_first_after_dropped_operation() -> TestResult {
         Some(b"zero".to_vec())
     );
     drop(store);
-    let mut store = open_context_store(&host, config_in(&dir)).await?;
+    let mut store = open_context_store(&host, config_in(&dir)?).await?;
     assert_eq!(store.state_key_seq(), 1);
     assert_eq!(
         store
@@ -426,7 +427,7 @@ async fn dropped_public_put_leaves_store_usable() -> TestResult {
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
     let host = HostWrapping::new(&erased, &handle).await?;
-    let mut store = create_context_store(&host, config_in(&dir)).await?;
+    let mut store = create_context_store(&host, config_in(&dir)?).await?;
 
     let mut put = Box::pin(store.put(ObjectKind::Chain, "entry/0", b"zero"));
     let first = futures::poll!(put.as_mut());
@@ -442,5 +443,120 @@ async fn dropped_public_put_leaves_store_usable() -> TestResult {
             .map(|v| v.to_vec()),
         Some(b"zero".to_vec())
     );
+    Ok(())
+}
+
+/// The bytes of the store file and its write-ahead log and shared-memory
+/// files, each absent file as `None`.
+fn store_files(path: &std::path::Path) -> [Option<Vec<u8>>; 3] {
+    ["", "-wal", "-shm"].map(|suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        std::fs::read(name).ok()
+    })
+}
+
+/// Whether `result` is the closed-store error.
+fn is_closed<T>(result: &Result<T, ContextStoreError>) -> bool {
+    matches!(result, Err(ContextStoreError::StoreClosed))
+}
+
+/// Once the store's fence begins the process's exit (through
+/// `scp_sqlite_pools::fence_for_testing`, the entry point that crate gives
+/// tests), every store operation, an open and a create under that fence
+/// return `StoreClosed` and leave every file as it was
+/// (`17-persistence-and-storage.md` §17.6).
+#[tokio::test]
+async fn fenced_store_refuses_every_operation() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let config = config_in(&dir)?;
+    let mut store = create_context_store(&host, config.clone()).await?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
+    store.put(ObjectKind::MlsState, "group", b"mls").await?;
+    // Positive control: before the fence, each operation runs.
+    assert_eq!(store.list_names(ObjectKind::Chain, "").await?, ["entry/0"]);
+    let before = store_files(&config.path);
+
+    scp_sqlite_pools::fence_for_testing(&config.fence)?;
+
+    assert!(is_closed(
+        &store.put(ObjectKind::Chain, "entry/1", b"one").await
+    ));
+    assert!(is_closed(&store.get(ObjectKind::Chain, "entry/0").await));
+    assert!(is_closed(
+        &store.delete(ObjectKind::MlsState, "group").await
+    ));
+    assert!(is_closed(
+        &store.delete_prefix(ObjectKind::Chain, "entry/").await
+    ));
+    assert!(is_closed(&store.list_names(ObjectKind::Chain, "").await));
+    assert!(is_closed(&rotate_context_store(&mut store, &host).await));
+    assert_eq!(store.state_key_seq(), 0, "the refused rotation kept seq 0");
+    assert!(is_closed(&open_context_store(&host, config.clone()).await));
+    let other = dir.path().join("other.db");
+    let created = create_context_store(
+        &host,
+        ContextStoreConfig {
+            path: other.clone(),
+            genesis_hash: GENESIS,
+            fence: config.fence.clone(),
+        },
+    )
+    .await;
+    assert!(is_closed(&created));
+    assert_eq!(
+        store_files(&other),
+        [None, None, None],
+        "create made no file"
+    );
+    // The store's own close after the fence runs no `SQLCipher` code.
+    store.close().await?;
+    assert_eq!(store_files(&config.path), before, "no file changed");
+    Ok(())
+}
+
+/// After the store's own close every operation returns `StoreClosed`, a
+/// second close returns `Ok`, the fence is not fenced (a new store opens
+/// under it), and the file is released, so it opens again.
+#[tokio::test]
+async fn closed_store_refuses_every_operation() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let config = config_in(&dir)?;
+    let mut store = create_context_store(&host, config.clone()).await?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
+
+    store.close().await?;
+
+    assert!(is_closed(
+        &store.put(ObjectKind::Chain, "entry/1", b"one").await
+    ));
+    assert!(is_closed(&store.get(ObjectKind::Chain, "entry/0").await));
+    assert!(is_closed(&store.delete(ObjectKind::Chain, "entry/0").await));
+    assert!(is_closed(
+        &store.delete_prefix(ObjectKind::Chain, "entry/").await
+    ));
+    assert!(is_closed(&store.list_names(ObjectKind::Chain, "").await));
+    assert!(is_closed(&rotate_context_store(&mut store, &host).await));
+    store.close().await?;
+
+    // The close released the file's lock while `store` is still alive, and
+    // the fence it closed under opens a store again.
+    let mut reopened = open_context_store(&host, config).await?;
+    assert_eq!(
+        reopened
+            .get(ObjectKind::Chain, "entry/0")
+            .await?
+            .map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
+    drop(store);
     Ok(())
 }

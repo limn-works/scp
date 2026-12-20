@@ -40,6 +40,7 @@ async fn store_path_runs_from_outside_the_crate() -> TestResult {
     let config = ContextStoreConfig {
         path: dir.path().join("context.db"),
         genesis_hash: [0x47; 32],
+        fence: scp_sqlite_pools::ConnectionFence::new()?,
     };
 
     // An actor's handler runs on a spawned task, so the store moves between
@@ -48,7 +49,7 @@ async fn store_path_runs_from_outside_the_crate() -> TestResult {
     sends(store.put(ObjectKind::Chain, "entry/0", b"zero")).await?;
     let fresh: FreshStorageKey = rotate_context_store(&mut store, &host).await?;
     assert_eq!(fresh.state_key_seq(), 1);
-    drop(store);
+    store.close().await?;
 
     let mut store: ContextSealedStorage = open_context_store(&host, config).await?;
     assert_eq!(store.state_key_seq(), 1);
