@@ -123,6 +123,10 @@ pub const MAX_CONTEXT_NAME_LEN: usize = 256;
 /// Maximum length for a context description (spec §5.9).
 pub const MAX_CONTEXT_DESCRIPTION_LEN: usize = 4096;
 
+/// Maximum length for an outlet description (spec 05 §5.4.1).
+pub const MAX_OUTLET_DESCRIPTION_LEN: usize =
+    scp_protocol::context::outlets::MAX_OUTLET_DESCRIPTION_BYTES;
+
 /// Maximum length for a governance action reason/purpose field.
 pub const MAX_GOVERNANCE_REASON_LEN: usize = 4096;
 
@@ -672,6 +676,91 @@ pub fn validate_payment_adapter_ref(adapter_ref: &str) -> Result<(), ValidationE
 }
 
 // ---------------------------------------------------------------------------
+// Outlet registration strings (spec 05 §5.4.1)
+// ---------------------------------------------------------------------------
+
+/// Validates every operator-authored string of an outlet registration.
+///
+/// The name goes through [`validate_outlet_name`]; the description (non-empty with visible
+/// content); the operator and the cost's payee ([`validate_did`]); and each
+/// catalog template, test-vector description and cost formula. Every text is
+/// free of control and HTML-special characters. The §5.4.1 length bounds are
+/// the terms check's, not this filter's.
+///
+/// The destructuring names every field of the terms, so a field added to
+/// them does not compile here until this filter decides whether it is text.
+///
+/// # Errors
+///
+/// Returns [`ValidationError`] naming the first string refused.
+pub fn validate_outlet_terms_strings(
+    terms: &scp_protocol::context::outlets::OutletRegistrationTerms,
+) -> Result<(), ValidationError> {
+    use scp_protocol::context::outlets::{
+        MessageTemplate, OutletCost, OutletRegistrationTerms, OutletTestVector,
+    };
+    let OutletRegistrationTerms {
+        outlet_id: _,
+        kind: _,
+        reads_context: _,
+        declared_capabilities: _,
+        name,
+        description,
+        schema: _,
+        implementation_hash: _,
+        test_vectors,
+        operator_did,
+        cost,
+        message_catalog,
+        registered_at: _,
+    } = terms;
+    validate_outlet_name(name)?;
+    validate_non_empty(
+        description,
+        "outlet description",
+        MAX_OUTLET_DESCRIPTION_LEN,
+    )?;
+    validate_outlet_text(description, "outlet description")?;
+    if !has_visible_content(description) {
+        return Err(ValidationError::new(
+            "outlet description must contain visible content".to_owned(),
+        ));
+    }
+    validate_did(&operator_did.0)?;
+    for MessageTemplate { key, template } in message_catalog {
+        validate_outlet_text(key, "message_catalog key")?;
+        validate_outlet_text(template, "message_catalog template")?;
+    }
+    for OutletTestVector {
+        input: _,
+        expected_output: _,
+        description,
+    } in test_vectors
+    {
+        validate_outlet_text(description, "test vector description")?;
+    }
+    if let Some(OutletCost {
+        amount: _,
+        currency: _,
+        payee,
+        cost_formula,
+    }) = cost
+    {
+        validate_did(&payee.0)?;
+        if let Some(formula) = cost_formula {
+            validate_outlet_text(formula, "cost_formula")?;
+        }
+    }
+    Ok(())
+}
+
+/// `value` holds no control and no HTML-special character.
+fn validate_outlet_text(value: &str, field_name: &str) -> Result<(), ValidationError> {
+    reject_control_chars(value, field_name)?;
+    reject_html_special_chars(value, field_name)
+}
+
+// ---------------------------------------------------------------------------
 // Governance action string validation (#1601)
 // ---------------------------------------------------------------------------
 
@@ -730,8 +819,7 @@ pub fn validate_governance_action_strings(
             validate_economic_policy_strings(policy)?;
         }
         GovernanceAction::RegisterOutlet { registration } => {
-            validate_outlet_name(&registration.name)?;
-            validate_governance_reason(&registration.description)?;
+            validate_outlet_terms_strings(registration)?;
         }
         GovernanceAction::CreateChildContext { params } => {
             validate_context_params_strings(params)?;
@@ -901,18 +989,17 @@ pub fn parse_outlet_read_areas<S: AsRef<str>>(
     names
         .iter()
         .try_fold(ContextReadAreas::NONE, |areas, name| {
-            let area = match name.as_ref() {
-                "messages" => ContextReadAreas::MESSAGES,
-                "event_log" => ContextReadAreas::EVENT_LOG,
-                "membership" => ContextReadAreas::MEMBERSHIP,
-                "outlet_registry" => ContextReadAreas::OUTLET_REGISTRY,
-                other => {
-                    return Err(ValidationError::new(format!(
-                        "reads_context entry {other:?} is not one of {OUTLET_READ_AREA_NAMES:?}"
-                    )));
-                }
-            };
-            Ok(areas.union(area))
+            let name = name.as_ref();
+            OUTLET_READ_AREA_NAMES
+                .iter()
+                .position(|known| *known == name)
+                .and_then(|bit| ContextReadAreas::from_bits(1 << bit).ok())
+                .map(|area| areas.union(area))
+                .ok_or_else(|| {
+                    ValidationError::new(format!(
+                        "reads_context entry {name:?} is not one of {OUTLET_READ_AREA_NAMES:?}"
+                    ))
+                })
         })
 }
 
@@ -1173,6 +1260,100 @@ mod tests {
     fn outlet_id_at_max_length_accepted() {
         let id = "a".repeat(MAX_OUTLET_ID_LEN);
         assert!(validate_outlet_id(&id).is_ok());
+    }
+
+    /// Each read-area name selects its own bit, a list selects their union,
+    /// and any other name is refused.
+    #[test]
+    fn each_read_area_name_selects_its_own_bit() {
+        for (name, bits) in [
+            ("messages", 0x01),
+            ("event_log", 0x02),
+            ("membership", 0x04),
+            ("outlet_registry", 0x08),
+        ] {
+            assert_eq!(
+                parse_outlet_read_areas(&[name]).unwrap().bits(),
+                bits,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            parse_outlet_read_areas(&["outlet_registry", "messages"])
+                .unwrap()
+                .bits(),
+            0x09
+        );
+        assert_eq!(parse_outlet_read_areas::<&str>(&[]).unwrap().bits(), 0);
+        for other in ["Messages", "event-log", ""] {
+            assert!(parse_outlet_read_areas(&[other]).is_err(), "{other:?}");
+        }
+    }
+
+    /// The outlet-terms filter refuses an HTML-special or control character
+    /// in each operator-authored text, and a payee that is no DID.
+    #[test]
+    fn outlet_terms_strings_refuse_each_text_field() {
+        use scp_protocol::context::outlets::{
+            MessageTemplate, OutletCost, OutletRegistrationTerms, OutletSchema, OutletTestVector,
+        };
+        type TermsEdit = fn(&mut OutletRegistrationTerms);
+        let terms = || OutletRegistrationTerms {
+            outlet_id: "outlet-x".to_owned(),
+            kind: scp_protocol::context::outlets::OutletKind::Action,
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::NONE,
+            declared_capabilities: Vec::new(),
+            name: "X".to_owned(),
+            description: "Does x".to_owned(),
+            schema: OutletSchema {
+                input_schema: serde_json::json!({}),
+                output_schema: serde_json::json!({}),
+                aggregate_schema: None,
+            },
+            implementation_hash: [0; 32],
+            test_vectors: vec![OutletTestVector {
+                input: serde_json::json!({}),
+                expected_output: serde_json::json!({}),
+                description: "v".to_owned(),
+            }],
+            operator_did: "did:dht:op".into(),
+            cost: Some(OutletCost {
+                amount: scp_protocol::economy::Amount(1),
+                currency: scp_protocol::economy::CurrencyCode::from_code("USD").unwrap(),
+                payee: "did:dht:payee".into(),
+                cost_formula: Some("f".to_owned()),
+            }),
+            message_catalog: vec![MessageTemplate::try_new("k", "t").unwrap()],
+            registered_at: 0,
+        };
+        assert!(validate_outlet_terms_strings(&terms()).is_ok());
+        let edits: [(&str, TermsEdit); 8] = [
+            ("name", |t| t.name = "<x>".to_owned()),
+            ("description", |t| t.description = "a\u{0}".to_owned()),
+            ("blank description", |t| {
+                t.description = "\u{200B}".to_owned();
+            }),
+            ("operator", |t| t.operator_did = "op".into()),
+            ("template", |t| {
+                t.message_catalog = vec![MessageTemplate::try_new("k", "it's").unwrap()];
+            }),
+            ("vector description", |t| {
+                t.test_vectors[0].description = "a&b".to_owned();
+            }),
+            ("payee", |t| {
+                t.cost.iter_mut().for_each(|c| c.payee = "payee".into());
+            }),
+            ("cost formula", |t| {
+                t.cost
+                    .iter_mut()
+                    .for_each(|c| c.cost_formula = Some("\n".to_owned()));
+            }),
+        ];
+        for (field, edit) in edits {
+            let mut refused = terms();
+            edit(&mut refused);
+            assert!(validate_outlet_terms_strings(&refused).is_err(), "{field}");
+        }
     }
 
     // -- Capability URI --

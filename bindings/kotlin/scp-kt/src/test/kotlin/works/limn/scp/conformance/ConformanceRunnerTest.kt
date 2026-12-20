@@ -217,7 +217,6 @@ class ConformanceRunnerTest {
         @Test
         fun `dispatcher handles all outlet operations`() =
             runTest(testDispatcher) {
-                assertDispatchSucceeds("outlet_register", mapOf("context_handle" to "10"))
                 assertDispatchSucceeds("outlet_invoke", mapOf("context_handle" to "10", "identity_handle" to "1"))
                 assertDispatchSucceeds(
                     "outlet_verify",
@@ -298,18 +297,6 @@ class ConformanceRunnerTest {
                     operation = "context_send",
                     input = ctx + ("payload" to "hello"),
                     expected = mapOf("status" to "sent"),
-                ),
-                ConformanceFixture(
-                    testId = "roundtrip-outlet-001",
-                    category = "outlets",
-                    description = "Register outlet",
-                    operation = "outlet_register",
-                    input =
-                        mapOf(
-                            "context_handle" to "10",
-                            "definition" to "{}",
-                        ),
-                    expected = mapOf("outlet_id" to "outlet-001"),
                 ),
             )
 

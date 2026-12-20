@@ -770,28 +770,6 @@ interface BroadcastBindings {
  */
 interface OutletBindings {
     /**
-     * Registers an outlet in an SCP context.
-     *
-     * Validates the outlet definition (name, input/output JSON schemas,
-     * test vectors, implementation hash) and adds it to the context's
-     * outlet registry. The context must be in `Active` state.
-     *
-     * @param contextHandle Opaque handle from context create or join.
-     * @param definitionJson JSON-encoded outlet definition including `name`,
-     *   `description`, `input_schema_json`, `output_schema_json`,
-     *   `operator_did`, and optional `test_vectors_json` and
-     *   `implementation_hash`.
-     * @return The assigned outlet ID string (derived from the outlet name).
-     * @throws BridgeException with `SCP-OUTLET-6003` if the context is not
-     *   active, with `SCP-VALID-7035`/`SCP-VALID-7036` if schemas are
-     *   invalid, or with `SCP-OUTLET-6001` if registration fails.
-     */
-    fun outletRegister(
-        contextHandle: Long,
-        definitionJson: String,
-    ): String
-
-    /**
      * Invokes a registered outlet in an SCP context.
      *
      * Validates the input against the outlet's JSON schema, checks UCAN
@@ -800,7 +778,7 @@ interface OutletBindings {
      * `Active` state.
      *
      * @param contextHandle Opaque handle from context create or join.
-     * @param outletId The outlet's assigned ID from [outletRegister].
+     * @param outletId The outlet's assigned ID from `SCP.outletRegister`.
      * @param inputJson JSON-encoded outlet input matching the outlet's
      *   input schema.
      * @param identityHandle Opaque handle for the invoker's identity
@@ -1790,18 +1768,6 @@ class OutletBridge internal constructor(
     private val bindings: OutletBindings,
     private val bridge: CoroutineBridge,
 ) {
-    /**
-     * Register an outlet in a context.
-     *
-     * @param contextHandle Handle from context create or join.
-     * @param definitionJson JSON-encoded outlet definition.
-     * @return The assigned outlet ID.
-     */
-    suspend fun register(
-        contextHandle: Long,
-        definitionJson: String,
-    ): String = bridge.ffiCall { bindings.outletRegister(contextHandle, definitionJson) }
-
     /**
      * Invoke a registered outlet in a context.
      *

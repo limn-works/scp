@@ -29,6 +29,7 @@ pub mod custody_request;
 pub mod deadline;
 pub mod error_codes;
 pub mod outlet_id;
+pub mod outlet_terms;
 pub mod p256_host;
 pub mod ucan_errors;
 pub mod validate;

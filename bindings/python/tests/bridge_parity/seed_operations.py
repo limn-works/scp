@@ -622,7 +622,7 @@ def _py_outlet_register(ctx: OpContext) -> dict[str, Any]:
         {
             "name": _OUTLET_NAME,
             "description": "parity harness probe outlet",
-            "kind": "action",
+            "kind": "Action",
             "reads_context": [],
             "declared_capabilities": [],
             "message_catalog": [],
@@ -642,7 +642,7 @@ OP_OUTLET_REGISTER = OpSpec(
         "args": {
             "name": _OUTLET_NAME,
             "description": "parity harness probe outlet",
-            "kind": "action",
+            "kind": "Action",
             "schema": _OUTLET_SCHEMA,
             "ceiling": _OUTLET_CEILING,
         },

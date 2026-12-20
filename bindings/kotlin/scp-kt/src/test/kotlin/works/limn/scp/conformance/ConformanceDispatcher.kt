@@ -44,7 +44,6 @@ class ConformanceDispatcher(
             "context_leave" -> dispatchContextLeave(input)
             "context_close" -> dispatchContextClose(input)
             "context_send" -> dispatchContextSend(input)
-            "outlet_register" -> dispatchOutletRegister(input)
             "outlet_invoke" -> dispatchOutletInvoke(input)
             "outlet_verify" -> dispatchOutletVerify(input)
             "ucan_validate" -> dispatchUcanValidate(input)
@@ -127,14 +126,6 @@ class ConformanceDispatcher(
             val payload = (input["payload"] ?: "").toByteArray()
             bridge.context.send(contextHandle, identityHandle, payload)
             mapOf("status" to "sent")
-        }
-
-    private suspend fun dispatchOutletRegister(input: Map<String, String>): Map<String, String> =
-        catchBridge {
-            val contextHandle = input["context_handle"]?.toLongOrNull() ?: 0L
-            val definition = input["definition"] ?: "{}"
-            val outletId = bridge.outlets.register(contextHandle, definition)
-            mapOf("outlet_id" to outletId)
         }
 
     private suspend fun dispatchOutletInvoke(input: Map<String, String>): Map<String, String> =

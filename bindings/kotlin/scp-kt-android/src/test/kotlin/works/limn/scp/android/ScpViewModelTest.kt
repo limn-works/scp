@@ -713,7 +713,6 @@ internal class TestNativeBindings : NativeBindings {
     ): String =
         """{"results":[{"blob_id":"stub","etag":"stub","deploy_id":"stub-deploy"}],"deploy_id":"stub-deploy"}"""
 
-    override fun outletRegister(contextHandle: Long, definitionJson: String): String = ""
     override fun outletInvoke(
         contextHandle: Long,
         outletId: String,

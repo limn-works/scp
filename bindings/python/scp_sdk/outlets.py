@@ -97,20 +97,20 @@ class OutletKind(enum.Enum):
     ``outlet_call:{id}``).
 
     Required at the SDK surface across all 4 bindings. Crosses the bridge
-    boundary as the lowercase string ``"query"`` / ``"action"`` matching the
-    §5.4.2 wire vocabulary.
+    boundary as the variant name ``"Query"`` / ``"Action"``, the one string
+    form spec 05 §5.4.1 states.
     """
 
-    Query = "query"
-    Action = "action"
+    Query = "Query"
+    Action = "Action"
 
     @classmethod
     def parse(cls, value: OutletKind | str) -> OutletKind:
         """Coerce ``value`` to an :class:`OutletKind` instance.
 
         Accepts an existing :class:`OutletKind` (returned unchanged) or
-        the lowercase string ``"query"`` / ``"action"`` matching the
-        §5.4.2 wire vocabulary. Other values raise
+        the variant name ``"Query"`` / ``"Action"`` (spec 05 §5.4.1). Other
+        values, the lowercase spellings included, raise
         :class:`~scp_sdk.errors.ValidationError` (code ``SCP-VALID-7050``).
         """
         if isinstance(value, cls):
@@ -120,8 +120,7 @@ class OutletKind(enum.Enum):
                 return cls(value)
             except ValueError as exc:
                 raise ValidationError(
-                    f"OutletKind must be 'query' or 'action' (§5.4.2 wire vocabulary), "
-                    f"got {value!r}",
+                    f"OutletKind must be 'Query' or 'Action' (spec 05 §5.4.1), got {value!r}",
                     code="SCP-VALID-7050",
                 ) from exc
         raise ValidationError(
@@ -283,7 +282,7 @@ class OutletDefinition:
         ``extract_*`` helpers:
 
         - ``name`` / ``description`` — strings.
-        - ``kind`` — the lowercase §5.4.2 wire string (``self.kind.value``).
+        - ``kind`` — the variant name spec 05 §5.4.1 states (``self.kind.value``).
         - ``operator_did`` — the operator's DID: ``operator.did`` when
           ``operator`` is an :class:`~scp_sdk.identity.Identity`, otherwise
           the string itself.

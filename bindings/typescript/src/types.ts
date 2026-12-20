@@ -936,11 +936,11 @@ export interface Capability {
 
 /**
  * Outlet semantic class (spec section 5.4.2). A Query outlet is a read-only
- * lookup; an Action outlet may cause side effects. Crosses the FFI wire as the
- * lowercase string `"query"` or `"action"` — identical across all four
- * bindings and the UCAN capability-stem preimage (SCP-OUT-014).
+ * lookup; an Action outlet may cause side effects. Crosses the FFI wire as
+ * the variant name `"Query"` or `"Action"`, the one string form spec section
+ * 5.4.1 states.
  */
-export type OutletKind = "query" | "action";
+export type OutletKind = "Query" | "Action";
 
 /**
  * An area of context content an outlet's executor reads (spec section 5.4.1

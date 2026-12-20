@@ -26,7 +26,7 @@ struct OutletInvocation {
             outputSchemaJson: #"{"type":"object","properties":{"tempC":{"type":"number"},"condition":{"type":"string"}}}"#,
             aggregateSchemaJson: nil,
             operatorDid: identity.did(),
-            testVectorsJson: #"[{"input":{"city":"Berlin"},"expected":{"tempC":18,"condition":"cloudy"}}]"#,
+            testVectorsJson: #"[{"input":{"city":"Berlin"},"expected_output":{"tempC":18,"condition":"cloudy"},"description":"Berlin"}]"#,
             // The SHA-256 of the artifact that implements the outlet: this file.
             implementationHash: Data(SHA256.hash(data: implementationSource)),
             cost: nil,
