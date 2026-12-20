@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use scp_did::{EntryRole, Identifier, StandingCommitment};
+use scp_did::{EntryRole, Identifier, KeyCondition, StandingCommitment};
 
 use super::change::ValidatedChange;
 use super::check::{Accepted, Signing, check_successor};
@@ -213,6 +213,11 @@ struct State {
     points: ListedPoints,
     /// Every commitment an event fixed, at the first fixing position.
     fixed: BTreeMap<[u8; 32], u64>,
+    /// Every key an event dropped `Compromised{from}`: the key, then `from`
+    /// and the dropping event's position. A key list names a dropped key
+    /// only in the event that drops it (R8), so this is the one place a
+    /// reader finds the entry once later events stand above it.
+    compromised: BTreeMap<[u8; 33], (u64, u64)>,
 }
 
 impl ValidatedChain {
@@ -225,6 +230,7 @@ impl ValidatedChain {
                 later: Vec::new(),
                 points: ListedPoints::default(),
                 fixed: BTreeMap::new(),
+                compromised: BTreeMap::new(),
             }),
         };
         chain.record(accepted);
@@ -252,6 +258,24 @@ impl ValidatedChain {
         for commitment in &accepted.fixed {
             self.state.fixed.entry(*commitment).or_insert(position);
         }
+        for entry in &accepted.effect.dropped_keys {
+            if entry.condition == KeyCondition::Compromised {
+                self.state
+                    .compromised
+                    .entry(entry.key)
+                    .or_insert((entry.compromised_from, position));
+            }
+        }
+    }
+
+    /// The `from` of the `Compromised` entry an event of the chain lists for
+    /// `key`, a SEC1 compressed point, wherever on the chain that event
+    /// sits (`09-security-model.md` §9.7.1, "The class reads that entry
+    /// wherever on the chain it sits"), or `None` when no event drops `key`
+    /// `Compromised`. One map lookup, whatever the chain's length.
+    #[must_use]
+    pub fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
+        self.state.compromised.get(key).map(|(from, _)| *from)
     }
 
     /// The identifier the chain's inception recomputes to.
@@ -483,6 +507,7 @@ impl ValidatedChain {
                     .collect(),
                 points: self.state.points.through(position),
                 fixed: filter_positions(&self.state.fixed, position, |at| *at),
+                compromised: filter_positions(&self.state.compromised, position, |(_, at)| *at),
             }),
         })
     }

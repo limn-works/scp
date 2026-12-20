@@ -1424,14 +1424,16 @@ mod tests {
     }
 
     /// The governor's chain later drops the record's signing key
-    /// `Compromised`: a party's attribution and a store's admission hold no
+    /// `Compromised`, and rotates again after that: a party's attribution and a store's admission hold no
     /// first-seen record, so each refuses (§9.7.1); Standing reads the
     /// head's key and is unaffected.
     #[test]
     fn a_later_compromised_governor_key_is_refused() -> TestResult {
         let gov = governor()?;
         let record = record_of(&gov, &key(9))?;
-        let compromised = gov.rotate_dropping(10, scp_did::KeyCondition::Compromised)?;
+        let compromised = gov
+            .rotate_dropping(10, scp_did::KeyCondition::Compromised)?
+            .rotate(11)?;
         let refused = Err(NodeListError::GovernorKeyCompromised { from: 1 });
         assert_eq!(
             VerifiedNodeListRecord::verify(
@@ -1450,11 +1452,14 @@ mod tests {
     }
 
     /// The operator's chain later drops a binding's signing key
-    /// `Compromised`: a store admits no entry under it.
+    /// `Compromised`, and rotates again after that: a store admits no entry
+    /// under it.
     #[test]
     fn an_entry_under_a_later_compromised_operator_key_is_not_admitted() -> TestResult {
         let listed = entry(2, "wss://a.example.com/scp/v1", true)?;
-        let compromised = operator()?.rotate_dropping(4, scp_did::KeyCondition::Compromised)?;
+        let compromised = operator()?
+            .rotate_dropping(4, scp_did::KeyCondition::Compromised)?
+            .rotate(5)?;
         assert_eq!(
             AdmittedNodeListEntry::admit(&listed, &compromised.retained()?).map(|_| ()),
             Err(NodeListEntryError::Binding(

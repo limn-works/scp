@@ -12,11 +12,10 @@ use scp_did::{
 use std::time::SystemTime;
 
 use scp_kel::{
-    Continuation, EncodedPreimage, EntryVerdict, EventPreimage, InceptionFields, KeyStateFields,
-    KeyStateSnapshot, OperatorProof, ReplayedState, ResolutionInput, ResolutionVerdict,
-    ResolvedState, RetainedChain, RetainedLog, SignatureForm, SignerGroup, SourceExhaustion,
-    SourceRead, ValidatedChain, classify, encode_preimage, prerotation_commitment, replay,
-    validate_entry,
+    Continuation, EncodedPreimage, EventPreimage, InceptionFields, KeyStateFields,
+    KeyStateSnapshot, OperatorProof, ResolutionInput, ResolutionVerdict, ResolvedState,
+    RetainedChain, RetainedLog, SignatureForm, SignerGroup, SourceExhaustion, SourceRead, classify,
+    encode_preimage, prerotation_commitment,
 };
 use sha2::{Digest, Sha256};
 
@@ -144,11 +143,15 @@ impl Identity {
     /// A signing, encoding or key-event-log error, boxed.
     pub fn rotate_dropping(self, active_seed: u8, condition: KeyCondition) -> TestResult<Self> {
         let sequence = u64::try_from(self.units.len())?;
+        // A key list names the keys `Current` here and the keys this event
+        // drops (§9.7.4.2 R8), so an entry an earlier event dropped is not
+        // carried.
         let (dropped, kept): (Vec<KeyEntry>, Vec<KeyEntry>) = self
             .snapshot
             .keys
             .iter()
             .copied()
+            .filter(|entry| entry.condition == KeyCondition::Current)
             .partition(|entry| entry.role == EntryRole::Active);
         let mut snapshot = self.snapshot.clone();
         snapshot.keys = kept;
@@ -182,6 +185,9 @@ impl Identity {
         let mut snapshot = self.snapshot.clone();
         snapshot
             .keys
+            .retain(|entry| entry.condition == KeyCondition::Current);
+        snapshot
+            .keys
             .extend(hosts.iter().map(|&(key_seed, wrap_seed)| {
                 entry(
                     point(key_seed),
@@ -208,22 +214,6 @@ impl Identity {
         self.head = encoded.event_digest();
         self.snapshot = snapshot;
         Ok(self)
-    }
-
-    /// The one chain of the unforked log `validate_entry` accepts.
-    fn chain(&self) -> TestResult<ValidatedChain> {
-        let units: Vec<&[u8]> = self.units.iter().map(Vec::as_slice).collect();
-        let validation = validate_entry(&self.identifier, &units);
-        if !validation.discarded.is_empty() {
-            return Err(format!("discarded {:?}", validation.discarded).into());
-        }
-        match validation.verdict {
-            EntryVerdict::Valid { chains } => chains
-                .single()
-                .cloned()
-                .ok_or_else(|| format!("expected one chain, got {chains:?}").into()),
-            other => Err(format!("expected a valid chain, got {other:?}").into()),
-        }
     }
 
     /// The key state a first-contact resolution of the log accepts.
@@ -275,13 +265,36 @@ impl Identity {
             .map_err(|held| format!("expected one retained chain, got {}", held.len()))?;
         Ok(retained)
     }
+}
+
+/// The replayed state, which no resolution accepted, reaches only this
+/// crate's own tests: the `testing` surface other crates and the fuzz
+/// targets build against hands out only states a resolution accepted
+/// (`03-identity.md` §3.10.10).
+#[cfg(test)]
+impl Identity {
+    /// The one chain of the unforked log `validate_entry` accepts.
+    fn chain(&self) -> TestResult<scp_kel::ValidatedChain> {
+        let units: Vec<&[u8]> = self.units.iter().map(Vec::as_slice).collect();
+        let validation = scp_kel::validate_entry(&self.identifier, &units);
+        if !validation.discarded.is_empty() {
+            return Err(format!("discarded {:?}", validation.discarded).into());
+        }
+        match validation.verdict {
+            scp_kel::EntryVerdict::Valid { chains } => chains
+                .single()
+                .cloned()
+                .ok_or_else(|| format!("expected one chain, got {chains:?}").into()),
+            other => Err(format!("expected a valid chain, got {other:?}").into()),
+        }
+    }
 
     /// The replay of [`Self::chain`] at its head.
     ///
     /// # Errors
     ///
     /// A signing, encoding or key-event-log error, boxed.
-    pub fn replayed(&self) -> TestResult<ReplayedState> {
-        Ok(replay(&self.chain()?))
+    pub fn replayed(&self) -> TestResult<scp_kel::ReplayedState> {
+        Ok(scp_kel::replay(&self.chain()?))
     }
 }
