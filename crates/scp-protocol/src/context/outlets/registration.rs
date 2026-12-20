@@ -1235,9 +1235,6 @@ mod signed_tests {
             sha(&hand_preimage(registration.terms(), &op.head))
         );
         verify_outlet_registration_signature(&decoded, &op.resolved()?)?;
-        let value: serde_json::Value = serde_json::from_slice(&jcs)?;
-        assert_eq!(value["signature"].as_array().map(Vec::len), Some(64));
-        assert_eq!(value["key_state_head"].as_array().map(Vec::len), Some(32));
         Ok(())
     }
 

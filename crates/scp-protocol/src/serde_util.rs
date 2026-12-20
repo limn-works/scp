@@ -964,3 +964,77 @@ mod tests {
         assert_eq!(BOUNDED_STRING_MAX, 1024);
     }
 }
+
+/// Serializes an [`Identifier`](scp_did::Identifier) as its canonical `scp:`
+/// text form and parses only that form (`03-identity.md` §3.1).
+pub mod identifier_text {
+    use scp_did::Identifier;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Writes the identifier's text form.
+    ///
+    /// # Errors
+    ///
+    /// The serializer's error.
+    pub fn serialize<S>(identifier: &Identifier, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(identifier)
+    }
+
+    /// Parses the identifier's text form, refusing any other string.
+    ///
+    /// # Errors
+    ///
+    /// A string that is not an identifier's text form.
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Identifier, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        text.parse::<Identifier>().map_err(serde::de::Error::custom)
+    }
+}
+
+/// [`identifier_text`] for an optional list of identifiers: `null` or an
+/// array of text forms.
+pub mod identifier_text_list_option {
+    use scp_did::Identifier;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// One identifier in its text form.
+    #[derive(Serialize, Deserialize)]
+    #[serde(transparent)]
+    struct Text(#[serde(with = "super::identifier_text")] Identifier);
+
+    /// Writes `null` or the array of text forms.
+    ///
+    /// # Errors
+    ///
+    /// The serializer's error.
+    pub fn serialize<S>(list: &Option<Vec<Identifier>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        list.as_ref()
+            .map(|list| list.iter().copied().map(Text).collect::<Vec<_>>())
+            .serialize(serializer)
+    }
+
+    /// Reads `null` or an array of text forms, refusing any other string.
+    ///
+    /// # Errors
+    ///
+    /// A value that is neither `null` nor an array of identifier text forms.
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<Identifier>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Option::<Vec<Text>>::deserialize(deserializer)?.map(|list| {
+            list.into_iter()
+                .map(|Text(identifier)| identifier)
+                .collect()
+        }))
+    }
+}
