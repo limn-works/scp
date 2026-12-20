@@ -245,6 +245,15 @@ path = "fuzz_targets/fuzz_mls_decrypt.rs"
 test = false
 doc = false
 
+# Spec 07 §7.3.1.1 "Canonical encoding": a member decodes the governance leaf
+# block a Commit's `authenticated_data` carries, which a malicious member
+# chooses byte for byte.
+[[bin]]
+name = "fuzz_governance_leaf_block"
+path = "fuzz_targets/fuzz_governance_leaf_block.rs"
+test = false
+doc = false
+
 # ── openmls pin ─────────────────────────────────────────────────────────────
 # RUSTSEC-2026-0387: crypto-bigint below 0.7.6 branches on secret data, and the
 # released openmls 0.9.0 reaches it through p256 0.13 (RustCrypto 0.13). openmls

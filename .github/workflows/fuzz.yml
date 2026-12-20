@@ -181,6 +181,13 @@ jobs:
           - target: fuzz_mls_decrypt
             max_len: 8192
             time: 300
+          # 07-trust-validation-and-capabilities.md §7.3.1.1 "Canonical encoding":
+          # a member decodes a governance leaf block whose every byte a
+          # malicious member chooses. No dictionary: the target seals a valid
+          # 32,805-byte block to tamper, so max_len covers two blocks.
+          - target: fuzz_governance_leaf_block
+            max_len: 65536
+            time: 300
     steps:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL

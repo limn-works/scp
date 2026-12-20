@@ -129,6 +129,7 @@ Highest priority. Raw bytes + dictionary. Any of these panicking is a P0 securit
 | `fuzz_redb_blob` | B1 | Raw bytes | `msgpack_redb_blob.dict` | 512 KiB |
 | `fuzz_broadcast_envelope` | B2 | Raw bytes | `msgpack_broadcast_envelope.dict` | 1 MiB |
 | `fuzz_mls_decrypt` | B2 | Raw MLS ciphertext | none | 8 KiB |
+| `fuzz_governance_leaf_block` | B2 | Raw block bytes, the same bytes XOR-ed over a valid block, and the same bytes as a Commit frame (I1, I2: only the sealed block opens) | none | 64 KiB |
 | `fuzz_kel_client_data` | B3 | Raw bytes, differential against `serde_json` | `client_data_json.dict` | 600 |
 | `fuzz_kel_decode_event` | B3 | Raw bytes, a run of key-event units, re-encoded | `kel_event.dict` | 65,540 |
 
