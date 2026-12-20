@@ -381,8 +381,13 @@ pub trait TtlCloseDomain: Send + Sync {
     ) -> Outcome<()>;
 
     /// Extends the convergent TTL deadline of an executed `ExtendTtl`
-    /// governance action and records its `TtlExtended` leaf. The decision has
-    /// committed, so a failed leaf append is logged, not returned.
+    /// governance action and records its `TtlExtended` leaf, appended
+    /// fail-closed before the timer moves.
+    ///
+    /// # Errors
+    ///
+    /// A failed read, encode or append returns the error with the deadline
+    /// unchanged and no leaf.
     async fn extend_ttl_deadline_and_record(
         &self,
         cell: &mut ClassSCell,
@@ -391,7 +396,7 @@ pub trait TtlCloseDomain: Send + Sync {
         actor_did: &str,
         additional_secs: u64,
         leaf: ExtensionLeaf,
-    );
+    ) -> Result<(), ContextError>;
 
     /// Runs TTL expiry for the context.
     async fn handle_ttl_expiry(

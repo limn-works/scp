@@ -479,15 +479,22 @@ pub const CTX_2032: &str = "SCP-CTX-2032";
 pub const CTX_2033: &str = "SCP-CTX-2033";
 /// Context member role operation.
 pub const CTX_2034: &str = "SCP-CTX-2034";
-/// Context TTL reset error.
+/// Broadcast publish error (`UniFFI` `broadcast_publish`, `broadcast_publish_asset`,
+/// `broadcast_publish_assets`).
 pub const CTX_2035: &str = "SCP-CTX-2035";
-/// Context TTL propose error.
+/// Broadcast block-subscriber error (`UniFFI` `broadcast_block_subscriber`), and a
+/// broadcast publish result the Kotlin SDK cannot parse.
 pub const CTX_2036: &str = "SCP-CTX-2036";
-/// Context TTL handle error.
+/// Broadcast unblock-subscriber or key-request error (`UniFFI`
+/// `broadcast_unblock_subscriber`, `broadcast_handle_key_request`).
 pub const CTX_2037: &str = "SCP-CTX-2037";
 /// Context handle TTL expiry error.
 pub const CTX_2038: &str = "SCP-CTX-2038";
-/// Context handle governance timeout.
+/// Retired: no export returns it.
+///
+/// The TTL consent and TTL reset exports returned it, and RCTX-002 deleted
+/// them. The number is never given to another condition
+/// (`.docs/standards/sdk-common.md` §Error code format).
 pub const CTX_2039: &str = "SCP-CTX-2039";
 /// Context operation error.
 pub const CTX_2040: &str = "SCP-CTX-2040";

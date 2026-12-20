@@ -120,10 +120,13 @@ export async function runWorkspace(
     log("context", `Initial members: ${await scp.contextMemberCount(ctx)}`);
 
     // Extend the TTL by 12 hours with an ExtendTtl governance action. An
-    // extension needs an approval from every current member (spec 05
-    // section 5.10.1). The admin is still the only member, so the admin's
-    // proposal carries every member's approval, and single-admin governance
-    // executes it in the same call.
+    // extension executes once every current member has approved it, in every
+    // governance model (spec 05 section 5.10.1). The admin is still the only
+    // member, so the admin's proposal carries every member's approval and
+    // executes in the same call. With more members it would wait for each
+    // member's approval through contextGovernanceApprove on this runtime; an
+    // approval from a member on another device needs the governance messages
+    // the protocol has not built yet.
     const extension = await scp.contextGovernancePropose(
       ctx,
       JSON.stringify({ ExtendTtl: { additional_secs: 43_200 } }),

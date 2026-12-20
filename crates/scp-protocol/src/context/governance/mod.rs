@@ -44,6 +44,7 @@
 //!
 //! See ADR-031 in `.docs/adrs/phase-6.md` for the full specification.
 
+pub mod every_member;
 pub mod majority;
 pub mod mls_integration;
 pub mod multisig;
@@ -340,6 +341,41 @@ pub(super) fn proposer_vote_for(
     } else {
         Err(GovernanceError::ProposerVoteMismatch { expected_signed })
     }
+}
+
+/// Marks the `Pending` or `Approved` proposal `proposal_id` of `proposals`
+/// `Invalidated`, the one body of every engine's
+/// [`GovernanceEngine::invalidate_proposal`].
+///
+/// # Errors
+///
+/// `ProposalNotFound` when `proposals` lacks the id, `ProposalNotPending` when
+/// the proposal is neither `Pending` nor `Approved`.
+pub(super) fn invalidate_in(
+    proposals: &mut HashMap<ProposalId, GovernanceProposal>,
+    proposal_id: &ProposalId,
+    reason: String,
+) -> Result<Vec<GovernanceEvent>, GovernanceError> {
+    let proposal =
+        proposals
+            .get_mut(proposal_id)
+            .ok_or_else(|| GovernanceError::ProposalNotFound {
+                id: hex::encode(proposal_id),
+            })?;
+    if !matches!(
+        proposal.status,
+        ProposalStatus::Pending | ProposalStatus::Approved
+    ) {
+        return Err(GovernanceError::ProposalNotPending {
+            status: format!("{:?}", proposal.status),
+        });
+    }
+    let status = ProposalStatus::Invalidated { reason };
+    proposal.status = status.clone();
+    Ok(vec![GovernanceEvent::ProposalResolved {
+        proposal_id: *proposal_id,
+        status,
+    }])
 }
 
 /// The proposal id for `proposer`'s `action` at `context.now`.
@@ -939,7 +975,41 @@ pub enum GovernanceAction {
     },
 }
 
+/// Who may vote on a governance proposal, by its action
+/// ([`GovernanceAction::approval_eligibility`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalEligibility {
+    /// Any current member, whether or not it holds `GovernanceVote` and
+    /// whether or not that capability is suspended: `ExtendTtl` and
+    /// `PromoteContext`.
+    AnyMember,
+    /// A member the governance model counts, which holds `GovernanceVote`:
+    /// every other action.
+    HoldsGovernanceVote,
+}
+
 impl GovernanceAction {
+    /// Whether the action executes only with an approval from every current
+    /// member, in every governance model: `ExtendTtl` and `PromoteContext`
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1, the approvals
+    /// table; `05-contexts.md` §5.10.1 step 2). [`every_member`] decides
+    /// their proposals, and no model engine holds one.
+    #[must_use]
+    pub const fn requires_every_member(&self) -> bool {
+        matches!(self, Self::ExtendTtl { .. } | Self::PromoteContext)
+    }
+
+    /// Who may vote on a proposal of this action (`05-contexts.md` §5.9.1
+    /// check 4; `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.4).
+    #[must_use]
+    pub const fn approval_eligibility(&self) -> ApprovalEligibility {
+        if self.requires_every_member() {
+            ApprovalEligibility::AnyMember
+        } else {
+            ApprovalEligibility::HoldsGovernanceVote
+        }
+    }
+
     /// The model table (ADR-031 §6 amendment): refuses this action when the
     /// context's governance `model` is not one the action is valid under.
     /// `AddSigner`, `RemoveSigner`, `ModifyThreshold` and
@@ -2169,15 +2239,18 @@ pub trait GovernanceEngine: Send + Sync {
         Ok((None, Vec::new()))
     }
 
-    /// Invalidate a pending proposal.
+    /// Invalidate a pending or approved proposal.
     ///
-    /// Used for proposer departure and epoch reset scenarios (ADR-031 §5).
-    /// Transitions a `Pending` proposal to `Invalidated` with the given reason.
+    /// Used for proposer departure and epoch reset (ADR-031 §5), and for an
+    /// approved proposal that fails the running context's re-check before it
+    /// executes (ADR-031 §7). Transitions a `Pending` or `Approved` proposal to
+    /// `Invalidated` with the given reason.
     ///
     /// # Errors
     ///
-    /// Returns [`GovernanceError`] if the proposal cannot be found or is
-    /// not in `Pending` status.
+    /// [`GovernanceError::ProposalNotFound`] if the proposal cannot be found,
+    /// or [`GovernanceError::ProposalNotPending`] if it is neither `Pending`
+    /// nor `Approved`.
     fn invalidate_proposal(
         &mut self,
         proposal_id: &ProposalId,
@@ -2582,23 +2655,7 @@ impl GovernanceEngine for SingleAdminEngine {
         proposal_id: &ProposalId,
         reason: String,
     ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
-        let proposal = self.proposals.get_mut(proposal_id).ok_or_else(|| {
-            GovernanceError::ProposalNotFound {
-                id: hex::encode(proposal_id),
-            }
-        })?;
-        if !proposal.status.is_pending() {
-            return Err(GovernanceError::ProposalNotPending {
-                status: format!("{:?}", proposal.status),
-            });
-        }
-        proposal.status = ProposalStatus::Invalidated {
-            reason: reason.clone(),
-        };
-        Ok(vec![GovernanceEvent::ProposalResolved {
-            proposal_id: *proposal_id,
-            status: ProposalStatus::Invalidated { reason },
-        }])
+        invalidate_in(&mut self.proposals, proposal_id, reason)
     }
 
     fn checkpoint_cosignature_requirements(&self, _quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
