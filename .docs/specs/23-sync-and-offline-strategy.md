@@ -320,7 +320,7 @@ Every sync protocol message serializes as MessagePack with named fields (`rmp-se
 
 ### 23.16.1 ConsistencyCheckpoint — deleted 2026-12-19
 
-**This type is gone and this heading records why.** Members exchange no consistency checkpoint (section 23.12). `09-security-model.md` §9.5.2 retires `InnerEnvelope` message type 0x04, and `25-test-vectors.md` §25.8 retires `EventType` tag 15.
+**This type is gone and this heading records why.** Members exchange no consistency checkpoint (section 23.12). `09-security-model.md` §9.5.2 retires `InnerEnvelope` message type 0x04, and `EventType` tag 15 is never reassigned (`25-test-vectors.md` Vector 32).
 
 ### 23.16.2 CommitRangeRequest — deleted 2026-12-19
 
