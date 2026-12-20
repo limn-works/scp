@@ -2300,14 +2300,16 @@
       "status": "pending",
       "files": [
         "crates/scp-client/src/member.rs",
-        "crates/scp-runtime-types/src/sync/weeks_offline.rs"
+        "crates/scp-runtime-types/src/sync/weeks_offline.rs",
+        "crates/scp-protocol/src/context/governance/wire.rs"
       ],
       "description": "`23-sync-and-offline-strategy.md` §23.5.2 step 1 and §23.16.7: a device keeps the SHA-256 of its leaf's `signature_key` for each context in the key store that holds its `#active` key, chooses `reset_counter` as the greater of its clock in milliseconds and one more than the last counter it kept in durable state, and signs a `ResetRequest` whose `key_package_hash` names the KeyPackage it publishes and whose `replaced_leaf_key_hash` names its kept leaf hash or carries the absent sentinel. How a request reaches the member that builds a reset Commit, how a member that lost its state obtains `member_since`, and trigger 4 wait on `00-open-questions.md` \"ResetRequest delivery\", so no criterion here delivers a request or runs trigger 4. The record codec is SCP-331's. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "The device writes SHA-256 of its leaf's `signature_key` for a context into the key store that holds its `#active` key whenever a Welcome, a reset re-add of its own request, a re-seat or an own-device Add seats its leaf, and whenever it replaces its leaf; the hash survives deletion of the member client's stored state (`leaf_key_hash_survives_lost_state`).",
         "The device signs `reset_counter` = max(clock in milliseconds, last kept counter + 1) and keeps that counter in durable state before it publishes the request; one test each with the clock ahead of and behind the kept counter, and one after deletion of the member client's stored state (`reset_counter_rule`).",
         "A signed request carries as `key_package_hash` the SHA-256 of the TLS-serialized `KeyPackage` it publishes for its re-added leaf, and as `replaced_leaf_key_hash` the kept hash, or `SHA-256(0x00)` when the key store holds none for the context, signed under `#active` with `\"SCP-RESET-REQUEST-V2:\"`; the request's reason is one of the `09-security-model.md` §9.5.2 text forms, and no other text can be signed (`reset_request_names_kept_leaf`, `reset_request_absent_sentinel_without_hash`).",
-        "When catch-up reaches a reset Commit that removed the hashed leaf, the device replaces the kept hash with the hash of the seated leaf's `signature_key` when its own request seated that leaf, and otherwise deletes the kept hash and raises the RCTX-053 report (`reset_seating_own_leaf_updates_hash`, `unrequested_reset_deletes_hash`)."
+        "When catch-up reaches a reset Commit that removed the hashed leaf, the device replaces the kept hash with the hash of the seated leaf's `signature_key` when its own request seated that leaf, and otherwise deletes the kept hash and raises the RCTX-053 report (`reset_seating_own_leaf_updates_hash`, `unrequested_reset_deletes_hash`).",
+        "The signer builds every reset request through `UnsignedResetRequest::create` (`crates/scp-protocol/src/context/governance/wire.rs`), which takes the chosen fields as one `ResetRequestConfig`, draws the 16-byte `nonce` from the operating system's CSPRNG (`09-security-model.md` §9.5.2 `ResetRequest`), yields the `\"SCP-RESET-REQUEST-V2:\"` digest, and returns the `ResetRequestRecord` once given the signature; no signer code writes a nonce, and two requests created from identical fields carry different nonces (`unsigned_reset_requests_from_identical_fields_carry_different_nonces`)"
       ],
       "actionItems": [
         "Add the per-context leaf-key hash to the key store and write it at every seating path.",
