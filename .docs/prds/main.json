@@ -12851,9 +12851,7 @@
       ],
       "description": "`07-trust-validation-and-capabilities.md` §7.3.1 and §7.3.1.1 \"Author fields of a context leaf's leaves\", and `05-contexts.md` §5.16.6 \"Founding region\": `Event` gains `signing_key_id` and `key_state_head`, and its signature covers every field but itself under `\"SCP-EVENT-V2:\"`. A member-authored leaf carries a 64-byte signature that the member client's `MemberSigner` makes. A leaf that a context leaf authors carries `\"#ctx\"`, 32 zero bytes and 64 zero bytes, and verifies by derivation, not by signature. No production path appends an unsigned leaf. `GovernanceActionExecutedPayload` is the four-item array. RCTX-030 builds `MemberSigner`. No new operation is added. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "`Event` gains `signing_key_id` and `key_state_head`, and the signature covers every field but itself (`\"SCP-EVENT-V2:\"`).",
-        "A member-authored leaf carries a 64-byte signature from `MemberSigner`.",
-        "A context-leaf leaf carries `\"#ctx\"`, 32 zero bytes and 64 zero bytes, and verifies by derivation, not signature.",
+        "A member-authored leaf is a `leaf::Event` built by `leaf::Event::member`, carrying `#active`, the member's adopted key-state head from `KeyStateSource`, and a 64-byte signature from `MemberSigner`, and every `scp_event_log::Event` construction moves to `scp_event_log::leaf::Event`, which deletes the crate-root `scp_event_log::Event`.",
         "`append_unsigned_event` and `signature: Vec::new()` have zero production occurrences.",
         "`GovernanceActionExecutedPayload` is the four-item array."
       ],

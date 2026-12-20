@@ -766,7 +766,17 @@
         "crates/scp-runtime-lifecycle/src/handler.rs",
         "crates/scp-runtime-lifecycle/src/helpers.rs",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs",
-        "crates/scp-runtime/tests/test_vectors.rs"
+        "crates/scp-runtime/tests/test_vectors.rs",
+        "crates/scp-event-log/src/leaf.rs",
+        "crates/scp-event-log/src/lib.rs",
+        "crates/scp-event-log/src/test_helpers.rs",
+        "crates/scp-event-log/tests/test_vectors.rs",
+        "crates/scp-mls/src/group.rs",
+        "crates/scp-mls/src/keypackage_attestation.rs",
+        "crates/scp-runtime-core/src/context/host/",
+        "crates/scp-runtime-lifecycle/src/running/",
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py"
       ],
       "description": "`05-contexts.md` §5.16.3 and §5.16.6 \"Founding region\": a `Found` start creates the MLS group under the derived group ID with the context leaf at index 0, attested under `\"#host\"`, and appends genesis, start record and founding Commit at positions 0, 1 and 2. The founding Commit Adds one leaf per genesis operator in ascending order and carries `MemberJoined` with the genesis roles; leaves 0 to F−1 carry `\"#ctx\"` author fields. The epoch-1 `0xFF02` extension takes the §5.16.6 value, and the join-time key is drawn and its hash committed. `09-security-model.md` §9.7.1 states the context-leaf attestation and spec 25 §25.37 the founding vectors, which this story generates from Rust. The founding step is internal to `context_start`, so no FFI, SDK or matrix item applies. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
@@ -775,7 +785,9 @@
         "The founding Commit Adds one leaf per genesis operator in ascending order and carries `MemberJoined` with the genesis roles.",
         "The epoch-1 extension equals the §5.16.6 value, and the join-time key is drawn and its hash committed.",
         "Rust generates the MLS messages, Welcome and GroupInfo for spec 25 Vectors 111 and 112, the founding item at position 2 replaces Vector 103's fixture, and a TTL-close notice vector comes from a real context-leaf Commit.",
-        "`pipeline_wiring.rs` asserts that the lifecycle domain's `found` step runs on a `Found` start."
+        "`pipeline_wiring.rs` asserts that the lifecycle domain's `found` step runs on a `Found` start.",
+        "A running context's event-log leaf is an `scp_event_log::leaf::Event` whose preimage is the `\"SCP-EVENT-V2:\"` preimage of `09-security-model.md` §9.5.2, ending with `signing_key_id` and `key_state_head`, and the signature covers every field but itself (`event_v2_signature_covers_every_field`).",
+        "A context-leaf leaf carries `\"#ctx\"`, 32 zero bytes and 64 zero bytes, and verifies by derivation, not signature (`context_leaf_leaf_verifies_by_derivation`)."
       ],
       "actionItems": [
         "Add the lifecycle domain's `found` step: group creation, context leaf, founding region and founding Commit.",
@@ -783,9 +795,15 @@
         "Add the `pipeline_wiring.rs` assertion and the tests the criteria name."
       ],
       "blockedBy": [
+        "RCTX-004",
+        "RCTX-006",
+        "RCTX-010",
         "RCTX-012",
         "RCTX-014",
-        "RCTX-015"
+        "RCTX-016",
+        "SCP-335",
+        "SCP-338",
+        "SCP-382"
       ],
       "sources": [
         {
