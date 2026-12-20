@@ -585,25 +585,33 @@ $cert = Import-PfxCertificate -FilePath $certPath `
 New-Item -ItemType Directory -Force napi-out | Out-Null
 EOF
 
-# Every line of a SHIPPING_FILES file that names an SCP package after `-p` while
-# compiling no shipped artifact, normalized the same way, and joined the same
+# Every line of a SHIPPING_FILES file that compiles no shipped artifact and
+# either names an SCP package after `-p` or is a cargo line the closed grammar
+# above cargo_line_verdict rejects, normalized the same way, and joined the same
 # way when the file splits the command with a trailing backslash.
 #
 # assert_shipping_invocations_are_gated drops these lines before it reads
-# package names, and FAILS when a declared line no longer appears in any
-# shipping file. The line below runs the conformance suite as a release
-# precondition: `cargo nextest run` compiles a test binary,
+# package names and before it holds cargo lines to the grammar, and FAILS when a
+# declared line no longer appears in any shipping file
+# (declared_lines_no_shipping_line_holds). The first line below runs the
+# conformance suite as a release precondition: `cargo nextest run` compiles a
+# test binary,
 # `.github/workflows/release.yml` publishes no `scp-testing` crate and uploads
 # no artifact built from that command, so the package it names needs no
 # ARTIFACTS entry. `scp-testing` is the test-harness crate itself — root
 # `Cargo.toml` omits it from `default-members` precisely so its nullifier
 # features never unify into a shipped build — so gating it as a shipped artifact
-# would assert the opposite of what this gate exists to prove. A `-p` line this
-# list does not carry fails the gate until whoever wrote it either adds the
-# configuration it builds to ARTIFACTS or declares here why that line ships
-# nothing.
+# would assert the opposite of what this gate exists to prove. The second line
+# is the "Build all crates" step of `.github/workflows/build-matrix.yml`, which
+# compiles every `default-members` package for one target as compile coverage;
+# it is the last step of its job, after the job's only upload, so nothing it
+# writes is uploaded, and the grammar rejects it because it names no package. A
+# `-p` line this list does not carry fails the gate until whoever wrote it
+# either adds the configuration it builds to ARTIFACTS or declares here why that
+# line ships nothing, and so does a compiling line that names no package.
 DECLARED_NON_SHIPPING_PACKAGE_LINES="$(cat <<'EOF'
 cargo nextest run --no-tests=fail --release -p scp-testing -E 'test(conformance)'
+run: cargo build --release --target ${{ matrix.target }}
 EOF
 )"
 
@@ -1961,11 +1969,12 @@ packages_built_by_shipping_lines() {
 #   PATH, NAME  ^[A-Za-z0-9_][A-Za-z0-9_./-]*$, unquoted
 #   ARG       ^[A-Za-z0-9_./=:-]+$, or `"$<lower-case name>"`
 #
-# and the line meets each count rule: `run` and `publish` name exactly one
-# package; `build` and `chef cook` name at most one; a `build` line naming no
-# package selects no feature, so it builds the default-members set run_gate
-# resolves; a `chef cook` line naming no package carries `--no-build`, so it
-# compiles nothing. A line that selects a feature (`--features`, `-F`,
+# and the line meets each count rule: every subcommand that compiles code
+# which can ship names exactly one package, so that one invocation never
+# unifies two packages' features and never builds the whole default-members
+# set (`build`, `run` and `publish`, and `chef cook` unless it carries
+# `--no-build`); a `chef cook` line carrying `--no-build` compiles nothing and
+# names at most one package. A line that selects a feature (`--features`, `-F`,
 # `--no-default-features`, `--all-features`) passes only when
 # cargo_line_artifact_entry's string for it is an exact ARTIFACTS entry, so
 # run_gate resolves the one configuration that line builds.
@@ -2095,16 +2104,15 @@ cargo_line_verdict() {
   esac
   (( npkg <= 1 )) || { echo "reject packages"; return 1; }
   case "$sub" in
-    run)         [[ "$npkg" -eq 1 && "$bin" -eq 1 ]] || { echo "reject packages"; return 1; } ;;
-    publish)     [[ "$npkg" -eq 1 ]] || { echo "reject packages"; return 1; } ;;
-    "chef cook") [[ "$npkg" -eq 1 || "$nobuild" -eq 1 ]] || { echo "reject packages"; return 1; } ;;
+    run)           [[ "$npkg" -eq 1 && "$bin" -eq 1 ]] || { echo "reject packages"; return 1; } ;;
+    build|publish) [[ "$npkg" -eq 1 ]] || { echo "reject packages"; return 1; } ;;
+    "chef cook")   [[ "$npkg" -eq 1 || "$nobuild" -eq 1 ]] || { echo "reject packages"; return 1; } ;;
   esac
   local args=""
   (( ndf )) && args="--no-default-features"
   (( naf )) && args="${args:+$args }--all-features"
   feats="$(printf '%s' "$feats" | tr ',' '\n' | sed -E '/^$/d' | sort -u | paste -sd, -)"
   [[ -n "$feats" ]] && args="${args:+$args }--features $feats"
-  if [[ "$npkg" -eq 0 && -n "$args" ]]; then echo "reject packages"; return 1; fi
   printf 'accept %s|%s\n' "$(printf '%s' "$pkgs" | sed -E '/^$/d')" "$args"
 }
 
@@ -2214,6 +2222,15 @@ shipping_build_entries() {
   done <<<"$(normalize_shipping_lines "$(printf '%s\n' "$1" | grep -i cargo || true)" \
       | comm -23 - <(normalize_shipping_lines "$2") \
       | comm -23 - <(normalize_shipping_lines "$3"))" | sort -u
+}
+
+# declared_lines_no_shipping_line_holds <shipping-lines> <declared-lines>
+#   Pure. Emit, sorted unique, each line of <declared-lines> that no line of
+#   <shipping-lines> equals once both pass through normalize_shipping_lines: a
+#   declaration that describes no build and would suppress the next edit to the
+#   line it once described.
+declared_lines_no_shipping_line_holds() {
+  comm -13 <(normalize_shipping_lines "$1") <(normalize_shipping_lines "$2")
 }
 
 # ---------------------------------------------------------------------------
@@ -2578,8 +2595,7 @@ $(printf '%s\n' "$dm_tree" | sed -E -n 's/^(scp-[a-z0-9-]+) v[0-9].*/\1/p')"
     fixture_failures=$((fixture_failures + 1))
     return
   fi
-  stale_pkg_lines="$(comm -13 <(normalize_shipping_lines "$shipping_lines") \
-                              <(normalize_shipping_lines "$DECLARED_NON_SHIPPING_PACKAGE_LINES"))"
+  stale_pkg_lines="$(declared_lines_no_shipping_line_holds "$shipping_lines" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
   if [[ -n "$stale_pkg_lines" ]]; then
     echo "   FAIL — DECLARED_NON_SHIPPING_PACKAGE_LINES declares line(s) no shipping file carries:"
     printf '%s\n' "$stale_pkg_lines" | sed 's/^/       x /'
@@ -2604,6 +2620,8 @@ $(printf '%s\n' "$dm_tree" | sed -E -n 's/^(scp-[a-z0-9-]+) v[0-9].*/\1/p')"
     echo "          builds no shipped artifact (a test run, or a non-cargo command whose"
     echo "          single-dash parameter spells cargo's -F) belongs in"
     echo "          DECLARED_SHIPPING_FEATURE_FLAG_LINES with the reason it selects no feature."
+    echo "          A compiling line that names no package and builds no shipped artifact"
+    echo "          belongs in DECLARED_NON_SHIPPING_PACKAGE_LINES with the reason it ships nothing."
     fixture_failures=$((fixture_failures + 1))
     return
   fi
@@ -3181,6 +3199,8 @@ an extra feature	run: cargo build --release -p scp-ffi-uniffi --features vendore
 a selection that is a substring of an entry (-x, F9)	run: cargo build --release -p scp-ffi --features extension-module
 two packages whose entries both exist (F3)	run: cargo build --release -p scp-ffi-uniffi -p scp-ffi-napi --features vendored-openssl
 a feature selection naming no package	run: cargo build --release --features scp-ffi-uniffi/vendored-openssl
+a default-members build	run: cargo build --release --target ${{ matrix.target }}
+a Dockerfile build naming no package	RUN cargo build --release --offline
 a package outside the package form	run: cargo build --release -p "$pkg" --features vendored-openssl
 a featureless line whose package is a variable	run: cargo build --release -p $PKG
 a quoted package	run: cargo build --release -p "scp-ffi-uniffi" --features vendored-openssl
@@ -3235,7 +3255,6 @@ a --target from the matrix	run: cargo build -p scp-ffi-napi --release --target $
 a --target from a quoted loop variable	cargo build --release --target "$target" -p scp-ffi-uniffi --features vendored-openssl
 the wheel entry with its features in another order	run: cargo build --release -p scp-ffi --features vendored-openssl,extension-module
 a server entry	run: cargo build --release -p scp-ffi --no-default-features --features server
-a default-members build	run: cargo build --release --target ${{ matrix.target }}
 a featureless one-package build	RUN cargo build --release --offline -p scp-node
 uniffi-bindgen through cargo run	cargo run --release --target aarch64-apple-darwin -p scp-ffi-uniffi --features vendored-openssl --bin uniffi-bindgen -- generate --library target/aarch64-apple-darwin/release/libscp_ffi_uniffi.dylib --language swift --out-dir "$out"
 a publish	run: cargo publish -p scp-alloc --allow-dirty
@@ -3278,6 +3297,20 @@ ROWS
   g_out="$(shipping_lines_outside_grammar "$g_row" "$g_specs" "" "$g_row")"
   same_string "$g_out" "$g_row"; rc=$?
   expect "(shipping-drift, grammar) REJECT a feature-selection line that only the package declaration names" "PASS" "$rc"
+
+  # A compiling line that names no package passes only by its declaration in
+  # DECLARED_NON_SHIPPING_PACKAGE_LINES, and that declaration fails once no
+  # shipping file holds the line it names.
+  g_row='run: cargo build --release --target ${{ matrix.target }}'
+  g_out="$(shipping_lines_outside_grammar "$g_row" "$g_specs" "$g_declared_flag" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
+  same_string "$g_out" ""; rc=$?
+  expect "(shipping-drift, grammar) ACCEPT the build-matrix compile-coverage line DECLARED_NON_SHIPPING_PACKAGE_LINES declares" "PASS" "$rc"
+  g_out="$(declared_lines_no_shipping_line_holds "$(printf '%s\n' "$g_good" "$g_declared_pkg")" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
+  same_string "$g_out" "$g_row"; rc=$?
+  expect "(shipping-drift, stale declaration) REJECT the declared build-matrix line once no shipping line holds it" "PASS" "$rc"
+  g_out="$(declared_lines_no_shipping_line_holds "$(printf '%s\n' "  $g_row" "$g_declared_pkg")" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
+  same_string "$g_out" ""; rc=$?
+  expect "(shipping-drift, stale declaration) ACCEPT both declarations while an indented shipping line holds each" "PASS" "$rc"
 
   # Two spellings of one selection derive one string.
   local g_a g_b
