@@ -543,6 +543,14 @@ impl ConnectionFence {
     /// Each fence keeps one exit-handler entry until the process ends; an
     /// owner that constructs instances in a loop passes them one fence.
     ///
+    /// An executable does not call this constructor: its `main` returns
+    /// [`run_executable`], which constructs the fence, passes it to the body,
+    /// and fences it after the runtime shut down. On Windows a fence registers
+    /// no exit handler, so the fence `run_executable` built is the only one
+    /// that fences there, and a store opened under a fence from this
+    /// constructor runs `SQLCipher`'s exit teardown unfenced. A library that
+    /// a host process loads, such as an SDK bridge, constructs its fence here.
+    ///
     /// # Errors
     ///
     /// [`PoolsError::CryptoInit`] on a target other than Apple; every error
