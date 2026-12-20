@@ -8,13 +8,16 @@
 //! decides voidness from a partial reading of the rule.
 //!
 //! The gate parses every `.rs` file under `crates/` with `syn` and records
-//! each method call, path and macro token that names either reader. It fails
-//! on any record outside `void_cause`'s body in
+//! each method call, path and macro token that names either reader, with
+//! the inline module path and the enclosing item it sits in; an `impl` or
+//! trait method is its own item. It fails on any record outside the body of
+//! the free function `void_cause` at the root module of
 //! `crates/scp-protocol/src/context/host_assignment.rs`, outside a scp-kel
-//! module compiled only under exactly `#[cfg(test)]` (inline, or a file such a
-//! declaration loads), and outside `crates/scp-kel/tests/`. The two readers'
-//! own definitions are declarations, not callers. The gate first runs on a
-//! seeded source with a second caller, which must fail.
+//! module compiled only under exactly `#[cfg(test)]` (inline, or a file such
+//! a declaration loads), and outside `crates/scp-kel/tests/`. The two
+//! readers' own definitions name them only in their signatures, which the
+//! scan does not record. The gate first runs on seeded sources with second
+//! callers, which must fail.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -59,11 +62,14 @@ fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
 /// An out-of-line module declaration: its name and its `#[path]`.
 type ModDecl = (String, Option<String>);
 
-/// One reader mention: file, enclosing top-level function, and whether it
+/// One reader mention: file, inline module path within the file (`::`
+/// joined, empty at the file's root), enclosing item (a free function's
+/// name, or `<impl>::name` for an `impl` or trait method), and whether it
 /// sits in a `#[cfg(test)]` module of its file.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Mention {
     file: String,
+    module: String,
     function: Option<String>,
     in_test_module: bool,
     name: String,
@@ -71,6 +77,7 @@ struct Mention {
 
 struct Scan<'a> {
     file: &'a str,
+    module: Vec<String>,
     function: Option<String>,
     test_depth: usize,
     mentions: Vec<Mention>,
@@ -84,6 +91,7 @@ impl Scan<'_> {
         if READERS.contains(&name) {
             self.mentions.push(Mention {
                 file: self.file.to_owned(),
+                module: self.module.join("::"),
                 function: self.function.clone(),
                 in_test_module: self.test_depth > 0,
                 name: name.to_owned(),
@@ -112,6 +120,18 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         self.function = outer;
     }
 
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        let outer = self.function.replace(format!("<impl>::{}", item.sig.ident));
+        syn::visit::visit_impl_item_fn(self, item);
+        self.function = outer;
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+        let outer = self.function.replace(format!("<impl>::{}", item.sig.ident));
+        syn::visit::visit_trait_item_fn(self, item);
+        self.function = outer;
+    }
+
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         let test = item.attrs.iter().any(is_cfg_test);
         if item.content.is_none() && (test || self.test_depth > 0) {
@@ -121,7 +141,9 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         if test {
             self.test_depth += 1;
         }
+        self.module.push(item.ident.to_string());
         syn::visit::visit_item_mod(self, item);
+        self.module.pop();
         if test {
             self.test_depth -= 1;
         }
@@ -170,6 +192,7 @@ fn scan(file: &str, source: &str) -> (Vec<Mention>, Vec<ModDecl>) {
     let file_test_only = parsed.attrs.iter().any(is_cfg_test);
     let mut scan = Scan {
         file,
+        module: Vec::new(),
         function: None,
         test_depth: usize::from(file_test_only),
         mentions: Vec::new(),
@@ -257,12 +280,12 @@ fn violations(mentions: &[Mention]) -> Vec<&Mention> {
     mentions
         .iter()
         .filter(|m| {
-            let owner = m.file == OWNER_FILE && m.function.as_deref() == Some(OWNER_FN);
+            let owner = m.file == OWNER_FILE
+                && m.module.is_empty()
+                && m.function.as_deref() == Some(OWNER_FN);
             let kel_test = m.file.starts_with("crates/scp-kel/")
                 && (m.in_test_module || m.file.starts_with("crates/scp-kel/tests/"));
-            let definition = m.file == "crates/scp-kel/src/verdict.rs"
-                && m.function.as_deref() == Some(m.name.as_str());
-            !(owner || kel_test || definition)
+            !(owner || kel_test)
         })
         .collect()
 }
@@ -285,6 +308,51 @@ fn seeded_second_caller_fails() {
     );
     let (elsewhere, _) = scan("crates/scp-protocol/src/other.rs", source);
     assert_eq!(violations(&elsewhere).len(), 3);
+}
+
+/// A reader's name or `void_cause`'s name does not admit a caller: a free
+/// wrapper named after a reader in scp-kel's `verdict.rs`, a `void_cause`
+/// in an inline module of the owner's file, and a `void_cause` method there
+/// are each refused.
+///
+/// Mutant (run, then restored): a clause admitting a mention in
+/// `verdict.rs` inside a function named after the reader it names.
+#[test]
+fn seeded_namesake_callers_fail() {
+    let wrapper = r"
+        pub fn latest_root_recovery(state: &ResolvedState) -> Option<u64> {
+            state.latest_root_recovery()
+        }
+    ";
+    let (found, _) = scan("crates/scp-kel/src/verdict.rs", wrapper);
+    let refused: Vec<_> = violations(&found)
+        .into_iter()
+        .map(|m| (m.module.clone(), m.function.clone()))
+        .collect();
+    assert_eq!(
+        refused,
+        vec![(String::new(), Some("latest_root_recovery".to_owned()))]
+    );
+    let nested = r"
+        mod shortcut {
+            pub fn void_cause(state: &S) -> Option<u64> { state.latest_root_recovery() }
+        }
+        impl S {
+            fn void_cause(&self) -> Option<u64> { self.latest_root_recovery() }
+        }
+    ";
+    let (found, _) = scan(OWNER_FILE, nested);
+    let refused: Vec<_> = violations(&found)
+        .into_iter()
+        .map(|m| (m.module.clone(), m.function.clone()))
+        .collect();
+    assert_eq!(
+        refused,
+        vec![
+            ("shortcut".to_owned(), Some("void_cause".to_owned())),
+            (String::new(), Some("<impl>::void_cause".to_owned())),
+        ]
+    );
 }
 
 #[test]
