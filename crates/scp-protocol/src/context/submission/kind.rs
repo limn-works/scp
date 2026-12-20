@@ -220,6 +220,10 @@ impl TryFrom<u8> for ItemKind {
 pub struct AdKind(SubmissionKind);
 
 impl AdKind {
+    /// Kind 0x02, an application message, which carries an `ad`: the one
+    /// kind a subscriber submits.
+    pub(crate) const APPLICATION_MESSAGE: Self = Self(SubmissionKind::ApplicationMessage);
+
     /// The submission kind.
     #[must_use]
     pub const fn kind(self) -> SubmissionKind {
