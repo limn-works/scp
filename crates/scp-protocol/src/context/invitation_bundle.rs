@@ -202,7 +202,7 @@ impl fmt::Debug for InvitationKeyMaterial {
 /// `Debug` is derived: `key_material` self-redacts, `welcome_message` /
 /// `signature` are transport ciphertext / a public signature, so no raw secret
 /// is printed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvitationBundle {
     /// The context being invited to.
     pub context_id: String,
@@ -343,8 +343,8 @@ impl InvitationBundle {
     /// the joined MLS group (§5.13.3) is a separate, runtime-layer step.
     ///
     /// Note: fields that exist only in `context_params` and have no
-    /// `structural` counterpart — notably `consequence_rules` /
-    /// `consequence_config`, `economic_policy` detail, `outlets` — cannot diverge
+    /// `structural` counterpart — notably `consequence_rules`,
+    /// `allow_automatic_access_revocation`, `economic_policy` detail, `outlets` — cannot diverge
     /// in this VIEW and are therefore not checked here; they are authenticated
     /// solely by the bundle signature over `genesis_params_hash`.
     ///
@@ -754,9 +754,14 @@ mod tests {
         // Regenerated again when `ContextParams` gained `pseudonym_rotation`
         // (spec 09 §9.10.4.1): the absent policy serializes as `null` under
         // its JCS key and is folded into the genesis params hash.
+        // Regenerated again when `ContextParams` lost `discoverable`,
+        // `incomplete_verification_policy`, `migration_source`,
+        // `consequence_config` and `sybil_policy` and carried
+        // `allow_automatic_access_revocation` as its own member (spec 05
+        // §5.12.3.5).
         assert_eq!(
             hex::encode(hash),
-            "e5c15039ac377c209fd280754987efd5d1370a1c0f8fdc4ec223ce208f6a3f52",
+            "841d747519116289b05518381efaa96c43d0007ad468e85e7e5ca41847b1b7a1",
             "invitation bundle signing-hash KAT"
         );
     }

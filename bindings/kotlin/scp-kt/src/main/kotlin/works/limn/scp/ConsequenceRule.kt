@@ -1,9 +1,9 @@
 // ConsequenceRule.kt — Typed Kotlin SDK shapes for ADR-017 consequence rules.
 //
 // Mirrors `scp_protocol::trust::consequence::{ConsequenceRule, ConsequenceTrigger,
-// ConsequenceAction, EnforcementSeverity}` and `scp_protocol::context::params::
-// ConsequenceConfig`. The SDK exposes typed sealed hierarchies (no stringly-typed
-// JSON) and serializes to the Rust serde wire format at the bridge boundary.
+// ConsequenceAction, EnforcementSeverity}`. The SDK exposes typed sealed
+// hierarchies (no stringly-typed JSON) and serializes to the Rust serde wire
+// format at the bridge boundary.
 //
 // Provenance: ADR-017 (Trust Engine), §9.3 (Consequence Rules), #1531
 
@@ -149,8 +149,8 @@ sealed class ConsequenceCapability {
  * 1. [SuspendCapability] — application-level block on a specific capability set.
  * 2. [SuspendAccess] — application-level block on the member's full capability set.
  * 3. [RevokeAccess] — cryptographic revocation (forward-only). Only allowed in
- *    consequence rules when [ConsequenceConfig.allowAutomaticAccessRevocation]
- *    is `true`.
+ *    consequence rules when the context's `allowAutomaticAccessRevocation`
+ *    parameter is `true`.
  * 4. [RemoveMember] — MLS group ejection. Never allowed in consequence rules
  *    (governance-only).
  *
@@ -175,8 +175,8 @@ sealed class EnforcementSeverity {
     /**
      * Cryptographic revocation — destroy the subject's access keys.
      *
-     * Only allowed in a consequence rule when the parent [ConsequenceConfig]
-     * sets [ConsequenceConfig.allowAutomaticAccessRevocation] to `true`.
+     * Only allowed in a consequence rule when the context's
+     * `allowAutomaticAccessRevocation` parameter is `true`.
      */
     data class RevokeAccess(val did: String, val access: AccessScope) : EnforcementSeverity() {
         init {
@@ -275,28 +275,6 @@ data class ConsequenceRule(
 }
 
 // ---------------------------------------------------------------------------
-// ConsequenceConfig
-// ---------------------------------------------------------------------------
-
-/**
- * Per-context configuration governing which enforcement severities
- * consequence rules may reference (ADR-017, #1531).
- *
- * Mirrors `scp_protocol::context::params::ConsequenceConfig`. Defaults to
- * `allowAutomaticAccessRevocation = false`: contexts must explicitly opt in
- * to permit [EnforcementSeverity.RevokeAccess] in consequence rules.
- * [EnforcementSeverity.RemoveMember] is **never** allowed in consequence rules
- * regardless of this flag.
- *
- * @property allowAutomaticAccessRevocation If `true`, consequence rules may
- *   reference [EnforcementSeverity.RevokeAccess] — automatic cryptographic
- *   revocation of a member's access keys.
- */
-data class ConsequenceConfig(
-    val allowAutomaticAccessRevocation: Boolean = false,
-)
-
-// ---------------------------------------------------------------------------
 // JSON encoding — typed shapes -> Rust serde wire format
 // ---------------------------------------------------------------------------
 
@@ -312,19 +290,6 @@ fun encodeConsequenceRulesJson(rules: List<ConsequenceRule>): String =
     Json.encodeToString(
         JsonArray.serializer(),
         buildJsonArray { rules.forEach { add(encodeConsequenceRuleElement(it)) } },
-    )
-
-/**
- * Encodes a typed [ConsequenceConfig] to the JSON wire shape expected by the
- * Rust bridge. Field names are snake_cased to match
- * `serde_json::to_string(&ConsequenceConfig)`.
- */
-fun encodeConsequenceConfigJson(config: ConsequenceConfig): String =
-    Json.encodeToString(
-        JsonObject.serializer(),
-        buildJsonObject {
-            put("allow_automatic_access_revocation", config.allowAutomaticAccessRevocation)
-        },
     )
 
 private fun encodeConsequenceRuleElement(rule: ConsequenceRule): JsonObject =

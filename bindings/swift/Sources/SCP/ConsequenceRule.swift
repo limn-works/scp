@@ -3,8 +3,7 @@ import Foundation
 // ConsequenceRule.swift — Typed Swift SDK shapes for ADR-017 consequence rules.
 //
 // Mirrors `scp_protocol::trust::consequence::{ConsequenceRule, ConsequenceTrigger,
-// ConsequenceAction, EnforcementSeverity}` and `scp_protocol::context::params::
-// ConsequenceConfig`. Provides Codable conformance so SDK call sites can pass
+// ConsequenceAction, EnforcementSeverity}`. Provides Codable conformance so SDK call sites can pass
 // `[ConsequenceRule]` and the SDK serializes to the Rust serde wire format
 // before passing the JSON string into `UniFFIContextParams.consequenceRulesJson`.
 //
@@ -93,8 +92,8 @@ public nonisolated enum ConsequenceCapability: Sendable, Codable, Equatable {
 /// 2. ``suspendAccess`` — application-level block on the member's full
 ///    capability set.
 /// 3. ``revokeAccess(did:access:)`` — cryptographic revocation. Only allowed
-///    in consequence rules when ``ConsequenceConfig/allowAutomaticAccessRevocation``
-///    is `true`.
+///    in consequence rules when the context's `allowAutomaticAccessRevocation`
+///    parameter is `true`.
 /// 4. ``removeMember(did:reason:)`` — MLS group ejection. Never allowed in
 ///    consequence rules (governance-only).
 ///
@@ -367,28 +366,6 @@ private struct WindowDuration: Codable, Equatable {
     let nanos: UInt32
 }
 
-// MARK: - ConsequenceConfig
-
-/// Per-context configuration governing which enforcement severities
-/// consequence rules may reference (ADR-017, #1531).
-///
-/// Mirrors `scp_protocol::context::params::ConsequenceConfig`. Defaults to
-/// `allowAutomaticAccessRevocation = false`.
-public nonisolated struct ConsequenceConfig: Sendable, Codable, Equatable {
-    /// If `true`, consequence rules may reference
-    /// ``EnforcementSeverity/revokeAccess(did:access:)`` — automatic
-    /// cryptographic revocation of a member's access keys.
-    public let allowAutomaticAccessRevocation: Bool
-
-    public init(allowAutomaticAccessRevocation: Bool = false) {
-        self.allowAutomaticAccessRevocation = allowAutomaticAccessRevocation
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case allowAutomaticAccessRevocation = "allow_automatic_access_revocation"
-    }
-}
-
 // MARK: - JSON encoders
 
 /// Encodes a typed `[ConsequenceRule]` array to the JSON wire shape expected
@@ -412,30 +389,11 @@ public func encodeConsequenceRulesJson(_ rules: [ConsequenceRule]) throws -> Str
     return string
 }
 
-/// Encodes a typed ``ConsequenceConfig`` to the JSON wire shape expected by
-/// the Rust bridge. Field names are snake_cased to match
-/// `serde_json::to_string(&ConsequenceConfig)`.
-public func encodeConsequenceConfigJson(_ config: ConsequenceConfig) throws -> String {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys]
-    let data = try encoder.encode(config)
-    guard let string = String(data: data, encoding: .utf8) else {
-        throw EncodingError.invalidValue(
-            config,
-            EncodingError.Context(
-                codingPath: [],
-                debugDescription: "ConsequenceConfig JSON is not valid UTF-8"
-            )
-        )
-    }
-    return string
-}
-
 // MARK: - ContextParams typed convenience extension
 
 public extension ContextParams {
     /// Convenience initializer that accepts typed ``ConsequenceRule`` /
-    /// ``ConsequenceConfig`` / ``CapabilityRequirement`` values and serializes
+    /// ``CapabilityRequirement`` values and serializes
     /// them to the JSON wire shape
     /// that the underlying UniFFI ``ContextParams`` expects.
     ///
@@ -467,12 +425,11 @@ public extension ContextParams {
         sessionCap: UInt32? = nil,
         economicPolicy: String? = nil,
         consequenceRules: [ConsequenceRule]?,
-        consequenceConfig: ConsequenceConfig?,
+        allowAutomaticAccessRevocation: Bool,
         capabilityRequirements: [CapabilityRequirement]? = nil,
         pseudonymRotation: PseudonymRotationPolicy? = nil
     ) throws {
         let rulesJson = try consequenceRules.map { try encodeConsequenceRulesJson($0) }
-        let configJson = try consequenceConfig.map { try encodeConsequenceConfigJson($0) }
         let requirementsJson = try capabilityRequirements.map { try encodeCapabilityRequirementsJson($0) }
         self.init(
             mode: mode,
@@ -488,7 +445,7 @@ public extension ContextParams {
             sessionCap: sessionCap,
             economicPolicy: economicPolicy,
             consequenceRulesJson: rulesJson,
-            consequenceConfigJson: configJson,
+            allowAutomaticAccessRevocation: allowAutomaticAccessRevocation,
             capabilityRequirementsJson: requirementsJson,
             pseudonymRotation: pseudonymRotation
         )

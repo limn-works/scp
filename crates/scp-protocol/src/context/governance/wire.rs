@@ -762,8 +762,7 @@ fn canonical_action_bytes(action: &GovernanceAction) -> Result<Vec<u8>, Governan
 /// outlets, its economic policy and its consequence rules. Each struct the
 /// walk enters is destructured with every field named and no `..` rest, so a
 /// field added to one of them does not compile until it is given a row or a
-/// `_`. A sybil policy's `AcceptedAndroidPackage.verifier_identifier` is an
-/// `Identifier`, whose own parser refuses any other form.
+/// `_`.
 ///
 /// Not covered: the `trusted_verifiers` of a `CapabilityRequirement`, which
 /// `ModifyCapabilityRequirements` and a `ContextParams`'s
@@ -970,7 +969,6 @@ fn params_identifiers<'a>(params: &'a ContextParams, out: &mut Found<'a>) {
         economic_policy,
         metadata_visibility: _,
         projection_policy,
-        discoverable: _,
         max_chain_depth: _,
         max_nesting_depth: _,
         session_cap: _,
@@ -980,12 +978,9 @@ fn params_identifiers<'a>(params: &'a ContextParams, out: &mut Found<'a>) {
         // The walk does not read a requirement's `trusted_verifiers` until
         // `CanonicalIdentifier` takes the `03-identity.md` §3.1 form.
         capability_requirements: _,
-        incomplete_verification_policy: _,
         min_protocol_version: _,
-        migration_source: _,
         consequence_rules,
-        consequence_config: _,
-        sybil_policy: _,
+        allow_automatic_access_revocation: _,
         stream_window_default: _,
         stream_credit_stall_secs: _,
         stream_cancel_ack_secs: _,

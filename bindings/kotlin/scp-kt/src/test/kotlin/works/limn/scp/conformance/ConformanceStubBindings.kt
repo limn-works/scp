@@ -112,7 +112,7 @@ class ConformanceStubBindings : NativeBindings {
         identityHandle: Long,
         paramsJson: String,
         consequenceRulesJson: String?,
-        consequenceConfigJson: String?,
+        allowAutomaticAccessRevocation: Boolean,
     ): Long {
         contextCreateError?.let { throw it }
         return contextCreateResult

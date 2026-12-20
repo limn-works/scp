@@ -5834,57 +5834,6 @@ async fn import_accepts_a_registrable_outlet_registry() {
         .expect("an export carrying registrable outlets imports successfully");
 }
 
-/// An imported `sybil_policy` that breaks a §9.3.1 validity rule (here a
-/// device-attestation max age one second above the one-year maximum) is
-/// refused with `ImportRejected`, as a create with the same policy is.
-/// The reason names the sybil policy, so the refusal comes from this check
-/// and not from a later import step.
-#[tokio::test]
-async fn import_rejects_invalid_policy() {
-    let creator = "did:key:import-sybil-invalid-creator";
-    let context_id = "import-sybil-invalid-ctx";
-    let ctx_id_bytes = scp_runtime_core::context::state::context_id_to_bytes(context_id);
-    let mut snapshot = import_test_snapshot(context_id, creator);
-    snapshot.context_params.sybil_policy = Some(scp_protocol::trust::sybil::ContextSybilPolicy {
-        device_attestation_max_age_secs:
-            scp_protocol::trust::sybil::MAX_DEVICE_ATTESTATION_MAX_AGE_SECS + 1,
-        ..scp_protocol::trust::sybil::ContextSybilPolicy::casual()
-    });
-
-    let result = import_snapshot_signed_by_creator(snapshot, creator, &ctx_id_bytes).await;
-    assert!(
-        matches!(
-            result,
-            Err(ContextError::ImportRejected { ref reason }) if reason.contains("sybil_policy")
-        ),
-        "an invalid imported sybil policy must be refused with ImportRejected; got {:?}",
-        result.as_ref().map(|_| ())
-    );
-}
-
-/// The control for `import_rejects_invalid_policy`: the same import with a
-/// sybil policy at the one-year maximum succeeds, so the check refuses only
-/// an invalid policy.
-#[tokio::test]
-async fn import_accepts_valid_policy() {
-    let creator = "did:key:import-sybil-valid-creator";
-    let context_id = "import-sybil-valid-ctx";
-    let ctx_id_bytes = scp_runtime_core::context::state::context_id_to_bytes(context_id);
-    let mut snapshot = import_test_snapshot(context_id, creator);
-    snapshot.context_params.sybil_policy = Some(scp_protocol::trust::sybil::ContextSybilPolicy {
-        device_attestation_max_age_secs:
-            scp_protocol::trust::sybil::MAX_DEVICE_ATTESTATION_MAX_AGE_SECS,
-        ..scp_protocol::trust::sybil::ContextSybilPolicy::casual()
-    });
-
-    let result = import_snapshot_signed_by_creator(snapshot, creator, &ctx_id_bytes).await;
-    assert!(
-        result.is_ok(),
-        "an import carrying a valid sybil policy must succeed; got {:?}",
-        result.as_ref().map(|_| ())
-    );
-}
-
 /// An import that `import_accepts_a_registrable_outlet_registry` shows
 /// succeeding is refused with the typed `ContextError::SupervisorShutDown`
 /// (`SCP-CTX-2138`, ADR-049 Decision 16 item 2) once

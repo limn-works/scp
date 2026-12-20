@@ -71,7 +71,7 @@ pub enum ParamsRejection {
     #[error("governance invalid: a Threshold model needs governance:vote in the ceiling")]
     SignerCeiling,
     /// A `consequence_rules` entry fails its shape check or the
-    /// `consequence_config` eligibility gate.
+    /// `allow_automatic_access_revocation` eligibility gate.
     #[error("consequence_rules[{index}] invalid: {source}")]
     ConsequenceRule {
         /// Index of the refused rule in `consequence_rules`.
@@ -94,8 +94,7 @@ pub enum ParamsRejection {
     /// `memory_scope` is not `Full` on a Broadcast context (§5.11).
     #[error("memory_scope invalid: {0}")]
     MemoryScope(#[source] ContextError),
-    /// `projection_policy` or `sybil_policy` fails
-    /// [`validate_context_params`] (§18.11.2.1, §9.3.1).
+    /// `projection_policy` fails [`validate_context_params`] (§18.11.2.1).
     #[error(transparent)]
     Params(TemplateError),
     /// The params differ from the template `template_id` names.
@@ -132,7 +131,7 @@ pub fn validate_params(
     )
     .map_err(|_| ParamsRejection::SignerCeiling)?;
     for (index, rule) in params.consequence_rules.iter().enumerate() {
-        rule.validate_against_config(&params.consequence_config)
+        rule.validate_against_params(params)
             .map_err(|source| ParamsRejection::ConsequenceRule { index, source })?;
     }
     scp_protocol::economy::policy::validate_economic_policy_metrics(
@@ -201,9 +200,6 @@ impl From<ParamsRejection> for ContextCreationError {
                 Self::StateTransition(ContextError::CeilingExcludesSignerCapability)
             }
             ParamsRejection::PseudonymRotation(e) => Self::InvalidPseudonymRotationPolicy(e),
-            ParamsRejection::Params(TemplateError::InvalidSybilPolicy(e)) => {
-                Self::InvalidSybilPolicy(e)
-            }
             ParamsRejection::Params(e) | ParamsRejection::Template(e) => {
                 Self::TemplateValidationFailed(e.to_string())
             }
