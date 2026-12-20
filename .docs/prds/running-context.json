@@ -1514,6 +1514,7 @@
       "description": "`05-contexts.md` §5.12.3, §5.16.4 and §5.16.6 \"Who signs\": a member SDK builds a genesis record, has each operator sign it, signs operator claims (`\"SCP-CONTEXT-OPERATOR-CLAIM-V1:\"`) and host assignments under `#active`. For a genesis record that names one operator, `create_context` on a computer builds, signs and starts its running context in one call. How creation collects signatures for more than one operator is held by `00-open-questions.md` \"Creation API for a multi-operator genesis\", so that call returns a typed error. A phone or browser build has no host, so `create_context` returns a typed error naming it. Done story SCP-019 built member-side creation and records RCTX-034 in `details.superseded_by`. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "`genesis_build` and `genesis_sign` produce a record that the RCTX-004 verifier accepts.",
+        "`genesis_build` draws `nonce` from the operating system's CSPRNG, and its signature takes no nonce; two builds from identical inputs give different nonces and different `genesis_hash` values.",
         "`operator_claim_sign` (`\"SCP-CONTEXT-OPERATOR-CLAIM-V1:\"`) and `host_assignment_sign` sign under `#active`.",
         "`create_context` with one operator on a computer builds, signs and calls `context_start` in one call.",
         "`create_context` naming more than one operator returns a typed error.",
