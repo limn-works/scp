@@ -21,6 +21,7 @@ use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use super::governance::GovernanceEngine;
 use super::roles::UcanToken;
 
 // ---------------------------------------------------------------------------
@@ -155,9 +156,17 @@ impl MembershipState {
         );
     }
 
-    /// Removes a member by DID. Returns `true` if the member was present.
-    pub fn remove_member(&mut self, did: &str) -> bool {
-        self.members.remove(did).is_some()
+    /// Removes a member or broadcast subscriber by DID and drops its votes
+    /// from every proposal of `governance` that has not executed
+    /// ([`GovernanceEngine::discard_votes_of_departed_member`], ADR-031 §5).
+    /// The one removal from the roster, so no path removes an entry and keeps
+    /// its votes: an approval stands only while its voter's membership does
+    /// (spec 07 §7.3.1.1 step 1.4). Returns `true` if the member was present;
+    /// the votes go either way.
+    pub fn remove_member(&mut self, did: &DID, governance: &mut dyn GovernanceEngine) -> bool {
+        let was_member = self.members.remove(did.as_ref()).is_some();
+        governance.discard_votes_of_departed_member(did);
+        was_member
     }
 
     /// Returns the number of members.
@@ -1198,16 +1207,18 @@ mod tests {
 
     #[test]
     fn membership_state_remove_member() {
+        let mut engine =
+            crate::context::governance::SingleAdminEngine::new(std::sync::Arc::new(|_, _| None));
         let mut state = MembershipState::new();
         state.add_member("did:key:alice".into(), "member".into(), vec![]);
         assert_eq!(state.count(), 1);
 
-        assert!(state.remove_member("did:key:alice"));
+        assert!(state.remove_member(&DID::from("did:key:alice"), &mut engine));
         assert_eq!(state.count(), 0);
         assert!(!state.contains("did:key:alice"));
 
         // Removing non-existent member returns false.
-        assert!(!state.remove_member("did:key:bob"));
+        assert!(!state.remove_member(&DID::from("did:key:bob"), &mut engine));
     }
 
     #[test]

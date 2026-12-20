@@ -607,6 +607,10 @@ impl GovernanceEngine for ThresholdEngine {
         super::invalidate_in(&mut self.proposals, proposal_id, reason)
     }
 
+    fn discard_votes_of_departed_member(&mut self, voter: &DID) {
+        super::discard_member_votes_in(&mut self.proposals, voter);
+    }
+
     fn discard_votes_of_departed_signer(&mut self, voter: &DID) {
         for proposal in self.proposals.values_mut() {
             if proposal.status.is_pending() {

@@ -15989,7 +15989,7 @@ async fn member_removal_survives_crash_before_coalesce() {
     // Apply the removal (the membership-state mutation `execute_remove_member`
     // performs) and sync-persist via the SAME helper the production handler
     // calls before its reply.
-    state.membership.remove_member(&removed);
+    state.remove_from_membership(&removed);
     state.role_state.remove_member(removed.as_ref());
     scp_runtime_core::context::snapshot::persist_state_best_effort(&state, &deps, &ctx_key).await;
 

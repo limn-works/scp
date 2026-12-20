@@ -277,13 +277,15 @@ async fn membership_state_add_remove() {
     assert!(state.contains("did:key:bob"));
     assert!(!state.contains("did:key:carol"));
 
-    assert!(state.remove_member("did:key:alice"));
+    let mut engine =
+        scp_protocol::context::governance::SingleAdminEngine::new(std::sync::Arc::new(|_, _| None));
+    assert!(state.remove_member(&"did:key:alice".into(), &mut engine));
     assert_eq!(state.count(), 1);
     assert!(!state.contains("did:key:alice"));
     assert!(state.contains("did:key:bob"));
 
     // Removing non-existent returns false
-    assert!(!state.remove_member("did:key:carol"));
+    assert!(!state.remove_member(&"did:key:carol".into(), &mut engine));
 }
 
 // ---------------------------------------------------------------------------

@@ -7356,3 +7356,121 @@ async fn an_extension_under_majority_needs_every_member_and_no_majority_floor() 
     )
     .await;
 }
+
+/// The tick executes a model-engine action its deadline resolves (spec 07
+/// §7.3.1.1, ADR-031 §4c and §5). The engine names four eligible voters, of
+/// whom Dave holds no `governance:vote`, so the floor counts three and needs
+/// two. Alice and Bob approve: two of the engine's four is not a majority, so
+/// no vote resolves the proposal. At the deadline, participation is half and
+/// approvals exceed rejections, so the tick resolves it `Approved` and
+/// executes it at the floor: Carol becomes an observer and one
+/// `GovernanceActionExecuted` leaf lands.
+#[tokio::test(start_paused = true)]
+async fn the_tick_executes_a_majority_action_its_deadline_approves() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let ctx_id = "ctx-majority-deadline-tick";
+    let _handle = h
+        .create(
+            ctx_id,
+            GovernanceModel::Majority {
+                eligible_voters: vec![alice(), bob(), carol(), dave()],
+            },
+            false,
+            PromotionPolicy::NoPromotion,
+            &[(bob(), "admin"), (carol(), "admin"), (dave(), "member")],
+        )
+        .await;
+    let id = h
+        .propose(
+            ctx_id,
+            &alice(),
+            GovernanceAction::ChangeRole {
+                did: carol(),
+                new_role: "observer".into(),
+            },
+        )
+        .await
+        .expect("propose")
+        .proposal_id;
+    for voter in [alice(), bob()] {
+        assert_eq!(
+            h.approve(ctx_id, &id, &voter).await.ok(),
+            Some(ProposalStatus::Pending),
+            "no vote resolves two of four"
+        );
+    }
+    let before = h.before(ctx_id).await;
+
+    h.clock.advance(EM_MAJORITY_WINDOW_SECS);
+    fire_governance_tick().await;
+    let snapshot = h.snapshot(ctx_id).await;
+    assert!(
+        snapshot.executed_proposals.contains(&id),
+        "the tick executed it"
+    );
+    assert_eq!(
+        h.new_leaves(ctx_id, &before)
+            .iter()
+            .map(|e| e.event_type)
+            .collect::<Vec<_>>(),
+        vec![scp_event_log::EventType::GovernanceActionExecuted]
+    );
+    let carol_role = h
+        .sup
+        .get_role_state(ctx_id)
+        .await
+        .expect("role state")
+        .assignment(carol().as_ref())
+        .map(|a| a.role_name.clone());
+    assert_eq!(carol_role.as_deref(), Some("observer"));
+}
+
+/// A member removed and admitted again carries no earlier vote on a
+/// model-engine proposal back (ADR-031 §5 "Voter departure"): Bob approves a
+/// `Majority` `ChangeRole`, leaves, and is admitted again with no tick
+/// between, and the proposal holds Alice's approval alone.
+#[tokio::test]
+async fn a_member_removed_and_readmitted_votes_again_on_a_majority_action() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-majority-readmitted";
+    let handle = majority_context(&h, ctx_id, &[bob(), carol(), dave()]).await;
+    let id = h
+        .propose(
+            ctx_id,
+            &alice(),
+            GovernanceAction::ChangeRole {
+                did: carol(),
+                new_role: "observer".into(),
+            },
+        )
+        .await
+        .expect("propose")
+        .proposal_id;
+    for voter in [alice(), bob()] {
+        assert_eq!(
+            h.approve(ctx_id, &id, &voter).await.ok(),
+            Some(ProposalStatus::Pending)
+        );
+    }
+    h.sup
+        .leave_context(&handle, &bob(), &bob())
+        .await
+        .expect("Bob leaves");
+    h.sup
+        .test_insert_member(ctx_id, bob(), "admin")
+        .await
+        .expect("Bob is admitted again");
+
+    let proposal = h.sup.get_proposal(ctx_id, &id).await.expect("the proposal");
+    assert_eq!(proposal.status, ProposalStatus::Pending);
+    assert_eq!(
+        proposal
+            .approvals
+            .iter()
+            .map(|v| v.voter_did.clone())
+            .collect::<Vec<_>>(),
+        vec![alice()],
+        "Bob's approval left with him"
+    );
+}

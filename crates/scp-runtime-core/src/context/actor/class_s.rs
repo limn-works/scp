@@ -1542,7 +1542,7 @@ pub struct MembershipClassCMut<'a> {
 
 #[allow(
     dead_code,
-    reason = "ADR-049 §9 scaffolding: the structural membership accessors (`add_member`, `next_sequence_number`, `rollback_sequence_number`, `get_mut`, `count`, `contains`, `get`, `remove_subscriber`) get their first PRODUCTION callers when the structural membership-mutation handlers migrate off the whole-`&mut` `members_mut`. Exercised by this module's unit tests now."
+    reason = "ADR-049 §9 scaffolding: the structural membership accessors (`add_member`, `next_sequence_number`, `rollback_sequence_number`, `get_mut`, `count`, `contains`, `get`) get their first PRODUCTION callers when the structural membership-mutation handlers migrate off the whole-`&mut` `members_mut`. Exercised by this module's unit tests now."
 )]
 impl<'a> MembershipClassCMut<'a> {
     /// Wrap a borrowed [`MembershipState`]. Crate-internal: constructed only by
@@ -1620,32 +1620,6 @@ impl<'a> MembershipClassCMut<'a> {
     /// [`MembershipState::member_dids`].
     pub fn member_dids(&self) -> impl Iterator<Item = &DID> {
         self.membership.member_dids()
-    }
-
-    /// Remove a BROADCAST SUBSCRIBER from the roster (Class-C / best-effort).
-    /// Returns `true` if the subscriber was present. Forwards
-    /// [`MembershipState::remove_member`].
-    ///
-    /// # Why a removal is exposed here when the general one is NOT
-    ///
-    /// This view deliberately withholds a general `remove_member`: removing a
-    /// regular member is a downward-authorization op gated by an MLS Commit, and
-    /// a coalesce-window rollback of such a removal would silently re-admit a
-    /// member the caller already observed as removed — so it MUST be fail-closed
-    /// (ADR-049 §9), not best-effort through this Class-C view.
-    ///
-    /// A broadcast UNSUBSCRIBE is different: a broadcast context's subscriber
-    /// roster carries NO key secrecy — content is public, per-author broadcast
-    /// keys (not MLS group keys) protect publication, and the unsubscribe is not
-    /// an MLS-gated authorization boundary. A coalesce-window rollback of a
-    /// subscriber removal at most re-lists a public-content subscriber for the
-    /// window, with no membership-secrecy consequence — so best-effort removal
-    /// is acceptable HERE and only here. This method is therefore scoped, by
-    /// name and contract, to the broadcast subscription roster; it is NOT a
-    /// general member-removal escape, and a general `remove_member` MUST NOT be
-    /// added to this view.
-    pub fn remove_subscriber(&mut self, did: &DID) -> bool {
-        self.membership.remove_member(did)
     }
 }
 
@@ -2110,6 +2084,39 @@ impl<'a> ClassCMut<'a> {
     /// best-effort / compensation structural mutations of the roster.
     pub const fn membership_class_c_mut(&mut self) -> MembershipClassCMut<'_> {
         MembershipClassCMut::new(self.membership)
+    }
+
+    /// Remove a BROADCAST SUBSCRIBER from the roster (Class-C / best-effort).
+    /// Returns `true` if the subscriber was present. Calls
+    /// [`MembershipState::remove_member`] with this view's governance engine,
+    /// so the subscriber's votes leave every proposal that has not executed,
+    /// as a member's do: a broadcast context can carry a TTL, and a
+    /// subscriber's approval of its `ExtendTtl` counts by membership (spec 07
+    /// §7.3.1.1 step 1.4). It lives on this view, not on
+    /// [`MembershipClassCMut`], because only this view holds both the roster
+    /// and the engine.
+    ///
+    /// # Why a removal is exposed here when the general one is NOT
+    ///
+    /// [`MembershipClassCMut`] deliberately withholds a general `remove_member`: removing a
+    /// regular member is a downward-authorization op gated by an MLS Commit, and
+    /// a coalesce-window rollback of such a removal would silently re-admit a
+    /// member the caller already observed as removed — so it MUST be fail-closed
+    /// (ADR-049 §9), not best-effort through this Class-C view.
+    ///
+    /// A broadcast UNSUBSCRIBE is different: a broadcast context's subscriber
+    /// roster carries NO key secrecy — content is public, per-author broadcast
+    /// keys (not MLS group keys) protect publication, and the unsubscribe is not
+    /// an MLS-gated authorization boundary. A coalesce-window rollback of a
+    /// subscriber removal at most re-lists a public-content subscriber for the
+    /// window, with no membership-secrecy consequence — so best-effort removal
+    /// is acceptable HERE and only here. This method is therefore scoped, by
+    /// name and contract, to the broadcast subscription roster; it is NOT a
+    /// general member-removal escape, and a general `remove_member` MUST NOT be
+    /// added to either view.
+    pub fn remove_subscriber(&mut self, did: &DID) -> bool {
+        self.membership
+            .remove_member(did, self.governance.engine_mut())
     }
 
     /// `&mut` access to the events-since-last-checkpoint counter (Class-C /

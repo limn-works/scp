@@ -437,12 +437,6 @@ impl EveryMemberStore {
                 id: hex::encode(proposal_id),
             }
         })?;
-        // An approval stands only while its voter's membership does, so it
-        // leaves an `Approved` proposal too; the execute re-check then finds
-        // the member's approval missing.
-        if proposal.status == ProposalStatus::Approved {
-            drop_votes_of(proposal, |did| did == voter);
-        }
         if !proposal.status.is_pending() {
             return Ok((None, Vec::new()));
         }
@@ -451,20 +445,14 @@ impl EveryMemberStore {
         Ok((status.is_terminal().then_some(status), events))
     }
 
-    /// Drops `voter`'s votes from every proposal that has not executed,
-    /// `Pending` or `Approved`, without resolving any, so a member removed
-    /// and added again approves again. An `Approved` proposal that loses an
-    /// approval fails the execute re-check, as it does when a member joins
-    /// after the approvals.
+    /// Drops `voter`'s votes from every proposal whose status is `Pending` or
+    /// `Approved`, without resolving any, so a member removed and added again
+    /// approves again. The store has no executed status, so an `Approved`
+    /// proposal loses the vote whether or not it has executed; one that has
+    /// not fails the execute re-check, as it does when a member joins after
+    /// the approvals.
     fn discard_votes_of_departed_member(&mut self, voter: &DID) {
-        for proposal in self.proposals.values_mut() {
-            if matches!(
-                proposal.status,
-                ProposalStatus::Pending | ProposalStatus::Approved
-            ) {
-                drop_votes_of(proposal, |did| did == voter);
-            }
-        }
+        super::discard_member_votes_in(&mut self.proposals, voter);
     }
 
     fn invalidate_proposal(
@@ -516,18 +504,6 @@ impl GovernanceEngines {
             model,
             every_member: EveryMemberStore::new(every_member_window_secs, key_resolver),
         }
-    }
-
-    /// `voter` left the membership: its votes leave every proposal of both
-    /// halves. The store drops them from every `ExtendTtl` and
-    /// `PromoteContext` that has not executed, since those votes count by
-    /// membership (spec 07 §7.3.1.1 step 1.4), and the model engine drops
-    /// them as it does for a departed signer. A departure from the signer set
-    /// alone is [`GovernanceEngine::discard_votes_of_departed_signer`], which
-    /// leaves the store untouched.
-    pub fn discard_votes_of_departed_member(&mut self, voter: &DID) {
-        self.every_member.discard_votes_of_departed_member(voter);
-        self.model.discard_votes_of_departed_signer(voter);
     }
 
     /// The model engine, which holds every proposal but those of the actions
@@ -737,6 +713,18 @@ impl GovernanceEngine for GovernanceEngines {
     /// removal leaves unchanged.
     fn discard_votes_of_departed_signer(&mut self, voter: &DID) {
         self.model.discard_votes_of_departed_signer(voter);
+    }
+
+    /// `voter` left the membership or its epoch was reset: its votes leave
+    /// every proposal of both halves whose status is `Pending` or `Approved`.
+    /// Neither half has an executed status, so an `Approved` proposal loses
+    /// the vote whether or not it has executed. The store's votes count by
+    /// membership (spec 07 §7.3.1.1 step 1.4); a departure from the signer
+    /// set alone is [`GovernanceEngine::discard_votes_of_departed_signer`],
+    /// which leaves the store untouched.
+    fn discard_votes_of_departed_member(&mut self, voter: &DID) {
+        self.every_member.discard_votes_of_departed_member(voter);
+        self.model.discard_votes_of_departed_member(voter);
     }
 
     fn checkpoint_cosignature_requirements(&self, quorum: &GovernanceRoster) -> (Vec<DID>, usize) {

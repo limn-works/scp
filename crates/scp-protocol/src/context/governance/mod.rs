@@ -343,6 +343,24 @@ pub(super) fn proposer_vote_for(
     }
 }
 
+/// Drops `voter`'s votes from every proposal of `proposals` whose status is
+/// `Pending` or `Approved`, the one body of every engine's
+/// [`GovernanceEngine::discard_votes_of_departed_member`].
+pub(super) fn discard_member_votes_in(
+    proposals: &mut HashMap<ProposalId, GovernanceProposal>,
+    voter: &DID,
+) {
+    for proposal in proposals.values_mut() {
+        if matches!(
+            proposal.status,
+            ProposalStatus::Pending | ProposalStatus::Approved
+        ) {
+            proposal.approvals.retain(|v| v.voter_did != *voter);
+            proposal.rejections.retain(|v| v.voter_did != *voter);
+        }
+    }
+}
+
 /// Marks the `Pending` or `Approved` proposal `proposal_id` of `proposals`
 /// `Invalidated`, the one body of every engine's
 /// [`GovernanceEngine::invalidate_proposal`].
@@ -2261,8 +2279,8 @@ pub trait GovernanceEngine: Send + Sync {
     /// any, because `voter` left the signer set (`RemoveSigner`,
     /// `ReconfigureGovernance`; ADR-031 §6). The next vote, withdrawal or
     /// timeout tick resolves against the quorum in effect. A departure from
-    /// the membership is a different operation:
-    /// [`every_member::GovernanceEngines::discard_votes_of_departed_member`].
+    /// the membership, or an epoch reset, is a different operation:
+    /// [`GovernanceEngine::discard_votes_of_departed_member`].
     ///
     /// # Default implementation
     ///
@@ -2270,6 +2288,18 @@ pub trait GovernanceEngine: Send + Sync {
     fn discard_votes_of_departed_signer(&mut self, voter: &DID) {
         let _ = voter;
     }
+
+    /// Drop every vote `voter` cast on a proposal that has not executed,
+    /// without resolving any, because `voter` left the membership or its epoch
+    /// was reset (ADR-031 §5). A proposal that has not executed is one whose
+    /// status is `Pending` or `Approved`: an engine has no executed status, so
+    /// an `Approved` proposal loses the vote whether or not it has executed,
+    /// and an executed one is unaffected because nothing reads its votes
+    /// again. The running context's execute re-checks then count the
+    /// approvals left (spec 07 §7.3.1.1). Every engine implements it, so no
+    /// engine can keep such a vote by omission; the departure path and the
+    /// tick's epoch-reset step both reach the votes through it.
+    fn discard_votes_of_departed_member(&mut self, voter: &DID);
 
     /// Get checkpoint cosignature requirements for this governance model (ADR-031 §9).
     ///
@@ -2659,6 +2689,10 @@ impl GovernanceEngine for SingleAdminEngine {
         reason: String,
     ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
         invalidate_in(&mut self.proposals, proposal_id, reason)
+    }
+
+    fn discard_votes_of_departed_member(&mut self, voter: &DID) {
+        discard_member_votes_in(&mut self.proposals, voter);
     }
 
     fn checkpoint_cosignature_requirements(&self, _quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
