@@ -528,11 +528,16 @@ fn check_catalog(catalog: &[MessageTemplate]) -> Result<(), RegistrationError> {
 }
 
 /// The capability `name` names when `name` is its canonical §5.3.1 form, the
-/// form [`Capability`]'s `Display` writes; `None` for an alias, a misspelling
-/// or a name that parses to no capability. A declared capability and a
-/// policy's `capabilities_any` entry are each one.
+/// form [`Capability`]'s `Display` writes, and a ceiling admits it as an entry
+/// (§5.3.1.1); `None` for an alias, a misspelling, a name that parses to no
+/// capability, a custom name that spells a built-in, and a name holding a
+/// control, whitespace or HTML-special character. A declared capability and a
+/// policy's `capabilities_any` entry are each one, so neither admits a name a
+/// ceiling refuses.
 pub(super) fn canonical_capability(name: &str) -> Option<Capability> {
-    Capability::new(name).filter(|capability| capability.to_string() == name)
+    Capability::new(name).filter(|capability| {
+        capability.to_string() == name && capability.validate_as_ceiling_entry().is_ok()
+    })
 }
 
 /// §5.4.1's bounds on `declared_capabilities`: each a canonical §5.3.1 name,
@@ -1104,13 +1109,36 @@ mod tests {
         }
     }
 
+    /// A name a ceiling refuses is no declared capability (§5.3.1.1): a
+    /// custom name spelling the built-in `outlet:call:*` or `messages:read`
+    /// in another form, and one holding a control or HTML-special character.
+    #[test]
+    fn a_declared_capability_a_ceiling_refuses_is_refused() {
+        for name in [
+            "custom:outlet_call:*",
+            "custom:messages:read",
+            "custom:a\nb",
+            "custom:<b>",
+        ] {
+            let mut refused = terms(Vec::new());
+            refused.declared_capabilities = vec![name.to_owned()];
+            refused_both_ways(
+                refused,
+                &RegistrationError::CapabilityName {
+                    name: name.to_owned(),
+                },
+            );
+        }
+    }
+
     #[test]
     fn declared_capabilities_over_2048_bytes_are_refused_and_2048_accepted() {
-        // Each `custom:<8 digits>` name is 15 bytes, 16 with its fixstr
+        // Each `custom:p:<6 digits>` name is 15 bytes, 16 with its fixstr
         // header; 16 or more entries take the 3-byte array 16 header.
         let names = |count: usize, last_len: usize| -> Vec<String> {
-            let mut names: Vec<String> = (0..count - 1).map(|i| format!("custom:{i:08}")).collect();
-            names.push(format!("custom:{}", "z".repeat(last_len - 7)));
+            let mut names: Vec<String> =
+                (0..count - 1).map(|i| format!("custom:p:{i:06}")).collect();
+            names.push(format!("custom:p:{}", "z".repeat(last_len - 9)));
             names
         };
         // 3 + 127 * 16 = 2035; the last entry, 12 bytes with its header, ends at 2047.

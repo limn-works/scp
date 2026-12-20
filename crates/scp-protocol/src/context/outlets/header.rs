@@ -684,6 +684,30 @@ mod tests {
         );
     }
 
+    /// The decoder refuses a declared capability a ceiling refuses
+    /// (§5.3.1.1), as the terms do.
+    #[test]
+    fn a_declared_capability_a_ceiling_refuses_is_refused() {
+        for name in [
+            "custom:outlet_call:*",
+            "custom:messages:read",
+            "custom:a\nb",
+            "custom:<b>",
+        ] {
+            let mut caps = vec![0x91, 0xa0 | u8::try_from(name.len()).unwrap()];
+            caps.extend_from_slice(name.as_bytes());
+            assert_eq!(
+                OutletRegistrationHeader::decode(&with_element(3, &caps)),
+                Err(OutletHeaderError::Terms(
+                    RegistrationError::CapabilityName {
+                        name: name.to_owned()
+                    }
+                )),
+                "{name:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_hash_of_another_length_is_refused() {
         for actual in [31_u8, 33] {
