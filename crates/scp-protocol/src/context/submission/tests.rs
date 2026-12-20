@@ -292,3 +292,273 @@ proptest! {
         prop_assert_eq!(SubmitAd::decode(&ad.encode()), Ok(ad));
     }
 }
+
+/// `aad` of `len` bytes whose byte at offset `i` is `i mod 251`, so every
+/// window of it is distinct from every other window of equal length.
+fn patterned(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| u8::try_from(i % 251).unwrap_or(0))
+        .collect()
+}
+
+/// Each form accepts exactly its one length (§5.16.5: 32,904, 32,805 and 99
+/// bytes) and refuses one byte fewer and one byte more, naming the form and
+/// the length it got.
+#[test]
+fn every_aad_form_accepts_only_its_length() {
+    for (form, len) in [
+        (AadForm::MemberCommit, 32_904),
+        (AadForm::ContextLeafCommit, 32_805),
+        (AadForm::MemberApplication, 99),
+    ] {
+        assert!(
+            split_authenticated_data(form, &patterned(len)).is_ok(),
+            "{form:?}"
+        );
+        for wrong in [len - 1, len + 1] {
+            assert_eq!(
+                split_authenticated_data(form, &patterned(wrong)),
+                Err(SubmissionError::AadLength { form, len: wrong }),
+                "{form:?} at {wrong}"
+            );
+        }
+    }
+}
+
+/// A member Commit's `ad` is the first 99 bytes and its block the last
+/// 32,805 (`07-trust-validation-and-capabilities.md` §7.3.1.1 "Wire
+/// placement"); the other forms return their whole input as their one
+/// part.
+#[test]
+fn member_commit_block_is_last_32805_bytes() -> Result<(), SubmissionError> {
+    let aad = patterned(32_904);
+    let parts = split_authenticated_data(AadForm::MemberCommit, &aad)?;
+    assert_eq!(parts.ad().map(<[u8; 99]>::as_slice), Some(&aad[..99]));
+    assert_eq!(parts.block().map(<[u8; 32805]>::as_slice), Some(&aad[99..]));
+    let block = patterned(32_805);
+    let parts = split_authenticated_data(AadForm::ContextLeafCommit, &block)?;
+    assert_eq!(parts.ad(), None);
+    assert_eq!(
+        parts.block().map(<[u8; 32805]>::as_slice),
+        Some(block.as_slice())
+    );
+    let ad = patterned(99);
+    let parts = split_authenticated_data(AadForm::MemberApplication, &ad)?;
+    assert_eq!(parts.ad().map(<[u8; 99]>::as_slice), Some(ad.as_slice()));
+    assert_eq!(parts.block(), None);
+    Ok(())
+}
+
+/// Kinds 0x01 and 0x10 map to the Commit forms, 0x02 and 0x03 to `ad`
+/// alone, and 0x04, 0x05 and 0x11 to none (§5.16.5); a receiver that knows
+/// only the committer picks the context-leaf form for the context leaf.
+#[test]
+fn kinds_and_committers_map_to_their_aad_form() {
+    assert_eq!(
+        SubmissionKind::Commit.aad_form(),
+        Some(AadForm::MemberCommit)
+    );
+    assert_eq!(
+        SubmissionKind::ApplicationMessage.aad_form(),
+        Some(AadForm::MemberApplication)
+    );
+    assert_eq!(
+        SubmissionKind::Governance.aad_form(),
+        Some(AadForm::MemberApplication)
+    );
+    assert_eq!(SubmissionKind::ReseatRequest.aad_form(), None);
+    assert_eq!(SubmissionKind::Resubmission.aad_form(), None);
+    assert_eq!(
+        ItemKind::ContextCommit.aad_form(),
+        Some(AadForm::ContextLeafCommit)
+    );
+    assert_eq!(ItemKind::ContextRecord.aad_form(), None);
+    assert_eq!(
+        AadForm::for_commit(Committer::ContextLeaf),
+        AadForm::ContextLeafCommit
+    );
+    assert_eq!(
+        AadForm::for_commit(Committer::Member),
+        AadForm::MemberCommit
+    );
+}
+
+/// An RFC 9420 §2.1.2 size: `len` in the one, two or four bytes the RFC
+/// gives it, written out here independently of the reader.
+fn mls_size(len: usize) -> Vec<u8> {
+    let value = u32::try_from(len).unwrap_or(u32::MAX);
+    if value < 64 {
+        vec![u8::try_from(value).unwrap_or(0)]
+    } else if value < 16_384 {
+        (0x4000 | u16::try_from(value).unwrap_or(0))
+            .to_be_bytes()
+            .to_vec()
+    } else {
+        (0x8000_0000 | value).to_be_bytes().to_vec()
+    }
+}
+
+/// A `PrivateMessage` header (RFC 9420 §6.3): version 1, wire format 2,
+/// `group_id`, epoch, `content_type`, `authenticated_data`, then a body.
+fn private_message(group_id: &[u8], epoch: u64, content_type: u8, aad: &[u8]) -> Vec<u8> {
+    let mut out = vec![0, 1, 0, 2];
+    out.extend(mls_size(group_id.len()));
+    out.extend_from_slice(group_id);
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.push(content_type);
+    out.extend(mls_size(aad.len()));
+    out.extend_from_slice(aad);
+    out.extend_from_slice(&[1, 0xee, 1, 0xff]);
+    out
+}
+
+/// A `PublicMessage` header (RFC 9420 §6.2): version 1, wire format 1,
+/// `group_id`, epoch, a member sender at `leaf`, `authenticated_data`,
+/// `content_type`, then a body.
+fn public_message(group_id: &[u8], epoch: u64, leaf: u32, aad: &[u8], content_type: u8) -> Vec<u8> {
+    let mut out = vec![0, 1, 0, 1];
+    out.extend(mls_size(group_id.len()));
+    out.extend_from_slice(group_id);
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.push(1);
+    out.extend_from_slice(&leaf.to_be_bytes());
+    out.extend(mls_size(aad.len()));
+    out.extend_from_slice(aad);
+    out.push(content_type);
+    out.extend_from_slice(&[0xab; 8]);
+    out
+}
+
+/// The reader returns each clear field of a `PrivateMessage` and of a
+/// `PublicMessage`, with sizes of one, two and four bytes.
+#[test]
+fn mls_header_reads_both_framings() -> Result<(), MlsHeaderError> {
+    for aad_len in [0, 63, 64, 16_383, 16_384, 32_904] {
+        let aad = patterned(aad_len);
+        let bytes = private_message(b"group-1", 9, 3, &aad);
+        assert_eq!(
+            read_mls_message_header(&bytes)?,
+            MlsMessageHeader {
+                wire_format: MlsWireFormat::PrivateMessage,
+                group_id: b"group-1",
+                epoch: 9,
+                content_type: MlsContentType::Commit,
+                authenticated_data: &aad,
+            },
+            "private, aad of {aad_len}"
+        );
+        let bytes = public_message(b"g", 0x0102_0304_0506_0708, 5, &aad, 1);
+        assert_eq!(
+            read_mls_message_header(&bytes)?,
+            MlsMessageHeader {
+                wire_format: MlsWireFormat::PublicMessage,
+                group_id: b"g",
+                epoch: 0x0102_0304_0506_0708,
+                content_type: MlsContentType::Application,
+                authenticated_data: &aad,
+            },
+            "public, aad of {aad_len}"
+        );
+    }
+    Ok(())
+}
+
+/// Each sender type RFC 9420 §6 assigns is read with its index or without
+/// one, and every other sender type is rejected.
+#[test]
+fn mls_header_reads_each_sender_type() -> Result<(), MlsHeaderError> {
+    let with_sender = |sender: &[u8]| {
+        let mut out = vec![0, 1, 0, 1, 1, b'g'];
+        out.extend_from_slice(&3u64.to_be_bytes());
+        out.extend_from_slice(sender);
+        out.extend_from_slice(&[2, 0xaa, 0xbb, 2]);
+        out
+    };
+    for sender in [&[1, 0, 0, 0, 4][..], &[2, 0, 0, 0, 1], &[3], &[4]] {
+        let bytes = with_sender(sender);
+        let header = read_mls_message_header(&bytes)?;
+        assert_eq!(header.authenticated_data, &[0xaa, 0xbb]);
+        assert_eq!(header.content_type, MlsContentType::Proposal);
+    }
+    for bad in [0, 5] {
+        assert_eq!(
+            read_mls_message_header(&with_sender(&[bad])),
+            Err(MlsHeaderError::UnknownSenderType(bad))
+        );
+    }
+    Ok(())
+}
+
+/// A version other than `mls10`, a wire format without framed content, and
+/// a content type outside 1 to 3 are each rejected, naming the value.
+#[test]
+fn mls_header_rejects_unassigned_values() {
+    let mut bytes = private_message(b"g", 1, 2, b"");
+    bytes[1] = 2;
+    assert_eq!(
+        read_mls_message_header(&bytes),
+        Err(MlsHeaderError::UnsupportedVersion(2))
+    );
+    for wire_format in [0, 3, 4, 5] {
+        let mut bytes = private_message(b"g", 1, 2, b"");
+        bytes[3] = wire_format;
+        assert_eq!(
+            read_mls_message_header(&bytes),
+            Err(MlsHeaderError::UnsupportedWireFormat(u16::from(
+                wire_format
+            )))
+        );
+    }
+    for content_type in [0, 4] {
+        assert_eq!(
+            read_mls_message_header(&private_message(b"g", 1, content_type, b"")),
+            Err(MlsHeaderError::UnknownContentType(content_type))
+        );
+    }
+}
+
+/// A size with the prefix 0b11 is invalid, and a size written in more bytes
+/// than its value needs is rejected (RFC 9420 §2.1.2).
+#[test]
+fn mls_header_rejects_invalid_and_non_minimal_sizes() {
+    let with_group_size = |size: &[u8]| {
+        let mut out = vec![0, 1, 0, 2];
+        out.extend_from_slice(size);
+        out.extend_from_slice(&[0x55; 128]);
+        out
+    };
+    assert_eq!(
+        read_mls_message_header(&with_group_size(&[0xc0])),
+        Err(MlsHeaderError::InvalidLengthPrefix)
+    );
+    assert_eq!(
+        read_mls_message_header(&with_group_size(&[0x40, 0x3f])),
+        Err(MlsHeaderError::NonMinimalLength)
+    );
+    assert_eq!(
+        read_mls_message_header(&with_group_size(&[0x80, 0x00, 0x3f, 0xff])),
+        Err(MlsHeaderError::NonMinimalLength)
+    );
+}
+
+/// The header cut at every byte before its last returns `Truncated`, and a
+/// size past the input is rejected before any byte under it is read.
+#[test]
+fn mls_header_truncated_anywhere_rejected() {
+    let bytes = private_message(b"group", 1, 3, b"aad");
+    let header_len = bytes.len() - 4;
+    for len in 0..header_len {
+        assert_eq!(
+            read_mls_message_header(&bytes[..len]),
+            Err(MlsHeaderError::Truncated),
+            "cut at {len}"
+        );
+    }
+    let mut past = vec![0, 1, 0, 2];
+    past.extend_from_slice(&[0xbf, 0xff, 0xff, 0xff]);
+    past.extend_from_slice(&[0; 12]);
+    assert_eq!(
+        read_mls_message_header(&past),
+        Err(MlsHeaderError::Truncated)
+    );
+}

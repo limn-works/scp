@@ -25,6 +25,12 @@ use sha2::{Digest, Sha256};
 
 use super::refusal_reason::RefusalReason;
 
+mod mls_header;
+
+pub use mls_header::{
+    MlsContentType, MlsHeaderError, MlsMessageHeader, MlsWireFormat, read_mls_message_header,
+};
+
 /// The domain separator that opens `ad`.
 pub const SUBMIT_AD_TAG: &[u8; 17] = b"SCP-SUBMIT-AD-V1:";
 
@@ -113,6 +119,162 @@ impl TryFrom<u8> for ItemKind {
     }
 }
 
+/// The length of a Commit's governance leaf block
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Wire placement"):
+/// 4 + 1 + 12 + 4 + 32,784 bytes.
+pub const GOVERNANCE_LEAF_BLOCK_LEN: usize = 32_805;
+
+/// The `authenticated_data` a member Commit carries: `ad ‖ block`.
+pub const MEMBER_COMMIT_AAD_LEN: usize = SUBMIT_AD_LEN + GOVERNANCE_LEAF_BLOCK_LEN;
+
+/// Which leaf committed a Commit, the fact that decides the form of its
+/// `authenticated_data` (§7.3.1.1 "Canonical encoding").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Committer {
+    /// The context's context leaf (§5.16.3).
+    ContextLeaf,
+    /// A member's leaf.
+    Member,
+}
+
+/// The three forms of an `MLSMessage`'s `authenticated_data` (§5.16.5
+/// "Submission"; §7.3.1.1 "Wire placement").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AadForm {
+    /// A member's Commit (kind 0x01): `ad ‖ block`, 32,904 bytes.
+    MemberCommit,
+    /// A context leaf's Commit (kind 0x10): the block alone, 32,805 bytes.
+    ContextLeafCommit,
+    /// A member's application message or governance message (kind 0x02 or
+    /// 0x03): `ad` alone, 99 bytes.
+    MemberApplication,
+}
+
+impl AadForm {
+    /// The one length `authenticated_data` has in this form.
+    #[must_use]
+    pub const fn aad_len(self) -> usize {
+        match self {
+            Self::MemberCommit => MEMBER_COMMIT_AAD_LEN,
+            Self::ContextLeafCommit => GOVERNANCE_LEAF_BLOCK_LEN,
+            Self::MemberApplication => SUBMIT_AD_LEN,
+        }
+    }
+
+    /// The form of a Commit's `authenticated_data`, for a receiver that
+    /// knows only which leaf committed it.
+    #[must_use]
+    pub const fn for_commit(committer: Committer) -> Self {
+        match committer {
+            Committer::ContextLeaf => Self::ContextLeafCommit,
+            Committer::Member => Self::MemberCommit,
+        }
+    }
+}
+
+impl SubmissionKind {
+    /// The form of this kind's `authenticated_data`, or `None` for kinds
+    /// 0x04 and 0x05, which carry no `MLSMessage`.
+    #[must_use]
+    pub const fn aad_form(self) -> Option<AadForm> {
+        match self {
+            Self::Commit => Some(AadForm::MemberCommit),
+            Self::ApplicationMessage | Self::Governance => Some(AadForm::MemberApplication),
+            Self::ReseatRequest | Self::Resubmission => None,
+        }
+    }
+}
+
+impl ItemKind {
+    /// The form of this kind's `authenticated_data`, or `None` for a
+    /// context record, which carries no `MLSMessage`.
+    #[must_use]
+    pub const fn aad_form(self) -> Option<AadForm> {
+        match self {
+            Self::ContextCommit => Some(AadForm::ContextLeafCommit),
+            Self::ContextRecord => None,
+        }
+    }
+}
+
+/// An `MLSMessage`'s `authenticated_data`, split by its form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AadParts<'a> {
+    /// A member Commit's `ad` and the block after it.
+    MemberCommit {
+        /// The first 99 bytes.
+        ad: &'a [u8; SUBMIT_AD_LEN],
+        /// The last 32,805 bytes.
+        block: &'a [u8; GOVERNANCE_LEAF_BLOCK_LEN],
+    },
+    /// A context leaf's Commit's block.
+    ContextLeafCommit {
+        /// All 32,805 bytes.
+        block: &'a [u8; GOVERNANCE_LEAF_BLOCK_LEN],
+    },
+    /// A member's message's `ad`.
+    MemberApplication {
+        /// All 99 bytes.
+        ad: &'a [u8; SUBMIT_AD_LEN],
+    },
+}
+
+impl<'a> AadParts<'a> {
+    /// The `ad` bytes, in the two forms that carry one.
+    #[must_use]
+    pub const fn ad(&self) -> Option<&'a [u8; SUBMIT_AD_LEN]> {
+        match *self {
+            Self::MemberCommit { ad, .. } | Self::MemberApplication { ad } => Some(ad),
+            Self::ContextLeafCommit { .. } => None,
+        }
+    }
+
+    /// The governance leaf block, in the two forms that carry one.
+    #[must_use]
+    pub const fn block(&self) -> Option<&'a [u8; GOVERNANCE_LEAF_BLOCK_LEN]> {
+        match *self {
+            Self::MemberCommit { block, .. } | Self::ContextLeafCommit { block } => Some(block),
+            Self::MemberApplication { .. } => None,
+        }
+    }
+}
+
+/// Splits `aad` in `form` (§5.16.5 "Submission"; §7.3.1.1 "Canonical
+/// encoding").
+///
+/// A member Commit's splits into its first 99 bytes and its last 32,805, a
+/// context leaf's Commit's is the block alone, and a member message's is
+/// `ad` alone.
+///
+/// # Errors
+///
+/// [`SubmissionError::AadLength`] when `aad` is not the one length `form`
+/// has.
+pub fn split_authenticated_data(
+    form: AadForm,
+    aad: &[u8],
+) -> Result<AadParts<'_>, SubmissionError> {
+    let wrong = || SubmissionError::AadLength {
+        form,
+        len: aad.len(),
+    };
+    match form {
+        AadForm::MemberCommit => {
+            let (ad, block) = aad.split_at_checked(SUBMIT_AD_LEN).ok_or_else(wrong)?;
+            Ok(AadParts::MemberCommit {
+                ad: ad.try_into().map_err(|_| wrong())?,
+                block: block.try_into().map_err(|_| wrong())?,
+            })
+        }
+        AadForm::ContextLeafCommit => Ok(AadParts::ContextLeafCommit {
+            block: aad.try_into().map_err(|_| wrong())?,
+        }),
+        AadForm::MemberApplication => Ok(AadParts::MemberApplication {
+            ad: aad.try_into().map_err(|_| wrong())?,
+        }),
+    }
+}
+
 /// A field of a submission or a subscriber envelope, named in a
 /// [`SubmissionError::Truncated`] or [`SubmissionError::FieldTooLong`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,6 +334,17 @@ pub enum SubmissionError {
     /// `ad` names a kind that carries no `ad` (0x04 or 0x05).
     #[error("ad names kind {0:?}, which carries no ad")]
     KindCarriesNoAd(SubmissionKind),
+    /// `authenticated_data` is not the one length its form has.
+    #[error("authenticated_data is {len} bytes, which {form:?} does not have")]
+    AadLength {
+        /// The form the reader expected.
+        form: AadForm,
+        /// The length the message carried.
+        len: usize,
+    },
+    /// `mls` does not open with an `MLSMessage` header the reader accepts.
+    #[error("mls header: {0}")]
+    Mls(#[from] MlsHeaderError),
 }
 
 impl SubmissionError {
