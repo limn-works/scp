@@ -4,7 +4,6 @@
 //! `proof.rs`, `checkpoint.rs`, and `metrics.rs` test modules.
 
 use ed25519_dalek::Signer;
-use sha2::{Digest, Sha256};
 
 use super::tree::{GENESIS_PREV_HASH, compute_event_canonical_hash};
 use super::{Event, EventLog, EventPayload, EventType};
@@ -73,10 +72,7 @@ pub fn sign_event(
 #[must_use]
 pub fn leaf_hash_from_event(event: &Event) -> [u8; 32] {
     let serialized = rmp_serde::to_vec(event).expect("event serialization should succeed");
-    let mut hasher = Sha256::new();
-    hasher.update([0x00]);
-    hasher.update(&serialized);
-    hasher.finalize().into()
+    crate::tree::rfc6962_leaf_hash(&serialized)
 }
 
 /// A test-only [`EventLogSigner`](crate::EventLogSigner) that wraps an Ed25519 signing key directly.

@@ -12572,7 +12572,7 @@
         "crates/scp-runtime-governance/src/helpers.rs",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs"
       ],
-      "description": "`05-contexts.md` §5.16.7 \"What it verifies\" check 5 and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Receiver processing\": a member client verifies each Commit in its verified chain in three steps, verify, authorize and append, running the first two before it merges against its own state as it stood before the Commit, reading no clock and no leaf timestamp. The running context runs the same checks before it appends (07 \"Commit order\"). SCP-335 is the pure check this story wires, SCP-336 signs and verifies the leaves, and RCTX-032 runs chain checks 1 to 4. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.7 \"What it verifies\" check 5 and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Receiver processing\": a member client verifies each Commit in its verified chain in three steps, verify, authorize and append, running the first two before it merges against its own state as it stood before the Commit, reading no clock and no leaf timestamp. The running context runs the same checks before it appends (07 \"Commit order\"). SCP-335 is the pure check this story wires and verifies a member's leaves, RCTX-060 verifies a context's own leaves, SCP-336 signs the member's leaves, and RCTX-032 runs chain checks 1 to 4. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "A table test of step 1 rejections shows each is rejected before merge with the receiver's state unchanged.",
         "Step 2 authorization rejections (capability, role registry, threshold) each reject the Commit, one test each.",
@@ -12802,7 +12802,8 @@
       "blockedBy": [
         "SCP-331",
         "SCP-332",
-        "SCP-338"
+        "SCP-338",
+        "RCTX-060"
       ],
       "sources": [
         {
@@ -12842,31 +12843,35 @@
     },
     {
       "id": "SCP-336",
-      "title": "Sign member-authored leaves under the member's identity key; mark context-leaf leaves \"#ctx\"",
+      "title": "Sign member-authored leaves through `MemberSigner` and delete the V1 `Event`",
       "gate": "gate-gov-commit",
       "priority": "P0",
       "severity": "critical",
       "status": "pending",
       "files": [
+        "crates/scp-event-log/src/leaf.rs",
         "crates/scp-event-log/src/lib.rs",
         "crates/scp-event-log/src/tree.rs",
-        "crates/scp-client/src/member.rs"
+        "crates/scp-event-log/tests/test_vectors.rs",
+        "crates/scp-client/src/member.rs",
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py"
       ],
-      "description": "`07-trust-validation-and-capabilities.md` §7.3.1 and §7.3.1.1 \"Author fields of a context leaf's leaves\", and `05-contexts.md` §5.16.6 \"Founding region\": `Event` gains `signing_key_id` and `key_state_head`, and its signature covers every field but itself under `\"SCP-EVENT-V2:\"`. A member-authored leaf carries a 64-byte signature that the member client's `MemberSigner` makes. A leaf that a context leaf authors carries `\"#ctx\"`, 32 zero bytes and 64 zero bytes, and verifies by derivation, not by signature. No production path appends an unsigned leaf. `GovernanceActionExecutedPayload` is the four-item array. RCTX-030 builds `MemberSigner`. No new operation is added. Module and file locations named here are indicators.",
+      "description": "`07-trust-validation-and-capabilities.md` §7.3.1 and §7.3.1.1, and `09-security-model.md` §9.5.2: a member-authored leaf is an `scp_event_log::leaf::Event` that `leaf::Event::member`, which SCP-335 adds, builds from the member's adopted key-state head and a 64-byte signature the member client's `MemberSigner` makes. The story moves every construction of the crate-root `scp_event_log::Event`, the `\"SCP-EVENT-V1:\"` form, to `leaf::Event` and deletes the crate-root type, so no production path appends an unsigned leaf, and spec 25 Vector 32 then prints the 9-element leaves under the `\"SCP-EVENT-V2:\"` preimage, as the §9.5.2 note assigns to this story. `GovernanceActionExecutedPayload` is the four-item array. RCTX-060 owns the leaf type and the context-leaf form, and RCTX-030 builds `MemberSigner`. No new operation is added. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "`Event` gains `signing_key_id` and `key_state_head`, and the signature covers every field but itself (`\"SCP-EVENT-V2:\"`).",
-        "A member-authored leaf carries a 64-byte signature from `MemberSigner`.",
-        "A context-leaf leaf carries `\"#ctx\"`, 32 zero bytes and 64 zero bytes, and verifies by derivation, not signature.",
+        "A member-authored leaf is a `leaf::Event` built by `leaf::Event::member` (added by SCP-335), carrying `#active`, the member's adopted key-state head from `KeyStateSource`, and a 64-byte signature from `MemberSigner`; every `scp_event_log::Event` construction moves to `scp_event_log::leaf::Event`, and the story deletes the crate-root `scp_event_log::Event`.",
         "`append_unsigned_event` and `signature: Vec::new()` have zero production occurrences.",
-        "`GovernanceActionExecutedPayload` is the four-item array."
+        "`GovernanceActionExecutedPayload` is the four-item array.",
+        "Spec 25 Vector 32 prints the 9-element leaves and the Merkle root that `scripts/gen-test-vectors-p256.py` and the Rust code produce under the `\"SCP-EVENT-V2:\"` preimage (`vector_32_typed_leaves_and_root`)."
       ],
       "actionItems": [
-        "Add the two `Event` fields and the V2 signature.",
-        "Sign member-authored leaves through `MemberSigner` and mark context-leaf leaves.",
-        "Delete the unsigned append path and add the tests the criteria name."
+        "Sign member-authored leaves through `MemberSigner` and `leaf::Event::member`.",
+        "Move every crate-root `Event` construction to `leaf::Event`, delete the crate-root type and the unsigned append path, and regenerate spec 25 Vector 32.",
+        "Make `GovernanceActionExecutedPayload` the four-item array and add the tests the criteria name."
       ],
       "blockedBy": [
-        "RCTX-030"
+        "RCTX-030",
+        "SCP-335"
       ],
       "sources": [
         {
@@ -12880,6 +12885,10 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.6 Genesis Record"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.5.2 Signed Structure Definitions"
         }
       ],
       "details": {}

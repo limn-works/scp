@@ -19,7 +19,12 @@
 //! # Types
 //!
 //! - [`EventLog`] -- The append-only Merkle tree per context.
-//! - [`Event`] -- A protocol event with actor, type, payload, and signature.
+//! - [`Event`] -- The retired `"SCP-EVENT-V1:"` event, which story SCP-336
+//!   deletes. New leaves use [`leaf::Event`].
+//! - [`leaf::Event`] -- The `"SCP-EVENT-V2:"` leaf of spec 09 §9.5.2, which a
+//!   running context appends, and [`leaf::ReceivedLeaf`], which
+//!   [`leaf::ReceivedLeaf::decode`] reads from received bytes and a
+//!   verification turns into a [`leaf::Event`].
 //! - [`EventType`] -- The 78 event type variants.
 //! - [`EventPayload`] -- Type-specific event data.
 //! - [`EventLogError`] -- Error type for event log operations.
@@ -32,6 +37,7 @@
 //! - [`tree::event_count`] -- Get the number of events in the log.
 
 pub mod checkpoint;
+pub mod leaf;
 pub mod metrics;
 pub mod payload;
 pub mod proof;

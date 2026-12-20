@@ -104,6 +104,7 @@ jobs:
           cargo nextest run --no-run -p scp-identity --lib
           cargo nextest run --no-run -p scp-testing --features openmls_basic_credential/test-utils,serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --test ffi_conformance --test trust
           cargo nextest run --no-run -p scp-event-log -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth --lib
+          cargo nextest run --no-run -p scp-event-log --features scp-event-log/testing,serde_json/unbounded_depth --test test_vectors
       # rust-test-napi-production, rust-build-pyo3-production,
       # rust-build-uniffi-production and uniffi-cdylib-linux.
       - name: Compile the production-configuration bridges
