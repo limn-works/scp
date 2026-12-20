@@ -21,8 +21,17 @@ import uniffi.scp.OutletKind
 import works.limn.scp.CustodyType
 import works.limn.scp.OutletDefinition
 import works.limn.scp.bridge.CoroutineBridge
+import java.io.File
+import java.security.MessageDigest
 
-fun outletInvocationExample(bridge: CoroutineBridge) = runBlocking {
+/**
+ * @param implementationArtifact The artifact that implements the outlet; its
+ *   SHA-256 is the registration's implementation hash (spec section 5.4.1).
+ */
+fun outletInvocationExample(
+    bridge: CoroutineBridge,
+    implementationArtifact: File,
+) = runBlocking {
     val operatorHandle = bridge.identity.create(CustodyType.ENCRYPTED_FILE)
     println("Operator handle: $operatorHandle")
 
@@ -31,6 +40,10 @@ fun outletInvocationExample(bridge: CoroutineBridge) = runBlocking {
         name = "weather",
         description = "Get current weather for a city",
         kind = OutletKind.ACTION,
+        readsContext = emptySet(),
+        declaredCapabilities = emptyList(),
+        messageCatalog = emptyList(),
+        implementationHashHex = MessageDigest.getInstance("SHA-256").digest(implementationArtifact.readBytes()).joinToString("") { "%02x".format(it) },
         inputSchemaJson = """{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}""",
         outputSchemaJson = """{"type":"object","properties":{"tempC":{"type":"number"},"condition":{"type":"string"}}}""",
         operatorDid = "did:dht:z6MkOperator",

@@ -2,8 +2,9 @@ import Foundation
 
 // OutletDefinition, OutletCostDefinition, and OutletVerificationResult are now defined by UniFFI in ScpBindings.swift.
 //
-// UniFFI OutletDefinition fields: name, description, inputSchemaJson, outputSchemaJson,
-//     operatorDid, testVectorsJson, implementationHash, cost
+// UniFFI OutletDefinition fields: name, description, kind, readsContext,
+//     declaredCapabilities, inputSchemaJson, outputSchemaJson, aggregateSchemaJson,
+//     operatorDid, testVectorsJson, implementationHash, cost, messageCatalog
 // UniFFI OutletCostDefinition fields: amount, currency, payee, costFormula
 // UniFFI OutletVerificationResult fields: outletId, passed, failures
 //

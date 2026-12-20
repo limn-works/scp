@@ -25,6 +25,9 @@ import {
   outletQuery,
   SCP,
 } from "@limn-works/scp-ts";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 /**
  * Read a field the native result object exposes, rejecting any other shape.
@@ -83,6 +86,16 @@ export async function toolsExample(
       name: "calculator",
       description: "A simple arithmetic calculator",
       kind: "query",
+      // The calculator reads no context content, exercises no capability
+      // through the invoker's handle, and has no message catalog.
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      // The SHA-256 of the artifact that implements the outlet; this example
+      // is its own implementation.
+      implementationHash: new Uint8Array(
+        createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest(),
+      ),
       inputSchema: {
         type: "object",
         properties: {

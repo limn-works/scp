@@ -3856,6 +3856,23 @@ impl ContextHandle {
     pub(crate) const fn instance_id(&self) -> u64 {
         self.instance_id
     }
+
+    /// The terms `outlet_register` stored under `outlet_id` on this handle.
+    ///
+    /// Test support only, not exported: the catalog and schema hash fixture
+    /// test of spec 25 §25.24.5 reads the stored terms back to hash them.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn registered_outlet_terms_for_test(
+        &self,
+        outlet_id: &str,
+    ) -> Option<scp_core::context::outlets::OutletRegistrationTerms> {
+        self.outlet_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(outlet_id)
+            .cloned()
+    }
 }
 
 #[uniffi::export]

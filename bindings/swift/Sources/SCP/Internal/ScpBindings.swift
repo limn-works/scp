@@ -12037,7 +12037,8 @@ public struct OutletCostDefinition {
      */
     public var amount: UInt64
     /**
-     * ISO 4217 or protocol-defined currency code.
+     * ISO 4217 or protocol-defined currency code: 3 or 4 printable ASCII
+     * characters (spec 19 §19.15.1).
      */
     public var currency: String
     /**
@@ -12056,7 +12057,8 @@ public struct OutletCostDefinition {
          * Cost per invocation in the smallest currency unit.
          */amount: UInt64, 
         /**
-         * ISO 4217 or protocol-defined currency code.
+         * ISO 4217 or protocol-defined currency code: 3 or 4 printable ASCII
+         * characters (spec 19 §19.15.1).
          */currency: String, 
         /**
          * DID of the payment recipient. May differ from `operator_did`.
@@ -12162,6 +12164,16 @@ public struct OutletDefinition {
      */
     public var kind: OutletKind
     /**
+     * The areas of context content the outlet's executor reads (§5.4.1
+     * `reads_context`). Empty: the executor reads none.
+     */
+    public var readsContext: [OutletReadArea]
+    /**
+     * §5.3.1 capability names the executor exercises through the invoker's
+     * handle, ascending by UTF-8 bytes with no repeats (§5.4.1).
+     */
+    public var declaredCapabilities: [String]
+    /**
      * JSON Schema for outlet input (as a JSON string).
      */
     public var inputSchemaJson: String
@@ -12169,6 +12181,11 @@ public struct OutletDefinition {
      * JSON Schema for outlet output (as a JSON string).
      */
     public var outputSchemaJson: String
+    /**
+     * JSON Schema of a streaming outlet's terminal aggregate (as a JSON
+     * string), absent for an outlet that declares none (§5.4.5).
+     */
+    public var aggregateSchemaJson: String?
     /**
      * DID of the outlet operator (responsible party).
      */
@@ -12178,13 +12195,17 @@ public struct OutletDefinition {
      */
     public var testVectorsJson: String?
     /**
-     * SHA-256 hash of the implementation binary (32 bytes).
+     * SHA-256 hash of the outlet's implementation artifact (32 bytes).
      */
-    public var implementationHash: Data?
+    public var implementationHash: Data
     /**
      * Optional per-invocation cost metadata (spec §5.4.1).
      */
     public var cost: OutletCostDefinition?
+    /**
+     * The wire-time message catalog, in the operator's order (§5.4.1).
+     */
+    public var messageCatalog: [OutletMessageTemplate]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -12201,11 +12222,23 @@ public struct OutletDefinition {
          * field on the Swift/Kotlin SDK `OutletDefinition`.
          */kind: OutletKind, 
         /**
+         * The areas of context content the outlet's executor reads (§5.4.1
+         * `reads_context`). Empty: the executor reads none.
+         */readsContext: [OutletReadArea], 
+        /**
+         * §5.3.1 capability names the executor exercises through the invoker's
+         * handle, ascending by UTF-8 bytes with no repeats (§5.4.1).
+         */declaredCapabilities: [String], 
+        /**
          * JSON Schema for outlet input (as a JSON string).
          */inputSchemaJson: String, 
         /**
          * JSON Schema for outlet output (as a JSON string).
          */outputSchemaJson: String, 
+        /**
+         * JSON Schema of a streaming outlet's terminal aggregate (as a JSON
+         * string), absent for an outlet that declares none (§5.4.5).
+         */aggregateSchemaJson: String?, 
         /**
          * DID of the outlet operator (responsible party).
          */operatorDid: String, 
@@ -12213,20 +12246,27 @@ public struct OutletDefinition {
          * Test vectors for integrity verification (serialized as JSON string).
          */testVectorsJson: String?, 
         /**
-         * SHA-256 hash of the implementation binary (32 bytes).
-         */implementationHash: Data?, 
+         * SHA-256 hash of the outlet's implementation artifact (32 bytes).
+         */implementationHash: Data, 
         /**
          * Optional per-invocation cost metadata (spec §5.4.1).
-         */cost: OutletCostDefinition?) {
+         */cost: OutletCostDefinition?, 
+        /**
+         * The wire-time message catalog, in the operator's order (§5.4.1).
+         */messageCatalog: [OutletMessageTemplate]) {
         self.name = name
         self.description = description
         self.kind = kind
+        self.readsContext = readsContext
+        self.declaredCapabilities = declaredCapabilities
         self.inputSchemaJson = inputSchemaJson
         self.outputSchemaJson = outputSchemaJson
+        self.aggregateSchemaJson = aggregateSchemaJson
         self.operatorDid = operatorDid
         self.testVectorsJson = testVectorsJson
         self.implementationHash = implementationHash
         self.cost = cost
+        self.messageCatalog = messageCatalog
     }
 }
 
@@ -12246,10 +12286,19 @@ extension OutletDefinition: Equatable, Hashable {
         if lhs.kind != rhs.kind {
             return false
         }
+        if lhs.readsContext != rhs.readsContext {
+            return false
+        }
+        if lhs.declaredCapabilities != rhs.declaredCapabilities {
+            return false
+        }
         if lhs.inputSchemaJson != rhs.inputSchemaJson {
             return false
         }
         if lhs.outputSchemaJson != rhs.outputSchemaJson {
+            return false
+        }
+        if lhs.aggregateSchemaJson != rhs.aggregateSchemaJson {
             return false
         }
         if lhs.operatorDid != rhs.operatorDid {
@@ -12264,6 +12313,9 @@ extension OutletDefinition: Equatable, Hashable {
         if lhs.cost != rhs.cost {
             return false
         }
+        if lhs.messageCatalog != rhs.messageCatalog {
+            return false
+        }
         return true
     }
 
@@ -12271,12 +12323,16 @@ extension OutletDefinition: Equatable, Hashable {
         hasher.combine(name)
         hasher.combine(description)
         hasher.combine(kind)
+        hasher.combine(readsContext)
+        hasher.combine(declaredCapabilities)
         hasher.combine(inputSchemaJson)
         hasher.combine(outputSchemaJson)
+        hasher.combine(aggregateSchemaJson)
         hasher.combine(operatorDid)
         hasher.combine(testVectorsJson)
         hasher.combine(implementationHash)
         hasher.combine(cost)
+        hasher.combine(messageCatalog)
     }
 }
 
@@ -12292,12 +12348,16 @@ public struct FfiConverterTypeOutletDefinition: FfiConverterRustBuffer {
                 name: FfiConverterString.read(from: &buf), 
                 description: FfiConverterString.read(from: &buf), 
                 kind: FfiConverterTypeOutletKind.read(from: &buf), 
+                readsContext: FfiConverterSequenceTypeOutletReadArea.read(from: &buf), 
+                declaredCapabilities: FfiConverterSequenceString.read(from: &buf), 
                 inputSchemaJson: FfiConverterString.read(from: &buf), 
                 outputSchemaJson: FfiConverterString.read(from: &buf), 
+                aggregateSchemaJson: FfiConverterOptionString.read(from: &buf), 
                 operatorDid: FfiConverterString.read(from: &buf), 
                 testVectorsJson: FfiConverterOptionString.read(from: &buf), 
-                implementationHash: FfiConverterOptionData.read(from: &buf), 
-                cost: FfiConverterOptionTypeOutletCostDefinition.read(from: &buf)
+                implementationHash: FfiConverterData.read(from: &buf), 
+                cost: FfiConverterOptionTypeOutletCostDefinition.read(from: &buf), 
+                messageCatalog: FfiConverterSequenceTypeOutletMessageTemplate.read(from: &buf)
         )
     }
 
@@ -12305,12 +12365,16 @@ public struct FfiConverterTypeOutletDefinition: FfiConverterRustBuffer {
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterString.write(value.description, into: &buf)
         FfiConverterTypeOutletKind.write(value.kind, into: &buf)
+        FfiConverterSequenceTypeOutletReadArea.write(value.readsContext, into: &buf)
+        FfiConverterSequenceString.write(value.declaredCapabilities, into: &buf)
         FfiConverterString.write(value.inputSchemaJson, into: &buf)
         FfiConverterString.write(value.outputSchemaJson, into: &buf)
+        FfiConverterOptionString.write(value.aggregateSchemaJson, into: &buf)
         FfiConverterString.write(value.operatorDid, into: &buf)
         FfiConverterOptionString.write(value.testVectorsJson, into: &buf)
-        FfiConverterOptionData.write(value.implementationHash, into: &buf)
+        FfiConverterData.write(value.implementationHash, into: &buf)
         FfiConverterOptionTypeOutletCostDefinition.write(value.cost, into: &buf)
+        FfiConverterSequenceTypeOutletMessageTemplate.write(value.messageCatalog, into: &buf)
     }
 }
 
@@ -12327,6 +12391,92 @@ public func FfiConverterTypeOutletDefinition_lift(_ buf: RustBuffer) throws -> O
 #endif
 public func FfiConverterTypeOutletDefinition_lower(_ value: OutletDefinition) -> RustBuffer {
     return FfiConverterTypeOutletDefinition.lower(value)
+}
+
+
+/**
+ * One entry of an outlet's wire-time message catalog (spec 05 §5.4.1,
+ * §5.4.4).
+ */
+public struct OutletMessageTemplate {
+    /**
+     * The catalog key, matching the §5.4.1 key grammar.
+     */
+    public var key: String
+    /**
+     * The template text, at most 1,024 UTF-8 bytes.
+     */
+    public var template: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The catalog key, matching the §5.4.1 key grammar.
+         */key: String, 
+        /**
+         * The template text, at most 1,024 UTF-8 bytes.
+         */template: String) {
+        self.key = key
+        self.template = template
+    }
+}
+
+#if compiler(>=6)
+extension OutletMessageTemplate: Sendable {}
+#endif
+
+
+extension OutletMessageTemplate: Equatable, Hashable {
+    public static func ==(lhs: OutletMessageTemplate, rhs: OutletMessageTemplate) -> Bool {
+        if lhs.key != rhs.key {
+            return false
+        }
+        if lhs.template != rhs.template {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(key)
+        hasher.combine(template)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOutletMessageTemplate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OutletMessageTemplate {
+        return
+            try OutletMessageTemplate(
+                key: FfiConverterString.read(from: &buf), 
+                template: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OutletMessageTemplate, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.key, into: &buf)
+        FfiConverterString.write(value.template, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletMessageTemplate_lift(_ buf: RustBuffer) throws -> OutletMessageTemplate {
+    return try FfiConverterTypeOutletMessageTemplate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletMessageTemplate_lower(_ value: OutletMessageTemplate) -> RustBuffer {
+    return FfiConverterTypeOutletMessageTemplate.lower(value)
 }
 
 
@@ -16924,6 +17074,107 @@ extension OutletKind: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
+ * One area of context content an outlet's executor reads (spec 05 §5.4.1
+ * `ContextReadAreas`). An outlet definition lists the areas it reads; the
+ * bridge converts the list to the bit set.
+ */
+
+public enum OutletReadArea {
+    
+    /**
+     * The context's messages (`0x01`).
+     */
+    case messages
+    /**
+     * The context's event log (`0x02`).
+     */
+    case eventLog
+    /**
+     * The context's membership and roles (`0x04`).
+     */
+    case membership
+    /**
+     * The context's outlet registry (`0x08`).
+     */
+    case outletRegistry
+}
+
+
+#if compiler(>=6)
+extension OutletReadArea: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOutletReadArea: FfiConverterRustBuffer {
+    typealias SwiftType = OutletReadArea
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OutletReadArea {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .messages
+        
+        case 2: return .eventLog
+        
+        case 3: return .membership
+        
+        case 4: return .outletRegistry
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OutletReadArea, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .messages:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .eventLog:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .membership:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .outletRegistry:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletReadArea_lift(_ buf: RustBuffer) throws -> OutletReadArea {
+    return try FfiConverterTypeOutletReadArea.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletReadArea_lower(_ value: OutletReadArea) -> RustBuffer {
+    return FfiConverterTypeOutletReadArea.lower(value)
+}
+
+
+extension OutletReadArea: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
  * The push service whose wake signal `push_handle_wake` checks.
  */
 
@@ -20379,6 +20630,31 @@ fileprivate struct FfiConverterSequenceTypeMcpOutletInfo: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeOutletMessageTemplate: FfiConverterRustBuffer {
+    typealias SwiftType = [OutletMessageTemplate]
+
+    public static func write(_ value: [OutletMessageTemplate], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOutletMessageTemplate.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OutletMessageTemplate] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OutletMessageTemplate]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOutletMessageTemplate.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypePublishResult: FfiConverterRustBuffer {
     typealias SwiftType = [PublishResult]
 
@@ -20446,6 +20722,31 @@ fileprivate struct FfiConverterSequenceTypeWakeContextFailure: FfiConverterRustB
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeWakeContextFailure.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOutletReadArea: FfiConverterRustBuffer {
+    typealias SwiftType = [OutletReadArea]
+
+    public static func write(_ value: [OutletReadArea], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOutletReadArea.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OutletReadArea] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OutletReadArea]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOutletReadArea.read(from: &buf))
         }
         return seq
     }

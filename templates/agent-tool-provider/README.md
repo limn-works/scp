@@ -47,12 +47,23 @@ Every call is a method on one `SCP` instance, which the `async with` block shuts
 An outlet is an `OutletDefinition` with JSON Schema for input and output validation:
 
 ```python
-from scp_sdk import OutletDefinition, OutletKind, TestVector
+import hashlib
+from pathlib import Path
+
+from scp_sdk import OutletDefinition, OutletKind, OutletReadArea, TestVector
 
 definition = OutletDefinition(
     name="my_tool",
     description="What it does",
     kind=OutletKind.Query,
+    # The areas of context content the tool reads, e.g. {OutletReadArea.Messages}.
+    reads_context=frozenset(),
+    # The capability names it exercises through the invoker's handle, ascending.
+    declared_capabilities=[],
+    # Its message templates, e.g. [OutletMessageTemplate(key="done", template="Done.")].
+    message_catalog=[],
+    # The SHA-256 of the artifact that implements the tool.
+    implementation_hash=hashlib.sha256(Path("my_tool.py").read_bytes()).digest(),
     input_schema={
         "type": "object",
         "properties": {

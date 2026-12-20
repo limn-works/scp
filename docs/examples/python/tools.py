@@ -15,6 +15,7 @@ Usage:
 """
 
 import asyncio
+import hashlib
 import os
 from pathlib import Path
 
@@ -71,6 +72,14 @@ async def main() -> None:
             name="calculator",
             description="A simple arithmetic calculator",
             kind=OutletKind.Query,
+            # The calculator reads no context content, exercises no capability
+            # through the invoker's handle, and has no message catalog.
+            reads_context=frozenset(),
+            declared_capabilities=[],
+            message_catalog=[],
+            # The SHA-256 of the artifact that implements the outlet; this
+            # example is its own implementation.
+            implementation_hash=hashlib.sha256(Path(__file__).read_bytes()).digest(),
             input_schema={
                 "type": "object",
                 "properties": {

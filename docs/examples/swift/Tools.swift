@@ -15,6 +15,7 @@
 /// Usage:
 ///   try await ToolsExample.run(provider: myProvider, storagePassphrase: passphrase)
 
+import CryptoKit
 import Foundation
 import SCP
 
@@ -56,10 +57,15 @@ enum ToolsExample {
         print("Context: \(handle.contextId())")
 
         // 3. Define a calculator outlet with JSON schemas and test vectors.
+        let implementationSource = try Data(contentsOf: URL(fileURLWithPath: #filePath))
         let calculator = OutletDefinition(
             name: "calculator",
             description: "A simple arithmetic calculator",
             kind: .query,
+            // The calculator reads no context content and exercises no
+            // capability through the invoker's handle.
+            readsContext: [],
+            declaredCapabilities: [],
             inputSchemaJson: """
             {
                 "type": "object",
@@ -78,6 +84,7 @@ enum ToolsExample {
                 "required": ["result"]
             }
             """,
+            aggregateSchemaJson: nil,
             operatorDid: operatorIdentity.did(),
             testVectorsJson: """
             [
@@ -85,8 +92,11 @@ enum ToolsExample {
                 {"input": {"a": 7, "b": 3, "op": "mul"}, "expected_output": {"result": 21}, "description": "7 * 3 = 21"}
             ]
             """,
-            implementationHash: nil,
-            cost: nil
+            // The SHA-256 of the artifact that implements the outlet; this
+            // example is its own implementation.
+            implementationHash: Data(SHA256.hash(data: implementationSource)),
+            cost: nil,
+            messageCatalog: []
         )
 
         // 4. Register the outlet. The returned id names it in every later call.
