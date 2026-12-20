@@ -501,6 +501,16 @@ def plant_relay_era_entry_field(generated: str) -> str:
     return "\n".join(lines)
 
 
+def without_lines(generated: str, prefix: str) -> str:
+    """Drops every generated line that starts with `prefix`, so a guard that
+    requires the line has nothing to read."""
+    kept = [line for line in generated.splitlines() if not line.startswith(prefix)]
+    assert len(kept) < len(generated.splitlines()), (
+        f"no generated line starts with {prefix}"
+    )
+    return "\n".join(kept)
+
+
 def self_test(generated: str) -> int:
     """Plants one changed digit per case and requires a report that names the plant."""
     spec = SPEC.read_text(encoding="utf-8")
@@ -623,6 +633,14 @@ def self_test(generated: str) -> int:
         "a relay-era bridgeTarget field on a Vector 48 entry": (
             bridge_target_problems(plant_relay_era_entry_field(generated)),
             "vector_48.entry_0.bridgeTarget",
+        ),
+        "a generator run that emits no Vector 70 bridge target": (
+            bridge_target_problems(without_lines(generated, PUSH_BRIDGE_TARGET)),
+            f"emits no {PUSH_BRIDGE_TARGET}",
+        ),
+        "a generator run that emits no Vector 48 entry field": (
+            bridge_target_problems(without_lines(generated, "vector_48.entry_")),
+            "emits no vector_48 entry field",
         ),
     }
     missed = [
