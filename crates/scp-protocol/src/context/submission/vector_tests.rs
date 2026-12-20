@@ -8,6 +8,8 @@ use scp_did::Identifier;
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::crypto::anchored_key::AnchoredKeyError;
+use crate::test_kel::incept;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -115,6 +117,19 @@ fn member() -> Identifier {
     )
 }
 
+/// Vector 101's `genesis_hash`, held.
+fn held() -> TestResult<HeldGenesis> {
+    Ok(HeldGenesis::for_testing(array(GENESIS_HASH)?))
+}
+
+/// The member role against `genesis`.
+const fn member_input(genesis: &HeldGenesis) -> CheckInput<'_> {
+    CheckInput {
+        genesis,
+        sender_role: SenderRole::Member,
+    }
+}
+
 #[test]
 fn submit_ad_matches_vector_115() -> TestResult {
     let message_ad = SubmitAd::new(SubmitAdFields {
@@ -156,10 +171,15 @@ fn submission_matches_vector_115() -> TestResult {
         array(MESSAGE_SUBMISSION_HASH)?
     );
     assert_eq!(Submission::decode(&bytes(MESSAGE_SUBMISSION)?)?, submission);
-    let CheckedHeader::Message { ad } = submission.check_header()? else {
+    let checked = submission.clone().check(member_input(&held()?))?;
+    let CheckedKind::Message { ad } = checked.kind() else {
         return Err("Vector 115's message checks as a message".into());
     };
     assert_eq!(ad.encode().to_vec(), bytes(MESSAGE_AD)?);
+    assert_eq!(
+        checked.receipt_subject(),
+        ReceiptSubject::Hash(array(MESSAGE_SUBMISSION_HASH)?)
+    );
     let header = MlsMessageHeader::decode(&submission.mls)?;
     assert_eq!(header.authenticated_data, bytes(MESSAGE_AD)?.as_slice());
     assert_eq!(header.epoch, 1);
@@ -204,10 +224,22 @@ fn subscriber_digest_matches_vector_116() -> TestResult {
         side: Vec::new(),
         mls: bytes(ENVELOPE)?,
     };
-    assert_eq!(submission.check_subscriber()?, envelope);
     assert_eq!(
         submission.submission_hash()?,
         array(SUBSCRIBER_SUBMISSION_HASH)?
+    );
+    // Vector 116 gives the subscriber no key-event log, so `check` in the
+    // subscriber role passes the header comparison and stops at the key
+    // lookup under another identity's state; the signature verified above.
+    let other = incept(0x05, 0x06, 0x07)?.resolved()?;
+    assert_eq!(
+        submission.check(CheckInput {
+            genesis: &held()?,
+            sender_role: SenderRole::Subscriber { key_state: &other },
+        }),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::Key(AnchoredKeyError::IdentityMismatch)
+        ))
     );
     Ok(())
 }
@@ -234,16 +266,20 @@ fn resubmission_matches_vector_115() -> TestResult {
     assert_eq!(resubmission.encode()?, bytes(RESUBMISSION)?);
     assert_eq!(Submission::decode(&bytes(RESUBMISSION)?)?, resubmission);
     assert_eq!(
-        resubmission.refusal_hash()?,
+        resubmission.submission_hash()?,
         array(RESUBMISSION_REFUSAL_HASH)?
     );
+    let held = held()?;
+    let checked = resubmission.check(member_input(&held))?;
     assert_eq!(
-        resubmission.receipt_hash()?,
-        array(MESSAGE_SUBMISSION_HASH)?
+        checked.receipt_subject(),
+        ReceiptSubject::Hash(array(MESSAGE_SUBMISSION_HASH)?)
     );
-    let CheckedHeader::Resubmission { inner, .. } = resubmission.check_header()? else {
+    let CheckedKind::Resubmission { inner } = checked.kind() else {
         return Err("Vector 115's resubmission checks as a resubmission".into());
     };
-    assert_eq!(inner.encode()?, bytes(MESSAGE_SUBMISSION)?);
+    assert_eq!(inner.submission().encode()?, bytes(MESSAGE_SUBMISSION)?);
+    let alone = Submission::decode(&bytes(MESSAGE_SUBMISSION)?)?.check(member_input(&held))?;
+    assert_eq!(**inner, alone);
     Ok(())
 }
