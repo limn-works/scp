@@ -32,7 +32,7 @@ use crate::context::roles::{
     check_threshold_counts, genesis_role_definitions, restore_member, suspend_member,
 };
 use crate::economy::types::{
-    CostSchedule, CurrencyCode, EconomicPolicy, PricingFormula, PricingVariable, SubscriptionCost,
+    CostSchedule, EconomicPolicy, PricingFormula, PricingVariable, SubscriptionCost,
 };
 use crate::jcs;
 
@@ -357,10 +357,6 @@ pub enum GovernanceStateError {
 /// `05-contexts.md` §5.12.3.5.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EconomicPolicyFormError {
-    /// A `CurrencyCode` is not 3 or 4 ASCII characters followed only by NUL
-    /// padding (general rule 3).
-    #[error("currency code {0:?} is not 3 or 4 ASCII characters with NUL padding")]
-    CurrencyCode([u8; 4]),
     /// A list is not in ascending order of its elements' RFC 8785 forms, or
     /// repeats one (general rule 7).
     #[error("{field} is not in ascending order of RFC 8785 forms with no repeat")]
@@ -432,7 +428,7 @@ fn economic_policy_form(policy: &EconomicPolicy) -> Result<Vec<u8>, EconomicPoli
     }
     let value = serde_json::json!({
         "locked": locked,
-        "cost_schedule": cost_schedule_form(cost_schedule)?,
+        "cost_schedule": cost_schedule_form(cost_schedule),
         "payment_adapters": ascending_list(
             "payment_adapters",
             payment_adapters.iter().map(|adapter| serde_json::json!(adapter)),
@@ -443,9 +439,9 @@ fn economic_policy_form(policy: &EconomicPolicy) -> Result<Vec<u8>, EconomicPoli
     canonical(&value)
 }
 
-fn cost_schedule_form(
-    schedule: &CostSchedule,
-) -> Result<serde_json::Value, EconomicPolicyFormError> {
+/// A `CostSchedule`'s form. Its currencies are 3 or 4 printable ASCII
+/// characters (general rule 3) by `CurrencyCode`'s construction.
+fn cost_schedule_form(schedule: &CostSchedule) -> serde_json::Value {
     let CostSchedule {
         currency,
         per_message,
@@ -454,29 +450,29 @@ fn cost_schedule_form(
         per_period,
         per_byte_stored,
     } = schedule;
-    Ok(serde_json::json!({
-        "currency": currency_form(*currency)?,
+    serde_json::json!({
+        "currency": currency.as_str(),
         "per_message": per_message,
         "per_outlet_call": per_outlet_call,
         "per_join": per_join,
-        "per_period": per_period.as_ref().map(subscription_form).transpose()?,
+        "per_period": per_period.as_ref().map(subscription_form),
         "per_byte_stored": per_byte_stored,
-    }))
+    })
 }
 
-fn subscription_form(
-    cost: &SubscriptionCost,
-) -> Result<serde_json::Value, EconomicPolicyFormError> {
+/// A `SubscriptionCost`'s form. Its currency is 3 or 4 printable ASCII
+/// characters (general rule 3) by `CurrencyCode`'s construction.
+fn subscription_form(cost: &SubscriptionCost) -> serde_json::Value {
     let SubscriptionCost {
         amount,
         period,
         currency,
     } = cost;
-    Ok(serde_json::json!({
+    serde_json::json!({
         "amount": amount,
         "period": period,
-        "currency": currency_form(*currency)?,
-    }))
+        "currency": currency.as_str(),
+    })
 }
 
 fn pricing_formula_form(
@@ -516,22 +512,6 @@ fn pricing_formula_form(
         "cap": cap,
         "floor": floor,
     }))
-}
-
-/// A `CurrencyCode` as its 3 or 4 ASCII characters (general rule 3). The
-/// characters run up to the first NUL, so a character after a NUL leaves
-/// fewer than 3 and is refused.
-fn currency_form(code: CurrencyCode) -> Result<String, EconomicPolicyFormError> {
-    let bytes = code.0;
-    let len = bytes
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(bytes.len());
-    let text = &bytes[..len];
-    if !(3..=4).contains(&len) || !text.iter().all(u8::is_ascii_graphic) {
-        return Err(EconomicPolicyFormError::CurrencyCode(bytes));
-    }
-    Ok(text.iter().map(|&byte| char::from(byte)).collect())
 }
 
 /// `elements` as a JSON array, when their RFC 8785 forms are strictly
