@@ -56,10 +56,17 @@ const SUBMISSION_FIXED_LEN: usize = 1 + 1 + 1 + 32 + 32 + 4 + 8 + 4 + 4;
 
 const _: () = assert!(SUBMISSION_FIXED_LEN == 87);
 
-/// The length of a Commit's governance leaf block
-/// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Wire placement"):
-/// 4 + 1 + 12 + 4 + 32,784 bytes.
-pub const GOVERNANCE_LEAF_BLOCK_LEN: usize = 32_805;
+/// The length of a Commit's governance leaf block.
+///
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1 "Canonical encoding":
+/// magic (4), version (1), nonce (12), `ciphertext_len` (4) and the
+/// 32,784-byte ciphertext. The block is the last 32,805 bytes of a
+/// member Commit's `authenticated_data`, and the whole of it in a Commit
+/// whose committer is its context's context leaf (§7.3.1.1 "Wire
+/// placement").
+pub const GOVERNANCE_LEAF_BLOCK_LEN: usize = 4 + 1 + 12 + 4 + 32_784;
+
+const _: () = assert!(GOVERNANCE_LEAF_BLOCK_LEN == 32_805);
 
 /// The `authenticated_data` a member Commit carries: `ad ‖ block`.
 pub const MEMBER_COMMIT_AAD_LEN: usize = SUBMIT_AD_LEN + GOVERNANCE_LEAF_BLOCK_LEN;

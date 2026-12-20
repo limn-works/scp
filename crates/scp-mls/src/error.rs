@@ -364,7 +364,7 @@ pub enum GovernanceLeafBlockError {
     /// The block is not 21 + `ciphertext_len` bytes.
     #[error(
         "block is {len} bytes, expected {expected}",
-        expected = crate::governance_leaf_block::GOVERNANCE_LEAF_BLOCK_LEN
+        expected = scp_protocol::context::GOVERNANCE_LEAF_BLOCK_LEN
     )]
     WrongLength {
         /// The block length.
