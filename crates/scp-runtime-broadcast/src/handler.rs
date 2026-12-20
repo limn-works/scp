@@ -3881,46 +3881,216 @@ mod tests {
         );
     }
 
-    /// A rejected TTL extension is the one dispatch that advances the cell's
-    /// `mutation_epoch` without applying a governance effect: `execute_extend_ttl`
-    /// appends and credits a `TtlExtensionRejected` leaf, then returns
-    /// `PermissionDenied` with the TTL unchanged. `execute_governance_action`
-    /// keeps the replay marker (a retry would append a second rejection leaf on
-    /// this member only, which §9.9.3 of the security-model spec reads as
-    /// equivocation) and must NOT run finalize: a `GovernanceActionExecuted`
-    /// leaf and the executed event each record an extension that §5.10.1 step 6
-    /// of the contexts spec says failed. The consumed proposal still leaves
-    /// `approved_proposals`: that entry tracks conflicts, not completion.
-    /// Before the fix, finalize ran on every post-effect error, so the log
-    /// carried `TtlExtensionRejected` followed by `GovernanceActionExecuted` for
-    /// the same proposal id.
-    #[tokio::test]
-    async fn unanimity_rejected_extend_ttl_keeps_marker_and_appends_no_executed_leaf() {
-        use scp_protocol::context::governance::GovernanceAction;
+    /// The second member of the two-member TTL fixture below.
+    const SECOND_MEMBER_DID: &str = SUBSCRIBER_DID;
 
-        let (deps, appends) = build_deps().await;
+    /// The second member's signing key, which the unanimity engine below
+    /// resolves for `SECOND_MEMBER_DID`.
+    fn second_member_key() -> SigningKey {
+        SigningKey::from_bytes(&[0x22; 32])
+    }
+
+    /// The TTL the two-member fixture gives its context, and the extension
+    /// the tests below propose.
+    const FIXTURE_TTL_SECS: u64 = 3_600;
+    const EXTENSION_SECS: u64 = 1_800;
+
+    /// An active two-member context (the creator and `SECOND_MEMBER_DID`) with
+    /// a TTL of `FIXTURE_TTL_SECS`, whose recorded deadline is the convergent
+    /// create base `creation + ttl` that `StartTtlTimer` arms at creation.
+    fn two_member_ttl_state() -> (PerContextState, String) {
         let (mut state, ctx_hex) =
             build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
+        state.handle = scp_runtime_core::context::ContextHandle::new(
+            ctx_hex.clone(),
+            scp_protocol::context::ContextParams {
+                ttl: Some(std::time::Duration::from_secs(FIXTURE_TTL_SECS)),
+                ..Default::default()
+            },
+        );
+        state
+            .handle
+            .transition_to(&ContextState::Active)
+            .expect("activate");
+        state.ttl_mut().timer.deadline_unix_secs =
+            Some(state.creation_timestamp_secs + FIXTURE_TTL_SECS);
+        state.membership.add_member(
+            DID(SECOND_MEMBER_DID.to_owned()),
+            "member".to_owned(),
+            vec![],
+        );
+        (state, ctx_hex)
+    }
+
+    /// The `GovernanceContext` both engines below see: the two members at the
+    /// time `seed_approved_proposal` uses, so a proposal of the same action by
+    /// the creator gets the same id in either engine (the id hashes the
+    /// context, the proposer, the action and `created_at`, not the model).
+    fn two_member_governance_context(
+        ctx_hex: &str,
+    ) -> scp_protocol::context::governance::GovernanceContext {
+        scp_protocol::context::governance::GovernanceContext {
+            quorum: scp_protocol::context::governance::GovernanceRoster::single_admin(DID(
+                CREATOR_DID.to_owned(),
+            )),
+            context_id: ctx_hex.to_owned(),
+            members: vec![
+                (DID(CREATOR_DID.to_owned()), "admin".to_owned()),
+                (DID(SECOND_MEMBER_DID.to_owned()), "member".to_owned()),
+            ],
+            current_epoch: Some(0),
+            now: 1_700_000_000,
+        }
+    }
+
+    /// A unanimity engine over both members whose `ExtendTtl` proposal the
+    /// creator proposed and the second member approved, so the engine holds it
+    /// `Approved` with both members' verified approvals.
+    fn engine_with_both_approvals(
+        ctx_hex: &str,
+    ) -> (
+        Box<dyn scp_protocol::context::governance::GovernanceEngine>,
+        scp_protocol::context::governance::ProposalId,
+    ) {
+        use scp_protocol::context::governance::unanimity::UnanimityEngine;
+        use scp_protocol::context::governance::{GovernanceAction, KeyResolver, ProposalStatus};
+        let creator_vk = creator_key().verifying_key();
+        let member_vk = second_member_key().verifying_key();
+        let resolver: KeyResolver =
+            Arc::new(
+                move |did: &DID, kid: SigningKeyId| match (did.as_ref(), kid) {
+                    (CREATOR_DID, SigningKeyId::Active) => Some(creator_vk),
+                    (SECOND_MEMBER_DID, SigningKeyId::Active) => Some(member_vk),
+                    _ => None,
+                },
+            );
+        let mut engine = UnanimityEngine::new(
+            vec![
+                DID(CREATOR_DID.to_owned()),
+                DID(SECOND_MEMBER_DID.to_owned()),
+            ],
+            172_800,
+            resolver,
+        )
+        .expect("unanimity engine");
+        let context = two_member_governance_context(ctx_hex);
+        let (proposal, _events) = engine
+            .propose(
+                &DID(CREATOR_DID.to_owned()),
+                GovernanceAction::ExtendTtl {
+                    additional_secs: EXTENSION_SECS,
+                },
+                &context,
+                &creator_key(),
+            )
+            .expect("the creator proposes the extension");
+        let (status, _events) = engine
+            .approve(
+                &proposal.proposal_id,
+                &DID(SECOND_MEMBER_DID.to_owned()),
+                &context,
+                &second_member_key(),
+            )
+            .expect("the second member approves");
+        assert_eq!(status, ProposalStatus::Approved, "both members approved");
+        (Box::new(engine), proposal.proposal_id)
+    }
+
+    /// The `TtlExtended` leaves among the recorded leaves.
+    fn ttl_extended_leaves(recorded: &RecordedLeaves) -> Vec<Vec<u8>> {
+        recorded
+            .read()
+            .expect("recorded leaves lock")
+            .iter()
+            .filter(|(event_type, _)| *event_type == scp_event_log::EventType::TtlExtended)
+            .map(|(_, bytes)| bytes.clone())
+            .collect()
+    }
+
+    /// Spec 05 §5.10.1: a two-member context extends its TTL only through an
+    /// `ExtendTtl` whose executing Commit carries both members' approvals. The
+    /// proposal executes through `execute_governance_action`, the entry every
+    /// executing path takes; the deadline rises by `additional_secs` from the
+    /// convergent create base, exactly one `TtlExtended` leaf lands, and its
+    /// `consenting_members` lists both identifiers sorted.
+    #[tokio::test]
+    async fn two_member_extend_ttl_with_both_approvals_appends_one_ttl_extended_leaf() {
+        let (deps, _appends, recorded) = build_deps_recording().await;
+        let (mut state, ctx_hex) = two_member_ttl_state();
+        let (engine, proposal_id) = engine_with_both_approvals(&ctx_hex);
+        state.governance_mut().engine = engine;
+        let deadline_before = state.ttl().timer.deadline_unix_secs;
+        let mut cell = ClassSCell::new_for_test(state);
+        recorded.write().expect("recorded leaves lock").clear();
+
+        scp_runtime_governance::testing_access::execute_governance_action(
+            &mut cell,
+            &deps,
+            &ctx_hex,
+            &proposal_id,
+            Some(&DID(CREATOR_DID.to_owned())),
+            None,
+            None,
+        )
+        .await
+        .expect("an extension carrying both members' approvals executes");
+
+        let base = deadline_before.expect("the fixture arms the create base");
+        assert_eq!(
+            cell.ttl().timer.deadline_unix_secs,
+            Some(base + EXTENSION_SECS),
+            "the deadline rises by additional_secs"
+        );
+        let leaves = ttl_extended_leaves(&recorded);
+        assert_eq!(leaves.len(), 1, "exactly one TtlExtended leaf lands");
+        let payload: scp_event_log::payload::TtlExtendedPayload =
+            scp_event_log::payload::decode_payload(&scp_event_log::EventPayload {
+                data: leaves[0].clone(),
+            })
+            .expect("the leaf decodes as TtlExtendedPayload");
+        assert_eq!(payload.old_deadline_unix, base);
+        assert_eq!(payload.new_deadline_unix, base + EXTENSION_SECS);
+        assert_eq!(payload.proposal_id, proposal_id);
+        assert_eq!(
+            payload.consenting_members,
+            vec![
+                "did:example:broadcast-creator".to_owned(),
+                "did:example:broadcast-subscriber".to_owned(),
+            ],
+            "consenting_members lists both members, sorted"
+        );
+    }
+
+    /// Spec 05 §5.10.1 step 6: an extension short of a member's approval never
+    /// executes and nothing records it. In a two-member context whose
+    /// single-admin proposal carries only the creator's approval,
+    /// `execute_governance_action` returns `PermissionDenied`, the deadline and
+    /// the log are unchanged (no `TtlExtensionRejected` and no
+    /// `GovernanceActionExecuted` leaf), nothing is credited to
+    /// `checkpoint_events_since`, and the replay marker is dropped. The same
+    /// proposal id, once the engine holds it with both approvals, then executes
+    /// and appends one `TtlExtended` leaf.
+    #[tokio::test]
+    async fn extend_ttl_short_of_an_approval_changes_nothing() {
+        use scp_protocol::context::governance::GovernanceAction;
+
+        let (deps, appends, recorded) = build_deps_recording().await;
+        let (mut state, ctx_hex) = two_member_ttl_state();
         let proposal_id = seed_approved_proposal(
             &mut state,
             &ctx_hex,
             GovernanceAction::ExtendTtl {
-                additional_secs: 3_600,
+                additional_secs: EXTENSION_SECS,
             },
         );
         seed_conflict_tracking_entry(&mut state, &proposal_id);
+        let deadline_before = state.ttl().timer.deadline_unix_secs;
         let mut cell = ClassSCell::new_for_test(state);
-        // A member the single-admin proposal carries no approval for, so the
-        // unanimity check finds one consent missing.
-        cell.class_c_view().membership_class_c_mut().add_member(
-            DID(SUBSCRIBER_DID.to_owned()),
-            "member".to_owned(),
-            vec![],
-        );
         appends.store(0, Ordering::SeqCst);
+        recorded.write().expect("recorded leaves lock").clear();
         reset_leaf_counter(&mut cell);
 
-        let first = scp_runtime_governance::testing_access::execute_governance_action(
+        let refused = scp_runtime_governance::testing_access::execute_governance_action(
             &mut cell,
             &deps,
             &ctx_hex,
@@ -3933,38 +4103,52 @@ mod tests {
 
         assert!(
             matches!(
-                &first,
-                Err(ContextError::PermissionDenied(msg)) if msg.contains("unanimous consent")
+                &refused,
+                Err(ContextError::PermissionDenied(msg)) if msg.contains("1 of 2 members")
             ),
-            "the unanimity rejection must reach the caller unchanged; got {first:?}"
+            "one of two members has not approved; got {refused:?}"
+        );
+        assert_eq!(
+            cell.ttl().timer.deadline_unix_secs,
+            deadline_before,
+            "the deadline is unchanged"
         );
         assert_eq!(
             appends.load(Ordering::SeqCst),
-            1,
-            "exactly the `TtlExtensionRejected` leaf lands: a second leaf would be \
-             the `GovernanceActionExecuted` leaf finalize appends, which records \
-             an extension that did not happen"
+            0,
+            "no leaf lands: neither a TtlExtensionRejected nor a GovernanceActionExecuted leaf"
         );
         assert_eq!(
-            cell.checkpoint_events_since, 1,
-            "the rejection leaf is credited once and the executed leaf never lands"
-        );
-        assert!(
-            cell.governance()
-                .class_s
-                .executed_proposals
-                .contains_key(&proposal_id),
-            "a rejected attempt consumes the proposal: the replay marker stays"
+            cell.checkpoint_events_since, 0,
+            "nothing is credited to checkpoint_events_since"
         );
         assert!(
             !cell
                 .governance()
+                .class_s
+                .executed_proposals
+                .contains_key(&proposal_id),
+            "the replay marker is dropped, so the proposal stays executable"
+        );
+        assert!(
+            cell.governance()
                 .approved_proposals
                 .contains_key(&proposal_id),
-            "a rejected attempt consumes the proposal: it leaves `approved_proposals`"
+            "the proposal stays in approved_proposals"
         );
 
-        let second = scp_runtime_governance::testing_access::execute_governance_action(
+        // The second member's approval arrives: the engine now holds the same
+        // proposal id with both approvals.
+        let mut state = cell.into_inner_for_test();
+        let (engine, retried_id) = engine_with_both_approvals(&ctx_hex);
+        assert_eq!(
+            retried_id, proposal_id,
+            "the same proposal, now fully approved"
+        );
+        state.governance_mut().engine = engine;
+        let mut cell = ClassSCell::new_for_test(state);
+
+        scp_runtime_governance::testing_access::execute_governance_action(
             &mut cell,
             &deps,
             &ctx_hex,
@@ -3973,20 +4157,18 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .expect("the retry with both approvals executes");
 
-        assert!(
-            matches!(
-                &second,
-                Err(ContextError::PermissionDenied(msg)) if msg.contains("already been executed")
-            ),
-            "the same proposal id must be refused as already executed; got {second:?}"
+        assert_eq!(
+            ttl_extended_leaves(&recorded).len(),
+            1,
+            "the retry appends one TtlExtended leaf"
         );
         assert_eq!(
-            appends.load(Ordering::SeqCst),
-            1,
-            "the refused replay appends nothing: a second `TtlExtensionRejected` \
-             leaf on this member alone would diverge its Merkle root"
+            cell.ttl().timer.deadline_unix_secs,
+            deadline_before.map(|d| d + EXTENSION_SECS),
+            "the retry extends the deadline"
         );
     }
 
@@ -4075,71 +4257,6 @@ mod tests {
             timestamp: 1_700_000_000,
             signature: vec![0; 64],
         }
-    }
-
-    /// `rejecting_members` in the `TtlExtensionRejected` leaf is a canonical
-    /// leaf field, and §9.9.3 of the security-model spec, the equivocation-
-    /// detection protocol, requires every canonical leaf field to be
-    /// convergent. Before the fix the helper copied the list out of a
-    /// `HashSet<&str>` difference, whose iteration order differs per process,
-    /// so two honest members appending the same rejection computed different
-    /// Merkle roots at equal count. The leaf must carry the four missing
-    /// approvers in sorted order regardless of roster insertion order.
-    #[tokio::test]
-    async fn rejected_extend_ttl_leaf_lists_rejecting_members_sorted() {
-        use scp_protocol::context::governance::GovernanceAction;
-
-        let (deps, appends, recorded) = build_deps_recording().await;
-        let (mut state, ctx_hex) =
-            build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
-        let proposal_id = seed_approved_proposal(
-            &mut state,
-            &ctx_hex,
-            GovernanceAction::ExtendTtl {
-                additional_secs: 3_600,
-            },
-        );
-        // The creator's approval alone: the four added members never voted.
-        let approvals = state
-            .governance()
-            .engine
-            .get_proposal(&proposal_id)
-            .expect("engine tracks the proposal")
-            .approvals
-            .clone();
-        let mut cell = ClassSCell::new_for_test(state);
-        let expected_sorted = add_unsorted_members(&mut cell);
-        appends.store(0, Ordering::SeqCst);
-        recorded.write().expect("recorded leaves lock").clear();
-
-        let result = scp_runtime_governance::testing_access::execute_extend_ttl(
-            &mut cell,
-            &deps,
-            &ctx_hex,
-            3_600,
-            &approvals,
-            commit_meta(0xc4),
-        )
-        .await;
-
-        assert!(
-            matches!(&result, Err(ContextError::PermissionDenied(msg)) if msg.contains("4 of 5")),
-            "four of five members have not approved; got {result:?}"
-        );
-        let leaves = recorded.read().expect("recorded leaves lock").clone();
-        assert_eq!(leaves.len(), 1, "exactly the rejection leaf lands");
-        let (event_type, bytes) = &leaves[0];
-        assert_eq!(*event_type, scp_event_log::EventType::TtlExtensionRejected);
-        let payload: scp_event_log::payload::TtlExtensionRejectedPayload =
-            scp_event_log::payload::decode_payload(&scp_event_log::EventPayload {
-                data: bytes.clone(),
-            })
-            .expect("the leaf decodes as TtlExtensionRejectedPayload");
-        assert_eq!(payload.proposal_id, [0xc4; 32]);
-        assert_eq!(
-            payload.rejecting_members, expected_sorted,
-            "rejecting_members must be sorted so every honest member appends the same bytes"
-        );
     }
 
     /// `consenting_members` in the `TtlExtended` leaf is a canonical leaf
