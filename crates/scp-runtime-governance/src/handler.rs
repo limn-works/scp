@@ -1142,9 +1142,11 @@ async fn handle_process_pending_commits_actor(
     Outcome::ok_mutated(())
 }
 
-/// Executes each proposal that `events` resolves to `Approved`, through
-/// [`crate::helpers::execute_approved_proposal`], with the tracked proposer as
-/// executor and as the actor of any conflict leaf (ADR-031 §8).
+/// Executes each proposal that `events` resolves to `Approved`: the conflict
+/// detection of [`crate::helpers::clear_approved_proposal`], then
+/// [`crate::helpers::execute_governance_action`], the two steps the vote path
+/// runs, with the tracked proposer as executor and as the actor of any
+/// conflict leaf (ADR-031 §8).
 ///
 /// The tick has no caller to answer, so an execute error is logged with the
 /// proposal id; the proposal stays `Approved` and a direct execute can run it.
@@ -1174,17 +1176,32 @@ async fn execute_proposals_the_tick_approved(
         else {
             continue;
         };
-        if let Err(error) = Box::pin(crate::helpers::execute_approved_proposal(
+        let executed = match Box::pin(crate::helpers::clear_approved_proposal(
             cell,
             deps,
             context_id,
             proposal_id,
             &proposer,
-            None,
-            None,
         ))
         .await
         {
+            Ok(true) => Box::pin(crate::helpers::execute_governance_action(
+                cell,
+                deps,
+                context_id,
+                proposal_id,
+                None,
+                // A tick never carries an invitee KeyPackage or a migration
+                // bootstrap.
+                None,
+                None,
+            ))
+            .await
+            .map(drop),
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = executed {
             tracing::warn!(
                 context_id,
                 proposal_id = %hex::encode(proposal_id),
