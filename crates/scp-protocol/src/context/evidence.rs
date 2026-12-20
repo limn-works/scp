@@ -20,21 +20,11 @@
 
 use sha2::{Digest, Sha256};
 
+use super::chain::{RECORD_SIG_LEN, entry_digest as chain_entry_digest};
 use crate::bytes::{Reader, be32_len, put_var};
 
 /// Domain separator of `evidence_hash`.
 const EVIDENCE_HASH_SEPARATOR: &[u8] = b"SCP-CONTEXT-EVIDENCE-V1:";
-
-/// Domain separator of a chain entry's `entry_digest` (`05-contexts.md`
-/// §5.16.5, "Chain entry").
-const ENTRY_DIGEST_SEPARATOR: &[u8] = b"SCP-CONTEXT-CHAIN-V2:";
-
-/// Bytes of a chain entry before its record signatures: `genesis_hash`,
-/// `BE64(position)`, `item_hash`, `previous_hash`.
-const CHAIN_ENTRY_HEADER_LEN: usize = 32 + 8 + 32 + 32;
-
-/// Length of one `record_sig` (`05-contexts.md` §5.16.5, "Record signature").
-const RECORD_SIG_LEN: usize = 161;
 
 /// The baseline field indices founding evidence's second condition reads:
 /// `governance_state`, `host_assignments` and `operator_set`.
@@ -528,14 +518,12 @@ fn check_equivocation_order(e1: &[u8], e2: &[u8]) -> Result<(), EvidenceError> {
 /// `entry_digest` of a chain entry, after checking that its length is its
 /// header, `BE32(k)` and `k` record signatures.
 fn entry_digest(chain_entry: &[u8]) -> Result<[u8; 32], EvidenceError> {
-    let header = chain_entry
-        .get(..CHAIN_ENTRY_HEADER_LEN)
-        .ok_or(EvidenceError::MalformedChainEntry)?;
-    let mut reader = Reader::new(
-        chain_entry
-            .get(CHAIN_ENTRY_HEADER_LEN..)
-            .ok_or(EvidenceError::MalformedChainEntry)?,
-    );
+    let mut reader = Reader::new(chain_entry);
+    let malformed = || EvidenceError::MalformedChainEntry;
+    let genesis_hash: [u8; 32] = reader.array().ok_or_else(malformed)?;
+    let position = reader.be64().ok_or_else(malformed)?;
+    let item_hash: [u8; 32] = reader.array().ok_or_else(malformed)?;
+    let previous_hash: [u8; 32] = reader.array().ok_or_else(malformed)?;
     let k = reader.be32().ok_or(EvidenceError::MalformedChainEntry)?;
     let sigs_len = usize::try_from(k)
         .ok()
@@ -544,10 +532,12 @@ fn entry_digest(chain_entry: &[u8]) -> Result<[u8; 32], EvidenceError> {
     if reader.remaining() != sigs_len {
         return Err(EvidenceError::MalformedChainEntry);
     }
-    let mut hasher = Sha256::new();
-    hasher.update(ENTRY_DIGEST_SEPARATOR);
-    hasher.update(header);
-    Ok(hasher.finalize().into())
+    Ok(chain_entry_digest(
+        &genesis_hash,
+        position,
+        &item_hash,
+        &previous_hash,
+    ))
 }
 
 /// Appends `BE32(len(field)) ‖ field`.
@@ -575,6 +565,7 @@ const fn finish(reader: &Reader<'_>) -> Result<(), EvidenceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::chain::CHAIN_ENTRY_HEADER_LEN;
     use crate::context::test_fixtures::{VECTOR_101_GENESIS_HASH, fixture};
     use crate::test_kel::TestResult;
 
