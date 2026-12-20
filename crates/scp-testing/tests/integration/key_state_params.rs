@@ -278,7 +278,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/verdict.rs",
         "use",
-        "1baa861338f8f15797c5f69094b3594fee9c4a63ca75560ed88dfe18e2c7fcd5",
+        "5b7eadccf0a78a214a097d159ef056ace69d42a132c22f9934fee8d3e0c8c8de",
         "imports `KeyState`, the type `ResolvedState::key_state` returns; takes no input",
     ),
     allow(

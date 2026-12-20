@@ -73,5 +73,5 @@ pub use validate::{
 };
 pub use verdict::{
     Classification, ClassifyError, InconclusiveCause, ResolutionInput, ResolutionVerdict,
-    ResolvedState, SequenceRange, SourceExhaustion, SourceListing, SourceRead, classify,
+    ResolvedState, SequenceRange, SourceExhaustion, SourceOrigin, SourceRead, classify,
 };

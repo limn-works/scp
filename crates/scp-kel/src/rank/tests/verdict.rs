@@ -6,12 +6,13 @@
 //! These tests sit beside the rank and retention tests because they build
 //! their chains with the same `Branch` model.
 
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use super::super::{
     AdoptedBasis, ForkRank, RetainedSuffix, RetentionBasis, RetentionSet, TieClass,
 };
-use scp_did::Identifier;
+use scp_did::{Identifier, NodeUrl};
 
 use super::chain_support::{
     Ring, current, digest_of, group, identifier_of, key_state_on, point, sign_inception, sign_on,
@@ -23,7 +24,7 @@ use super::fixtures::{
 use super::{Branch, ChainPairing, Error, Keys, Kind, chain_of, pair_chains, v41_digest};
 use crate::{
     Classification, ClassifyError, InconclusiveCause, ResolutionInput, ResolutionVerdict,
-    ResolvedState, SequenceRange, SourceExhaustion, SourceListing, SourceRead, classify, replay,
+    ResolvedState, SequenceRange, SourceExhaustion, SourceOrigin, SourceRead, classify, replay,
 };
 use scp_did::{EntryRole, KeyCondition, KeyEntry};
 
@@ -34,45 +35,55 @@ fn now() -> Result<SystemTime, Error> {
         .ok_or("a representable instant")?)
 }
 
-/// One source serving every unit of `branches`, each once, in order.
+/// The canonical URL of the test node `name`.
+fn url(name: &str) -> Result<NodeUrl, Error> {
+    Ok(NodeUrl::new(&format!("wss://{name}.example/scp/v1"))?)
+}
+
+/// The node `name` reached over the network.
+fn origin(name: &str) -> Result<SourceOrigin, Error> {
+    Ok(SourceOrigin::Node(url(name)?))
+}
+
+/// The accepted node list [`run_for`] passes: nodes `a` to `d`. Every other
+/// node name a test uses (`f`, `s`, `u`) is outside it.
+fn listed() -> Result<HashSet<NodeUrl>, Error> {
+    ["a", "b", "c", "d"].into_iter().map(url).collect()
+}
+
+/// One source at node `name` serving every unit of `branches`, each once,
+/// in order.
 fn source(
     name: &str,
     branches: &[&Branch],
     exhaustion: SourceExhaustion,
-    listing: SourceListing,
-) -> SourceRead {
+) -> Result<SourceRead, Error> {
     let mut units: Vec<Vec<u8>> = Vec::new();
     for unit in branches.iter().flat_map(|branch| &branch.base.units) {
         if !units.contains(unit) {
             units.push(unit.clone());
         }
     }
-    SourceRead {
-        name: name.to_owned(),
+    Ok(SourceRead {
+        origin: origin(name)?,
         units,
         exhaustion,
-        listing,
-    }
+    })
 }
 
 /// An exhausted source at the listed URL `name`.
-fn exhausted(name: &str, branches: &[&Branch]) -> SourceRead {
-    source(
-        name,
-        branches,
-        SourceExhaustion::Exhausted,
-        SourceListing::Listed,
-    )
+fn exhausted(name: &str, branches: &[&Branch]) -> Result<SourceRead, Error> {
+    source(name, branches, SourceExhaustion::Exhausted)
 }
 
 /// Three exhausted sources at three listed URLs, each serving `branches`:
 /// a read that meets R11's floor of `FIRST_CONTACT_FLOOR`.
-fn floor_sources(branches: &[&Branch]) -> Vec<SourceRead> {
-    vec![
-        exhausted("a", branches),
-        exhausted("b", branches),
-        exhausted("c", branches),
-    ]
+fn floor_sources(branches: &[&Branch]) -> Result<Vec<SourceRead>, Error> {
+    Ok(vec![
+        exhausted("a", branches)?,
+        exhausted("b", branches)?,
+        exhausted("c", branches)?,
+    ])
 }
 
 fn run_for(
@@ -84,6 +95,7 @@ fn run_for(
         identifier,
         held,
         reads,
+        listed: &listed()?,
         now: now()?,
     })?)
 }
@@ -137,7 +149,7 @@ fn key_state(classification: &Classification) -> Result<&ResolvedState, Error> {
 fn first_contact_adopts_over_three_listed_urls() -> TestResult {
     let mut keys = Keys::new()?;
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
-    let result = run(None, &floor_sources(&[&o]))?;
+    let result = run(None, &floor_sources(&[&o])?)?;
     assert_eq!(
         result.verdict,
         ResolutionVerdict::Adopted {
@@ -171,10 +183,10 @@ fn below_floor_reaching_fewer_listed_urls() -> TestResult {
     let mut keys = Keys::new()?;
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
     let reads = vec![
-        exhausted("a", &[&o]),
-        exhausted("b", &[&o]),
-        source("c", &[], SourceExhaustion::Failed, SourceListing::Listed),
-        source("d", &[], SourceExhaustion::Failed, SourceListing::Listed),
+        exhausted("a", &[&o])?,
+        exhausted("b", &[&o])?,
+        source("c", &[], SourceExhaustion::Failed)?,
+        source("d", &[], SourceExhaustion::Failed)?,
     ];
     let result = run(None, &reads)?;
     assert_eq!(result.verdict, below_floor(2, 2));
@@ -194,9 +206,9 @@ fn below_floor_reaching_enough_urls_of_which_fewer_served() -> TestResult {
     let mut keys = Keys::new()?;
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
     let reads = vec![
-        exhausted("a", &[&o]),
-        exhausted("b", &[&o]),
-        exhausted("c", &[]),
+        exhausted("a", &[&o])?,
+        exhausted("b", &[&o])?,
+        exhausted("c", &[])?,
     ];
     let result = run(None, &reads)?;
     assert_eq!(result.verdict, below_floor(2, 3));
@@ -215,54 +227,117 @@ fn below_floor_reaching_enough_urls_of_which_fewer_served() -> TestResult {
 fn below_floor_with_a_smaller_fallback_set() -> TestResult {
     let mut keys = Keys::new()?;
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
-    let result = run(None, &[exhausted("a", &[&o]), exhausted("b", &[&o])])?;
+    let result = run(None, &[exhausted("a", &[&o])?, exhausted("b", &[&o])?])?;
     assert_eq!(result.verdict, below_floor(2, 2));
     assert!(result.retention.is_none());
     Ok(())
 }
 
-/// R11: "A URL outside the list counts toward no floor", and the floor
-/// counts distinct URLs, so a URL read twice counts once. Two listed URLs,
-/// one of them twice, and an unlisted URL all serving the chain stay below
-/// the floor.
+/// R11: "A URL outside the list counts toward no floor". Two listed URLs
+/// and node `u`, which the accepted list does not name, all serving the
+/// chain stay below the floor; three listed URLs beside `u` meet it.
 ///
-/// Mutants (each run, then restored): `below_floor` drops the listing
-/// filter, so the unlisted URL counts and the chain is adopted; the floor
-/// counts reads instead of distinct names, so the repeated URL meets it.
+/// Mutant (run, then restored): `below_floor` drops the list-membership
+/// filter, so `u` counts and the chain is adopted.
 #[test]
-fn below_floor_counts_only_distinct_listed_urls() -> TestResult {
+fn a_url_outside_the_list_counts_toward_no_floor() -> TestResult {
     let mut keys = Keys::new()?;
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
-    let unlisted = source(
-        "u",
-        &[&o],
-        SourceExhaustion::Exhausted,
-        SourceListing::Unlisted,
-    );
+    let unlisted = source("u", &[&o], SourceExhaustion::Exhausted)?;
     let result = run(
         None,
         &[
-            exhausted("a", &[&o]),
-            exhausted("b", &[&o]),
+            exhausted("a", &[&o])?,
+            exhausted("b", &[&o])?,
             unlisted.clone(),
         ],
     )?;
     assert_eq!(result.verdict, below_floor(2, 2));
-    let repeated = run(
-        None,
-        &[
-            exhausted("a", &[&o]),
-            exhausted("a", &[&o]),
-            exhausted("b", &[&o]),
-        ],
-    )?;
-    assert_eq!(repeated.verdict, below_floor(2, 2));
-    let mut met = floor_sources(&[&o]);
+    let mut met = floor_sources(&[&o])?;
     met.push(unlisted);
     assert!(matches!(
         run(None, &met)?.verdict,
         ResolutionVerdict::Adopted { .. }
     ));
+    Ok(())
+}
+
+/// R11 counts distinct canonical URLs (`09-security-model.md` §9.18.2), so
+/// one node read under three spellings of its URL is one URL reached, and
+/// the reviewers' probe (`wss://a.example/scp/v1`,
+/// `WSS://A.example:443/scp/v1/` and `wss://b.example/scp/v1`, all listed)
+/// is two.
+///
+/// Mutant (run, then restored): `below_floor` collects the exhausted URLs
+/// into a `Vec`, so each read counts and the chain is adopted. A dedup on
+/// the caller's spelling cannot be written: `SourceOrigin` holds only the
+/// canonical `NodeUrl`.
+#[test]
+fn the_floor_counts_one_canonical_url_however_spelled() -> TestResult {
+    let mut keys = Keys::new()?;
+    let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
+    let read = |spelling: &str| -> Result<SourceRead, Error> {
+        Ok(SourceRead {
+            origin: SourceOrigin::Node(NodeUrl::new(spelling)?),
+            units: o.base.units.clone(),
+            exhaustion: SourceExhaustion::Exhausted,
+        })
+    };
+    let one = [
+        read("wss://a.example/scp/v1")?,
+        read("WSS://A.EXAMPLE/scp/v1")?,
+        read("wss://a.example:443/scp/v1")?,
+    ];
+    assert_eq!(run(None, &one)?.verdict, below_floor(1, 1));
+    let probe = [
+        read("wss://a.example/scp/v1")?,
+        read("WSS://A.example:443/scp/v1/")?,
+        read("wss://b.example/scp/v1")?,
+    ];
+    assert_eq!(run(None, &probe)?.verdict, below_floor(2, 2));
+    Ok(())
+}
+
+/// R11: "A resolver that runs a node counts its own store toward no floor"
+/// (`03-identity.md` §3.10.10 step 5), even where the accepted list names
+/// that node's URL. Two listed nodes and the own store at listed node `c`
+/// stay below the floor, and the own store's chain still feeds the ranking
+/// once a third listed node meets it.
+///
+/// Mutant (run, then restored): `floor_url` counts the own store's URL
+/// like a reached node's, so the read is adopted.
+#[test]
+fn the_own_store_counts_toward_no_floor_even_when_listed() -> TestResult {
+    let mut keys = Keys::new()?;
+    let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
+    let own = SourceRead {
+        origin: SourceOrigin::OwnStore(url("c")?),
+        units: o.base.units.clone(),
+        exhaustion: SourceExhaustion::Exhausted,
+    };
+    assert!(listed()?.contains(own.origin.url()));
+    let result = run(
+        None,
+        &[exhausted("a", &[&o])?, exhausted("b", &[&o])?, own.clone()],
+    )?;
+    assert_eq!(result.verdict, below_floor(2, 2));
+    assert!(result.retention.is_none());
+    let met = run(
+        None,
+        &[
+            exhausted("a", &[&o])?,
+            exhausted("b", &[&o])?,
+            exhausted("d", &[&o])?,
+            own,
+        ],
+    )?;
+    assert_eq!(
+        met.verdict,
+        ResolutionVerdict::Adopted {
+            head: o.head(),
+            baseline_decreased: false,
+        }
+    );
     Ok(())
 }
 
@@ -278,11 +353,11 @@ fn an_invalid_inception_from_any_source_is_invalid() -> TestResult {
     preimage.signer_groups = vec![group(&[0, 0])];
     let forged = sign_inception(&Ring::new()?, &preimage)?;
     let identifier = identifier_of(signed_of(&forged)?);
+    let a = origin("a")?;
     let serving = |exhaustion| SourceRead {
-        name: "a".to_owned(),
+        origin: a.clone(),
         units: vec![forged.clone()],
         exhaustion,
-        listing: SourceListing::Listed,
     };
     for exhaustion in [
         SourceExhaustion::Exhausted,
@@ -290,7 +365,7 @@ fn an_invalid_inception_from_any_source_is_invalid() -> TestResult {
         SourceExhaustion::Failed,
     ] {
         let reads = [
-            source("b", &[], SourceExhaustion::Exhausted, SourceListing::Listed),
+            source("b", &[], SourceExhaustion::Exhausted)?,
             serving(exhaustion),
         ];
         let result = run_for(identifier, None, &reads)?;
@@ -312,19 +387,16 @@ fn no_inception_anywhere_is_missing_events() -> TestResult {
     let mut keys = Keys::new()?;
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
     let headless = SourceRead {
-        name: "a".to_owned(),
+        origin: origin("a")?,
         units: o.base.units.iter().skip(1).cloned().collect(),
         exhaustion: SourceExhaustion::Exhausted,
-        listing: SourceListing::Listed,
     };
-    let reads = vec![
-        headless,
-        source("b", &[], SourceExhaustion::Failed, SourceListing::Listed),
-    ];
+    let reads = vec![headless, source("b", &[], SourceExhaustion::Failed)?];
+    let failed = url("b")?;
     let missing = |from| ResolutionVerdict::Inconclusive {
         cause: InconclusiveCause::MissingEvents {
             range: SequenceRange { from, to: None },
-            failed_sources: vec!["b".to_owned()],
+            failed_sources: vec![failed.as_str().to_owned()],
         },
     };
     assert_eq!(run(None, &reads)?.verdict, missing(Some(0)));
@@ -348,7 +420,7 @@ fn stale_chain_is_discarded_and_equal_chain_confirmed() -> TestResult {
     let mut o2 = o.clone();
     o2.push(&mut keys, Kind::KeyState, 0)?;
     let held = accepted(&o2);
-    let stale = run(Some(&held), &[exhausted("a", &[&o])])?;
+    let stale = run(Some(&held), &[exhausted("a", &[&o])?])?;
     assert_eq!(
         stale.verdict,
         ResolutionVerdict::Discarded {
@@ -358,7 +430,7 @@ fn stale_chain_is_discarded_and_equal_chain_confirmed() -> TestResult {
     assert!(stale.key_state.is_none());
     assert_eq!(stale.retention.as_ref(), Some(&held));
 
-    let equal = run(Some(&held), &[exhausted("a", &[&o2])])?;
+    let equal = run(Some(&held), &[exhausted("a", &[&o2])?])?;
     assert_eq!(equal.verdict, ResolutionVerdict::Confirmed);
     assert_eq!(key_state(&equal)?.head_digest(), o2.head());
     assert_eq!(key_state(&equal)?.head_sequence(), 2);
@@ -378,7 +450,7 @@ fn adopted_reports_a_decreased_baseline() -> TestResult {
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
     let mut o2 = o.clone();
     o2.push(&mut keys, Kind::KeyState, 0)?;
-    let extended = run(Some(&accepted(&o)), &[exhausted("a", &[&o2])])?;
+    let extended = run(Some(&accepted(&o)), &[exhausted("a", &[&o2])?])?;
     assert_eq!(
         extended.verdict,
         ResolutionVerdict::Adopted {
@@ -389,7 +461,7 @@ fn adopted_reports_a_decreased_baseline() -> TestResult {
     assert_eq!(retention(&extended)?.basis().chain(), &o2.chain);
 
     let b = Branch::of(&mut keys, &[Kind::Reveal], 2)?;
-    let diverged = run(Some(&accepted(&o2)), &[exhausted("a", &[&b])])?;
+    let diverged = run(Some(&accepted(&o2)), &[exhausted("a", &[&b])?])?;
     assert_eq!(
         diverged.verdict,
         ResolutionVerdict::Adopted {
@@ -403,7 +475,7 @@ fn adopted_reports_a_decreased_baseline() -> TestResult {
     assert_eq!(key_state(&diverged)?.head_digest(), b.head());
 
     // A divergent winner at the replaced head's sequence is no decrease.
-    let level = run(Some(&accepted(&o)), &[exhausted("a", &[&b])])?;
+    let level = run(Some(&accepted(&o)), &[exhausted("a", &[&b])?])?;
     assert_eq!(
         level.verdict,
         ResolutionVerdict::Adopted {
@@ -431,10 +503,9 @@ fn vector_54_beats_vector_55_in_either_order_through_classify() -> TestResult {
         let mut units = first.units.clone();
         units.extend(second.units.iter().skip(1).cloned());
         let read = SourceRead {
-            name: "a".to_owned(),
+            origin: origin("a")?,
             units,
             exhaustion: SourceExhaustion::Exhausted,
-            listing: SourceListing::Listed,
         };
         let result = run(Some(&accepted(&v41)), &[read])?;
         assert_eq!(
@@ -464,13 +535,15 @@ fn vector_54_beats_vector_55_in_either_order_through_classify() -> TestResult {
 fn resolved_state_accessors_on_vector_41_50() -> TestResult {
     let v50 = v41_v50()?;
     let chain = chain_of(&v50)?;
-    let read = |name: &str| SourceRead {
-        name: name.to_owned(),
+    let read = |origin: SourceOrigin| SourceRead {
+        origin,
         units: v50.units.clone(),
         exhaustion: SourceExhaustion::Exhausted,
-        listing: SourceListing::Listed,
     };
-    let result = run(None, &[read("a"), read("b"), read("c")])?;
+    let result = run(
+        None,
+        &[read(origin("a")?), read(origin("b")?), read(origin("c")?)],
+    )?;
     let state = key_state(&result)?;
     let replayed = replay(&chain);
     assert_eq!(state.identifier(), &fixtures::identifier(V41_IDENTIFIER)?);
@@ -509,13 +582,15 @@ fn resolved_state_reads_the_earlier_active_after_a_rotation() -> TestResult {
     let head = digest_of(signed_of(&unit)?);
     let mut units = base.units.clone();
     units.push(unit);
-    let read = |name: &str| SourceRead {
-        name: name.to_owned(),
+    let read = |origin: SourceOrigin| SourceRead {
+        origin,
         units: units.clone(),
         exhaustion: SourceExhaustion::Exhausted,
-        listing: SourceListing::Listed,
     };
-    let result = run(None, &[read("a"), read("b"), read("c")])?;
+    let result = run(
+        None,
+        &[read(origin("a")?), read(origin("b")?), read(origin("c")?)],
+    )?;
     let state = key_state(&result)?;
     assert_eq!(state.head_digest(), head);
     let current_active = |keys: &[KeyEntry]| -> Vec<[u8; 33]> {
@@ -550,7 +625,7 @@ fn resolved_state_reads_the_earlier_active_after_a_rotation() -> TestResult {
 fn is_fresh_bounds() -> TestResult {
     let mut keys = Keys::new()?;
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
-    let result = run(None, &floor_sources(&[&o]))?;
+    let result = run(None, &floor_sources(&[&o])?)?;
     let state = key_state(&result)?;
     let at = |offset: i64| -> Result<SystemTime, Error> {
         let delta = Duration::from_secs(offset.unsigned_abs());
@@ -578,15 +653,8 @@ fn is_fresh_bounds() -> TestResult {
 fn unexhausted_complete_chain_is_inconclusive() -> TestResult {
     let mut keys = Keys::new()?;
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
-    let stopped = |name: &str| {
-        source(
-            name,
-            &[&o],
-            SourceExhaustion::StoppedAtFetchBound,
-            SourceListing::Listed,
-        )
-    };
-    let result = run(None, &[stopped("a"), stopped("b"), stopped("c")])?;
+    let stopped = |name: &str| source(name, &[&o], SourceExhaustion::StoppedAtFetchBound);
+    let result = run(None, &[stopped("a")?, stopped("b")?, stopped("c")?])?;
     assert_eq!(
         result.verdict,
         ResolutionVerdict::Inconclusive {
@@ -618,12 +686,7 @@ fn unexhausted_two_rank_one_suffixes_contest() -> TestResult {
     let v41 = Branch::v41()?;
     let a = Branch::of(&mut keys, &[Kind::Reveal], 1)?;
     let b = Branch::of(&mut keys, &[Kind::CoSigns], 2)?;
-    let stopped = source(
-        "s",
-        &[&a, &b],
-        SourceExhaustion::StoppedAtFetchBound,
-        SourceListing::Listed,
-    );
+    let stopped = source("d", &[&a, &b], SourceExhaustion::StoppedAtFetchBound)?;
     let alone = run(None, std::slice::from_ref(&stopped))?;
     assert!(matches!(
         alone.verdict,
@@ -631,10 +694,10 @@ fn unexhausted_two_rank_one_suffixes_contest() -> TestResult {
             cause: InconclusiveCause::MissingEvents { .. }
         }
     ));
-    let one = run(None, &[exhausted("a", &[&v41]), stopped.clone()])?;
+    let one = run(None, &[exhausted("a", &[&v41])?, stopped.clone()])?;
     assert_eq!(one.verdict, below_floor(1, 2));
     assert!(one.retention.is_none());
-    let mut reads = floor_sources(&[&v41]);
+    let mut reads = floor_sources(&[&v41])?;
     reads.push(stopped);
     let result = run(None, &reads)?;
     assert_eq!(
@@ -671,12 +734,7 @@ fn early_stop_refused_past_lost_prefix() -> TestResult {
     b.push(&mut keys, Kind::Reveal, 2)?;
     let o = Branch::of(&mut keys, &[Kind::KeyState], 3)?;
     let rollover = Branch::of(&mut keys, &[Kind::Reveal], 4)?;
-    let read = source(
-        "a",
-        &[&a, &b],
-        SourceExhaustion::StoppedAtFetchBound,
-        SourceListing::Listed,
-    );
+    let read = source("a", &[&a, &b], SourceExhaustion::StoppedAtFetchBound)?;
     let missing = ResolutionVerdict::Inconclusive {
         cause: InconclusiveCause::MissingEvents {
             range: SequenceRange {
@@ -708,13 +766,8 @@ fn early_stop_reads_retained() -> TestResult {
     let b = Branch::of(&mut keys, &[Kind::Reveal], 2)?;
     let mut held = RetentionSet::new(RetentionBasis::ContestedPrefix(v41.chain.clone()));
     let _ = held.admit(a.chain.clone())?;
-    let mut reads = floor_sources(&[&v41]);
-    reads.push(source(
-        "s",
-        &[&b],
-        SourceExhaustion::StoppedAtFetchBound,
-        SourceListing::Listed,
-    ));
+    let mut reads = floor_sources(&[&v41])?;
+    reads.push(source("s", &[&b], SourceExhaustion::StoppedAtFetchBound)?);
     let result = run(Some(&held), &reads)?;
     assert_eq!(
         result.verdict,
@@ -765,7 +818,7 @@ fn refused_winner_still_adopted() -> TestResult {
         held.clone().admit(o.chain.clone())?,
         crate::Admission::Refused { .. }
     ));
-    let result = run(Some(&held), &[exhausted("a", &[&o])])?;
+    let result = run(Some(&held), &[exhausted("a", &[&o])?])?;
     assert_eq!(
         result.verdict,
         ResolutionVerdict::Adopted {
@@ -799,7 +852,7 @@ fn first_contact_contest_retains_against_tie_prefix() -> TestResult {
     let mut keys = Keys::new()?;
     let a = Branch::of(&mut keys, &[Kind::KeyState], 1)?;
     let b = Branch::of(&mut keys, &[Kind::KeyState], 2)?;
-    let reads = floor_sources(&[&a, &b]);
+    let reads = floor_sources(&[&a, &b])?;
     let first = run(None, &reads)?;
     let expected = ResolutionVerdict::Contested {
         tie: TieClass::Rank3Pending,
@@ -836,10 +889,10 @@ fn restored_contest_adopts_a_suffix_beating_all() -> TestResult {
     let mut keys = Keys::new()?;
     let a = Branch::of(&mut keys, &[Kind::KeyState], 1)?;
     let b = Branch::of(&mut keys, &[Kind::KeyState], 2)?;
-    let contest = run(None, &floor_sources(&[&a, &b]))?;
+    let contest = run(None, &floor_sources(&[&a, &b])?)?;
     let restored = round_trip(retention(&contest)?)?;
     let c = Branch::of(&mut keys, &[Kind::Reveal], 3)?;
-    let result = run(Some(&restored), &floor_sources(&[&c]))?;
+    let result = run(Some(&restored), &floor_sources(&[&c])?)?;
     assert_eq!(
         result.verdict,
         ResolutionVerdict::Adopted {
@@ -871,7 +924,7 @@ fn baselined_contest_on_ties_extending_the_accepted_chain() -> TestResult {
     t1.push(&mut keys, Kind::Reveal, 1)?;
     let mut t2 = a.clone();
     t2.push(&mut keys, Kind::CoSigns, 2)?;
-    let result = run(Some(&accepted(&a)), &[exhausted("a", &[&t1, &t2])])?;
+    let result = run(Some(&accepted(&a)), &[exhausted("a", &[&t1, &t2])?])?;
     assert_eq!(
         result.verdict,
         ResolutionVerdict::Contested {
@@ -910,7 +963,7 @@ fn baselined_contest_on_ties_beating_the_accepted_chain() -> TestResult {
     let a = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
     let t1 = Branch::of(&mut keys, &[Kind::Reveal], 1)?;
     let t2 = Branch::of(&mut keys, &[Kind::Reveal], 2)?;
-    let result = run(Some(&accepted(&a)), &[exhausted("a", &[&t1, &t2])])?;
+    let result = run(Some(&accepted(&a)), &[exhausted("a", &[&t1, &t2])?])?;
     assert_eq!(
         result.verdict,
         ResolutionVerdict::Contested {
@@ -967,12 +1020,12 @@ fn baselined_contest_survives_lost_forks_below_the_prefix() -> TestResult {
         fork_position: 2,
         residue: 0,
     };
-    let first = run(Some(&accepted(&a)), &[exhausted("a", &[&t1, &t2])])?;
+    let first = run(Some(&accepted(&a)), &[exhausted("a", &[&t1, &t2])?])?;
     assert_eq!(first.verdict, tie);
     let mut set = retention(&first)?.clone();
     for owner in 3..=10 {
         let fork = Branch::of(&mut keys, &[Kind::Lost], owner)?;
-        let result = run(Some(&set), &[exhausted("a", &[&fork])])?;
+        let result = run(Some(&set), &[exhausted("a", &[&fork])?])?;
         assert!(
             matches!(&result.verdict, ResolutionVerdict::Contested { heads, shared_prefix_head, .. }
                 if *heads == sorted(vec![t1.head(), t2.head()]) && *shared_prefix_head == p.head())
@@ -1012,13 +1065,12 @@ fn winner_only_on_a_stopped_source_is_missing_events() -> TestResult {
         },
     };
     for other in [&controller, &rival] {
-        let mut reads = floor_sources(&[&thief]);
+        let mut reads = floor_sources(&[&thief])?;
         reads.push(source(
             "padded",
             &[other],
             SourceExhaustion::StoppedAtFetchBound,
-            SourceListing::Listed,
-        ));
+        )?);
         let result = run(None, &reads)?;
         assert_eq!(result.verdict, missing);
         assert!(result.retention.is_none());
@@ -1026,35 +1078,20 @@ fn winner_only_on_a_stopped_source_is_missing_events() -> TestResult {
     Ok(())
 }
 
-/// R11: a source that served no valid chain counts toward the floor at no
-/// degree, and neither does a source stopped at the fetch bound.
+/// R11: a source stopped at the fetch bound counts toward the floor at no
+/// degree, though it answered.
 ///
-/// Mutants (each run, then restored): the floor counts a chainless
-/// exhausted source; the floor counts a stopped source.
+/// Mutant (run, then restored): the floor counts a stopped source.
 #[test]
-fn floor_counts_only_exhausted_sources_serving_a_chain() -> TestResult {
+fn floor_counts_only_exhausted_sources() -> TestResult {
     let mut keys = Keys::new()?;
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
-    let chainless = run(
-        None,
-        &[
-            exhausted("a", &[&o]),
-            exhausted("b", &[]),
-            exhausted("c", &[&o]),
-        ],
-    )?;
-    assert_eq!(chainless.verdict, below_floor(2, 3));
     let stopped = run(
         None,
         &[
-            exhausted("a", &[&o]),
-            exhausted("c", &[&o]),
-            source(
-                "b",
-                &[&o],
-                SourceExhaustion::StoppedAtFetchBound,
-                SourceListing::Listed,
-            ),
+            exhausted("a", &[&o])?,
+            exhausted("c", &[&o])?,
+            source("b", &[&o], SourceExhaustion::StoppedAtFetchBound)?,
         ],
     )?;
     assert_eq!(stopped.verdict, below_floor(2, 3));
@@ -1073,12 +1110,7 @@ fn early_stop_needs_a_stopped_source() -> TestResult {
     let a = Branch::of(&mut keys, &[Kind::Reveal], 1)?;
     let b = Branch::of(&mut keys, &[Kind::Reveal], 2)?;
     let held = accepted(&Branch::v41()?);
-    let read = source(
-        "f",
-        &[&a, &b],
-        SourceExhaustion::Failed,
-        SourceListing::Listed,
-    );
+    let read = source("f", &[&a, &b], SourceExhaustion::Failed)?;
     let result = run(Some(&held), &[read])?;
     assert_eq!(
         result.verdict,
@@ -1088,7 +1120,7 @@ fn early_stop_needs_a_stopped_source() -> TestResult {
                     from: None,
                     to: None,
                 },
-                failed_sources: vec!["f".to_owned()],
+                failed_sources: vec![url("f")?.as_str().to_owned()],
             },
         }
     );
@@ -1107,10 +1139,10 @@ fn contested_prefix_is_no_baseline() -> TestResult {
     let mut keys = Keys::new()?;
     let a = Branch::of(&mut keys, &[Kind::KeyState], 1)?;
     let b = Branch::of(&mut keys, &[Kind::KeyState], 2)?;
-    let contest = run(None, &floor_sources(&[&a, &b]))?;
+    let contest = run(None, &floor_sources(&[&a, &b])?)?;
     let held = retention(&contest)?;
     let c = Branch::of(&mut keys, &[Kind::Reveal], 3)?;
-    let result = run(Some(held), &[exhausted("a", &[&c])])?;
+    let result = run(Some(held), &[exhausted("a", &[&c])?])?;
     assert_eq!(result.verdict, below_floor(1, 1));
     assert_eq!(result.retention.as_ref(), Some(held));
     Ok(())
@@ -1126,12 +1158,13 @@ fn held_set_of_another_identifier_is_refused() -> TestResult {
     let other = chain_of(&super::v42()?)?;
     let held = RetentionSet::new(RetentionBasis::Accepted(other.clone()));
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
-    let reads = floor_sources(&[&o]);
+    let reads = floor_sources(&[&o])?;
     let resolved = fixtures::identifier(V41_IDENTIFIER)?;
     let result = classify(ResolutionInput {
         identifier: resolved,
         held: Some(&held),
         reads: &reads,
+        listed: &listed()?,
         now: now()?,
     });
     assert_eq!(
@@ -1158,7 +1191,7 @@ fn contested_residue_reports_refused_heads() -> TestResult {
         branches.push(Branch::of(&mut keys, &[Kind::Reveal], owner)?);
     }
     let refs: Vec<&Branch> = branches.iter().collect();
-    let result = run(None, &floor_sources(&refs))?;
+    let result = run(None, &floor_sources(&refs)?)?;
     let ResolutionVerdict::Contested { residue, heads, .. } = &result.verdict else {
         return Err("a contested verdict".into());
     };
@@ -1179,7 +1212,7 @@ fn one_current_source_beside_a_stale_one_confirms() -> TestResult {
     let mut keys = Keys::new()?;
     let v41 = Branch::v41()?;
     let o = Branch::of(&mut keys, &[Kind::KeyState, Kind::KeyState], 0)?;
-    let reads = vec![exhausted("a", &[&o]), exhausted("b", &[&v41])];
+    let reads = vec![exhausted("a", &[&o])?, exhausted("b", &[&v41])?];
     let result = run(Some(&accepted(&o)), &reads)?;
     assert_eq!(result.verdict, ResolutionVerdict::Confirmed);
     Ok(())
@@ -1197,7 +1230,7 @@ fn worked_example_1_root_thief_forks_early() -> TestResult {
     let mut keys = Keys::new()?;
     let controller = Branch::of(&mut keys, &[Kind::Reveal, Kind::Lost], 0)?;
     let thief = Branch::of(&mut keys, &[Kind::CoSigns], 1)?;
-    let result = run(None, &floor_sources(&[&controller, &thief]))?;
+    let result = run(None, &floor_sources(&[&controller, &thief])?)?;
     assert_eq!(
         result.verdict,
         ResolutionVerdict::Contested {
@@ -1227,17 +1260,19 @@ fn worked_example_2_copied_pre_rotation_key_against_intact_root() -> TestResult 
     let copy = Branch::of(&mut keys, &[Kind::Lost], 1)?;
     let mut units = v54.units;
     units.extend(copy.base.units.iter().skip(1).cloned());
-    let read = |name: &str| SourceRead {
-        name: name.to_owned(),
+    let read = |origin: SourceOrigin| SourceRead {
+        origin,
         units: units.clone(),
         exhaustion: SourceExhaustion::Exhausted,
-        listing: SourceListing::Listed,
     };
     let held = RetentionSet::new(RetentionBasis::Accepted(controller.clone()));
-    let baselined = run(Some(&held), &[read("a")])?;
+    let baselined = run(Some(&held), &[read(origin("a")?)])?;
     assert_eq!(baselined.verdict, ResolutionVerdict::Confirmed);
     assert_eq!(suffix_heads(retention(&baselined)?), vec![copy.head()]);
-    let first = run(None, &[read("a"), read("b"), read("c")])?;
+    let first = run(
+        None,
+        &[read(origin("a")?), read(origin("b")?), read(origin("c")?)],
+    )?;
     assert_eq!(
         first.verdict,
         ResolutionVerdict::Adopted {
@@ -1260,7 +1295,7 @@ fn worked_example_3_two_root_only_suffixes() -> TestResult {
     let mut keys = Keys::new()?;
     let longer = Branch::of(&mut keys, &[Kind::KeyState, Kind::KeyState], 1)?;
     let shorter = Branch::of(&mut keys, &[Kind::KeyState], 2)?;
-    let result = run(None, &floor_sources(&[&longer, &shorter]))?;
+    let result = run(None, &floor_sources(&[&longer, &shorter])?)?;
     assert_eq!(
         result.verdict,
         ResolutionVerdict::Contested {
@@ -1294,7 +1329,7 @@ fn worked_example_4_spent_key_backup_reaches_root_thief() -> TestResult {
         fork_position: 1,
         residue: 0,
     };
-    let reads = floor_sources(&[&controller, &thief]);
+    let reads = floor_sources(&[&controller, &thief])?;
     assert_eq!(run(None, &reads)?.verdict, expected);
     let held = accepted(&controller);
     let baselined = run(Some(&held), &reads)?;
@@ -1323,10 +1358,9 @@ fn a_key_state_extending_the_baseline_is_adopted_without_a_rank() -> TestResult 
         ChainPairing::RightPrefixOfLeft
     );
     let read = SourceRead {
-        name: "a".to_owned(),
+        origin: origin("a")?,
         units: v50.units,
         exhaustion: SourceExhaustion::Exhausted,
-        listing: SourceListing::Listed,
     };
     let result = run(Some(&accepted(&v41)), &[read])?;
     assert_eq!(
@@ -1358,13 +1392,8 @@ fn losing_chain_from_a_stopped_source_is_never_retained() -> TestResult {
     let mut c = shared.clone();
     c.push(&mut keys, Kind::KeyState, 3)?;
     let u = Branch::of(&mut keys, &[Kind::Lost], 4)?;
-    let stopped = source(
-        "s",
-        &[&u],
-        SourceExhaustion::StoppedAtFetchBound,
-        SourceListing::Listed,
-    );
-    let first = run(Some(&accepted(&a)), &[exhausted("a", &[&b, &c]), stopped])?;
+    let stopped = source("s", &[&u], SourceExhaustion::StoppedAtFetchBound)?;
+    let first = run(Some(&accepted(&a)), &[exhausted("a", &[&b, &c])?, stopped])?;
     assert_eq!(
         first.verdict,
         ResolutionVerdict::Contested {
@@ -1386,9 +1415,9 @@ fn losing_chain_from_a_stopped_source_is_never_retained() -> TestResult {
             let _ = later.admit(suffix.chain().clone())?;
         }
     }
-    let again = run(Some(&later), &[exhausted("a", &[&a])])?;
+    let again = run(Some(&later), &[exhausted("a", &[&a])?])?;
     assert_eq!(again.verdict, ResolutionVerdict::Confirmed);
-    let served = run(Some(&later), &[exhausted("a", &[&u])])?;
+    let served = run(Some(&later), &[exhausted("a", &[&u])?])?;
     assert_eq!(
         served.verdict,
         ResolutionVerdict::Adopted {
@@ -1418,7 +1447,7 @@ fn extension_of_a_rotated_accepted_chain_ranks_at_the_tie_fork() -> TestResult {
     t.push(&mut keys, Kind::KeyState, 0)?;
     let mut s = p.clone();
     s.push(&mut keys, Kind::Reveal, 1)?;
-    let result = run(Some(&accepted(&a)), &[exhausted("a", &[&t, &s])])?;
+    let result = run(Some(&accepted(&a)), &[exhausted("a", &[&t, &s])?])?;
     assert_eq!(
         result.verdict,
         ResolutionVerdict::Contested {
@@ -1463,9 +1492,9 @@ fn rank_three_tie() -> Result<RankThreeTie, Error> {
     for owner in 2..=8 {
         forks.push(Branch::of(&mut keys, &[Kind::Lost], owner)?);
     }
-    let first = run(Some(&accepted(&a)), &[exhausted("a", &[&c])])?;
+    let first = run(Some(&accepted(&a)), &[exhausted("a", &[&c])?])?;
     let refs: Vec<&Branch> = forks.iter().collect();
-    let filled = run(Some(retention(&first)?), &[exhausted("a", &refs)])?;
+    let filled = run(Some(retention(&first)?), &[exhausted("a", &refs)?])?;
     let set = retention(&filled)?.clone();
     assert_eq!(set.suffixes().len(), 8);
     assert_eq!(set.tie_prefix(), Some(&p.chain));
@@ -1503,7 +1532,7 @@ fn tied_head_survives_a_rank_3_flood() -> TestResult {
         flood.push(chain);
     }
     let refs: Vec<&Branch> = flood.iter().collect();
-    let result = run(Some(&set), &[exhausted("a", &refs)])?;
+    let result = run(Some(&set), &[exhausted("a", &refs)?])?;
     let mut heads = vec![a.head(), c.head()];
     heads.extend(flood.iter().map(Branch::head));
     assert_eq!(
@@ -1563,7 +1592,7 @@ fn controller_reveal_is_admitted_over_tied_rank_3_heads() -> TestResult {
         heads.push(Branch::of(&mut keys, &[Kind::KeyState], owner)?);
     }
     let refs: Vec<&Branch> = heads.iter().collect();
-    let contest = run(None, &floor_sources(&refs))?;
+    let contest = run(None, &floor_sources(&refs)?)?;
     assert!(matches!(
         contest.verdict,
         ResolutionVerdict::Contested {
@@ -1588,7 +1617,7 @@ fn controller_reveal_is_admitted_over_tied_rank_3_heads() -> TestResult {
             evicted: vec![latest],
         }
     );
-    let adopted = run(Some(set), &floor_sources(&[&reveal]))?;
+    let adopted = run(Some(set), &floor_sources(&[&reveal])?)?;
     assert_eq!(
         adopted.verdict,
         ResolutionVerdict::Adopted {
@@ -1617,18 +1646,18 @@ fn confirmed_after_a_refused_tie_drops_the_tie_prefix() -> TestResult {
         forks.push(Branch::of(&mut keys, &[Kind::Lost], owner)?);
     }
     let refs: Vec<&Branch> = forks.iter().collect();
-    let filled = run(Some(&accepted(&a)), &[exhausted("a", &refs)])?;
+    let filled = run(Some(&accepted(&a)), &[exhausted("a", &refs)?])?;
     assert_eq!(filled.verdict, ResolutionVerdict::Confirmed);
     let mut s = p.clone();
     s.push(&mut keys, Kind::KeyState, 9)?;
-    let contest = run(Some(retention(&filled)?), &[exhausted("a", &[&s])])?;
+    let contest = run(Some(retention(&filled)?), &[exhausted("a", &[&s])?])?;
     assert!(matches!(
         contest.verdict,
         ResolutionVerdict::Contested { residue: 1, .. }
     ));
     let contested = retention(&contest)?;
     assert_eq!(contested.tie_prefix(), Some(&p.chain));
-    let confirmed = run(Some(contested), &[exhausted("a", &[&a])])?;
+    let confirmed = run(Some(contested), &[exhausted("a", &[&a])?])?;
     assert_eq!(confirmed.verdict, ResolutionVerdict::Confirmed);
     let set = retention(&confirmed)?;
     assert_eq!(set.tie_prefix(), None);
@@ -1650,7 +1679,7 @@ fn restore_refuses_a_tie_prefix_off_the_held_chains() -> TestResult {
     let t1 = Branch::of(&mut keys, &[Kind::Reveal], 1)?;
     let t2 = Branch::of(&mut keys, &[Kind::Reveal], 2)?;
     let stray = Branch::of(&mut keys, &[Kind::Lost], 3)?;
-    let result = run(Some(&accepted(&a)), &[exhausted("a", &[&t1, &t2])])?;
+    let result = run(Some(&accepted(&a)), &[exhausted("a", &[&t1, &t2])?])?;
     let set = retention(&result)?;
     assert_eq!(set.tie_prefix(), Some(&Branch::v41()?.chain));
     let mut saved = set.persisted();
@@ -1684,7 +1713,7 @@ fn tied_suffixes_past_the_accepted_head_count_the_prefix_once() -> TestResult {
     t1.push(&mut keys, Kind::Reveal, 1)?;
     let mut t2 = p.clone();
     t2.push(&mut keys, Kind::CoSigns, 2)?;
-    let result = run(Some(&accepted(&a)), &[exhausted("a", &[&t1, &t2])])?;
+    let result = run(Some(&accepted(&a)), &[exhausted("a", &[&t1, &t2])?])?;
     assert!(matches!(
         result.verdict,
         ResolutionVerdict::Contested {
@@ -1733,9 +1762,9 @@ fn refused_tie_records_no_prefix_and_round_trips() -> TestResult {
         forks.push(Branch::of(&mut keys, &[Kind::Lost], owner)?);
     }
     let refs: Vec<&Branch> = forks.iter().collect();
-    let filled = run(Some(&accepted(&a)), &[exhausted("a", &refs)])?;
+    let filled = run(Some(&accepted(&a)), &[exhausted("a", &refs)?])?;
     assert_eq!(filled.verdict, ResolutionVerdict::Confirmed);
-    let result = run(Some(retention(&filled)?), &[exhausted("a", &[&t1, &t2])])?;
+    let result = run(Some(retention(&filled)?), &[exhausted("a", &[&t1, &t2])?])?;
     assert_eq!(
         result.verdict,
         ResolutionVerdict::Contested {

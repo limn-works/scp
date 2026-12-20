@@ -3,8 +3,9 @@
 //! §10.4.1): per-kind admission and selection, the `4040` and `4044` codes,
 //! the `retain` refusals, the `after_blob` refusal, and the quota classes.
 //! A node retains `scp:did:` and `scp:svc:` records with no TTL, and refuses
-//! `retain` at the deleted cosigned-head and conflict prefixes, on a
-//! `KeyPackage` routing id, and on a `0x06` frame, which no type encodes.
+//! `retain` at the deleted cosigned-head and conflict prefixes and on a
+//! `KeyPackage` routing id. It refuses a `0x06` frame on both paths, because
+//! no type encodes a node-list record.
 //!
 //! Every fixture is built on the crates' public encoders: each identity's
 //! log is a P-256 inception signed by its one root key, and every record is
@@ -743,28 +744,40 @@ async fn node_refuses_retain_on_a_key_package_set() {
     assert!(client.query(routing).await.is_empty());
 }
 
-/// A `0x06` frame names no kind, because no type encodes a node-list record:
-/// a node refuses it with `retain` with `4003`, the refusal for a blob of no
-/// retained kind (§9.10.12), at the node-list routing id and at its frame
-/// identifier's `scp:did:` id.
+/// A `0x06` frame at its own `scp:nls:` derivation is a retained kind
+/// whose admission refuses it: with `retain` the node answers `4040`, and
+/// without it `4003`, the refusal for a retained kind sent without the flag.
+/// Neither PUBLISH stores anything, so the frame never reaches the TTL path.
 ///
-/// Mutant (run, then restored): `admit_publish` stores a `retain` blob of no
-/// kind under the TTL path instead of refusing it, so both `PUBLISH`es succeed.
+/// Mutants (each run, then restored): `from_version` drops the `0x06` arm,
+/// so the TTL PUBLISH is stored; `is_retained` answers false for
+/// `NodeList`, so the `retain` PUBLISH is answered `4003`; the store's
+/// `NodeList` arm answers `4042`, so the `retain` PUBLISH is not `4040`.
 #[tokio::test]
-async fn node_refuses_a_node_list_frame() {
-    let world = World::new();
+async fn node_refuses_a_node_list_frame_on_both_paths() {
     let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
     let mut client = Client::connect(&node).await;
-    let owner = &world.owner;
-    let frame = join_frame(0x06, &owner.id, b"a node-list record");
-    for routing in [node_list_routing_id(&[0x31; 32]), owner.did_routing()] {
-        assert_eq!(classify_node_record(&routing, &frame), None);
-        assert_eq!(
-            client.retain(routing, frame.clone()).await,
-            Reply::Err(code::INVALID_FIELD)
-        );
-        assert!(client.query(routing).await.is_empty());
-    }
+    let genesis_hash = [0x31; 32];
+    let frame = join_frame(
+        NodeRecordKind::NodeList.version(),
+        &Identifier::from_bytes(genesis_hash),
+        b"a node-list record",
+    );
+    let routing = node_list_routing_id(&genesis_hash);
+    assert_eq!(
+        classify_node_record(&routing, &frame),
+        Some(NodeRecordKind::NodeList)
+    );
+    assert_eq!(
+        client.retain(routing, frame.clone()).await,
+        Reply::Err(code::DID_RECORD_REJECTED)
+    );
+    assert!(client.query(routing).await.is_empty());
+    assert_eq!(
+        client.ttl(routing, frame).await,
+        Reply::Err(code::INVALID_FIELD)
+    );
+    assert!(client.query(routing).await.is_empty());
 }
 
 /// `admit_publish`, the path every transport stores a PUBLISH through, over
