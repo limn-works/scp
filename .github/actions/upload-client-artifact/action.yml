@@ -7,9 +7,9 @@ description: >-
   `triple` names (opening each wheel, AAR or JAR and walking each directory), then
   uploads exactly that list, so no file reaches the artifact unchecked.
   `.docs/standards/sdk-common.md` §OpenSSL in Prebuilt Client Artifacts states the rule
-  the check holds. `scripts/tests/ci-gate/ci_gate_selftest.py` fails a direct
-  `actions/upload-artifact` step in build-matrix.yml whose artifact name is not on its
-  closed list of artifacts that hold no client library.
+  the check holds. Check `client-upload` of `scripts/tests/ci-gate/ci_gate_selftest.py`
+  fails a direct `actions/upload-artifact` step in a shipping workflow that may hold a
+  client library, judged by its paths, unless it re-uploads checked downloads.
 inputs:
   name:
     description: Artifact name.
@@ -65,7 +65,7 @@ runs:
           NM="$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-nm"
           export NM
         fi
-        bash scripts/assert-no-dynamic-libcrypto.sh --target "$UPLOAD_TARGET" "${files[@]}"
+        bash "$GITHUB_ACTION_PATH/../../../scripts/assert-no-dynamic-libcrypto.sh" --target "$UPLOAD_TARGET" "${files[@]}"
         delimiter="files_$RANDOM$RANDOM"
         {
           echo "list<<$delimiter"
