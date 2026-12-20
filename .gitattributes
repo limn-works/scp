@@ -3,5 +3,6 @@
 # line a Windows checkout rewrites LF as CRLF, and a test that pins a file's
 # SHA-256 (the vendored Wycheproof vectors in crates/scp-crypto/tests/wycheproof)
 # reads different bytes there than on Linux and macOS. Check `line-endings` of
-# scripts/tests/ci-gate/ci_gate_selftest.py fails a line that sets text, eol or crlf.
+# scripts/tests/ci-gate/ci_gate_selftest.py fails any other line here and any
+# other .gitattributes in the tree, since a deeper file overrides this one.
 * -text

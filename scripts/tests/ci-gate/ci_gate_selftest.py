@@ -4023,39 +4023,71 @@ def check_client_uploads(documents: list[tuple[Path, dict]]) -> None:
     )
 
 
-# CRITERION for line_ending_gaps: `.gitattributes` at the repository root has an
-# effective line `* -text`, and no line sets a `text`, `eol` or `crlf` attribute, so
-# every checkout holds each file's bytes as the index stores them, Windows
-# included (Git for Windows sets core.autocrlf=true system-wide).
-def line_ending_gaps(text: str | None) -> list[str]:
-    if text is None:
-        return [".gitattributes is absent, so core.autocrlf rewrites line endings on a Windows checkout"]
-    lines = [line.split("#", 1)[0].split() for line in text.splitlines()]
+# CRITERION for line_ending_gaps: the tree holds exactly one `.gitattributes`, at
+# the repository root, and its only non-comment line is `* -text`. Git applies a
+# deeper attributes file over the root one, and attributes such as text, eol,
+# crlf, ident, filter and working-tree-encoding each rewrite bytes on checkout, so
+# any other file or line could change what a checkout holds. With this one line,
+# every checkout holds each file's bytes as the index stores them, Windows included
+# (Git for Windows sets core.autocrlf=true system-wide).
+def line_ending_gaps(root_text: str | None, attribute_files: list[str]) -> list[str]:
+    gaps = [
+        f"{path} is an attributes file below the root, which Git applies over the root's `* -text`"
+        for path in attribute_files
+        if path != ".gitattributes"
+    ]
+    if root_text is None:
+        return gaps + [".gitattributes is absent, so core.autocrlf rewrites line endings on a Windows checkout"]
+    lines = [line.split("#", 1)[0].split() for line in root_text.splitlines()]
     lines = [line for line in lines if line]
-    gaps = []
     if ["*", "-text"] not in lines:
         gaps.append(".gitattributes has no line `* -text`")
-    for line in lines:
-        for attr in line[1:]:
-            if re.fullmatch(r"!?(text|eol|crlf)(=.*)?", attr):
-                gaps.append(f".gitattributes line {' '.join(line)!r} sets {attr}, which converts line endings")
+    gaps += [
+        f".gitattributes line {' '.join(line)!r} is not `* -text`, the one line the file may hold"
+        for line in lines
+        if line != ["*", "-text"]
+    ]
     return gaps
+
+
+def attribute_files() -> list[str]:
+    """Every tracked or untracked, unignored `.gitattributes` in the tree."""
+    listed = subprocess.run(
+        ["git", "-C", str(REPO), "ls-files", "--cached", "--others", "--exclude-standard", "--", ":(glob)**/.gitattributes"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    if not listed:
+        raise SystemExit("git ls-files lists no .gitattributes, so the line-endings check would read nothing")
+    return listed
 
 
 def check_line_endings() -> None:
     path = REPO / ".gitattributes"
-    gaps = line_ending_gaps(path.read_text() if path.exists() else None)
-    check("every checkout holds the index's bytes: `* -text`, and no text, eol or crlf attribute", not gaps, "\n".join(gaps))
-    for label, text in (
-        ("an absent file", None),
-        ("a file without `* -text`", "*.json binary\n"),
-        ("`* text=auto eol=lf`", "* text=auto eol=lf\n"),
-        ("`* -text` then `*.json text`", "* -text\n*.json text\n"),
-        ("`* -text` then `*.bat eol=crlf`", "* -text\n*.bat eol=crlf\n"),
-        ("`* -text` commented out", "# * -text\n"),
+    gaps = line_ending_gaps(path.read_text() if path.exists() else None, attribute_files())
+    check("the tree's one .gitattributes is at the root and holds only `* -text`", not gaps, "\n".join(gaps))
+    root = [".gitattributes"]
+    for label, text, files in (
+        ("an absent file", None, []),
+        ("a file without `* -text`", "*.json binary\n", root),
+        ("`* text=auto eol=lf`", "* text=auto eol=lf\n", root),
+        ("`* -text` then `*.json text`", "* -text\n*.json text\n", root),
+        ("`* -text` then `*.bat eol=crlf`", "* -text\n*.bat eol=crlf\n", root),
+        ("`* -text` then `*.txt crlf`", "* -text\n*.txt crlf\n", root),
+        ("`* -text` then `*.rs ident`", "* -text\n*.rs ident\n", root),
+        ("`* -text` then `*.bin filter=lfs`", "* -text\n*.bin filter=lfs\n", root),
+        ("`* -text` then `*.ps1 working-tree-encoding=UTF-16LE`", "* -text\n*.ps1 working-tree-encoding=UTF-16LE\n", root),
+        ("`* -text` commented out", "# * -text\n", root),
+        ("a nested attributes file", "* -text\n", [".gitattributes", "crates/scp-crypto/tests/wycheproof/.gitattributes"]),
     ):
-        check(f"line-endings reports {label}", bool(line_ending_gaps(text)), f"{text!r}")
-    check("line-endings accepts `* -text` with comments", line_ending_gaps("# why\n* -text  # note\n") == [], "")
+        check(f"line-endings reports {label}", bool(line_ending_gaps(text, files)), f"{text!r} {files}")
+    check(
+        "line-endings accepts the root file as it stands",
+        line_ending_gaps(path.read_text(), root) == [],
+        f"{line_ending_gaps(path.read_text(), root)}",
+    )
+    check("line-endings accepts `* -text` with comments", line_ending_gaps("# why\n* -text  # note\n", root) == [], "")
 
 
 def cargo_doc_commands(doc: dict) -> list[tuple[str, str]]:
