@@ -1055,6 +1055,30 @@ jobs:
           echo "checksum=$CHECKSUM" >> "$GITHUB_OUTPUT"
           echo "XCFramework zip: $ZIP ($CHECKSUM)"
 
+      # The upload action reads the zip's static archives with the llvm-nm of the pinned
+      # toolchain's `llvm-tools` component, the LLVM that wrote their bitcode.
+      - name: Install the pinned Rust toolchain
+        uses: ./.github/actions/rust-toolchain
+        with:
+          components: llvm-tools
+
+      # This job runs no cargo command; the step keeps the rule that a job with a
+      # toolchain fetches once and runs offline.
+      - name: Fetch crates, then go offline
+        uses: ./.github/actions/cargo-fetch
+
+      # The action opens the zip and fails unless every archive in it names no OpenSSL
+      # symbol in its global symbol table, then uploads it. It runs before the steps
+      # below push a commit to main and the scp-swift tag, so a failed check leaves
+      # nothing public; the upload itself publishes nothing.
+      - name: Check and upload the XCFramework zip for GitHub Release
+        uses: ./.github/actions/upload-client-artifact
+        with:
+          name: xcframework-zip
+          triple: aarch64-apple-darwin
+          path: ScpFFI-${{ env.VERSION }}.xcframework.zip
+          retention-days: "1"
+
       # The GitHub Release URL is deterministic — the zip will be uploaded
       # to the scp-core@{version} release in Step 7.
       - name: Update Package.swift with URL binary target
@@ -1090,28 +1114,6 @@ jobs:
           git push origin HEAD:main
           git tag -a "scp-swift@${{ env.VERSION }}" -m "Swift SDK ${{ env.VERSION }}"
           git push origin "scp-swift@${{ env.VERSION }}"
-
-      # The upload action reads the zip's static archives with the llvm-nm of the pinned
-      # toolchain's `llvm-tools` component, the LLVM that wrote their bitcode.
-      - name: Install the pinned Rust toolchain
-        uses: ./.github/actions/rust-toolchain
-        with:
-          components: llvm-tools
-
-      # This job runs no cargo command; the step keeps the rule that a job with a
-      # toolchain fetches once and runs offline.
-      - name: Fetch crates, then go offline
-        uses: ./.github/actions/cargo-fetch
-
-      # The action opens the zip and fails unless every archive in it names no OpenSSL
-      # symbol in its global symbol table, then uploads it.
-      - name: Check and upload the XCFramework zip for GitHub Release
-        uses: ./.github/actions/upload-client-artifact
-        with:
-          name: xcframework-zip
-          triple: aarch64-apple-darwin
-          path: ScpFFI-${{ env.VERSION }}.xcframework.zip
-          retention-days: "1"
 
   # ===========================================================================
   # Step 7: Create GitHub Release

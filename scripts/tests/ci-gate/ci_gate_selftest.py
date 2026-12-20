@@ -3631,11 +3631,23 @@ def check_signing_guard(documents: list[tuple[Path, dict]]) -> None:
 #      of check-shipped-feature-graph.sh admits `--target ${{ matrix.target }}`
 #      only because it reads each literal `target:` value; a computed matrix has
 #      none for it to read.
+#   5. In each job, no step that checks a client library's content (a
+#      CLIENT_UPLOAD_ACTION step, or a step that runs
+#      scripts/assert-no-dynamic-libcrypto.sh) comes after a step that pushes a
+#      commit or a tag, or publishes a package or a release (IRREVERSIBLE_RUN,
+#      IRREVERSIBLE_USES). A failed check then leaves nothing public.
 CLIENT_UPLOAD_ACTION = "./.github/actions/upload-client-artifact"
 UPLOAD_ACTION_PREFIX = "actions/upload-artifact"
 DOWNLOAD_ACTION_PREFIX = "actions/download-artifact"
 LIBRARY_SUFFIXES = (".so", ".dylib", ".dll", ".pyd", ".node", ".a", ".whl", ".aar", ".jar", ".zip")
 FEATURE_GRAPH_GATE = REPO / "scripts/check-shipped-feature-graph.sh"
+IRREVERSIBLE_RUN = re.compile(
+    r"\bgit\s+push\b|\bcargo\s+publish\b|\b(npm|bun|yarn|pnpm)\s+publish\b|\btwine\s+upload\b"
+    r"|\bmaturin\s+(publish|upload)\b|\bgh\s+release\s+(create|upload|edit)\b"
+    r"|\bgradlew\b[^\n]*\bpublish|\bswift\s+package-registry\s+publish\b"
+)
+IRREVERSIBLE_USES = ("pypa/gh-action-pypi-publish", "softprops/action-gh-release")
+CONTENT_CHECK_SCRIPT = "assert-no-dynamic-libcrypto.sh"
 
 
 def shipping_workflows(gate_text: str | None = None) -> list[str]:
@@ -3787,6 +3799,31 @@ def client_upload_gaps(docs: dict[str, dict]) -> list[str]:
     return gaps
 
 
+def is_irreversible(step: dict) -> bool:
+    return bool(IRREVERSIBLE_RUN.search(str(step.get("run") or ""))) or str(step.get("uses") or "").startswith(IRREVERSIBLE_USES)
+
+
+def is_content_check(step: dict) -> bool:
+    return step.get("uses") == CLIENT_UPLOAD_ACTION or CONTENT_CHECK_SCRIPT in str(step.get("run") or "")
+
+
+def check_order_gaps(docs: dict[str, dict]) -> list[str]:
+    """Return each content check that runs after an irreversible step of its job (rule 5)."""
+    gaps = []
+    for wf, doc in docs.items():
+        for job_id, job in (doc.get("jobs") or {}).items():
+            first = next((index for index, step in enumerate(_steps(job)) if is_irreversible(step)), None)
+            if first is None:
+                continue
+            for index, step in enumerate(_steps(job)):
+                if index > first and is_content_check(step):
+                    gaps.append(
+                        f"{wf}:{job_id}: step {index} ({step.get('name')!r}) checks a client library after "
+                        f"step {first} ({_steps(job)[first].get('name')!r}) pushed or published"
+                    )
+    return gaps
+
+
 def matrix_target_gaps(docs: dict[str, dict]) -> list[str]:
     """Return each job that uses `${{ matrix.target }}` without a literal matrix."""
     gaps = []
@@ -3835,6 +3872,19 @@ def check_client_uploads(documents: list[tuple[Path, dict]]) -> None:
     )
     gaps = matrix_target_gaps(docs)
     check("every job using ${{ matrix.target }} in a shipping workflow has a literal matrix", not gaps, "\n".join(gaps))
+    gaps = check_order_gaps(docs)
+    check("no client-library check in a shipping workflow runs after its job pushes or publishes", not gaps, "\n".join(gaps))
+    pushes = [
+        f"{wf}:{job_id}"
+        for wf, doc in docs.items()
+        for job_id, job in (doc.get("jobs") or {}).items()
+        if any(is_irreversible(step) for step in _steps(job)) and any(is_content_check(step) for step in _steps(job))
+    ]
+    check(
+        "release.yml:publish-spm both checks the XCFramework zip and pushes, so the order rule ran over it",
+        "release.yml:publish-spm" in pushes,
+        f"{pushes}",
+    )
     action_names = [
         str((step.get("with") or {}).get("name", ""))
         for doc in docs.values()
@@ -3912,6 +3962,21 @@ def check_client_uploads(documents: list[tuple[Path, dict]]) -> None:
         any("'bundle'" in gap for gap in client_upload_gaps(planted)),
         f"{client_upload_gaps(planted)}",
     )
+    act_step = act("xcframework-zip", "z.xcframework.zip")
+    for label, irreversible in (
+        ("`git push origin HEAD:main`", {"run": "git commit -m x\ngit push origin HEAD:main"}),
+        ("`git push` of a tag", {"run": 'git push origin "scp-swift@1"'}),
+        ("`cargo publish`", {"run": "cargo publish -p scp-crypto"}),
+        ("`npm publish`", {"run": "npm publish --access public"}),
+        ("a PyPI publish action", {"uses": "pypa/gh-action-pypi-publish@x"}),
+        ("`gh release create`", {"run": "gh release create v1 z.zip"}),
+    ):
+        planted = {"w.yml": {"jobs": {"spm": {"steps": [irreversible, act_step]}}}}
+        check(f"(K1) the checking action after {label} is reported", bool(check_order_gaps(planted)), "")
+    planted = {"w.yml": {"jobs": {"spm": {"steps": [{"run": "git push origin HEAD:main"}, {"run": "bash scripts/assert-no-dynamic-libcrypto.sh --target t z"}]}}}}
+    check("(K1) a direct run of the libcrypto check after `git push` is reported", bool(check_order_gaps(planted)), "")
+    planted = {"w.yml": {"jobs": {"spm": {"steps": [act_step, {"run": "git push origin HEAD:main"}]}}}}
+    check("(K1) the checking action before `git push` passes", check_order_gaps(planted) == [], f"{check_order_gaps(planted)}")
     matrix_job = lambda matrix: {"w.yml": {"jobs": {"j": {"strategy": {"matrix": matrix}, "steps": [{"run": "cargo build --target ${{ matrix.target }} -p scp-ffi"}]}}}}
     check("(N4) a literal target list passes", matrix_target_gaps(matrix_job({"target": ["x86_64-unknown-linux-gnu"]})) == [], "")
     check("(N4) a literal include list passes", matrix_target_gaps(matrix_job({"include": [{"target": "x86_64-unknown-linux-gnu", "runner": "r"}]})) == [], "")
