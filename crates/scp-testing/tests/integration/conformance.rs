@@ -1718,11 +1718,9 @@ fn conf_042_cross_implementation_sync() {
 }
 
 // ===========================================================================
-// §26 Outlet Registration Conformance — SCP-OUT-009
+// §25.24 Outlet Registration V3 Conformance — SCP-OUT-040
 // ===========================================================================
 
-/// CONF-043: Outlet Registration V2 Vector File Shape
-/// Layer: Context | Tier: Full | Spec: §5.4.1, §25 | ADR-049 | Story: SCP-OUT-009
 fn load_outlet_registration_vector_file()
 -> scp_testing::conformance::outlet_registration::OutletRegistrationVectorFile {
     let path = scp_testing::conformance::outlet_registration::vectors_path();
@@ -1736,278 +1734,238 @@ fn load_outlet_registration_vector_file()
     serde_json::from_str(&raw).expect("vector file must be valid JSON")
 }
 
-#[test]
-fn conf_043_outlet_registration_v2_shape() {
-    println!("=== CONF-043: Outlet Registration V2 Vector File Shape ===");
-    let file = load_outlet_registration_vector_file();
-    print_step(1, "Vector file declares V2 domain separator");
-    assert_eq!(file.domain_separator, "SCP-OUTLET-REGISTRATION-V2:");
-    assert_eq!(
-        file.rejected_predecessor_separator,
-        "SCP-TOOL-REGISTRATION-V1:"
-    );
-    print_step(2, "Vector file enumerates exactly 12 entries");
-    assert_eq!(
-        file.vectors.len(),
-        12,
-        "SCP-OUT-009 AC1 requires exactly 12 vectors, got {}",
-        file.vectors.len()
-    );
-    print_step(3, "Each entry carries the required fields");
-    let names: std::collections::HashSet<&str> =
-        file.vectors.iter().map(|v| v.name.as_str()).collect();
-    assert_eq!(
-        names.len(),
-        12,
-        "vector names must be unique (set has {} entries)",
-        names.len()
-    );
-    for v in &file.vectors {
-        assert!(!v.expected_preimage.is_empty(), "preimage hex empty");
-        assert!(
-            !v.expected_canonical_hash.is_empty(),
-            "canonical hash hex empty"
-        );
-        assert_eq!(
-            v.expected_signature.len(),
-            128,
-            "Ed25519 signature must be 64 bytes (128 hex)"
-        );
-        assert!(
-            v.operator_did.starts_with("did:"),
-            "operator_did must be a DID"
-        );
-        assert_eq!(
-            v.operator_public_key.len(),
-            64,
-            "Ed25519 public key must be 32 bytes (64 hex)"
-        );
-        let input = v.input.as_object().expect("input must be JSON object");
-        for required_field in [
-            "outlet_id",
-            "name",
-            "description",
-            "schema",
-            "implementation_hash",
-            "test_vectors",
-            "operator_did",
-            "registered_at",
-        ] {
-            assert!(
-                input.contains_key(required_field),
-                "vector '{}' missing input field '{}'",
-                v.name,
-                required_field
-            );
-        }
-    }
-    println!("  PASS: V2 vector file shape conforms to SCP-OUT-009 AC1+AC2");
+fn hex32(text: &str) -> [u8; 32] {
+    hex::decode(text)
+        .expect("hex")
+        .try_into()
+        .expect("32 bytes")
 }
 
-/// CONF-044: Outlet Registration V2 Sign-Verify Round-Trip
-/// Layer: Context | Tier: Full | Spec: §5.4.1 | ADR-049 | Story: SCP-OUT-009
+/// CONF-043: Outlet Registration V3 Vector File Shape
+/// Layer: Context | Tier: Full | Spec: §5.4.1, §25.24 | Story: SCP-OUT-040
 #[test]
-fn conf_044_outlet_registration_v2_sign_verify() {
+fn conf_043_outlet_registration_v3_shape() {
     use scp_testing::conformance::outlet_registration as orv;
 
-    println!("=== CONF-044: Outlet Registration V2 Sign-Verify Round-Trip ===");
+    println!("=== CONF-043: Outlet Registration V3 Vector File Shape ===");
     let file = load_outlet_registration_vector_file();
-    print_step(
-        1,
-        "Reconstruct each registration from the on-disk JSON input payload",
+    print_step(1, "The file names the V3 domain and the two it replaces");
+    assert_eq!(file.domain_separator, "SCP-OUTLET-REGISTRATION-V3:");
+    assert_eq!(
+        file.rejected_separators,
+        ["SCP-OUTLET-REGISTRATION-V2:", "SCP-TOOL-REGISTRATION-V1:"]
     );
-    print_step(
-        2,
-        "Recompute canonical preimage byte-for-byte and the V2 SHA-256 digest",
+    print_step(2, "The 18 vectors of §25.24.1, in its order");
+    let names: Vec<&str> = file.vectors.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "minimal-query",
+            "minimal-action",
+            "query-cost-none",
+            "query-cost-zero",
+            "action-cost-positive",
+            "with-aggregate-schema",
+            "max-size-schema",
+            "with-100-test-vectors",
+            "llm-backed-impl-hash",
+            "remote-service-impl-hash",
+            "multi-caveat-invocation-target",
+            "cross-context-invocation-target",
+            "reads-messages",
+            "reads-event-log",
+            "reads-membership",
+            "reads-outlet-registry",
+            "reads-all-four",
+            "two-declared-capabilities",
+        ]
     );
-    print_step(3, "Verify Ed25519 signature against operator_public_key");
+    print_step(3, "Every vector names Vector 111's operator, head and key");
     for vector in &file.vectors {
-        let registration = orv::registration_from_json_input(&vector.input)
-            .unwrap_or_else(|e| panic!("vector '{}' input malformed: {e}", vector.name));
-
-        let manual_preimage = orv::compute_v2_preimage(&registration);
-        let actual_preimage_hex = hex::encode(&manual_preimage);
         assert_eq!(
-            actual_preimage_hex, vector.expected_preimage,
-            "vector '{}' preimage mismatch",
+            vector.operator_did,
+            "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"
+        );
+        assert_eq!(
+            vector.key_state_head,
+            "9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1"
+        );
+        assert_eq!(
+            vector.input["operator_did"], vector.operator_did,
+            "vector '{}' input names another operator",
             vector.name
         );
-
-        let manual_hash: [u8; 32] = Sha256::digest(&manual_preimage).into();
         assert_eq!(
-            hex::encode(manual_hash),
-            vector.expected_canonical_hash,
-            "vector '{}' canonical hash mismatch",
-            vector.name
-        );
-
-        let pub_bytes_vec =
-            hex::decode(&vector.operator_public_key).expect("operator_public_key hex");
-        let pub_bytes: [u8; 32] = pub_bytes_vec
-            .as_slice()
-            .try_into()
-            .expect("operator_public_key must be 32 bytes");
-        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&pub_bytes)
-            .expect("operator_public_key must be a valid Ed25519 verifying key");
-
-        // Also verify directly using the Ed25519 verifier against the canonical hash bytes
-        // (the message that Ed25519 actually signs).
-        let sig_bytes_vec =
-            hex::decode(&vector.expected_signature).expect("expected_signature hex");
-        let sig_bytes: [u8; 64] = sig_bytes_vec
-            .as_slice()
-            .try_into()
-            .expect("expected_signature must be 64 bytes");
-        let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-        verifying_key
-            .verify(&manual_hash, &signature)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "vector '{}' direct Ed25519 verify failed: {e:?}",
-                    vector.name
-                )
-            });
-    }
-    println!(
-        "  PASS: 12 vectors round-trip through manual preimage, in-tree hasher, and Ed25519 verify"
-    );
-}
-
-/// CONF-045: V1 Domain Separator Rejection (Negative Corpus)
-/// Layer: Context | Tier: Full | Spec: §5.4.1 hard-break | ADR-049 §1 | Story: SCP-OUT-009
-#[test]
-fn conf_045_outlet_registration_v1_rejected() {
-    use scp_testing::conformance::outlet_registration as orv;
-
-    println!("=== CONF-045: V1 Domain Separator Rejection (Negative Corpus) ===");
-    let file = load_outlet_registration_vector_file();
-    print_step(
-        1,
-        "Vector file documents the deleted V1 domain separator for the rejection corpus",
-    );
-    assert!(
-        !file.v1_rejection_corpus.is_empty(),
-        "v1 rejection corpus must be populated"
-    );
-    assert_eq!(
-        file.v1_rejection_corpus.len(),
-        file.vectors.len(),
-        "every V2 vector must have a paired V1-rejection entry"
-    );
-    print_step(
-        2,
-        "Each V1 preimage starts with SCP-TOOL-REGISTRATION-V1: (deleted domain)",
-    );
-    for entry in &file.v1_rejection_corpus {
-        let preimage_bytes = hex::decode(&entry.v1_preimage).expect("v1_preimage hex");
-        assert!(
-            preimage_bytes.starts_with(b"SCP-TOOL-REGISTRATION-V1:"),
-            "V1 corpus entry '{}' must start with SCP-TOOL-REGISTRATION-V1:",
-            entry.name
-        );
-        let v1_hash: [u8; 32] = Sha256::digest(&preimage_bytes).into();
-        assert_eq!(
-            hex::encode(v1_hash),
-            entry.v1_canonical_hash,
-            "V1 hash mismatch for entry '{}'",
-            entry.name
+            vector.operator_public_key,
+            hex::encode(orv::reference_signing_key().public_key().to_compressed())
         );
     }
-    print_step(
-        3,
-        "V1 hash MUST NOT equal the V2 canonical hash for the same logical input",
-    );
-    for entry in &file.v1_rejection_corpus {
-        assert_ne!(
-            entry.v1_canonical_hash, entry.v2_canonical_hash,
-            "V1 and V2 hashes collide for entry '{}' — domain separation broken",
-            entry.name
-        );
-    }
-    print_step(
-        4,
-        "V1 hash MUST NOT match what the live code path produces for the same logical input",
-    );
-    for (entry, (name, _notes, registration)) in file
-        .v1_rejection_corpus
+    print_step(4, "Each read bit, all four, and the two capabilities");
+    let bits: Vec<u64> = file
+        .vectors
         .iter()
-        .zip(orv::reference_registrations().iter())
-    {
+        .map(|v| v.input["reads_context"].as_u64().expect("reads_context"))
+        .collect();
+    assert_eq!(
+        bits,
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 15, 1]
+    );
+    assert_eq!(
+        file.vectors[17].input["declared_capabilities"],
+        serde_json::json!(["messages:read", "outlet:call:*"])
+    );
+    println!("  PASS: V3 vector file shape conforms to §25.24");
+}
+
+/// CONF-044: Outlet Registration V3 Sign-Verify
+/// Layer: Context | Tier: Full | Spec: §5.4.1, §25.24.3 | Story: SCP-OUT-040
+///
+/// Rebuilds each registration from its JSON `input`, then checks the Rust
+/// core against the fixture: its V3 preimage byte for byte, its signature
+/// under the §25.2 key, its header byte for byte, and the header decoder's
+/// re-encoding and digest.
+#[test]
+fn conf_044_outlet_registration_v3_sign_verify() {
+    use scp_core::context::outlets::{
+        OutletRegistration, OutletRegistrationHeader, outlet_registration_v3_preimage,
+    };
+    use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+    use scp_testing::conformance::outlet_registration as orv;
+
+    println!("=== CONF-044: Outlet Registration V3 Sign-Verify ===");
+    let file = load_outlet_registration_vector_file();
+    for vector in &file.vectors {
+        let terms = orv::registration_from_json_input(&vector.input)
+            .unwrap_or_else(|e| panic!("vector '{}' input malformed: {e}", vector.name));
+        let head = hex32(&vector.key_state_head);
+
+        let preimage = outlet_registration_v3_preimage(&terms, &head);
         assert_eq!(
-            &entry.name, name,
-            "rejection corpus order must match reference_registrations() order"
+            hex::encode(&preimage),
+            vector.expected_preimage,
+            "vector '{}': the core's V3 preimage differs from the fixture",
+            vector.name
         );
-        let live_v2: [u8; 32] = Sha256::digest(orv::compute_v2_preimage(registration)).into();
+        let digest: [u8; 32] = Sha256::digest(&preimage).into();
+        assert_eq!(hex::encode(digest), vector.expected_canonical_hash);
+
+        let public_key = P256PublicKey::from_sec1(
+            &hex::decode(&vector.operator_public_key).expect("public key hex"),
+        )
+        .expect("operator_public_key is a P-256 point");
+        let fixture_signature = hex::decode(&vector.expected_signature).expect("signature hex");
+        verify_prehash_strict(&public_key, &digest, &fixture_signature)
+            .unwrap_or_else(|e| panic!("vector '{}' signature: {e:?}", vector.name));
+
+        let registration = OutletRegistration::sign(terms, head, &orv::reference_signing_key())
+            .unwrap_or_else(|e| panic!("vector '{}' must sign: {e:?}", vector.name));
         assert_eq!(
-            hex::encode(live_v2),
-            entry.v2_canonical_hash,
-            "live code's V2 hash diverges from corpus expectation for '{}'",
+            hex::encode(registration.signature()),
+            vector.expected_signature,
+            "vector '{}': RFC 6979 gives the fixture's signature",
+            vector.name
+        );
+        let header_bytes = registration.header().encode();
+        assert_eq!(
+            hex::encode(&header_bytes),
+            vector.expected_header,
+            "vector '{}': the core's header differs from the fixture",
+            vector.name
+        );
+
+        let decoded = OutletRegistrationHeader::decode(
+            &hex::decode(&vector.expected_header).expect("header hex"),
+        )
+        .unwrap_or_else(|e| panic!("vector '{}' header must decode: {e:?}", vector.name));
+        assert_eq!(decoded.encode(), header_bytes);
+        assert_eq!(decoded.digest(), digest);
+    }
+    println!("  PASS: 18 vectors match the core's preimage, signature and header");
+}
+
+/// CONF-045: V1 and V2 Rejection Corpus
+/// Layer: Context | Tier: Full | Spec: §5.4.1, §25.24.2 | Story: SCP-OUT-040
+#[test]
+fn conf_045_outlet_registration_v1_v2_rejected() {
+    use scp_core::context::outlets::outlet_registration_v3_digest;
+    use scp_crypto::p256::{sign_prehash_rfc6979, verify_prehash_strict};
+    use scp_testing::conformance::outlet_registration as orv;
+
+    println!("=== CONF-045: V1 and V2 Rejection Corpus ===");
+    let file = load_outlet_registration_vector_file();
+    assert_eq!(file.rejection_corpus.len(), file.vectors.len());
+    let key = orv::reference_signing_key();
+    for (entry, vector) in file.rejection_corpus.iter().zip(&file.vectors) {
+        assert_eq!(entry.name, vector.name, "the corpus follows the vectors");
+        let v1 = hex::decode(&entry.v1_preimage).expect("v1 hex");
+        let v2 = hex::decode(&entry.v2_preimage).expect("v2 hex");
+        assert!(v1.starts_with(b"SCP-TOOL-REGISTRATION-V1:"));
+        assert!(v2.starts_with(b"SCP-OUTLET-REGISTRATION-V2:"));
+        let v1_hash: [u8; 32] = Sha256::digest(&v1).into();
+        let v2_hash: [u8; 32] = Sha256::digest(&v2).into();
+        assert_eq!(hex::encode(v1_hash), entry.v1_canonical_hash);
+        assert_eq!(hex::encode(v2_hash), entry.v2_canonical_hash);
+        assert_eq!(entry.v3_canonical_hash, vector.expected_canonical_hash);
+        assert_ne!(entry.v1_canonical_hash, entry.v3_canonical_hash);
+        assert_ne!(entry.v2_canonical_hash, entry.v3_canonical_hash);
+
+        let terms = orv::registration_from_json_input(&vector.input).expect("input");
+        let v3 = outlet_registration_v3_digest(&terms, &hex32(&vector.key_state_head));
+        assert_eq!(
+            hex::encode(v3),
+            entry.v3_canonical_hash,
+            "the core's V3 digest for '{}'",
             entry.name
         );
-        assert_ne!(
-            hex::encode(live_v2),
-            entry.v1_canonical_hash,
-            "live code's V2 hash must NEVER equal the V1 hash for '{}' — rename hard-break violated",
+
+        let v2_signature = sign_prehash_rfc6979(&key, &v2_hash).expect("sign v2");
+        assert!(
+            verify_prehash_strict(&key.public_key(), &v3, &v2_signature).is_err(),
+            "a signature over the V2 digest of '{}' verifies under V3",
             entry.name
         );
     }
-    println!(
-        "  PASS: V1 preimage rejected — pre-rename SCP-TOOL-REGISTRATION-V1 domain produces a distinct hash that never validates against the V2 code path"
-    );
+    println!("  PASS: no V1 or V2 hash equals a V3 digest");
 }
 
-/// CONF-046: Outlet Registration V2 Vectors Match Generator
-/// Layer: Context | Tier: Full | Spec: §5.4.1 | ADR-049 | Story: SCP-OUT-009
-///
-/// Confirms the on-disk JSON file is byte-identical to what the generator
-/// would currently produce. Detects accidental drift between the in-tree
-/// reference registrations and the committed vectors.
+/// CONF-046: Outlet Registration V3 Vectors Match Generator
+/// Layer: Context | Tier: Full | Spec: §25.24.4 | Story: SCP-OUT-040
 #[test]
-fn conf_046_outlet_registration_v2_matches_generator() {
+fn conf_046_outlet_registration_v3_matches_generator() {
     use scp_testing::conformance::outlet_registration as orv;
 
-    println!("=== CONF-046: V2 Vectors Match Generator ===");
-    let on_disk = load_outlet_registration_vector_file();
-    let regenerated = orv::build_vector_file();
-    print_step(
-        1,
-        "On-disk vector file matches build_vector_file() output exactly",
-    );
-    let on_disk_json =
-        serde_json::to_value(&on_disk).expect("on-disk file serializable to JSON value");
-    let regen_json =
-        serde_json::to_value(&regenerated).expect("regen file serializable to JSON value");
-    assert_eq!(
-        on_disk_json, regen_json,
-        "outlet_registration_v2.json drifted from in-tree generator — re-run \
+    println!("=== CONF-046: V3 Vectors Match Generator ===");
+    let on_disk = std::fs::read_to_string(orv::vectors_path()).expect("read vector file");
+    let regenerated =
+        serde_json::to_string_pretty(&orv::build_vector_file()).expect("serialize") + "\n";
+    assert!(
+        on_disk == regenerated,
+        "outlet_registration_v3.json differs from the generator; run \
          `cargo test -p scp-testing --test conformance \
-         conf_outlet_registration_v2_regen -- --ignored --nocapture` to refresh"
+         conf_outlet_registration_v3_regen -- --ignored --nocapture`"
     );
-    println!("  PASS: on-disk vectors are byte-identical to the generator output");
+    println!("  PASS: the file is the generator's output byte for byte");
 }
 
 /// Regenerator (ignored by default). Run with:
 ///
 /// ```bash
 /// cargo test -p scp-testing --test conformance \
-///   conf_outlet_registration_v2_regen -- --ignored --nocapture
+///   conf_outlet_registration_v3_regen -- --ignored --nocapture
 /// ```
 #[test]
 #[ignore = "writes to disk; run explicitly when intentionally regenerating vectors"]
-fn conf_outlet_registration_v2_regen() {
+fn conf_outlet_registration_v3_regen() {
     use scp_testing::conformance::outlet_registration as orv;
 
     let path = orv::vectors_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("create vectors parent directory");
-    }
     let file = orv::build_vector_file();
     let serialized = serde_json::to_string_pretty(&file).expect("serialize vector file");
     std::fs::write(&path, serialized + "\n").expect("write vector file");
     println!(
-        "Regenerated outlet registration V2 vectors → {} ({} entries, {} V1-rejection entries)",
+        "Regenerated outlet registration V3 vectors at {} ({} vectors, {} corpus entries)",
         path.display(),
         file.vectors.len(),
-        file.v1_rejection_corpus.len()
+        file.rejection_corpus.len()
     );
 }
