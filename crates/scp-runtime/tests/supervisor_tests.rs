@@ -13443,6 +13443,16 @@ impl DeliverFixture {
     const BOB: &'static str = "did:dht:z6MkBobDeliverBobDeliverBobDeliverBo1";
 
     fn new(ctx_str: &str, resolver: KeyResolver) -> Self {
+        Self::with_alice_capabilities(ctx_str, resolver, &[])
+    }
+
+    /// The fixture, with Alice also holding `alice_extra` in Bob's role
+    /// state.
+    fn with_alice_capabilities(
+        ctx_str: &str,
+        resolver: KeyResolver,
+        alice_extra: &[scp_protocol::context::roles::Capability],
+    ) -> Self {
         use scp_protocol::context::ContextState;
 
         let TwoPartyPair {
@@ -13479,12 +13489,11 @@ impl DeliverFixture {
             // The receive path delivers only a sender holding
             // `messages:write`, so each member gets it.
             bob_state.role_state.insert_member_for_test(did.to_owned());
-            grant_through_genesis(
-                &mut bob_state,
-                &[],
-                did,
-                &[scp_protocol::context::roles::Capability::MessagesWrite],
-            );
+            let mut caps = vec![scp_protocol::context::roles::Capability::MessagesWrite];
+            if did == Self::ALICE {
+                caps.extend_from_slice(alice_extra);
+            }
+            grant_through_genesis(&mut bob_state, &[], did, &caps);
         }
         let bob_access_key =
             scp_protocol::crypto::access_keys::generate_access_key(ctx_str, Self::BOB);
@@ -13763,6 +13772,51 @@ fn deliver_incoming_refuses_governance_message_types() {
         ),
         "got {delivered:?}"
     );
+}
+
+/// The production receive path delivers a `Recovery` message only from a
+/// sender holding `ContextClose` in the receiver's role state: from Alice
+/// without it, a correctly signed `Recovery` envelope is refused with
+/// `PermissionDenied`; once Alice holds it, the same envelope is delivered.
+#[cfg(feature = "testing")]
+#[test]
+fn deliver_incoming_delivers_recovery_only_from_an_admin() {
+    use scp_protocol::envelope::inner::MessageType;
+
+    for (alice_extra, admin) in [
+        (&[][..], false),
+        (
+            &[scp_protocol::context::roles::Capability::ContextClose][..],
+            true,
+        ),
+    ] {
+        let ctx_str = if admin {
+            "deliver-incoming-recovery-admin"
+        } else {
+            "deliver-incoming-recovery-member"
+        };
+        let resolver =
+            scp_runtime_core::crypto::mls::two_party_test_support::pair_resolver_for_test(
+                DeliverFixture::ALICE,
+                DeliverFixture::BOB,
+            );
+        let mut fx = DeliverFixture::with_alice_capabilities(ctx_str, resolver, alice_extra);
+        let (inner, ctx_id) =
+            fx.alice_inner_of_type(ctx_str, 1, b"recovery notice", MessageType::Recovery);
+        let blob = fx.seal_inner_from_alice(&ctx_id, &inner, 1);
+        let result = fx.deliver(ctx_str, blob);
+        if admin {
+            assert!(
+                result.is_ok(),
+                "an admin's Recovery is delivered: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(&result, Err(ContextError::PermissionDenied(_))),
+                "a non-admin's Recovery must be refused, got {result:?}"
+            );
+        }
+    }
 }
 
 /// §9.8.2 on the production receive path: an envelope whose inner

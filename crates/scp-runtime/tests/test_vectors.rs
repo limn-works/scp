@@ -394,25 +394,30 @@ fn vector_7_vote_signature() {
 
 #[test]
 fn vector_8_reset_request() {
-    use scp_protocol::context::governance::wire::{ResetReason, ResetRequestRecord};
+    use scp_protocol::context::governance::wire::{ResetReason, ResetRequestPreimage};
 
-    const CONTEXT: &str = "sync-test-context";
-    let request = ResetRequestRecord {
-        member_did: Identifier::from_str(ID_SYNC_MEMBER).unwrap(),
+    let member = Identifier::from_str(ID_SYNC_MEMBER).unwrap();
+    let other_member = Identifier::from_str(ID_PROPOSER).unwrap();
+    let key_package_hash: [u8; 32] = Sha256::digest(b"SCP test vector reset key package").into();
+    let replaced_leaf_key_hash: [u8; 32] =
+        Sha256::digest(b"SCP test vector reset replaced leaf key").into();
+    let nonce: [u8; 16] = unhex("01020304050607080910111213141516")
+        .try_into()
+        .unwrap();
+    let request = ResetRequestPreimage {
+        context_id: "sync-test-context",
+        member_did: &member,
         last_known_epoch: 42,
         reset_counter: 3,
         member_since: 7,
-        key_package_hash: Sha256::digest(b"SCP test vector reset key package").into(),
-        replaced_leaf_key_hash: Sha256::digest(b"SCP test vector reset replaced leaf key").into(),
+        key_package_hash: &key_package_hash,
+        replaced_leaf_key_hash: &replaced_leaf_key_hash,
         reason: ResetReason::extended_offline(691_200),
-        nonce: unhex("01020304050607080910111213141516")
-            .try_into()
-            .unwrap(),
+        nonce: &nonce,
         timestamp: 1_700_000_000,
-        signature: [0; 64],
     };
     assert_eq!(request.reason.to_string(), "extended offline (8 days)");
-    let hash = request.preimage(CONTEXT).digest().unwrap();
+    let hash = request.digest().unwrap();
     assert_eq!(
         hex::encode(hash),
         "297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e"
@@ -429,25 +434,58 @@ fn vector_8_reset_request() {
         "03864b3a13df44faf45bdc8d9a62b8cf0e93a4be819819809af5b5b121dad2782e7279246680d0a71411d0fa2c60563557d5e5c11747f67961456b79ccd81310",
     );
     // Each field the preimage covers changes the hash, and so the signature.
-    let edits: [fn(&mut ResetRequestRecord, &mut &str); 10] = [
-        |_, c| *c = "sync-test-contextx",
-        |r, _| r.member_did = Identifier::from_str(ID_PROPOSER).unwrap(),
-        |r, _| r.last_known_epoch += 1,
-        |r, _| r.reset_counter += 1,
-        |r, _| r.member_since += 1,
-        |r, _| r.key_package_hash[0] ^= 1,
-        |r, _| r.replaced_leaf_key_hash[0] ^= 1,
-        |r, _| r.reason = ResetReason::extended_offline(9 * 86_400),
-        |r, _| r.nonce[0] ^= 1,
-        |r, _| r.timestamp += 1,
+    let mut other_kp = key_package_hash;
+    other_kp[0] ^= 1;
+    let mut other_replaced = replaced_leaf_key_hash;
+    other_replaced[0] ^= 1;
+    let mut other_nonce = nonce;
+    other_nonce[0] ^= 1;
+    let changed = [
+        ResetRequestPreimage {
+            context_id: "sync-test-contextx",
+            ..request
+        },
+        ResetRequestPreimage {
+            member_did: &other_member,
+            ..request
+        },
+        ResetRequestPreimage {
+            last_known_epoch: 43,
+            ..request
+        },
+        ResetRequestPreimage {
+            reset_counter: 4,
+            ..request
+        },
+        ResetRequestPreimage {
+            member_since: 8,
+            ..request
+        },
+        ResetRequestPreimage {
+            key_package_hash: &other_kp,
+            ..request
+        },
+        ResetRequestPreimage {
+            replaced_leaf_key_hash: &other_replaced,
+            ..request
+        },
+        ResetRequestPreimage {
+            reason: ResetReason::extended_offline(9 * 86_400),
+            ..request
+        },
+        ResetRequestPreimage {
+            nonce: &other_nonce,
+            ..request
+        },
+        ResetRequestPreimage {
+            timestamp: 1_700_000_001,
+            ..request
+        },
     ];
     let key = reference_key();
     let signature = sign_prehash_rfc6979(&key, &hash).unwrap();
-    for (i, edit) in edits.into_iter().enumerate() {
-        let mut changed = request;
-        let mut context = CONTEXT;
-        edit(&mut changed, &mut context);
-        let changed_hash = changed.preimage(context).digest().unwrap();
+    for (i, changed) in changed.iter().enumerate() {
+        let changed_hash = changed.digest().unwrap();
         assert_ne!(changed_hash, hash, "field {}", i + 1);
         assert_ne!(
             sign_prehash_rfc6979(&key, &changed_hash).unwrap(),
@@ -639,7 +677,7 @@ fn vector_23_governance_proposal_id() {
         did: DID::from(ID_NEW_MEMBER),
         role: "member".to_owned(),
     };
-    let action_bytes = wire::encode_action(action).unwrap();
+    let action_bytes = wire::encode_action(&action).unwrap();
     assert_eq!(
         hex::encode(action_bytes.as_bytes()),
         "7b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d"
@@ -686,7 +724,7 @@ fn vector_104_proposal_id_and_votes() {
         role: "member".to_owned(),
     };
     let proposer = Identifier::from_str(ID_PROPOSER).unwrap();
-    let action_bytes = wire::encode_action(action).unwrap();
+    let action_bytes = wire::encode_action(&action).unwrap();
     let proposer_key = reference_key_at(2);
     let proposer_leaf = wire::leaf_key_hash(&unhex(REFERENCE_KEYS[2].3).try_into().unwrap());
     let proposal = wire::ProposalPreimage {
