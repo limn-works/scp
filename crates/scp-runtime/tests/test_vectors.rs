@@ -42,10 +42,6 @@ use scp_protocol::context::governance::{
     GovernanceAction, VoteType, compute_proposal_id, vote_signing_digest,
 };
 use scp_protocol::context::outlets::interface::InterfaceOffer;
-use scp_protocol::context::{
-    CONTEXT_CHAIN_SEPARATOR, CONTEXT_NODE_ADDRESS_SEPARATOR, CONTEXT_OPERATOR_SEPARATOR,
-    CONTEXT_RECEIPT_SEPARATOR,
-};
 use scp_protocol::crypto::anchored_key::AnchoredKeyError;
 use scp_protocol::crypto::canonical::{CanonicalField, canonical_hash_bytes};
 use scp_protocol::crypto::sender_keys::key_protocol_verify::build_hpke_info;
@@ -1537,8 +1533,7 @@ const VECTOR_41_SIGNATURE: &str = "0f53fa982d5dedc4e0f7b0c0216098ee17e8fa0e0c426
 /// one inception as the unit `BE32(len) ‖ signed preimage ‖ signature`,
 /// served to the end by two sources under two distinct proven operator keys
 /// (`09-security-model.md` §9.7.4.2 R11's floor; `03-identity.md` §3.10.10).
-/// A reader reads Vector 49's operators' and governor's and Vector 92's
-/// operator's `#active` from it.
+/// A reader reads Vector 49's operators' and governor's `#active` from it.
 fn vector_41_resolved() -> ResolvedState {
     let preimage = unhex(VECTOR_41_PREIMAGE);
     let mut unit = u32::try_from(preimage.len())
@@ -2025,10 +2020,6 @@ fn domain_separators_are_all_unique() {
         NODE_BINDING_SEPARATOR,
         NODE_LIST_SEPARATOR,
         NODE_PROOF_SEPARATOR,
-        CONTEXT_OPERATOR_SEPARATOR,
-        CONTEXT_NODE_ADDRESS_SEPARATOR,
-        CONTEXT_CHAIN_SEPARATOR,
-        CONTEXT_RECEIPT_SEPARATOR,
     ];
 
     // HKDF/HMAC labels, used as info strings, salts, or trailing labels. A
