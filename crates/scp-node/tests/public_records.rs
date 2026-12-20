@@ -36,8 +36,8 @@ use scp_node::{ApplicationNode, DhtMode, IdentitySource, Node, NodeConfig, Reach
 use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_protocol::node::{
-    NodeRecordKind, ServiceEntry, classify_node_record, encode_key_event_frame,
-    encode_service_record_frame, join_frame, service_record_fields, service_record_signing_digest,
+    NodeRecordKind, SCP_NODE_TYPE, ServiceEntry, ServiceRecord, classify_node_record,
+    encode_key_event_frame, encode_service_record, encode_service_record_frame, join_frame,
 };
 use scp_relay_client::{BlobLifetime, ClientMessage, RelayMessage, code};
 use scp_transport::native::public_records::{
@@ -227,18 +227,18 @@ impl Identity {
     /// A service record at `sequence` naming the endpoint host `host`,
     /// signed by `signer`: two hosts give two records at one sequence.
     fn service_record_at(&self, sequence: u64, signer: &P256SecretKey, host: &str) -> Vec<u8> {
-        let fields = service_record_fields(
-            &self.id,
+        let encoded = encode_service_record(&ServiceRecord {
+            identifier: self.id,
             sequence,
-            &[ServiceEntry {
+            entries: vec![ServiceEntry {
                 id: "#node".to_owned(),
-                entry_type: "SCPNode".to_owned(),
+                entry_type: SCP_NODE_TYPE.to_owned(),
                 service_endpoint: format!("wss://{host}.example.com/scp/v1"),
             }],
-        )
+        })
         .unwrap();
-        let signature = sign(signer, &service_record_signing_digest(&fields));
-        encode_service_record_frame(&self.id, &fields, &signature).unwrap()
+        let signature = sign(signer, &encoded.signing_digest());
+        encode_service_record_frame(&encoded, &signature)
     }
 }
 
