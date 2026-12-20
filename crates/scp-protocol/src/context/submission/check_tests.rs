@@ -9,7 +9,7 @@
 use scp_did::Identifier;
 use sha2::{Digest, Sha256};
 
-use super::tests::{patterned, private_message};
+use super::tests::{member_sender, patterned, private_message, public_message};
 use super::*;
 
 const SENDER: [u8; 32] = [0x33; 32];
@@ -681,6 +681,80 @@ fn commit_with_malformed_side_refused() {
             count: 1
         }))
     );
+}
+
+/// `mls` reframed as a `PublicMessage` from the `Sender` bytes `sender`,
+/// with the same group, epoch, content type and `authenticated_data`.
+fn reframed(mls: &[u8], sender: &[u8]) -> Vec<u8> {
+    let header = MlsMessageHeader::decode(mls);
+    header.map_or_else(
+        |_| Vec::new(),
+        |header| {
+            let content_type = match header.content_type {
+                MlsContentType::Application => 1,
+                MlsContentType::Proposal => 2,
+                MlsContentType::Commit => 3,
+            };
+            public_message(
+                header.group_id,
+                header.epoch,
+                sender,
+                header.authenticated_data,
+                content_type,
+            )
+        },
+    )
+}
+
+/// A member Commit and a context Commit item in a `PublicMessage` pass
+/// from a member sender, and each is refused from a `new_member_commit`
+/// sender, the one non-member sender RFC 9420 §6.1 lets send a Commit.
+#[test]
+fn commit_kinds_refuse_a_non_member_sender() -> Result<(), SubmissionError> {
+    let mut submission = commit();
+    submission.mls = reframed(&submission.mls, &member_sender(4));
+    submission.check_header()?;
+    submission.mls = reframed(&submission.mls, &[4]);
+    assert_eq!(
+        submission.check_header(),
+        Err(SubmissionError::NonMemberSender {
+            kind_byte: 0x01,
+            sender: MlsSender::NewMemberCommit
+        })
+    );
+    let mut item = context_commit();
+    item.mls = reframed(&item.mls, &member_sender(0));
+    item.check_header()?;
+    item.mls = reframed(&item.mls, &[4]);
+    assert_eq!(
+        item.check_header(),
+        Err(SubmissionError::NonMemberSender {
+            kind_byte: 0x10,
+            sender: MlsSender::NewMemberCommit
+        })
+    );
+    Ok(())
+}
+
+/// Kinds 0x02 and 0x03 carry `application` content, which no
+/// `PublicMessage` may carry (RFC 9420 §6), so neither reaches its check in
+/// public framing from any sender.
+#[test]
+fn message_kinds_refuse_public_framing() {
+    for kind in [
+        SubmissionKind::ApplicationMessage,
+        SubmissionKind::Governance,
+    ] {
+        for sender in [member_sender(4), vec![2, 0, 0, 0, 1], vec![3], vec![4]] {
+            let mut submission = message(kind);
+            submission.mls = reframed(&submission.mls, &sender);
+            assert_eq!(
+                submission.check_header(),
+                Err(SubmissionError::Mls(MlsHeaderError::PublicApplication)),
+                "{kind:?} from {sender:?}"
+            );
+        }
+    }
 }
 
 /// A context Commit item whose `side` carries one byte after its last field
