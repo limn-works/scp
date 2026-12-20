@@ -14,8 +14,8 @@ use std::str::FromStr;
 use scp_did::{DID, Identifier};
 use scp_event_log::leaf::Event;
 use scp_event_log::payload::{
-    GovernanceActionExecutedPayload, MemberResetPayload, MembershipChangePayload,
-    TtlExtendedPayload, decode_payload,
+    ContextExpiredPayload, GovernanceActionExecutedPayload, MemberResetPayload,
+    MembershipChangePayload, TtlExtendedPayload, decode_payload,
 };
 use scp_event_log::{EventLogError, EventPayload, EventType};
 use serde::Serialize;
@@ -221,6 +221,16 @@ pub enum GovernanceStateError {
         held: Option<u64>,
         /// The leaf's `old_deadline_unix`.
         leaf_old: u64,
+    },
+    /// A `ContextExpired` leaf's `deadline_unix` is not the TTL deadline the
+    /// state holds (`07-trust-validation-and-capabilities.md` §7.3.1.1 step
+    /// 1.6, "With a TTL close": the leaf is `ContextExpired [ttl_deadline]`).
+    #[error("ContextExpired leaf closes at deadline {leaf_deadline}, but the state holds {held}")]
+    ExpiryMismatch {
+        /// The TTL deadline the state holds.
+        held: u64,
+        /// The leaf's `deadline_unix`.
+        leaf_deadline: u64,
     },
     /// The `GovernanceActionExecuted` leaf's `proposal_id` is already in the
     /// executed-proposal set (`05-contexts.md` §5.9 invariant 2).
@@ -919,7 +929,7 @@ impl GovernanceState {
             LeafStep::MemberReset => next.member_reset(payload)?,
             LeafStep::TtlExtended => next.ttl_extended(payload)?,
             LeafStep::ActionExecuted => next.action_executed(sequence, payload)?,
-            LeafStep::ContextExpired => next.expire(sequence)?,
+            LeafStep::ContextExpired => next.expire(sequence, payload)?,
         }
         *self = next;
         Ok(())
@@ -1201,11 +1211,23 @@ impl GovernanceState {
     }
 
     /// A `ContextExpired` leaf: the context closes at its TTL deadline, so
-    /// a state with none refuses it.
-    const fn expire(&mut self, sequence: u64) -> Result<(), GovernanceStateError> {
-        if self.ttl_deadline.is_none() {
+    /// a state with none refuses it, and so does a leaf whose payload is not
+    /// `[deadline_unix]` with that deadline.
+    fn expire(
+        &mut self,
+        sequence: u64,
+        payload_data: &EventPayload,
+    ) -> Result<(), GovernanceStateError> {
+        let payload: ContextExpiredPayload = payload(EventType::ContextExpired, payload_data)?;
+        let Some(held) = self.ttl_deadline else {
             return Err(GovernanceStateError::NoTtlDeadline {
                 event_type: EventType::ContextExpired,
+            });
+        };
+        if payload.deadline_unix != held {
+            return Err(GovernanceStateError::ExpiryMismatch {
+                held,
+                leaf_deadline: payload.deadline_unix,
             });
         }
         self.closed_at = Some(sequence);
