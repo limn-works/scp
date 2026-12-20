@@ -630,6 +630,8 @@ rejection_cases! {
         f.cert_digest = [0x99; 32];
         Ok(())
     };
+    // §9.3.1 Play Integrity check 3: elements match the package and the
+    // certificate, and none names the verdict's verifier.
     package_unnamed_verifier: Verifier => Unverifiable(U::VerdictFromUnnamedVerifier), |f| {
         let b = verifier_b()?;
         f.policy.accepted_android_packages = vec![package(PACKAGE, b.identifier)];
@@ -885,9 +887,11 @@ fn prerequisite_fails_closed() {
 
 // ── Spec 25 §25.35 Vector 87 ────────────────────────────────────────────────
 
-/// SCP-385 criterion 5: the verdict splits into Vector 87's fields, and check
-/// 6's preimage, recomputed from that verdict, the reader's `D` and the token,
-/// is Vector 87's 238 bytes and digest.
+/// §9.3.1 Play Integrity check 6 and spec 25 §25.35 Vector 87: the verdict
+/// splits into Vector 87's fields, and check 6's preimage, recomputed from that
+/// verdict, the reader's `D` and the token, is Vector 87's 238 bytes and
+/// digest. The last assertions show a verdict of 175 or 177 bytes does not
+/// parse (SCP-385 criterion 5).
 #[test]
 fn verdict_preimage_238_bytes_matches_generator() -> TestResult {
     let verdict_bytes = hex::decode(V87_VERDICT)?;

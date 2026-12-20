@@ -853,6 +853,8 @@ rejection_cases! {
         |f| f.object_hook = Some(long_x5c_byte_string_head);
     repeated_x5c_key_malformed: ObjectEncoding => MalformedToken,
         |f| f.object_hook = Some(repeated_x5c_key);
+    // SCP-383 criterion 4: an `fmt` other than `apple-appattest`, and an `x5c`
+    // of three byte strings.
     packed_fmt_malformed: ObjectEncoding => MalformedToken,
         |f| f.object_hook = Some(packed_fmt);
     x5c_with_three_elements_malformed: ObjectEncoding => MalformedToken,
@@ -912,7 +914,7 @@ rejection_cases! {
     // §9.3.1 App Attest check 4: maximum age.
     app_attest_expired: MaxAge => Expired,
         |f| f.now_secs = T0 + MAX_AGE_SECS + 1;
-    // SCP-384 criterion 4 and B2: the nonce.
+    // SCP-384 criteria 4 and 5 and B2: the nonce.
     missing_8_2_malformed_token: Nonce => MalformedToken,
         |f| f.nonce = Nonce::Absent;
     nonce_31_bytes_malformed_token: Nonce => MalformedToken,
@@ -970,6 +972,7 @@ rejection_cases! {
         |f| f.policy.accepted_app_ids.clear();
     platform_mismatch: AppId => PlatformMismatch,
         |f| f.policy = policy_for(ApplePlatform::MacOs);
+    // SCP-385 criterion 4: a Mac attestation against an App ID labelled `Ios`.
     mac_attestation_against_ios_label: AppId => PlatformMismatch,
         |f| {
             mac(f);
