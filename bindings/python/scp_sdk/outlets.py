@@ -245,7 +245,8 @@ class OutletDefinition:
     reads_context: frozenset[OutletReadArea]
 
     #: §5.3.1 capability names the executor exercises through the invoker's
-    #: handle, ascending by UTF-8 bytes with no repeats (§5.4.1).
+    #: handle, with no repeats, in any order: the bridge sorts them ascending
+    #: by UTF-8 bytes (§5.4.1).
     declared_capabilities: list[str]
 
     #: The outlet's message catalog, in the order the registration commits.
