@@ -2366,6 +2366,8 @@ enum LeafOutcome {
     Unapplied,
     /// Refused with `GovernanceStateError::NotDerived`.
     NotDerived,
+    /// Refused with `GovernanceStateError::KeyPositionLeaf`.
+    KeyPosition,
     /// The state is unchanged.
     Unchanged,
 }
@@ -2469,13 +2471,16 @@ leaf_outcomes! {
     CrossContextOutletInvoked => Unchanged,
     CrossContextDivergenceMarker => Unchanged,
     PseudonymRotationPolicyModified => NotDerived,
+    // SCP-337 builds the checkpoint.
+    Checkpoint => Unapplied,
+    KeyPositionRecorded => KeyPosition,
 }
 
 /// Each leaf carries a payload no event type decodes, so every applied type
 /// reaches its decoder and is refused with a payload error naming it.
 #[test]
 fn every_event_type_takes_the_outcome_the_table_gives() -> TestResult {
-    assert_eq!(LEAF_OUTCOMES.len(), 78);
+    assert_eq!(LEAF_OUTCOMES.len(), 80);
     for &(event_type, outcome) in LEAF_OUTCOMES {
         assert_eq!(expected_outcome(event_type), outcome);
         let mut state = threshold_roster()?;
@@ -2500,6 +2505,13 @@ fn every_event_type_takes_the_outcome_the_table_gives() -> TestResult {
                 let err = refuse(&mut state, &leaf)?;
                 assert!(
                     matches!(err, GovernanceStateError::NotDerived(refused) if refused == event_type),
+                    "{event_type:?}: {err}"
+                );
+            }
+            LeafOutcome::KeyPosition => {
+                let err = refuse(&mut state, &leaf)?;
+                assert!(
+                    matches!(err, GovernanceStateError::KeyPositionLeaf),
                     "{event_type:?}: {err}"
                 );
             }

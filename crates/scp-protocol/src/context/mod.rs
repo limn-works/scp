@@ -38,6 +38,15 @@ pub mod test_fixtures;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+// `scp-event-log` bounds each list of a `KeyPositionRecorded` payload by its
+// own copy of `MAX_RETAINED_SUFFIXES` (`09-security-model.md` §9.18.17),
+// because it does not depend on `scp-kel`. This crate depends on both, so
+// the build fails when the two copies differ.
+const _: () = assert!(
+    scp_event_log::payload::MAX_KEY_POSITION_PAIRS
+        == scp_kel::constants::MAX_RETAINED_SUFFIXES as usize
+);
+
 // Re-exports for backward compatibility — downstream code uses `crate::context::X`.
 pub use broadcast::{
     AuthorState, BroadcastAdmission, BroadcastContext, BroadcastContextSnapshot, KeyRequestDecision,

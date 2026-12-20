@@ -633,3 +633,287 @@ fn context_leaf_vector_matches_spec() {
     assert_eq!(received.leaf_hash(), leaf.leaf_hash());
     assert_eq!(received.verify_context_leaf(&inputs), Ok(leaf));
 }
+
+// ---------------------------------------------------------------------------
+// §25.23 Vector 80: `KeyPositionRecorded` payloads
+//
+// `09-security-model.md` §9.7.1, "Where advances ride", and
+// `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 fix the
+// six-item payload. Every expected value below is read from spec 25's text.
+// ---------------------------------------------------------------------------
+
+use scp_did::Identifier;
+use scp_event_log::payload::{
+    HeadPair, KeyPositionPayloadError, KeyPositionRecordedFields, KeyPositionRecordedPayload,
+    PayloadItem,
+};
+
+/// Vector 80's text, from its heading to the next section.
+fn vector_80() -> &'static str {
+    let start = SPEC_25
+        .find("### Vector 80:")
+        .expect("spec 25 prints Vector 80");
+    let section = &SPEC_25[start..];
+    let end = section[1..]
+        .find("\n## ")
+        .expect("a section follows Vector 80");
+    &section[..=end]
+}
+
+/// The first code block after `heading` in Vector 80.
+fn vector_80_block(heading: &str) -> &'static str {
+    let section = vector_80();
+    let at = section
+        .find(heading)
+        .unwrap_or_else(|| panic!("Vector 80 prints {heading}"));
+    let rest = &section[at..];
+    let open = rest.find("```\n").expect("a code block follows") + 4;
+    let close = open + rest[open..].find("```").expect("the code block closes");
+    &rest[open..close]
+}
+
+/// The hex value of a code block that holds one `0x`-prefixed value.
+fn vector_80_hex(heading: &str) -> Vec<u8> {
+    let block = vector_80_block(heading);
+    hex::decode(block.trim().trim_start_matches("0x"))
+        .unwrap_or_else(|e| panic!("Vector 80 {heading}: {e}"))
+}
+
+/// The value after `label` on its line in Vector 80, or on the next line.
+fn vector_80_value(label: &str) -> String {
+    let section = vector_80();
+    let at = section
+        .find(label)
+        .unwrap_or_else(|| panic!("Vector 80 prints {label}"));
+    let mut lines = section[at + label.len()..].lines();
+    let inline = lines.next().unwrap_or_default().trim();
+    if inline.is_empty() {
+        lines.next().unwrap_or_default().trim().to_owned()
+    } else {
+        inline.to_owned()
+    }
+}
+
+fn vector_80_digest(label: &str) -> [u8; 32] {
+    hex::decode(vector_80_value(label).trim_start_matches("0x"))
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+/// §25.1 fixture identifier: SHA-256 of "SCP test vector identifier <role>".
+fn fixture_identifier(role: &str) -> Identifier {
+    Identifier::from_bytes(Sha256::digest(format!("SCP test vector identifier {role}")).into())
+}
+
+/// §25.1 fixture digest: SHA-256 of "SCP test vector <label>".
+fn fixture_digest(label: &str) -> [u8; 32] {
+    Sha256::digest(format!("SCP test vector {label}")).into()
+}
+
+/// The fields of a position line of Vector 80's `key_positions_hash` block:
+/// its first six items, which are the payload's.
+fn position_fields(name: &str) -> KeyPositionRecordedFields {
+    let block = vector_80_block("**`key_positions_hash` over three positions.**");
+    let line = block
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{name}:")))
+        .unwrap_or_else(|| panic!("Vector 80 prints position {name}"));
+    let element: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    let identifier =
+        |value: &serde_json::Value| -> Identifier { value.as_str().unwrap().parse().unwrap() };
+    let pairs = |value: &serde_json::Value| -> Vec<HeadPair> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| HeadPair {
+                seq: pair[0].as_u64().unwrap(),
+                event_digest: hex::decode(pair[1].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            })
+            .collect()
+    };
+    KeyPositionRecordedFields {
+        identifier: identifier(&element[0]),
+        heads: pairs(&element[1]),
+        contested_since: element[2].as_u64(),
+        presented: pairs(&element[3]),
+        pending_since: element[4].as_u64(),
+        staged_by: element[5].as_str().map(|_| identifier(&element[5])),
+    }
+}
+
+fn assert_payload(fields: &KeyPositionRecordedFields, bytes: &[u8]) {
+    let payload = KeyPositionRecordedPayload::new(fields.clone()).unwrap();
+    assert_eq!(payload.encode(), bytes);
+    assert_eq!(
+        KeyPositionRecordedPayload::decode(bytes)
+            .unwrap()
+            .into_fields(),
+        *fields
+    );
+}
+
+#[test]
+fn vector_80_unheld_payload_matches_spec() {
+    let fields = position_fields("unheld");
+    let bytes = vector_80_hex("**The `KeyPositionRecorded` payload of the unheld position.**");
+    assert_eq!(bytes.len(), 229);
+    assert_payload(&fields, &bytes);
+}
+
+#[test]
+fn vector_80_contested_payload_matches_spec() {
+    let fields = position_fields("contested");
+    // The position line lists d2 before d1, and d1 and d2 are the branch
+    // digests the vector's first block prints.
+    assert_eq!(
+        fields
+            .heads
+            .iter()
+            .map(|head| (head.seq, head.event_digest))
+            .collect::<Vec<_>>(),
+        [
+            (1, vector_80_digest("recovery branch digest d2:")),
+            (1, vector_80_digest("rollover branch digest d1:")),
+        ]
+    );
+    let bytes = vector_80_hex("**The `KeyPositionRecorded` payload of the contested position.**");
+    assert_eq!(bytes.len(), 136);
+    assert_payload(&fields, &bytes);
+}
+
+/// A payload that lists the contested position's two heads in descending
+/// digest order is not the derived payload, and no receiver decodes it.
+#[test]
+fn vector_80_contested_payload_with_descending_heads_is_refused() {
+    let bytes = vector_80_hex("**The `KeyPositionRecorded` payload of the contested position.**");
+    // Each pair is 0x92, a one-byte seq, the 2-byte bin header and 32 bytes.
+    let heads_at = 1 + 58 + 1;
+    let pair_len = 1 + 1 + 2 + 32;
+    let mut swapped = bytes.clone();
+    swapped[heads_at..heads_at + pair_len]
+        .copy_from_slice(&bytes[heads_at + pair_len..heads_at + 2 * pair_len]);
+    swapped[heads_at + pair_len..heads_at + 2 * pair_len]
+        .copy_from_slice(&bytes[heads_at..heads_at + pair_len]);
+    assert_eq!(
+        KeyPositionRecordedPayload::decode(&swapped),
+        Err(KeyPositionPayloadError::Order {
+            item: PayloadItem::Heads
+        })
+    );
+}
+
+#[test]
+fn vector_80_uneven_payload_lists_heads_by_digest_not_seq() {
+    let identifier = fixture_identifier("key position uneven");
+    assert!(vector_80().contains(&format!("`{identifier}`")));
+    let head_a = HeadPair {
+        seq: 3,
+        event_digest: fixture_digest("key position uneven head a"),
+    };
+    let head_b = HeadPair {
+        seq: 5,
+        event_digest: fixture_digest("key position uneven head b"),
+    };
+    assert!(head_b.event_digest < head_a.event_digest);
+    let fields = KeyPositionRecordedFields {
+        identifier,
+        heads: vec![head_b, head_a],
+        contested_since: Some(14),
+        presented: Vec::new(),
+        pending_since: None,
+        staged_by: None,
+    };
+    let bytes = vector_80_hex("**Two heads whose digest order is not their `seq` order.**");
+    assert_payload(&fields, &bytes);
+
+    let by_seq = KeyPositionRecordedFields {
+        heads: vec![head_a, head_b],
+        ..fields
+    };
+    assert_eq!(
+        KeyPositionRecordedPayload::new(by_seq),
+        Err(KeyPositionPayloadError::Order {
+            item: PayloadItem::Heads
+        })
+    );
+}
+
+/// The largest payload and the largest leaf, whose lengths fix the bound of
+/// `09-security-model.md` §9.18.17 `MAX_KEY_ADVANCES_PER_COMMIT`.
+#[test]
+fn vector_80_largest_payload_and_leaf_match_spec() {
+    let block = vector_80_block("**The largest `KeyPositionRecorded` payload and leaf.**");
+    let digest_after = |label: &str| -> Vec<u8> {
+        let at = block.find(label).unwrap() + label.len();
+        let line = block[at..].lines().nth(1).unwrap();
+        hex::decode(line.trim().trim_start_matches("0x")).unwrap()
+    };
+    let pairs = |kind: &str| -> Vec<HeadPair> {
+        let mut pairs: Vec<HeadPair> = (0..8)
+            .map(|index| HeadPair {
+                seq: u64::MAX,
+                event_digest: fixture_digest(&format!("key position largest {kind} {index}")),
+            })
+            .collect();
+        pairs.sort_by_key(|pair| pair.event_digest);
+        pairs
+    };
+    let payload = KeyPositionRecordedPayload::new(KeyPositionRecordedFields {
+        identifier: fixture_identifier("key position largest"),
+        heads: pairs("head"),
+        contested_since: Some(u64::MAX),
+        presented: pairs("tip"),
+        pending_since: Some(u64::MAX),
+        staged_by: Some(fixture_identifier("key position largest stager")),
+    })
+    .unwrap()
+    .encode();
+    assert!(block.contains(&format!("payload ({} bytes), SHA-256:", payload.len())));
+    assert_eq!(
+        Sha256::digest(&payload).to_vec(),
+        digest_after("payload (841 bytes), SHA-256:")
+    );
+
+    // The nine-element leaf of spec 07 §7.3.1.1 "The leaf bound", each field
+    // in its widest form, written here without the production encoder.
+    let mut leaf = vec![0x99, 0xb3];
+    leaf.extend_from_slice(b"KeyPositionRecorded");
+    leaf.extend_from_slice(&[0xd9, 0x38]);
+    leaf.extend_from_slice(
+        fixture_identifier("key position largest committer")
+            .to_string()
+            .as_bytes(),
+    );
+    leaf.extend_from_slice(&[0xcf; 1]);
+    leaf.extend_from_slice(&u64::MAX.to_be_bytes());
+    leaf.extend_from_slice(&[0xcf; 1]);
+    leaf.extend_from_slice(&u64::MAX.to_be_bytes());
+    leaf.extend_from_slice(&[0x91, 0xc5]);
+    leaf.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+    leaf.extend_from_slice(&payload);
+    leaf.extend_from_slice(&[0xdc, 0x00, 0x20]);
+    leaf.extend_from_slice(&[0xcc, 0xff].repeat(32));
+    leaf.extend_from_slice(&[0xc4, 0x40]);
+    leaf.extend_from_slice(&[0; 64]);
+    leaf.extend_from_slice(&[0xa7]);
+    leaf.extend_from_slice(b"#active");
+    leaf.extend_from_slice(&[0xc4, 0x20]);
+    leaf.extend_from_slice(&[0; 32]);
+    assert!(block.contains(&format!("leaf ({} bytes), SHA-256:", leaf.len())));
+    assert_eq!(
+        Sha256::digest(&leaf).to_vec(),
+        digest_after("leaf (1117 bytes), SHA-256:")
+    );
+
+    // The production leaf decoder reads those bytes, and the payload they
+    // carry decodes.
+    let received = leaf::ReceivedLeaf::decode(&leaf).unwrap();
+    assert_eq!(received.event_type(), EventType::KeyPositionRecorded);
+    let decoded = KeyPositionRecordedPayload::decode(&received.payload().data).unwrap();
+    assert_eq!(decoded.encode(), payload);
+}

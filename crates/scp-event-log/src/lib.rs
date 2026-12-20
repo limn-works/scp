@@ -25,7 +25,7 @@
 //!   running context appends, and [`leaf::ReceivedLeaf`], which
 //!   [`leaf::ReceivedLeaf::decode`] reads from received bytes and a
 //!   verification turns into a [`leaf::Event`].
-//! - [`EventType`] -- The 78 event type variants.
+//! - [`EventType`] -- The 80 event type variants.
 //! - [`EventPayload`] -- Type-specific event data.
 //! - [`EventLogError`] -- Error type for event log operations.
 //! - [`EventLogSigner`] -- Trait abstracting signing for checkpoint generation.
@@ -94,7 +94,7 @@ pub trait EventLogSigner: Send + Sync {
 // EventType
 // ---------------------------------------------------------------------------
 
-/// The 78 event type variants for SCP context event logs.
+/// The 80 event type variants for SCP context event logs.
 ///
 /// Every protocol action that mutates context state is represented as one of
 /// these variants. See ADR-011 for the base enumeration and ADR-031 for
@@ -106,7 +106,8 @@ pub trait EventLogSigner: Send + Sync {
 /// (ADR-011 Amendment §6 for `CrossContextOutletInvoked`; spec §6.2.4 for
 /// `CrossContextDivergenceMarker`) added the 2 `CrossContext*` variants; the
 /// ADR-031 amendment of 2026-10-12 added `PseudonymRotationPolicyModified`
-/// (spec 09 §9.10.4.1). This is a CLOSED set with no catch-all
+/// (spec 09 §9.10.4.1); ADR-066 decision 24 added `Checkpoint` and decision
+/// 40 added `KeyPositionRecorded`. This is a CLOSED set with no catch-all
 /// variant: every protocol action that produces a verifiable Merkle-log entry
 /// is one of these variants.
 ///
@@ -457,6 +458,19 @@ pub enum EventType {
     /// The pseudonym rotation policy was set, changed or removed
     /// (`ModifyPseudonymRotationPolicy`, ADR-031 §3; spec 09 §9.10.4.1).
     PseudonymRotationPolicyModified,
+    /// A checkpoint Commit recorded a quorum-signed checkpoint (ADR-066
+    /// decision 24; `07-trust-validation-and-capabilities.md` §7.3.1.1 step
+    /// 1.6, "With a checkpoint"). Tag 79.
+    ///
+    /// No code builds or reads its payload yet.
+    // Stub — see SCP-337
+    Checkpoint,
+    /// A key-position Commit recorded one identity's key position after the
+    /// Commit's last `KeyHistoryAdvance` for it (ADR-066 decision 40;
+    /// `09-security-model.md` §9.7.1, "Where advances ride"). Tag 80.
+    ///
+    /// Payload: [`crate::payload::KeyPositionRecordedPayload`].
+    KeyPositionRecorded,
 }
 
 // ---------------------------------------------------------------------------
@@ -743,8 +757,8 @@ mod tests {
     #[test]
     fn event_type_serialization_roundtrip_all_variants() {
         // Round-trips every variant of the closed taxonomy through serde JSON.
-        // The 78-variant count and wire-distinctness are pinned separately in
-        // `event_type_taxonomy_is_closed_at_78_distinct_variants`.
+        // The 80-variant count and wire-distinctness are pinned separately in
+        // `event_type_taxonomy_is_closed_at_80_distinct_variants`.
         for event_type in all_event_types() {
             let json = serde_json::to_string(&event_type).expect("serialize");
             let deserialized: EventType = serde_json::from_str(&json).expect("deserialize");
@@ -845,6 +859,8 @@ mod tests {
             CrossContextOutletInvoked,
             CrossContextDivergenceMarker,
             PseudonymRotationPolicyModified,
+            Checkpoint,
+            KeyPositionRecorded,
         ]
     }
 
@@ -928,15 +944,15 @@ mod tests {
     }
 
     #[test]
-    fn event_type_taxonomy_is_closed_at_78_distinct_variants() {
+    fn event_type_taxonomy_is_closed_at_80_distinct_variants() {
         // Pins the closed-set count and asserts wire-distinctness, independent
         // of the round-trip test (which would otherwise exceed the function
         // line limit).
         let event_types = all_event_types();
         assert_eq!(
             event_types.len(),
-            78,
-            "closed EventType taxonomy must enumerate exactly 78 variants"
+            80,
+            "closed EventType taxonomy must enumerate exactly 80 variants"
         );
 
         let mut serialized: Vec<String> = event_types
@@ -947,8 +963,8 @@ mod tests {
         serialized.dedup();
         assert_eq!(
             serialized.len(),
-            78,
-            "all 78 EventType variants must serialize to distinct values"
+            80,
+            "all 80 EventType variants must serialize to distinct values"
         );
     }
 

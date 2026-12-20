@@ -37,6 +37,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{EventLogError, EventPayload, EventType};
 
+mod key_position;
+
+pub use key_position::{
+    HeadPair, KeyPositionPayloadError, KeyPositionRecordedFields, KeyPositionRecordedPayload,
+    MAX_KEY_POSITION_PAIRS, PayloadItem,
+};
+
 /// Encodes a structured payload struct into [`EventPayload`] bytes using
 /// positional `MessagePack`.
 ///
