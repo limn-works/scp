@@ -269,7 +269,7 @@ fn joiner_params() -> ContextParams {
             Capability::GovernanceVote,
             Capability::ContextClose,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     }
 }
 
@@ -1613,7 +1613,7 @@ async fn colliding_broadcast_context_id_is_rejected_before_the_kp_consume() {
         // Broadcast contexts only support `MemoryScope::Full`.
         memory_scope: scp_protocol::context::params::MemoryScope::Full,
         ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     sup.create_context(
         collide_id.clone(),
@@ -4348,7 +4348,7 @@ async fn spawn_from_welcome_joiner_is_active_and_send_capable() {
 
     let result = sup
         .send_message(
-            &handle,
+            handle.context_id(),
             &bob,
             b"joiner send after welcome (\xc2\xa79b)",
             MessageSigner::Active(

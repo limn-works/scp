@@ -180,7 +180,8 @@ pub trait LifecycleDomain: Send + Sync {
         first_state: &FirstStateRollback,
     ) -> Result<SpawnedContext, ContextError>;
 
-    /// Restores one context's state into its freshly spawned actor.
+    /// Restores one context's state into its freshly spawned actor, under the
+    /// params its persisted snapshot holds.
     ///
     /// # Errors
     /// Returns the domain's `ContextError` when the snapshot fails validation.
@@ -188,7 +189,6 @@ pub trait LifecycleDomain: Send + Sync {
         &self,
         deps: &ActorDeps,
         context_id: &str,
-        handle: &ContextHandle,
         preloaded_snapshot: Option<ContextSnapshot>,
     ) -> Result<(), ContextError>;
 

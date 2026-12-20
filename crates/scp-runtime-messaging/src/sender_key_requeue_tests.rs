@@ -1078,7 +1078,7 @@ mod operations {
                 Capability::GovernanceVote,
                 Capability::ContextClose,
             ],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         }
     }
 
@@ -1384,7 +1384,7 @@ mod operations {
         let s = signer(ALICE);
         node.sup
             .send_message(
-                &node.handle,
+                node.handle.context_id(),
                 &DID::from(ALICE),
                 b"after the change",
                 scp_runtime_core::context::supervisor::MessageSigner::Active(&s),

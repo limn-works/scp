@@ -279,7 +279,7 @@ async fn phase2_end_to_end_integration() {
         }],
         ttl: Some(Duration::from_mins(5)), // 5 minutes
         memory_scope: MemoryScope::Ephemeral,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
 
     // Create the context handle (starts in Creating state).

@@ -157,7 +157,7 @@ fn broadcast_params_with_ban() -> ContextParams {
             Capability::new("governance:vote").expect("known capability"),
         ],
         governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     }
 }
 
@@ -167,7 +167,7 @@ fn broadcast_params() -> ContextParams {
         memory_scope: MemoryScope::Full,
         ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
         governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     }
 }
 

@@ -141,7 +141,7 @@ async fn setup_context_with_members(
             Capability::new("messages:write").expect("known capability"),
             Capability::new("role:assign").expect("known capability"),
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
 
     // Create the context. This registers it in the manager.

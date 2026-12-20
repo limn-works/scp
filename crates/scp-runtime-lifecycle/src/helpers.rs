@@ -927,7 +927,7 @@ pub async fn close_context_with_key(
 pub async fn join_context(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
-    handle: &ContextHandle,
+    context_id: &str,
     key_package: KeyPackage,
     spending_ucan: Option<&scp_protocol::crypto::ucan::UcanToken>,
     local_pseudonym: Option<[u8; 32]>,
@@ -941,15 +941,13 @@ pub async fn join_context(
     // before the next `.await` (NLL). The spending-nonce consume still routes
     // through `begin_class_s_conditional` / the deferred `ClassSCommitToken`
     // exactly as before — the keep-direction is unchanged.
-    let context_id = handle.context_id().to_owned();
+    let context_id = context_id.to_owned();
     let context_id_bytes = state::context_id_to_bytes(&context_id);
     let member_did = key_package.owner_did.clone();
 
     // Fast-fail: reject obviously incompatible versions before expensive
-    // crypto ops (MLS group join, sender key derivation). Looks up the
-    // stored context's params (not the caller-supplied handle params)
-    // so this check is authoritative even when the caller passes an
-    // ephemeral handle with default params (e.g. UniFFI bridge).
+    // crypto ops (MLS group join, sender key derivation), against the
+    // context's own params.
     cell.handle
         .params()
         .check_version_compatibility(scp_protocol::envelope::SCP_PROTOCOL_VERSION)?;
@@ -2878,7 +2876,6 @@ impl Drop for RestoredEventLogGuard {
 pub async fn restore_context(
     deps: &ActorDeps,
     context_id: &str,
-    handle: &ContextHandle,
     preloaded_snapshot: Option<scp_runtime_core::context::state::ContextSnapshot>,
 ) -> Result<(), ContextError> {
     use crate::logic::{
@@ -2912,6 +2909,11 @@ pub async fn restore_context(
         &ctx_snapshot.context_params,
     )?;
     validate_context_params_for_import(&ctx_snapshot.context_params)?;
+
+    // The actor's handle carries the snapshot's params, the one authoritative
+    // copy; no caller supplies params to a restore.
+    let handle = ContextHandle::new(context_id.to_owned(), ctx_snapshot.context_params.clone());
+    handle.transition_to(&scp_protocol::context::ContextState::Active)?;
 
     // The role state is rebuilt from the record and the snapshot's genesis
     // params, refusing a record that names another context, a ceiling that
@@ -3717,13 +3719,13 @@ mod restore_reconcile_tests {
                 // Broadcast contexts only support `MemoryScope::Full`.
                 memory_scope: scp_protocol::context::params::MemoryScope::Full,
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..ContextParams::default()
+                ..ContextParams::for_test()
             }
         } else {
             ContextParams {
                 mode: ContextMode::Encrypted,
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..ContextParams::default()
+                ..ContextParams::for_test()
             }
         };
         let pseudonym = if is_broadcast { None } else { Some([7u8; 32]) };
@@ -3765,7 +3767,7 @@ mod restore_reconcile_tests {
                 ContextParams {
                     mode: ContextMode::Encrypted,
                     ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                    ..ContextParams::default()
+                    ..ContextParams::for_test()
                 },
                 DID("did:dht:z6MkPersistFailureCreator".to_owned()),
                 Some([7u8; 32]),
@@ -3823,8 +3825,7 @@ mod restore_reconcile_tests {
             .build_actor_deps_loaded(&DID("did:dht:z6MkRestoreReconcile".to_owned()))
             .await
             .expect("build_actor_deps");
-        let handle = ContextHandle::new(restore_ctx_id.to_owned(), ContextParams::default());
-        helpers::restore_context(&deps, restore_ctx_id, &handle, None).await
+        helpers::restore_context(&deps, restore_ctx_id, None).await
     }
 
     /// ADR-031 §6: a self-service join writes nothing for a signer and cannot
@@ -3861,7 +3862,7 @@ mod restore_reconcile_tests {
                 threshold: 1,
                 signers: vec![owner.clone(), joiner.clone()],
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let mut state =
             scp_runtime_core::context::actor::state::PerContextState::new_for_test_encrypted(
@@ -4022,7 +4023,7 @@ mod restore_reconcile_tests {
         let params = || ContextParams {
             mode: ContextMode::Encrypted,
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let creator = || DID("did:dht:z6MkShutdownCreate".to_owned());
 
@@ -4085,9 +4086,8 @@ mod restore_reconcile_tests {
             .build_actor_deps_loaded(&DID("did:dht:z6MkRestoreShutdown".to_owned()))
             .await
             .expect("build_actor_deps");
-        let handle = ContextHandle::new(ctx_id.to_owned(), ContextParams::default());
         serving.shutdown_all_contexts().await;
-        let restored = helpers::restore_context(&deps, ctx_id, &handle, None).await;
+        let restored = helpers::restore_context(&deps, ctx_id, None).await;
         assert!(
             matches!(restored, Err(ContextError::SupervisorShutDown(_))),
             "restore after shutdown must keep SupervisorShutDown; got {restored:?}"
@@ -4174,7 +4174,7 @@ mod restore_reconcile_tests {
         let params = || ContextParams {
             mode: ContextMode::Encrypted,
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let creator = || DID("did:dht:z6MkDuplicateCreate".to_owned());
         let deps = supervisor
@@ -4382,8 +4382,7 @@ mod restore_reconcile_tests {
             .expect("the stored log holds one entry");
 
         let (_supervisor, deps) = deps_with_stored_event_log(snapshot, &storage).await;
-        let handle = ContextHandle::new(ctx_id.to_owned(), ContextParams::default());
-        let err = helpers::restore_context(&deps, ctx_id, &handle, None)
+        let err = helpers::restore_context(&deps, ctx_id, None)
             .await
             .expect_err("routing/mode disagreement must fail closed");
         assert!(
@@ -4452,8 +4451,7 @@ mod restore_reconcile_tests {
             scp_runtime_core::context::actor::ContextActorHandle::from_sender_for_test(tx),
         );
 
-        let handle = ContextHandle::new(ctx_id.to_owned(), ContextParams::default());
-        let err = helpers::restore_context(&deps, ctx_id, &handle, None)
+        let err = helpers::restore_context(&deps, ctx_id, None)
             .await
             .expect_err("a running context is not restored");
         assert!(
@@ -4504,7 +4502,7 @@ mod restore_reconcile_tests {
                 ContextParams {
                     mode: ContextMode::Encrypted,
                     ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                    ..ContextParams::default()
+                    ..ContextParams::for_test()
                 },
                 DID("did:dht:z6MkShutdownKeepsLog".to_owned()),
                 Some([7u8; 32]),
@@ -4578,7 +4576,7 @@ mod restore_reconcile_tests {
                 ContextParams {
                     mode: ContextMode::Encrypted,
                     ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                    ..ContextParams::default()
+                    ..ContextParams::for_test()
                 },
                 owner.clone(),
                 Some([7u8; 32]),
@@ -4981,11 +4979,6 @@ mod restore_reconcile_tests {
         let key_package =
             scp_protocol::context::membership::KeyPackage::new(joiner.clone(), kp_bytes);
 
-        let handle = ContextHandle::new(context_id.clone(), state.handle.params().clone());
-        handle
-            .transition_to(&scp_protocol::context::ContextState::Active)
-            .unwrap();
-
         let spending_ucan = signed_join_ucan(&joiner, &joiner_key);
 
         // Even with a failing persistence backend, the paid (`per_join`) policy
@@ -4998,7 +4991,7 @@ mod restore_reconcile_tests {
         let result = helpers::join_context(
             &mut cell,
             &deps,
-            &handle,
+            &context_id,
             key_package,
             Some(&spending_ucan),
             None,
@@ -5690,7 +5683,7 @@ mod restore_reconcile_tests {
                 ContextParams {
                     mode: ContextMode::Encrypted,
                     ceiling: vec![Capability::MessagesRead, Capability::GovernancePropose],
-                    ..ContextParams::default()
+                    ..ContextParams::for_test()
                 },
                 admin.clone(),
                 Some([7u8; 32]),
@@ -5880,7 +5873,7 @@ mod restore_reconcile_tests {
                             Capability::GovernancePropose,
                             Capability::MemberRemove,
                         ],
-                        ..ContextParams::default()
+                        ..ContextParams::for_test()
                     },
                     admin.clone(),
                     Some([7u8; 32]),

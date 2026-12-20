@@ -169,8 +169,8 @@ impl ContextConfig {
     ///   `template_id` is preserved. The bilateral `peer` is returned to the
     ///   caller.
     /// - **`Explicit`** — fills the four explicit fields and leaves
-    ///   `template_id = None` (no template attached); everything else comes from
-    ///   [`ContextParams::default`]. No peer is carried (`None`).
+    ///   `template_id = None` (no template attached); every other member takes
+    ///   its absent or protocol-default value. No peer is carried (`None`).
     #[must_use]
     pub fn into_params(self) -> (ContextParams, Option<DID>) {
         let Self {
@@ -201,7 +201,29 @@ impl ContextConfig {
                     outlets,
                     ttl,
                     template_id: None,
-                    ..ContextParams::default()
+                    mode: scp_protocol::context::params::ContextMode::Encrypted,
+                    ceiling_policy: scp_protocol::context::params::CeilingPolicy::Immutable,
+                    promotion_policy: scp_protocol::context::params::PromotionPolicy::NoPromotion,
+                    economic_policy: None,
+                    metadata_visibility: scp_protocol::context::params::MetadataVisibilityPolicy::default(),
+                    projection_policy: None,
+                    max_chain_depth: None,
+                    max_nesting_depth: None,
+                    session_cap: None,
+                    counterparty_policy: scp_protocol::provenance::CounterpartyPolicy::default(),
+                    participation_requirements: Vec::new(),
+                    capability_requirements: scp_protocol::trust::CapabilityRequirements::default(),
+                    min_protocol_version: None,
+                    consequence_rules: Vec::new(),
+                    allow_automatic_access_revocation: false,
+                    stream_window_default: scp_protocol::context::params::default_stream_window_default(),
+                    stream_credit_stall_secs: scp_protocol::context::params::default_stream_credit_stall_secs(),
+                    stream_cancel_ack_secs: scp_protocol::context::params::default_stream_cancel_ack_secs(),
+                    stream_ucan_recheck_secs: scp_protocol::context::params::default_stream_ucan_recheck_secs(),
+                    max_concurrent_inbound_streams_per_invoker: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+                    max_concurrent_inbound_streams_per_origin_invoker: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+                    max_concurrent_inbound_streams_per_outlet: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+                    pseudonym_rotation: None,
                 };
                 (params, None)
             }

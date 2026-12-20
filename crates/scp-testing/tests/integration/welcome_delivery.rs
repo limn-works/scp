@@ -45,7 +45,7 @@ fn invite_params() -> ContextParams {
             Capability::GovernanceVote,
             Capability::ContextClose,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     }
 }
 

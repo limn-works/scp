@@ -74,7 +74,7 @@ fn params() -> ContextParams {
             Capability::ContextClose,
         ],
         pseudonym_rotation: Some(membership_policy()),
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     }
 }
 

@@ -2060,7 +2060,7 @@ mod tests {
         // Also rejected under validate_against_params regardless of opt-in.
         let opt_in = ContextParams {
             allow_automatic_access_revocation: true,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(rule.validate_against_params(&opt_in).is_err());
     }
@@ -2080,7 +2080,7 @@ mod tests {
         // Shape-level validate() passes (RevokeAccess is well-formed).
         assert!(rule.validate().is_ok());
         // But validate_against_params() with default (opt-in false) rejects.
-        let default_config = ContextParams::default();
+        let default_config = ContextParams::for_test();
         assert!(!default_config.allow_automatic_access_revocation);
         let err = rule.validate_against_params(&default_config).unwrap_err();
         assert!(
@@ -2106,7 +2106,7 @@ mod tests {
         };
         let opt_in = ContextParams {
             allow_automatic_access_revocation: true,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(rule.validate_against_params(&opt_in).is_ok());
     }
@@ -2115,7 +2115,7 @@ mod tests {
     fn opt_in_config_accepts_standard_severities() {
         let opt_in = ContextParams {
             allow_automatic_access_revocation: true,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let rule = ConsequenceRule {
             trigger: ConsequenceTrigger::MessageVelocity,

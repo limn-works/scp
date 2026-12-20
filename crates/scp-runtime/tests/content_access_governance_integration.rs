@@ -200,7 +200,7 @@ async fn setup_threshold_context_with_dave(ctx_id: &str) -> std::sync::Arc<Super
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -486,12 +486,12 @@ async fn revoke_write_access_full_blocks_publishing() {
                 threshold: 2,
                 signers: vec![alice(), bob(), carol()],
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         },
     );
     let send_result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"should fail",
             MessageSigner::Active(
@@ -544,12 +544,12 @@ async fn revoke_write_access_future_only() {
                 threshold: 2,
                 signers: vec![alice(), bob(), carol()],
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         },
     );
     let send_result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"future message",
             MessageSigner::Active(
@@ -626,12 +626,12 @@ async fn restore_write_access_forward_only() {
                 threshold: 2,
                 signers: vec![alice(), bob(), carol()],
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         },
     );
     let send_result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"after restore",
             MessageSigner::Active(
@@ -699,7 +699,7 @@ async fn revoked_member_can_still_participate_in_governance() {
             threshold: 2,
             signers: vec![alice(), bob(), carol(), dave()],
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -900,7 +900,7 @@ async fn single_admin_auto_executes_revoke_read_access() {
     let params = ContextParams {
         ceiling: governance_ceiling(),
         governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -969,7 +969,7 @@ async fn single_admin_auto_executes_revoke_write_access() {
     let params = ContextParams {
         ceiling: governance_ceiling(),
         governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1027,7 +1027,7 @@ async fn single_admin_auto_executes_restore_read_access() {
     let params = ContextParams {
         ceiling: governance_ceiling(),
         governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1097,7 +1097,7 @@ async fn single_admin_auto_executes_rotate_content_keys() {
     let params = ContextParams {
         ceiling: governance_ceiling(),
         governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1140,7 +1140,7 @@ async fn unanimity_rotate_content_keys_requires_all_votes() {
         governance: GovernanceModel::Unanimity {
             eligible_voters: vec![alice(), bob(), carol()],
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1222,7 +1222,7 @@ async fn unanimity_rotate_content_keys_rejected_by_single_vote() {
         governance: GovernanceModel::Unanimity {
             eligible_voters: vec![alice(), bob(), carol()],
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1314,12 +1314,12 @@ async fn full_content_access_lifecycle() {
                 threshold: 2,
                 signers: vec![alice(), bob(), carol()],
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         },
     );
     let send_result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"blocked",
             MessageSigner::Active(
@@ -1354,7 +1354,7 @@ async fn full_content_access_lifecycle() {
     // Dave should now be able to write again.
     let send_result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"restored",
             MessageSigner::Active(
@@ -1398,7 +1398,7 @@ async fn majority_revoke_write_access() {
         governance: GovernanceModel::Majority {
             eligible_voters: vec![alice(), bob(), carol()],
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())

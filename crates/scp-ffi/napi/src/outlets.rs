@@ -1465,13 +1465,8 @@ pub(crate) async fn outlet_interface_expose_on(
     let creator_did = role_state.creator_did.clone();
 
     crate::runtime::with_context(bi, &context_id, |rt| {
-        let context_handle = scp_core::context::ContextHandle::new(
-            context_id.clone(),
-            scp_core::context::ContextParams::default(),
-        );
-
         let interface = scp_core::context::outlets::interface::expose_outlet(
-            context_handle.context_id(),
+            &context_id,
             &outlet_id,
             &target_context_id,
             &role_state,
@@ -1527,13 +1522,8 @@ pub(crate) async fn outlet_interface_accept_on(
     // so the check does not ask whether the caller may bind another context's
     // outlet offer into this context. Roles and the creator come from the
     // supervisor actor.
-    let context_handle = scp_core::context::ContextHandle::new(
-        context_id.clone(),
-        scp_core::context::ContextParams::default(),
-    );
-
     scp_core::context::outlets::interface::accept_outlet_interface(
-        context_handle.context_id(),
+        &context_id,
         &mut interface,
         &role_state,
         &role_state.creator_did,

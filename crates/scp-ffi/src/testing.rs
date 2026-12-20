@@ -169,7 +169,7 @@ fn fullstack_create_context_impl(
     let params = ContextParams {
         mode: ContextMode::Encrypted,
         ceiling,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
 
     let handle =

@@ -2032,7 +2032,7 @@ impl PerContextState {
             context_id_str.to_owned(),
             scp_protocol::context::ContextParams {
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..scp_protocol::context::ContextParams::default()
+                ..scp_protocol::context::ContextParams::for_test()
             },
         );
         // The role state names its context, as a created one does: restore

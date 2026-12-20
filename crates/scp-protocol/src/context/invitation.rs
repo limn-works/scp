@@ -440,7 +440,7 @@ mod tests {
         // Explicit params (no template ID) -- no template check.
         let params = ContextParams {
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let mut tracker = RateLimitTracker::new();
         let result = evaluate_invitation(
@@ -477,7 +477,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let mut tracker = RateLimitTracker::new();
         let result = evaluate_invitation(
@@ -510,7 +510,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let spending = SpendingContext {
             has_spending_ucan: false,
@@ -548,7 +548,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let spending = SpendingContext {
             has_spending_ucan: true,
@@ -589,7 +589,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let spending = SpendingContext {
             has_spending_ucan: true,
@@ -637,7 +637,7 @@ mod tests {
             }),
             // Note: other fields don't match template, but template check will
             // fail first. We skip template check by setting template_id to None.
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         // Remove template_id to avoid template check failure
         let mut params_no_template = params;
@@ -937,7 +937,7 @@ mod tests {
         // Explicit params with no template -- auto-accept requires template match.
         let params = ContextParams {
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let policy = default_policy(); // Expects BilateralEphemeral
         let mut tracker = RateLimitTracker::new();
@@ -1044,7 +1044,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let spending = SpendingContext {
             has_spending_ucan: true,

@@ -236,7 +236,7 @@ mod tests {
                 Capability::MessagesWrite,
                 Capability::OutletCallAll,
             ],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(has_outlet_capabilities(&params));
         assert!(!auto_accept_allowed(&params));
@@ -249,7 +249,7 @@ mod tests {
                 Capability::MessagesRead,
                 Capability::OutletCall("search".to_owned()),
             ],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(has_outlet_capabilities(&params));
         assert!(!auto_accept_allowed(&params));
@@ -259,7 +259,7 @@ mod tests {
     fn outlet_register_blocks_auto_accept() {
         let params = ContextParams {
             ceiling: vec![Capability::MessagesRead, Capability::OutletRegister],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(has_outlet_capabilities(&params));
         assert!(!auto_accept_allowed(&params));
@@ -269,7 +269,7 @@ mod tests {
     fn no_outlet_capability_allows_auto_accept() {
         let params = ContextParams {
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(!has_outlet_capabilities(&params));
         assert!(auto_accept_allowed(&params));
@@ -295,7 +295,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(requires_payment(&params));
         assert!(!auto_accept_allowed(&params));
@@ -306,7 +306,7 @@ mod tests {
         let params = ContextParams {
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
             economic_policy: None,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(!requires_payment(&params));
         assert!(auto_accept_allowed(&params));
@@ -331,7 +331,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkFree"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(!requires_payment(&params));
         assert!(auto_accept_allowed(&params));
@@ -364,7 +364,7 @@ mod tests {
                 }),
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(requires_payment(&params));
         assert!(!auto_accept_allowed(&params));
@@ -394,7 +394,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(has_outlet_capabilities(&params));
         assert!(requires_payment(&params));
@@ -526,7 +526,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(requires_payment(&params));
         assert!(!auto_accept_allowed(&params));

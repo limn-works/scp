@@ -612,7 +612,7 @@ mod tests {
             scp_protocol::context::params::ContextParams {
                 ttl: ttl.map(std::time::Duration::from_secs),
                 memory_scope: scp_protocol::context::params::MemoryScope::Full,
-                ..Default::default()
+                ..scp_protocol::context::params::ContextParams::for_test()
             },
         );
         scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(state)

@@ -78,7 +78,6 @@ use scp_protocol::envelope::validation::SequenceCheck;
 use scp_protocol::provenance::attach::SourceContextInfo;
 use scp_protocol::trust::consequence::{ConsequenceRule, evaluate_consequence_rules};
 
-use scp_runtime_core::context::ContextHandle;
 use scp_runtime_core::context::actor::class_s::{
     BroadcastContextClassCMut, ClassCMut, ClassSCell, ClassSCommitToken,
 };
@@ -797,7 +796,7 @@ async fn discharge_send_abort(
 pub async fn send_message(
     cell: &mut ClassSCell,
     deps: &ActorDeps,
-    handle: &ContextHandle,
+    context_id: &str,
     sender_did: &DID,
     payload: &[u8],
     signer: &scp_runtime_core::context::actor::signer::CommandSigner,
@@ -805,7 +804,7 @@ pub async fn send_message(
     source_provenance: Option<&SourceContextInfo>,
     spending_ucan: Option<&UcanToken>,
 ) -> Result<(), ContextError> {
-    let context_id = handle.context_id().to_owned();
+    let context_id = context_id.to_owned();
     // ADR-056: canonical digest, not a re-hash of the hex id.
     let context_id_bytes = state::context_id_to_bytes(&context_id);
 
@@ -3271,11 +3270,11 @@ pub async fn deliver_message_and_drain_buffered(
 pub async fn send_pseudonym_announcement(
     cell: &mut ClassSCell,
     deps: &ActorDeps,
-    handle: &ContextHandle,
+    context_id: &str,
     sender_did: &DID,
     signer: &scp_runtime_core::context::actor::signer::CommandSigner,
 ) -> Result<(), ContextError> {
-    let context_id = handle.context_id().to_owned();
+    let context_id = context_id.to_owned();
     // Read the routing pseudonym and rotation state via Deref; the borrow ends
     // before the cell-taking `send_message` call below.
     let Some(routing_id) = cell.routing.local_pseudonym() else {
@@ -3286,7 +3285,7 @@ pub async fn send_pseudonym_announcement(
     send_message(
         cell,
         deps,
-        handle,
+        &context_id,
         sender_did,
         &payload,
         signer,
@@ -3484,7 +3483,7 @@ pub async fn rotate_pseudonym(
     );
 
     // §9.10.4.1 steps 4 and 5: announce, then clear `announce_pending`.
-    send_pseudonym_announcement(cell, deps, &handle, sender_did, signer).await
+    send_pseudonym_announcement(cell, deps, &context_id, sender_did, signer).await
 }
 
 #[cfg(test)]

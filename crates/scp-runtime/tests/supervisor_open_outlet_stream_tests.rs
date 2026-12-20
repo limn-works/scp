@@ -215,7 +215,7 @@ async fn open_outlet_stream_reserve_pump_settle_end_to_end() {
         ctx_key(),
         scp_protocol::context::ContextParams {
             stream_cancel_ack_secs: 1,
-            ..scp_protocol::context::ContextParams::default()
+            ..scp_protocol::context::ContextParams::for_test()
         },
     );
     state
@@ -487,7 +487,7 @@ async fn open_outlet_stream_persists_one_invoked_event_035() {
         ctx_key(),
         scp_protocol::context::ContextParams {
             stream_cancel_ack_secs: 1,
-            ..scp_protocol::context::ContextParams::default()
+            ..scp_protocol::context::ContextParams::for_test()
         },
     );
     state
@@ -748,7 +748,7 @@ async fn open_outlet_stream_post_reserve_failure_refunds_escrow() {
         ctx_key(),
         scp_protocol::context::ContextParams {
             max_concurrent_inbound_streams_per_invoker: 0,
-            ..scp_protocol::context::ContextParams::default()
+            ..scp_protocol::context::ContextParams::for_test()
         },
     );
     state
@@ -937,7 +937,7 @@ async fn open_outlet_stream_per_invoker_cap_sourced_from_context_params() {
         ctx_key(),
         scp_protocol::context::ContextParams {
             max_concurrent_inbound_streams_per_invoker: 1,
-            ..scp_protocol::context::ContextParams::default()
+            ..scp_protocol::context::ContextParams::for_test()
         },
     );
     state
@@ -1297,7 +1297,7 @@ async fn open_outlet_stream_cross_context_returns_plaintext_receiver() {
     let mut state = PerContextState::new_for_test_encrypted([CTX_BYTE; 32], NOW, invoker());
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key(),
-        scp_protocol::context::ContextParams::default(),
+        scp_protocol::context::ContextParams::for_test(),
     );
     state
         .handle
@@ -1425,7 +1425,7 @@ async fn open_outlet_stream_cross_context_enforces_durable_counter() {
     let mut state = PerContextState::new_for_test_encrypted([CTX_BYTE; 32], NOW, invoker());
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key(),
-        scp_protocol::context::ContextParams::default(),
+        scp_protocol::context::ContextParams::for_test(),
     );
     state
         .handle

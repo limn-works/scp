@@ -566,7 +566,6 @@ async fn announce_pseudonym_best_effort(
     sup: &scp_core::context::supervisor::Supervisor,
     identity: &Identity,
     context_id: &str,
-    params: scp_core::context::ContextParams,
 ) {
     // A DID-only handle (no retained key material or custody) has nothing to
     // announce with.
@@ -589,7 +588,6 @@ async fn announce_pseudonym_best_effort(
     let cmd = MessagingCommand::SendPseudonymAnnouncement {
         payload: Box::new(SendPseudonymAnnouncementPayload {
             context_id: context_id.to_owned(),
-            params,
             sender_did: scp_did::DID(identity.did.clone()),
             signer,
         }),
@@ -9459,9 +9457,8 @@ pub fn sandbox_validate_declaration(
     ceiling_capabilities: Vec<String>,
     role_capabilities: Vec<String>,
 ) -> Result<String, ScpError> {
-    use scp_core::context::app_sandbox::{CapabilityDeclaration, validate_declaration};
+    use scp_core::context::app_sandbox::{CapabilityDeclaration, check_declaration};
     use scp_core::context::roles::Capability;
-    use scp_core::context::{ContextHandle as CoreContextHandle, ContextParams};
 
     let decl: CapabilityDeclaration =
         serde_json::from_str(&declaration_json).map_err(|e| ScpError::Validation {
@@ -9492,12 +9489,9 @@ pub fn sandbox_validate_declaration(
         })
         .collect::<Result<Vec<_>, ScpError>>()?;
 
-    let handle = CoreContextHandle::new("validation-context".to_owned(), ContextParams::default());
-
-    match validate_declaration(&decl, &ceiling, &role_caps, handle) {
-        Ok(scoped) => {
-            let granted: Vec<String> = scoped
-                .allowed_capabilities()
+    match check_declaration(&decl, &ceiling, &role_caps) {
+        Ok(granted_set) => {
+            let granted: Vec<String> = granted_set
                 .iter()
                 .map(std::string::ToString::to_string)
                 .collect();
@@ -11126,13 +11120,7 @@ impl Scp {
                 // restored/imported contexts with existing members the announcement
                 // is needed. Best-effort: if signing key is not available, skip.
                 if local_pseudonym.is_some() {
-                    announce_pseudonym_best_effort(
-                        sup,
-                        &identity,
-                        &context_id,
-                        retained_core_params.clone(),
-                    )
-                    .await;
+                    announce_pseudonym_best_effort(sup, &identity, &context_id).await;
                 }
 
                 let handle = Arc::new(ContextHandle {
@@ -11625,19 +11613,9 @@ impl Scp {
                     })
                     .transpose()?;
 
-                // Delegate to the shared ContextManager. Build a core ContextHandle
-                // to pass the context_id, then join via the manager.
-                //
-                // This ephemeral ContextHandle carries default params — the
-                // ContextManager ignores them, performing version compatibility
-                // checks against the stored context's params instead.
+                // Join through the shared supervisor, which checks the
+                // stored context's params.
                 let sup = bi.context_manager_or_error()?;
-                let core_handle = scp_core::context::ContextHandle::new(
-                    handle.context_id.clone(),
-                    scp_core::context::ContextParams::default(),
-                );
-                // Transition core handle to Active so join_context accepts it.
-                let _ = core_handle.transition_to(&scp_core::context::ContextState::Active);
 
                 // Generate a real MLS key package for the joining member. The
                 // `NodeMlsFactory` requires `Some(bytes)` — the old DID-less
@@ -11677,13 +11655,11 @@ impl Scp {
                     use scp_core::context::actor::commands::{
                         JoinContextPayload, LifecycleCommand,
                     };
-                    let join_ctx_id = core_handle.context_id().to_owned();
-                    let join_params = core_handle.params().clone();
+                    let join_ctx_id = handle.context_id.clone();
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let cmd = LifecycleCommand::JoinContext {
                         payload: Box::new(JoinContextPayload {
                             context_id: join_ctx_id,
-                            params: join_params,
                             key_package,
                             spending_ucan,
                             local_pseudonym,
@@ -11704,13 +11680,8 @@ impl Scp {
                 // §9.10.4: Send pseudonym announcement to inform existing members.
                 // Best-effort: if signing key is not available, skip silently.
                 if local_pseudonym.is_some() {
-                    announce_pseudonym_best_effort(
-                        sup,
-                        &identity,
-                        core_handle.context_id(),
-                        core_handle.params().clone(),
-                    )
-                    .await;
+                    announce_pseudonym_best_effort(sup, &identity, handle.context_id.as_str())
+                        .await;
                 }
 
                 // Post-commit discovery registration (mirrors
@@ -11779,11 +11750,6 @@ impl Scp {
 
                 // Route through the ADR-049 lifecycle dispatch surface.
                 let sup = bi.context_manager_or_error()?;
-                let core_handle = scp_core::context::ContextHandle::new(
-                    handle.context_id.clone(),
-                    scp_core::context::ContextParams::default(),
-                );
-                let _ = core_handle.transition_to(&scp_core::context::ContextState::Active);
 
                 let member_did: scp_did::DID = identity.did.clone().into();
                 {
@@ -11793,8 +11759,7 @@ impl Scp {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let cmd = LifecycleCommand::LeaveContext {
                         payload: Box::new(LeaveContextPayload {
-                            context_id: core_handle.context_id().to_owned(),
-                            params: core_handle.params().clone(),
+                            context_id: handle.context_id.clone(),
                             caller_did: member_did.clone(),
                             member_did,
                         }),
@@ -11906,11 +11871,6 @@ impl Scp {
                 // capability.
                 if !close_already_happened {
                     let sup = bi.context_manager_or_error()?;
-                    let core_handle = scp_core::context::ContextHandle::new(
-                        handle.context_id.clone(),
-                        scp_core::context::ContextParams::default(),
-                    );
-                    let _ = core_handle.transition_to(&scp_core::context::ContextState::Active);
 
                     let initiator_did: scp_did::DID = identity_did.clone().into();
                     use scp_core::context::actor::commands::{
@@ -11919,8 +11879,7 @@ impl Scp {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let cmd = LifecycleCommand::CloseContext {
                         payload: Box::new(CloseContextPayload {
-                            context_id: core_handle.context_id().to_owned(),
-                            params: core_handle.params().clone(),
+                            context_id: handle.context_id.clone(),
                             initiator_did,
                         }),
                         reply: tx,
@@ -11939,7 +11898,7 @@ impl Scp {
                 // #2199: the fabricated pre-disposal `CloseOrchestrator::initiate_close`
                 // attestation build was DELETED here. It minted a
                 // `KeyDestructionAttestation` with hardcoded `mls_group_destroyed =
-                // sender_keys_destroyed = true` off a fresh `ContextParams::default()`
+                // sender_keys_destroyed = true` off a fresh `ContextParams::for_test()`
                 // (a FAKE memory_scope) BEFORE any disposal ran, then discarded it in
                 // a log line — a lying provenance record decoupled from real key
                 // destruction. `context_close` only dispatches
@@ -12035,11 +11994,6 @@ impl Scp {
                 // Delegate to the shared ContextManager for message delivery
                 // through the transport provider.
                 let manager = bi.context_manager_or_error()?;
-                let core_handle = scp_core::context::ContextHandle::new(
-                    handle.context_id.clone(),
-                    scp_core::context::ContextParams::default(),
-                );
-                let _ = core_handle.transition_to(&scp_core::context::ContextState::Active);
 
                 // Parse optional spending UCAN JWT into a UcanToken for AND-composition.
                 let spending_ucan = spending_ucan_jwt
@@ -12054,7 +12008,7 @@ impl Scp {
                 let sender_did: scp_did::DID = identity.did.clone().into();
                 manager
                     .send_message(
-                        &core_handle,
+                        handle.context_id.as_str(),
                         &sender_did,
                         &payload,
                         // The `MessageSigner` is derived from the same persona
@@ -12578,7 +12532,7 @@ impl Scp {
         let handle_ref = handle.clone();
 
         // Use the handle's stored core_context_params (which carries correct
-        // memory_scope) instead of ContextParams::default(). memory_scope
+        // memory_scope) instead of ContextParams::for_test(). memory_scope
         // governs key destruction behavior in finalize_close — Ephemeral scope
         // destroys keys, Full scope retains them.
         let core_params = handle.core_context_params.clone();
@@ -12596,7 +12550,6 @@ impl Scp {
                     let cmd = TtlCloseCommand::FinalizeClose {
                         payload: Box::new(TtlContextPayload {
                             context_id: core_handle.context_id().to_owned(),
-                            params: core_handle.params().clone(),
                         }),
                         reply: tx,
                     };
@@ -12799,7 +12752,6 @@ impl Scp {
                 let cmd = LifecycleCommand::RestoreContext {
                     payload: Box::new(RestoreContextPayload {
                         context_id: ctx_id.clone(),
-                        params: scp_core::context::ContextParams::default(),
                     }),
                     reply: tx,
                 };
@@ -15073,11 +15025,6 @@ impl Scp {
                     None => None,
                 };
 
-                let context_handle = scp_core::context::ContextHandle::new(
-                    handle.context_id.clone(),
-                    scp_core::context::ContextParams::default(),
-                );
-
                 let registry = handle
                     .outlet_registry
                     .lock()
@@ -15088,7 +15035,7 @@ impl Scp {
                 // holds the capability, because this entry point receives no
                 // caller identity.
                 let interface = scp_core::context::outlets::interface::expose_outlet(
-                    context_handle.context_id(),
+                    &handle.context_id,
                     &outlet_id,
                     &target_context_id,
                     &role_state,
@@ -15150,17 +15097,12 @@ impl Scp {
                         code: codes::VALID_7041.to_owned(),
                     })?;
 
-                let context_handle = scp_core::context::ContextHandle::new(
-                    handle.context_id.clone(),
-                    scp_core::context::ContextParams::default(),
-                );
-
                 // The capability check reads the supervisor's role state. It
                 // asks whether the context creator (`role_state.creator_did`)
                 // holds the capability, because this entry point receives no
                 // caller identity.
                 scp_core::context::outlets::interface::accept_outlet_interface(
-                    context_handle.context_id(),
+                    &handle.context_id,
                     &mut interface,
                     &role_state,
                     &role_state.creator_did,
@@ -15349,7 +15291,6 @@ impl Scp {
                     let cmd = TtlCloseCommand::ExecuteTtlClose {
                         payload: Box::new(TtlContextPayload {
                             context_id: handle.context_id.clone(),
-                            params: scp_core::context::ContextParams::default(),
                         }),
                         reply: tx,
                     };
@@ -19577,13 +19518,7 @@ impl Scp {
                 // announcement, which peers recover on the importer's next
                 // explicit announcement (a plain send does NOT auto-announce).
                 if !imported_is_broadcast {
-                    announce_pseudonym_best_effort(
-                        sup,
-                        &identity,
-                        &context_id,
-                        imported_core_params,
-                    )
-                    .await;
+                    announce_pseudonym_best_effort(sup, &identity, &context_id).await;
                 }
 
                 // Post-commit discovery registration (mirrors `context_create`
@@ -20671,7 +20606,6 @@ mod tests {
             sup.dispatch_lifecycle_command(LifecycleCommand::CloseContext {
                 payload: Box::new(CloseContextPayload {
                     context_id: context_id.clone(),
-                    params: scp_core::context::ContextParams::default(),
                     initiator_did: identity.did.clone().into(),
                 }),
                 reply: tx,
@@ -22785,7 +22719,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id: reopened.instance_id(),
         });
 
@@ -23001,7 +22935,6 @@ mod tests {
             sup.dispatch_lifecycle_command(LifecycleCommand::CloseContext {
                 payload: Box::new(CloseContextPayload {
                     context_id: handle.context_id(),
-                    params: scp_core::context::ContextParams::default(),
                     initiator_did: identity.did.clone().into(),
                 }),
                 reply: tx,
@@ -24979,7 +24912,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id,
         })
     }
@@ -25098,7 +25031,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id,
         };
         (identity, handle, active_key, agent_key)
@@ -25247,7 +25180,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id,
         };
 
@@ -26183,7 +26116,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id: scp.instance_id(),
         });
 
@@ -27579,7 +27512,6 @@ mod tests {
             sup.dispatch_lifecycle_command(LifecycleCommand::CloseContext {
                 payload: Box::new(CloseContextPayload {
                     context_id: closing.clone(),
-                    params: scp_core::context::ContextParams::default(),
                     initiator_did: identity.did.clone().into(),
                 }),
                 reply: tx,
@@ -27873,7 +27805,7 @@ mod tests {
                 "ctx-events-resource".to_owned(),
                 scp_core::context::ContextParams {
                     ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test()
                 },
                 scp_did::DID(creator.to_owned()),
                 None,
@@ -29209,7 +29141,7 @@ mod tests {
 
         let params = scp_core::context::ContextParams {
             consequence_rules: rules,
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test()
         };
 
         assert_eq!(
@@ -29225,7 +29157,7 @@ mod tests {
 
     #[test]
     fn evaluate_invitation_accepts_spending_json() {
-        let params = scp_core::context::ContextParams::default();
+        let params = scp_core::context::ContextParams::for_test();
         let params_json = serde_json::to_string(&params).unwrap();
         let spending_json =
             r#"{"has_spending_ucan":true,"configured_adapters":["x402"],"available_balance":10000}"#
@@ -29248,7 +29180,7 @@ mod tests {
 
     #[test]
     fn evaluate_invitation_rejects_invalid_spending_json() {
-        let params = scp_core::context::ContextParams::default();
+        let params = scp_core::context::ContextParams::for_test();
         let params_json = serde_json::to_string(&params).unwrap();
 
         let result = scp_test().evaluate_invitation(
@@ -29264,7 +29196,7 @@ mod tests {
 
     #[test]
     fn evaluate_invitation_none_spending_accepted() {
-        let params = scp_core::context::ContextParams::default();
+        let params = scp_core::context::ContextParams::for_test();
         let params_json = serde_json::to_string(&params).unwrap();
 
         let result = scp_test().evaluate_invitation(
@@ -29299,7 +29231,7 @@ mod tests {
                 "ctx-denial".to_owned(),
                 scp_core::context::ContextParams {
                     ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test()
                 },
                 scp_did::DID("did:dht:z6MkDenialCreator".to_owned()),
                 None,
@@ -29391,7 +29323,7 @@ mod tests {
                         scp_core::context::roles::Capability::MessagesRead,
                         scp_core::context::roles::Capability::OutletCallAll,
                     ],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test()
                 },
                 scp_did::DID(issuer.clone()),
                 None,
@@ -29539,7 +29471,7 @@ mod tests {
                         scp_core::context::roles::Capability::MessagesRead,
                         scp_core::context::roles::Capability::OutletCallAll,
                     ],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test()
                 },
                 scp_did::DID(issuer.clone()),
                 None,
@@ -29689,7 +29621,7 @@ mod tests {
                         scp_core::context::roles::Capability::OutletCallAll,
                         scp_core::context::roles::Capability::ContextClose,
                     ],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test()
                 },
                 scp_did::DID(issuer.clone()),
                 None,
@@ -29782,7 +29714,6 @@ mod tests {
             .dispatch_lifecycle_command(LifecycleCommand::CloseContext {
                 payload: Box::new(CloseContextPayload {
                     context_id: "ctx-test".to_owned(),
-                    params: scp_core::context::ContextParams::default(),
                     initiator_did: scp_did::DID(issuer.clone()),
                 }),
                 reply: tx,
@@ -30318,7 +30249,7 @@ mod tests {
                         scp_core::context::roles::Capability::MessagesRead,
                         scp_core::context::roles::Capability::MessagesWrite,
                     ],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test()
                 },
                 scp_did::DID("did:dht:z6MkSubscriber".to_owned()),
                 None,
@@ -30462,7 +30393,7 @@ mod tests {
                         scp_core::context::roles::Capability::OutletCallAll,
                         scp_core::context::roles::Capability::OutletRegister,
                     ],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test()
                 },
                 scp_did::DID("did:dht:z6MkSubscriber".to_owned()),
                 None,
@@ -32825,7 +32756,7 @@ mod tests {
                         .unwrap_or_else(|| panic!("test ceiling entry {entry:?} must parse"))
                 })
                 .collect(),
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test()
         };
         // `scp_test()` attaches no supervisor, so a fixture that never calls
         // `context_create` has no actor to answer the live reads. Attach one
@@ -32917,7 +32848,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id: scp.instance_id(),
         });
         (handle, verifying_key)
@@ -33254,7 +33185,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id: scp.instance_id(),
         })
     }
@@ -34038,7 +33969,7 @@ mod tests {
                     scp_core::context::roles::Capability::new("messages:read")
                         .expect("messages:read parses"),
                 ],
-                ..scp_core::context::ContextParams::default()
+                ..scp_core::context::ContextParams::for_test()
             },
             scp_did::DID(owner.did()),
             None,
@@ -34184,7 +34115,7 @@ mod tests {
                     scp_core::context::roles::Capability::MessagesRead,
                     scp_core::context::roles::Capability::OutletRegister,
                 ],
-                ..scp_core::context::ContextParams::default()
+                ..scp_core::context::ContextParams::for_test()
             },
             scp_did::DID(owner.did()),
             None,

@@ -58,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Capability::OutletRegister,
             Capability::OutletCallAll,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
 
     println!(
@@ -90,7 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let alice_signer = support::command_signer_for(&alice).await?;
     manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &alice,
             b"Hello, context!",
             MessageSigner::Active(&alice_signer),

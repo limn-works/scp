@@ -77,7 +77,7 @@ fn encrypted_params() -> ContextParams {
             Capability::GovernancePropose,
             Capability::ContextClose,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     }
 }
 

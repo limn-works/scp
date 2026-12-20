@@ -108,7 +108,7 @@ fn encrypted_params() -> ContextParams {
             Capability::MemberRemove,
             Capability::ContextClose,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     }
 }
 
