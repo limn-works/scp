@@ -352,7 +352,8 @@ impl ContextSealedStorage {
     /// # Errors
     ///
     /// [`ContextStoreError::ObjectOpenFailed`] when the row does not open,
-    /// [`ContextStoreError::StoreClosed`],
+    /// [`ContextStoreError::MalformedObject`] when its plaintext does not
+    /// parse, [`ContextStoreError::StoreClosed`],
     /// [`ContextStoreError::BlockingTaskFailed`], and the `SQLite` errors.
     pub async fn get(
         &mut self,
@@ -429,8 +430,9 @@ impl ContextSealedStorage {
 /// new wrap does not open through custody;
 /// [`ContextStoreError::StoreExists`] when the file already holds a store;
 /// [`ContextStoreError::StoreInUse`] when the file is open as a store
-/// elsewhere; [`ContextStoreError::BlockingTaskFailed`]; and the connection
-/// and `SQLite` errors.
+/// elsewhere; [`ContextStoreError::WalUnavailable`] when the file does not
+/// take the write-ahead log; [`ContextStoreError::BlockingTaskFailed`]; and
+/// the connection and `SQLite` errors.
 pub async fn create_context_store(
     host: &HostWrapping<'_>,
     config: ContextStoreConfig,
@@ -453,7 +455,9 @@ pub async fn create_context_store(
 /// highest wrap does not open through `host`, in which case the store deleted
 /// nothing and tried no lower `state_key_seq`;
 /// [`ContextStoreError::StoreInUse`] when the file is open as a store
-/// elsewhere; [`ContextStoreError::WalNotTruncated`] when the open's
+/// elsewhere; [`ContextStoreError::WalUnavailable`] when the file does not
+/// take the write-ahead log; [`ContextStoreError::WalNotTruncated`] when the
+/// open's
 /// write-ahead log truncate does not complete;
 /// [`ContextStoreError::BlockingTaskFailed`]; and every refusal of the
 /// store's open.
