@@ -439,29 +439,29 @@ mod tests {
         );
 
         // Case 1: suspend / resume must round-trip.
-        scp.suspend(napi::bindgen_prelude::BigInt::from(10_000_u64))
+        scp.run_suspend(napi::bindgen_prelude::BigInt::from(10_000_u64))
             .await
             .expect("Scp::suspend must succeed");
         assert!(
             scp.inner.core.is_suspended(),
             "instance must report suspended after suspend()"
         );
-        scp.resume().await.expect("Scp::resume must succeed");
+        scp.run_resume().await.expect("Scp::resume must succeed");
         assert!(
             !scp.inner.core.is_suspended(),
             "instance must not report suspended after resume()"
         );
 
         // Case 2: double-suspend / double-resume are idempotent.
-        scp.suspend(napi::bindgen_prelude::BigInt::from(10_000_u64))
+        scp.run_suspend(napi::bindgen_prelude::BigInt::from(10_000_u64))
             .await
             .expect("double suspend must succeed");
-        scp.suspend(napi::bindgen_prelude::BigInt::from(10_000_u64))
+        scp.run_suspend(napi::bindgen_prelude::BigInt::from(10_000_u64))
             .await
             .expect("double suspend must succeed");
         assert!(scp.inner.core.is_suspended());
-        scp.resume().await.expect("double resume must succeed");
-        scp.resume().await.expect("double resume must succeed");
+        scp.run_resume().await.expect("double resume must succeed");
+        scp.run_resume().await.expect("double resume must succeed");
         assert!(!scp.inner.core.is_suspended());
 
         // Case 3: Phase D (#1695) — the legacy default bridge is gone, so
@@ -484,7 +484,7 @@ mod tests {
         // (u64 on the wire). Build a zero-valued BigInt directly for
         // the test — in production callers pass a JS `bigint` literal.
         let scp = crate::scp::Scp::new_in_memory_for_test();
-        scp.shutdown(napi::bindgen_prelude::BigInt {
+        scp.run_shutdown(napi::bindgen_prelude::BigInt {
             sign_bit: false,
             words: vec![0],
         })

@@ -6427,7 +6427,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let joiner_did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create succeeds")
             .inner
@@ -6485,7 +6485,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create succeeds")
             .inner
@@ -6522,7 +6522,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create succeeds")
             .inner
@@ -6562,7 +6562,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create succeeds")
             .inner
@@ -6649,7 +6649,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let creator = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
@@ -7264,14 +7264,14 @@ mod tests {
     ) {
         let bi = Arc::clone(&scp.inner);
         let owner_did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed")
             .inner
             .did
             .clone();
         let holder_did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed")
             .inner
@@ -7425,7 +7425,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let owner_did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed")
             .inner
@@ -7742,21 +7742,21 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let owner_did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed")
             .inner
             .did
             .clone();
         let holder_did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed")
             .inner
             .did
             .clone();
         let stranger = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let ctx_id = format!("napi-mint-live-custody-{}", uuid::Uuid::new_v4());
@@ -8140,7 +8140,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let owner = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let handle = super::context_create_on(
@@ -8187,7 +8187,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let owner = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         crate::runtime::init_supervisor(&bi, &owner.inner.did);
@@ -8229,7 +8229,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let owner = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -8526,7 +8526,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
@@ -8856,7 +8856,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -8908,7 +8908,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -8947,7 +8947,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -8989,7 +8989,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -9036,11 +9036,11 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let creator = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let joiner = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -9091,7 +9091,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let creator = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -9339,7 +9339,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -9391,7 +9391,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
@@ -9433,7 +9433,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
@@ -9482,7 +9482,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -9849,7 +9849,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let creator = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let params = serde_json::json!({
@@ -10608,7 +10608,7 @@ mod tests {
         };
         let bi = Arc::clone(&scp.inner);
         let identity = rt
-            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
             "ceiling": ["messages:read", "messages:write"],
@@ -10634,7 +10634,7 @@ mod tests {
             "precondition: the store holds no snapshot of the context"
         );
 
-        rt.block_on(scp.suspend(napi::bindgen_prelude::BigInt::from(10_000_u64)))
+        rt.block_on(scp.run_suspend(napi::bindgen_prelude::BigInt::from(10_000_u64)))
             .expect("suspend must flush and succeed");
 
         assert!(
@@ -10677,7 +10677,7 @@ mod tests {
         };
         let bi = Arc::clone(&scp.inner);
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let did = identity.inner.did.clone();
@@ -10752,7 +10752,7 @@ mod tests {
         };
         let bi = Arc::clone(&scp.inner);
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let did = identity.inner.did.clone();
@@ -10767,7 +10767,7 @@ mod tests {
             .expect("context_create should succeed");
         let ctx_id = handle.context_id.clone();
         let member = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed")
             .inner
@@ -10926,7 +10926,7 @@ mod tests {
             };
             let bi = Arc::clone(&scp.inner);
             let identity = rt
-                .block_on(scp.identity_create("in_memory".to_owned(), None))
+                .block_on(scp.run_identity_create("in_memory".to_owned(), None))
                 .expect("identity_create should succeed");
             let params_json = serde_json::json!({
                 "ceiling": ["messages:read", "messages:write"],

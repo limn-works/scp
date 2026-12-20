@@ -222,17 +222,17 @@ async fn live_poll_next_drains_to_terminal() {
     // CRITICAL #1). MUST precede the first context_create (which lazily builds
     // the supervisor + snapshots the resolver installed above).
     let creator_identity = scp
-        .identity_create("in_memory".to_owned(), None)
+        .run_identity_create("in_memory".to_owned(), None)
         .await
         .expect("identity_create (creator) should succeed");
     let creator = creator_identity.inner.did.clone();
     let invoker_identity = scp
-        .identity_create("in_memory".to_owned(), None)
+        .run_identity_create("in_memory".to_owned(), None)
         .await
         .expect("identity_create (invoker) should succeed");
     let invoker = invoker_identity.inner.did.clone();
     let stranger_identity = scp
-        .identity_create("in_memory".to_owned(), None)
+        .run_identity_create("in_memory".to_owned(), None)
         .await
         .expect("identity_create (stranger) should succeed");
     let stranger = stranger_identity.inner.did.clone();
@@ -911,17 +911,17 @@ mod streaming_vectors_live {
         let resolver_dht = install_seedable_resolver(&bi);
 
         let creator_identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create (creator)");
         let creator = creator_identity.inner.did.clone();
         let invoker_identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create (invoker)");
         let invoker = invoker_identity.inner.did.clone();
         let stranger_identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create (stranger)");
         let stranger = stranger_identity.inner.did.clone();
@@ -1251,7 +1251,7 @@ mod xctx_streaming_saga_tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let owner_identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -1326,12 +1326,12 @@ mod xctx_streaming_saga_tests {
 
         // The invoker who "opened" the saga, and a DIFFERENT hosted identity.
         let invoker_identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create (invoker)");
         let invoker = invoker_identity.inner.did.clone();
         let stranger_identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create (stranger)");
         let stranger = stranger_identity.inner.did.clone();
@@ -1467,7 +1467,7 @@ mod xctx_streaming_saga_tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let owner_identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let hosted_caller = owner_identity.inner.did.clone();
@@ -1562,7 +1562,7 @@ mod xctx_streaming_saga_tests {
         let bi = std::sync::Arc::clone(&scp.inner);
         let resolver_dht = install_seedable_resolver(&bi);
         let owner_identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let owner = owner_identity.inner.did.clone();
@@ -1589,7 +1589,7 @@ mod xctx_streaming_saga_tests {
         .await
         .expect("outlet_register should succeed");
         let invoker = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create (invoker) should succeed")
             .inner
@@ -1658,7 +1658,7 @@ mod xctx_streaming_saga_tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let invoker = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create (invoker)")
             .inner
@@ -1808,7 +1808,7 @@ async fn stream_signer_under_a_destroyed_custody_key_is_crypto_4006() {
     let scp = crate::scp::Scp::new_in_memory_for_test();
     let bi = std::sync::Arc::clone(&scp.inner);
     let identity = scp
-        .identity_create("in_memory".to_owned(), None)
+        .run_identity_create("in_memory".to_owned(), None)
         .await
         .expect("identity_create should succeed");
     let did = identity.inner.did.clone();

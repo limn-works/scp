@@ -1257,7 +1257,7 @@ mod tests {
             let bi = std::sync::Arc::clone(&scp.inner);
 
             let owner = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
             let owner_did = owner.did();
@@ -1326,7 +1326,7 @@ mod tests {
             let scp = crate::scp::Scp::new_in_memory_for_test();
             let bi = std::sync::Arc::clone(&scp.inner);
             let owner = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
             let owner_did = owner.did();
@@ -1505,11 +1505,11 @@ mod tests {
             let bi = std::sync::Arc::clone(&scp.inner);
 
             let creator = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed for a context creator");
             let delegator = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed for a delegator");
             let creator_did = creator.did();
@@ -1889,7 +1889,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let creator = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let params = serde_json::json!({

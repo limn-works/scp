@@ -582,73 +582,73 @@ impl NapiIdentity {
         self.inner.verifying_key_hex.clone()
     }
 
-    /// The JS entry point of [`Self::rotate_key`].
+    /// The JS entry point of [`Self::run_rotate_key`].
     #[napi(js_name = "rotateKey")]
-    pub fn spawn_rotate_key<'env>(
+    pub fn rotate_key<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
         let this = self.clone();
         #[cfg(feature = "testing")]
-        let update = async move { this.rotate_key().await };
+        let update = async move { this.run_rotate_key().await };
         #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(this.rotate_key());
+        let update = std::future::ready(this.run_rotate_key());
         env.spawn_future(update)
     }
 
-    /// The JS entry point of [`Self::add_agent_key`].
+    /// The JS entry point of [`Self::run_add_agent_key`].
     #[napi(js_name = "addAgentKey")]
-    pub fn spawn_add_agent_key<'env>(
+    pub fn add_agent_key<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
         let this = self.clone();
         #[cfg(feature = "testing")]
-        let update = async move { this.add_agent_key().await };
+        let update = async move { this.run_add_agent_key().await };
         #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(this.add_agent_key());
+        let update = std::future::ready(this.run_add_agent_key());
         env.spawn_future(update)
     }
 
-    /// The JS entry point of [`Self::rotate_agent_key`].
+    /// The JS entry point of [`Self::run_rotate_agent_key`].
     #[napi(js_name = "rotateAgentKey")]
-    pub fn spawn_rotate_agent_key<'env>(
+    pub fn rotate_agent_key<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
         let this = self.clone();
         #[cfg(feature = "testing")]
-        let update = async move { this.rotate_agent_key().await };
+        let update = async move { this.run_rotate_agent_key().await };
         #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(this.rotate_agent_key());
+        let update = std::future::ready(this.run_rotate_agent_key());
         env.spawn_future(update)
     }
 
-    /// The JS entry point of [`Self::remove_agent_key`].
+    /// The JS entry point of [`Self::run_remove_agent_key`].
     #[napi(js_name = "removeAgentKey")]
-    pub fn spawn_remove_agent_key<'env>(
+    pub fn remove_agent_key<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
         let this = self.clone();
         #[cfg(feature = "testing")]
-        let update = async move { this.remove_agent_key().await };
+        let update = async move { this.run_remove_agent_key().await };
         #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(this.remove_agent_key());
+        let update = std::future::ready(this.run_remove_agent_key());
         env.spawn_future(update)
     }
 
-    /// The JS entry point of [`Self::migrate`].
+    /// The JS entry point of [`Self::run_migrate`].
     #[napi(js_name = "migrate")]
-    pub fn spawn_migrate<'env>(
+    pub fn migrate<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
         let this = self.clone();
         #[cfg(feature = "testing")]
-        let update = async move { this.migrate().await };
+        let update = async move { this.run_migrate().await };
         #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(this.migrate());
+        let update = std::future::ready(this.run_migrate());
         env.spawn_future(update)
     }
 
@@ -685,7 +685,7 @@ impl NapiIdentity {
     ///
     /// See §3.9 Key Lifecycle, ADR-003 DID Creation.
     #[cfg(not(feature = "testing"))]
-    pub fn rotate_key(&self) -> napi::Result<Self> {
+    pub fn run_rotate_key(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped (no-`testing`) build: no identity can exist
         // (every production create path fails closed before building a registry
         // entry — ADR-062 §Decision 6), so key rotation is unreachable. The
@@ -698,7 +698,7 @@ impl NapiIdentity {
     /// The `testing` build of [`Self::rotate_key`], which runs the update on the
     /// in-memory pre-rotation custody only that build has.
     #[cfg(feature = "testing")]
-    pub async fn rotate_key(&self) -> napi::Result<Self> {
+    pub async fn run_rotate_key(&self) -> napi::Result<Self> {
         let (_, custody, _) = self.extract_in_memory_state("rotateKey")?;
 
         let bi = &self.inner.bi;
@@ -812,7 +812,7 @@ impl NapiIdentity {
     ///
     /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
     #[cfg(not(feature = "testing"))]
-    pub fn add_agent_key(&self) -> napi::Result<Self> {
+    pub fn run_add_agent_key(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped build: no identity can exist, so agent-key
         // add is unreachable; the `testing`-gated `pre_rotation_custody` field
         // rebuilt below forces the original body under `testing`
@@ -823,7 +823,7 @@ impl NapiIdentity {
     /// The `testing` build of [`Self::add_agent_key`], which runs the update on the
     /// in-memory pre-rotation custody only that build has.
     #[cfg(feature = "testing")]
-    pub async fn add_agent_key(&self) -> napi::Result<Self> {
+    pub async fn run_add_agent_key(&self) -> napi::Result<Self> {
         let (_, custody, _) = self.extract_in_memory_state("addAgentKey")?;
 
         let bi = &self.inner.bi;
@@ -935,7 +935,7 @@ impl NapiIdentity {
     ///
     /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
     #[cfg(not(feature = "testing"))]
-    pub fn rotate_agent_key(&self) -> napi::Result<Self> {
+    pub fn run_rotate_agent_key(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped build: no identity can exist, so agent-key
         // rotation is unreachable; the `testing`-gated `pre_rotation_custody`
         // field rebuilt below forces the original body under `testing`
@@ -946,7 +946,7 @@ impl NapiIdentity {
     /// The `testing` build of [`Self::rotate_agent_key`], which runs the update on the
     /// in-memory pre-rotation custody only that build has.
     #[cfg(feature = "testing")]
-    pub async fn rotate_agent_key(&self) -> napi::Result<Self> {
+    pub async fn run_rotate_agent_key(&self) -> napi::Result<Self> {
         let (_, custody, _) = self.extract_in_memory_state("rotateAgentKey")?;
 
         let bi = &self.inner.bi;
@@ -1057,7 +1057,7 @@ impl NapiIdentity {
     ///
     /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
     #[cfg(not(feature = "testing"))]
-    pub fn remove_agent_key(&self) -> napi::Result<Self> {
+    pub fn run_remove_agent_key(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped build: no identity can exist, so agent-key
         // removal is unreachable; the `testing`-gated `pre_rotation_custody`
         // field rebuilt below forces the original body under `testing`
@@ -1068,7 +1068,7 @@ impl NapiIdentity {
     /// The `testing` build of [`Self::remove_agent_key`], which runs the update on the
     /// in-memory pre-rotation custody only that build has.
     #[cfg(feature = "testing")]
-    pub async fn remove_agent_key(&self) -> napi::Result<Self> {
+    pub async fn run_remove_agent_key(&self) -> napi::Result<Self> {
         let (_, custody, _) = self.extract_in_memory_state("removeAgentKey")?;
 
         let bi = &self.inner.bi;
@@ -1190,7 +1190,7 @@ impl NapiIdentity {
     /// active context members per spec §9.12, ADR-003 §4b. Wire shape is
     /// `serde_json::to_string(&scp_did::DidRotationEvent)`.
     #[cfg(not(feature = "testing"))]
-    pub fn migrate(&self) -> napi::Result<Self> {
+    pub fn run_migrate(&self) -> napi::Result<Self> {
         // FAIL CLOSED on a shipped build: no identity can exist, so DID
         // migration is unreachable. Migration reveals the committed pre-rotation
         // key from the `testing`-gated `pre_rotation_custody`, so the original
@@ -1202,7 +1202,7 @@ impl NapiIdentity {
     /// The `testing` build of [`Self::migrate`], which runs the update on the
     /// in-memory pre-rotation custody only that build has.
     #[cfg(feature = "testing")]
-    pub async fn migrate(&self) -> napi::Result<Self> {
+    pub async fn run_migrate(&self) -> napi::Result<Self> {
         let (_, custody, _) = self.extract_in_memory_state("migrate")?;
 
         let bi = &self.inner.bi;
@@ -1698,11 +1698,11 @@ mod tests {
             .expect("the test holds the slot");
         let rotation = {
             let identity = Arc::clone(&identity);
-            rt.spawn(async move { identity.rotate_key().await })
+            rt.spawn(async move { identity.run_rotate_key().await })
         };
         let addition = {
             let identity = Arc::clone(&identity);
-            rt.spawn(async move { identity.add_agent_key().await })
+            rt.spawn(async move { identity.run_add_agent_key().await })
         };
         rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
         assert!(
@@ -1743,7 +1743,7 @@ mod tests {
         let original_did = identity.did();
 
         let rotated = rt
-            .block_on(identity.rotate_key())
+            .block_on(identity.run_rotate_key())
             .expect("rotate_key must succeed");
 
         assert_eq!(
@@ -1794,7 +1794,7 @@ mod tests {
 
         // The real bridge rotation op re-publishes at a higher seq into the
         // shared client and MUST invalidate the resolver's cached copy (AC[6]).
-        rt.block_on(identity.rotate_key())
+        rt.block_on(identity.run_rotate_key())
             .expect("rotate_key must succeed");
 
         assert!(
@@ -1810,7 +1810,7 @@ mod tests {
         let (identity, initial_active_key) = rt.block_on(create_test_identity());
 
         let rotated = rt
-            .block_on(identity.rotate_key())
+            .block_on(identity.run_rotate_key())
             .expect("rotate_key must succeed");
 
         let rotated_doc = rotated
@@ -1838,7 +1838,7 @@ mod tests {
         let (identity, initial_active_key) = rt.block_on(create_test_identity());
 
         let rotated = rt
-            .block_on(identity.rotate_key())
+            .block_on(identity.run_rotate_key())
             .expect("rotate_key must succeed");
 
         let rotated_doc = rotated
@@ -1874,7 +1874,7 @@ mod tests {
         let (identity, _) = rt.block_on(create_test_identity());
 
         let rotated = rt
-            .block_on(identity.rotate_key())
+            .block_on(identity.run_rotate_key())
             .expect("rotate_key must succeed");
 
         let rotated_doc = rotated
@@ -1900,7 +1900,7 @@ mod tests {
         let (identity, _) = rt.block_on(create_test_identity());
 
         let rotated = rt
-            .block_on(identity.rotate_key())
+            .block_on(identity.run_rotate_key())
             .expect("rotate_key must succeed");
 
         assert_eq!(
@@ -1933,7 +1933,7 @@ mod tests {
         };
         increment_handle_count();
 
-        let Err(err) = rt.block_on(identity.rotate_key()) else {
+        let Err(err) = rt.block_on(identity.run_rotate_key()) else {
             panic!("rotate_key must fail without retained crypto state")
         };
 
@@ -1951,7 +1951,7 @@ mod tests {
 
         // First rotation.
         let rotated_1 = rt
-            .block_on(identity.rotate_key())
+            .block_on(identity.run_rotate_key())
             .expect("first rotate_key must succeed");
 
         let doc_1 = rotated_1
@@ -1969,7 +1969,7 @@ mod tests {
 
         // Second rotation — uses the Arc-shared custody from the first rotation.
         let rotated_2 = rt
-            .block_on(rotated_1.rotate_key())
+            .block_on(rotated_1.run_rotate_key())
             .expect("second rotate_key must succeed");
 
         let doc_2 = rotated_2
@@ -2095,7 +2095,7 @@ mod tests {
         let original_did = identity.did();
 
         let migrated = rt
-            .block_on(identity.migrate())
+            .block_on(identity.run_migrate())
             .expect("migrate must succeed");
 
         assert_ne!(
@@ -2138,7 +2138,7 @@ mod tests {
         let (identity, _) = rt.block_on(create_test_identity());
 
         let migrated = rt
-            .block_on(identity.migrate())
+            .block_on(identity.run_migrate())
             .expect("migrate must succeed");
 
         assert_eq!(
@@ -2154,7 +2154,7 @@ mod tests {
         let (identity, _) = rt.block_on(create_test_identity());
 
         let migrated = rt
-            .block_on(identity.migrate())
+            .block_on(identity.run_migrate())
             .expect("migrate must succeed");
 
         assert!(
@@ -2204,7 +2204,7 @@ mod tests {
         );
 
         let migrated = rt
-            .block_on(identity.migrate())
+            .block_on(identity.run_migrate())
             .expect("migrate must succeed");
 
         // Old DID should be removed from the registry.
@@ -2243,7 +2243,7 @@ mod tests {
         };
         increment_handle_count();
 
-        let Err(err) = rt.block_on(identity.migrate()) else {
+        let Err(err) = rt.block_on(identity.run_migrate()) else {
             panic!("migrate must fail without retained crypto state")
         };
 
@@ -2319,7 +2319,7 @@ mod tests {
             handle
         });
 
-        match rt.block_on(identity.migrate()) {
+        match rt.block_on(identity.run_migrate()) {
             Ok(_) => assert!(
                 crate::runtime::shared_dht_client().is_some(),
                 "migrate() succeeded, so the process-shared DHT client MUST have \
@@ -2342,7 +2342,7 @@ mod tests {
         let (identity, _) = rt.block_on(create_test_identity());
 
         let migrated = rt
-            .block_on(identity.migrate())
+            .block_on(identity.run_migrate())
             .expect("migrate must succeed");
 
         assert!(
@@ -2386,7 +2386,7 @@ mod tests {
         };
         let did = identity.did();
         let attestation_json = scp
-            .identity_create_link_attestation(
+            .run_identity_create_link_attestation(
                 did.clone(),
                 "google.com".to_owned(),
                 "alice".to_owned(),
@@ -2410,7 +2410,7 @@ mod tests {
         rt.block_on(async {
             let (scp, _did, attestation_json, active_hex) = minted_link_attestation().await;
             let verified = scp
-                .identity_verify_link_attestation(
+                .run_identity_verify_link_attestation(
                     attestation_json,
                     active_hex,
                     scp_ffi_common::attestation::REFERENCE_PROOF_NOT_FETCHED.to_owned(),
@@ -2470,7 +2470,7 @@ mod tests {
             );
 
             let verified = scp
-                .identity_verify_link_attestation(
+                .run_identity_verify_link_attestation(
                     forged_json,
                     attacker_hex,
                     scp_ffi_common::attestation::REFERENCE_PROOF_NOT_FETCHED.to_owned(),
@@ -2496,7 +2496,7 @@ mod tests {
                 "tampering must change the attestation JSON"
             );
             let verified = scp
-                .identity_verify_link_attestation(
+                .run_identity_verify_link_attestation(
                     tampered,
                     active_hex,
                     scp_ffi_common::attestation::REFERENCE_PROOF_NOT_FETCHED.to_owned(),
@@ -2577,7 +2577,8 @@ mod prod_fail_closed_tests {
             ("software", VALID_7005),
         ] {
             let scp = Scp::new_in_memory_for_test();
-            let result = crate::runtime().block_on(scp.identity_create(custody.to_owned(), None));
+            let result =
+                crate::runtime().block_on(scp.run_identity_create(custody.to_owned(), None));
             let msg = match result {
                 Ok(_) => panic!(
                     "shipped identity_create({custody:?}) must FAIL CLOSED — no identity may be \

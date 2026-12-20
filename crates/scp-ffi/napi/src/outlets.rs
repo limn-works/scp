@@ -2243,7 +2243,7 @@ mod tests {
             // context_create (which lazily builds the supervisor + snapshots the
             // resolver installed above).
             let owner_identity = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
             let owner = owner_identity.inner.did.clone();
@@ -2455,7 +2455,7 @@ mod tests {
             let bi = std::sync::Arc::clone(&scp.inner);
 
             let owner_identity = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
 
@@ -2519,13 +2519,13 @@ mod tests {
             let bi = std::sync::Arc::clone(&scp.inner);
 
             let owner_identity = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
 
             // A SECOND hosted identity that is NOT a member of the caller context.
             let stranger_identity = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
             let stranger = stranger_identity.inner.did.clone();
@@ -2602,7 +2602,7 @@ mod tests {
 
             // `owner` is a hosted identity used only to create the contexts.
             let owner_identity = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
 

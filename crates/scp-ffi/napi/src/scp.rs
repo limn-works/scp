@@ -306,36 +306,36 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::suspend`].
+    /// The JS entry point of [`Self::run_suspend`].
     #[napi(js_name = "suspend")]
-    pub fn spawn_suspend<'env>(
+    pub fn suspend<'env>(
         &self,
         env: &'env napi::Env,
         timeout_millis: napi::bindgen_prelude::BigInt,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
-        env.spawn_future(async move { this.suspend(timeout_millis).await })
+        env.spawn_future(async move { this.run_suspend(timeout_millis).await })
     }
 
-    /// The JS entry point of [`Self::resume`].
+    /// The JS entry point of [`Self::run_resume`].
     #[napi(js_name = "resume")]
-    pub fn spawn_resume<'env>(
+    pub fn resume<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
-        env.spawn_future(async move { this.resume().await })
+        env.spawn_future(async move { this.run_resume().await })
     }
 
-    /// The JS entry point of [`Self::shutdown`].
+    /// The JS entry point of [`Self::run_shutdown`].
     #[napi(js_name = "shutdown")]
-    pub fn spawn_shutdown<'env>(
+    pub fn shutdown<'env>(
         &self,
         env: &'env napi::Env,
         timeout_millis: napi::bindgen_prelude::BigInt,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
-        env.spawn_future(async move { this.shutdown(timeout_millis).await })
+        env.spawn_future(async move { this.run_shutdown(timeout_millis).await })
     }
 
     /// Returns the instance id as a base-10 string.
@@ -359,27 +359,27 @@ impl Scp {
     // with the process-wide default bridge it operated on (ADR-048).
     // ====================================================================
 
-    /// The JS entry point of [`Self::identity_create`].
+    /// The JS entry point of [`Self::run_identity_create`].
     #[napi(js_name = "identityCreate")]
-    pub fn spawn_identity_create<'env>(
+    pub fn identity_create<'env>(
         &self,
         env: &'env napi::Env,
         custody: String,
         testing_seed: Option<napi::bindgen_prelude::Buffer>,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::identity::NapiIdentity>> {
         let this = self.clone();
-        env.spawn_future(async move { this.identity_create(custody, testing_seed).await })
+        env.spawn_future(async move { this.run_identity_create(custody, testing_seed).await })
     }
 
-    /// The JS entry point of [`Self::identity_create_with_agent_key`].
+    /// The JS entry point of [`Self::run_identity_create_with_agent_key`].
     #[napi(js_name = "identityCreateWithAgentKey")]
-    pub fn spawn_identity_create_with_agent_key<'env>(
+    pub fn identity_create_with_agent_key<'env>(
         &self,
         env: &'env napi::Env,
         custody: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::identity::NapiIdentity>> {
         let this = self.clone();
-        env.spawn_future(async move { this.identity_create_with_agent_key(custody).await })
+        env.spawn_future(async move { this.run_identity_create_with_agent_key(custody).await })
     }
 
     /// Creates a new DID identity whose key material lives in a caller-provided
@@ -472,15 +472,15 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::identity_load`].
+    /// The JS entry point of [`Self::run_identity_load`].
     #[napi(js_name = "identityLoad")]
-    pub fn spawn_identity_load<'env>(
+    pub fn identity_load<'env>(
         &self,
         env: &'env napi::Env,
         did: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::identity::NapiIdentity>> {
         let this = self.clone();
-        env.spawn_future(async move { this.identity_load(did).await })
+        env.spawn_future(async move { this.run_identity_load(did).await })
     }
 
     /// Loads an identity created with `identityCreateWithCustody` on this
@@ -597,22 +597,22 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::identity_resolve`].
+    /// The JS entry point of [`Self::run_identity_resolve`].
     #[napi(js_name = "identityResolve")]
-    pub fn spawn_identity_resolve<'env>(
+    pub fn identity_resolve<'env>(
         &self,
         env: &'env napi::Env,
         did: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::identity::NapiDIDDocument>>
     {
         let this = self.clone();
-        env.spawn_future(async move { this.identity_resolve(did).await })
+        env.spawn_future(async move { this.run_identity_resolve(did).await })
     }
 
-    /// The JS entry point of [`Self::identity_create_link_attestation`].
+    /// The JS entry point of [`Self::run_identity_create_link_attestation`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "identityCreateLinkAttestation")]
-    pub fn spawn_identity_create_link_attestation<'env>(
+    pub fn identity_create_link_attestation<'env>(
         &self,
         env: &'env napi::Env,
         did: String,
@@ -624,7 +624,7 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.identity_create_link_attestation(
+            this.run_identity_create_link_attestation(
                 did,
                 platform,
                 handle,
@@ -667,9 +667,9 @@ impl Scp {
         .map_err(NapiError::from)
     }
 
-    /// The JS entry point of [`Self::identity_verify_link_attestation`].
+    /// The JS entry point of [`Self::run_identity_verify_link_attestation`].
     #[napi(js_name = "identityVerifyLinkAttestation")]
-    pub fn spawn_identity_verify_link_attestation<'env>(
+    pub fn identity_verify_link_attestation<'env>(
         &self,
         env: &'env napi::Env,
         attestation_json: String,
@@ -678,7 +678,7 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.identity_verify_link_attestation(
+            this.run_identity_verify_link_attestation(
                 attestation_json,
                 issuer_public_key_hex,
                 reference_proof,
@@ -1539,9 +1539,9 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::address_resolve`].
+    /// The JS entry point of [`Self::run_address_resolve`].
     #[napi(js_name = "addressResolve")]
-    pub fn spawn_address_resolve<'env>(
+    pub fn address_resolve<'env>(
         &self,
         env: &'env napi::Env,
         owner_did: String,
@@ -1550,7 +1550,7 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.address_resolve(owner_did, address, known_contexts_json)
+            this.run_address_resolve(owner_did, address, known_contexts_json)
                 .await
         })
     }
@@ -1565,9 +1565,9 @@ impl Scp {
     // the Phase 4 PR 4 demolition slice (ADR-048).
     // ====================================================================
 
-    /// The JS entry point of [`Self::context_create`].
+    /// The JS entry point of [`Self::run_context_create`].
     #[napi(js_name = "contextCreate")]
-    pub fn spawn_context_create<'env>(
+    pub fn context_create<'env>(
         &self,
         env: &'env napi::Env,
         identity: &NapiIdentity,
@@ -1577,24 +1577,24 @@ impl Scp {
         let identity = identity.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &identity);
-            this.context_create(&identity, params_json).await
+            this.run_context_create(&identity, params_json).await
         })
     }
 
-    /// The JS entry point of [`Self::reserve_key_package`].
+    /// The JS entry point of [`Self::run_reserve_key_package`].
     #[napi(js_name = "reserveKeyPackage")]
-    pub fn spawn_reserve_key_package<'env>(
+    pub fn reserve_key_package<'env>(
         &self,
         env: &'env napi::Env,
         owning_did: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiKeyPackageReservation>> {
         let this = self.clone();
-        env.spawn_future(async move { this.reserve_key_package(owning_did).await })
+        env.spawn_future(async move { this.run_reserve_key_package(owning_did).await })
     }
 
-    /// The JS entry point of [`Self::context_join_from_welcome`].
+    /// The JS entry point of [`Self::run_context_join_from_welcome`].
     #[napi(js_name = "contextJoinFromWelcome")]
-    pub fn spawn_context_join_from_welcome<'env>(
+    pub fn context_join_from_welcome<'env>(
         &self,
         env: &'env napi::Env,
         owning_did: String,
@@ -1603,14 +1603,14 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiContextHandle>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.context_join_from_welcome(owning_did, sealed, reservation_id)
+            this.run_context_join_from_welcome(owning_did, sealed, reservation_id)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::invite_member`].
+    /// The JS entry point of [`Self::run_invite_member`].
     #[napi(js_name = "inviteMember")]
-    pub fn spawn_invite_member<'env>(
+    pub fn invite_member<'env>(
         &self,
         env: &'env napi::Env,
         context_id: String,
@@ -1620,14 +1620,14 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiInviteMemberOutcome>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.invite_member(context_id, creator_did, invitee_did, invitee_key_package)
+            this.run_invite_member(context_id, creator_did, invitee_did, invitee_key_package)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_join`].
+    /// The JS entry point of [`Self::run_context_join`].
     #[napi(js_name = "contextJoin")]
-    pub fn spawn_context_join<'env>(
+    pub fn context_join<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1639,14 +1639,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_join(&handle, identity_did, spending_ucan_jwt)
+            this.run_context_join(&handle, identity_did, spending_ucan_jwt)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_leave`].
+    /// The JS entry point of [`Self::run_context_leave`].
     #[napi(js_name = "contextLeave")]
-    pub fn spawn_context_leave<'env>(
+    pub fn context_leave<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1656,13 +1656,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_leave(&handle, identity_did).await
+            this.run_context_leave(&handle, identity_did).await
         })
     }
 
-    /// The JS entry point of [`Self::context_close`].
+    /// The JS entry point of [`Self::run_context_close`].
     #[napi(js_name = "contextClose")]
-    pub fn spawn_context_close<'env>(
+    pub fn context_close<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1672,13 +1672,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_close(&handle, identity_did).await
+            this.run_context_close(&handle, identity_did).await
         })
     }
 
-    /// The JS entry point of [`Self::context_send`].
+    /// The JS entry point of [`Self::run_context_send`].
     #[napi(js_name = "contextSend")]
-    pub fn spawn_context_send<'env>(
+    pub fn context_send<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1691,14 +1691,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_send(&handle, identity_did, payload, spending_ucan_jwt)
+            this.run_context_send(&handle, identity_did, payload, spending_ucan_jwt)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_subscribe`].
+    /// The JS entry point of [`Self::run_context_subscribe`].
     #[napi(js_name = "contextSubscribe")]
-    pub fn spawn_context_subscribe<'env>(
+    pub fn context_subscribe<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1710,7 +1710,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_subscribe(&handle, identity_did, on_message)
+            this.run_context_subscribe(&handle, identity_did, on_message)
                 .await
         })
     }
@@ -1722,9 +1722,9 @@ impl Scp {
         crate::context::context_cancel_subscription_on(&self.inner, handle)
     }
 
-    /// The JS entry point of [`Self::context_member_count`].
+    /// The JS entry point of [`Self::run_context_member_count`].
     #[napi(js_name = "contextMemberCount")]
-    pub fn spawn_context_member_count<'env>(
+    pub fn context_member_count<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1733,13 +1733,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_member_count(&handle).await
+            this.run_context_member_count(&handle).await
         })
     }
 
-    /// The JS entry point of [`Self::context_reconnect`].
+    /// The JS entry point of [`Self::run_context_reconnect`].
     #[napi(js_name = "contextReconnect")]
-    pub fn spawn_context_reconnect<'env>(
+    pub fn context_reconnect<'env>(
         &self,
         env: &'env napi::Env,
         identity_did: String,
@@ -1747,12 +1747,12 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::context::NapiReconnectReport>>
     {
         let this = self.clone();
-        env.spawn_future(async move { this.context_reconnect(identity_did, context_ids).await })
+        env.spawn_future(async move { this.run_context_reconnect(identity_did, context_ids).await })
     }
 
-    /// The JS entry point of [`Self::push_enable`].
+    /// The JS entry point of [`Self::run_push_enable`].
     #[napi(js_name = "pushEnable")]
-    pub fn spawn_push_enable<'env>(
+    pub fn push_enable<'env>(
         &self,
         env: &'env napi::Env,
         platform: crate::push::NapiPushPlatform,
@@ -1760,34 +1760,34 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::push::NapiPushRelayOutcomes>>
     {
         let this = self.clone();
-        env.spawn_future(async move { this.push_enable(platform, token).await })
+        env.spawn_future(async move { this.run_push_enable(platform, token).await })
     }
 
-    /// The JS entry point of [`Self::push_disable`].
+    /// The JS entry point of [`Self::run_push_disable`].
     #[napi(js_name = "pushDisable")]
-    pub fn spawn_push_disable<'env>(
+    pub fn push_disable<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::push::NapiPushRelayOutcomes>>
     {
         let this = self.clone();
-        env.spawn_future(async move { this.push_disable().await })
+        env.spawn_future(async move { this.run_push_disable().await })
     }
 
-    /// The JS entry point of [`Self::push_handle_wake`].
+    /// The JS entry point of [`Self::run_push_handle_wake`].
     #[napi(js_name = "pushHandleWake")]
-    pub fn spawn_push_handle_wake<'env>(
+    pub fn push_handle_wake<'env>(
         &self,
         env: &'env napi::Env,
         payload: Vec<u8>,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::push::NapiWakeOutcome>> {
         let this = self.clone();
-        env.spawn_future(async move { this.push_handle_wake(payload).await })
+        env.spawn_future(async move { this.run_push_handle_wake(payload).await })
     }
 
-    /// The JS entry point of [`Self::context_is_member`].
+    /// The JS entry point of [`Self::run_context_is_member`].
     #[napi(js_name = "contextIsMember")]
-    pub fn spawn_context_is_member<'env>(
+    pub fn context_is_member<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1797,13 +1797,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_is_member(&handle, did).await
+            this.run_context_is_member(&handle, did).await
         })
     }
 
-    /// The JS entry point of [`Self::context_member_dids`].
+    /// The JS entry point of [`Self::run_context_member_dids`].
     #[napi(js_name = "contextMemberDids")]
-    pub fn spawn_context_member_dids<'env>(
+    pub fn context_member_dids<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1812,13 +1812,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_member_dids(&handle).await
+            this.run_context_member_dids(&handle).await
         })
     }
 
-    /// The JS entry point of [`Self::context_member_role`].
+    /// The JS entry point of [`Self::run_context_member_role`].
     #[napi(js_name = "contextMemberRole")]
-    pub fn spawn_context_member_role<'env>(
+    pub fn context_member_role<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1828,13 +1828,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_member_role(&handle, did).await
+            this.run_context_member_role(&handle, did).await
         })
     }
 
-    /// The JS entry point of [`Self::context_drain_events`].
+    /// The JS entry point of [`Self::run_context_drain_events`].
     #[napi(js_name = "contextDrainEvents")]
-    pub fn spawn_context_drain_events<'env>(
+    pub fn context_drain_events<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1843,13 +1843,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_drain_events(&handle).await
+            this.run_context_drain_events(&handle).await
         })
     }
 
-    /// The JS entry point of [`Self::access_key_generate`].
+    /// The JS entry point of [`Self::run_access_key_generate`].
     #[napi(js_name = "accessKeyGenerate")]
-    pub fn spawn_access_key_generate<'env>(
+    pub fn access_key_generate<'env>(
         &self,
         env: &'env napi::Env,
         context_id: String,
@@ -1858,14 +1858,14 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.access_key_generate(context_id, member_did, caller_did)
+            this.run_access_key_generate(context_id, member_did, caller_did)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::access_key_revoke`].
+    /// The JS entry point of [`Self::run_access_key_revoke`].
     #[napi(js_name = "accessKeyRevoke")]
-    pub fn spawn_access_key_revoke<'env>(
+    pub fn access_key_revoke<'env>(
         &self,
         env: &'env napi::Env,
         context_id: String,
@@ -1874,14 +1874,14 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.access_key_revoke(context_id, member_did, caller_did)
+            this.run_access_key_revoke(context_id, member_did, caller_did)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::access_key_restore`].
+    /// The JS entry point of [`Self::run_access_key_restore`].
     #[napi(js_name = "accessKeyRestore")]
-    pub fn spawn_access_key_restore<'env>(
+    pub fn access_key_restore<'env>(
         &self,
         env: &'env napi::Env,
         context_id: String,
@@ -1890,14 +1890,14 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.access_key_restore(context_id, member_did, caller_did)
+            this.run_access_key_restore(context_id, member_did, caller_did)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_broadcast_subscriber_count`].
+    /// The JS entry point of [`Self::run_context_broadcast_subscriber_count`].
     #[napi(js_name = "contextBroadcastSubscriberCount")]
-    pub fn spawn_context_broadcast_subscriber_count<'env>(
+    pub fn context_broadcast_subscriber_count<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1906,13 +1906,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_broadcast_subscriber_count(&handle).await
+            this.run_context_broadcast_subscriber_count(&handle).await
         })
     }
 
-    /// The JS entry point of [`Self::context_is_broadcast_subscriber`].
+    /// The JS entry point of [`Self::run_context_is_broadcast_subscriber`].
     #[napi(js_name = "contextIsBroadcastSubscriber")]
-    pub fn spawn_context_is_broadcast_subscriber<'env>(
+    pub fn context_is_broadcast_subscriber<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1922,13 +1922,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_is_broadcast_subscriber(&handle, did).await
+            this.run_context_is_broadcast_subscriber(&handle, did).await
         })
     }
 
-    /// The JS entry point of [`Self::context_broadcast_admission`].
+    /// The JS entry point of [`Self::run_context_broadcast_admission`].
     #[napi(js_name = "contextBroadcastAdmission")]
-    pub fn spawn_context_broadcast_admission<'env>(
+    pub fn context_broadcast_admission<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1937,13 +1937,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_broadcast_admission(&handle).await
+            this.run_context_broadcast_admission(&handle).await
         })
     }
 
-    /// The JS entry point of [`Self::broadcast_subscribe`].
+    /// The JS entry point of [`Self::run_broadcast_subscribe`].
     #[napi(js_name = "broadcastSubscribe")]
-    pub fn spawn_broadcast_subscribe<'env>(
+    pub fn broadcast_subscribe<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1955,14 +1955,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.broadcast_subscribe(&handle, subscriber_did, messages_read_ucan_jwt)
+            this.run_broadcast_subscribe(&handle, subscriber_did, messages_read_ucan_jwt)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::broadcast_unsubscribe`].
+    /// The JS entry point of [`Self::run_broadcast_unsubscribe`].
     #[napi(js_name = "broadcastUnsubscribe")]
-    pub fn spawn_broadcast_unsubscribe<'env>(
+    pub fn broadcast_unsubscribe<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1974,14 +1974,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.broadcast_unsubscribe(&handle, subscriber_did, rotate_keys)
+            this.run_broadcast_unsubscribe(&handle, subscriber_did, rotate_keys)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::broadcast_publish`].
+    /// The JS entry point of [`Self::run_broadcast_publish`].
     #[napi(js_name = "broadcastPublish")]
-    pub fn spawn_broadcast_publish<'env>(
+    pub fn broadcast_publish<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -1992,13 +1992,14 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.broadcast_publish(&handle, author_did, payload).await
+            this.run_broadcast_publish(&handle, author_did, payload)
+                .await
         })
     }
 
-    /// The JS entry point of [`Self::broadcast_publish_asset`].
+    /// The JS entry point of [`Self::run_broadcast_publish_asset`].
     #[napi(js_name = "broadcastPublishAsset")]
-    pub fn spawn_broadcast_publish_asset<'env>(
+    pub fn broadcast_publish_asset<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2011,14 +2012,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.broadcast_publish_asset(&handle, author_did, asset, deploy_id)
+            this.run_broadcast_publish_asset(&handle, author_did, asset, deploy_id)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::broadcast_publish_assets`].
+    /// The JS entry point of [`Self::run_broadcast_publish_assets`].
     #[napi(js_name = "broadcastPublishAssets")]
-    pub fn spawn_broadcast_publish_assets<'env>(
+    pub fn broadcast_publish_assets<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2031,14 +2032,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.broadcast_publish_assets(&handle, author_did, assets, deploy_id)
+            this.run_broadcast_publish_assets(&handle, author_did, assets, deploy_id)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::broadcast_block_subscriber`].
+    /// The JS entry point of [`Self::run_broadcast_block_subscriber`].
     #[napi(js_name = "broadcastBlockSubscriber")]
-    pub fn spawn_broadcast_block_subscriber<'env>(
+    pub fn broadcast_block_subscriber<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2050,14 +2051,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.broadcast_block_subscriber(&handle, subscriber_did, blocker_did)
+            this.run_broadcast_block_subscriber(&handle, subscriber_did, blocker_did)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::broadcast_unblock_subscriber`].
+    /// The JS entry point of [`Self::run_broadcast_unblock_subscriber`].
     #[napi(js_name = "broadcastUnblockSubscriber")]
-    pub fn spawn_broadcast_unblock_subscriber<'env>(
+    pub fn broadcast_unblock_subscriber<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2069,14 +2070,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.broadcast_unblock_subscriber(&handle, subscriber_did, unblocker_did)
+            this.run_broadcast_unblock_subscriber(&handle, subscriber_did, unblocker_did)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::broadcast_handle_key_request`].
+    /// The JS entry point of [`Self::run_broadcast_handle_key_request`].
     #[napi(js_name = "broadcastHandleKeyRequest")]
-    pub fn spawn_broadcast_handle_key_request<'env>(
+    pub fn broadcast_handle_key_request<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2089,14 +2090,19 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.broadcast_handle_key_request(&handle, author_did, requester_did, wrapping_pubkey)
-                .await
+            this.run_broadcast_handle_key_request(
+                &handle,
+                author_did,
+                requester_did,
+                wrapping_pubkey,
+            )
+            .await
         })
     }
 
-    /// The JS entry point of [`Self::context_execute_governance_action`].
+    /// The JS entry point of [`Self::run_context_execute_governance_action`].
     #[napi(js_name = "contextExecuteGovernanceAction")]
-    pub fn spawn_context_execute_governance_action<'env>(
+    pub fn context_execute_governance_action<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2107,14 +2113,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_execute_governance_action(&handle, proposal_id_hex)
+            this.run_context_execute_governance_action(&handle, proposal_id_hex)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_governance_propose`].
+    /// The JS entry point of [`Self::run_context_governance_propose`].
     #[napi(js_name = "contextGovernancePropose")]
-    pub fn spawn_context_governance_propose<'env>(
+    pub fn context_governance_propose<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2126,14 +2132,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_governance_propose(&handle, action_json, proposer_did)
+            this.run_context_governance_propose(&handle, action_json, proposer_did)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_governance_modify_capability_requirements`].
+    /// The JS entry point of [`Self::run_context_governance_modify_capability_requirements`].
     #[napi(js_name = "contextGovernanceModifyCapabilityRequirements")]
-    pub fn spawn_context_governance_modify_capability_requirements<'env>(
+    pub fn context_governance_modify_capability_requirements<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2145,7 +2151,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_governance_modify_capability_requirements(
+            this.run_context_governance_modify_capability_requirements(
                 &handle,
                 requirements_json,
                 proposer_did,
@@ -2154,9 +2160,9 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::context_governance_approve`].
+    /// The JS entry point of [`Self::run_context_governance_approve`].
     #[napi(js_name = "contextGovernanceApprove")]
-    pub fn spawn_context_governance_approve<'env>(
+    pub fn context_governance_approve<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2168,14 +2174,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_governance_approve(&handle, proposal_id_hex, voter_did)
+            this.run_context_governance_approve(&handle, proposal_id_hex, voter_did)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_governance_reject`].
+    /// The JS entry point of [`Self::run_context_governance_reject`].
     #[napi(js_name = "contextGovernanceReject")]
-    pub fn spawn_context_governance_reject<'env>(
+    pub fn context_governance_reject<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2187,14 +2193,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_governance_reject(&handle, proposal_id_hex, voter_did)
+            this.run_context_governance_reject(&handle, proposal_id_hex, voter_did)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_governance_withdraw`].
+    /// The JS entry point of [`Self::run_context_governance_withdraw`].
     #[napi(js_name = "contextGovernanceWithdraw")]
-    pub fn spawn_context_governance_withdraw<'env>(
+    pub fn context_governance_withdraw<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2206,14 +2212,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_governance_withdraw(&handle, proposal_id_hex, voter_did)
+            this.run_context_governance_withdraw(&handle, proposal_id_hex, voter_did)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_governance_get_proposal`].
+    /// The JS entry point of [`Self::run_context_governance_get_proposal`].
     #[napi(js_name = "contextGovernanceGetProposal")]
-    pub fn spawn_context_governance_get_proposal<'env>(
+    pub fn context_governance_get_proposal<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2224,14 +2230,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_governance_get_proposal(&handle, proposal_id_hex)
+            this.run_context_governance_get_proposal(&handle, proposal_id_hex)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_governance_list_proposals`].
+    /// The JS entry point of [`Self::run_context_governance_list_proposals`].
     #[napi(js_name = "contextGovernanceListProposals")]
-    pub fn spawn_context_governance_list_proposals<'env>(
+    pub fn context_governance_list_proposals<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2240,13 +2246,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_governance_list_proposals(&handle).await
+            this.run_context_governance_list_proposals(&handle).await
         })
     }
 
-    /// The JS entry point of [`Self::context_apply_pending_ceiling_modification`].
+    /// The JS entry point of [`Self::run_context_apply_pending_ceiling_modification`].
     #[napi(js_name = "contextApplyPendingCeilingModification")]
-    pub fn spawn_context_apply_pending_ceiling_modification<'env>(
+    pub fn context_apply_pending_ceiling_modification<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2257,14 +2263,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_apply_pending_ceiling_modification(&handle, current_timestamp)
+            this.run_context_apply_pending_ceiling_modification(&handle, current_timestamp)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_finalize_close`].
+    /// The JS entry point of [`Self::run_context_finalize_close`].
     #[napi(js_name = "contextFinalizeClose")]
-    pub fn spawn_context_finalize_close<'env>(
+    pub fn context_finalize_close<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2273,14 +2279,14 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_finalize_close(&handle).await
+            this.run_context_finalize_close(&handle).await
         })
     }
 
-    /// The JS entry point of [`Self::context_create_governance_checkpoint`].
+    /// The JS entry point of [`Self::run_context_create_governance_checkpoint`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "contextCreateGovernanceCheckpoint")]
-    pub fn spawn_context_create_governance_checkpoint<'env>(
+    pub fn context_create_governance_checkpoint<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2297,7 +2303,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_create_governance_checkpoint(
+            this.run_context_create_governance_checkpoint(
                 &handle,
                 checkpoint_seq,
                 merkle_root_hex,
@@ -2311,9 +2317,9 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::context_add_checkpoint_cosignature`].
+    /// The JS entry point of [`Self::run_context_add_checkpoint_cosignature`].
     #[napi(js_name = "contextAddCheckpointCosignature")]
-    pub fn spawn_context_add_checkpoint_cosignature<'env>(
+    pub fn context_add_checkpoint_cosignature<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2326,7 +2332,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_add_checkpoint_cosignature(
+            this.run_context_add_checkpoint_cosignature(
                 &handle,
                 checkpoint_json,
                 signer_did,
@@ -2336,30 +2342,30 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::context_restore`].
+    /// The JS entry point of [`Self::run_context_restore`].
     #[napi(js_name = "contextRestore")]
-    pub fn spawn_context_restore<'env>(
+    pub fn context_restore<'env>(
         &self,
         env: &'env napi::Env,
         context_id: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
-        env.spawn_future(async move { this.context_restore(context_id).await })
+        env.spawn_future(async move { this.run_context_restore(context_id).await })
     }
 
-    /// The JS entry point of [`Self::context_restore_all`].
+    /// The JS entry point of [`Self::run_context_restore_all`].
     #[napi(js_name = "contextRestoreAll")]
-    pub fn spawn_context_restore_all<'env>(
+    pub fn context_restore_all<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
-        env.spawn_future(async move { this.context_restore_all().await })
+        env.spawn_future(async move { this.run_context_restore_all().await })
     }
 
-    /// The JS entry point of [`Self::context_tombstone_migrated`].
+    /// The JS entry point of [`Self::run_context_tombstone_migrated`].
     #[napi(js_name = "contextTombstoneMigrated")]
-    pub fn spawn_context_tombstone_migrated<'env>(
+    pub fn context_tombstone_migrated<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2368,13 +2374,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_tombstone_migrated(&handle).await
+            this.run_context_tombstone_migrated(&handle).await
         })
     }
 
-    /// The JS entry point of [`Self::context_migration_state`].
+    /// The JS entry point of [`Self::run_context_migration_state`].
     #[napi(js_name = "contextMigrationState")]
-    pub fn spawn_context_migration_state<'env>(
+    pub fn context_migration_state<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2383,13 +2389,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_migration_state(&handle).await
+            this.run_context_migration_state(&handle).await
         })
     }
 
-    /// The JS entry point of [`Self::context_handle_ttl_expiry`].
+    /// The JS entry point of [`Self::run_context_handle_ttl_expiry`].
     #[napi(js_name = "contextHandleTtlExpiry")]
-    pub fn spawn_context_handle_ttl_expiry<'env>(
+    pub fn context_handle_ttl_expiry<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2398,13 +2404,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_handle_ttl_expiry(&handle).await
+            this.run_context_handle_ttl_expiry(&handle).await
         })
     }
 
-    /// The JS entry point of [`Self::context_propose_ttl_extension`].
+    /// The JS entry point of [`Self::run_context_propose_ttl_extension`].
     #[napi(js_name = "contextProposeTtlExtension")]
-    pub fn spawn_context_propose_ttl_extension<'env>(
+    pub fn context_propose_ttl_extension<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2416,14 +2422,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_propose_ttl_extension(&handle, proposer_did, extension_secs)
+            this.run_context_propose_ttl_extension(&handle, proposer_did, extension_secs)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_reset_ttl_timer`].
+    /// The JS entry point of [`Self::run_context_reset_ttl_timer`].
     #[napi(js_name = "contextResetTtlTimer")]
-    pub fn spawn_context_reset_ttl_timer<'env>(
+    pub fn context_reset_ttl_timer<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2434,14 +2440,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_reset_ttl_timer(&handle, new_duration_secs)
+            this.run_context_reset_ttl_timer(&handle, new_duration_secs)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::context_export`].
+    /// The JS entry point of [`Self::run_context_export`].
     #[napi(js_name = "contextExport")]
-    pub fn spawn_context_export<'env>(
+    pub fn context_export<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2450,20 +2456,20 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.context_export(&handle).await
+            this.run_context_export(&handle).await
         })
     }
 
-    /// The JS entry point of [`Self::context_import`].
+    /// The JS entry point of [`Self::run_context_import`].
     #[napi(js_name = "contextImport")]
-    pub fn spawn_context_import<'env>(
+    pub fn context_import<'env>(
         &self,
         env: &'env napi::Env,
         data: Vec<u8>,
         importer_did: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
-        env.spawn_future(async move { this.context_import(data, importer_did).await })
+        env.spawn_future(async move { this.run_context_import(data, importer_did).await })
     }
 
     /// Per-instance equivalent of the free-function `context_set_economic_policy`.
@@ -2558,9 +2564,9 @@ impl Scp {
 
     // ===== sub-slice C: outlets =====
 
-    /// The JS entry point of [`Self::outlet_register`].
+    /// The JS entry point of [`Self::run_outlet_register`].
     #[napi(js_name = "outletRegister")]
-    pub fn spawn_outlet_register<'env>(
+    pub fn outlet_register<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2570,14 +2576,14 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.outlet_register(&handle, definition).await
+            this.run_outlet_register(&handle, definition).await
         })
     }
 
-    /// The JS entry point of [`Self::outlet_invoke`].
+    /// The JS entry point of [`Self::run_outlet_invoke`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "outletInvoke")]
-    pub fn spawn_outlet_invoke<'env>(
+    pub fn outlet_invoke<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2593,7 +2599,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.outlet_invoke(
+            this.run_outlet_invoke(
                 &handle,
                 outlet_id,
                 input_json,
@@ -2606,9 +2612,9 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::outlet_verify`].
+    /// The JS entry point of [`Self::run_outlet_verify`].
     #[napi(js_name = "outletVerify")]
-    pub fn spawn_outlet_verify<'env>(
+    pub fn outlet_verify<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2618,16 +2624,16 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.outlet_verify(&handle, outlet_id).await
+            this.run_outlet_verify(&handle, outlet_id).await
         })
     }
 
     // ===== §5.4.5 streaming-native outlet invocation (SCP-OUT-037, C8a) =====
 
-    /// The JS entry point of [`Self::outlet_stream_open`].
+    /// The JS entry point of [`Self::run_outlet_stream_open`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "outletStreamOpen")]
-    pub fn spawn_outlet_stream_open<'env>(
+    pub fn outlet_stream_open<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2645,7 +2651,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.outlet_stream_open(
+            this.run_outlet_stream_open(
                 &handle,
                 outlet_id,
                 input_json,
@@ -2660,20 +2666,20 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::outlet_stream_poll_next`].
+    /// The JS entry point of [`Self::run_outlet_stream_poll_next`].
     #[napi(js_name = "outletStreamPollNext")]
-    pub fn spawn_outlet_stream_poll_next<'env>(
+    pub fn outlet_stream_poll_next<'env>(
         &self,
         env: &'env napi::Env,
         handle_id: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Option<Buffer>>> {
         let this = self.clone();
-        env.spawn_future(async move { this.outlet_stream_poll_next(handle_id).await })
+        env.spawn_future(async move { this.run_outlet_stream_poll_next(handle_id).await })
     }
 
-    /// The JS entry point of [`Self::outlet_stream_grant_credit`].
+    /// The JS entry point of [`Self::run_outlet_stream_grant_credit`].
     #[napi(js_name = "outletStreamGrantCredit")]
-    pub fn spawn_outlet_stream_grant_credit<'env>(
+    pub fn outlet_stream_grant_credit<'env>(
         &self,
         env: &'env napi::Env,
         handle_id: String,
@@ -2682,26 +2688,26 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.outlet_stream_grant_credit(handle_id, caller_did, grant)
+            this.run_outlet_stream_grant_credit(handle_id, caller_did, grant)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::outlet_stream_cancel`].
+    /// The JS entry point of [`Self::run_outlet_stream_cancel`].
     #[napi(js_name = "outletStreamCancel")]
-    pub fn spawn_outlet_stream_cancel<'env>(
+    pub fn outlet_stream_cancel<'env>(
         &self,
         env: &'env napi::Env,
         handle_id: String,
         caller_did: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
-        env.spawn_future(async move { this.outlet_stream_cancel(handle_id, caller_did).await })
+        env.spawn_future(async move { this.run_outlet_stream_cancel(handle_id, caller_did).await })
     }
 
-    /// The JS entry point of [`Self::outlet_stream_terminate`].
+    /// The JS entry point of [`Self::run_outlet_stream_terminate`].
     #[napi(js_name = "outletStreamTerminate")]
-    pub fn spawn_outlet_stream_terminate<'env>(
+    pub fn outlet_stream_terminate<'env>(
         &self,
         env: &'env napi::Env,
         handle_id: String,
@@ -2711,7 +2717,7 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.outlet_stream_terminate(handle_id, caller_did, slug, message)
+            this.run_outlet_stream_terminate(handle_id, caller_did, slug, message)
                 .await
         })
     }
@@ -2759,10 +2765,10 @@ impl Scp {
 
     // ===== §5.4.5 / §6.2.4 cross-context streaming saga (SCP-OUT-047) =====
 
-    /// The JS entry point of [`Self::outlet_streaming_saga_open`].
+    /// The JS entry point of [`Self::run_outlet_streaming_saga_open`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "outletStreamingSagaOpen")]
-    pub fn spawn_outlet_streaming_saga_open<'env>(
+    pub fn outlet_streaming_saga_open<'env>(
         &self,
         env: &'env napi::Env,
         source_handle: &NapiContextHandle,
@@ -2785,7 +2791,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &source_handle, &target_handle);
 
-            this.outlet_streaming_saga_open(
+            this.run_outlet_streaming_saga_open(
                 &source_handle,
                 &target_handle,
                 caller_did,
@@ -2804,20 +2810,20 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::outlet_streaming_saga_poll_next`].
+    /// The JS entry point of [`Self::run_outlet_streaming_saga_poll_next`].
     #[napi(js_name = "outletStreamingSagaPollNext")]
-    pub fn spawn_outlet_streaming_saga_poll_next<'env>(
+    pub fn outlet_streaming_saga_poll_next<'env>(
         &self,
         env: &'env napi::Env,
         saga_id: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Option<Buffer>>> {
         let this = self.clone();
-        env.spawn_future(async move { this.outlet_streaming_saga_poll_next(saga_id).await })
+        env.spawn_future(async move { this.run_outlet_streaming_saga_poll_next(saga_id).await })
     }
 
-    /// The JS entry point of [`Self::outlet_streaming_saga_recover_truncated_close`].
+    /// The JS entry point of [`Self::run_outlet_streaming_saga_recover_truncated_close`].
     #[napi(js_name = "outletStreamingSagaRecoverTruncatedClose")]
-    pub fn spawn_outlet_streaming_saga_recover_truncated_close<'env>(
+    pub fn outlet_streaming_saga_recover_truncated_close<'env>(
         &self,
         env: &'env napi::Env,
         saga_id: String,
@@ -2825,15 +2831,15 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.outlet_streaming_saga_recover_truncated_close(saga_id, caller_did)
+            this.run_outlet_streaming_saga_recover_truncated_close(saga_id, caller_did)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::outlet_invoke_cross_context`].
+    /// The JS entry point of [`Self::run_outlet_invoke_cross_context`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "outletInvokeCrossContext")]
-    pub fn spawn_outlet_invoke_cross_context<'env>(
+    pub fn outlet_invoke_cross_context<'env>(
         &self,
         env: &'env napi::Env,
         source_handle: &NapiContextHandle,
@@ -2851,7 +2857,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &source_handle, &target_handle);
 
-            this.outlet_invoke_cross_context(
+            this.run_outlet_invoke_cross_context(
                 &source_handle,
                 &target_handle,
                 outlet_id,
@@ -2865,10 +2871,10 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::outlet_invoke_cross_context_saga`].
+    /// The JS entry point of [`Self::run_outlet_invoke_cross_context_saga`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "outletInvokeCrossContextSaga")]
-    pub fn spawn_outlet_invoke_cross_context_saga<'env>(
+    pub fn outlet_invoke_cross_context_saga<'env>(
         &self,
         env: &'env napi::Env,
         source_handle: &NapiContextHandle,
@@ -2887,7 +2893,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &source_handle, &target_handle);
 
-            this.outlet_invoke_cross_context_saga(
+            this.run_outlet_invoke_cross_context_saga(
                 &source_handle,
                 &target_handle,
                 caller_did,
@@ -2902,9 +2908,9 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::outlet_session_create`].
+    /// The JS entry point of [`Self::run_outlet_session_create`].
     #[napi(js_name = "outletSessionCreate")]
-    pub fn spawn_outlet_session_create<'env>(
+    pub fn outlet_session_create<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2917,15 +2923,15 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.outlet_session_create(&handle, outlet_id, source_context_id, ttl_seconds)
+            this.run_outlet_session_create(&handle, outlet_id, source_context_id, ttl_seconds)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::outlet_session_invoke`].
+    /// The JS entry point of [`Self::run_outlet_session_invoke`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "outletSessionInvoke")]
-    pub fn spawn_outlet_session_invoke<'env>(
+    pub fn outlet_session_invoke<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2940,7 +2946,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.outlet_session_invoke(
+            this.run_outlet_session_invoke(
                 &handle,
                 session_id,
                 input_json,
@@ -2952,9 +2958,9 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::outlet_session_close`].
+    /// The JS entry point of [`Self::run_outlet_session_close`].
     #[napi(js_name = "outletSessionClose")]
-    pub fn spawn_outlet_session_close<'env>(
+    pub fn outlet_session_close<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2964,13 +2970,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.outlet_session_close(&handle, session_id)
+            this.run_outlet_session_close(&handle, session_id)
         })
     }
 
-    /// The JS entry point of [`Self::outlet_interface_expose`].
+    /// The JS entry point of [`Self::run_outlet_interface_expose`].
     #[napi(js_name = "outletInterfaceExpose")]
-    pub fn spawn_outlet_interface_expose<'env>(
+    pub fn outlet_interface_expose<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -2983,14 +2989,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.outlet_interface_expose(&handle, outlet_id, target_context_id, rate_limit_json)
+            this.run_outlet_interface_expose(&handle, outlet_id, target_context_id, rate_limit_json)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::outlet_interface_accept`].
+    /// The JS entry point of [`Self::run_outlet_interface_accept`].
     #[napi(js_name = "outletInterfaceAccept")]
-    pub fn spawn_outlet_interface_accept<'env>(
+    pub fn outlet_interface_accept<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -3000,13 +3006,14 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.outlet_interface_accept(&handle, interface_json).await
+            this.run_outlet_interface_accept(&handle, interface_json)
+                .await
         })
     }
 
-    /// The JS entry point of [`Self::outlet_interface_revoke`].
+    /// The JS entry point of [`Self::run_outlet_interface_revoke`].
     #[napi(js_name = "outletInterfaceRevoke")]
-    pub fn spawn_outlet_interface_revoke<'env>(
+    pub fn outlet_interface_revoke<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -3017,7 +3024,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.outlet_interface_revoke(&handle, interface_id_hex)
+            this.run_outlet_interface_revoke(&handle, interface_id_hex)
         })
     }
 
@@ -3038,9 +3045,9 @@ impl Scp {
     // UCAN
     // -------------------------------------------------------------------
 
-    /// The JS entry point of [`Self::ucan_validate`].
+    /// The JS entry point of [`Self::run_ucan_validate`].
     #[napi(js_name = "ucanValidate")]
-    pub fn spawn_ucan_validate<'env>(
+    pub fn ucan_validate<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -3054,7 +3061,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.ucan_validate(
+            this.run_ucan_validate(
                 &handle,
                 token,
                 capability,
@@ -3065,9 +3072,9 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::ucan_evaluate`].
+    /// The JS entry point of [`Self::run_ucan_evaluate`].
     #[napi(js_name = "ucanEvaluate")]
-    pub fn spawn_ucan_evaluate<'env>(
+    pub fn ucan_evaluate<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -3082,7 +3089,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.ucan_evaluate(
+            this.run_ucan_evaluate(
                 &handle,
                 token,
                 capability,
@@ -3093,9 +3100,9 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::ucan_mint`].
+    /// The JS entry point of [`Self::run_ucan_mint`].
     #[napi(js_name = "ucanMint")]
-    pub fn spawn_ucan_mint<'env>(
+    pub fn ucan_mint<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -3108,14 +3115,14 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.ucan_mint(&handle, member_did, capabilities, proofs)
+            this.run_ucan_mint(&handle, member_did, capabilities, proofs)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::ucan_delegate`].
+    /// The JS entry point of [`Self::run_ucan_delegate`].
     #[napi(js_name = "ucanDelegate")]
-    pub fn spawn_ucan_delegate<'env>(
+    pub fn ucan_delegate<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -3129,7 +3136,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.ucan_delegate(
+            this.run_ucan_delegate(
                 &handle,
                 delegator_did,
                 delegatee_did,
@@ -3140,9 +3147,9 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::ucan_revoke`].
+    /// The JS entry point of [`Self::run_ucan_revoke`].
     #[napi(js_name = "ucanRevoke")]
-    pub fn spawn_ucan_revoke<'env>(
+    pub fn ucan_revoke<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -3153,7 +3160,7 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.ucan_revoke(&handle, token, revoker_did).await
+            this.run_ucan_revoke(&handle, token, revoker_did).await
         })
     }
 
@@ -3161,9 +3168,9 @@ impl Scp {
     // Event log
     // -------------------------------------------------------------------
 
-    /// The JS entry point of [`Self::event_log_query`].
+    /// The JS entry point of [`Self::run_event_log_query`].
     #[napi(js_name = "eventLogQuery")]
-    pub fn spawn_event_log_query<'env>(
+    pub fn event_log_query<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -3173,13 +3180,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.event_log_query(&handle, filter_json)
+            this.run_event_log_query(&handle, filter_json)
         })
     }
 
-    /// The JS entry point of [`Self::event_log_verify`].
+    /// The JS entry point of [`Self::run_event_log_verify`].
     #[napi(js_name = "eventLogVerify")]
-    pub fn spawn_event_log_verify<'env>(
+    pub fn event_log_verify<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -3189,7 +3196,7 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.event_log_verify(&handle, claim_json)
+            this.run_event_log_verify(&handle, claim_json)
         })
     }
 
@@ -3221,20 +3228,20 @@ impl Scp {
     // Transport
     // -------------------------------------------------------------------
 
-    /// The JS entry point of [`Self::transport_connect`].
+    /// The JS entry point of [`Self::run_transport_connect`].
     #[napi(js_name = "transportConnect")]
-    pub fn spawn_transport_connect<'env>(
+    pub fn transport_connect<'env>(
         &self,
         env: &'env napi::Env,
         relay_url: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiTransportManager>> {
         let this = self.clone();
-        env.spawn_future(async move { this.transport_connect(relay_url).await })
+        env.spawn_future(async move { this.run_transport_connect(relay_url).await })
     }
 
-    /// The JS entry point of [`Self::transport_status`].
+    /// The JS entry point of [`Self::run_transport_status`].
     #[napi(js_name = "transportStatus")]
-    pub fn spawn_transport_status<'env>(
+    pub fn transport_status<'env>(
         &self,
         env: &'env napi::Env,
         manager: Option<&NapiTransportManager>,
@@ -3245,13 +3252,13 @@ impl Scp {
             if let Some(manager) = manager.as_ref() {
                 crate::napi_check_handle!(&this.inner.core, manager);
             }
-            this.transport_status(manager.as_ref())
+            this.run_transport_status(manager.as_ref())
         })
     }
 
-    /// The JS entry point of [`Self::transport_disconnect`].
+    /// The JS entry point of [`Self::run_transport_disconnect`].
     #[napi(js_name = "transportDisconnect")]
-    pub fn spawn_transport_disconnect<'env>(
+    pub fn transport_disconnect<'env>(
         &self,
         env: &'env napi::Env,
         manager: &NapiTransportManager,
@@ -3260,7 +3267,7 @@ impl Scp {
         let manager = manager.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &manager);
-            this.transport_disconnect(&manager)
+            this.run_transport_disconnect(&manager)
         })
     }
 
@@ -3270,27 +3277,30 @@ impl Scp {
         crate::transport::configure_local_transport_on(&self.inner, local_did)
     }
 
-    /// The JS entry point of [`Self::configure_relay_transport`].
+    /// The JS entry point of [`Self::run_configure_relay_transport`].
     #[napi(js_name = "configureRelayTransport")]
-    pub fn spawn_configure_relay_transport<'env>(
+    pub fn configure_relay_transport<'env>(
         &self,
         env: &'env napi::Env,
         relay_url: String,
         local_did: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
-        env.spawn_future(async move { this.configure_relay_transport(relay_url, local_did).await })
+        env.spawn_future(async move {
+            this.run_configure_relay_transport(relay_url, local_did)
+                .await
+        })
     }
 
-    /// The JS entry point of [`Self::transport_add_relay`].
+    /// The JS entry point of [`Self::run_transport_add_relay`].
     #[napi(js_name = "transportAddRelay")]
-    pub fn spawn_transport_add_relay<'env>(
+    pub fn transport_add_relay<'env>(
         &self,
         env: &'env napi::Env,
         relay_url: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, u32>> {
         let this = self.clone();
-        env.spawn_future(async move { this.transport_add_relay(relay_url).await })
+        env.spawn_future(async move { this.run_transport_add_relay(relay_url).await })
     }
 
     /// Per-instance equivalent of the free-function `transport_assign_relay_set`.
@@ -3466,15 +3476,18 @@ impl Scp {
         )
     }
 
-    /// The JS entry point of [`Self::economy_verify_payment_receipts`].
+    /// The JS entry point of [`Self::run_economy_verify_payment_receipts`].
     #[napi(js_name = "economyVerifyPaymentReceipts")]
-    pub fn spawn_economy_verify_payment_receipts<'env>(
+    pub fn economy_verify_payment_receipts<'env>(
         &self,
         env: &'env napi::Env,
         receipts_json: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
-        env.spawn_future(async move { this.economy_verify_payment_receipts(receipts_json).await })
+        env.spawn_future(async move {
+            this.run_economy_verify_payment_receipts(receipts_json)
+                .await
+        })
     }
 
     // -------------------------------------------------------------------
@@ -3491,9 +3504,9 @@ impl Scp {
         crate::trust::trust_query_score_on(&self.inner, did, context_id)
     }
 
-    /// The JS entry point of [`Self::trust_verify_attestation`].
+    /// The JS entry point of [`Self::run_trust_verify_attestation`].
     #[napi(js_name = "trustVerifyAttestation")]
-    pub fn spawn_trust_verify_attestation<'env>(
+    pub fn trust_verify_attestation<'env>(
         &self,
         env: &'env napi::Env,
         context_id: String,
@@ -3502,15 +3515,15 @@ impl Scp {
     {
         let this = self.clone();
         env.spawn_future(async move {
-            this.trust_verify_attestation(context_id, attestation_json)
+            this.run_trust_verify_attestation(context_id, attestation_json)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::trust_create_challenge`].
+    /// The JS entry point of [`Self::run_trust_create_challenge`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "trustCreateChallenge")]
-    pub fn spawn_trust_create_challenge<'env>(
+    pub fn trust_create_challenge<'env>(
         &self,
         env: &'env napi::Env,
         verifier: String,
@@ -3524,7 +3537,7 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiChallengeRequest>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.trust_create_challenge(
+            this.run_trust_create_challenge(
                 verifier,
                 subject,
                 capability_uri,
@@ -3538,9 +3551,9 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::trust_respond_to_challenge`].
+    /// The JS entry point of [`Self::run_trust_respond_to_challenge`].
     #[napi(js_name = "trustRespondToChallenge")]
-    pub fn spawn_trust_respond_to_challenge<'env>(
+    pub fn trust_respond_to_challenge<'env>(
         &self,
         env: &'env napi::Env,
         subject: String,
@@ -3550,14 +3563,14 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.trust_respond_to_challenge(subject, request_json, outputs_json, attempt)
+            this.run_trust_respond_to_challenge(subject, request_json, outputs_json, attempt)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::trust_grade_response`].
+    /// The JS entry point of [`Self::run_trust_grade_response`].
     #[napi(js_name = "trustGradeResponse")]
-    pub fn spawn_trust_grade_response<'env>(
+    pub fn trust_grade_response<'env>(
         &self,
         env: &'env napi::Env,
         verifier: String,
@@ -3566,7 +3579,7 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::trust::NapiGradeResult>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.trust_grade_response(verifier, request_json, response_json)
+            this.run_trust_grade_response(verifier, request_json, response_json)
                 .await
         })
     }
@@ -3587,9 +3600,9 @@ impl Scp {
         )
     }
 
-    /// The JS entry point of [`Self::check_capability_requirements`].
+    /// The JS entry point of [`Self::run_check_capability_requirements`].
     #[napi(js_name = "checkCapabilityRequirements")]
-    pub fn spawn_check_capability_requirements<'env>(
+    pub fn check_capability_requirements<'env>(
         &self,
         env: &'env napi::Env,
         context_id: String,
@@ -3599,7 +3612,7 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.check_capability_requirements(
+            this.run_check_capability_requirements(
                 context_id,
                 subject_did,
                 agent_capabilities_json,
@@ -3609,10 +3622,10 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::aggregate_trust_input`].
+    /// The JS entry point of [`Self::run_aggregate_trust_input`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "aggregateTrustInput")]
-    pub fn spawn_aggregate_trust_input<'env>(
+    pub fn aggregate_trust_input<'env>(
         &self,
         env: &'env napi::Env,
         context_id: String,
@@ -3627,7 +3640,7 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.aggregate_trust_input(
+            this.run_aggregate_trust_input(
                 context_id,
                 subject_did,
                 events_json,
@@ -3642,9 +3655,9 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::participation_record`].
+    /// The JS entry point of [`Self::run_participation_record`].
     #[napi(js_name = "participationRecord")]
-    pub fn spawn_participation_record<'env>(
+    pub fn participation_record<'env>(
         &self,
         env: &'env napi::Env,
         context_id: String,
@@ -3654,7 +3667,7 @@ impl Scp {
     {
         let this = self.clone();
         env.spawn_future(async move {
-            this.participation_record(context_id, subject_did, cached_attestations_json)
+            this.run_participation_record(context_id, subject_did, cached_attestations_json)
                 .await
         })
     }
@@ -3675,20 +3688,20 @@ impl Scp {
     // MCP
     // -------------------------------------------------------------------
 
-    /// The JS entry point of [`Self::mcp_server_create`].
+    /// The JS entry point of [`Self::run_mcp_server_create`].
     #[napi(js_name = "mcpServerCreate")]
-    pub fn spawn_mcp_server_create<'env>(
+    pub fn mcp_server_create<'env>(
         &self,
         env: &'env napi::Env,
         config: NapiMcpServerConfig,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiMcpServerHandle>> {
         let this = self.clone();
-        env.spawn_future(async move { this.mcp_server_create(config) })
+        env.spawn_future(async move { this.run_mcp_server_create(config) })
     }
 
-    /// The JS entry point of [`Self::mcp_server_stop`].
+    /// The JS entry point of [`Self::run_mcp_server_stop`].
     #[napi(js_name = "mcpServerStop")]
-    pub fn spawn_mcp_server_stop<'env>(
+    pub fn mcp_server_stop<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiMcpServerHandle,
@@ -3697,36 +3710,36 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.mcp_server_stop(&handle)
+            this.run_mcp_server_stop(&handle)
         })
     }
 
-    /// The JS entry point of [`Self::mcp_client_connect_stdio`].
+    /// The JS entry point of [`Self::run_mcp_client_connect_stdio`].
     #[napi(js_name = "mcpClientConnectStdio")]
-    pub fn spawn_mcp_client_connect_stdio<'env>(
+    pub fn mcp_client_connect_stdio<'env>(
         &self,
         env: &'env napi::Env,
         command: Vec<String>,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiMcpClientHandle>> {
         let this = self.clone();
-        env.spawn_future(async move { this.mcp_client_connect_stdio(command).await })
+        env.spawn_future(async move { this.run_mcp_client_connect_stdio(command).await })
     }
 
-    /// The JS entry point of [`Self::mcp_client_connect_sse`].
+    /// The JS entry point of [`Self::run_mcp_client_connect_sse`].
     #[napi(js_name = "mcpClientConnectSse")]
-    pub fn spawn_mcp_client_connect_sse<'env>(
+    pub fn mcp_client_connect_sse<'env>(
         &self,
         env: &'env napi::Env,
         url: String,
         auth_token: Option<String>,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiMcpClientHandle>> {
         let this = self.clone();
-        env.spawn_future(async move { this.mcp_client_connect_sse(url, auth_token).await })
+        env.spawn_future(async move { this.run_mcp_client_connect_sse(url, auth_token).await })
     }
 
-    /// The JS entry point of [`Self::mcp_client_disconnect`].
+    /// The JS entry point of [`Self::run_mcp_client_disconnect`].
     #[napi(js_name = "mcpClientDisconnect")]
-    pub fn spawn_mcp_client_disconnect<'env>(
+    pub fn mcp_client_disconnect<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiMcpClientHandle,
@@ -3735,13 +3748,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.mcp_client_disconnect(&handle)
+            this.run_mcp_client_disconnect(&handle)
         })
     }
 
-    /// The JS entry point of [`Self::mcp_client_list_tools`].
+    /// The JS entry point of [`Self::run_mcp_client_list_tools`].
     #[napi(js_name = "mcpClientListTools")]
-    pub fn spawn_mcp_client_list_tools<'env>(
+    pub fn mcp_client_list_tools<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiMcpClientHandle,
@@ -3750,13 +3763,13 @@ impl Scp {
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
-            this.mcp_client_list_tools(&handle).await
+            this.run_mcp_client_list_tools(&handle).await
         })
     }
 
-    /// The JS entry point of [`Self::mcp_client_invoke`].
+    /// The JS entry point of [`Self::run_mcp_client_invoke`].
     #[napi(js_name = "mcpClientInvoke")]
-    pub fn spawn_mcp_client_invoke<'env>(
+    pub fn mcp_client_invoke<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiMcpClientHandle,
@@ -3770,7 +3783,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.mcp_client_invoke(&handle, outlet_name, input_json, context_id, invoker_did)
+            this.run_mcp_client_invoke(&handle, outlet_name, input_json, context_id, invoker_did)
                 .await
         })
     }
@@ -3940,9 +3953,9 @@ impl Scp {
     // Provenance
     // -------------------------------------------------------------------
 
-    /// The JS entry point of [`Self::evaluate_provenance_quality`].
+    /// The JS entry point of [`Self::run_evaluate_provenance_quality`].
     #[napi(js_name = "evaluateProvenanceQuality")]
-    pub fn spawn_evaluate_provenance_quality<'env>(
+    pub fn evaluate_provenance_quality<'env>(
         &self,
         env: &'env napi::Env,
         source_context: Option<String>,
@@ -3952,7 +3965,7 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, u32>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.evaluate_provenance_quality(
+            this.run_evaluate_provenance_quality(
                 source_context,
                 source_type,
                 context_state,
@@ -4172,7 +4185,10 @@ impl Scp {
     /// snapshot did not persist or the flush missed the deadline, and a
     /// transport error with `SCP-TRANS-5001` when the transport lock is
     /// poisoned. The instance stays running on either error.
-    pub async fn suspend(&self, timeout_millis: napi::bindgen_prelude::BigInt) -> napi::Result<()> {
+    pub async fn run_suspend(
+        &self,
+        timeout_millis: napi::bindgen_prelude::BigInt,
+    ) -> napi::Result<()> {
         let deadline = timeout_from_bigint(&timeout_millis).map_err(napi::Error::from)?;
         sdk_suspend(Arc::clone(&self.inner).suspend(deadline).await).map_err(napi::Error::from)
     }
@@ -4182,7 +4198,7 @@ impl Scp {
     /// Clears the suspended flag, then runs the async work in the
     /// `BridgeInstanceCore::resume` default body (transport reconnect
     /// from pending relay URLs, persisted-context restoration).
-    pub async fn resume(&self) -> napi::Result<()> {
+    pub async fn run_resume(&self) -> napi::Result<()> {
         Arc::clone(&self.inner).resume().await.map_err(|e| {
             napi::Error::from(ScpNapiError::Context {
                 message: format!("resume failed: {e}"),
@@ -4212,7 +4228,7 @@ impl Scp {
     /// `SCP-STORAGE-8015` when the store was released but a context snapshot
     /// did not persist (the flush failed or missed the deadline). The
     /// instance is shut down either way.
-    pub async fn shutdown(
+    pub async fn run_shutdown(
         &self,
         timeout_millis: napi::bindgen_prelude::BigInt,
     ) -> napi::Result<()> {
@@ -4242,7 +4258,7 @@ impl Scp {
     /// `"encrypted_file"` resolves its inputs (`SCP-VALID-7001` for a bad
     /// `HOME` or `SCP_KEY_PASSPHRASE`) and then returns `SCP-IDENT-1100` before
     /// the key file opens (`03-identity.md` §3.10.10).
-    pub async fn identity_create(
+    pub async fn run_identity_create(
         &self,
         custody: String,
         testing_seed: Option<napi::bindgen_prelude::Buffer>,
@@ -4302,7 +4318,7 @@ impl Scp {
     /// Same as [`Self::identity_create`] with no `testing_seed`, and the
     /// resulting identity also includes an `#agent` verification method in
     /// the DID document.
-    pub async fn identity_create_with_agent_key(
+    pub async fn run_identity_create_with_agent_key(
         &self,
         custody: String,
     ) -> napi::Result<crate::identity::NapiIdentity> {
@@ -4327,7 +4343,10 @@ impl Scp {
     /// back to DHT resolution. An identity created with
     /// `identityCreateWithCustody` is refused with `SCP-IDENT-1003`: it loads
     /// only through `identityLoadWithCustody` (spec §17.3).
-    pub async fn identity_load(&self, did: String) -> napi::Result<crate::identity::NapiIdentity> {
+    pub async fn run_identity_load(
+        &self,
+        did: String,
+    ) -> napi::Result<crate::identity::NapiIdentity> {
         use crate::identity::NapiIdentityInner;
 
         if !did.starts_with("did:dht:") {
@@ -4402,7 +4421,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of `identity_resolve`.
-    pub async fn identity_resolve(
+    pub async fn run_identity_resolve(
         &self,
         did: String,
     ) -> napi::Result<crate::identity::NapiDIDDocument> {
@@ -4432,7 +4451,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of `identity_create_link_attestation`.
-    pub async fn identity_create_link_attestation(
+    pub async fn run_identity_create_link_attestation(
         &self,
         did: String,
         platform: String,
@@ -4574,7 +4593,7 @@ impl Scp {
     /// (`signed_post` / `dns_record`) attestation whose external proof
     /// resource this bridge does not fetch. None of those four conditions is
     /// reported as `false`, because `false` on this surface reads as "forged".
-    pub async fn identity_verify_link_attestation(
+    pub async fn run_identity_verify_link_attestation(
         &self,
         attestation_json: String,
         issuer_public_key_hex: String,
@@ -4631,7 +4650,7 @@ impl Scp {
     /// `AddressResolution` objects sorted by trust level, and
     /// `unavailable_layers` names each layer this build could not query,
     /// with the reason.
-    pub async fn address_resolve(
+    pub async fn run_address_resolve(
         &self,
         owner_did: String,
         address: String,
@@ -4713,7 +4732,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_create`.
-    pub async fn context_create(
+    pub async fn run_context_create(
         &self,
         identity: &NapiIdentity,
         params_json: String,
@@ -4729,7 +4748,7 @@ impl Scp {
     /// Welcome addressed to this reservation; the `reservationId` is passed back
     /// to `contextJoinFromWelcome`. The joiner's private signer state never
     /// leaves the node. `owningDid` MUST be a locally-custodied identity.
-    pub async fn reserve_key_package(
+    pub async fn run_reserve_key_package(
         &self,
         owning_did: String,
     ) -> napi::Result<NapiKeyPackageReservation> {
@@ -4748,7 +4767,7 @@ impl Scp {
     /// identity (never caller-supplied); a non-custodied joiner hard-fails before
     /// the single-use `KeyPackage` is consumed. Returns an active
     /// [`NapiContextHandle`] rebuilt from the AUTHENTICATED bundle params.
-    pub async fn context_join_from_welcome(
+    pub async fn run_context_join_from_welcome(
         &self,
         owning_did: String,
         sealed: NapiSealedInvitation,
@@ -4776,7 +4795,7 @@ impl Scp {
     /// locally-custodied identity; the invite is signed under its `#active` key.
     /// The bundle carries the context's stored relay set (§5.12.3.1
     /// `relay_urls`), which the runtime reads; the caller supplies none.
-    pub async fn invite_member(
+    pub async fn run_invite_member(
         &self,
         context_id: String,
         creator_did: String,
@@ -4794,7 +4813,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_join`.
-    pub async fn context_join(
+    pub async fn run_context_join(
         &self,
         handle: &NapiContextHandle,
         identity_did: String,
@@ -4804,7 +4823,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_leave`.
-    pub async fn context_leave(
+    pub async fn run_context_leave(
         &self,
         handle: &NapiContextHandle,
         identity_did: String,
@@ -4813,7 +4832,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_close`.
-    pub async fn context_close(
+    pub async fn run_context_close(
         &self,
         handle: &NapiContextHandle,
         identity_did: String,
@@ -4822,7 +4841,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_send`.
-    pub async fn context_send(
+    pub async fn run_context_send(
         &self,
         handle: &NapiContextHandle,
         identity_did: String,
@@ -4840,7 +4859,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_subscribe`.
-    pub async fn context_subscribe(
+    pub async fn run_context_subscribe(
         &self,
         handle: &NapiContextHandle,
         identity_did: String,
@@ -4850,7 +4869,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_member_count`.
-    pub async fn context_member_count(&self, handle: &NapiContextHandle) -> napi::Result<u32> {
+    pub async fn run_context_member_count(&self, handle: &NapiContextHandle) -> napi::Result<u32> {
         crate::context::context_member_count_on(&self.inner, handle).await
     }
 
@@ -4868,7 +4887,7 @@ impl Scp {
     /// reported `failed` with no tier and its own `failure_code`
     /// (`SCP-TRANS-5102` absent, `SCP-TRANS-5103` unreadable) and keeps
     /// `needs_reconnect` set; the other contexts reconnect.
-    pub async fn context_reconnect(
+    pub async fn run_context_reconnect(
         &self,
         identity_did: String,
         context_ids: Vec<String>,
@@ -4886,7 +4905,7 @@ impl Scp {
     /// instance, `SCP-IDENT-1002` for one with no local member DID, and
     /// otherwise `SCP-TRANS-5104`: the device has no P-256 `#active` signing
     /// key to sign a `PushRegistration` with.
-    pub async fn push_enable(
+    pub async fn run_push_enable(
         &self,
         platform: crate::push::NapiPushPlatform,
         token: Vec<u8>,
@@ -4903,7 +4922,7 @@ impl Scp {
     /// `SCP-CTX-2138` for a shut-down instance, `SCP-IDENT-1002` for one with
     /// no local member DID, and otherwise `SCP-TRANS-5104`: the device has no
     /// P-256 `#active` signing key to sign a `PushDeregistration` with.
-    pub async fn push_disable(&self) -> napi::Result<crate::push::NapiPushRelayOutcomes> {
+    pub async fn run_push_disable(&self) -> napi::Result<crate::push::NapiPushRelayOutcomes> {
         crate::push::push_disable_on(&self.inner).await
     }
 
@@ -4916,7 +4935,7 @@ impl Scp {
     /// `SCP-TRANS-5105` when push is not enabled, `SCP-TRANS-5080` for a
     /// payload that is not the enabled platform's wake signal (no connection
     /// opens). Every later failure is a `failed` outcome.
-    pub async fn push_handle_wake(
+    pub async fn run_push_handle_wake(
         &self,
         payload: Vec<u8>,
     ) -> napi::Result<crate::push::NapiWakeOutcome> {
@@ -4924,7 +4943,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_is_member`.
-    pub async fn context_is_member(
+    pub async fn run_context_is_member(
         &self,
         handle: &NapiContextHandle,
         did: String,
@@ -4933,7 +4952,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_member_dids`.
-    pub async fn context_member_dids(
+    pub async fn run_context_member_dids(
         &self,
         handle: &NapiContextHandle,
     ) -> napi::Result<Vec<String>> {
@@ -4941,7 +4960,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_member_role`.
-    pub async fn context_member_role(
+    pub async fn run_context_member_role(
         &self,
         handle: &NapiContextHandle,
         did: String,
@@ -4950,7 +4969,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_drain_events`.
-    pub async fn context_drain_events(
+    pub async fn run_context_drain_events(
         &self,
         handle: &NapiContextHandle,
     ) -> napi::Result<Vec<String>> {
@@ -4958,7 +4977,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `access_key_generate`.
-    pub async fn access_key_generate(
+    pub async fn run_access_key_generate(
         &self,
         context_id: String,
         member_did: String,
@@ -4969,7 +4988,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `access_key_revoke`.
-    pub async fn access_key_revoke(
+    pub async fn run_access_key_revoke(
         &self,
         context_id: String,
         member_did: String,
@@ -4979,7 +4998,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `access_key_restore`.
-    pub async fn access_key_restore(
+    pub async fn run_access_key_restore(
         &self,
         context_id: String,
         member_did: String,
@@ -4989,7 +5008,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_broadcast_subscriber_count`.
-    pub async fn context_broadcast_subscriber_count(
+    pub async fn run_context_broadcast_subscriber_count(
         &self,
         handle: &NapiContextHandle,
     ) -> napi::Result<Option<u32>> {
@@ -4997,7 +5016,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_is_broadcast_subscriber`.
-    pub async fn context_is_broadcast_subscriber(
+    pub async fn run_context_is_broadcast_subscriber(
         &self,
         handle: &NapiContextHandle,
         did: String,
@@ -5006,7 +5025,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_broadcast_admission`.
-    pub async fn context_broadcast_admission(
+    pub async fn run_context_broadcast_admission(
         &self,
         handle: &NapiContextHandle,
     ) -> napi::Result<Option<String>> {
@@ -5018,7 +5037,7 @@ impl Scp {
     /// For a GATED broadcast context, `messagesReadUcanJwt` MUST carry the
     /// `messages:read` JWT issued to `subscriberDid` by the context admin/creator
     /// (spec §5.14.4).
-    pub async fn broadcast_subscribe(
+    pub async fn run_broadcast_subscribe(
         &self,
         handle: &NapiContextHandle,
         subscriber_did: String,
@@ -5034,7 +5053,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `broadcast_unsubscribe`.
-    pub async fn broadcast_unsubscribe(
+    pub async fn run_broadcast_unsubscribe(
         &self,
         handle: &NapiContextHandle,
         subscriber_did: String,
@@ -5045,7 +5064,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `broadcast_publish`.
-    pub async fn broadcast_publish(
+    pub async fn run_broadcast_publish(
         &self,
         handle: &NapiContextHandle,
         author_did: String,
@@ -5055,7 +5074,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `broadcast_publish_asset`.
-    pub async fn broadcast_publish_asset(
+    pub async fn run_broadcast_publish_asset(
         &self,
         handle: &NapiContextHandle,
         author_did: String,
@@ -5073,7 +5092,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `broadcast_publish_assets`.
-    pub async fn broadcast_publish_assets(
+    pub async fn run_broadcast_publish_assets(
         &self,
         handle: &NapiContextHandle,
         author_did: String,
@@ -5091,7 +5110,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `broadcast_block_subscriber`.
-    pub async fn broadcast_block_subscriber(
+    pub async fn run_broadcast_block_subscriber(
         &self,
         handle: &NapiContextHandle,
         subscriber_did: String,
@@ -5107,7 +5126,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `broadcast_unblock_subscriber`.
-    pub async fn broadcast_unblock_subscriber(
+    pub async fn run_broadcast_unblock_subscriber(
         &self,
         handle: &NapiContextHandle,
         subscriber_did: String,
@@ -5130,7 +5149,7 @@ impl Scp {
     /// (§5.14.2, §9.5).
     /// Returns `Some(json)` (a serialized `SealedBroadcastKey`) on grant or
     /// `None` on deny.
-    pub async fn broadcast_handle_key_request(
+    pub async fn run_broadcast_handle_key_request(
         &self,
         handle: &NapiContextHandle,
         author_did: String,
@@ -5151,7 +5170,7 @@ impl Scp {
     /// `(handle, proposalIdHex)`: the executor and consequence subject are
     /// resolved from the tracked proposal's proposer inside the runtime, never
     /// from a caller-supplied DID.
-    pub async fn context_execute_governance_action(
+    pub async fn run_context_execute_governance_action(
         &self,
         handle: &NapiContextHandle,
         proposal_id_hex: String,
@@ -5161,7 +5180,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_governance_propose`.
-    pub async fn context_governance_propose(
+    pub async fn run_context_governance_propose(
         &self,
         handle: &NapiContextHandle,
         action_json: String,
@@ -5180,7 +5199,7 @@ impl Scp {
     /// `requirements_json` is the complete new list as a JSON array, and `[]`
     /// clears it. A malformed list throws `SCP-VALID-7000`, a requirement
     /// that breaks a §7.3.4.4 rule throws its own code (7147, 7148, 7150).
-    pub async fn context_governance_modify_capability_requirements(
+    pub async fn run_context_governance_modify_capability_requirements(
         &self,
         handle: &NapiContextHandle,
         requirements_json: String,
@@ -5196,7 +5215,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_governance_approve`.
-    pub async fn context_governance_approve(
+    pub async fn run_context_governance_approve(
         &self,
         handle: &NapiContextHandle,
         proposal_id_hex: String,
@@ -5212,7 +5231,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_governance_reject`.
-    pub async fn context_governance_reject(
+    pub async fn run_context_governance_reject(
         &self,
         handle: &NapiContextHandle,
         proposal_id_hex: String,
@@ -5228,7 +5247,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_governance_withdraw`.
-    pub async fn context_governance_withdraw(
+    pub async fn run_context_governance_withdraw(
         &self,
         handle: &NapiContextHandle,
         proposal_id_hex: String,
@@ -5244,7 +5263,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_governance_get_proposal`.
-    pub async fn context_governance_get_proposal(
+    pub async fn run_context_governance_get_proposal(
         &self,
         handle: &NapiContextHandle,
         proposal_id_hex: String,
@@ -5254,7 +5273,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_governance_list_proposals`.
-    pub async fn context_governance_list_proposals(
+    pub async fn run_context_governance_list_proposals(
         &self,
         handle: &NapiContextHandle,
     ) -> napi::Result<String> {
@@ -5262,7 +5281,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_apply_pending_ceiling_modification`.
-    pub async fn context_apply_pending_ceiling_modification(
+    pub async fn run_context_apply_pending_ceiling_modification(
         &self,
         handle: &NapiContextHandle,
         current_timestamp: f64,
@@ -5276,13 +5295,13 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_finalize_close`.
-    pub async fn context_finalize_close(&self, handle: &NapiContextHandle) -> napi::Result<()> {
+    pub async fn run_context_finalize_close(&self, handle: &NapiContextHandle) -> napi::Result<()> {
         crate::context::context_finalize_close_on(&self.inner, handle).await
     }
 
     /// Per-instance equivalent of the free-function `context_create_governance_checkpoint`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn context_create_governance_checkpoint(
+    pub async fn run_context_create_governance_checkpoint(
         &self,
         handle: &NapiContextHandle,
         checkpoint_seq: f64,
@@ -5308,7 +5327,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_add_checkpoint_cosignature`.
-    pub async fn context_add_checkpoint_cosignature(
+    pub async fn run_context_add_checkpoint_cosignature(
         &self,
         handle: &NapiContextHandle,
         checkpoint_json: String,
@@ -5326,22 +5345,25 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_restore`.
-    pub async fn context_restore(&self, context_id: String) -> napi::Result<()> {
+    pub async fn run_context_restore(&self, context_id: String) -> napi::Result<()> {
         crate::context::context_restore_on(&self.inner, context_id).await
     }
 
     /// Per-instance equivalent of the free-function `context_restore_all`.
-    pub async fn context_restore_all(&self) -> napi::Result<String> {
+    pub async fn run_context_restore_all(&self) -> napi::Result<String> {
         crate::context::context_restore_all_on(&self.inner).await
     }
 
     /// Per-instance equivalent of the free-function `context_tombstone_migrated`.
-    pub async fn context_tombstone_migrated(&self, handle: &NapiContextHandle) -> napi::Result<()> {
+    pub async fn run_context_tombstone_migrated(
+        &self,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<()> {
         crate::context::context_tombstone_migrated_on(&self.inner, handle).await
     }
 
     /// Per-instance equivalent of the free-function `context_migration_state`.
-    pub async fn context_migration_state(
+    pub async fn run_context_migration_state(
         &self,
         handle: &NapiContextHandle,
     ) -> napi::Result<Option<String>> {
@@ -5349,12 +5371,15 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_handle_ttl_expiry`.
-    pub async fn context_handle_ttl_expiry(&self, handle: &NapiContextHandle) -> napi::Result<()> {
+    pub async fn run_context_handle_ttl_expiry(
+        &self,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<()> {
         crate::context::context_handle_ttl_expiry_on(&self.inner, handle).await
     }
 
     /// Per-instance equivalent of the free-function `context_propose_ttl_extension`.
-    pub async fn context_propose_ttl_extension(
+    pub async fn run_context_propose_ttl_extension(
         &self,
         handle: &NapiContextHandle,
         proposer_did: String,
@@ -5370,7 +5395,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_reset_ttl_timer`.
-    pub async fn context_reset_ttl_timer(
+    pub async fn run_context_reset_ttl_timer(
         &self,
         handle: &NapiContextHandle,
         new_duration_secs: u32,
@@ -5379,7 +5404,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `context_export`.
-    pub async fn context_export(&self, handle: &NapiContextHandle) -> napi::Result<Vec<u8>> {
+    pub async fn run_context_export(&self, handle: &NapiContextHandle) -> napi::Result<Vec<u8>> {
         crate::context::context_export_on(&self.inner, handle).await
     }
 
@@ -5390,7 +5415,7 @@ impl Scp {
     /// routing ID, so the importer routes under its OWN pseudonym rather than
     /// inheriting the exporter's local-instance pseudonym. Mirrors the
     /// `contextJoin` DID-string convention.
-    pub async fn context_import(
+    pub async fn run_context_import(
         &self,
         data: Vec<u8>,
         importer_did: String,
@@ -5399,7 +5424,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `outlet_register`.
-    pub async fn outlet_register(
+    pub async fn run_outlet_register(
         &self,
         handle: &NapiContextHandle,
         definition: NapiOutletDefinition,
@@ -5409,7 +5434,7 @@ impl Scp {
 
     /// Per-instance equivalent of the free-function `outlet_invoke`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn outlet_invoke(
+    pub async fn run_outlet_invoke(
         &self,
         handle: &NapiContextHandle,
         outlet_id: String,
@@ -5433,7 +5458,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `outlet_verify`.
-    pub async fn outlet_verify(
+    pub async fn run_outlet_verify(
         &self,
         handle: &NapiContextHandle,
         outlet_id: String,
@@ -5449,7 +5474,7 @@ impl Scp {
     /// `outletStreamPollNext` / `_grantCredit` / `_cancel` / `_terminate` with
     /// the SAME `caller_did`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn outlet_stream_open(
+    pub async fn run_outlet_stream_open(
         &self,
         handle: &NapiContextHandle,
         outlet_id: String,
@@ -5480,7 +5505,10 @@ impl Scp {
     /// arrives or the stream closes. Returns the JSON-serialized
     /// `OutletStreamChunk` bytes, or `None` at the terminal (which evicts the
     /// stream). An unknown/evicted handle is a DISTINCT error, never `None`.
-    pub async fn outlet_stream_poll_next(&self, handle_id: String) -> napi::Result<Option<Buffer>> {
+    pub async fn run_outlet_stream_poll_next(
+        &self,
+        handle_id: String,
+    ) -> napi::Result<Option<Buffer>> {
         crate::outlet_stream::outlet_stream_poll_next_on(&self.inner, &handle_id)
             .await
             .map(|opt| opt.map(Buffer::from))
@@ -5490,7 +5518,7 @@ impl Scp {
     /// bridge signs the `OutletStreamCredit` internally under the pinned
     /// invoker's custody key and auto-assigns the monotonic sequence, so the
     /// caller supplies only a `u32` — no key access, no replay-counter tracking.
-    pub async fn outlet_stream_grant_credit(
+    pub async fn run_outlet_stream_grant_credit(
         &self,
         handle_id: String,
         caller_did: String,
@@ -5507,7 +5535,7 @@ impl Scp {
 
     /// Signs and applies a stream cancel at the runtime-derived cursor
     /// (CRITICAL #3 — the bridge never supplies a `next_seq`).
-    pub async fn outlet_stream_cancel(
+    pub async fn run_outlet_stream_cancel(
         &self,
         handle_id: String,
         caller_did: String,
@@ -5518,7 +5546,7 @@ impl Scp {
     /// Forces a framework terminal chunk. `slug` selects a closed-set terminal
     /// reason; the canonical code is derived internally from the reason;
     /// `message` is a human suffix.
-    pub async fn outlet_stream_terminate(
+    pub async fn run_outlet_stream_terminate(
         &self,
         handle_id: String,
         caller_did: String,
@@ -5564,7 +5592,7 @@ impl Scp {
     ///   target-side at Prepare-B.
     /// * `timeout_ms` / `estimated_chunk_count` — Optional stream policy hints.
     #[allow(clippy::too_many_arguments)]
-    pub async fn outlet_streaming_saga_open(
+    pub async fn run_outlet_streaming_saga_open(
         &self,
         source_handle: &NapiContextHandle,
         target_handle: &NapiContextHandle,
@@ -5618,7 +5646,7 @@ impl Scp {
     /// `OutletStreamChunk` bytes (A's plaintext operator-signed frame), or `None`
     /// at the terminal (which evicts the saga stream). An unknown/evicted
     /// `saga_id` is a DISTINCT error, never `None`.
-    pub async fn outlet_streaming_saga_poll_next(
+    pub async fn run_outlet_streaming_saga_poll_next(
         &self,
         saga_id: String,
     ) -> napi::Result<Option<Buffer>> {
@@ -5639,7 +5667,7 @@ impl Scp {
     /// channel-auth) AND the invoker pinned at open (CRITICAL #1 — recovery is
     /// money-moving; rejects `SCP-PERM-3001` otherwise). On success the saga
     /// registry entry is evicted.
-    pub async fn outlet_streaming_saga_recover_truncated_close(
+    pub async fn run_outlet_streaming_saga_recover_truncated_close(
         &self,
         saga_id: String,
         caller_did: String,
@@ -5654,7 +5682,7 @@ impl Scp {
 
     /// Per-instance equivalent of the free-function `outlet_invoke_cross_context`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn outlet_invoke_cross_context(
+    pub async fn run_outlet_invoke_cross_context(
         &self,
         source_handle: &NapiContextHandle,
         target_handle: &NapiContextHandle,
@@ -5757,7 +5785,7 @@ impl Scp {
     ///
     /// See spec §6.2.4 and ADR-049 §3a.
     #[allow(clippy::too_many_arguments)]
-    pub async fn outlet_invoke_cross_context_saga(
+    pub async fn run_outlet_invoke_cross_context_saga(
         &self,
         source_handle: &NapiContextHandle,
         target_handle: &NapiContextHandle,
@@ -5801,7 +5829,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `outlet_session_create`.
-    pub async fn outlet_session_create(
+    pub async fn run_outlet_session_create(
         &self,
         handle: &NapiContextHandle,
         outlet_id: String,
@@ -5819,7 +5847,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `outlet_session_invoke`.
-    pub async fn outlet_session_invoke(
+    pub async fn run_outlet_session_invoke(
         &self,
         handle: &NapiContextHandle,
         session_id: String,
@@ -5841,7 +5869,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `outlet_session_close`.
-    pub fn outlet_session_close(
+    pub fn run_outlet_session_close(
         &self,
         handle: &NapiContextHandle,
         session_id: String,
@@ -5850,7 +5878,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `outlet_interface_expose`.
-    pub async fn outlet_interface_expose(
+    pub async fn run_outlet_interface_expose(
         &self,
         handle: &NapiContextHandle,
         outlet_id: String,
@@ -5868,7 +5896,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `outlet_interface_accept`.
-    pub async fn outlet_interface_accept(
+    pub async fn run_outlet_interface_accept(
         &self,
         handle: &NapiContextHandle,
         interface_json: String,
@@ -5877,7 +5905,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `outlet_interface_revoke`.
-    pub fn outlet_interface_revoke(
+    pub fn run_outlet_interface_revoke(
         &self,
         handle: &NapiContextHandle,
         interface_id_hex: String,
@@ -5886,7 +5914,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `ucan_validate`.
-    pub async fn ucan_validate(
+    pub async fn run_ucan_validate(
         &self,
         handle: &NapiContextHandle,
         token: String,
@@ -5917,7 +5945,7 @@ impl Scp {
     /// challenge — the mode the SDK trust signal uses. Pass a capability to
     /// additionally require the token grants it. (The enforcing `ucanValidate`
     /// gate keeps a mandatory capability.)
-    pub async fn ucan_evaluate(
+    pub async fn run_ucan_evaluate(
         &self,
         handle: &NapiContextHandle,
         token: String,
@@ -5937,7 +5965,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `ucan_mint`.
-    pub async fn ucan_mint(
+    pub async fn run_ucan_mint(
         &self,
         handle: &NapiContextHandle,
         member_did: String,
@@ -5948,7 +5976,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `ucan_delegate`.
-    pub async fn ucan_delegate(
+    pub async fn run_ucan_delegate(
         &self,
         handle: &NapiContextHandle,
         delegator_did: String,
@@ -5968,7 +5996,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `ucan_revoke`.
-    pub async fn ucan_revoke(
+    pub async fn run_ucan_revoke(
         &self,
         handle: &NapiContextHandle,
         token: String,
@@ -5978,7 +6006,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `event_log_query`.
-    pub fn event_log_query(
+    pub fn run_event_log_query(
         &self,
         handle: &NapiContextHandle,
         filter_json: Option<String>,
@@ -5987,7 +6015,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `event_log_verify`.
-    pub fn event_log_verify(
+    pub fn run_event_log_verify(
         &self,
         handle: &NapiContextHandle,
         claim_json: String,
@@ -5996,7 +6024,10 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `transport_connect`.
-    pub async fn transport_connect(&self, relay_url: String) -> napi::Result<NapiTransportManager> {
+    pub async fn run_transport_connect(
+        &self,
+        relay_url: String,
+    ) -> napi::Result<NapiTransportManager> {
         crate::transport::transport_connect_on(&self.inner, relay_url).await
     }
 
@@ -6004,7 +6035,7 @@ impl Scp {
     ///
     /// Accepts an optional transport manager handle. When `null`/`undefined`,
     /// returns the bridge-scoped handleless probe (mirrors `PyO3`).
-    pub fn transport_status(
+    pub fn run_transport_status(
         &self,
         manager: Option<&NapiTransportManager>,
     ) -> napi::Result<NapiTransportStatus> {
@@ -6012,12 +6043,12 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `transport_disconnect`.
-    pub fn transport_disconnect(&self, manager: &NapiTransportManager) -> napi::Result<()> {
+    pub fn run_transport_disconnect(&self, manager: &NapiTransportManager) -> napi::Result<()> {
         crate::transport::transport_disconnect_on(&self.inner, manager)
     }
 
     /// Per-instance equivalent of the free-function `configure_relay_transport`.
-    pub async fn configure_relay_transport(
+    pub async fn run_configure_relay_transport(
         &self,
         relay_url: String,
         local_did: String,
@@ -6026,7 +6057,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `transport_add_relay`.
-    pub async fn transport_add_relay(&self, relay_url: String) -> napi::Result<u32> {
+    pub async fn run_transport_add_relay(&self, relay_url: String) -> napi::Result<u32> {
         crate::transport::transport_add_relay_on(&self.inner, relay_url).await
     }
 
@@ -6036,7 +6067,7 @@ impl Scp {
     /// returns a JSON `{"results":[...]}` document with one entry per receipt.
     /// Async: the supervisor reply is awaited, never waited on from the JS
     /// thread.
-    pub async fn economy_verify_payment_receipts(
+    pub async fn run_economy_verify_payment_receipts(
         &self,
         receipts_json: String,
     ) -> napi::Result<String> {
@@ -6045,7 +6076,7 @@ impl Scp {
 
     /// Verifies an attestation, including this instance's revocation list for
     /// `context_id`.
-    pub async fn trust_verify_attestation(
+    pub async fn run_trust_verify_attestation(
         &self,
         context_id: String,
         attestation_json: String,
@@ -6065,7 +6096,7 @@ impl Scp {
     /// `evaluatorContextId` names the context of the `CustomEval` evaluator
     /// outlets.
     #[allow(clippy::too_many_arguments)]
-    pub async fn trust_create_challenge(
+    pub async fn run_trust_create_challenge(
         &self,
         verifier: String,
         subject: String,
@@ -6094,7 +6125,7 @@ impl Scp {
     /// `requestJson`, and returns the `ChallengeResponse` JSON of
     /// `outputsJson` for `attempt`, signed with `subject`'s `#active` key
     /// (spec 07 §7.3.4 step 2).
-    pub async fn trust_respond_to_challenge(
+    pub async fn run_trust_respond_to_challenge(
         &self,
         subject: String,
         request_json: String,
@@ -6114,7 +6145,7 @@ impl Scp {
     /// Grades a subject's response in `verifier`'s ledger and returns the
     /// record signed with `verifier`'s `#active` key, with the per-case
     /// results (spec 07 §7.3.4 steps 3 and 4).
-    pub async fn trust_grade_response(
+    pub async fn run_trust_grade_response(
         &self,
         verifier: String,
         request_json: String,
@@ -6131,7 +6162,7 @@ impl Scp {
     /// `#active` key through this instance's DID resolver. Returns normally
     /// when all requirements are satisfied; throws on any unmet requirement or
     /// malformed JSON.
-    pub async fn check_capability_requirements(
+    pub async fn run_check_capability_requirements(
         &self,
         context_id: String,
         subject_did: String,
@@ -6150,7 +6181,7 @@ impl Scp {
 
     /// Per-instance equivalent of the free-function `aggregate_trust_input`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn aggregate_trust_input(
+    pub async fn run_aggregate_trust_input(
         &self,
         context_id: String,
         subject_did: String,
@@ -6190,7 +6221,7 @@ impl Scp {
     /// Supervisor gathers the FULL event log to derive every other fact. Returns
     /// a typed `NapiParticipationRecord` — the SDK receives the flattened facts
     /// and never re-aggregates event-log collections. See ADR-017, spec §7.3.2.
-    pub async fn participation_record(
+    pub async fn run_participation_record(
         &self,
         context_id: String,
         subject_did: String,
@@ -6225,7 +6256,7 @@ impl Scp {
     /// attached and from the actor once one is, so attaching a supervisor
     /// changes which contexts a running server serves from the next request
     /// on.
-    pub fn mcp_server_create(
+    pub fn run_mcp_server_create(
         &self,
         config: NapiMcpServerConfig,
     ) -> napi::Result<NapiMcpServerHandle> {
@@ -6233,12 +6264,12 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `mcp_server_stop`.
-    pub fn mcp_server_stop(&self, handle: &NapiMcpServerHandle) -> napi::Result<()> {
+    pub fn run_mcp_server_stop(&self, handle: &NapiMcpServerHandle) -> napi::Result<()> {
         crate::mcp::mcp_server_stop_on(&self.inner, handle)
     }
 
     /// Per-instance equivalent of the free-function `mcp_client_connect_stdio`.
-    pub async fn mcp_client_connect_stdio(
+    pub async fn run_mcp_client_connect_stdio(
         &self,
         command: Vec<String>,
     ) -> napi::Result<NapiMcpClientHandle> {
@@ -6250,7 +6281,7 @@ impl Scp {
     /// and on every POST, or `None` for a server that runs no bearer check; an
     /// SCP SSE server always runs one (ADR-015). The transport has no TLS, so a
     /// token is sent only to a loopback host.
-    pub async fn mcp_client_connect_sse(
+    pub async fn run_mcp_client_connect_sse(
         &self,
         url: String,
         auth_token: Option<String>,
@@ -6266,12 +6297,12 @@ impl Scp {
     /// client, on either transport, and sends no request. A connect still
     /// waiting for its server to answer `initialize` (stdio or SSE) has no
     /// handle yet, so no disconnect, and no instance shutdown, ends it.
-    pub fn mcp_client_disconnect(&self, handle: &NapiMcpClientHandle) -> napi::Result<()> {
+    pub fn run_mcp_client_disconnect(&self, handle: &NapiMcpClientHandle) -> napi::Result<()> {
         crate::mcp::mcp_client_disconnect_on(&self.inner, handle)
     }
 
     /// Per-instance equivalent of the free-function `mcp_client_list_tools`.
-    pub async fn mcp_client_list_tools(
+    pub async fn run_mcp_client_list_tools(
         &self,
         handle: &NapiMcpClientHandle,
     ) -> napi::Result<Vec<NapiMcpToolInfo>> {
@@ -6279,7 +6310,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `mcp_client_invoke`.
-    pub async fn mcp_client_invoke(
+    pub async fn run_mcp_client_invoke(
         &self,
         handle: &NapiMcpClientHandle,
         outlet_name: String,
@@ -6299,7 +6330,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `evaluate_provenance_quality`.
-    pub fn evaluate_provenance_quality(
+    pub fn run_evaluate_provenance_quality(
         &self,
         source_context: Option<String>,
         source_type: String,
@@ -6353,41 +6384,41 @@ impl Scp {
 #[cfg(feature = "server")]
 #[napi]
 impl Scp {
-    /// The JS entry point of [`Self::relay_start_in_memory`].
+    /// The JS entry point of [`Self::run_relay_start_in_memory`].
     #[napi(js_name = "relayStartInMemory")]
-    pub fn spawn_relay_start_in_memory<'env>(
+    pub fn relay_start_in_memory<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiRelayHandle>> {
         let this = self.clone();
-        env.spawn_future(async move { this.relay_start_in_memory().await })
+        env.spawn_future(async move { this.run_relay_start_in_memory().await })
     }
 
-    /// The JS entry point of [`Self::relay_start_local`].
+    /// The JS entry point of [`Self::run_relay_start_local`].
     #[napi(js_name = "relayStartLocal")]
-    pub fn spawn_relay_start_local<'env>(
+    pub fn relay_start_local<'env>(
         &self,
         env: &'env napi::Env,
         data_dir: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiRelayHandle>> {
         let this = self.clone();
-        env.spawn_future(async move { this.relay_start_local(data_dir).await })
+        env.spawn_future(async move { this.run_relay_start_local(data_dir).await })
     }
 
-    /// The JS entry point of [`Self::node_start_in_memory`].
+    /// The JS entry point of [`Self::run_node_start_in_memory`].
     #[napi(js_name = "nodeStartInMemory")]
-    pub fn spawn_node_start_in_memory<'env>(
+    pub fn node_start_in_memory<'env>(
         &self,
         env: &'env napi::Env,
         identity_did: Option<String>,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiNodeHandle>> {
         let this = self.clone();
-        env.spawn_future(async move { this.node_start_in_memory(identity_did).await })
+        env.spawn_future(async move { this.run_node_start_in_memory(identity_did).await })
     }
 
-    /// The JS entry point of [`Self::node_start_local`].
+    /// The JS entry point of [`Self::run_node_start_local`].
     #[napi(js_name = "nodeStartLocal")]
-    pub fn spawn_node_start_local<'env>(
+    pub fn node_start_local<'env>(
         &self,
         env: &'env napi::Env,
         data_dir: String,
@@ -6396,14 +6427,14 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiNodeHandle>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.node_start_local(data_dir, identity_did, passphrase)
+            this.run_node_start_local(data_dir, identity_did, passphrase)
                 .await
         })
     }
 
-    /// The JS entry point of [`Self::node_start`].
+    /// The JS entry point of [`Self::run_node_start`].
     #[napi(js_name = "nodeStart")]
-    pub fn spawn_node_start<'env>(
+    pub fn node_start<'env>(
         &self,
         env: &'env napi::Env,
         config_json: String,
@@ -6413,7 +6444,7 @@ impl Scp {
         let identity = identity.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &identity);
-            this.node_start(config_json, &identity).await
+            this.run_node_start(config_json, &identity).await
         })
     }
 }
@@ -6421,12 +6452,12 @@ impl Scp {
 #[cfg(feature = "server")]
 impl Scp {
     /// Per-instance equivalent of the free-function `relay_start_in_memory`.
-    pub async fn relay_start_in_memory(&self) -> napi::Result<NapiRelayHandle> {
+    pub async fn run_relay_start_in_memory(&self) -> napi::Result<NapiRelayHandle> {
         crate::server::relay_start_in_memory_on(&self.inner).await
     }
 
     /// Per-instance equivalent of the free-function `relay_start_local`.
-    pub async fn relay_start_local(&self, data_dir: String) -> napi::Result<NapiRelayHandle> {
+    pub async fn run_relay_start_local(&self, data_dir: String) -> napi::Result<NapiRelayHandle> {
         crate::server::relay_start_local_on(&self.inner, data_dir).await
     }
 
@@ -6436,7 +6467,7 @@ impl Scp {
     /// the node; a shipped addon rejects with `SCP-TRANS-5055`
     /// (`DevStartUnavailable`) and starts nothing. Production callers use
     /// `nodeStart`.
-    pub async fn node_start_in_memory(
+    pub async fn run_node_start_in_memory(
         &self,
         identity_did: Option<String>,
     ) -> napi::Result<NapiNodeHandle> {
@@ -6449,7 +6480,7 @@ impl Scp {
     /// the node; a shipped addon rejects with `SCP-TRANS-5055`
     /// (`DevStartUnavailable`) and creates nothing under `data_dir`.
     /// Production callers use `nodeStart`.
-    pub async fn node_start_local(
+    pub async fn run_node_start_local(
         &self,
         data_dir: String,
         identity_did: Option<String>,
@@ -6469,7 +6500,7 @@ impl Scp {
     /// (ADR-048), checked before the config is read, and `SCP-IDENT-1063` for
     /// an unregistered operator DID or a config that names a DID other than
     /// `identity`'s.
-    pub async fn node_start(
+    pub async fn run_node_start(
         &self,
         config_json: String,
         identity: &NapiIdentity,
@@ -6507,27 +6538,29 @@ impl Scp {
 #[cfg(not(feature = "testing"))]
 #[napi]
 impl Scp {
-    /// The JS entry point of [`Self::identity_attest_device`].
+    /// The JS entry point of [`Self::run_identity_attest_device`].
     #[napi(js_name = "identityAttestDevice")]
-    pub fn spawn_identity_attest_device<'env>(
+    pub fn identity_attest_device<'env>(
         &self,
         env: &'env napi::Env,
         did: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
-        env.spawn_future(async move { this.identity_attest_device(did) })
+        env.spawn_future(async move { this.run_identity_attest_device(did) })
     }
 
-    /// The JS entry point of [`Self::identity_verify_device_attestation`].
+    /// The JS entry point of [`Self::run_identity_verify_device_attestation`].
     #[napi(js_name = "identityVerifyDeviceAttestation")]
-    pub fn spawn_identity_verify_device_attestation<'env>(
+    pub fn identity_verify_device_attestation<'env>(
         &self,
         env: &'env napi::Env,
         did: String,
         token_base64: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
         let this = self.clone();
-        env.spawn_future(async move { this.identity_verify_device_attestation(did, token_base64) })
+        env.spawn_future(
+            async move { this.run_identity_verify_device_attestation(did, token_base64) },
+        )
     }
 }
 
@@ -6542,7 +6575,7 @@ impl Scp {
     // against THIS instance's registry first, so an unregistered DID surfaces
     // the standard not-found identity error while a registered DID fails closed
     // with the typed honest-absent IDENT_1015.
-    pub fn identity_attest_device(&self, did: String) -> napi::Result<String> {
+    pub fn run_identity_attest_device(&self, did: String) -> napi::Result<String> {
         crate::runtime::with_identity(&self.inner, &did, |_entry| {
             Err(ScpNapiError::Identity {
                 message: "device attestation unavailable: no production \
@@ -6565,7 +6598,7 @@ impl Scp {
     /// than a silently-valid result.
     // It dereferences `self` by resolving
     // the identity against THIS instance's registry before the typed decline.
-    pub fn identity_verify_device_attestation(
+    pub fn run_identity_verify_device_attestation(
         &self,
         did: String,
         token_base64: String,
@@ -6611,20 +6644,20 @@ impl Scp {
 #[cfg(feature = "testing")]
 #[napi]
 impl Scp {
-    /// The JS entry point of [`Self::identity_attest_device`].
+    /// The JS entry point of [`Self::run_identity_attest_device`].
     #[napi(js_name = "identityAttestDevice")]
-    pub fn spawn_identity_attest_device<'env>(
+    pub fn identity_attest_device<'env>(
         &self,
         env: &'env napi::Env,
         did: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
-        env.spawn_future(async move { this.identity_attest_device(did).await })
+        env.spawn_future(async move { this.run_identity_attest_device(did).await })
     }
 
-    /// The JS entry point of [`Self::identity_verify_device_attestation`].
+    /// The JS entry point of [`Self::run_identity_verify_device_attestation`].
     #[napi(js_name = "identityVerifyDeviceAttestation")]
-    pub fn spawn_identity_verify_device_attestation<'env>(
+    pub fn identity_verify_device_attestation<'env>(
         &self,
         env: &'env napi::Env,
         did: String,
@@ -6632,7 +6665,7 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.identity_verify_device_attestation(did, token_base64)
+            this.run_identity_verify_device_attestation(did, token_base64)
                 .await
         })
     }
@@ -6661,9 +6694,9 @@ impl Scp {
         crate::testing::capture_context_sends_on(&self.inner, &local_did)
     }
 
-    /// The JS entry point of [`Self::testing_deliver_incoming`].
+    /// The JS entry point of [`Self::run_testing_deliver_incoming`].
     #[napi(js_name = "testingDeliverIncoming")]
-    pub fn spawn_testing_deliver_incoming<'env>(
+    pub fn testing_deliver_incoming<'env>(
         &self,
         env: &'env napi::Env,
         context_id: String,
@@ -6672,7 +6705,10 @@ impl Scp {
         napi::bindgen_prelude::PromiseRaw<'env, Vec<crate::testing::NapiDeliveryResult>>,
     > {
         let this = self.clone();
-        env.spawn_future(async move { this.testing_deliver_incoming(context_id, payloads).await })
+        env.spawn_future(async move {
+            this.run_testing_deliver_incoming(context_id, payloads)
+                .await
+        })
     }
 
     /// Per-instance equivalent of the free-function `fullstack_reset_network`.
@@ -6793,9 +6829,9 @@ impl Scp {
         )
     }
 
-    /// The JS entry point of [`Self::context_seed_peer_pseudonym`].
+    /// The JS entry point of [`Self::run_context_seed_peer_pseudonym`].
     #[napi(js_name = "contextSeedPeerPseudonym")]
-    pub fn spawn_context_seed_peer_pseudonym<'env>(
+    pub fn context_seed_peer_pseudonym<'env>(
         &self,
         env: &'env napi::Env,
         handle: &NapiContextHandle,
@@ -6807,7 +6843,7 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.context_seed_peer_pseudonym(&handle, peer_did, pseudonym)
+            this.run_context_seed_peer_pseudonym(&handle, peer_did, pseudonym)
                 .await
         })
     }
@@ -6819,7 +6855,7 @@ impl Scp {
     ///
     /// The attestation is device-local; the DID argument is retained for
     /// API symmetry with the free function.
-    pub async fn identity_attest_device(&self, did: String) -> napi::Result<String> {
+    pub async fn run_identity_attest_device(&self, did: String) -> napi::Result<String> {
         use base64::Engine;
         use scp_platform::testing::InMemoryDeviceAttestation;
         use scp_platform::traits::DeviceAttestation;
@@ -6839,7 +6875,7 @@ impl Scp {
     }
 
     /// Per-instance equivalent of `identity_verify_device_attestation`.
-    pub async fn identity_verify_device_attestation(
+    pub async fn run_identity_verify_device_attestation(
         &self,
         did: String,
         token_base64: String,
@@ -6876,7 +6912,7 @@ impl Scp {
     /// # Errors
     ///
     /// A context error when the supervisor or actor is gone.
-    pub async fn testing_deliver_incoming(
+    pub async fn run_testing_deliver_incoming(
         &self,
         context_id: String,
         payloads: Vec<Buffer>,
@@ -6890,7 +6926,7 @@ impl Scp {
     /// Lives in this `testing`-gated `#[napi] impl Scp` block
     /// (never shipped in production) so napi-rs does not emit a dangling
     /// `_c_callback` registration reference in bare builds.
-    pub async fn context_seed_peer_pseudonym(
+    pub async fn run_context_seed_peer_pseudonym(
         &self,
         handle: &NapiContextHandle,
         peer_did: String,
@@ -7834,7 +7870,7 @@ mod custody_request_tests {
     fn create_error(custody: &str, seed: Option<Vec<u8>>) -> String {
         let scp = Scp::new_in_memory_for_test();
         crate::runtime()
-            .block_on(scp.identity_create(
+            .block_on(scp.run_identity_create(
                 custody.to_owned(),
                 seed.map(napi::bindgen_prelude::Buffer::from),
             ))
@@ -7848,7 +7884,7 @@ mod custody_request_tests {
     fn create_with_agent_key_error(custody: &str) -> String {
         let scp = Scp::new_in_memory_for_test();
         crate::runtime()
-            .block_on(scp.identity_create_with_agent_key(custody.to_owned()))
+            .block_on(scp.run_identity_create_with_agent_key(custody.to_owned()))
             .err()
             .map_or_else(
                 || format!("{custody:?} created an identity"),
@@ -7980,7 +8016,7 @@ mod custody_request_tests {
         assert_eq!(identity.custody_type(), "encrypted_file");
         assert!(home.path().join(".scp").join("keys.bin").is_file());
         let reloaded = crate::runtime()
-            .block_on(scp.identity_load(identity.did()))
+            .block_on(scp.run_identity_load(identity.did()))
             .expect("the created identity reloads from the registry");
         assert_eq!(reloaded.custody_type(), "encrypted_file");
     }
@@ -8025,18 +8061,18 @@ mod custody_request_tests {
     fn in_memory_creates_an_identity_on_a_testing_build() {
         let scp = Scp::new_in_memory_for_test();
         let plain = crate::runtime()
-            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .expect("in_memory creates an identity");
         assert_eq!(plain.custody_type(), "in_memory");
         let seeded = crate::runtime()
-            .block_on(scp.identity_create(
+            .block_on(scp.run_identity_create(
                 "in_memory".to_owned(),
                 Some(napi::bindgen_prelude::Buffer::from(vec![7u8; 32])),
             ))
             .expect("a seeded in_memory creates an identity");
         assert_eq!(seeded.custody_type(), "in_memory");
         let agent = crate::runtime()
-            .block_on(scp.identity_create_with_agent_key("in_memory".to_owned()))
+            .block_on(scp.run_identity_create_with_agent_key("in_memory".to_owned()))
             .expect("in_memory creates an identity with an agent key");
         assert_eq!(agent.custody_type(), "in_memory");
         assert!(agent.has_agent_key());
@@ -8054,9 +8090,10 @@ mod custody_request_tests {
             let scp = Scp::new_in_memory_for_test();
             let result = if with_agent_key {
                 crate::runtime()
-                    .block_on(scp.identity_create_with_agent_key("encrypted_file".to_owned()))
+                    .block_on(scp.run_identity_create_with_agent_key("encrypted_file".to_owned()))
             } else {
-                crate::runtime().block_on(scp.identity_create("encrypted_file".to_owned(), None))
+                crate::runtime()
+                    .block_on(scp.run_identity_create("encrypted_file".to_owned(), None))
             };
             let want = match case.as_str() {
                 "with a passphrase" => codes::IDENT_1100,

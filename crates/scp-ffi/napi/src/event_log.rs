@@ -705,7 +705,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
         let (creator, handle) = crate::runtime().block_on(async {
             let creator = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
             let params = serde_json::json!({
@@ -757,7 +757,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
         crate::runtime().block_on(async {
             let creator = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
             let params = serde_json::json!({
