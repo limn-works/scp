@@ -267,7 +267,7 @@ An air-gapped or eclipsed party reads whatever its reachable nodes serve. Every 
 
 ### 18.5.2 Agent Deployment Case
 
-An agent deploying through `ApplicationNode` (§18.6) self-hosts its node: the node serves `wss://<domain>/scp/v1`, the identity publishes a service record carrying that URL as an `SCPNode` entry signed by its designated operational key (`03-identity.md` §3.10.13), and `.well-known/scp` is served at that domain.
+An agent deploying through `ApplicationNode` (§18.6) self-hosts its node: the node serves `wss://<domain>/scp/v1`, and the operator's identity, an identity of the `SCP` instance that started the node, writes that URL into its own service record as an `SCPNode` entry signed by its designated operational key (`03-identity.md` §3.10.13), and `.well-known/scp` is served at that domain.
 
 ### 18.5.3 Client Discovery Case
 
@@ -275,11 +275,11 @@ A client that knows only a domain fetches `https://<domain>/.well-known/scp` for
 
 ## 18.6 Application Node
 
-`ApplicationNode` is a concrete SDK type in the `scp-node` crate that composes an SCP relay, an identity, and an HTTP server into a single deployable unit. It is the "one box" deployment pattern — relay + participant + HTTP server on one machine.
+`ApplicationNode` is a concrete SDK type in the `scp-node` crate that composes an SCP relay and an HTTP server into a single deployable unit that an `SCP` instance starts. It holds no key, has no identity and signs nothing; the instance's identities are the participants on that machine.
 
 `ApplicationNode` is NOT an HTTP framework. It exposes components (relay router, `.well-known` router, TLS configuration) that integrate with existing HTTP frameworks (axum, actix-web, etc.). Applications build their HTTP layer on top; `ApplicationNode` provides the SCP-specific pieces.
 
-When `.no_domain()` is set (§10.12.8), `ApplicationNode` skips ACME TLS provisioning, does not serve `.well-known/scp`, and instead probes NAT type via STUN to determine the appropriate reachability tier (UPnP, STUN hole punch, or relay bridge). The service record is published with a `ws://` relay URL. This is the zero-config deployment path for self-hosted relays behind residential NAT.
+When `.no_domain()` is set (§10.12.8), `ApplicationNode` skips ACME TLS provisioning, does not serve `.well-known/scp`, and instead probes NAT type via STUN to determine the appropriate reachability tier (UPnP, STUN hole punch, or relay bridge). The operator's service record carries a `ws://` node URL. This is the zero-config deployment path for self-hosted relays behind residential NAT.
 
 ### 18.6.1 Components
 
@@ -288,10 +288,11 @@ An `ApplicationNode` composes:
 | Component | Description |
 |-----------|-------------|
 | **SCP Relay** | A relay server listening at `wss://<domain>/scp/v1` (ADR-004). Handles PUBLISH, SUBSCRIBE, QUERY, DELETE for all contexts hosted on this node. |
-| **Identity** | An inception-derived identity (§3) whose service record carries `SCPNode` entries pointing to this node's relay URL. The key-event record and the service record are published to the relay network on startup (`03-identity.md` §3.10.5, §3.10.13). |
-| **Storage** | `ProtocolRepository` (§17.4) backed by `SqliteStorage` (§17.6). Stores identity state, context state, relay blobs, and TLS certificates. |
+| **Storage** | `ProtocolRepository` (§17.4) backed by `SqliteStorage` (§17.6). Stores context state, relay blobs, and TLS certificates. |
 | **HTTP Server** | Serves `.well-known/scp` (§18.3) and provides WebSocket upgrade at `/scp/v1`. Merges with application-provided routes. |
 | **TLS** | ACME-provisioned TLS certificates (§18.6.3). TLS 1.3 required (§9.13). |
+
+A node has no identity component. Its operator, an identity of the `SCP` instance that started it, carries the node's URL as an `SCPNode` entry in its own service record (`03-identity.md` §3.10.13).
 
 ### 18.6.2 SDK Surface
 
@@ -307,14 +308,11 @@ impl<S: Storage> ApplicationNode<S> {
     /// The relay handle — for direct relay operations.
     pub fn relay(&self) -> &RelayHandle;
 
-    /// The identity handle — for DID operations, context creation, messaging.
-    pub fn identity(&self) -> &IdentityHandle;
-
     /// The storage handle — for direct ProtocolRepository access (§17.4).
     pub fn storage(&self) -> &ProtocolRepository<S>;
 
     /// Returns an axum Router serving GET /.well-known/scp.
-    /// Dynamically generated from node state (DID, relay URL, registered contexts).
+    /// Generated from the operator's identifier, the node's URL and the registered contexts (§18.3).
     pub fn well_known_router(&self) -> axum::Router;
 
     /// Returns an axum Router handling WebSocket upgrade at /scp/v1.
@@ -334,32 +332,29 @@ impl<S: Storage> ApplicationNode<S> {
     ) -> Result<(), NodeError>;
 }
 
-/// Type-state builder — generic over key custody (K), identity backend (D),
-/// storage backend (S), domain state, and identity state. The type system
-/// enforces that `.build()` is only callable when both domain mode and
-/// identity have been configured.
-pub struct ApplicationNodeBuilder<K, D, S, Dom, Id> { /* ... */ }
+/// Type-state builder — generic over storage backend (S) and domain state.
+/// The type system enforces that `.build()` is only callable when domain
+/// mode has been configured.
+pub struct ApplicationNodeBuilder<S, Dom> { /* ... */ }
 
 impl ApplicationNodeBuilder {
     pub fn new() -> Self;
 }
 
-impl<...> ApplicationNodeBuilder<K, D, S, Dom, Id> {
+impl<...> ApplicationNodeBuilder<S, Dom> {
     pub fn domain(self, domain: &str) -> ApplicationNodeBuilder<..., HasDomain, ...>;
     pub fn no_domain(self) -> ApplicationNodeBuilder<..., HasNoDomain, ...>;
-    pub fn generate_identity(self, ...) -> ApplicationNodeBuilder<..., HasIdentity>;
-    pub fn explicit_identity(self, ...) -> ApplicationNodeBuilder<..., HasIdentity>;
     pub fn storage<S2: Storage>(self, storage: S2) -> ApplicationNodeBuilder<..., S2, ...>;
     pub fn bind_addr(self, addr: SocketAddr) -> Self;
     pub fn acme_email(self, email: &str) -> Self;
     pub fn projection_rate_limit(self, rate: u32) -> Self;
 
-    /// Build the ApplicationNode (available when domain + identity are set):
+    /// Build the ApplicationNode (available when the domain mode is set):
     /// 1. Initialize storage (create if needed)
-    /// 2. Load or generate identity
-    /// 3. Start relay server
-    /// 4. Publish the service record with its SCPNode entry
-    /// 5. Provision TLS certificate via ACME (domain mode) or probe NAT (no-domain mode)
+    /// 2. Start relay server
+    /// 3. Provision TLS certificate via ACME (domain mode) or probe NAT (no-domain mode)
+    /// The node publishes nothing; the starting instance's operator identity
+    /// writes the node's URL into its service record.
     pub async fn build(self) -> Result<ApplicationNode<S>, NodeError>;
 }
 ```
@@ -378,10 +373,10 @@ impl<...> ApplicationNodeBuilder<K, D, S, Dom, Id> {
 ### 18.6.4 Properties and Invariants
 
 - `ApplicationNode` does not mandate a specific HTTP framework. The `well_known_router()` and `relay_router()` methods return axum `Router` instances that can be composed with any axum-compatible application.
-- The relay started by `ApplicationNode` is a standard SCP relay (ADR-004). It accepts connections from any SCP client, not just the local identity. Other identities can use this relay for their contexts.
-- The node publishes its key-event record and its service record on `.build()` and on relay URL changes. **It does not continuously re-publish**, and it runs the conditional re-publication `09-security-model.md` §9.7.4.2 R10 states on the cadence that rule sets. The operator configuring a node therefore budgets a fetch per publication-set entry per cadence, which is the set R10's cadence ranges over and which is the union of the entries the node's own accepted service record names and the fallback set, and a publish at none of them until an entry stops holding the record.
+- The relay started by `ApplicationNode` is a standard SCP relay (ADR-004). It accepts connections from any SCP client, including the starting instance's own identities. Other identities can use this relay for their contexts.
+- The node publishes no record of its own. The operator's identity publishes its key-event log and its service record, with the node's `SCPNode` entry, when the node starts and when the node's URL changes, and runs the conditional re-publication `09-security-model.md` §9.7.4.2 R10 states on the cadence that rule sets. **It does not continuously re-publish.** The operator therefore budgets a fetch per publication-set entry per cadence, which is the set R10's cadence ranges over and which is the union of the entries the operator's own accepted service record names and the fallback set, and a publish at none of them until an entry stops holding the record.
 - `.well-known/scp` is dynamically generated from node state. Registering a broadcast context on the node automatically makes it appear in `.well-known/scp` responses.
-- The node's identity is a full SCP identity. It can create contexts, join contexts, send messages — it is a protocol participant, not just infrastructure.
+- A node is infrastructure and never a participant: it holds no key, has no identity and signs nothing. The `SCP` instance that starts it creates contexts, joins contexts and sends messages under its own identities.
 
 ## 18.7 Federation
 
@@ -415,20 +410,18 @@ End-to-end deployment of an SCP-enabled agent on a dedicated machine:
 2. Agent runs:
    let node = ApplicationNode::builder()
        .domain("agent.example.com")
-       .generate_identity()
        .build()
        .await?;
 
    This:
    a. Creates SqliteStorage at default path
-   b. Generates a new identity
-   c. Starts relay server at wss://agent.example.com/scp/v1
-   d. Publishes the key-event record and the service record, whose SCPNode entry names this relay, to the relay network
-   e. Provisions TLS certificate via ACME
-   f. Serves .well-known/scp at https://agent.example.com/.well-known/scp
+   b. Starts relay server at wss://agent.example.com/scp/v1
+   c. The agent's identity, held by its `SCP` instance, writes this relay's URL into its service record as an SCPNode entry and publishes it
+   d. Provisions TLS certificate via ACME
+   e. Serves .well-known/scp at https://agent.example.com/.well-known/scp
 
 3. Agent creates contexts:
-   let broadcast = node.identity().create_context(
+   let broadcast = scp.create_context(   // the agent's SCP instance, not the node
        template: "public-broadcast",
    ).await?;
 
@@ -457,7 +450,7 @@ End-to-end deployment of an SCP-enabled agent on a dedicated machine:
 | `ScpUri` type | Phase 2 | Context URI parsing is foundational for addressability. No external dependencies. |
 | `WellKnownScp` type | Phase 2 | Data type for `.well-known/scp` serialization. No external dependencies. |
 | `TransportConfig` + relay bootstrap | Phase 2 | Extends `TransportManager` (ADR-012, multi-transport routing). Requires service-record publication. |
-| `scp-node` crate + `ApplicationNode` | Phase 2 | Requires relay server (ADR-004, the SCP native relay protocol), identity (ADR-063, the inception-derived key-event-log identity substrate), and transport (ADR-012). |
+| `scp-node` crate + `ApplicationNode` | Phase 2 | Requires relay server (ADR-004, the SCP native relay protocol) and transport (ADR-012). |
 | TLS provisioning (ACME) | Phase 2 | Required for `ApplicationNode` HTTPS. |
 | HTTP server (`.well-known` + relay upgrade) | Phase 2 | Required for web discovery and WebSocket relay. |
 

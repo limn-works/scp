@@ -496,7 +496,7 @@ The node's answer reaches the client as a `BRIDGE_DATA` on the session that carr
 
 **VAPID key.** Before it subscribes for a node, the client reads that node's VAPID public key from where ADR-004 has the node publish it: the `webpush_vapid_key` field of `node_config` in the node's `.well-known/scp` document, read under the rules of `18-addressability-and-deployment.md` §18.3.3. A node whose document carries no `webpush_vapid_key` sends no WebPush wakes, and the client registers no WebPush token with it. A node that serves no `.well-known/scp` document, such as a node reached through NAT traversal (§10.12), sends no WebPush wakes either. The client reads the key again each time a page of the application starts the client. When the key differs from the `applicationServerKey` of its subscription for that node, the client unsubscribes, subscribes again with the new key, and replaces the old token with the new one as **Token refresh** states. A `pushsubscriptionchange` event is also a token refresh: the client subscribes again with that node's current VAPID key and replaces the old token.
 
-**What a substituted VAPID key can do.** No signature binds the VAPID key to the node's identity: the client trusts the key as far as it trusts the TLS connection to the node's host, which is the connection it already publishes and subscribes over (`18-addressability-and-deployment.md` §18.3.3). Nodes are untrusted, so this paragraph assumes the operator, or a party serving the document in the operator's place, publishes a key of its choosing.
+**What a substituted VAPID key can do.** No signature binds the VAPID key to the node or to its operator's identity: the client trusts the key as far as it trusts the TLS connection to the node's host, which is the connection it already publishes and subscribes over (`18-addressability-and-deployment.md` §18.3.3). Nodes are untrusted, so this paragraph assumes the operator, or a party serving the document in the operator's place, publishes a key of its choosing.
 - **A key the node does not hold.** The push service answers the node's wakes with `403`, the 3-failure rule removes the registration, and the browser receives no wakes from that node. A node can already withhold every wake, so the substitution costs availability only.
 - **A key a third party holds.** That party, given the token the node stores (endpoint, `p256dh`, `auth`), can push to the browser at any rate, outside any limit the node applies to its own wakes. Each push makes the service worker show the constant notification, and each push carrying `{"scp":"1"}` makes an open page pull from its nodes. The node operator holds the same power with its real key and the stored token, so the substitution hands that power to whoever the operator chooses and to no one the operator did not choose.
 - **What no key gives.** The notification text is constant, so no key holder chooses what the screen shows. A push carries nothing the client reads beyond the receipt rule, and the client verifies every record it pulls, so no key holder learns a context, forges a record or impersonates a sender.
@@ -892,7 +892,7 @@ Peers that fail to connect to a stale node address re-resolve the identity's ser
 ```rust
 impl ApplicationNodeBuilder {
     /// Zero-config NAT-traversed mode. No domain, no TLS, no .well-known/scp.
-    /// Probes NAT, attempts Tiers 1-3, publishes a ws:// node URL in the service record.
+    /// Probes NAT, attempts Tiers 1-3, and the operator's identity writes a ws:// node URL into its service record.
     pub fn no_domain(mut self) -> Self;
 
     /// Override the STUN endpoint used for NAT type probing.
@@ -912,14 +912,14 @@ impl ApplicationNodeBuilder {
 3. Attempt Tier 1 (UPnP/NAT-PMP port mapping).
 4. If Tier 1 fails and NAT is non-symmetric, attempt Tier 2 (STUN hole punching).
 5. If Tier 2 fails or NAT is symmetric, register with a bridge node (Tier 3).
-6. Publish the service record with a `ws://` node URL (Tiers 1-2) or a `wss://` bridge URL (Tier 3).
-7. Do NOT serve `.well-known/scp` — there is no domain to serve it from. Discovery runs through the identity's service record on the SCP node network alone (`03-identity.md` §3.10.13).
+6. The operator's identity writes a `ws://` node URL (Tiers 1-2) or a `wss://` bridge URL (Tier 3) into its service record.
+7. Do NOT serve `.well-known/scp` — there is no domain to serve it from. Discovery runs through the operator's service record on the SCP node network alone (`03-identity.md` §3.10.13).
 
 **Behavior when `.domain()` is set:**
 
 1. Attempt domain-based deployment first: ACME TLS provisioning, `wss://` WebSocket endpoint, `.well-known/scp` generation.
 2. Verify DNS resolves correctly and the ACME challenge completes.
-3. If domain-based deployment succeeds, use Tier 4. Serve `.well-known/scp`. Publish a `wss://` node URL in the service record.
+3. If domain-based deployment succeeds, use Tier 4. Serve `.well-known/scp`. The operator's identity writes a `wss://` node URL into its service record.
 4. If domain-based deployment fails (DNS misconfigured, ACME challenge fails, port 80/443 unreachable), log the failure and fall through to `.no_domain()` behavior (steps 1-7 above).
 5. The SDK re-attempts domain-based deployment periodically (recommended: every 30 minutes) in case conditions change (DNS propagation completes, port becomes reachable).
 
