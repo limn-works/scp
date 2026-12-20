@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use scp_did::DID;
 use scp_event_log::leaf::{Actor, ContextLeafInputs, Event};
 use scp_event_log::payload::{
-    GovernanceActionExecutedPayload, MemberResetPayload, MembershipChangePayload,
-    TtlExtendedPayload, encode_payload,
+    ContextExpiredPayload, GovernanceActionExecutedPayload, MemberResetPayload,
+    MembershipChangePayload, TtlExtendedPayload, encode_payload,
 };
 use scp_event_log::{EventPayload, EventType};
 
@@ -220,6 +220,16 @@ fn ttl_extended(sequence: u64, old: u64, new: u64) -> BoxResult<Event> {
             proposal_id: [9; 32],
             consenting_members: vec![A.to_owned()],
         })?,
+    )
+}
+
+/// A `ContextExpired` leaf whose payload is `[deadline_unix]`, the form
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 fixes.
+fn expired(sequence: u64, deadline_unix: u64) -> BoxResult<Event> {
+    leaf(
+        EventType::ContextExpired,
+        sequence,
+        encode_payload(&ContextExpiredPayload { deadline_unix })?,
     )
 }
 
@@ -677,11 +687,7 @@ fn ttl_extended_from_another_deadline_is_refused() -> TestResult {
 #[test]
 fn context_expired_closes_at_its_sequence() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_leaf(&leaf(
-        EventType::ContextExpired,
-        3,
-        EventPayload::default(),
-    )?)?;
+    state.apply_leaf(&expired(3, TTL)?)?;
     assert_eq!(state.closed_at(), Some(3));
     let err = refuse(
         &mut state,
@@ -690,6 +696,53 @@ fn context_expired_closes_at_its_sequence() -> TestResult {
     assert!(matches!(
         err,
         GovernanceStateError::AlreadyClosed { closed_at: 3 }
+    ));
+    Ok(())
+}
+
+#[test]
+fn context_expired_at_another_deadline_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    let err = refuse(&mut state, &expired(3, TTL + 1)?)?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::ExpiryMismatch {
+            held: TTL,
+            leaf_deadline: 1_001
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn context_expired_with_an_empty_payload_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    let err = refuse(
+        &mut state,
+        &leaf(EventType::ContextExpired, 3, EventPayload::default())?,
+    )?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::Payload {
+            event_type: EventType::ContextExpired,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn context_expired_with_trailing_bytes_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    let mut payload = encode_payload(&ContextExpiredPayload { deadline_unix: TTL })?;
+    payload.data.push(0x00);
+    let err = refuse(&mut state, &leaf(EventType::ContextExpired, 3, payload)?)?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::Payload {
+            event_type: EventType::ContextExpired,
+            ..
+        }
     ));
     Ok(())
 }
@@ -1678,10 +1731,7 @@ fn close_context_closes_at_its_sequence() -> TestResult {
         &GovernanceAction::CloseContext { reason: None },
     )?)?;
     assert_eq!(state.closed_at(), Some(3));
-    let err = refuse(
-        &mut state,
-        &leaf(EventType::ContextExpired, 4, EventPayload::default())?,
-    )?;
+    let err = refuse(&mut state, &expired(4, TTL)?)?;
     assert!(matches!(
         err,
         GovernanceStateError::AlreadyClosed { closed_at: 3 }
@@ -2421,9 +2471,8 @@ leaf_outcomes! {
     PseudonymRotationPolicyModified => NotDerived,
 }
 
-/// Each leaf carries a payload no event type decodes, so an applied type
-/// other than `ContextExpired`, which reads no payload, reaches its decoder
-/// and is refused with a payload error naming it.
+/// Each leaf carries a payload no event type decodes, so every applied type
+/// reaches its decoder and is refused with a payload error naming it.
 #[test]
 fn every_event_type_takes_the_outcome_the_table_gives() -> TestResult {
     assert_eq!(LEAF_OUTCOMES.len(), 78);
@@ -2433,10 +2482,6 @@ fn every_event_type_takes_the_outcome_the_table_gives() -> TestResult {
         let before = state.clone();
         let leaf = leaf(event_type, 3, EventPayload { data: vec![0xc1] })?;
         match outcome {
-            LeafOutcome::Applied if event_type == EventType::ContextExpired => {
-                state.apply_leaf(&leaf)?;
-                assert_eq!(state.closed_at(), Some(3));
-            }
             LeafOutcome::Applied => {
                 let err = refuse(&mut state, &leaf)?;
                 assert!(
@@ -2499,7 +2544,7 @@ fn every_applied_leaf_after_a_close_is_refused() -> TestResult {
         reset(4, B)?,
         ttl_extended(4, TTL, 5_000)?,
         executed(4, 2, &GovernanceAction::RotateContentKeys { reason: None })?,
-        leaf(EventType::ContextExpired, 4, EventPayload::default())?,
+        expired(4, TTL)?,
     ] {
         let err = refuse(&mut state, &leaf)?;
         assert!(
@@ -2514,10 +2559,7 @@ fn every_applied_leaf_after_a_close_is_refused() -> TestResult {
 #[test]
 fn context_expired_without_a_ttl_deadline_is_refused() -> TestResult {
     let mut state = no_ttl_roster()?;
-    let err = refuse(
-        &mut state,
-        &leaf(EventType::ContextExpired, 3, EventPayload::default())?,
-    )?;
+    let err = refuse(&mut state, &expired(3, TTL)?)?;
     assert!(matches!(
         err,
         GovernanceStateError::NoTtlDeadline {

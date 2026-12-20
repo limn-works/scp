@@ -122,6 +122,9 @@ pub enum EventType {
     /// Context was permanently closed.
     ContextClosed,
     /// Context expired due to TTL.
+    ///
+    /// Payload (positional `MessagePack`): `deadline_unix: u64`. See
+    /// [`crate::payload::ContextExpiredPayload`].
     ContextExpired,
     /// A member joined the context.
     MemberJoined,
