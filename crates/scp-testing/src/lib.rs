@@ -24,6 +24,9 @@
 //!   feature, which this crate's own `[dev-dependencies]` turn on, so a
 //!   `cargo doc` run that builds no dev-dependencies documents no such module
 //!   and this line carries no link.
+//! - `nodes` — `AdversarialNode`, the node public-record store on loopback
+//!   behind a policy that misbehaves on the wire (SCP-367). Compiled only
+//!   under the `testing` feature, as `helpers` is.
 //!
 //! # Conformance macros
 //!
@@ -83,6 +86,10 @@ pub mod fullstack;
 // features and dev-dependencies"; the ADR states that rule for `scp-dht/testing` alone.
 #[cfg(feature = "testing")]
 pub mod helpers;
+// `nodes` holds `AdversarialNode`, a node that misbehaves on the wire for identity tests
+// (SCP-367); no shipped build may reach it, so it compiles only under `testing`.
+#[cfg(feature = "testing")]
+pub mod nodes;
 pub mod presets;
 pub mod relay;
 pub mod simulator;

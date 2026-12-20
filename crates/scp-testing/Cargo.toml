@@ -14,10 +14,10 @@ sqlite = ["scp-platform/sqlite"]
 filesystem = ["scp-platform/filesystem"]
 sync = ["scp-platform/sync"]
 combined = ["scp-transport/combined"]
-# Compiles `helpers`, the only module in this library that names `scp_identity`, `scp_dht`
-# or `scp_node`, turns on the three optional `[dependencies]` edges that name those crates,
-# and carries the two features that module's code needs, so this feature compiles the module
-# on its own: `scp-identity/testing` compiles the `DidDht::with_in_memory_custody` and
+# Compiles `helpers` and `nodes`, the only modules in this library that name `scp_identity`,
+# `scp_dht`, `scp_node`, `scp_relay_client` or `tokio_tungstenite`, turns on the five optional
+# `[dependencies]` edges that name those crates, and carries the two features `helpers` needs,
+# so this feature compiles both modules on their own: `scp-identity/testing` compiles the `DidDht::with_in_memory_custody` and
 # `DidDht::create_in_memory` constructors it calls (both `#[cfg(any(test, feature =
 # "testing"))]`), and `scp-dht/testing` compiles the `InMemoryDhtClient` its `TestDidDht`
 # alias names (the §17.17.3 resolve nullifier). The list is named `testing` because ADR-062,
@@ -31,6 +31,8 @@ testing = [
     "dep:scp-dht",
     "scp-dht/testing",
     "dep:scp-node",
+    "dep:scp-relay-client",
+    "dep:tokio-tungstenite",
 ]
 
 [dependencies]
@@ -60,13 +62,18 @@ scp-crypto = { path = "../scp-crypto" }
 # `conformance::next_set_custody` checks a change signature in either form with
 # `scp_kel::verify_indexed`, which scp-platform does not re-export.
 scp-kel = { path = "../scp-kel" }
-# Optional, default features. `helpers.rs` is the only module here that names `scp_node`,
-# so this crate's `testing` feature turns the edge on. `scp-node/allow_unencrypted_storage`
+# Optional, default features. `helpers.rs` and `nodes.rs` are the only modules here that
+# name `scp_node`, so this crate's `testing` feature turns the edge on. `scp-node/allow_unencrypted_storage`
 # gates `Node::start_for_testing` and `SelfSignedTlsProvider`, which no module in this
 # library names — `tests/integration/node.rs` and `tests/integration/sdk_usability.rs` are
 # the only consumers, so the feature rides on the `[dev-dependencies]` entry below.
 scp-node = { path = "../scp-node", default-features = false, optional = true }
 scp-transport = { path = "../scp-transport" }
+# Optional. `nodes.rs` is the only module here that speaks the node wire protocol: its
+# proxy decodes and encodes `ClientMessage` and `RelayMessage` over a WebSocket on each
+# side, so this crate's `testing` feature turns both edges on.
+scp-relay-client = { path = "../scp-relay-client", optional = true }
+tokio-tungstenite = { version = "0.24", features = ["connect"], optional = true }
 scp-event-log = { path = "../scp-event-log" }
 scp-protocol = { path = "../scp-protocol" }
 ed25519-dalek = { workspace = true }
@@ -324,6 +331,10 @@ path = "tests/integration/conformance.rs"
 [[test]]
 name = "ffi_conformance"
 path = "tests/integration/ffi_conformance.rs"
+
+[[test]]
+name = "adversarial_node"
+path = "tests/integration/adversarial_node.rs"
 
 [[test]]
 name = "test_double_gating"
