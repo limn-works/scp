@@ -7826,14 +7826,10 @@ mod tests {
             if !self.members.contains(m) || !self.roles.contains_key(role) {
                 return false;
             }
+            // A role assignment writes only the assignment; every suspension
+            // and block stays (`07-trust-validation-and-capabilities.md`
+            // §7.2.2).
             self.assignment.insert(m.to_owned(), role.to_owned());
-            let granted = self.granted(m);
-            if let Some(s) = self.suspended.get_mut(m) {
-                s.retain(|c| granted.contains(c));
-                if s.is_empty() {
-                    self.suspended.remove(m);
-                }
-            }
             true
         }
 
