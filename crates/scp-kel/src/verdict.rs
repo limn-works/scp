@@ -312,12 +312,13 @@ impl ResolvedState {
         crate::key_state_at(&self.chain, digest).map(|state| state.key_state().clone())
     }
 
-    /// Each event's preimage digest on the resolved chain, from the
-    /// inception to the head, read as
-    /// [`RetainedChain::event_digests`](crate::RetainedChain::event_digests)
-    /// reads it.
-    pub fn event_digests(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
-        self.chain.event_digests()
+    /// The `from` of the `Compromised` entry an event of the resolved chain
+    /// lists for `key`, a SEC1 compressed point, wherever on the chain that
+    /// event sits, or `None` (`09-security-model.md` §9.7.1, the log-anchored
+    /// class's first-seen test). One lookup, whatever the chain's length.
+    #[must_use]
+    pub fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
+        self.chain.compromised_from(key)
     }
 
     /// The commitment the latest reveal-authorized event fixed, or the

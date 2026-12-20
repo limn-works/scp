@@ -35,8 +35,9 @@ pub(crate) trait KeyStateSource {
     /// The key state at the chain's event whose preimage digest is `digest`.
     fn key_state_at(&self, digest: &[u8; 32]) -> Result<KeyState, NotOnChain>;
 
-    /// Each event's preimage digest, from the inception to the head.
-    fn event_digests(&self) -> impl Iterator<Item = [u8; 32]> + '_;
+    /// The `from` of the `Compromised` entry an event of the chain lists
+    /// for `key`, wherever on the chain it sits.
+    fn compromised_from(&self, key: &[u8; 33]) -> Option<u64>;
 }
 
 impl KeyStateSource for ResolvedState {
@@ -52,8 +53,8 @@ impl KeyStateSource for ResolvedState {
         Self::key_state_at(self, digest)
     }
 
-    fn event_digests(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
-        Self::event_digests(self)
+    fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
+        Self::compromised_from(self, key)
     }
 }
 
@@ -70,8 +71,8 @@ impl KeyStateSource for RetainedChain {
         Self::key_state_at(self, digest)
     }
 
-    fn event_digests(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
-        Self::event_digests(self)
+    fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
+        Self::compromised_from(self, key)
     }
 }
 
@@ -139,33 +140,11 @@ pub(crate) fn active_at(
         .map_err(|_| AnchoredKeyError::HeadNotOnChain)?;
     let entry = active_entry(&state.keys)?;
     let key = P256PublicKey::from_sec1(&entry.key).map_err(|_| AnchoredKeyError::ActiveKey)?;
-    Ok(
-        compromised_from(resolved, &entry.key)?.map_or(AnchoredKey::Uncompromised(key), |from| {
+    Ok(resolved
+        .compromised_from(&entry.key)
+        .map_or(AnchoredKey::Uncompromised(key), |from| {
             AnchoredKey::Compromised { key, from }
-        }),
-    )
-}
-
-/// The `from` of the first `Compromised` entry any event of `resolved`'s
-/// chain lists for `key`. Each event's key list names a dropped key only in
-/// the event that drops it (§9.7.4.2 R8), so the walk reads every event.
-fn compromised_from(
-    resolved: &impl KeyStateSource,
-    key: &[u8; 33],
-) -> Result<Option<u64>, AnchoredKeyError> {
-    for digest in resolved.event_digests() {
-        let state = resolved
-            .key_state_at(&digest)
-            .map_err(|_| AnchoredKeyError::HeadNotOnChain)?;
-        if let Some(entry) = state
-            .keys
-            .iter()
-            .find(|entry| entry.key == *key && entry.condition == KeyCondition::Compromised)
-        {
-            return Ok(Some(entry.compromised_from));
-        }
-    }
-    Ok(None)
+        }))
 }
 
 /// The current-key class: the `#active` key `Current` at the head of
@@ -279,13 +258,16 @@ mod tests {
 
     /// §9.7.1 "The class reads that entry wherever on the chain it sits": a
     /// key a later `KeyState` drops `Compromised` reads as `Compromised` at
-    /// a head where it was `Current`, from both sources; a key dropped
+    /// a head where it was `Current`, from both sources, with a further
+    /// rotation standing above the dropping event; a key dropped
     /// `Superseded` reads as uncompromised.
     #[test]
     fn a_later_compromised_entry_is_named() -> TestResult {
         let alice = incept(0x51, 0x52, 0x53)?;
         let first_head = alice.head;
-        let compromised = alice.rotate_dropping(0x54, KeyCondition::Compromised)?;
+        let compromised = alice
+            .rotate_dropping(0x54, KeyCondition::Compromised)?
+            .rotate(0x55)?;
         let expected = AnchoredKey::Compromised {
             key: key(0x52).public_key(),
             from: 1,
@@ -312,7 +294,7 @@ mod tests {
                 &compromised.identifier,
                 &compromised.head
             )?,
-            AnchoredKey::Uncompromised(key(0x54).public_key())
+            AnchoredKey::Uncompromised(key(0x55).public_key())
         );
         let superseded = incept(0x51, 0x52, 0x53)?.rotate(0x54)?;
         assert_eq!(

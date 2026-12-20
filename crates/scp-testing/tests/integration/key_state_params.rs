@@ -200,7 +200,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/retained.rs",
         "impl RetainedChain",
-        "9f45148475cffb8da329138e6fd82a27dd0104791feca1132a1348ecc65d56a4",
+        "5a668f1b60039c05bfc594b656f0e89d257a2d4117429b790e3dec6922f8a00b",
         "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
     ),
     allow(
@@ -212,19 +212,19 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-protocol/src/crypto/anchored_key.rs",
         "trait KeyStateSource",
-        "794f71e794aeb196689a51265576987b04cb3dfd856a0cda284d4099c77aae15",
+        "994ee30e528c523ced336abd4a73ca6bd8e529ab2790df6ffcd9de22879a39d4",
         "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
     ),
     allow(
         "crates/scp-protocol/src/crypto/anchored_key.rs",
         "impl KeyStateSource for ResolvedState",
-        "abb1df8fc9bbcb65d81ce5f20a759fc366acb1fbee25791d1d518f7f83fb32d5",
+        "56f83eef160f1ed0c45608d59d21777fcfc18dc83d68164273acd2f2d4a29e15",
         "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
     ),
     allow(
         "crates/scp-protocol/src/crypto/anchored_key.rs",
         "impl KeyStateSource for RetainedChain",
-        "77710dbd764fb1eaf08b7a7862351a329f8f15583220856af9b13d30b76774ee",
+        "a6302efa85a50b5f5ecfc4499bde50d35c6a6417f011c97e019c6124ab7cd199",
         "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
     ),
     allow(
@@ -296,7 +296,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/verdict.rs",
         "impl ResolvedState",
-        "ed0e611fc5f96f1a91f9743fc06a74d62c87d473baad9e40bc30b89880e2f5a7",
+        "1e1f2ed91112155dd67a7a91dcf99f84e2ce906df474190d61367aac963126a7",
         "`key_state` and `key_state_at` return states of the chain resolution accepted; takes none in",
     ),
     allow(
