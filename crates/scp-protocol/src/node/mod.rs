@@ -25,8 +25,8 @@ pub use kind::{
     KEY_PACKAGE_SET_FRAME_VERSION, NODE_LIST_FRAME_VERSION, NodeRecordKind, classify_node_record,
 };
 pub use service::{
-    EncodedServiceRecord, IDENTITY_PRIVATE_STATE_TYPE, SCP_NODE_TYPE, SERVICE_RECORD_FRAME_VERSION,
-    ServiceEntry, ServiceRecord, ServiceRecordDecodeError, ServiceRecordEncodeError,
-    ServiceRecordFrame, ServiceRecordVerifyError, VerifiedServiceRecord,
+    AdmittedServiceRecord, EncodedServiceRecord, IDENTITY_PRIVATE_STATE_TYPE, SCP_NODE_TYPE,
+    SERVICE_RECORD_FRAME_VERSION, ServiceEntry, ServiceRecord, ServiceRecordDecodeError,
+    ServiceRecordEncodeError, ServiceRecordFrame, ServiceRecordVerifyError, VerifiedServiceRecord,
     decode_service_record_frame, encode_service_record, encode_service_record_frame,
 };

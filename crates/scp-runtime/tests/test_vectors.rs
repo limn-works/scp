@@ -31,9 +31,8 @@ use scp_crypto::p256::{
     P256Error, P256PublicKey, P256SecretKey, SeedLabel, sign_prehash_rfc6979, verify_prehash_strict,
 };
 use scp_did::{
-    ABSENT_BRIDGE_TARGET, BridgeEndpoint, BridgeTarget, CustodyType, DID, EntryRole,
-    FixedCommitment, Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole, KeyState, NodeUrl,
-    RelayService, SigningKeyId, StandingCommitment,
+    ABSENT_BRIDGE_TARGET, BridgeEndpoint, BridgeTarget, CustodyType, DID, Identifier, NodeUrl,
+    RelayService, SigningKeyId,
 };
 use scp_protocol::context::governance::wire;
 use scp_protocol::context::governance::{GovernanceAction, VoteType, vote_signing_digest};
@@ -54,6 +53,7 @@ use scp_protocol::node::{
     ServiceRecordVerifyError, decode_service_record_frame, encode_service_record,
     encode_service_record_frame, join_frame,
 };
+use scp_protocol::test_kel::{Identity, Inception, incept_from};
 use scp_protocol::trust::capability_definition::CapabilityDefinition;
 use scp_protocol::trust::capability_registry::MinCases;
 use scp_protocol::trust::challenge::{
@@ -1788,41 +1788,27 @@ fn vector_48_frame(fields: &[u8]) -> Vec<u8> {
     )
 }
 
-/// A key state whose `#active`, the service-record role's key, is
-/// `REFERENCE_KEYS[active]`, beside root member 0 and a host key: Vector 48's
-/// designation when `active` is 1, §25.2's secondary key.
-fn vector_48_key_state(active: usize) -> KeyState {
-    let listed = |index: usize, role: EntryRole| KeyEntry {
-        key: unhex(REFERENCE_KEYS[index].2).try_into().unwrap(),
-        role,
-        condition: KeyCondition::Current,
-        compromised_from: 0,
-        custody_type: CustodyType::Software,
-        key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-    };
-    KeyState {
-        root_threshold: 1,
-        keys: vec![
-            listed(0, EntryRole::RootMember),
-            listed(active, EntryRole::Active),
-            listed(
-                2,
-                EntryRole::Host {
-                    wrap_key: unhex(REFERENCE_KEYS[0].2).try_into().unwrap(),
-                },
-            ),
-        ],
-        service_key_role: KeyRole::Active,
-        delegator: Identifier::ZERO,
-        standing_commitment: StandingCommitment::Fixed(FixedCommitment {
-            commitments: Vec::new(),
-            next_threshold: 1,
-        }),
-    }
-}
+/// Spec 25 Vector 47a's commitment, the one next key Vector 41 commits to.
+const V47A_COMMITMENT_HEX: &str =
+    "421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb";
 
-fn vector_48_identifier() -> Identifier {
-    Identifier::from_bytes(unhex32(V48_IDENTIFIER_HEX))
+/// Vector 41's log: root member 0 (§25.2's reference key) signs, in the raw
+/// form, an inception listing it and `#active`, §25.2's secondary key, both
+/// `Passkey`, committing to Vector 47a. Its identifier is Vector 48's.
+fn vector_41_identity() -> Identity {
+    let identity = incept_from(Inception {
+        root: reference_key_at(0),
+        active: unhex(REFERENCE_KEYS[1].2).try_into().unwrap(),
+        host: None,
+        commitment: unhex32(V47A_COMMITMENT_HEX),
+        custody_type: CustodyType::Passkey,
+    })
+    .unwrap();
+    assert_eq!(
+        hex::encode(identity.identifier.as_bytes()),
+        V48_IDENTIFIER_HEX
+    );
+    identity
 }
 
 /// `fields` with `extra` inserted at byte `at`.
@@ -1855,11 +1841,12 @@ fn vector_48_entries_preimage_and_hash() {
     );
 }
 
-/// The writer's join of Vector 48's record and printed signature yields the
-/// printed frame, verified under the key the state designates, §25.2's
-/// secondary key (Vector 47b's point). A reader's decode and verify of that
-/// frame yields the same record, and a state designating Vector 41's root
-/// member 0, the reference key, refuses it.
+/// The writer's join of Vector 48's record and printed signature, under the
+/// state a resolution of Vector 41's log accepts, yields the printed frame,
+/// verified under the key that state designates, §25.2's secondary key
+/// (Vector 47b's point). A reader's decode and verify of that frame yields
+/// the same record, and the state after the log rotates `#active` away
+/// refuses it.
 #[test]
 fn vector_48_signature_verifies_under_the_designated_key() {
     let encoded = encode_service_record(&vector_48_record()).unwrap();
@@ -1870,8 +1857,9 @@ fn vector_48_signature_verifies_under_the_designated_key() {
         "RFC 6979 under the secondary key"
     );
     let signature: [u8; 64] = unhex(V48_SIGNATURE_HEX).try_into().unwrap();
-    let written =
-        encode_service_record_frame(encoded, &signature, &vector_48_key_state(1)).unwrap();
+    let identity = vector_41_identity();
+    let resolved = identity.resolved().unwrap();
+    let written = encode_service_record_frame(encoded, &signature, &resolved).unwrap();
     assert_eq!(
         written.frame(),
         vector_48_frame(&vector_48_fields()).as_slice()
@@ -1882,12 +1870,9 @@ fn vector_48_signature_verifies_under_the_designated_key() {
         "the designated key"
     );
     let frame = decode_service_record_frame(written.frame()).unwrap();
+    assert_eq!(frame.verify(&resolved), Ok(written));
     assert_eq!(
-        frame.verify(&vector_48_identifier(), &vector_48_key_state(1)),
-        Ok(written)
-    );
-    assert_eq!(
-        frame.verify(&vector_48_identifier(), &vector_48_key_state(0)),
+        frame.verify(&identity.rotate(7).unwrap().resolved().unwrap()),
         Err(ServiceRecordVerifyError::Signature(
             P256Error::VerificationFailed
         ))
@@ -1900,7 +1885,7 @@ fn vector_48_signature_verifies_under_the_designated_key() {
 fn vector_48_decoder_reparses_entries() {
     let frame = decode_service_record_frame(&vector_48_frame(&vector_48_fields())).unwrap();
     let read = frame
-        .verify(&vector_48_identifier(), &vector_48_key_state(1))
+        .verify(&vector_41_identity().resolved().unwrap())
         .unwrap();
     let record = vector_48_record();
     assert_eq!(read.identifier(), record.identifier);
@@ -1979,7 +1964,7 @@ fn vector_48_relay_era_fields_refused() {
 fn vector_48_node_urls_skip_entry_3() {
     let frame = decode_service_record_frame(&vector_48_frame(&vector_48_fields())).unwrap();
     let urls = frame
-        .verify(&vector_48_identifier(), &vector_48_key_state(1))
+        .verify(&vector_41_identity().resolved().unwrap())
         .unwrap()
         .node_urls();
     let urls: Vec<&str> = urls.iter().map(NodeUrl::as_str).collect();

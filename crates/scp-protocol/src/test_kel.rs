@@ -82,17 +82,58 @@ fn unit(encoded: &EncodedPreimage, root: &P256SecretKey) -> TestResult<Vec<u8>> 
 ///
 /// A signing, encoding or key-event-log error, boxed.
 pub fn incept(root_seed: u8, active_seed: u8, next_seed: u8) -> TestResult<Identity> {
-    let root = key(root_seed);
+    incept_from(Inception {
+        root: key(root_seed),
+        active: point(active_seed),
+        host: None,
+        commitment: prerotation_commitment(&point(next_seed)),
+        custody_type: CustodyType::Software,
+    })
+}
+
+/// What [`incept_from`] writes: one root member at threshold 1, one
+/// `#active` key, an optional host key with its wrapping key, and a
+/// commitment to one next key, every key declared in `custody_type`.
+pub struct Inception {
+    /// The root member's key, which signs the inception.
+    pub root: P256SecretKey,
+    /// The `#active` key.
+    pub active: [u8; 33],
+    /// A host key and its host wrapping key, listed after `#active`.
+    pub host: Option<([u8; 33], [u8; 33])>,
+    /// The commitment to the next key.
+    pub commitment: [u8; 32],
+    /// The custody every key declares.
+    pub custody_type: CustodyType,
+}
+
+/// The inception [`Inception`] describes, signed by its root member.
+///
+/// # Errors
+///
+/// A signing, encoding or key-event-log error, boxed.
+pub fn incept_from(inception: Inception) -> TestResult<Identity> {
+    let Inception {
+        root,
+        active,
+        host,
+        commitment,
+        custody_type,
+    } = inception;
+    let declared = |key, role| KeyEntry {
+        custody_type,
+        ..entry(key, role, KeyCondition::Current)
+    };
+    let mut keys = vec![
+        declared(root.public_key().to_compressed(), EntryRole::RootMember),
+        declared(active, EntryRole::Active),
+    ];
+    if let Some((host_key, wrap_key)) = host {
+        keys.push(declared(host_key, EntryRole::Host { wrap_key }));
+    }
     let snapshot = KeyStateSnapshot {
         root_threshold: 1,
-        keys: vec![
-            entry(
-                point(root_seed),
-                EntryRole::RootMember,
-                KeyCondition::Current,
-            ),
-            entry(point(active_seed), EntryRole::Active, KeyCondition::Current),
-        ],
+        keys,
         service_key_role: KeyRole::Active,
         delegator: Identifier::ZERO,
     };
@@ -101,8 +142,8 @@ pub fn incept(root_seed: u8, active_seed: u8, next_seed: u8) -> TestResult<Ident
         key_state: snapshot.clone(),
         continuation: Continuation::FixesCommitment(FixedCommitment {
             commitments: vec![CommitmentEntry {
-                commitment: prerotation_commitment(&point(next_seed)),
-                custody_type: CustodyType::Software,
+                commitment,
+                custody_type,
                 key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
             }],
             next_threshold: 1,
@@ -246,6 +287,26 @@ impl Identity {
                 .cloned()
                 .ok_or_else(|| format!("expected one chain, got {chains:?}").into()),
             other => Err(format!("expected a valid chain, got {other:?}").into()),
+        }
+    }
+
+    /// The one chain a node's retained log holds after admitting the log's
+    /// units, as a store admits them (§9.10.12).
+    ///
+    /// # Errors
+    ///
+    /// A key-event-log error, boxed.
+    pub fn retained(&self) -> TestResult<scp_kel::RetainedChain> {
+        let mut log = scp_kel::RetainedLog::new(self.identifier);
+        let units: Vec<&[u8]> = self.units.iter().map(Vec::as_slice).collect();
+        match log.admit(&units)? {
+            scp_kel::HoldOutcome::AcceptedExtended { .. } => {}
+            other => return Err(format!("expected the first chain held, got {other:?}").into()),
+        }
+        let mut chains = log.retained();
+        match (chains.pop(), chains.is_empty()) {
+            (Some(chain), true) => Ok(chain),
+            _ => Err("expected one retained chain".into()),
         }
     }
 
