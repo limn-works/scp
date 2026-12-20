@@ -636,7 +636,7 @@ This section tabulates the wire format for all economy protocol types that cross
 
 | Wire Representation | Type | Notes |
 |---------------------|------|-------|
-| JSON | `string` (3-4 chars) | e.g., `"USD"`, `"BTC"`, `"USDC"` |
+| JSON | `string` (3 or 4 bytes from 0x21 to 0x7E) | e.g., `"USD"`, `"BTC"`, `"USDC"` |
 | MessagePack | `bin 4` | 4 raw bytes, null-padded |
 
 **JSON encoding note:** JSON representations MUST use the trimmed currency string without null-byte padding (e.g., `"USD"`, not `"USD\u0000"`). Null-padding to 4 bytes is applied only in MessagePack/binary encoding. This avoids parser-compatibility issues across implementations, since many JSON parsers reject or mishandle embedded null bytes in strings.

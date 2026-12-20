@@ -165,6 +165,17 @@ pub struct TtlExtendedPayload {
     pub consenting_members: Vec<String>,
 }
 
+/// Payload for [`EventType::ContextExpired`] (§5.10 TTL close).
+///
+/// The positional array `[deadline_unix]` that
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 fixes, whose
+/// one field is the context's `ttl_deadline`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextExpiredPayload {
+    /// The TTL deadline the context closed at (Unix seconds).
+    pub deadline_unix: u64,
+}
+
 /// Payload for
 /// [`EventType::RecoveryEpochAdvanced`](crate::EventType::RecoveryEpochAdvanced)
 /// (§9.12 step 2 MLS group-epoch advance during trust recovery).
@@ -629,6 +640,17 @@ mod tests {
         let encoded = encode_payload(&p).unwrap();
         assert_positional_array(&encoded.data, 4);
         let decoded: TtlExtendedPayload = decode_payload(&encoded).unwrap();
+        assert_eq!(p, decoded);
+    }
+
+    #[test]
+    fn context_expired_round_trip() {
+        let p = ContextExpiredPayload {
+            deadline_unix: 1_700_000_000,
+        };
+        let encoded = encode_payload(&p).unwrap();
+        assert_positional_array(&encoded.data, 1);
+        let decoded: ContextExpiredPayload = decode_payload(&encoded).unwrap();
         assert_eq!(p, decoded);
     }
 
