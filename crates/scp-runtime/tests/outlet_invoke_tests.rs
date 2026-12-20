@@ -44,6 +44,7 @@ fn test_role_state(creator_did: &str) -> ContextRoleState {
     ContextRoleState::new(
         "ctx-test",
         creator_did,
+        scp_protocol::context::ContextMode::Encrypted,
         test_ceiling(),
         vec![],
         &scp_clock::SystemClock,

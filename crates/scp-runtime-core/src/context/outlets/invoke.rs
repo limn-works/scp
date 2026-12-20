@@ -6405,6 +6405,7 @@ mod tests {
         ContextRoleState::new(
             "ctx-test",
             creator_did,
+            scp_protocol::context::ContextMode::Encrypted,
             test_ceiling(),
             vec![],
             &scp_clock::SystemClock,

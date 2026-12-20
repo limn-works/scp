@@ -101,6 +101,7 @@ fn majority() -> GovernanceModelConfig {
 
 fn genesis(model: GovernanceModelConfig) -> GenesisGovernance {
     GenesisGovernance {
+        mode: ContextMode::Encrypted,
         custom_roles: vec![voter_role()],
         ceiling: ceiling(),
         model,
@@ -2796,6 +2797,7 @@ fn two_role_changes_keep_a_suspension_in_the_context_role_state() -> TestResult 
     let mut roles = ContextRoleState::new(
         "ctx-red-002",
         A,
+        ContextMode::Encrypted,
         ceiling(),
         Vec::new(),
         &scp_clock::SystemClock,
@@ -2834,6 +2836,7 @@ fn context_role_state_rejects_a_repeated_custom_role_name() {
         ContextRoleState::new(
             "ctx-roles",
             A,
+            ContextMode::Encrypted,
             ceiling(),
             vec![reviewer(), reviewer()],
             &scp_clock::SystemClock,
