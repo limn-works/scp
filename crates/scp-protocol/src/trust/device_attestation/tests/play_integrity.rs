@@ -256,6 +256,7 @@ fn reference_active_state(root_seed: [u8; 32], active_seed: [u8; 32]) -> BoxResu
         compromised_from: 0,
         custody_type: CustodyType::Software,
         key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        host_wrap_key: None,
     };
     let encoded = encode_preimage(&EventPreimage::inception(InceptionFields {
         root_group: SignerGroup {

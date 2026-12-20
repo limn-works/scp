@@ -892,10 +892,10 @@ fn assert_unknown(
 #[test]
 fn unregistered_role_names_the_role_field() -> TestResult {
     assert_unknown(
-        &v41_with(ENTRY_0 + ROLE, 0x03)?,
+        &v41_with(ENTRY_0 + ROLE, 0x04)?,
         DidDiscriminatorField::Role,
         DiscriminatorKind::KeyRole,
-        0x03,
+        0x04,
     )
 }
 
@@ -945,10 +945,10 @@ fn unregistered_key_algorithm_names_the_key_algorithm_field() -> TestResult {
 #[test]
 fn unregistered_service_key_role_names_the_service_key_role_field() -> TestResult {
     assert_unknown(
-        &v41_with(SERVICE_KEY_ROLE, 0x03)?,
+        &v41_with(SERVICE_KEY_ROLE, 0x04)?,
         DidDiscriminatorField::ServiceKeyRole,
         DiscriminatorKind::KeyRole,
-        0x03,
+        0x04,
     )
 }
 

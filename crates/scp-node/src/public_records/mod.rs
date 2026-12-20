@@ -523,6 +523,7 @@ mod tests {
                 compromised_from: 0,
                 custody_type: scp_did::CustodyType::Passkey,
                 key_algorithm: scp_did::KeyAlgorithm::EcdsaP256Sha256,
+                host_wrap_key: None,
             }
         }
 

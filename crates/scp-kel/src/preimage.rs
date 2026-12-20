@@ -34,8 +34,11 @@ use crate::event_codec::{EventHeader, HeaderGroup, HeaderPrefix, NamedSigner};
 const POINT_BYTES: usize = 33;
 /// A 32-byte digest or identifier.
 const DIGEST_BYTES: usize = 32;
-/// One snapshot key entry: key 33, role 1, condition 1, `compromised_from`
-/// 8, custody 1, algorithm 1 (§9.7.4.2, the key-state snapshot's order).
+/// One snapshot key entry of every role but `Host`: key 33, role 1,
+/// condition 1, `compromised_from` 8, custody 1, algorithm 1 (§9.7.4.2, the
+/// key-state snapshot's order). A `Host` entry carries its 33-byte
+/// `host_wrap_key` after these, so this is also the smallest entry, which
+/// the key-list count check reads.
 const KEY_ENTRY_BYTES: usize = 45;
 /// One continuation commitment entry: commitment 32, custody 1, algorithm 1
 /// (§9.7.4.2 field 12).
@@ -284,8 +287,10 @@ impl EncodedPreimage {
 /// or too long for its count, a form list whose length differs from its
 /// index list, an encoded event length over `MAX_EVENT_BYTES`, a signer
 /// group count its kind does not name, a field
-/// whose value would encode as that field's absent sentinel, or a nonzero
-/// `compromised_from` on an entry that is not `Compromised`.
+/// whose value would encode as that field's absent sentinel, a nonzero
+/// `compromised_from` on an entry that is not `Compromised`, or a key entry
+/// whose `host_wrap_key` is absent on a `Host` entry or present on another
+/// role's entry.
 pub fn encode_preimage(preimage: &EventPreimage) -> Result<EncodedPreimage, EncodeError> {
     let mut fields = Vec::new();
     let groups = write_fields(preimage, &mut fields)?;
@@ -493,6 +498,17 @@ fn write_snapshot(snapshot: &KeyStateSnapshot, out: &mut Vec<u8>) -> Result<(), 
         out.extend_from_slice(&entry.compromised_from.to_be_bytes());
         out.push(entry.custody_type.to_byte());
         out.push(entry.key_algorithm.to_byte());
+        match (entry.role, entry.host_wrap_key) {
+            (KeyRole::Host, Some(host_wrap_key)) => out.extend_from_slice(&host_wrap_key),
+            (KeyRole::RootMember | KeyRole::Active, None) => {}
+            (role @ KeyRole::Host, None)
+            | (role @ (KeyRole::RootMember | KeyRole::Active), Some(_)) => {
+                return Err(EncodeError::HostWrapKeyMismatch {
+                    entry: entry_index,
+                    role,
+                });
+            }
+        }
     }
     put_count(out, BodyList::Witnesses.into(), snapshot.witnesses.len())?;
     for witness in &snapshot.witnesses {
@@ -839,6 +855,13 @@ fn read_key_entry(reader: &mut Reader<'_>, entry_index: usize) -> Result<KeyEntr
         discriminator::<CustodyType>(reader, field, DidDiscriminatorField::CustodyType)?;
     let key_algorithm =
         discriminator::<KeyAlgorithm>(reader, field, DidDiscriminatorField::KeyAlgorithm)?;
+    // A `Host` entry carries its wrap key after the 45 bytes every entry
+    // carries, and no other role carries one, so no byte string decodes to
+    // an entry whose `host_wrap_key` presence disagrees with its role.
+    let host_wrap_key = match role {
+        KeyRole::Host => Some(reader.array(field)?),
+        KeyRole::RootMember | KeyRole::Active => None,
+    };
     Ok(KeyEntry {
         key,
         role,
@@ -846,6 +869,7 @@ fn read_key_entry(reader: &mut Reader<'_>, entry_index: usize) -> Result<KeyEntr
         compromised_from,
         custody_type,
         key_algorithm,
+        host_wrap_key,
     })
 }
 

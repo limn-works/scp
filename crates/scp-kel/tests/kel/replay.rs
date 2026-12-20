@@ -60,6 +60,7 @@ fn v41_key_state() -> Result<KeyState, Error> {
             compromised_from: 0,
             custody_type: CustodyType::Passkey,
             key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+            host_wrap_key: None,
         })
     };
     Ok(KeyState {

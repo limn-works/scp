@@ -631,7 +631,9 @@ pub(super) struct InceptionDraft {
     pub(super) witnessing_interval: u32,
 }
 
-/// A `Current` key entry, which carries no compromise position.
+/// A `Current` key entry, which carries no compromise position. Inception
+/// lists only the root member and `#active`, neither in the `Host` role, so
+/// no entry carries a host wrapping key (§9.7.4.2, "Key role").
 const fn current_entry(key: [u8; 33], role: KeyRole, custody_type: CustodyType) -> KeyEntry {
     KeyEntry {
         key,
@@ -640,6 +642,7 @@ const fn current_entry(key: [u8; 33], role: KeyRole, custody_type: CustodyType) 
         compromised_from: 0,
         custody_type,
         key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        host_wrap_key: None,
     }
 }
 

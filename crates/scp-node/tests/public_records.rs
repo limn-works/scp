@@ -74,6 +74,7 @@ const fn entry(key: [u8; 33], role: KeyRole) -> KeyEntry {
         compromised_from: 0,
         custody_type: CustodyType::Passkey,
         key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        host_wrap_key: None,
     }
 }
 

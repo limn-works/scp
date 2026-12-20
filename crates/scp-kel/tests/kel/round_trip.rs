@@ -58,7 +58,17 @@ fn custody() -> impl Strategy<Value = CustodyType> {
 }
 
 fn role() -> impl Strategy<Value = KeyRole> {
-    prop_oneof![Just(KeyRole::RootMember), Just(KeyRole::Active)]
+    prop_oneof![
+        Just(KeyRole::RootMember),
+        Just(KeyRole::Active),
+        Just(KeyRole::Host)
+    ]
+}
+
+/// The `host_wrap_key` §9.7.4.2 requires of an entry in `role`: a point
+/// exactly for a `Host` entry.
+fn wrap_for(role: KeyRole, wrap: [u8; 33]) -> Option<[u8; 33]> {
+    (role == KeyRole::Host).then_some(wrap)
 }
 
 fn form() -> impl Strategy<Value = SignatureForm> {
@@ -83,7 +93,8 @@ fn unpaired_group(max: usize) -> impl Strategy<Value = SignerGroup> {
         .prop_map(|(indices, forms)| SignerGroup { indices, forms })
 }
 
-/// A key entry whose `compromised_from` is nonzero only under `Compromised`.
+/// A key entry whose `compromised_from` is nonzero only under `Compromised`
+/// and whose `host_wrap_key` is present exactly on a `Host` entry.
 fn key_entry() -> impl Strategy<Value = KeyEntry> {
     let condition = prop_oneof![
         Just((KeyCondition::Current, 0u64)),
@@ -91,20 +102,22 @@ fn key_entry() -> impl Strategy<Value = KeyEntry> {
         Just((KeyCondition::Retired, 0u64)),
         any::<u64>().prop_map(|position| (KeyCondition::Compromised, position)),
     ];
-    (point(), role(), condition, custody()).prop_map(
-        |(key, role, (condition, compromised_from), custody_type)| KeyEntry {
+    (point(), role(), condition, custody(), point()).prop_map(
+        |(key, role, (condition, compromised_from), custody_type, wrap)| KeyEntry {
             key,
             role,
             condition,
             compromised_from,
             custody_type,
             key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+            host_wrap_key: wrap_for(role, wrap),
         },
     )
 }
 
-/// A key entry with any condition and any `compromised_from`, so the codec's
-/// "zero otherwise" rule is reached from both sides.
+/// A key entry with any condition, any `compromised_from` and a
+/// `host_wrap_key` sometimes present on the wrong role, so the codec's "zero
+/// otherwise" rule and its host-entry width are each reached from both sides.
 fn any_key_entry() -> impl Strategy<Value = KeyEntry> {
     let condition = prop_oneof![
         Just(KeyCondition::Current),
@@ -113,16 +126,28 @@ fn any_key_entry() -> impl Strategy<Value = KeyEntry> {
         Just(KeyCondition::Compromised),
     ];
     let compromised_from = prop_oneof![3 => Just(0u64), 1 => any::<u64>()];
-    (point(), role(), condition, compromised_from, custody()).prop_map(
-        |(key, role, condition, compromised_from, custody_type)| KeyEntry {
-            key,
-            role,
-            condition,
-            compromised_from,
-            custody_type,
-            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-        },
+    let wrong_presence = prop_oneof![4 => Just(false), 1 => Just(true)];
+    (
+        (point(), role(), condition, compromised_from, custody()),
+        (point(), wrong_presence),
     )
+        .prop_map(
+            |((key, role, condition, compromised_from, custody_type), (wrap, wrong_presence))| {
+                KeyEntry {
+                    key,
+                    role,
+                    condition,
+                    compromised_from,
+                    custody_type,
+                    key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+                    host_wrap_key: if wrong_presence {
+                        wrap_for(role, wrap).xor(Some(wrap))
+                    } else {
+                        wrap_for(role, wrap)
+                    },
+                }
+            },
+        )
 }
 
 /// A snapshot whose first key is a `Current` root member, so the root set
@@ -144,6 +169,7 @@ fn snapshot() -> impl Strategy<Value = KeyStateSnapshot> {
                     compromised_from: 0,
                     custody_type: root_custody,
                     key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+                    host_wrap_key: None,
                 }];
                 keys.extend(rest);
                 KeyStateSnapshot {

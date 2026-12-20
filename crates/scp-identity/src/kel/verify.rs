@@ -86,6 +86,7 @@ mod tests {
             compromised_from: 0,
             custody_type: CustodyType::Software,
             key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+            host_wrap_key: None,
         };
         let encoded = encode_preimage(&EventPreimage::inception(InceptionFields {
             root_group: SignerGroup {

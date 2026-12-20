@@ -248,8 +248,12 @@ pub struct Wire {
 pub const KIND_AT: usize = 0;
 /// Field 5's offset in [`Wire::head`].
 pub const STANDING_ROOT_AT: usize = 73;
-/// One snapshot entry's length, and the offsets of its discriminators.
+/// One snapshot entry's length for every role but `Host`, and the offsets
+/// of its discriminators (§9.7.4.2, the key-state snapshot's order).
 pub const ENTRY_LEN: usize = 45;
+/// A `Host` entry's length: the 45 bytes every entry carries, then its
+/// 33-byte `host_wrap_key`.
+pub const HOST_ENTRY_LEN: usize = 78;
 pub const ENTRY_ROLE: usize = 33;
 pub const ENTRY_CONDITION: usize = 34;
 pub const ENTRY_CUSTODY: usize = 43;
@@ -379,6 +383,11 @@ fn snapshot_bytes(snapshot: &KeyStateSnapshot) -> Vec<u8> {
         out.extend_from_slice(&entry.compromised_from.to_be_bytes());
         out.push(entry.custody_type.to_byte());
         out.push(entry.key_algorithm.to_byte());
+        // Written whenever the entry holds one, whatever its role, so a
+        // fixture can carry a wrap key on the wrong role.
+        if let Some(wrap) = &entry.host_wrap_key {
+            out.extend_from_slice(wrap);
+        }
     }
     out.extend_from_slice(&be32(snapshot.witnesses.len()));
     for witness in &snapshot.witnesses {
@@ -390,14 +399,25 @@ fn snapshot_bytes(snapshot: &KeyStateSnapshot) -> Vec<u8> {
     out
 }
 
-/// The offset of entry `entry`'s byte `at` in a snapshot segment.
+/// The bytes entry `entry` takes in a snapshot segment: 78 where it holds a
+/// wrap key and 45 otherwise, as [`Wire::of`] writes it.
+const fn entry_len(entry: &KeyEntry) -> usize {
+    if entry.host_wrap_key.is_some() {
+        HOST_ENTRY_LEN
+    } else {
+        ENTRY_LEN
+    }
+}
+
+/// The offset of entry `entry`'s byte `at` in a snapshot segment whose
+/// entries before it are 45 bytes each, none a `Host` entry.
 pub const fn entry_at(entry: usize, at: usize) -> usize {
     8 + entry * ENTRY_LEN + at
 }
 
 /// The offset of the service-key role in a snapshot segment.
-pub const fn service_role_at(snapshot: &KeyStateSnapshot) -> usize {
-    8 + snapshot.keys.len() * ENTRY_LEN + 4 + snapshot.witnesses.len() * 32 + 4
+pub fn service_role_at(snapshot: &KeyStateSnapshot) -> usize {
+    8 + snapshot.keys.iter().map(entry_len).sum::<usize>() + 4 + snapshot.witnesses.len() * 32 + 4
 }
 
 pub const fn entry(key: [u8; 33], role: KeyRole, condition: KeyCondition) -> KeyEntry {
@@ -408,6 +428,7 @@ pub const fn entry(key: [u8; 33], role: KeyRole, condition: KeyCondition) -> Key
         compromised_from: 0,
         custody_type: CustodyType::Passkey,
         key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        host_wrap_key: None,
     }
 }
 

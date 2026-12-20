@@ -12,6 +12,7 @@ mod construction;
 mod decode;
 mod event_codec;
 mod fixtures;
+mod host;
 mod key_event_signer;
 mod relation;
 mod replay;

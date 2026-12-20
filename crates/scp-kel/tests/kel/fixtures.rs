@@ -555,6 +555,7 @@ const fn current(key: [u8; 33], role: KeyRole, custody_type: CustodyType) -> Key
         compromised_from: 0,
         custody_type,
         key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        host_wrap_key: None,
     }
 }
 

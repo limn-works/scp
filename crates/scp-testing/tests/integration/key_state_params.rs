@@ -86,7 +86,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-did/src/key_state.rs",
         "struct KeyState",
-        "743e334d26e0beee3f4270e5d58de29275372989ba76e9691630755250d31fdb",
+        "42c9916ac584ec70f6f1afe85b124dec873d35f691cd7532f8bebbbe6bdc7524",
         "the defining item",
     ),
     allow(
@@ -176,7 +176,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/preimage.rs",
         "fn read_key_entry",
-        "c8fd2f49f7ac9a6387d4cd6f8bdb24f9784b367ae3f1aa0fb76118c3d97db356",
+        "8d598bc05144678b9d6e924fdadb20c5437bb8c4c1f2618373f74202d719ce23",
         "enum variant `EventKind::KeyState` / `BodyField::KeyState`, not the type",
     ),
     allow(

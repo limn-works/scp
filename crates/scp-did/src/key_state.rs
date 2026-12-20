@@ -108,6 +108,11 @@ name_bound_enum! {
         RootMember = 0x01,
         /// The Active Signing Key `#active`, the identity's one operational role.
         Active = 0x02,
+        /// A host key: attests only a context leaf and signs only the records
+        /// `05-contexts.md` §5.16.5 names. An identity may list several keys
+        /// `Current` in this role at once, and each entry carries a host
+        /// wrapping key.
+        Host = 0x03,
     }
 }
 
@@ -177,6 +182,10 @@ pub struct KeyEntry {
     pub custody_type: CustodyType,
     /// The key's algorithm.
     pub key_algorithm: KeyAlgorithm,
+    /// The host wrapping key, a 33-byte SEC1 compressed DHKEM(P-256) point
+    /// held in the same host custody as `key` (`05-contexts.md` §5.16.5,
+    /// "Host key"). Present exactly when `role` is [`KeyRole::Host`].
+    pub host_wrap_key: Option<[u8; 33]>,
 }
 
 /// One member of the next set's commitment list (`09-security-model.md`
@@ -229,8 +238,8 @@ pub enum StandingCommitment {
 pub struct KeyState {
     /// The signing threshold t of the standing root.
     pub root_threshold: u32,
-    /// One entry per key the state names: every root member and every
-    /// operational key.
+    /// One entry per key the state names: every root member, the `#active`
+    /// key, and every host key.
     pub keys: Vec<KeyEntry>,
     /// The designated witnesses, each a community-relay-list operator
     /// identifier.
@@ -282,7 +291,11 @@ mod tests {
     fn name_bound_enums_map_every_registered_byte_and_reject_the_rest() {
         assert_byte_table(
             DiscriminatorKind::KeyRole,
-            &[(KeyRole::RootMember, 0x01), (KeyRole::Active, 0x02)],
+            &[
+                (KeyRole::RootMember, 0x01),
+                (KeyRole::Active, 0x02),
+                (KeyRole::Host, 0x03),
+            ],
             KeyRole::to_byte,
         );
         assert_byte_table(
@@ -320,6 +333,7 @@ mod tests {
     #[test]
     fn display_spells_each_variant_as_the_spec_names_it() {
         assert_eq!(KeyRole::RootMember.to_string(), "RootMember");
+        assert_eq!(KeyRole::Host.to_string(), "Host");
         assert_eq!(KeyCondition::Compromised.to_string(), "Compromised");
         assert_eq!(CustodyType::Fido2Token.to_string(), "Fido2Token");
         assert_eq!(KeyAlgorithm::EcdsaP256Sha256.to_string(), "EcdsaP256Sha256");

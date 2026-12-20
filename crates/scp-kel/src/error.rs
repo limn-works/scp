@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use scp_did::{KeyCondition, UnknownDiscriminator};
+use scp_did::{KeyCondition, KeyRole, UnknownDiscriminator};
 
 use crate::event::{EventKind, SignerGroupRole};
 use crate::signature::IndexedSignatureReadError;
@@ -315,6 +315,20 @@ pub enum EncodeError {
         condition: KeyCondition,
         /// The nonzero position it carries.
         compromised_from: u64,
+    },
+    /// A key entry whose `host_wrap_key` presence disagrees with its role: a
+    /// `Host` entry carries none, or another role's entry carries one. The
+    /// snapshot order writes the 33 wrap-key bytes exactly for a `Host` entry
+    /// (§9.7.4.2, the key-state snapshot's order), so the decoder would read
+    /// such an entry back with its `host_wrap_key` changed.
+    #[error(
+        "key entry {entry} has role {role}, and host_wrap_key is present exactly on a Host entry"
+    )]
+    HostWrapKeyMismatch {
+        /// The entry's index in the snapshot key list.
+        entry: usize,
+        /// The entry's role.
+        role: KeyRole,
     },
 }
 
