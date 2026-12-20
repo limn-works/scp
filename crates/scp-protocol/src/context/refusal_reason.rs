@@ -5,40 +5,41 @@
 //! `refusal_digest`, and a Close frame (§5.16.7, "Context link") carries one
 //! of these codes or 0. Code 3 is not assigned, so it decodes to nothing.
 
-/// The reason a running context refused a submission (§5.16.5 "Receipt and
-/// refusal").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RefusalReason {
-    /// 1: an application message or resubmitted message from an epoch before
-    /// its current segment (§5.16.2 item 11), or a Commit for an epoch that
-    /// already has its Commit.
-    BeforeSegment,
-    /// 2: a governance check failed.
-    GovernanceCheckFailed,
-    /// 4: the sender is not admitted.
-    UnadmittedSender,
-    /// 5: the submission exceeds the context's capability ceiling.
-    CeilingViolation,
-    /// 6: the submission violates a context-leaf rule (§5.16.3).
-    ContextLeaf,
-    /// 7: the `KeyPackage` was already consumed.
-    KeyPackageConsumed,
-    /// 8: a re-seat rule (§5.16.7). Only this reason carries `detail`.
-    ReseatRule,
-    /// 9: the context moved (§5.16.2).
-    Moved,
-    /// 10: the sender's sequence has a gap.
-    SequenceGap,
-    /// 11: the submission is malformed, including a header that differs from
-    /// its `ad` or a class that differs from its proposals' class.
-    Malformed,
-    /// 12: payment was refused.
-    PaymentRefused,
-    /// 13: an operator rule (§5.16.4).
-    OperatorRule,
-    /// 14: a submission after the context's closing Commit that §5.10 "After
-    /// a close" does not admit.
-    Closed,
+crate::code_enum! {
+    /// The reason a running context refused a submission (§5.16.5 "Receipt
+    /// and refusal"), one row per code of the §5.16.5 table.
+    pub enum RefusalReason: u16 {
+        /// 1: an application message or resubmitted message from an epoch before
+        /// its current segment (§5.16.2 item 11), or a Commit for an epoch that
+        /// already has its Commit.
+        BeforeSegment = 1,
+        /// 2: a governance check failed.
+        GovernanceCheckFailed = 2,
+        /// 4: the sender is not admitted.
+        UnadmittedSender = 4,
+        /// 5: the submission exceeds the context's capability ceiling.
+        CeilingViolation = 5,
+        /// 6: the submission violates a context-leaf rule (§5.16.3).
+        ContextLeaf = 6,
+        /// 7: the `KeyPackage` was already consumed.
+        KeyPackageConsumed = 7,
+        /// 8: a re-seat rule (§5.16.7). Only this reason carries `detail`.
+        ReseatRule = 8,
+        /// 9: the context moved (§5.16.2).
+        Moved = 9,
+        /// 10: the sender's sequence has a gap.
+        SequenceGap = 10,
+        /// 11: the submission is malformed, including a header that differs from
+        /// its `ad` or a class that differs from its proposals' class.
+        Malformed = 11,
+        /// 12: payment was refused.
+        PaymentRefused = 12,
+        /// 13: an operator rule (§5.16.4).
+        OperatorRule = 13,
+        /// 14: a submission after the context's closing Commit that §5.10 "After
+        /// a close" does not admit.
+        Closed = 14,
+    }
 }
 
 /// A `BE16(reason)` value the §5.16.5 table does not list.
@@ -46,48 +47,11 @@ pub enum RefusalReason {
 #[error("refusal reason code {0} is not assigned")]
 pub struct UnknownRefusalReason(pub u16);
 
-impl RefusalReason {
-    /// The code `BE16(reason)` carries.
-    #[must_use]
-    pub const fn code(self) -> u16 {
-        match self {
-            Self::BeforeSegment => 1,
-            Self::GovernanceCheckFailed => 2,
-            Self::UnadmittedSender => 4,
-            Self::CeilingViolation => 5,
-            Self::ContextLeaf => 6,
-            Self::KeyPackageConsumed => 7,
-            Self::ReseatRule => 8,
-            Self::Moved => 9,
-            Self::SequenceGap => 10,
-            Self::Malformed => 11,
-            Self::PaymentRefused => 12,
-            Self::OperatorRule => 13,
-            Self::Closed => 14,
-        }
-    }
-}
-
 impl TryFrom<u16> for RefusalReason {
     type Error = UnknownRefusalReason;
 
     fn try_from(code: u16) -> Result<Self, Self::Error> {
-        Ok(match code {
-            1 => Self::BeforeSegment,
-            2 => Self::GovernanceCheckFailed,
-            4 => Self::UnadmittedSender,
-            5 => Self::CeilingViolation,
-            6 => Self::ContextLeaf,
-            7 => Self::KeyPackageConsumed,
-            8 => Self::ReseatRule,
-            9 => Self::Moved,
-            10 => Self::SequenceGap,
-            11 => Self::Malformed,
-            12 => Self::PaymentRefused,
-            13 => Self::OperatorRule,
-            14 => Self::Closed,
-            other => return Err(UnknownRefusalReason(other)),
-        })
+        Self::from_code(code).ok_or(UnknownRefusalReason(code))
     }
 }
 

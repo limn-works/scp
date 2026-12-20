@@ -118,8 +118,7 @@ fn member() -> Identifier {
 #[test]
 fn submit_ad_matches_vector_115() -> TestResult {
     let message_ad = SubmitAd {
-        kind: SubmissionKind::ApplicationMessage,
-        class: 0,
+        kind: AdKind::try_from(SubmissionKind::ApplicationMessage)?,
         head_position: 2,
         head_entry_digest: array(HEAD_ENTRY_DIGEST)?,
         sender_seq: 0,
@@ -128,8 +127,7 @@ fn submit_ad_matches_vector_115() -> TestResult {
     assert_eq!(message_ad.encode().to_vec(), bytes(MESSAGE_AD)?);
     assert_eq!(SubmitAd::decode(&bytes(MESSAGE_AD)?)?, message_ad);
     let commit_ad = SubmitAd {
-        kind: SubmissionKind::Commit,
-        class: 3,
+        kind: AdKind::try_from(SubmissionKind::Commit(CommitClass::Arrival))?,
         head_position: 2,
         head_entry_digest: array(HEAD_ENTRY_DIGEST)?,
         sender_seq: 1,
@@ -144,7 +142,6 @@ fn submit_ad_matches_vector_115() -> TestResult {
 fn submission_matches_vector_115() -> TestResult {
     let submission = Submission {
         kind: SubmissionKind::ApplicationMessage,
-        class: 0,
         genesis_hash: array(GENESIS_HASH)?,
         sender: member(),
         leaf_index: 1,
@@ -199,7 +196,6 @@ fn subscriber_digest_matches_vector_116() -> TestResult {
     verify_prehash_strict(&tertiary.public_key(), &digest, &envelope.signature)?;
     let submission = Submission {
         kind: SubmissionKind::ApplicationMessage,
-        class: 0,
         genesis_hash,
         sender: subscriber,
         leaf_index: 0,
@@ -227,7 +223,6 @@ fn admin() -> Identifier {
 fn resubmission_matches_vector_115() -> TestResult {
     let resubmission = Submission {
         kind: SubmissionKind::Resubmission,
-        class: 0,
         genesis_hash: array(GENESIS_HASH)?,
         sender: admin(),
         leaf_index: 0,

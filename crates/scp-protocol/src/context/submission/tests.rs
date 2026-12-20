@@ -41,44 +41,72 @@ fn ad_wire(kind: u8, class: u8, head_position: u64, sender_seq: u64) -> Vec<u8> 
     out
 }
 
-/// Every one of the 256 kind bytes decodes as the kind §5.16.5 gives it,
-/// as a submission kind (0x01 to 0x05) or an item kind (0x10, 0x11), and as
-/// nothing else; a submission carrying any other byte, an item kind
-/// included, is rejected naming that byte.
-#[test]
-fn every_kind_byte_decodes_or_is_rejected() {
-    let submission_kinds = [
-        (0x01, SubmissionKind::Commit),
+/// The kind and class a (kind, class) byte pair decodes to under §5.16.5,
+/// written out here independently of the kind table: a Commit (0x01)
+/// carries class 1, 2 or 3; kinds 0x02 to 0x05 carry class 0; every other
+/// kind byte, an item kind included, names no submission kind.
+fn expected_kind(kind: u8, class: u8) -> Result<SubmissionKind, SubmissionError> {
+    let classes = [
+        (1, CommitClass::Remove),
+        (2, CommitClass::Rejoin),
+        (3, CommitClass::Arrival),
+    ];
+    let unit = [
         (0x02, SubmissionKind::ApplicationMessage),
         (0x03, SubmissionKind::Governance),
         (0x04, SubmissionKind::ReseatRequest),
         (0x05, SubmissionKind::Resubmission),
     ];
+    let wrong_class = SubmissionError::KindClass { kind, class };
+    if kind == 0x01 {
+        return classes
+            .iter()
+            .find(|(code, _)| *code == class)
+            .map(|(_, class)| SubmissionKind::Commit(*class))
+            .ok_or(wrong_class);
+    }
+    let found = unit.iter().find(|(code, _)| *code == kind);
+    match found {
+        Some((_, found)) if class == 0 => Ok(*found),
+        Some(_) => Err(wrong_class),
+        None => Err(SubmissionError::UnknownKind(kind)),
+    }
+}
+
+/// Every one of the 65,536 (kind, class) byte pairs decodes as the kind and
+/// class §5.16.5 gives it, or is rejected naming the kind byte, or the kind
+/// and class bytes together, and a decoded kind encodes back to both bytes.
+/// Every kind byte decodes as an item kind (0x10, 0x11) or is rejected with
+/// the item kind error.
+#[test]
+fn every_kind_byte_decodes_or_is_rejected() {
     let item_kinds = [
         (0x10, ItemKind::ContextCommit),
         (0x11, ItemKind::ContextRecord),
     ];
-    for byte in 0..=u8::MAX {
-        let expected = submission_kinds
-            .iter()
-            .find(|(b, _)| *b == byte)
-            .map(|(_, kind)| *kind)
-            .ok_or(SubmissionError::UnknownKind(byte));
-        assert_eq!(SubmissionKind::try_from(byte), expected, "byte {byte:#04x}");
-        if let Ok(kind) = expected {
-            assert_eq!(kind.byte(), byte);
+    for kind in 0..=u8::MAX {
+        for class in 0..=u8::MAX {
+            let expected = expected_kind(kind, class);
+            let decoded = Submission::decode(&wire(kind, class, 0, 0, &[], &[]));
+            assert_eq!(
+                decoded.clone().map(|s| s.kind),
+                expected.clone(),
+                "kind {kind:#04x}, class {class}"
+            );
+            if let Ok(submission) = decoded {
+                assert_eq!(submission.kind.byte(), kind);
+                assert_eq!(submission.kind.class_byte(), class);
+            }
         }
         let expected_item = item_kinds
             .iter()
-            .find(|(b, _)| *b == byte)
+            .find(|(b, _)| *b == kind)
             .map(|(_, kind)| *kind)
-            .ok_or(SubmissionError::UnknownKind(byte));
-        assert_eq!(ItemKind::try_from(byte), expected_item, "byte {byte:#04x}");
-        if let Ok(kind) = expected_item {
-            assert_eq!(kind.byte(), byte);
+            .ok_or(SubmissionError::UnknownItemKind(kind));
+        assert_eq!(ItemKind::try_from(kind), expected_item, "byte {kind:#04x}");
+        if let Ok(item) = expected_item {
+            assert_eq!(item.byte(), kind);
         }
-        let decoded = Submission::decode(&wire(byte, 0, 0, 0, &[], &[])).map(|s| s.kind);
-        assert_eq!(decoded, expected, "submission with kind byte {byte:#04x}");
     }
 }
 
@@ -91,8 +119,7 @@ fn submission_decodes_its_fields_and_encodes_back() -> Result<(), SubmissionErro
     assert_eq!(
         submission,
         Submission {
-            kind: SubmissionKind::Commit,
-            class: 3,
+            kind: SubmissionKind::Commit(CommitClass::Arrival),
             genesis_hash: GENESIS,
             sender: Identifier::from_bytes(SENDER),
             leaf_index: 7,
@@ -187,8 +214,7 @@ fn ad_decodes_its_fields_and_encodes_back() -> Result<(), SubmissionError> {
     assert_eq!(
         ad,
         SubmitAd {
-            kind: SubmissionKind::Commit,
-            class: 2,
+            kind: AdKind::try_from(SubmissionKind::Commit(CommitClass::Rejoin))?,
             head_position: 0x0a0b_0c0d,
             head_entry_digest: [0xd1; 32],
             sender_seq: 0x1122_3344,
@@ -242,9 +268,27 @@ fn ad_naming_kind_without_ad_rejected() {
     );
 }
 
+pub(super) fn commit_class() -> impl Strategy<Value = CommitClass> {
+    prop_oneof![
+        Just(CommitClass::Remove),
+        Just(CommitClass::Rejoin),
+        Just(CommitClass::Arrival),
+    ]
+}
+
+/// A kind that carries `ad`: 0x01 with each class, 0x02 or 0x03.
+pub(super) fn ad_kind() -> impl Strategy<Value = AdKind> {
+    prop_oneof![
+        commit_class().prop_map(SubmissionKind::Commit),
+        Just(SubmissionKind::ApplicationMessage),
+        Just(SubmissionKind::Governance),
+    ]
+    .prop_filter_map("a kind that carries ad", |kind| AdKind::try_from(kind).ok())
+}
+
 fn submission_kind() -> impl Strategy<Value = SubmissionKind> {
     prop_oneof![
-        Just(SubmissionKind::Commit),
+        commit_class().prop_map(SubmissionKind::Commit),
         Just(SubmissionKind::ApplicationMessage),
         Just(SubmissionKind::Governance),
         Just(SubmissionKind::ReseatRequest),
@@ -257,7 +301,6 @@ proptest! {
     #[test]
     fn submission_round_trips(
         kind in submission_kind(),
-        class in any::<u8>(),
         genesis_hash in any::<[u8; 32]>(),
         sender in any::<[u8; 32]>(),
         leaf_index in any::<u32>(),
@@ -266,7 +309,7 @@ proptest! {
         mls in proptest::collection::vec(any::<u8>(), 0..64),
     ) {
         let submission = Submission {
-            kind, class, genesis_hash, sender: Identifier::from_bytes(sender),
+            kind, genesis_hash, sender: Identifier::from_bytes(sender),
             leaf_index, sender_seq, side, mls,
         };
         let bytes = submission.encode().map_err(|e| TestCaseError::fail(e.to_string()))?;
@@ -277,18 +320,13 @@ proptest! {
     /// back to it.
     #[test]
     fn ad_round_trips(
-        kind in prop_oneof![
-            Just(SubmissionKind::Commit),
-            Just(SubmissionKind::ApplicationMessage),
-            Just(SubmissionKind::Governance),
-        ],
-        class in any::<u8>(),
+        kind in ad_kind(),
         head_position in any::<u64>(),
         head_entry_digest in any::<[u8; 32]>(),
         sender_seq in any::<u64>(),
         side_hash in any::<[u8; 32]>(),
     ) {
-        let ad = SubmitAd { kind, class, head_position, head_entry_digest, sender_seq, side_hash };
+        let ad = SubmitAd { kind, head_position, head_entry_digest, sender_seq, side_hash };
         prop_assert_eq!(SubmitAd::decode(&ad.encode()), Ok(ad));
     }
 }
@@ -348,40 +386,6 @@ fn member_commit_block_is_last_32805_bytes() -> Result<(), SubmissionError> {
     assert_eq!(parts.ad().map(<[u8; 99]>::as_slice), Some(ad.as_slice()));
     assert_eq!(parts.block(), None);
     Ok(())
-}
-
-/// Kinds 0x01 and 0x10 map to the Commit forms, 0x02 and 0x03 to `ad`
-/// alone, and 0x04, 0x05 and 0x11 to none (§5.16.5); a receiver that knows
-/// only the committer picks the context-leaf form for the context leaf.
-#[test]
-fn kinds_and_committers_map_to_their_aad_form() {
-    assert_eq!(
-        SubmissionKind::Commit.aad_form(),
-        Some(AadForm::MemberCommit)
-    );
-    assert_eq!(
-        SubmissionKind::ApplicationMessage.aad_form(),
-        Some(AadForm::MemberApplication)
-    );
-    assert_eq!(
-        SubmissionKind::Governance.aad_form(),
-        Some(AadForm::MemberApplication)
-    );
-    assert_eq!(SubmissionKind::ReseatRequest.aad_form(), None);
-    assert_eq!(SubmissionKind::Resubmission.aad_form(), None);
-    assert_eq!(
-        ItemKind::ContextCommit.aad_form(),
-        Some(AadForm::ContextLeafCommit)
-    );
-    assert_eq!(ItemKind::ContextRecord.aad_form(), None);
-    assert_eq!(
-        AadForm::for_commit(Committer::ContextLeaf),
-        AadForm::ContextLeafCommit
-    );
-    assert_eq!(
-        AadForm::for_commit(Committer::Member),
-        AadForm::MemberCommit
-    );
 }
 
 /// An RFC 9420 §2.1.2 size: `len` in the one, two or four bytes the RFC
