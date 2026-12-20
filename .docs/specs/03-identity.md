@@ -1132,7 +1132,7 @@ pub enum WriteProof { FirstWrite { write_key_hash: [u8; 32] }, Key { write_key: 
 
 /// The error half of this trait's ten methods, of the registry and handle
 /// methods and of the recovery entry points `09-security-model.md`
-/// §9.7.4.2 R10 declares. The type carries twenty-seven
+/// §9.7.4.2 R10 declares. The type carries twenty-eight
 /// variants and no others, and `SCP-IDENT-1105` is reserved and names none. A refusal the protocol mandates carries one of these
 /// variants, so four bindings mint one code rather than four and a caller tells
 /// a custody choice from a network condition. **The identity half's one refusal reaches a caller through
@@ -1268,9 +1268,15 @@ pub enum IdentityError {
     HostKeyForeign { key: [u8; 33] },
     /// SCP-IDENT-1131. The bridge instance has begun shutdown, so
     /// `RegistryHandle` refused the call and no identity's actor ran it
-    /// (§3.10.10, "The handle"). SCP-IDENT-1123 through SCP-IDENT-1126 are
-    /// assigned to no variant and are never reused.
+    /// (§3.10.10, "The handle").
     InstanceShutDown,
+    /// SCP-IDENT-1132. The device was asked to sign a log-anchored artifact
+    /// while its `HeldHeadMarker` names no head, or while its signing key is
+    /// not the key that the latest state-carrying event at or before the
+    /// marked head lists `Current` in the artifact's role, so nothing was
+    /// signed (`09-security-model.md` §9.7.4.2 R10). SCP-IDENT-1123 through
+    /// SCP-IDENT-1126 are assigned to no variant and are never reused.
+    NoAdoptedHead,
 }
 
 /// The step of `09-security-model.md` §9.7.4.2 R3's check order at which an
