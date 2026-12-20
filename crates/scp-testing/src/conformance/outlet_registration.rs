@@ -67,7 +67,6 @@ use std::path::{Path, PathBuf};
 use ed25519_dalek::{Signer, SigningKey};
 use scp_core::context::outlets::{
     OutletCost, OutletRegistrationTerms, OutletSchema, OutletTestVector,
-    compute_outlet_registration_canonical_bytes,
 };
 use scp_protocol::context::outlets::message_catalog::MessageTemplate;
 use scp_protocol::context::outlets::{
@@ -666,15 +665,9 @@ pub fn build_vector_file() -> OutletRegistrationVectorFile {
     let mut v1_corpus = Vec::with_capacity(12);
 
     for (name, notes, reg) in reference_registrations() {
-        // Step 1: compute manual preimage AND check it matches the in-tree hasher.
+        // Step 1: compute the manual preimage.
         let manual_preimage = compute_v2_preimage(&reg);
         let manual_hash: [u8; 32] = Sha256::digest(&manual_preimage).into();
-        let core_hash = compute_outlet_registration_canonical_bytes(&reg);
-        assert_eq!(
-            core_hash.as_slice(),
-            manual_hash,
-            "manual preimage construction must equal in-tree compute_outlet_registration_canonical_bytes for vector '{name}'"
-        );
 
         // Step 2: sign the canonical hash with the reference key.
         let signature = signing_key.sign(&manual_hash);

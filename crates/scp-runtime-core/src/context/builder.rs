@@ -1344,12 +1344,10 @@ pub(crate) async fn create_context(
     // §9.9.3). A failure rolls back the whole creation, exactly like the leaves
     // above.
     //
-    // NOTE (uniformity finding, GitHub #2020 requirement 3): neither this genesis
-    // path NOR `execute_register_outlet` verifies an `OutletRegistrationTerms`'s
-    // §5.4.1 operator signature today — `verify_outlet_registration_signature`
-    // exists but has no production caller. The two paths are therefore uniform
-    // (both unverified); this genesis path introduces no bypass. Wiring signature
-    // verification into BOTH paths is a separate, pre-existing gap.
+    // Stub — see SCP-342. This genesis path and `execute_register_outlet` both
+    // store `OutletRegistrationTerms`, which carry no operator signature, so
+    // neither verifies one; members verify a signed body once SCP-342 replaces
+    // this path.
     //
     // Each leaf carries the `OutletRegisteredEvent` for its own outlet, encoded
     // by `scp_event_log::payload::encode_payload` — the same payload

@@ -1813,7 +1813,6 @@ fn conf_043_outlet_registration_v2_shape() {
 /// Layer: Context | Tier: Full | Spec: §5.4.1 | ADR-049 | Story: SCP-OUT-009
 #[test]
 fn conf_044_outlet_registration_v2_sign_verify() {
-    use scp_core::context::outlets::compute_outlet_registration_canonical_bytes;
     use scp_testing::conformance::outlet_registration as orv;
 
     println!("=== CONF-044: Outlet Registration V2 Sign-Verify Round-Trip ===");
@@ -1827,10 +1826,6 @@ fn conf_044_outlet_registration_v2_sign_verify() {
         "Recompute canonical preimage byte-for-byte and the V2 SHA-256 digest",
     );
     print_step(3, "Verify Ed25519 signature against operator_public_key");
-    print_step(
-        4,
-        "Confirm the manual preimage matches compute_outlet_registration_canonical_bytes",
-    );
     for vector in &file.vectors {
         let registration = orv::registration_from_json_input(&vector.input)
             .unwrap_or_else(|e| panic!("vector '{}' input malformed: {e}", vector.name));
@@ -1848,14 +1843,6 @@ fn conf_044_outlet_registration_v2_sign_verify() {
             hex::encode(manual_hash),
             vector.expected_canonical_hash,
             "vector '{}' canonical hash mismatch",
-            vector.name
-        );
-
-        let core_hash = compute_outlet_registration_canonical_bytes(&registration);
-        assert_eq!(
-            core_hash.as_slice(),
-            manual_hash,
-            "vector '{}' Rust core compute_outlet_registration_canonical_bytes diverges from manual preimage",
             vector.name
         );
 
@@ -1878,7 +1865,7 @@ fn conf_044_outlet_registration_v2_sign_verify() {
             .expect("expected_signature must be 64 bytes");
         let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
         verifying_key
-            .verify(&core_hash, &signature)
+            .verify(&manual_hash, &signature)
             .unwrap_or_else(|e| {
                 panic!(
                     "vector '{}' direct Ed25519 verify failed: {e:?}",
@@ -1895,7 +1882,6 @@ fn conf_044_outlet_registration_v2_sign_verify() {
 /// Layer: Context | Tier: Full | Spec: §5.4.1 hard-break | ADR-049 §1 | Story: SCP-OUT-009
 #[test]
 fn conf_045_outlet_registration_v1_rejected() {
-    use scp_core::context::outlets::compute_outlet_registration_canonical_bytes;
     use scp_testing::conformance::outlet_registration as orv;
 
     println!("=== CONF-045: V1 Domain Separator Rejection (Negative Corpus) ===");
@@ -1956,7 +1942,7 @@ fn conf_045_outlet_registration_v1_rejected() {
             &entry.name, name,
             "rejection corpus order must match reference_registrations() order"
         );
-        let live_v2 = compute_outlet_registration_canonical_bytes(registration);
+        let live_v2: [u8; 32] = Sha256::digest(orv::compute_v2_preimage(registration)).into();
         assert_eq!(
             hex::encode(live_v2),
             entry.v2_canonical_hash,

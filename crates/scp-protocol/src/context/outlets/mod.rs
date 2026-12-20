@@ -69,8 +69,9 @@ pub use cross_context_saga::{
     XCTX_RECEIPT_DOMAIN, XCTX_STREAM_RECEIPT_DOMAIN,
 };
 pub use hash::{
-    OUTLET_REGISTRATION_V2_DOMAIN, catalog_hash, compute_outlet_registration_canonical_bytes,
-    cost_hash, description_hash, outlet_registration_v2_preimage, schema_hash, test_vectors_hash,
+    OUTLET_REGISTRATION_V3_DOMAIN, capabilities_hash, catalog_hash, cost_hash, description_hash,
+    json_value_messagepack, outlet_registration_v3_digest, outlet_registration_v3_preimage,
+    schema_hash, test_vectors_hash,
 };
 pub use lifecycle::{
     AuditAnomaly, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, OutletCancel, OutletInvokedEvent,
@@ -80,7 +81,10 @@ pub use message_catalog::{
     CATALOG_MAX_ENTRIES, MessageTemplate, MessageTemplateError, TEMPLATE_MAX_BYTES,
     canonical_catalog_messagepack, empty_catalog_messagepack,
 };
-pub use registration::{ContextReadAreas, OutletRegistrationTerms, RegistrationError};
+pub use registration::{
+    ContextReadAreas, OutletRegistration, OutletRegistrationTerms, OutletSignatureError,
+    OutletSigningError, RegistrationError, verify_outlet_registration_signature,
+};
 pub use registry::{
     OutletCost, OutletRegistry, OutletSchema, OutletTestVector, OutletVerificationResult,
     VectorResult, register_outlet, update_outlet, verify_outlet,
@@ -149,9 +153,9 @@ pub const MAX_OUTLET_POLICY_BYTES: usize = 4_096;
 /// [`OutletRegistrationTerms`] is named `kind`, so the on-wire
 /// representation is `"kind": "query"` or `"kind": "action"`.
 ///
-/// **Canonical preimage.** The §5.4.1 `SCP-OUTLET-REGISTRATION-V2:` preimage
-/// includes a fixed-width `kind_byte` between `outlet_id` and `name`:
-/// `0x00` for Query, `0x01` for Action.
+/// **Canonical preimage.** The §5.4.1 `SCP-OUTLET-REGISTRATION-V3:` preimage
+/// includes a fixed-width `kind_byte` after `outlet_id`: `0x00` for Query,
+/// `0x01` for Action.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, Default,
 )]
@@ -173,9 +177,9 @@ impl OutletKind {
     /// - `OutletKind::Action` → `0x01`
     ///
     /// The byte is included verbatim in the
-    /// `SCP-OUTLET-REGISTRATION-V2:` canonical preimage between `outlet_id`
-    /// and `name`. Adding new variants in the future requires extending the
-    /// preimage rule and bumping the domain separator.
+    /// `SCP-OUTLET-REGISTRATION-V3:` canonical preimage after `outlet_id`.
+    /// Adding new variants in the future requires extending the preimage rule
+    /// and bumping the domain separator.
     #[must_use]
     pub const fn canonical_byte(self) -> u8 {
         match self {
