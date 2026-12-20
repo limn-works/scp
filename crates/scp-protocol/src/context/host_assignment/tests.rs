@@ -4,7 +4,10 @@ use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::KeyCondition;
 
 use super::*;
-use crate::context::test_fixtures::{high_s, vector_101_genesis_hash};
+use crate::context::test_fixtures::{
+    VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_ADMIN_DIGEST, VECTOR_111_MEMBER_ASSIGNMENT,
+    VECTOR_111_MEMBER_DIGEST, high_s, vector_101_genesis_hash,
+};
 use crate::test_kel::{Identity, TestResult, incept, key, point};
 
 /// The `genesis_hash` of the context the assignments below are for.
@@ -56,25 +59,6 @@ fn at_head(id: &Identity, assign_seq: u64, host: (u8, u8)) -> TestResult<HostAss
     signed(id, ACTIVE, id.head, assign_seq, host)
 }
 
-/// Spec 25 Vector 111's member assignment, 202 bytes.
-const V111_MEMBER: &str = concat!(
-    "142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40000000000000000003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca607531",
-    "64151f72f2b449b5c9026a67d189fe170b3b647b4102d77cddcafeacd1a3f56b8a24f6a3297c8966e55b7baa60666438799244bdc285f830059f419b35a0918e",
-    "b77771e493217b2fbc08ee564660aa699ca1ab44c12d86bc5feefbfe269fe25e7594aac6fb7038fdb5a660bf29778b9fc551da4083825cbd10f2dbf6d101ca9c",
-    "c352e36e5e3609939890",
-);
-/// Spec 25 Vector 111's member `assignment_digest`.
-const V111_MEMBER_DIGEST: &str = "ea5d9cdda900a67197512c5b3c0dba5df4f240d99d35dae80a8d04d04519f19d";
-/// Spec 25 Vector 111's admin assignment, 202 bytes.
-const V111_ADMIN: &str = concat!(
-    "441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391000000000000000003c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485c",
-    "e12908de822877d25e03fdeba79445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d69ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3b",
-    "b550d50418c4012d6db1d214a9c1a2ed46cf1934f1420ba5904b328df23e90fb7c44a4005e374669375725784a846cadd7b18d2f53713702a17af7556dfcccca",
-    "da094a535e62a1a7bd69",
-);
-/// Spec 25 Vector 111's admin `assignment_digest`.
-const V111_ADMIN_DIGEST: &str = "0defa00055714fb50ac010b7132cb9d3fff4921f87e75812c36787049b3aa116";
-
 /// Decodes a printed assignment, checks it re-encodes to its bytes, and
 /// checks its digest in Vector 101's context.
 fn matches_vector(assignment_hex: &str, digest_hex: &str) -> TestResult {
@@ -96,20 +80,20 @@ fn matches_vector(assignment_hex: &str, digest_hex: &str) -> TestResult {
 /// swapped in the digest; `assign_seq` little-endian in the digest.
 #[test]
 fn assignment_matches_vector_111_member() -> TestResult {
-    matches_vector(V111_MEMBER, V111_MEMBER_DIGEST)
+    matches_vector(VECTOR_111_MEMBER_ASSIGNMENT, VECTOR_111_MEMBER_DIGEST)
 }
 
 /// Spec 25 Vector 111, the admin operator's assignment.
 #[test]
 fn assignment_matches_vector_111_admin() -> TestResult {
-    matches_vector(V111_ADMIN, V111_ADMIN_DIGEST)
+    matches_vector(VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_ADMIN_DIGEST)
 }
 
 /// Every length but 202 is refused, and each key field that is no P-256
 /// point is named.
 #[test]
 fn assignment_decode_rejects_each_length_and_non_point() -> TestResult {
-    let bytes = hex::decode(V111_MEMBER)?;
+    let bytes = hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?;
     for len in [0, 1, HOST_ASSIGNMENT_LEN - 1] {
         assert_eq!(
             HostAssignment::decode(&bytes[..len]),
@@ -143,7 +127,7 @@ fn assignment_decode_rejects_each_length_and_non_point() -> TestResult {
 /// which Vector 111's `assign_seq` of 0 cannot show.
 #[test]
 fn assignment_digest_writes_assign_seq_big_endian() -> TestResult {
-    let mut assignment = HostAssignment::decode(&hex::decode(V111_MEMBER)?)?;
+    let mut assignment = HostAssignment::decode(&hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?)?;
     assignment.assign_seq = 0x0102_0304_0506_0708;
     let genesis_hash = vector_101_genesis_hash()?;
     let mut preimage = b"SCP-CONTEXT-HOST-ASSIGN-V1:".to_vec();
