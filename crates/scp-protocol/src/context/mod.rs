@@ -23,6 +23,7 @@ pub mod params;
 pub mod policy;
 pub mod promotion;
 pub mod pseudonym;
+pub mod refusal_reason;
 pub mod roles;
 pub mod state_machine;
 pub mod templates;
@@ -66,6 +67,7 @@ pub use params::{
     PromotionPolicy, PseudonymRotationPolicy, PseudonymRotationPolicyError, PublicMetadata,
     RoleDefinition, RuntimeMetadata, TemplateId, decode_protocol_version, encode_protocol_version,
 };
+pub use refusal_reason::{RefusalReason, UnknownRefusalReason};
 pub use roles::{
     CapabilityCeiling, ContextRoleState, RoleAssignment, RoleError, UcanAttestation, UcanToken,
     assign_role, builtin_admin, builtin_author, builtin_broadcast_roles, builtin_member,
