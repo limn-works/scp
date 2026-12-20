@@ -4421,40 +4421,92 @@ def context_params_c() -> bytes:
     return c
 
 
-def emit_context_leaf_commits() -> None:
-    section("§25.37 Vectors 101-110 Commits a context leaf authors")
-    admin_key, member_key = REF_KEY_1, REF_KEY_2
-    ops = {
-        identifier_bytes(CTX_ADMIN): ("admin", admin_key, fixture_digest("admin genesis head"), 3),
-        identifier_bytes(CTX_MEMBER): ("member", member_key, fixture_digest("member genesis head"), 0),
+def context_genesis_operators() -> dict:
+    """The two genesis operators of §25.37: identifier to (role, `#active`
+    key, genesis key-state head, that head's `seq`)."""
+    return {
+        identifier_bytes(CTX_ADMIN): ("admin", REF_KEY_1, fixture_digest("admin genesis head"), 3),
+        identifier_bytes(CTX_MEMBER): ("member", REF_KEY_2, fixture_digest("member genesis head"), 0),
     }
+
+
+CONTEXT_CREATED_AT = 1_700_000_000
+
+
+def context_genesis() -> dict:
+    """Vector 101's genesis record, the one §25.37's context is founded from
+    (`05-contexts.md` §5.16.4, §5.16.6): `operator_set`, `genesis_rest`,
+    `set_digest`, `rest_digest`, `genesis_hash`, `context_id` and `record`.
+    Every vector of §25.37 that reads one of these values takes it from here."""
+    ops = context_genesis_operators()
     order = sorted(ops)
     admin = identifier_bytes(CTX_ADMIN)
-
-    # --- Vector 101: a genesis record under genesis_body with roles and creator.
-    params_hash = sha256(context_params_c())
-    nonce = fixture_digest("genesis nonce")
-    created_at = 1_700_000_000
-    body = b"SCP-CONTEXT-GENESIS-V2:" + params_hash + u32(2) + u32(2)
+    operator_set = u32(2) + u32(len(order)) + b"".join(order) + admin
+    assert len(operator_set) == 40 + 32 * len(order)
+    genesis_rest = sha256(context_params_c())
     for op in order:
         role = ops[op][0].encode()
-        body += op + ops[op][2] + u8(len(role)) + role
-    body += admin + admin + bytes(32) + u8(0) + u64(created_at) + nonce
-    genesis_hash = sha256(body)
+        assert 1 <= len(role) <= 64
+        genesis_rest += ops[op][2] + u8(len(role)) + role
+    genesis_rest += admin + bytes(32) + u8(0) + u64(CONTEXT_CREATED_AT)
+    genesis_rest += fixture_digest("genesis nonce")
+    set_digest = sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", operator_set)
+    rest_digest = sha256(b"SCP-CONTEXT-GENESIS-REST-V1:", genesis_rest)
+    genesis_hash = sha256(b"SCP-CONTEXT-GENESIS-V3:", set_digest, rest_digest)
     context_id = "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", genesis_hash).hex()
-    sigs = b""
+    signatures = b""
     for op in order:
         key = ops[op][1]
         signature = ecdsa_sign(key.d, genesis_hash)
         assert ecdsa_verify(key.point, genesis_hash, signature)
-        sigs += signature
+        signatures += signature
+    record = operator_set + genesis_rest + signatures
+    # Strict parsing (§5.16.6): `operator_set` is self-delimiting, and
+    # `genesis_rest` takes `n` from it; re-reading the record's parts and
+    # recomputing the digests from them gives the same `genesis_hash`.
+    n = int.from_bytes(record[4:8], "big")
+    read_set = record[: 40 + 32 * n]
+    read_rest = record[len(read_set) : len(read_set) + len(genesis_rest)]
+    assert read_set == operator_set and read_rest == genesis_rest
+    assert len(record) - len(read_set) - len(read_rest) == 64 * n
+    assert genesis_hash == sha256(
+        b"SCP-CONTEXT-GENESIS-V3:",
+        sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", read_set),
+        sha256(b"SCP-CONTEXT-GENESIS-REST-V1:", read_rest),
+    )
+    return {
+        "operator_set": operator_set,
+        "genesis_rest": genesis_rest,
+        "set_digest": set_digest,
+        "rest_digest": rest_digest,
+        "genesis_hash": genesis_hash,
+        "context_id": context_id,
+        "record": record,
+    }
+
+
+def emit_context_leaf_commits() -> None:
+    section("§25.37 Vectors 101-110 Commits a context leaf authors")
+    admin_key = REF_KEY_1
+    ops = context_genesis_operators()
+    order = sorted(ops)
+    admin = identifier_bytes(CTX_ADMIN)
+
+    # --- Vector 101: a genesis record with roles and a creator, committed as
+    # genesis_hash over set_digest and rest_digest.
+    genesis = context_genesis()
+    genesis_hash, context_id = genesis["genesis_hash"], genesis["context_id"]
     emit("vector_101.operator_order", ",".join(ops[op][0] for op in order))
-    emit("vector_101.genesis_body_len", len(body))
-    emit_hex("vector_101.genesis_body", body)
+    emit("vector_101.operator_set_len", len(genesis["operator_set"]))
+    emit_hex("vector_101.operator_set", genesis["operator_set"])
+    emit("vector_101.genesis_rest_len", len(genesis["genesis_rest"]))
+    emit_hex("vector_101.genesis_rest", genesis["genesis_rest"])
+    emit_hex("vector_101.set_digest", genesis["set_digest"])
+    emit_hex("vector_101.rest_digest", genesis["rest_digest"])
     emit_hex("vector_101.genesis_hash", genesis_hash)
     emit("vector_101.context_id", context_id)
-    emit("vector_101.genesis_record_len", len(body) + len(sigs))
-    emit_hex("vector_101.genesis_record_sha256", sha256(body + sigs))
+    emit("vector_101.genesis_record_len", len(genesis["record"]))
+    emit_hex("vector_101.genesis_record_sha256", sha256(genesis["record"]))
 
     # --- Vector 102: the founding key positions at position 2.
     positions = [
@@ -4647,27 +4699,16 @@ def emit_founding_region_and_close() -> None:
     (`05-contexts.md` §5.16.5 to §5.16.7; `07-trust-validation-and-
     capabilities.md` §7.3.1.1)."""
     section("§25.37 Vectors 111-113 founding region, close notice and founding evidence")
-    admin_key, member_key = REF_KEY_1, REF_KEY_2
+    admin_key = REF_KEY_1
     admin, member = identifier_bytes(CTX_ADMIN), identifier_bytes(CTX_MEMBER)
-    ops = {
-        admin: ("admin", admin_key, fixture_digest("admin genesis head"), 3),
-        member: ("member", member_key, fixture_digest("member genesis head"), 0),
-    }
+    ops = context_genesis_operators()
     order = sorted(ops)
-    created_at = 1_700_000_000
+    created_at = CONTEXT_CREATED_AT
     c = context_params_c()
-    body = b"SCP-CONTEXT-GENESIS-V2:" + sha256(c) + u32(2) + u32(2)
-    for op in order:
-        role = ops[op][0].encode()
-        body += op + ops[op][2] + u8(len(role)) + role
-    body += admin + admin + bytes(32) + u8(0) + u64(created_at)
-    body += fixture_digest("genesis nonce")
-    genesis_hash = sha256(body)
-    context_id = "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", genesis_hash).hex()
+    genesis = context_genesis()
+    genesis_hash, context_id = genesis["genesis_hash"], genesis["context_id"]
+    genesis_record = genesis["record"]
     admin_text, member_text = scp_text_form(admin), scp_text_form(member)
-    genesis_record = body + b"".join(
-        ecdsa_sign(ops[op][1].d, genesis_hash) for op in order
-    )
 
     # Host keys as Vector 109 derives them; host wrapping keys by the same rule.
     hosts = {
@@ -4830,7 +4871,7 @@ def emit_founding_region_and_close() -> None:
     ]
     key_positions = [0, sorted(positions, key=lambda e: e[0].encode())]
     assert key_positions_hash(0, positions) == sha256(jcs(key_positions))
-    operator_set = u32(2) + u32(2) + b"".join(order) + admin
+    operator_set = genesis["operator_set"]
     join_key = fixture_digest("join key")
     extension = {
         "context_id": context_id,
