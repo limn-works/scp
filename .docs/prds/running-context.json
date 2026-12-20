@@ -283,7 +283,8 @@
         "`InvitationBundle.context_params` and storage hold `c` as bytes, no path re-encodes a parsed value to recover `c`, and `params_hash` is SHA-256(`c`) (spec 25 Vector 111 fixes one value).",
         "Creation rejects, one test each: a `ContextSybilPolicy`; any consequence rule; an `on_sever` other than `.preserve_membership`; `can_close_child`, `can_evict_members` or `can_restrict_ceiling` true; a non-empty `requires_approval_for`.",
         "`roles` holds custom roles only, and a built-in role name in it is rejected.",
-        "No code path changes `capability_requirements`, `metadata_visibility` or `projection_policy` after creation: a test executes every `GovernanceAction` and compares the three fields before and after."
+        "No code path changes `capability_requirements`, `metadata_visibility` or `projection_policy` after creation: a test executes every `GovernanceAction` and compares the three fields before and after.",
+        "`OutletRegistrationPolicy` (SCP-OUT-040) is the required `outlet_registration_policy` field of `ContextParams` with no `Default` impl (`05-contexts.md` §5.4 'Registration and its policy')."
       ],
       "actionItems": [
         "Replace the `ContextParams` codec with the §5.12.3.5 member table and acceptance checks, and remove the five members the table does not list.",
