@@ -19,20 +19,39 @@
 //! ```
 //!
 //! The reader stops after `content_type` and `authenticated_data`; the rest
-//! of the message is the MLS layer's to parse and authenticate.
+//! of the message is the MLS layer's to parse and authenticate. It refuses
+//! the framings RFC 9420 forbids: a `PublicMessage` carrying `application`
+//! content (§6), and a sender whose type §6.1 does not allow for the
+//! content type (an `external` or `new_member_proposal` sender sends only
+//! proposals, a `new_member_commit` sender only commits).
 
 use super::Reader;
 
 /// The RFC 9420 `ProtocolVersion` `mls10`.
 const MLS10: u16 = 1;
 
-/// The `WireFormat` of an `MLSMessage` that carries framed content.
+/// How an `MLSMessage` frames its content: its `WireFormat` and, for a
+/// `PublicMessage`, the plaintext sender. A `PrivateMessage` encrypts its
+/// sender, so it has none here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MlsWireFormat {
-    /// `mls_public_message` (1).
-    PublicMessage,
+pub enum MlsFraming {
     /// `mls_private_message` (2).
-    PrivateMessage,
+    Private,
+    /// `mls_public_message` (1), with its sender.
+    Public(MlsSender),
+}
+
+/// The RFC 9420 §6 `Sender` of a `PublicMessage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MlsSender {
+    /// `member` (1), at its leaf index.
+    Member(u32),
+    /// `external` (2), at its index in the group's external senders.
+    External(u32),
+    /// `new_member_proposal` (3).
+    NewMemberProposal,
+    /// `new_member_commit` (4).
+    NewMemberCommit,
 }
 
 /// The RFC 9420 `ContentType` of framed content.
@@ -49,8 +68,8 @@ pub enum MlsContentType {
 /// The clear fields of an `MLSMessage` that carries framed content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MlsMessageHeader<'a> {
-    /// Public or private framing.
-    pub wire_format: MlsWireFormat,
+    /// Public or private framing, with a public message's sender.
+    pub framing: MlsFraming,
     /// The MLS group ID.
     pub group_id: &'a [u8],
     /// The epoch the message was sent in.
@@ -89,6 +108,20 @@ pub enum MlsHeaderError {
     /// A `PublicMessage` sender type is not assigned.
     #[error("MLSMessage sender_type {0} is not assigned")]
     UnknownSenderType(u8),
+    /// A `PublicMessage` carries `application` content (RFC 9420 §6).
+    #[error("MLSMessage PublicMessage carries application content")]
+    PublicApplication,
+    /// An `external` sender's content is not a proposal (RFC 9420 §6.1).
+    #[error("MLSMessage external sender sends {0:?}, not a proposal")]
+    ExternalSenderContent(MlsContentType),
+    /// A `new_member_proposal` sender's content is not a proposal (RFC 9420
+    /// §6.1).
+    #[error("MLSMessage new_member_proposal sender sends {0:?}, not a proposal")]
+    NewMemberProposalContent(MlsContentType),
+    /// A `new_member_commit` sender's content is not a commit (RFC 9420
+    /// §6.1).
+    #[error("MLSMessage new_member_commit sender sends {0:?}, not a commit")]
+    NewMemberCommitContent(MlsContentType),
 }
 
 /// An RFC 9420 §2.1.2 variable-length size: one, two or four bytes by the
@@ -118,6 +151,40 @@ fn read_opaque<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], MlsHeaderError> 
     reader.take(len).ok_or(MlsHeaderError::Truncated)
 }
 
+fn read_sender(reader: &mut Reader<'_>) -> Result<MlsSender, MlsHeaderError> {
+    match reader.u8().ok_or(MlsHeaderError::Truncated)? {
+        1 => Ok(MlsSender::Member(
+            reader.u32().ok_or(MlsHeaderError::Truncated)?,
+        )),
+        2 => Ok(MlsSender::External(
+            reader.u32().ok_or(MlsHeaderError::Truncated)?,
+        )),
+        3 => Ok(MlsSender::NewMemberProposal),
+        4 => Ok(MlsSender::NewMemberCommit),
+        other => Err(MlsHeaderError::UnknownSenderType(other)),
+    }
+}
+
+/// The RFC 9420 §6 and §6.1 pairing of a `PublicMessage`'s sender with its
+/// content type: no `application` content, and a non-member sender only
+/// with the one content type its sender type allows.
+const fn check_public(
+    sender: MlsSender,
+    content_type: MlsContentType,
+) -> Result<(), MlsHeaderError> {
+    match (sender, content_type) {
+        (_, MlsContentType::Application) => Err(MlsHeaderError::PublicApplication),
+        (MlsSender::Member(_), _)
+        | (MlsSender::External(_) | MlsSender::NewMemberProposal, MlsContentType::Proposal)
+        | (MlsSender::NewMemberCommit, MlsContentType::Commit) => Ok(()),
+        (MlsSender::External(_), other) => Err(MlsHeaderError::ExternalSenderContent(other)),
+        (MlsSender::NewMemberProposal, other) => {
+            Err(MlsHeaderError::NewMemberProposalContent(other))
+        }
+        (MlsSender::NewMemberCommit, other) => Err(MlsHeaderError::NewMemberCommitContent(other)),
+    }
+}
+
 fn read_content_type(reader: &mut Reader<'_>) -> Result<MlsContentType, MlsHeaderError> {
     match reader.u8().ok_or(MlsHeaderError::Truncated)? {
         1 => Ok(MlsContentType::Application),
@@ -129,12 +196,14 @@ fn read_content_type(reader: &mut Reader<'_>) -> Result<MlsContentType, MlsHeade
 
 impl MlsMessageHeader<'_> {
     /// Reads the clear header of `mls`: `version`, `wire_format`,
-    /// `group_id`, `epoch`, `content_type` and `authenticated_data`, in the
-    /// order each framing places them (RFC 9420 §6).
+    /// `group_id`, `epoch`, a public message's `sender`, `content_type` and
+    /// `authenticated_data`, in the order each framing places them (RFC 9420
+    /// §6).
     ///
     /// # Errors
     ///
-    /// [`MlsHeaderError`] names the first field that fails.
+    /// [`MlsHeaderError`] names the first field that fails, or the framing
+    /// rule of RFC 9420 §6 and §6.1 a public message breaks.
     pub fn decode(mls: &[u8]) -> Result<MlsMessageHeader<'_>, MlsHeaderError> {
         let mut reader = Reader::new(mls);
         let version = reader
@@ -144,36 +213,27 @@ impl MlsMessageHeader<'_> {
         if version != MLS10 {
             return Err(MlsHeaderError::UnsupportedVersion(version));
         }
-        let wire_format = match reader
+        let wire_format = reader
             .array()
             .map(u16::from_be_bytes)
-            .ok_or(MlsHeaderError::Truncated)?
-        {
-            1 => MlsWireFormat::PublicMessage,
-            2 => MlsWireFormat::PrivateMessage,
-            other => return Err(MlsHeaderError::UnsupportedWireFormat(other)),
-        };
+            .ok_or(MlsHeaderError::Truncated)?;
+        if !matches!(wire_format, 1 | 2) {
+            return Err(MlsHeaderError::UnsupportedWireFormat(wire_format));
+        }
         let group_id = read_opaque(&mut reader)?;
         let epoch = reader.u64().ok_or(MlsHeaderError::Truncated)?;
-        let (content_type, authenticated_data) = match wire_format {
-            MlsWireFormat::PublicMessage => {
-                match reader.u8().ok_or(MlsHeaderError::Truncated)? {
-                    1 | 2 => {
-                        reader.u32().ok_or(MlsHeaderError::Truncated)?;
-                    }
-                    3 | 4 => {}
-                    other => return Err(MlsHeaderError::UnknownSenderType(other)),
-                }
-                let authenticated_data = read_opaque(&mut reader)?;
-                (read_content_type(&mut reader)?, authenticated_data)
-            }
-            MlsWireFormat::PrivateMessage => {
-                let content_type = read_content_type(&mut reader)?;
-                (content_type, read_opaque(&mut reader)?)
-            }
+        let (framing, content_type, authenticated_data) = if wire_format == 1 {
+            let sender = read_sender(&mut reader)?;
+            let authenticated_data = read_opaque(&mut reader)?;
+            let content_type = read_content_type(&mut reader)?;
+            check_public(sender, content_type)?;
+            (MlsFraming::Public(sender), content_type, authenticated_data)
+        } else {
+            let content_type = read_content_type(&mut reader)?;
+            (MlsFraming::Private, content_type, read_opaque(&mut reader)?)
         };
         Ok(MlsMessageHeader {
-            wire_format,
+            framing,
             group_id,
             epoch,
             content_type,
