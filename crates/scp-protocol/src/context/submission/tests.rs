@@ -679,3 +679,22 @@ fn mls_header_truncated_anywhere_rejected() {
         Err(MlsHeaderError::Truncated)
     );
 }
+
+/// `09-security-model.md` §9.18.11: a submission longer than
+/// `MAX_ITEM_BYTES` is refused before any field is read. One zeroed
+/// allocation, sliced at the bound minus one, the bound and the bound plus
+/// one: only the last is `TooLong`; the two others fail on their version
+/// byte 0.
+///
+/// Mutant (run, then restored): `>=` in place of `>`.
+#[test]
+fn submission_over_max_item_bytes_rejected() {
+    let zeros = vec![0u8; 1_060_925_244];
+    for (len, expected) in [
+        (1_060_925_242, SubmissionError::UnsupportedVersion(0)),
+        (1_060_925_243, SubmissionError::UnsupportedVersion(0)),
+        (1_060_925_244, SubmissionError::TooLong(1_060_925_244)),
+    ] {
+        assert_eq!(Submission::decode(&zeros[..len]), Err(expected));
+    }
+}
