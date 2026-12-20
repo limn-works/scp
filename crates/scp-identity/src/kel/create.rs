@@ -264,10 +264,8 @@ fn check_plan(signers: SignerPlan) -> Result<SignatureForm, IdentityError> {
 /// On `Headless` the one member is the floor, so the check is the floor
 /// rule of "The headless floor in a set" over a set of one at threshold 1,
 /// and a kind that declares no method names no method the table offers
-/// there. On another profile, [`admitted_as_sole_member`] answers both
-/// whether the method is admitted and whether another method is, over
-/// `CustodyType::ALL`, the type's own variant list, so a method added to the
-/// type is weighed here.
+/// there. On another profile, [`check_offer_off_headless`] runs under
+/// [`admitted_as_sole_member`], this build's admission table.
 fn check_offer(
     kind: PreRotationCustodyKind,
     profile: &CustodyProfile,
@@ -279,14 +277,30 @@ fn check_offer(
         check_headless_next_set(&[custody_type], 1).map_err(headless_refusal)?;
         return Ok(custody_type);
     }
+    check_offer_off_headless(kind, profile, admitted_as_sole_member)
+}
+
+/// The method-by-profile check on a profile other than `Headless`, under the
+/// admission table `admits` (`03-identity.md` §3.10.10, SCP-IDENT-1121).
+///
+/// `admits` answers both whether the kind's method is admitted and whether
+/// another method is, over `CustodyType::ALL`, the type's own variant list,
+/// so a method added to the type is weighed here. A refused method gives
+/// `MethodNotOfferedOnProfile` where another method is admitted and
+/// `NoIndependentSubstrate` where none is. The table is an argument so that
+/// a test reaches the second answer, which no profile gives under this
+/// build's table, since a caller-supplied `Fido2Token` conforms everywhere.
+fn check_offer_off_headless(
+    kind: PreRotationCustodyKind,
+    profile: &CustodyProfile,
+    admits: impl Fn(CustodyType, &CustodyProfile) -> bool,
+) -> Result<CustodyType, IdentityError> {
     if let Some(custody_type) = kind.declared_custody_type()
-        && admitted_as_sole_member(custody_type, profile)
+        && admits(custody_type, profile)
     {
         return Ok(custody_type);
     }
-    let admitted_elsewhere = CustodyType::ALL
-        .iter()
-        .any(|&other| admitted_as_sole_member(other, profile));
+    let admitted_elsewhere = CustodyType::ALL.iter().any(|&other| admits(other, profile));
     Err(if admitted_elsewhere {
         IdentityError::MethodNotOfferedOnProfile
     } else {
