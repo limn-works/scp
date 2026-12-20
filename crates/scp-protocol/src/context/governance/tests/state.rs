@@ -3966,6 +3966,7 @@ fn a_value_with_a_malformed_cid_is_refused() -> TestResult {
     trailing_bits.replace_range(58.., "b");
     let malformed = [
         good.replacen('b', "B", 1),
+        format!("b{}", good[1..].to_ascii_uppercase()),
         good.replacen('a', "1", 1),
         base32(&[0; 35]),
         base32(&[0; 37]),
