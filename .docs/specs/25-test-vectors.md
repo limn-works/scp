@@ -590,7 +590,7 @@ Each leaf is `SHA-256(0x00 || rmp_serde(Event))` over a canonical `scp_event_log
 | 77 | `CrossContextDivergenceMarker` |
 | 78 | `PseudonymRotationPolicyModified` |
 
-**MessagePack layout of a signed `Event`.** The seven fields serialize positionally, so an implementer reproduces the bytes without reading Rust: a 7-element array holding the `EventType` variant **name** as a string, the actor DID as a string, the timestamp as an unsigned integer, the sequence as an unsigned integer, the one-element `EventPayload` array holding the payload as a MessagePack binary, the 32-byte `prev_hash` as a 32-element array of unsigned integers, and the 64-byte signature as a MessagePack binary. The signed value is `SHA-256("SCP-EVENT-V1:" || BE16(event_type_tag) || BE32(len(actor_did)) || actor_did || BE64(timestamp) || BE64(sequence) || BE32(len(payload)) || payload || prev_hash)`. This layout and this signed value are the V1 form the code carries today. ADR-066 decision 23 adds `signing_key_id` and `key_state_head` to `Event` and moves its signature to the `"SCP-EVENT-V2:"` preimage of `09-security-model.md` §9.5.2, and SCP-336 changes the code and this vector together.
+**MessagePack layout of a signed `Event`.** The seven fields serialize positionally, so an implementer reproduces the bytes without reading Rust: a 7-element array holding the `EventType` variant **name** as a string, the actor DID as a string, the timestamp as an unsigned integer, the sequence as an unsigned integer, the one-element `EventPayload` array holding the payload as a MessagePack binary, the 32-byte `prev_hash` as a 32-element array of unsigned integers, and the 64-byte signature as a MessagePack binary. The signed value is `SHA-256("SCP-EVENT-V1:" || BE16(event_type_tag) || BE32(len(actor_did)) || actor_did || BE64(timestamp) || BE64(sequence) || BE32(len(payload)) || payload || prev_hash)`. This layout and this signed value are the V1 form the code carries today. ADR-066 decision 23 adds `signing_key_id` and `key_state_head` to `Event` and moves its signature to the `"SCP-EVENT-V2:"` preimage of `09-security-model.md` §9.5.2, and SCP-336 changes the code and this vector together. Vector 124 prints the context-leaf form of a leaf under that preimage, the 9-element array `scp_event_log::leaf::Event` encodes.
 
 **The actor and payload identifiers are fixture identifiers.** Each is `SHA-256("SCP test vector identifier <role>")` in the `scp:` text form, with the role in parentheses below (§25.1). The actor identifier is not derived from the signing key: this vector pins the typed-leaf preimage and the RFC 6962 root, not a binding between an identifier and a key.
 
@@ -3437,4 +3437,32 @@ evidence (off-shape, misconduct): 4248 bytes; evidence_hash
   0x081e78baa0f360a31b1a15fee5512c3f7c604dce0884861c27f25a6c4c853857
 evidence (honest, no misconduct): 4248 bytes; evidence_hash
   0x3144cbbd36102ab2bd6dd58bfc8d1017c8ad6b33eed0e7b706b1cdb0158c6824
+```
+
+### Vector 124: one context-leaf leaf
+
+A `MemberJoined` leaf that a context leaf authors, in the form `09-security-model.md` §9.5.2 "Event" and `07-trust-validation-and-capabilities.md` §7.3.1.1 "The leaf bound" give it. Its inputs are `event_type` `MemberJoined`, tag 4 in Vector 32's table; `actor_did` the identifier "genesis operator member"; `timestamp` 1700000000; `sequence` 2; the payload `[actor_did, "member"]` as positional `rmp_serde` of `MembershipChangePayload`; and `prev_hash` the fixture "context leaf leaf prev hash". `signing_key_id` is `"#ctx"`, `key_state_head` 32 zero bytes, and `signature` 64 zero bytes, because no key signs the leaf. The preimage is `"SCP-EVENT-V2:"` followed by the eight fields of the §9.5.2 table in table order, so it ends with `BE32(4)`, `"#ctx"` and the 32 zero bytes of `key_state_head`, with no length before them, and it omits the signature. `canonical_hash` is SHA-256 of the preimage. The leaf is the 9-element `rmp_serde` array, which puts `signature` after `prev_hash` and before `signing_key_id`, and its leaf hash is SHA-256(0x00 ‖ leaf).
+
+```
+actor_did: scp:cqsrn5g3cgztf3ele3c4eqlsnztjsp46i42ytpgqx77qomkdzvaa
+payload (66 bytes):
+  92d9387363703a637173726e35673363677a746633656c6533633465716c736e7a746a737034366934327974706771783737716f6d6b647a766161a66d656d62
+  6572
+prev_hash:
+  0x41ef3da8157a0a52ea9dba43a314eacbb300d0eb8a3d741824b432825aad38e1
+preimage (233 bytes):
+  5343502d4556454e542d56323a0004000000387363703a637173726e35673363677a746633656c6533633465716c736e7a746a73703436693432797470677178
+  3737716f6d6b647a766161000000006553f10000000000000000020000004292d9387363703a637173726e35673363677a746633656c6533633465716c736e7a
+  746a737034366934327974706771783737716f6d6b647a766161a66d656d62657241ef3da8157a0a52ea9dba43a314eacbb300d0eb8a3d741824b432825aad38
+  e100000004236374780000000000000000000000000000000000000000000000000000000000000000
+canonical_hash:
+  0x8ef0a5e589572eb250937b4620d89c0f2934e926090457ab4532bb81b4f07404
+leaf (303 bytes):
+  99ac4d656d6265724a6f696e6564d9387363703a637173726e35673363677a746633656c6533633465716c736e7a746a73703436693432797470677178373771
+  6f6d6b647a766161ce6553f1000291c44292d9387363703a637173726e35673363677a746633656c6533633465716c736e7a746a737034366934327974706771
+  783737716f6d6b647a766161a66d656d626572dc002041ccef3dcca8157a0a52cceacc9dccba43cca314cceacccbccb300ccd0ccebcc8a3d741824ccb432cc82
+  5accad38cce1c4400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+  0000000000000000a423637478c4200000000000000000000000000000000000000000000000000000000000000000
+leaf_hash:
+  0x06e56f919810a3187c202f33d3aa2a17a83265fce7138ff771848f88b0da8788
 ```

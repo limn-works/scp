@@ -5042,6 +5042,45 @@ def emit_founding_region_and_close() -> None:
     emit_hex("vector_112.sealed_sha256", sha256(sealed))
 
 
+# ---------------------------------------------------------------------------
+# §25.37 Vector 124: one context-leaf leaf (`09-security-model.md` §9.5.2
+# "Event"; `07-trust-validation-and-capabilities.md` §7.3.1.1 "The leaf
+# bound"). The preimage is "SCP-EVENT-V2:" and the eight §9.5.2 fields in
+# table order; the leaf is the 9-element wire array, whose order differs.
+# ---------------------------------------------------------------------------
+
+
+def emit_context_leaf_leaf() -> None:
+    section("§25.37 Vector 124 one context-leaf leaf")
+    timestamp = 1_700_000_000
+    sequence = 2
+    payload = mp_array([mp_str(CTX_MEMBER), mp_str("member")])
+    prev = fixture_digest("context leaf leaf prev hash")
+    preimage = canonical_preimage(
+        "SCP-EVENT-V2:",
+        u16(4),  # MemberJoined, spec 25 Vector 32's tag table
+        var_field(CTX_MEMBER),
+        u64(timestamp),
+        u64(sequence),
+        var_field(payload),
+        fixed_field(prev),
+        var_field("#ctx"),
+        fixed_field(bytes(32)),
+    )
+    assert len(preimage) == 13 + 2 + 4 + 56 + 8 + 8 + 4 + 66 + 32 + 4 + 4 + 32
+    leaf = ctx_event_bytes("MemberJoined", CTX_MEMBER, timestamp, sequence, payload, prev)
+    assert leaf[0] == 0x99  # a 9-element fixarray
+    emit("vector_124.actor_did", CTX_MEMBER)
+    emit_hex("vector_124.payload", payload)
+    emit_hex("vector_124.prev_hash", prev)
+    emit("vector_124.preimage_len", len(preimage))
+    emit_hex("vector_124.preimage", preimage)
+    emit_hex("vector_124.canonical_hash", sha256(preimage))
+    emit("vector_124.leaf_len", len(leaf))
+    emit_hex("vector_124.leaf", leaf)
+    emit_hex("vector_124.leaf_hash", leaf_hash(leaf))
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -5080,6 +5119,7 @@ def main() -> int:
     emit_device_attestation()
     emit_context_leaf_commits()
     emit_founding_region_and_close()
+    emit_context_leaf_leaf()
     print("\n".join(_LINES))
     return 0
 
