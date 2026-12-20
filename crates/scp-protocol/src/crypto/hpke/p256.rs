@@ -1,5 +1,6 @@
 //! RFC 9180 HPKE under the suite §9.5 mandates: `DHKEM(P-256, HKDF-SHA256)`,
-//! `HKDF-SHA256`, `AES-128-GCM`, Base mode, single-shot.
+//! `HKDF-SHA256`, `AES-128-GCM`, single-shot, in Base mode and, through
+//! [`auth`], in Auth mode.
 //!
 //! - KEM:  `DHKEM(P-256, HKDF-SHA256)` — suite id `0x0010`
 //! - KDF:  `HKDF-SHA256`               — suite id `0x0001`
@@ -36,8 +37,9 @@ use scp_crypto::p256::{P256PublicKey, P256SecretKey, ecdh_p256};
 use zeroize::Zeroizing;
 
 use super::{
-    HPKE_TAG_LEN, HpkeError, KeyScheduleOutput, aead_open, aead_seal, dhkem_extract_and_expand,
-    hpke_suite_id_for, kem_suite_id_for, key_schedule_base, labeled_expand, labeled_extract,
+    HPKE_TAG_LEN, HpkeError, HpkeMode, KeyScheduleOutput, aead_open, aead_seal,
+    dhkem_extract_and_expand, hpke_suite_id_for, kem_suite_id_for, key_schedule, labeled_expand,
+    labeled_extract,
 };
 
 /// KEM id for `DHKEM(P-256, HKDF-SHA256)` — RFC 9180 §7.1.
@@ -511,7 +513,196 @@ fn encap_key_schedule(
     kem_context[..ENC_LEN].copy_from_slice(enc);
     kem_context[ENC_LEN..].copy_from_slice(recipient_pk);
     let shared_secret = dhkem_extract_and_expand(KEM_SUITE_ID, dh, &kem_context)?;
-    key_schedule_base(&HPKE_SUITE_ID, &shared_secret, info)
+    key_schedule(HpkeMode::Base, &HPKE_SUITE_ID, &shared_secret, info)
+}
+
+/// Single-shot Auth-mode HPKE (RFC 9180 §5.1.3) whose sender key, recipient
+/// key, or both are held in custody.
+///
+/// RFC 9180 §4.1 `AuthEncap` sets `dh = DH(skE, pkR) || DH(skS, pkR)` and
+/// `kem_context = enc || pkRm || pkSm`, and `KeySchedule` runs with
+/// `mode_auth` (`0x02`). A custody key never leaves its custody, so these
+/// functions take each DH output that needs a custody key from the caller and
+/// compute only the ephemeral DH of a seal in software.
+///
+/// A DH output that does not belong to the public keys passed beside it
+/// produces a ciphertext that no holder of the named keys opens, or an open
+/// that fails as an AEAD tag mismatch. A caller that seals to keep a secret
+/// therefore opens its own output before it relies on it, as
+/// `05-contexts.md` §5.16.2 item 8's storage key wrap does.
+pub mod auth {
+    use rand::RngCore;
+    use rand::rngs::OsRng;
+    use scp_crypto::p256::{P256SecretKey, ecdh_p256};
+    use zeroize::Zeroizing;
+
+    use super::{
+        ENC_LEN, HPKE_SUITE_ID, HpkeError, HpkeMode, KEM_SUITE_ID, KeyScheduleOutput, P256Point,
+        PRIVATE_KEY_LEN, PUBLIC_KEY_LEN, ValidatedEnc, aead_open, aead_seal, derive_key_pair,
+        dhkem_extract_and_expand, key_schedule,
+    };
+
+    /// The two recipient-side DH outputs of RFC 9180 §4.1 `AuthDecap`, each
+    /// the 32-byte P-256 x-coordinate.
+    ///
+    /// `Debug` prints neither output.
+    #[derive(Clone, Copy)]
+    pub struct AuthDh<'a> {
+        /// `DH(skR, pkE)`: the recipient key with the validated `enc`.
+        pub ephemeral: &'a [u8; 32],
+        /// `DH(skR, pkS)`: the recipient key with the sender's public key.
+        pub sender: &'a [u8; 32],
+    }
+
+    impl core::fmt::Debug for AuthDh<'_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("AuthDh(..)")
+        }
+    }
+
+    /// Single-shot Auth-mode seal from `sender_pk` to `recipient_pk`.
+    ///
+    /// `dh_static` is `DH(skS, pkR)`: the sender's private key, inside its
+    /// custody, agreed with `recipient_pk`. This function draws a fresh
+    /// ephemeral key as `DeriveKeyPair(random(Nsk))` and computes
+    /// `DH(skE, pkR)` itself.
+    ///
+    /// Returns `(enc, ct)`, where `ct` is `ciphertext || tag`
+    /// (`pt.len() + 16` bytes).
+    ///
+    /// # Errors
+    ///
+    /// [`HpkeError::SealFailed`] if KDF or AEAD encryption fails (operationally
+    /// unreachable with valid inputs).
+    pub fn seal_with_external_dh(
+        dh_static: &[u8; 32],
+        sender_pk: &P256Point,
+        recipient_pk: &P256Point,
+        info: &[u8],
+        aad: &[u8],
+        pt: &[u8],
+    ) -> Result<(P256Point, Vec<u8>), HpkeError> {
+        let mut ikm = Zeroizing::new([0u8; PRIVATE_KEY_LEN]);
+        OsRng.fill_bytes(ikm.as_mut());
+        let ephemeral = derive_key_pair(ikm.as_ref())?;
+        seal_with_ephemeral(
+            &ephemeral,
+            dh_static,
+            sender_pk,
+            recipient_pk,
+            info,
+            aad,
+            pt,
+        )
+    }
+
+    /// [`seal_with_external_dh`] with a caller-fixed ephemeral key, so the
+    /// RFC 9180 Appendix A.3.3 known-answer test reproduces `enc` and the
+    /// ciphertext.
+    ///
+    /// Compiled only under `cfg(test)`, so no production path can seal with a
+    /// reused ephemeral key.
+    #[cfg(test)]
+    pub(crate) fn seal_with_external_dh_and_ephemeral(
+        ephemeral: &P256SecretKey,
+        dh_static: &[u8; 32],
+        sender_pk: &P256Point,
+        recipient_pk: &P256Point,
+        info: &[u8],
+        aad: &[u8],
+        pt: &[u8],
+    ) -> Result<(P256Point, Vec<u8>), HpkeError> {
+        seal_with_ephemeral(ephemeral, dh_static, sender_pk, recipient_pk, info, aad, pt)
+    }
+
+    /// Single-shot Auth-mode open of `ct` sealed by `sender_pk` to
+    /// `recipient_pk`.
+    ///
+    /// # Caller contract
+    ///
+    /// For one and the same recipient custody handle `h`, in this order:
+    ///
+    /// 1. `enc` = `validate_enc(wire_enc)?`, so §9.5 point validation runs
+    ///    before any key agreement.
+    /// 2. `dh.ephemeral` = `KeyCustody::dh_agree(h, enc.as_bytes())`.
+    /// 3. `dh.sender` = `KeyCustody::dh_agree(h, sender_pk.as_bytes())`.
+    /// 4. `recipient_pk` = the public key of `h`.
+    ///
+    /// The plaintext is returned in [`Zeroizing`], so it is wiped when
+    /// dropped. A Base-mode ciphertext, a ciphertext from another sender, and
+    /// a mismatched `dh` all fail as an AEAD tag mismatch, because the mode
+    /// byte, `pkSm` and `dh` all enter the key schedule.
+    ///
+    /// # Errors
+    ///
+    /// [`HpkeError::OpenFailed`] if AEAD verification fails.
+    pub fn open_with_external_dh(
+        dh: AuthDh<'_>,
+        recipient_pk: &P256Point,
+        sender_pk: &P256Point,
+        enc: &ValidatedEnc,
+        info: &[u8],
+        aad: &[u8],
+        ct: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, HpkeError> {
+        let ks = auth_key_schedule(
+            dh,
+            enc.as_bytes(),
+            recipient_pk.as_bytes(),
+            sender_pk.as_bytes(),
+            info,
+        )?;
+        aead_open(&ks, aad, ct).map(Zeroizing::new)
+    }
+
+    /// `AuthEncap` from a given ephemeral key, then `KeySchedule(mode_auth)`
+    /// and an AEAD seal at sequence 0.
+    fn seal_with_ephemeral(
+        ephemeral: &P256SecretKey,
+        dh_static: &[u8; 32],
+        sender_pk: &P256Point,
+        recipient_pk: &P256Point,
+        info: &[u8],
+        aad: &[u8],
+        pt: &[u8],
+    ) -> Result<(P256Point, Vec<u8>), HpkeError> {
+        let enc = P256Point::from(&ephemeral.public_key());
+        let recipient = ValidatedEnc::from(*recipient_pk);
+        let dh_ephemeral = ecdh_p256(ephemeral, recipient.point());
+        let ks = auth_key_schedule(
+            AuthDh {
+                ephemeral: &dh_ephemeral,
+                sender: dh_static,
+            },
+            enc.as_bytes(),
+            recipient_pk.as_bytes(),
+            sender_pk.as_bytes(),
+            info,
+        )?;
+        let ct = aead_seal(&ks, aad, pt)?;
+        Ok((enc, ct))
+    }
+
+    /// `dh = DH(·, pkE) || DH(·, pkS)`, `kem_context = enc || pkRm || pkSm`,
+    /// DHKEM `ExtractAndExpand`, then `KeySchedule(mode_auth)`, all under the
+    /// P-256 suite ids.
+    pub(super) fn auth_key_schedule(
+        dh: AuthDh<'_>,
+        enc: &[u8; ENC_LEN],
+        recipient_pk: &[u8; PUBLIC_KEY_LEN],
+        sender_pk: &[u8; PUBLIC_KEY_LEN],
+        info: &[u8],
+    ) -> Result<KeyScheduleOutput, HpkeError> {
+        let mut dh_both = Zeroizing::new([0u8; 64]);
+        dh_both[..32].copy_from_slice(dh.ephemeral);
+        dh_both[32..].copy_from_slice(dh.sender);
+        let mut kem_context = [0u8; ENC_LEN + 2 * PUBLIC_KEY_LEN];
+        kem_context[..ENC_LEN].copy_from_slice(enc);
+        kem_context[ENC_LEN..ENC_LEN + PUBLIC_KEY_LEN].copy_from_slice(recipient_pk);
+        kem_context[ENC_LEN + PUBLIC_KEY_LEN..].copy_from_slice(sender_pk);
+        let shared_secret = dhkem_extract_and_expand(KEM_SUITE_ID, dh_both.as_ref(), &kem_context)?;
+        key_schedule(HpkeMode::Auth, &HPKE_SUITE_ID, &shared_secret, info)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -520,7 +711,7 @@ fn encap_key_schedule(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{key_schedule_context_base, key_schedule_secret_base};
+    use super::super::{key_schedule_context, key_schedule_secret};
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -713,17 +904,17 @@ mod tests {
         let info = unhex(INFO)?;
         let shared_secret = arr::<32>(SHARED_SECRET)?;
 
-        let ctx = key_schedule_context_base(&HPKE_SUITE_ID, &info);
+        let ctx = key_schedule_context(HpkeMode::Base, &HPKE_SUITE_ID, &info);
         assert_eq!(
             hex::encode(&ctx),
             KEY_SCHEDULE_CONTEXT,
             "key_schedule_context"
         );
 
-        let secret = key_schedule_secret_base(&HPKE_SUITE_ID, &shared_secret);
+        let secret = key_schedule_secret(&HPKE_SUITE_ID, &shared_secret);
         assert_eq!(hex::encode(secret.as_ref()), SECRET, "secret");
 
-        let ks = key_schedule_base(&HPKE_SUITE_ID, &shared_secret, &info)?;
+        let ks = key_schedule(HpkeMode::Base, &HPKE_SUITE_ID, &shared_secret, &info)?;
         assert_eq!(hex::encode(ks.key.as_ref()), KEY, "key");
         assert_eq!(
             hex::encode(ks.base_nonce.as_ref()),
@@ -781,7 +972,12 @@ mod tests {
     /// `base_nonce`.
     #[test]
     fn encryptions_match_rfc9180_a3_1_1() -> TestResult {
-        let ks = key_schedule_base(&HPKE_SUITE_ID, &arr::<32>(SHARED_SECRET)?, &unhex(INFO)?)?;
+        let ks = key_schedule(
+            HpkeMode::Base,
+            &HPKE_SUITE_ID,
+            &arr::<32>(SHARED_SECRET)?,
+            &unhex(INFO)?,
+        )?;
         let pt = unhex(PT)?;
         for (seq, aad, nonce, ct_expected) in ENCRYPTIONS {
             let seq_nonce = compute_nonce(&ks.base_nonce, seq);
@@ -814,6 +1010,203 @@ mod tests {
             &unhex(ct)?,
         )?;
         assert_eq!(hex::encode(pt), PT);
+        Ok(())
+    }
+
+    // RFC 9180 Appendix A.3.3: DHKEM(P-256, HKDF-SHA256), HKDF-SHA256,
+    // AES-128-GCM, Auth mode. Values copied from
+    // https://www.rfc-editor.org/rfc/rfc9180.txt, Appendix A.3.3, with the
+    // RFC's line-wrapped hex joined.
+    const A33_MODE: u8 = 2;
+    const A33_INFO: &str = "4f6465206f6e2061204772656369616e2055726e";
+    const A33_SK_EM: &str = "6b8de0873aed0c1b2d09b8c7ed54cbf24fdf1dfc7a47fa501f918810642d7b91";
+    const A33_PK_EM: &str = "042224f3ea800f7ec55c03f29fc9865f6ee27004f818fcbdc6dc68932c1e52\
+                             e15b79e264a98f2c535ef06745f3d308624414153b22c7332bc1e691cb4af4d53454";
+    const A33_SK_RM: &str = "d929ab4be2e59f6954d6bedd93e638f02d4046cef21115b00cdda2acb2a4440e";
+    const A33_PK_RM: &str = "04423e363e1cd54ce7b7573110ac121399acbc9ed815fae03b72ffbd4c18b0\
+                             1836835c5a09513f28fc971b7266cfde2e96afe84bb0f266920e82c4f53b36e1a78d";
+    const A33_SK_SM: &str = "1120ac99fb1fccc1e8230502d245719d1b217fe20505c7648795139d177f0de9";
+    const A33_PK_SM: &str = "04a817a0902bf28e036d66add5d544cc3a0457eab150f104285df1e293b5c1\
+                             0eef8651213e43d9cd9086c80b309df22cf37609f58c1127f7607e85f210b2804f73";
+    const A33_ENC: &str = "042224f3ea800f7ec55c03f29fc9865f6ee27004f818fcbdc6dc68932c1e52e\
+                           15b79e264a98f2c535ef06745f3d308624414153b22c7332bc1e691cb4af4d53454";
+    const A33_SHARED_SECRET: &str =
+        "d4aea336439aadf68f9348880aa358086f1480e7c167b6ef15453ba69b94b44f";
+    const A33_KEY_SCHEDULE_CONTEXT: &str = "02b88d4e6d91759e65e87c470e8b9141113e9ad5f0c8ce\
+                                            efc1e088c82e6980500798e486f9c9c09c9b5c753ac72d6005de254c607d1b534ed1\
+                                            1d493ae1c1d9ac85";
+    const A33_SECRET: &str = "fd0a93c7c6f6b1b0dd6a822d7b16f6c61c83d98ad88426df4613c3581a2319f1";
+    const A33_KEY: &str = "19aa8472b3fdc530392b0e54ca17c0f5";
+    const A33_BASE_NONCE: &str = "b390052d26b67a5b8a8fcaa4";
+    const A33_PT: &str = "4265617574792069732074727574682c20747275746820626561757479";
+    /// A.3.3.1: `(sequence number, aad, nonce, ct)` for sequence numbers 0
+    /// and 1.
+    const A33_ENCRYPTIONS: [(u64, &str, &str, &str); 2] = [
+        (
+            0,
+            "436f756e742d30",
+            "b390052d26b67a5b8a8fcaa4",
+            "82ffc8c44760db691a07c5627e5fc2c08e7a86979ee79b494a17cc3405446ac2\
+             bdb8f265db4a099ed3289ffe19",
+        ),
+        (
+            1,
+            "436f756e742d31",
+            "b390052d26b67a5b8a8fcaa5",
+            "b0a705a54532c7b4f5907de51c13dffe1e08d55ee9ba59686114b05945494d96\
+             725b239468f1229e3966aa1250",
+        ),
+    ];
+    // The RFC prints no DH outputs. These two were computed outside this
+    // crate with Python `cryptography` from the A.3.3 private keys and checked
+    // by recomputing the RFC's `shared_secret` from them through RFC 9180 §4.1
+    // `ExtractAndExpand` (`ctx-pr-7.2-plan.md`, "7.2-1 coder sheet").
+    /// `DH(skEm, pkRm)` = `DH(skRm, pkEm)`.
+    const A33_DH_EPHEMERAL: &str =
+        "e1ebe65684e166f75b3a291812e4cedeed0a1704b5695029e65b0c3eb3338b4b";
+    /// `DH(skSm, pkRm)` = `DH(skRm, pkSm)`.
+    const A33_DH_SENDER: &str = "8e6240455f73a6879fcd4eb5e1d39e91518ab32318866f6dda24b483548f539a";
+
+    /// A.3.3 intermediates: DHKEM `ExtractAndExpand` over
+    /// `DH(skRm, pkEm) || DH(skRm, pkSm)` and `enc || pkRm || pkSm` gives
+    /// `shared_secret`, and the Auth-mode key schedule gives
+    /// `key_schedule_context` and `secret`.
+    fn assert_a33_intermediates(
+        dh_ephemeral: &[u8; 32],
+        dh_sender: &[u8; 32],
+        pk_r: &P256Point,
+        pk_s: &P256Point,
+        info: &[u8],
+    ) -> TestResult {
+        let mut dh_both = dh_ephemeral.to_vec();
+        dh_both.extend_from_slice(dh_sender.as_ref());
+        let mut kem_context = unhex(A33_ENC)?;
+        kem_context.extend_from_slice(pk_r.as_bytes());
+        kem_context.extend_from_slice(pk_s.as_bytes());
+        let shared_secret = dhkem_extract_and_expand(KEM_SUITE_ID, &dh_both, &kem_context)?;
+        assert_eq!(
+            hex::encode(shared_secret.as_ref()),
+            A33_SHARED_SECRET,
+            "shared_secret"
+        );
+        let ks_context = key_schedule_context(HpkeMode::Auth, &HPKE_SUITE_ID, info);
+        assert_eq!(
+            hex::encode(&ks_context),
+            A33_KEY_SCHEDULE_CONTEXT,
+            "key_schedule_context"
+        );
+        let secret = key_schedule_secret(&HPKE_SUITE_ID, &shared_secret);
+        assert_eq!(hex::encode(secret.as_ref()), A33_SECRET, "secret");
+        Ok(())
+    }
+
+    /// RFC 9180 Appendix A.3.3, Auth mode: both external-DH functions
+    /// reproduce the vector. The sender-side DH `DH(skSm, pkRm)` and the
+    /// recipient-side DHs `DH(skRm, pkEm)` and `DH(skRm, pkSm)` enter from
+    /// outside, as custody would supply them, and `auth_key_schedule` derives
+    /// `shared_secret`, `key_schedule_context`, `secret`, `key` and
+    /// `base_nonce`. The seal with the vector's `skEm` reproduces `enc` and the
+    /// sequence-0 `ct`, and the open recovers `pt`. Sequence 1 checks
+    /// `ComputeNonce` over the same key schedule.
+    #[test]
+    fn hpke_auth_p256_rfc9180_a3_3_kat() -> TestResult {
+        assert_eq!(A33_MODE, HpkeMode::Auth.byte(), "Auth mode byte");
+        let info = unhex(A33_INFO)?;
+        let pt = unhex(A33_PT)?;
+        let sk_e = P256SecretKey::from_scalar_bytes(&arr::<32>(A33_SK_EM)?)?;
+        let sk_r = P256SecretKey::from_scalar_bytes(&arr::<32>(A33_SK_RM)?)?;
+        let sk_s = P256SecretKey::from_scalar_bytes(&arr::<32>(A33_SK_SM)?)?;
+        let pk_e = P256Point::try_from(arr::<65>(A33_PK_EM)?)?;
+        let pk_r = P256Point::try_from(arr::<65>(A33_PK_RM)?)?;
+        let pk_s = P256Point::try_from(arr::<65>(A33_PK_SM)?)?;
+        assert_eq!(
+            sk_e.public_key().to_uncompressed(),
+            *pk_e.as_bytes(),
+            "pkEm"
+        );
+        assert_eq!(
+            sk_r.public_key().to_uncompressed(),
+            *pk_r.as_bytes(),
+            "pkRm"
+        );
+        assert_eq!(
+            sk_s.public_key().to_uncompressed(),
+            *pk_s.as_bytes(),
+            "pkSm"
+        );
+
+        // Sender side: custody would return DH(skS, pkR).
+        let dh_static = ecdh_p256(&sk_s, ValidatedEnc::from(pk_r).point());
+        assert_eq!(
+            hex::encode(dh_static.as_ref()),
+            A33_DH_SENDER,
+            "DH(skSm, pkRm)"
+        );
+        // Recipient side: custody would return DH(skR, enc) and DH(skR, pkS).
+        let enc = validate_enc(&unhex(A33_ENC)?)?;
+        let dh_ephemeral = ecdh_p256(&sk_r, enc.point());
+        let dh_sender = ecdh_p256(&sk_r, ValidatedEnc::from(pk_s).point());
+        assert_eq!(
+            hex::encode(dh_ephemeral.as_ref()),
+            A33_DH_EPHEMERAL,
+            "DH(skRm, pkEm)"
+        );
+        assert_eq!(
+            hex::encode(dh_sender.as_ref()),
+            A33_DH_SENDER,
+            "DH(skRm, pkSm)"
+        );
+        let dh = auth::AuthDh {
+            ephemeral: &dh_ephemeral,
+            sender: &dh_sender,
+        };
+
+        assert_a33_intermediates(&dh_ephemeral, &dh_sender, &pk_r, &pk_s, &info)?;
+        let ks =
+            auth::auth_key_schedule(dh, enc.as_bytes(), pk_r.as_bytes(), pk_s.as_bytes(), &info)?;
+        assert_eq!(hex::encode(ks.key.as_ref()), A33_KEY, "key");
+        assert_eq!(
+            hex::encode(ks.base_nonce.as_ref()),
+            A33_BASE_NONCE,
+            "base_nonce"
+        );
+
+        let (_, aad0, nonce0, ct0) = A33_ENCRYPTIONS[0];
+        assert_eq!(nonce0, A33_BASE_NONCE, "sequence 0 nonce is base_nonce");
+        let (sealed_enc, ct) = auth::seal_with_external_dh_and_ephemeral(
+            &sk_e,
+            &dh_static,
+            &pk_s,
+            &pk_r,
+            &info,
+            &unhex(aad0)?,
+            &pt,
+        )?;
+        assert_eq!(hex::encode(sealed_enc.as_bytes()), A33_ENC, "enc");
+        assert_eq!(hex::encode(&ct), ct0, "seq 0 ct");
+        let opened = auth::open_with_external_dh(
+            dh,
+            &pk_r,
+            &pk_s,
+            &enc,
+            &info,
+            &unhex(aad0)?,
+            &unhex(ct0)?,
+        )?;
+        assert_eq!(hex::encode(opened), A33_PT, "seq 0 open");
+
+        let (seq1, aad1, nonce1, ct1) = A33_ENCRYPTIONS[1];
+        let seq1_nonce = compute_nonce(&ks.base_nonce, seq1);
+        assert_eq!(hex::encode(seq1_nonce), nonce1, "seq 1 nonce");
+        let seq1_ks = KeyScheduleOutput {
+            key: Zeroizing::new(*ks.key),
+            base_nonce: Zeroizing::new(seq1_nonce),
+        };
+        assert_eq!(
+            hex::encode(aead_seal(&seq1_ks, &unhex(aad1)?, &pt)?),
+            ct1,
+            "seq 1 ct"
+        );
         Ok(())
     }
 
