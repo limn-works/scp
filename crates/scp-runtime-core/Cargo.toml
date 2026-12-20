@@ -19,7 +19,11 @@ categories = ["cryptography", "network-programming"]
 # It reaches `scp-dht/testing` through `scp-runtime-types/testing`. No shipped artifact
 # resolves `scp-runtime-core/testing`, so `scripts/check-shipped-feature-graph.sh` keeps
 # proving `InMemoryDhtClient` absent from every shipped feature graph.
-testing = ["allow_unencrypted_storage", "scp-runtime-types/testing", "scp-crypto/testing", "scp-protocol/testing", "scp-platform/testing", "scp-mls/testing"]
+# Compiles `context::host`, a node's context host runtime, which runs each
+# running context over its sealed store. The node turns it on; a member-only
+# build leaves it off.
+context-store = []
+testing = ["context-store", "allow_unencrypted_storage", "scp-runtime-types/testing", "scp-crypto/testing", "scp-protocol/testing", "scp-platform/testing", "scp-mls/testing"]
 # Gates `ProtocolRepository::new_for_testing()` — accepts any `Storage` backend
 # without the `EncryptedStorage` bound. Production `ProtocolRepository::new()`
 # requires `EncryptedStorage`. Follows the test-harness feature-gating pattern
