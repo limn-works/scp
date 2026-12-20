@@ -16,6 +16,10 @@ use scp_mls::wrapping_extension::{
     SCP_WRAPPING_KEY_EXTENSION_TYPE, extract_own_wrapping_key, make_wrapping_key_extension,
 };
 
+/// The empty governance leaf block every test Commit here carries.
+const EMPTY_BLOCK: scp_mls::GovernanceLeafBlockInput<'static> =
+    scp_mls::GovernanceLeafBlockInput::empty("test-context");
+
 fn test_credential(name: &str) -> scp_mls::ScpCredential {
     scp_mls::ScpCredential::new(
         format!("did:dht:z6Mk{name}"),
@@ -244,12 +248,18 @@ fn sender_keys_wrapping_stable_001() {
     let bob_kp_in: KeyPackageIn = bob_kp.key_package().clone().into();
 
     let mut group_mut = group;
-    let _add =
-        scp_mls::group::add_member(&mut group_mut, bob_kp_in, &scp_clock::SystemClock).unwrap();
+    let _add = scp_mls::group::add_member(
+        &mut group_mut,
+        bob_kp_in,
+        &EMPTY_BLOCK,
+        &scp_clock::SystemClock,
+    )
+    .unwrap();
 
     let _commit = scp_mls::ratchet::propose_update_with_wrapping_key(
         &mut group_mut,
         pub_key.as_bytes(),
+        &EMPTY_BLOCK,
         &scp_clock::SystemClock,
     )
     .unwrap();
@@ -266,6 +276,7 @@ fn sender_keys_wrapping_stable_001() {
     let _commit2 = scp_mls::ratchet::propose_update_with_wrapping_key(
         &mut group_mut,
         new_pub.as_bytes(),
+        &EMPTY_BLOCK,
         &scp_clock::SystemClock,
     )
     .unwrap();

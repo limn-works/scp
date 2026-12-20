@@ -939,6 +939,10 @@ mod tests {
     use scp_protocol::context::pseudonym::{PSEUDONYM_ANNOUNCEMENT_TAG, PseudonymAnnouncement};
     use tls_codec::Serialize as TlsSerialize;
 
+    /// The empty governance leaf block every test Commit here carries.
+    const EMPTY_BLOCK: scp_mls::GovernanceLeafBlockInput<'static> =
+        scp_mls::GovernanceLeafBlockInput::empty("test-context");
+
     const CTX: &str = "ctx-crypto-state-unit";
     const ALICE: &str = "did:key:z6MkAliceCryptoStateUnitFixtureAAAAAAAAAAA";
     const BOB: &str = "did:key:z6MkBobCryptoStateUnitFixtureBBBBBBBBBBBBB";
@@ -970,7 +974,7 @@ mod tests {
         .unwrap();
         let kp_bytes = bundle.key_package().tls_serialize_detached().unwrap();
         let kp_in = scp_mls::wire::parse_key_package_in(&kp_bytes).unwrap();
-        let result = add_member(&mut alice.mls_group, kp_in, &SystemClock).unwrap();
+        let result = add_member(&mut alice.mls_group, kp_in, &EMPTY_BLOCK, &SystemClock).unwrap();
 
         let bob_group = join_group(&result.welcome, provider, signer, &SystemClock).unwrap();
         let mut bob = ContextCryptoState::from_group(CTX, bob_group);
@@ -1031,7 +1035,13 @@ mod tests {
             &carol_bundle.key_package().tls_serialize_detached().unwrap(),
         )
         .unwrap();
-        let add_carol = add_member(&mut alice.mls_group, carol_kp_in, &SystemClock).unwrap();
+        let add_carol = add_member(
+            &mut alice.mls_group,
+            carol_kp_in,
+            &EMPTY_BLOCK,
+            &SystemClock,
+        )
+        .unwrap();
         let mut carol = ContextCryptoState::from_group(
             CTX,
             join_group(
@@ -1246,7 +1256,7 @@ mod tests {
         .unwrap();
         let kp_bytes = bundle.key_package().tls_serialize_detached().unwrap();
         let kp_in = scp_mls::wire::parse_key_package_in(&kp_bytes).unwrap();
-        let result = add_member(&mut alice.mls_group, kp_in, &SystemClock).unwrap();
+        let result = add_member(&mut alice.mls_group, kp_in, &EMPTY_BLOCK, &SystemClock).unwrap();
         let bob_group = join_group(&result.welcome, provider, signer, &SystemClock).unwrap();
         let mut bob = ContextCryptoState::from_group(CTX, bob_group);
 
@@ -1333,7 +1343,7 @@ mod tests {
             &bundle.key_package().tls_serialize_detached().unwrap(),
         )
         .unwrap();
-        let add = add_member(&mut alice.mls_group, kp_in, &SystemClock).unwrap();
+        let add = add_member(&mut alice.mls_group, kp_in, &EMPTY_BLOCK, &SystemClock).unwrap();
         let bob_group = join_group(&add.welcome, provider, signer, &SystemClock).unwrap();
         let mut bob =
             ContextCryptoState::from_group_with_wrapping(CTX, bob_group, bob_wpub, bob_wsec);
@@ -1664,7 +1674,7 @@ mod tests {
             &bundle.key_package().tls_serialize_detached().unwrap(),
         )
         .unwrap();
-        let add = add_member(&mut alice.mls_group, kp_in, &SystemClock).unwrap();
+        let add = add_member(&mut alice.mls_group, kp_in, &EMPTY_BLOCK, &SystemClock).unwrap();
         let welcome_in =
             scp_mls::wire::parse_mls_message_in(&add.welcome.tls_serialize_detached().unwrap())
                 .unwrap();

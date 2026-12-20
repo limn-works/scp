@@ -1979,7 +1979,6 @@ impl PerContextState {
     pub fn new_for_test_encrypted(context_id: [u8; 32], created_at: u64, admin_did: DID) -> Self {
         let context_id_hex = hex_encode_context_id(&context_id);
         Self::new_for_test_with_mode(
-            context_id,
             created_at,
             admin_did,
             &context_id_hex,
@@ -1993,7 +1992,6 @@ impl PerContextState {
     pub fn new_for_test_broadcast(context_id: [u8; 32], created_at: u64, admin_did: DID) -> Self {
         let context_id_hex = hex_encode_context_id(&context_id);
         Self::new_for_test_with_mode(
-            context_id,
             created_at,
             admin_did,
             &context_id_hex,
@@ -2002,12 +2000,14 @@ impl PerContextState {
     }
 
     fn new_for_test_with_mode(
-        context_id: [u8; 32],
         created_at: u64,
         admin_did: DID,
         context_id_str: &str,
         mode: ContextModeState,
     ) -> Self {
+        // The 32-byte id is derived from the text id as production derives
+        // it, so the fixture cannot hold two forms that disagree.
+        let context_id = crate::context::state::context_id_to_bytes(context_id_str);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         // The fixture models a context that creation admitted, so its params
         // carry a non-empty ceiling: restore and import run the same params
@@ -2833,7 +2833,25 @@ impl PerContextState {
     /// The provider's `"no MLS group for this context"` error when this actor is a broadcast
     /// context.
     fn encrypted_crypto_mut(&mut self) -> Result<&mut ContextCryptoState, ContextError> {
-        match &mut self.mode {
+        Self::encrypted(&mut self.mode)
+    }
+
+    /// The encrypted-mode crypto state of `mode`. It takes the field, not
+    /// `&mut self`, so a committer site can borrow the handle's text id
+    /// beside it: the text id's UTF-8 bytes are the exporter context of every
+    /// governance leaf block this actor seals
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 "Encryption"). The
+    /// text id is the one the context was created with, never a hexadecimal
+    /// encoding of [`Self::context_id`]: a text id that is not 64 lowercase
+    /// hexadecimal characters maps to the SHA-256 of its text, whose encoding
+    /// names another exporter context.
+    ///
+    /// # Errors
+    ///
+    /// The provider's `"no MLS group for this context"` error when `mode` is
+    /// broadcast.
+    fn encrypted(mode: &mut ContextModeState) -> Result<&mut ContextCryptoState, ContextError> {
+        match mode {
             ContextModeState::Encrypted(crypto) => Ok(crypto.as_mut()),
             ContextModeState::Broadcast(_) => Err(ContextError::CryptoFailed(
                 "no MLS group for this context".to_string(),
@@ -3051,13 +3069,15 @@ impl PerContextState {
         wrapping_public_key: [u8; 65],
         clock: &dyn Clock,
     ) -> Result<AdvanceEpochOutput, ContextError> {
-        let crypto = self.encrypted_crypto_mut()?;
+        let context_id = self.handle.context_id();
+        let crypto = Self::encrypted(&mut self.mode)?;
         let mls_group = crypto.mls_group.as_mut().ok_or_else(|| {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
         let update = scp_mls::ratchet::propose_update_with_wrapping_key(
             mls_group,
             &wrapping_public_key,
+            &scp_mls::GovernanceLeafBlockInput::empty(context_id),
             clock,
         )
         .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
@@ -3173,13 +3193,22 @@ impl PerContextState {
             )));
         }
 
-        let crypto = self.encrypted_crypto_mut()?;
+        let context_id = self.handle.context_id();
+        let crypto = Self::encrypted(&mut self.mode)?;
         let mls_group = crypto.mls_group.as_mut().ok_or_else(|| {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
 
-        let result = scp_mls::group::add_member(mls_group, kp_in, clock)
-            .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+        // Stub — see RCTX-043. §7.3.1.1 step 1.6 derives a `MemberJoined`
+        // leaf for this add; SCP-329's context-leaf Commit carries it, and
+        // RCTX-043 deletes this member-side builder.
+        let result = scp_mls::group::add_member(
+            mls_group,
+            kp_in,
+            &scp_mls::GovernanceLeafBlockInput::empty(context_id),
+            clock,
+        )
+        .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
 
         // The merge was the last fallible step: `scp-mls` serialized the
         // Welcome and Commit before it, and the cache follows the tree.
@@ -3210,7 +3239,8 @@ impl PerContextState {
             return Ok(RemoveMemberOutput::default());
         }
 
-        let crypto = self.encrypted_crypto_mut()?;
+        let context_id = self.handle.context_id();
+        let crypto = Self::encrypted(&mut self.mode)?;
         let mls_group = crypto.mls_group.as_mut().ok_or_else(|| {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
@@ -3228,8 +3258,16 @@ impl PerContextState {
             return Ok(RemoveMemberOutput::default());
         };
 
-        let result = scp_mls::group::remove_member(mls_group, leaf_index, clock)
-            .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+        // Stub — see RCTX-043. §7.3.1.1 step 1.6 derives a `MemberLeft` leaf
+        // for this remove; SCP-329's context-leaf Commit carries it, and
+        // RCTX-043 deletes this member-side builder.
+        let result = scp_mls::group::remove_member(
+            mls_group,
+            leaf_index,
+            &scp_mls::GovernanceLeafBlockInput::empty(context_id),
+            clock,
+        )
+        .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
         crypto.follow_tree(&result.members, &[]);
 
         Ok(RemoveMemberOutput {
@@ -3287,15 +3325,25 @@ impl PerContextState {
             )));
         }
 
-        let crypto = self.encrypted_crypto_mut()?;
+        let context_id = self.handle.context_id();
+        let crypto = Self::encrypted(&mut self.mode)?;
         let mls_group = crypto.mls_group.as_mut().ok_or_else(|| {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
         let leaf_index = peer_leaf_index(mls_group, member_did)?
             .ok_or_else(|| ContextError::MemberNotFound(member_did.to_owned()))?;
 
-        let result = scp_mls::group::reset_member(mls_group, leaf_index, kp_in, clock)
-            .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+        // Stub — see RCTX-043. §7.3.1.1 step 1.6 derives a `MemberReset`
+        // leaf for this reset; SCP-329's context-leaf Commit carries it, and
+        // RCTX-043 deletes this member-side builder.
+        let result = scp_mls::group::reset_member(
+            mls_group,
+            leaf_index,
+            kp_in,
+            &scp_mls::GovernanceLeafBlockInput::empty(context_id),
+            clock,
+        )
+        .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
         // The merge was the last fallible step; the cache follows the tree.
         crypto.follow_tree(&result.members, &[result.admitted_did.as_str()]);
 
@@ -4902,5 +4950,91 @@ mod tests {
                 .contains_key(&spend_nonce),
             "restored spending-nonce tracker retains the recorded nonce"
         );
+    }
+
+    /// `07-trust-validation-and-capabilities.md` §7.3.1.1 "Encryption": the
+    /// exporter context of the block on every Commit the actor builds is the
+    /// UTF-8 bytes of the context's text id. This text id is not 64 lowercase
+    /// hexadecimal characters, so the actor's 32-byte id is the SHA-256 of the
+    /// text, and the hexadecimal encoding of those bytes names another exporter
+    /// context. Bob opens the block of an add, a reset, a remove, and an epoch
+    /// advance under the text id.
+    #[test]
+    fn every_commit_the_actor_builds_seals_its_block_under_the_context_text_id() {
+        use openmls::prelude::tls_codec::Serialize as _;
+
+        const TEXT_ID: &str = "ctx-governance-leaf-block-text-id";
+        let id_bytes = crate::context::state::context_id_to_bytes(TEXT_ID);
+        assert_ne!(hex::encode(id_bytes), TEXT_ID);
+
+        let alice_did = "did:dht:z6MkTextIdAlice";
+        let alice_wrapping = scp_crypto::p256::testing::uncompressed_point_for(alice_did);
+        let owned = crate::crypto::mls::provider::NodeMlsFactory::new(
+            alice_did.to_owned(),
+            Arc::new(SystemClock),
+        )
+        .create_bare_group_owned(&alice_wrapping)
+        .unwrap();
+        let mut alice = PerContextState::new_for_test_with_mode(
+            0,
+            DID(alice_did.to_owned()),
+            TEXT_ID,
+            ContextModeState::Encrypted(Box::<ContextCryptoState>::default()),
+        );
+        alice.seed_encrypted_crypto_from_owned(owned);
+
+        let key_package = |did: &str| {
+            let credential = scp_mls::credential::ScpCredential::new(
+                did.to_owned(),
+                None,
+                scp_did::SigningKeyId::Active,
+            )
+            .unwrap();
+            let (bundle, signer, provider) = scp_mls::group::generate_key_package(
+                &credential,
+                &scp_crypto::p256::testing::uncompressed_point_for(did),
+                &SystemClock,
+            )
+            .unwrap();
+            let bytes = bundle.key_package().tls_serialize_detached().unwrap();
+            (bytes, signer, provider)
+        };
+        let bob_did = "did:dht:z6MkTextIdBob";
+        let (bob_kp, bob_signer, bob_provider) = key_package(bob_did);
+        let add_bob = alice
+            .add_member(bob_did, Some(&bob_kp), &SystemClock)
+            .unwrap();
+        let mut bob = scp_mls::group::join_group_from_bytes(
+            &add_bob.welcome_bytes,
+            bob_provider,
+            bob_signer,
+            &SystemClock,
+        )
+        .unwrap();
+        let mut bob_receives = |commit: &[u8]| {
+            let staged =
+                scp_mls::governance_leaf_block::receive_commit(&mut bob, TEXT_ID, commit).unwrap();
+            assert!(staged.body().is_empty());
+            staged.merge(&mut bob).unwrap();
+        };
+
+        let carol_did = "did:dht:z6MkTextIdCarol";
+        let (carol_kp, _, _) = key_package(carol_did);
+        let add = alice
+            .add_member(carol_did, Some(&carol_kp), &SystemClock)
+            .unwrap();
+        bob_receives(&add.commit_bytes);
+        let (carol_new_kp, _, _) = key_package(carol_did);
+        let reset = alice
+            .reset_member(alice_did, carol_did, Some(&carol_new_kp), &SystemClock)
+            .unwrap();
+        bob_receives(&reset.commit_bytes);
+        let remove = alice
+            .remove_member(alice_did, carol_did, &SystemClock)
+            .unwrap();
+        bob_receives(&remove.commit_bytes);
+        let advance = alice.advance_epoch(alice_wrapping, &SystemClock).unwrap();
+        bob_receives(&advance.commit_bytes);
+        assert_eq!(bob.epoch().unwrap(), 5);
     }
 }

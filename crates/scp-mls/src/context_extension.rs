@@ -205,6 +205,10 @@ mod tests {
     use scp_protocol::context::roles::{Capability, CapabilityCeiling};
     use scp_protocol::context::{GovernanceModel, ScpContextExtension};
 
+    /// The empty governance leaf block every test Commit here carries.
+    const EMPTY_BLOCK: crate::GovernanceLeafBlockInput<'static> =
+        crate::GovernanceLeafBlockInput::empty("test-context");
+
     // -----------------------------------------------------------------------
     // Fixtures
     // -----------------------------------------------------------------------
@@ -359,7 +363,7 @@ mod tests {
             crate::group::generate_key_package(&bob_cred, &bob_wrapping, &SystemClock).unwrap();
         let bob_kp_in: KeyPackageIn = bob_kp.key_package().clone().into();
 
-        match crate::group::add_member(&mut alice_group, bob_kp_in, &SystemClock) {
+        match crate::group::add_member(&mut alice_group, bob_kp_in, &EMPTY_BLOCK, &SystemClock) {
             Err(MlsError::AddMemberFailed(_)) => {}
             Err(other) => panic!("expected AddMemberFailed, got {other:?}"),
             Ok(_) => {
@@ -447,7 +451,8 @@ mod tests {
 
         let bob_kp_in: KeyPackageIn = bob_kp.key_package().clone().into();
         let add_result =
-            crate::group::add_member(&mut alice_group, bob_kp_in, &SystemClock).unwrap();
+            crate::group::add_member(&mut alice_group, bob_kp_in, &EMPTY_BLOCK, &SystemClock)
+                .unwrap();
 
         let bob_group =
             crate::group::join_group(&add_result.welcome, bob_provider, bob_signer, &SystemClock)
@@ -506,7 +511,9 @@ mod tests {
             )
             .unwrap();
         let bob_kp_in: KeyPackageIn = bob_kp.key_package().clone().into();
-        let add_bob = crate::group::add_member(&mut alice_group, bob_kp_in, &SystemClock).unwrap();
+        let add_bob =
+            crate::group::add_member(&mut alice_group, bob_kp_in, &EMPTY_BLOCK, &SystemClock)
+                .unwrap();
         let mut bob_group =
             crate::group::join_group(&add_bob.welcome, bob_provider, bob_signer, &SystemClock)
                 .unwrap();
@@ -523,7 +530,8 @@ mod tests {
             .unwrap();
         let carol_kp_in: KeyPackageIn = carol_kp.key_package().clone().into();
         let add_carol =
-            crate::group::add_member(&mut alice_group, carol_kp_in, &SystemClock).unwrap();
+            crate::group::add_member(&mut alice_group, carol_kp_in, &EMPTY_BLOCK, &SystemClock)
+                .unwrap();
 
         // Bob processes the Carol-add commit to advance to epoch 2.
         let commit_bytes = crate::ratchet::serialize_mls_message(&add_carol.commit).unwrap();

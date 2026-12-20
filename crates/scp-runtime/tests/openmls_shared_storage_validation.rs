@@ -33,6 +33,10 @@ use scp_runtime_types::crypto::mls::storage_adapter::{
     OpenMlsStorageAdapter, SpawnBlockingStorageAdapter,
 };
 
+/// The empty governance leaf block every test Commit here carries.
+const EMPTY_BLOCK: scp_mls::GovernanceLeafBlockInput<'static> =
+    scp_mls::GovernanceLeafBlockInput::empty("test-context");
+
 /// Latency-injecting adapter wrapper. Each op sleeps a random ~10 ms to
 /// realistically widen the race window between concurrent backends.
 struct SlowAdapter<A: OpenMlsStorageAdapter> {
@@ -124,7 +128,7 @@ async fn drive_actor(
         .await
         .expect("generate_kp");
     let _added = backend
-        .add_member_raw(&mut grp, &kp.key_package_bytes)
+        .add_member_raw(&mut grp, &kp.key_package_bytes, &EMPTY_BLOCK)
         .await
         .expect("add_member");
     // grp is now at epoch 1 with 2 members.

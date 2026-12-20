@@ -69,6 +69,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+/// The empty governance leaf block every test Commit here carries.
+const EMPTY_BLOCK: scp_mls::GovernanceLeafBlockInput<'static> =
+    scp_mls::GovernanceLeafBlockInput::empty("test-context");
+
 /// A `Supervisor` built without providers holds no transport slot, so a
 /// bridge cannot bind a node's relay transport to it.
 #[test]
@@ -2471,7 +2475,7 @@ async fn with_providers_attaches_consumed_init_key_store() {
         .await
         .expect("create group");
     let added = backend
-        .add_member_raw(&mut group, &generated.key_package_bytes)
+        .add_member_raw(&mut group, &generated.key_package_bytes, &EMPTY_BLOCK)
         .await
         .expect("add member");
 

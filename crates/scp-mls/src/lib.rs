@@ -60,6 +60,7 @@ pub mod credential;
 pub mod encrypt;
 pub mod epoch_grace;
 pub mod error;
+pub mod governance_leaf_block;
 pub mod group;
 pub mod key_package;
 pub mod keypackage_attestation;
@@ -78,7 +79,11 @@ pub use convergent_timestamp::{
 };
 pub use credential::ScpCredential;
 pub use encrypt::{DecryptedContent, InboundChange};
-pub use error::{MlsError, SignerDefect};
+pub use error::{GovernanceLeafBlockError, MlsError, SignerDefect};
+pub use governance_leaf_block::{
+    BlockKey, GOVERNANCE_LEAF_BLOCK_LEN, GovernanceLeafBlockInput, MAX_GOVERNANCE_LEAF_BODY_LEN,
+    StagedGovernanceCommit, open_block, receive_commit, seal_block,
+};
 pub use keypackage_attestation::{
     AttestationTrigger, AttestationVerifyError, KeyPackageAttestation,
     MAX_ATTESTATION_KEY_RESOLUTION_STALENESS, MAX_KEYPACKAGE_ATTESTATION_LIFETIME,
