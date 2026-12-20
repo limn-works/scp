@@ -22,8 +22,9 @@
 //! - [`Event`] -- The retired `"SCP-EVENT-V1:"` event, which story SCP-336
 //!   deletes. New leaves use [`leaf::Event`].
 //! - [`leaf::Event`] -- The `"SCP-EVENT-V2:"` leaf of spec 09 §9.5.2, which a
-//!   running context appends, and [`leaf::ReceivedLeaf`], a leaf read from
-//!   received bytes that a verification turns into one.
+//!   running context appends, and [`leaf::ReceivedLeaf`], which
+//!   [`leaf::ReceivedLeaf::decode`] reads from received bytes and a
+//!   verification turns into a [`leaf::Event`].
 //! - [`EventType`] -- The 78 event type variants.
 //! - [`EventPayload`] -- Type-specific event data.
 //! - [`EventLogError`] -- Error type for event log operations.
