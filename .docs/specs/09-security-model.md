@@ -3787,6 +3787,7 @@ This section consolidates all HKDF labels, HPKE info prefixes, HMAC domain strin
 | Label | Type | Used For | Spec Reference |
 |-------|------|----------|----------------|
 | `"SCP-CONTEXT-STORE-V1:"` | HKDF-Expand info prefix | Object key of a running context's stored object — full info `"SCP-CONTEXT-STORE-V1:" \|\| BE8(object_kind) \|\| object_id` | `05-contexts.md` §5.16.2 |
+| `"SCP-CONTEXT-STORE-ID-V1"` | HKDF-Expand info | Key of a running context's stored-object ids, `object_id = HMAC-SHA-256(id_key, name)` | `05-contexts.md` §5.16.2 |
 | `"SCP-CONTEXT-LINK-V1"` | HKDF info | Context link traffic keys `k_mc \|\| k_cm` | `05-contexts.md` §5.16.7 |
 | `"SCP-CONTEXT-HEAD-SEAL-V1"` | HKDF info | Key of a head record sealed under the join-time key | `05-contexts.md` §5.16.7 |
 | `"SCP-CONTEXT-DIVERGENCE-SEAL-V1"` | HKDF info | Key of a divergence post sealed under the join-time key | `05-contexts.md` §5.16.7 |

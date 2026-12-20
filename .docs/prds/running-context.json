@@ -732,27 +732,35 @@
       "status": "pending",
       "files": [
         "crates/scp-runtime-core/src/context/store.rs",
-        "crates/scp-sqlite-pools"
+        "crates/scp-sqlite-pools",
+        "crates/scp-protocol/src/crypto/hpke.rs",
+        "crates/scp-protocol/src/crypto/hpke/p256.rs",
+        "crates/scp-protocol/src/context/state_wrap.rs",
+        "crates/scp-platform/src/context_store.rs",
+        "crates/scp-platform/Cargo.toml",
+        "crates/scp-platform/tests/key_custody_contract.rs",
+        "crates/scp-ffi/common/tests/conformance_callback_custody.rs"
       ],
       "description": "`05-contexts.md` §5.16.2 items 8 and 9: a running context seals every stored object under a key derived from a random 32-byte storage key, which it wraps with HPKE Auth to its leaf operator's host wrapping key, so a node stores no plaintext. On an operator change, a host-key rotation, a retirement or compromise mark, and a move it draws a new storage key, re-seals, then deletes old wraps and old ciphertext. Done story SCP-PERSIST-022 in `persistence.json` wired the earlier persistence and records RCTX-016 in `details.superseded_by`. This story is internal to `context_start` (RCTX-015), so no FFI, SDK, pipeline or matrix item applies. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "`storage_key_wrap` is HPKE Auth with sender and recipient the leaf operator's host wrapping key and `info` `\"SCP-CONTEXT-STATE-WRAP-V1:\"` ‖ `genesis_hash` ‖ BE64(`state_key_seq`), and open refuses Base mode and any other `pk_s`.",
-        "`object_key` = HKDF-Expand(storage_key, `\"SCP-CONTEXT-STORE-V1:\"` ‖ kind ‖ id, 32), under AES-256-GCM with a random nonce and the §5.16.2 `aad`.",
+        "`storage_key_wrap` is HPKE Auth with sender and recipient the leaf operator's host wrapping key and `info` `\"SCP-CONTEXT-STATE-WRAP-V1:\"` ‖ `genesis_hash` ‖ BE64(`state_key_seq`), and open refuses Base mode and any other `pk_s`. `wrap_storage_key` refuses a custody handle whose public key is not the wrap target's `host_wrap_key`, and returns a wrap only after opening it through custody yields the same storage key (`wrap_refuses_handle_not_target`, `wrap_is_opened_before_it_is_returned`).",
+        "`object_key` = HKDF-Expand(storage_key, `\"SCP-CONTEXT-STORE-V1:\"` ‖ kind ‖ id, 32), Expand only, under AES-256-GCM with a random nonce and the §5.16.2 `aad`, and `object_id` = HMAC-SHA-256(HKDF-Expand(storage_key, `\"SCP-CONTEXT-STORE-ID-V1\"`, 32), name) (`object_key_matches_hkdf_expand` and `object_id_matches_keyed_hmac` against values computed outside the crate; `object_id_is_keyed`).",
         "Node storage holds no plaintext (`node_sees_only_ciphertext` scans the store).",
         "An operator change, a host-key rotation, a retirement or compromise mark, and a move each draw a new key, re-seal, then delete old wraps and ciphertext (`state_key_rotates_on_host_key_rotation`, `former_wrap_key_opens_no_later_epoch`).",
-        "A crash between re-seal and delete resumes at the highest `state_key_seq`.",
+        "A crash between re-seal and delete resumes at the highest `state_key_seq`. `open` opens only the wrap of the highest `state_key_seq`. When that wrap does not open, it refuses with `ContextStoreError::WrapOpenFailed { state_key_seq }`, deletes nothing, and tries no lower seq. Only after that wrap opens does it delete the rows and wraps of every other seq (`open_refuses_unopenable_highest_wrap_and_keeps_rows`).",
         "A rotation, retirement or compromise mark draws a new storage key only when it is an event of the key-event log of the operator whose current assignment names that host key: a test marks the same key bytes `Compromised` in another identity's log and asserts `state_key_seq` unchanged.",
         "When the leaf operator's assigned host key is rotated, retired or marked compromised, the running context draws the new storage key only once a host-change or move record names a host key `Current` in that operator's host role, and wraps it to that record's `host_wrap_key`; it never wraps a storage key to a host wrapping key whose host key the leaf operator's key state, at its latest adopted state, does not list `Current` in a host role: a test marks the leaf operator's host key compromised and asserts no new wrap before the host-change record and a wrap to the new `host_wrap_key` after it.",
-        "A new leaf is never written under an old storage key."
+        "A new leaf is never written under an old storage key.",
+        "The store counts every AES-256-GCM seal under one storage key in a sealed meta object and refuses a write that would make the count reach 2^32, including a write to a name deleted earlier under that key (`write_bound_counts_rewrites_after_delete`).",
+        "Rotation commits the wrap of `seq + 1` no earlier than the last re-sealed row of `seq + 1`, and deletes `seq` only after that wrap commits; `rotate` refuses a `new_seq` other than the current seq + 1 (`rotate_refuses_seq_not_next`, `crash_after_wrap_resumes_at_new_seq`, `crash_before_wrap_resumes_at_old_seq`).",
+        "The store deletes with `secure_delete` and truncates its WAL after each rotation, and no old wrap's `enc` stays in the database, WAL or shared-memory file (`rotation_leaves_no_old_wrap_bytes`)."
       ],
       "actionItems": [
         "Add the sealed store, the storage key wrap and the object keys.",
         "Add storage-key replacement with crash recovery.",
         "Add the tests the criteria name."
       ],
-      "blockedBy": [
-        "RCTX-015"
-      ],
+      "blockedBy": [],
       "sources": [
         {
           "file": ".docs/specs/05-contexts.md",
@@ -984,7 +992,9 @@
         "A second Commit for an appended epoch is refused (`second_commit_in_epoch_refused`).",
         "A member Commit that removes the context leaf or changes context-owned `0xFF02` fields is refused.",
         "The running context persists each entry before signing, and signs no position at or below a member head it read without matching entries.",
-        "On `Resume` and `Import` it rebuilds from members' verified chain copies before signing, and `pipeline_wiring.rs` asserts the actor's ordering step."
+        "On `Resume` and `Import` it rebuilds from members' verified chain copies before signing, and `pipeline_wiring.rs` asserts the actor's ordering step.",
+        "After its store is restored to an older copy, a `Resume` start rebuilds its chain to members' highest head before it signs, signs no position it signed before, and publishes no address-record sequence it published before (`resume_after_store_rollback_signs_nothing_twice`: a test copies the store file, appends two positions and publishes an address record, stops, restores the copy, and resumes) (`05-contexts.md` §5.16.2 items 8 and 10).",
+        "A `Resume` start re-derives every replay and consumption record (spending nonces, caveat counters, per-sender sequence floors) from its rebuilt chain and reads no stored copy (`resume_rederives_replay_records_from_chain`: a test rolls the store back below a spent nonce, resumes, and asserts that a resubmission reusing that nonce is refused) (`05-contexts.md` §5.16.2 item 10)."
       ],
       "actionItems": [
         "Add the actor's ordering step: class order over queued submissions, one Commit per epoch, the refusals.",
@@ -1201,6 +1211,7 @@
         "The running context keeps every block interval.",
         "The member client seals a block list only when the leaf operator's key state, at the latest state that member has adopted for that operator, lists the host key its current assignment names `Current` in a host role, and otherwise refuses with a typed error: a test marks that host key compromised and asserts the refusal and no seal.",
         "The member client resends on change, after a move record and after a leaf-operator change (`block_list_record_submitted_on_change`).",
+        "A member's client resends its block list each time it opens a context link, so a running context whose store was rolled back holds the member's newest list after that member's next link (`block_list_resent_on_link_open`: a test rolls the running context's store back below a member's newer list, has the member open a link, and asserts the running context holds the newer list) (`05-contexts.md` §5.16.2 item 12).",
         "`pipeline_wiring.rs` asserts the messaging domain's block-list step, and `member_block` and `member_unblock` are exported on every bridge, wrapped in every SDK and listed in the capability matrix."
       ],
       "actionItems": [
