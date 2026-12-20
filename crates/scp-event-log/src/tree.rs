@@ -295,10 +295,17 @@ fn serialize_event_for_hashing(event: &Event) -> Result<Vec<u8>, EventLogError> 
 /// Returns [`EventLogError::SerializationFailed`] if event serialization fails.
 pub fn leaf_hash(event: &Event) -> Result<[u8; 32], EventLogError> {
     let serialized = serialize_event_for_hashing(event)?;
+    Ok(rfc6962_leaf_hash(&serialized))
+}
+
+/// The RFC 6962 §2.1 leaf hash of a leaf's bytes: `SHA-256(0x00 ‖ bytes)`
+/// (`09-security-model.md` §9.5). Every leaf form hashes through this one
+/// function.
+pub(crate) fn rfc6962_leaf_hash(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update([0x00]);
-    hasher.update(&serialized);
-    Ok(hasher.finalize().into())
+    hasher.update(bytes);
+    hasher.finalize().into()
 }
 
 /// Verifies the Ed25519 signature of an event against the actor's DID.

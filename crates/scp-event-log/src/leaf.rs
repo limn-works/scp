@@ -5,10 +5,13 @@
 //! `key_state_head`, and its wire form is the 9-element array of
 //! `07-trust-validation-and-capabilities.md` §7.3.1.1 "The leaf bound".
 //!
-//! Every field of [`Event`] is private. [`Event::context_leaf`] builds a leaf
-//! a context leaf authors, and [`Event::decode`] builds a value from received
-//! bytes and refuses bytes that are not exactly [`Event::encode`] of the value
-//! they decode to (§7.3.1.1 step 1.6, "Leaves").
+//! Every field of [`Event`] is private, and a value comes from one of two
+//! places: [`Event::context_leaf`] builds a leaf a context leaf authors, and a
+//! verification that consumes a [`ReceivedLeaf`] returns one. [`Event::decode`]
+//! returns a [`ReceivedLeaf`], never an [`Event`], because spec 09 §9.5.2
+//! accepts a received leaf only by derivation, by its signature, or by
+//! inclusion under a committed log head. [`ReceivedLeaf::verify_context_leaf`]
+//! is the derivation check of §7.3.1.1 step 1.6.
 //!
 //! The crate-root `Event` is the `"SCP-EVENT-V1:"` type, which SCP-336 deletes
 //! when it moves every construction to this type.
@@ -17,12 +20,11 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
-use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 
 use scp_did::Identifier;
 
-use crate::tree::event_type_tag;
+use crate::tree::{event_type_tag, rfc6962_leaf_hash};
 use crate::{EventPayload, EventType};
 
 /// The §9.5.2 domain separator of an [`Event`] preimage.
@@ -38,6 +40,10 @@ const IDENTITY_TEXT_LEN: u32 = 56;
 /// Bytes in a `context_id`'s text form: `ctx-` and 64 lowercase hexadecimal
 /// characters (`05-contexts.md` §5.16.6).
 const CONTEXT_TEXT_LEN: u32 = 68;
+
+/// The deepest nesting a leaf holds: the outer array, the payload array, and
+/// the `prev_hash` array. `decode` refuses deeper input before it walks it.
+const LEAF_DEPTH: usize = 3;
 
 // ---------------------------------------------------------------------------
 // Actor
@@ -57,14 +63,24 @@ pub enum Actor {
 }
 
 impl Actor {
-    /// Parses an actor's text form.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LeafError::ActorText`] when `text` is neither the canonical
-    /// text form of an identifier nor `ctx-` followed by 64 lowercase
-    /// hexadecimal characters.
-    pub fn parse(text: &str) -> Result<Self, LeafError> {
+    /// The byte length of this actor's text form.
+    const fn text_len(self) -> u32 {
+        match self {
+            Self::Identity(_) => IDENTITY_TEXT_LEN,
+            Self::Context(_) => CONTEXT_TEXT_LEN,
+        }
+    }
+}
+
+/// Parses an actor's text form.
+///
+/// Returns [`LeafError::ActorText`] when the text is neither the canonical
+/// text form of an identifier nor `ctx-` followed by 64 lowercase hexadecimal
+/// characters.
+impl FromStr for Actor {
+    type Err = LeafError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
         if let Some(hex_digits) = text.strip_prefix(CONTEXT_ID_PREFIX) {
             let lowercase_hex = hex_digits.len() == 64
                 && hex_digits
@@ -81,14 +97,6 @@ impl Actor {
             .map(Self::Identity)
             .map_err(|_| LeafError::ActorText)
     }
-
-    /// The byte length of this actor's text form.
-    const fn text_len(&self) -> u32 {
-        match self {
-            Self::Identity(_) => IDENTITY_TEXT_LEN,
-            Self::Context(_) => CONTEXT_TEXT_LEN,
-        }
-    }
 }
 
 /// Writes the text form: an identifier's `scp:` form, or a `context_id`.
@@ -102,13 +110,13 @@ impl fmt::Display for Actor {
 }
 
 // ---------------------------------------------------------------------------
-// KeyId
+// SigningKeyId
 // ---------------------------------------------------------------------------
 
 /// A leaf's `signing_key_id`: one of the two values
 /// `07-trust-validation-and-capabilities.md` §7.3.1.1 "The leaf bound" admits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyId {
+pub enum SigningKeyId {
     /// `"#active"`: the actor's identity key in the `#active` role signs the
     /// leaf.
     Active,
@@ -119,7 +127,7 @@ pub enum KeyId {
     Ctx,
 }
 
-impl KeyId {
+impl SigningKeyId {
     /// The text form on the wire and in the preimage.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -136,13 +144,26 @@ impl KeyId {
             Self::Ctx => 4,
         }
     }
+}
 
-    fn parse(text: &str) -> Result<Self, LeafError> {
+/// Parses `"#active"` or `"#ctx"`; any other text returns
+/// [`LeafError::UnknownKeyId`].
+impl FromStr for SigningKeyId {
+    type Err = LeafError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text {
             "#active" => Ok(Self::Active),
             "#ctx" => Ok(Self::Ctx),
             _ => Err(LeafError::UnknownKeyId),
         }
+    }
+}
+
+/// Writes [`SigningKeyId::as_str`].
+impl fmt::Display for SigningKeyId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -173,14 +194,17 @@ pub enum LeafField {
     KeyStateHead,
 }
 
-/// Why a leaf could not be encoded, decoded or verified.
+/// Why a leaf could not be built, decoded or verified.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LeafError {
-    /// `rmp_serde` failed to encode the leaf.
+    /// `rmp_serde` failed to encode a leaf while [`Event::context_leaf`] or
+    /// [`Event::decode`] built it. Every field type of the wire form encodes
+    /// into a `Vec`, so no input is known to reach this variant.
     #[error("leaf encoding failed: {0}")]
     Encode(String),
     /// The bytes are not a `MessagePack` 9-element `Event` array whose items
-    /// have the §7.3.1.1 "The leaf bound" types.
+    /// have the §7.3.1.1 "The leaf bound" types and widths, or they nest
+    /// deeper than a leaf does.
     #[error("leaf bytes are not a 9-element Event array")]
     Malformed,
     /// The bytes decode, but they are not exactly `rmp_serde` of the
@@ -190,16 +214,6 @@ pub enum LeafError {
     /// `signing_key_id` is neither `"#active"` nor `"#ctx"`.
     #[error("signing_key_id is neither \"#active\" nor \"#ctx\"")]
     UnknownKeyId,
-    /// A fixed-width binary field has the wrong length.
-    #[error("{field:?} is {len} bytes, not {expected}")]
-    FieldLength {
-        /// The field: `signature` or `key_state_head`.
-        field: LeafField,
-        /// The length the bytes carry.
-        len: usize,
-        /// The length §7.3.1.1 "The leaf bound" fixes.
-        expected: usize,
-    },
     /// `actor_did` is neither an identifier's text form nor a `context_id`.
     #[error("actor_did is neither an identifier's text form nor a context_id")]
     ActorText,
@@ -225,7 +239,7 @@ pub enum LeafError {
     /// A field of the leaf differs from the value derivation gives.
     #[error("{field:?} differs from the value derivation gives")]
     Mismatch {
-        /// The first field, in §9.5.2 order, that differs.
+        /// The field the check found different.
         field: LeafField,
     },
 }
@@ -234,48 +248,68 @@ pub enum LeafError {
 // Event
 // ---------------------------------------------------------------------------
 
-/// An event-log leaf (`09-security-model.md` §9.5.2 "Event").
+/// An event-log leaf (`09-security-model.md` §9.5.2 "Event") that its holder
+/// built or verified.
 ///
 /// Its fields are private, so a value carries a `signing_key_id` and a
 /// `key_state_head` that §9.5.2 admits. [`Event::context_leaf`] builds a leaf a
-/// context leaf authors, and [`Event::decode`] builds one from received bytes.
-///
-/// A struct literal outside this module does not compile:
-///
-/// ```compile_fail,E0451
-/// use scp_event_log::leaf::{Actor, Event, KeyId};
-/// use scp_event_log::{EventPayload, EventType};
-///
-/// let _ = Event {
-///     kind: EventType::ContextCreated,
-///     actor_did: Actor::Context([0; 32]),
-///     timestamp: 0,
-///     sequence: 0,
-///     payload: EventPayload::default(),
-///     payload_len: 0,
-///     prev_hash: [0; 32],
-///     signature: [0; 64],
-///     signing_key_id: KeyId::Ctx,
-///     key_state_head: [0; 32],
-/// };
-/// ```
-///
-/// [`Event::context_leaf`] does:
+/// context leaf authors, and [`ReceivedLeaf::verify_context_leaf`] turns a
+/// received leaf into one.
 ///
 /// ```
-/// use scp_event_log::leaf::{Actor, ContextLeafInputs, Event, KeyId};
+/// use scp_event_log::leaf::{Actor, ContextLeafInputs, Event, SigningKeyId};
 /// use scp_event_log::{EventPayload, EventType};
 ///
-/// let leaf = Event::context_leaf(ContextLeafInputs {
+/// // The founding region's first leaf names the context's creator
+/// // (`05-contexts.md` §5.16.6).
+/// let creator: Actor = "scp:cqsrn5g3cgztf3ele3c4eqlsnztjsp46i42ytpgqx77qomkdzvaa".parse()?;
+/// let inputs = ContextLeafInputs {
 ///     event_type: EventType::ContextCreated,
-///     actor_did: Actor::Context([0; 32]),
-///     timestamp: 0,
+///     actor_did: creator,
+///     timestamp: 1_700_000_000,
 ///     sequence: 0,
 ///     payload: EventPayload::default(),
 ///     prev_hash: [0; 32],
-/// })?;
-/// assert_eq!(leaf.signing_key_id(), KeyId::Ctx);
+/// };
+/// let leaf = Event::context_leaf(inputs.clone())?;
+/// assert_eq!(leaf.signing_key_id(), SigningKeyId::Ctx);
+///
+/// // A receiver holds an `Event` only after the derivation check.
+/// fn apply(_: &Event) {}
+/// let received = Event::decode(leaf.encode())?;
+/// apply(&received.verify_context_leaf(&inputs)?);
 /// # Ok::<(), scp_event_log::leaf::LeafError>(())
+/// ```
+///
+/// A decoded leaf is not an `Event`:
+///
+/// ```compile_fail,E0308
+/// # use scp_event_log::leaf::Event;
+/// fn apply(_: &Event) {}
+/// apply(&Event::decode(&[]).unwrap());
+/// ```
+///
+/// No caller sets `signature`, `signing_key_id` or `key_state_head`:
+///
+/// ```compile_fail,E0616
+/// # use scp_event_log::leaf::{Actor, ContextLeafInputs, Event};
+/// # use scp_event_log::{EventPayload, EventType};
+/// # let mut leaf = Event::context_leaf(ContextLeafInputs { event_type: EventType::ContextCreated, actor_did: Actor::Context([0; 32]), timestamp: 0, sequence: 0, payload: EventPayload::default(), prev_hash: [0; 32] }).unwrap();
+/// leaf.signature = [1; 64];
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use scp_event_log::leaf::{Actor, ContextLeafInputs, Event, SigningKeyId};
+/// # use scp_event_log::{EventPayload, EventType};
+/// # let mut leaf = Event::context_leaf(ContextLeafInputs { event_type: EventType::ContextCreated, actor_did: Actor::Context([0; 32]), timestamp: 0, sequence: 0, payload: EventPayload::default(), prev_hash: [0; 32] }).unwrap();
+/// leaf.signing_key_id = SigningKeyId::Active;
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use scp_event_log::leaf::{Actor, ContextLeafInputs, Event};
+/// # use scp_event_log::{EventPayload, EventType};
+/// # let mut leaf = Event::context_leaf(ContextLeafInputs { event_type: EventType::ContextCreated, actor_did: Actor::Context([0; 32]), timestamp: 0, sequence: 0, payload: EventPayload::default(), prev_hash: [0; 32] }).unwrap();
+/// leaf.key_state_head = [1; 32];
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
@@ -291,8 +325,10 @@ pub struct Event {
     payload_len: u32,
     prev_hash: [u8; 32],
     signature: [u8; 64],
-    signing_key_id: KeyId,
+    signing_key_id: SigningKeyId,
     key_state_head: [u8; 32],
+    /// The canonical wire bytes, which every constructor encodes once.
+    bytes: Vec<u8>,
 }
 
 /// The six fields of a context-leaf leaf that the running context supplies.
@@ -330,9 +366,102 @@ struct Wire {
     sequence: u64,
     payload: EventPayload,
     prev_hash: [u8; 32],
-    signature: ByteBuf,
+    #[serde(with = "serde_bytes")]
+    signature: [u8; 64],
     signing_key_id: String,
-    key_state_head: ByteBuf,
+    #[serde(with = "serde_bytes")]
+    key_state_head: [u8; 32],
+}
+
+/// Generates the read accessors and the hashing methods that [`Event`] and
+/// [`ReceivedLeaf`] both expose. Each type supplies a private `core` that
+/// returns the held [`Event`].
+macro_rules! leaf_reads {
+    () => {
+        /// The leaf's event type.
+        #[must_use]
+        pub const fn event_type(&self) -> EventType {
+            self.core().kind
+        }
+
+        /// The identity or context whose act the leaf records.
+        #[must_use]
+        pub const fn actor_did(&self) -> Actor {
+            self.core().actor_did
+        }
+
+        /// The leaf's timestamp, in Unix seconds.
+        #[must_use]
+        pub const fn timestamp(&self) -> u64 {
+            self.core().timestamp
+        }
+
+        /// The leaf's position in its log.
+        #[must_use]
+        pub const fn sequence(&self) -> u64 {
+            self.core().sequence
+        }
+
+        /// The leaf's payload.
+        #[must_use]
+        pub const fn payload(&self) -> &EventPayload {
+            &self.core().payload
+        }
+
+        /// The leaf hash of the preceding leaf, or 32 zero bytes at sequence 0.
+        #[must_use]
+        pub const fn prev_hash(&self) -> &[u8; 32] {
+            &self.core().prev_hash
+        }
+
+        /// The 64-byte raw `r ‖ s` signature, or 64 zero bytes on a `"#ctx"`
+        /// leaf.
+        #[must_use]
+        pub const fn signature(&self) -> &[u8; 64] {
+            &self.core().signature
+        }
+
+        /// The role whose key signs the leaf, or `"#ctx"`.
+        #[must_use]
+        pub const fn signing_key_id(&self) -> SigningKeyId {
+            self.core().signing_key_id
+        }
+
+        /// The actor's key-state head when it signed, or 32 zero bytes on a
+        /// `"#ctx"` leaf.
+        #[must_use]
+        pub const fn key_state_head(&self) -> &[u8; 32] {
+            &self.core().key_state_head
+        }
+
+        /// The §9.5.2 preimage: `"SCP-EVENT-V2:"` followed by the eight fields
+        /// of the §9.5.2 table in table order. The signature covers every field
+        /// but itself, so the preimage omits it.
+        #[must_use]
+        pub fn preimage(&self) -> Vec<u8> {
+            self.core().preimage_bytes()
+        }
+
+        /// `SHA-256` of [`preimage`](Self::preimage): the digest the actor's
+        /// identity key signs as a prehashed digest (§9.5.2).
+        #[must_use]
+        pub fn canonical_hash(&self) -> [u8; 32] {
+            Sha256::digest(self.core().preimage_bytes()).into()
+        }
+
+        /// The leaf's bytes: `rmp_serde` of the 9-element array of §7.3.1.1
+        /// "The leaf bound".
+        #[must_use]
+        pub fn encode(&self) -> &[u8] {
+            &self.core().bytes
+        }
+
+        /// The RFC 6962 leaf hash: `SHA-256(0x00 ‖ encode(self))`.
+        #[must_use]
+        pub fn leaf_hash(&self) -> [u8; 32] {
+            rfc6962_leaf_hash(&self.core().bytes)
+        }
+    };
 }
 
 impl Event {
@@ -342,113 +471,114 @@ impl Event {
     ///
     /// # Errors
     ///
-    /// Returns [`LeafError::PayloadTooLong`] when the payload exceeds the
-    /// 4-byte length prefix of §9.5.2 field 5.
+    /// - [`LeafError::PayloadTooLong`] when the payload exceeds the 4-byte
+    ///   length prefix of §9.5.2 field 5.
+    /// - [`LeafError::Encode`] when `rmp_serde` fails to encode the leaf.
     pub fn context_leaf(inputs: ContextLeafInputs) -> Result<Self, LeafError> {
         let payload_len = payload_len(inputs.payload.data.len())?;
-        Ok(Self {
-            kind: inputs.event_type,
-            actor_did: inputs.actor_did,
+        let wire = Wire {
+            event_type: inputs.event_type,
+            actor_did: inputs.actor_did.to_string(),
             timestamp: inputs.timestamp,
             sequence: inputs.sequence,
             payload: inputs.payload,
-            payload_len,
             prev_hash: inputs.prev_hash,
             signature: [0u8; 64],
-            signing_key_id: KeyId::Ctx,
+            signing_key_id: SigningKeyId::Ctx.as_str().to_owned(),
             key_state_head: [0u8; 32],
+        };
+        let bytes = rmp_serde::to_vec(&wire).map_err(|e| LeafError::Encode(e.to_string()))?;
+        Ok(Self {
+            kind: wire.event_type,
+            actor_did: inputs.actor_did,
+            timestamp: wire.timestamp,
+            sequence: wire.sequence,
+            payload: wire.payload,
+            payload_len,
+            prev_hash: wire.prev_hash,
+            signature: wire.signature,
+            signing_key_id: SigningKeyId::Ctx,
+            key_state_head: wire.key_state_head,
+            bytes,
         })
     }
 
-    /// Verifies a leaf a context leaf authors by derivation: the leaf is a
-    /// `"#ctx"` leaf and its six other fields equal `expected`, the values the
-    /// verifier derived (`07-trust-validation-and-capabilities.md` §7.3.1.1
-    /// step 1.6). No signature is checked, because no key signs such a leaf.
-    /// A `"#ctx"` leaf's zero `signature` and `key_state_head` hold for every
-    /// value, because [`context_leaf`](Self::context_leaf) writes them and
-    /// [`decode`](Self::decode) refuses any other.
+    /// Reads a leaf from received bytes. The result is a [`ReceivedLeaf`],
+    /// which a verification turns into an [`Event`].
     ///
     /// # Errors
     ///
-    /// Returns [`LeafError::Mismatch`] naming `signing_key_id` when the leaf
-    /// is not a `"#ctx"` leaf, and otherwise the first of the six fields, in
-    /// §9.5.2 order, that differs.
-    pub fn verify_context_leaf(&self, expected: &ContextLeafInputs) -> Result<(), LeafError> {
-        let checks = [
-            (self.signing_key_id == KeyId::Ctx, LeafField::SigningKeyId),
-            (self.kind == expected.event_type, LeafField::EventType),
-            (self.actor_did == expected.actor_did, LeafField::ActorDid),
-            (self.timestamp == expected.timestamp, LeafField::Timestamp),
-            (self.sequence == expected.sequence, LeafField::Sequence),
-            (self.payload == expected.payload, LeafField::Payload),
-            (self.prev_hash == expected.prev_hash, LeafField::PrevHash),
-        ];
-        match checks.iter().find(|(equal, _)| !equal) {
-            Some(&(_, field)) => Err(LeafError::Mismatch { field }),
-            None => Ok(()),
+    /// - [`LeafError::Malformed`] when the bytes are not a 9-element `Event`
+    ///   array, when `signature` is not 64 bytes or `key_state_head` not 32,
+    ///   or when the bytes nest deeper than a leaf does.
+    /// - [`LeafError::UnknownKeyId`] when `signing_key_id` is neither
+    ///   `"#active"` nor `"#ctx"`.
+    /// - [`LeafError::ActorText`] when `actor_did` is neither text form.
+    /// - [`LeafError::ContextActorOnSignedLeaf`] when a `"#active"` leaf names
+    ///   a `context_id`.
+    /// - [`LeafError::ContextLeafNotZero`] when a `"#ctx"` leaf carries a
+    ///   nonzero `signature` or `key_state_head`.
+    /// - [`LeafError::NonCanonical`] when the bytes are not exactly
+    ///   [`encode`](Self::encode) of the value they decode to.
+    /// - [`LeafError::Encode`] when `rmp_serde` fails to re-encode the value.
+    pub fn decode(bytes: &[u8]) -> Result<ReceivedLeaf, LeafError> {
+        let mut deserializer = rmp_serde::Deserializer::from_read_ref(bytes);
+        deserializer.set_max_depth(LEAF_DEPTH);
+        let wire = Wire::deserialize(&mut deserializer).map_err(|_| LeafError::Malformed)?;
+        let signing_key_id = SigningKeyId::from_str(&wire.signing_key_id)?;
+        let actor_did = Actor::from_str(&wire.actor_did)?;
+        match signing_key_id {
+            SigningKeyId::Active => {
+                if matches!(actor_did, Actor::Context(_)) {
+                    return Err(LeafError::ContextActorOnSignedLeaf);
+                }
+            }
+            SigningKeyId::Ctx => {
+                if wire.signature != [0u8; 64] {
+                    return Err(LeafError::ContextLeafNotZero {
+                        field: LeafField::Signature,
+                    });
+                }
+                if wire.key_state_head != [0u8; 32] {
+                    return Err(LeafError::ContextLeafNotZero {
+                        field: LeafField::KeyStateHead,
+                    });
+                }
+            }
         }
+        // A MessagePack binary states its length in at most 32 bits, so this
+        // refusal guards the invariant `payload_len` carries, not an input.
+        let payload_len = payload_len(wire.payload.data.len())?;
+        let canonical = rmp_serde::to_vec(&wire).map_err(|e| LeafError::Encode(e.to_string()))?;
+        if canonical != bytes {
+            return Err(LeafError::NonCanonical);
+        }
+        Ok(ReceivedLeaf {
+            leaf: Self {
+                kind: wire.event_type,
+                actor_did,
+                timestamp: wire.timestamp,
+                sequence: wire.sequence,
+                payload: wire.payload,
+                payload_len,
+                prev_hash: wire.prev_hash,
+                signature: wire.signature,
+                signing_key_id,
+                key_state_head: wire.key_state_head,
+                bytes: canonical,
+            },
+        })
     }
 
-    /// The leaf's event type.
-    #[must_use]
-    pub const fn event_type(&self) -> EventType {
-        self.kind
+    leaf_reads!();
+
+    /// The value the shared accessors read.
+    const fn core(&self) -> &Self {
+        self
     }
 
-    /// The identity or context whose act the leaf records.
-    #[must_use]
-    pub const fn actor_did(&self) -> &Actor {
-        &self.actor_did
-    }
-
-    /// The leaf's timestamp, in Unix seconds.
-    #[must_use]
-    pub const fn timestamp(&self) -> u64 {
-        self.timestamp
-    }
-
-    /// The leaf's position in its log.
-    #[must_use]
-    pub const fn sequence(&self) -> u64 {
-        self.sequence
-    }
-
-    /// The leaf's payload.
-    #[must_use]
-    pub const fn payload(&self) -> &EventPayload {
-        &self.payload
-    }
-
-    /// The leaf hash of the preceding leaf, or 32 zero bytes at sequence 0.
-    #[must_use]
-    pub const fn prev_hash(&self) -> &[u8; 32] {
-        &self.prev_hash
-    }
-
-    /// The 64-byte raw `r ‖ s` signature, or 64 zero bytes on a `"#ctx"` leaf.
-    #[must_use]
-    pub const fn signature(&self) -> &[u8; 64] {
-        &self.signature
-    }
-
-    /// The role whose key signs the leaf, or `"#ctx"`.
-    #[must_use]
-    pub const fn signing_key_id(&self) -> KeyId {
-        self.signing_key_id
-    }
-
-    /// The actor's key-state head when it signed, or 32 zero bytes on a
-    /// `"#ctx"` leaf.
-    #[must_use]
-    pub const fn key_state_head(&self) -> &[u8; 32] {
-        &self.key_state_head
-    }
-
-    /// The §9.5.2 preimage: `"SCP-EVENT-V2:"` followed by the eight fields of
-    /// the §9.5.2 table in table order. The signature covers every field but
-    /// itself, so the preimage omits it.
-    #[must_use]
-    pub fn preimage(&self) -> Vec<u8> {
+    /// The §9.5.2 preimage of this leaf.
+    fn preimage_bytes(&self) -> Vec<u8> {
         let actor = self.actor_did.to_string();
         let key_id = self.signing_key_id.as_str();
         let mut out = Vec::with_capacity(
@@ -479,118 +609,66 @@ impl Event {
         out.extend_from_slice(&self.key_state_head);
         out
     }
-
-    /// `SHA-256` of [`preimage`](Self::preimage): the digest the actor's
-    /// identity key signs as a prehashed digest (§9.5.2).
-    #[must_use]
-    pub fn canonical_hash(&self) -> [u8; 32] {
-        Sha256::digest(self.preimage()).into()
-    }
-
-    /// The leaf's bytes: `rmp_serde` of the 9-element array of §7.3.1.1 "The
-    /// leaf bound".
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LeafError::Encode`] when `rmp_serde` fails.
-    pub fn encode(&self) -> Result<Vec<u8>, LeafError> {
-        let wire = Wire {
-            event_type: self.kind,
-            actor_did: self.actor_did.to_string(),
-            timestamp: self.timestamp,
-            sequence: self.sequence,
-            payload: self.payload.clone(),
-            prev_hash: self.prev_hash,
-            signature: ByteBuf::from(self.signature.to_vec()),
-            signing_key_id: self.signing_key_id.as_str().to_owned(),
-            key_state_head: ByteBuf::from(self.key_state_head.to_vec()),
-        };
-        rmp_serde::to_vec(&wire).map_err(|e| LeafError::Encode(e.to_string()))
-    }
-
-    /// Builds a leaf from received bytes.
-    ///
-    /// # Errors
-    ///
-    /// - [`LeafError::Malformed`] when the bytes are not a 9-element `Event`
-    ///   array.
-    /// - [`LeafError::FieldLength`] when `signature` is not 64 bytes or
-    ///   `key_state_head` is not 32.
-    /// - [`LeafError::UnknownKeyId`] when `signing_key_id` is neither
-    ///   `"#active"` nor `"#ctx"`.
-    /// - [`LeafError::ActorText`] when `actor_did` is neither text form.
-    /// - [`LeafError::ContextActorOnSignedLeaf`] when a `"#active"` leaf names
-    ///   a `context_id`.
-    /// - [`LeafError::ContextLeafNotZero`] when a `"#ctx"` leaf carries a
-    ///   nonzero `signature` or `key_state_head`.
-    /// - [`LeafError::PayloadTooLong`] when the payload exceeds the 4-byte
-    ///   length prefix.
-    /// - [`LeafError::NonCanonical`] when the bytes are not exactly
-    ///   [`encode`](Self::encode) of the value they decode to.
-    pub fn decode(bytes: &[u8]) -> Result<Self, LeafError> {
-        let wire: Wire = rmp_serde::from_slice(bytes).map_err(|_| LeafError::Malformed)?;
-        let signature: [u8; 64] = fixed(&wire.signature, LeafField::Signature)?;
-        let key_state_head: [u8; 32] = fixed(&wire.key_state_head, LeafField::KeyStateHead)?;
-        let signing_key_id = KeyId::parse(&wire.signing_key_id)?;
-        let actor_did = Actor::parse(&wire.actor_did)?;
-        match signing_key_id {
-            KeyId::Active => {
-                if matches!(actor_did, Actor::Context(_)) {
-                    return Err(LeafError::ContextActorOnSignedLeaf);
-                }
-            }
-            KeyId::Ctx => {
-                if signature != [0u8; 64] {
-                    return Err(LeafError::ContextLeafNotZero {
-                        field: LeafField::Signature,
-                    });
-                }
-                if key_state_head != [0u8; 32] {
-                    return Err(LeafError::ContextLeafNotZero {
-                        field: LeafField::KeyStateHead,
-                    });
-                }
-            }
-        }
-        let payload_len = payload_len(wire.payload.data.len())?;
-        let event = Self {
-            kind: wire.event_type,
-            actor_did,
-            timestamp: wire.timestamp,
-            sequence: wire.sequence,
-            payload: wire.payload,
-            payload_len,
-            prev_hash: wire.prev_hash,
-            signature,
-            signing_key_id,
-            key_state_head,
-        };
-        if event.encode()? != bytes {
-            return Err(LeafError::NonCanonical);
-        }
-        Ok(event)
-    }
-
-    /// The RFC 6962 leaf hash: `SHA-256(0x00 ‖ encode(self))`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LeafError::Encode`] when `rmp_serde` fails.
-    pub fn leaf_hash(&self) -> Result<[u8; 32], LeafError> {
-        let mut hasher = Sha256::new();
-        hasher.update([0x00]);
-        hasher.update(self.encode()?);
-        Ok(hasher.finalize().into())
-    }
 }
 
-/// Copies a binary field into its fixed width.
-fn fixed<const N: usize>(raw: &[u8], field: LeafField) -> Result<[u8; N], LeafError> {
-    raw.try_into().map_err(|_| LeafError::FieldLength {
-        field,
-        len: raw.len(),
-        expected: N,
-    })
+// ---------------------------------------------------------------------------
+// ReceivedLeaf
+// ---------------------------------------------------------------------------
+
+/// A leaf read from received bytes that no verification has accepted yet.
+///
+/// Spec 09 §9.5.2 accepts a `"#ctx"` leaf only by derivation or by inclusion
+/// under a committed log head, and a member's leaf only by its signature, so a
+/// `ReceivedLeaf` is not an [`Event`] and converts into one only through a
+/// verification that consumes it. It exposes every field read-only, its
+/// bytes, its preimage and its leaf hash, so a verifier can choose its check
+/// and check inclusion before it verifies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceivedLeaf {
+    leaf: Event,
+}
+
+impl ReceivedLeaf {
+    leaf_reads!();
+
+    /// The value the shared accessors read. It stays private, so no caller
+    /// reaches an [`Event`] without a verification.
+    const fn core(&self) -> &Event {
+        &self.leaf
+    }
+
+    /// Verifies a leaf a context leaf authors by derivation, and returns it
+    /// as an [`Event`]: the leaf is a `"#ctx"` leaf and its six other fields
+    /// equal `expected`, the values the verifier derived
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6). No
+    /// signature is checked, because no key signs such a leaf. A `"#ctx"`
+    /// leaf's zero `signature` and `key_state_head` hold for every received
+    /// leaf, because [`Event::decode`] refuses any other.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeafError::Mismatch`] naming `signing_key_id` when the leaf
+    /// is not a `"#ctx"` leaf, and otherwise the first of the six fields, in
+    /// §9.5.2 order, that differs.
+    pub fn verify_context_leaf(self, expected: &ContextLeafInputs) -> Result<Event, LeafError> {
+        let leaf = &self.leaf;
+        let checks = [
+            (
+                leaf.signing_key_id == SigningKeyId::Ctx,
+                LeafField::SigningKeyId,
+            ),
+            (leaf.kind == expected.event_type, LeafField::EventType),
+            (leaf.actor_did == expected.actor_did, LeafField::ActorDid),
+            (leaf.timestamp == expected.timestamp, LeafField::Timestamp),
+            (leaf.sequence == expected.sequence, LeafField::Sequence),
+            (leaf.payload == expected.payload, LeafField::Payload),
+            (leaf.prev_hash == expected.prev_hash, LeafField::PrevHash),
+        ];
+        match checks.iter().find(|(equal, _)| !equal) {
+            Some(&(_, field)) => Err(LeafError::Mismatch { field }),
+            None => Ok(self.leaf),
+        }
+    }
 }
 
 /// The 4-byte length prefix of a payload of `len` bytes (§9.5.2 field 5).
@@ -734,7 +812,7 @@ mod tests {
         out
     }
 
-    fn decode_fields(f: &Fields) -> Event {
+    fn decode_fields(f: &Fields) -> ReceivedLeaf {
         Event::decode(&wire_bytes(f)).expect("hand-written leaf decodes")
     }
 
@@ -849,7 +927,7 @@ mod tests {
         };
         for f in [signed, ctx_fields()] {
             let expected = wire_bytes(&f);
-            let encoded = decode_fields(&f).encode().unwrap();
+            let encoded = decode_fields(&f).encode().to_vec();
             assert_eq!(encoded[0], 0x99, "a 9-element fixarray header");
             assert_eq!(encoded, expected, "{}", f.key_id);
         }
@@ -861,7 +939,7 @@ mod tests {
         let mut preimage = vec![0x00];
         preimage.extend(wire_bytes(&f));
         let expected: [u8; 32] = Sha256::digest(&preimage).into();
-        assert_eq!(decode_fields(&f).leaf_hash().unwrap(), expected);
+        assert_eq!(decode_fields(&f).leaf_hash(), expected);
     }
 
     #[test]
@@ -873,20 +951,20 @@ mod tests {
         };
         let event = decode_fields(&signed);
         assert_eq!(event.event_type(), EventType::MemberJoined);
-        assert_eq!(event.actor_did(), &Actor::Identity(identity(0x11)));
+        assert_eq!(event.actor_did(), Actor::Identity(identity(0x11)));
         assert_eq!(event.timestamp(), 1_700_000_123);
         assert_eq!(event.sequence(), 300);
         assert_eq!(event.payload().data, signed.payload);
         assert_eq!(event.prev_hash(), &[0xa7; 32]);
         assert_eq!(event.signature(), &[0x33; 64]);
-        assert_eq!(event.signing_key_id(), KeyId::Active);
+        assert_eq!(event.signing_key_id(), SigningKeyId::Active);
         assert_eq!(event.key_state_head(), &[0x5a; 32]);
-        assert_eq!(Event::decode(&event.encode().unwrap()).unwrap(), event);
+        assert_eq!(Event::decode(event.encode()).unwrap(), event);
 
         let ctx = decode_fields(&ctx_fields());
-        assert_eq!(ctx.actor_did(), &Actor::Context([0x3c; 32]));
-        assert_eq!(ctx.signing_key_id(), KeyId::Ctx);
-        assert_eq!(Event::decode(&ctx.encode().unwrap()).unwrap(), ctx);
+        assert_eq!(ctx.actor_did(), Actor::Context([0x3c; 32]));
+        assert_eq!(ctx.signing_key_id(), SigningKeyId::Ctx);
+        assert_eq!(Event::decode(ctx.encode()).unwrap(), ctx);
     }
 
     #[test]
@@ -934,11 +1012,7 @@ mod tests {
         };
         assert_eq!(
             Event::decode(&wire_bytes(&short_signature)),
-            Err(LeafError::FieldLength {
-                field: LeafField::Signature,
-                len: 63,
-                expected: 64
-            })
+            Err(LeafError::Malformed)
         );
         let long_head = Fields {
             head: vec![0; 33],
@@ -946,11 +1020,7 @@ mod tests {
         };
         assert_eq!(
             Event::decode(&wire_bytes(&long_head)),
-            Err(LeafError::FieldLength {
-                field: LeafField::KeyStateHead,
-                len: 33,
-                expected: 32
-            })
+            Err(LeafError::Malformed)
         );
     }
 
@@ -1036,15 +1106,16 @@ mod tests {
     #[test]
     fn context_leaf_leaf_verifies_by_derivation() {
         let leaf = Event::context_leaf(inputs()).unwrap();
-        assert_eq!(leaf.signing_key_id(), KeyId::Ctx);
+        assert_eq!(leaf.signing_key_id(), SigningKeyId::Ctx);
         assert_eq!(leaf.key_state_head(), &[0u8; 32]);
         assert_eq!(leaf.signature(), &[0u8; 64]);
         let expected_bytes = wire_bytes(&Fields {
             key_id: "#ctx",
             ..active_fields()
         });
-        assert_eq!(leaf.encode().unwrap(), expected_bytes);
-        assert_eq!(leaf.verify_context_leaf(&inputs()), Ok(()));
+        assert_eq!(leaf.encode(), expected_bytes.as_slice());
+        let received = || Event::decode(leaf.encode()).unwrap();
+        assert_eq!(received().verify_context_leaf(&inputs()), Ok(leaf.clone()));
 
         let changed: [(LeafField, ContextLeafInputs); 6] = [
             (
@@ -1092,7 +1163,7 @@ mod tests {
         ];
         for (field, expected) in &changed {
             assert_eq!(
-                leaf.verify_context_leaf(expected),
+                received().verify_context_leaf(expected),
                 Err(LeafError::Mismatch { field: *field }),
                 "{field:?}"
             );
@@ -1128,9 +1199,9 @@ mod tests {
             prev_hash: [0xff; 32],
         };
         let identity_leaf = Event::context_leaf(widest(Actor::Identity(identity(0x11)))).unwrap();
-        assert_eq!(identity_leaf.encode().unwrap().len(), 250 + name + binary);
+        assert_eq!(identity_leaf.encode().len(), 250 + name + binary);
         let context_leaf = Event::context_leaf(widest(Actor::Context([0x3c; 32]))).unwrap();
-        assert_eq!(context_leaf.encode().unwrap().len(), 262 + name + binary);
+        assert_eq!(context_leaf.encode().len(), 262 + name + binary);
 
         let active = decode_fields(&Fields {
             timestamp: u64::MAX,
@@ -1141,7 +1212,103 @@ mod tests {
             head: vec![0x5a; 32],
             ..active_fields()
         });
-        assert_eq!(active.encode().unwrap().len(), 253 + name + binary);
+        assert_eq!(active.encode().len(), 253 + name + binary);
+    }
+
+    #[test]
+    fn verify_context_leaf_reports_fields_in_order() {
+        // An "#active" leaf names `signing_key_id` before any of the six
+        // derived fields, a timestamp mismatch included.
+        let active = decode_fields(&active_fields());
+        let later = ContextLeafInputs {
+            timestamp: inputs().timestamp + 1,
+            ..inputs()
+        };
+        assert_eq!(
+            active.verify_context_leaf(&later),
+            Err(LeafError::Mismatch {
+                field: LeafField::SigningKeyId
+            })
+        );
+        // Timestamp precedes sequence in §9.5.2 order.
+        let leaf = Event::context_leaf(inputs()).unwrap();
+        let both = ContextLeafInputs {
+            timestamp: inputs().timestamp + 1,
+            sequence: inputs().sequence + 1,
+            ..inputs()
+        };
+        assert_eq!(
+            Event::decode(leaf.encode())
+                .unwrap()
+                .verify_context_leaf(&both),
+            Err(LeafError::Mismatch {
+                field: LeafField::Timestamp
+            })
+        );
+    }
+
+    #[test]
+    fn received_leaf_becomes_event_only_through_verification() {
+        // The received leaf reads every field the built one holds, and the
+        // derivation check returns the built value itself.
+        let leaf = Event::context_leaf(inputs()).unwrap();
+        let received = Event::decode(leaf.encode()).unwrap();
+        assert_eq!(received.event_type(), leaf.event_type());
+        assert_eq!(received.actor_did(), leaf.actor_did());
+        assert_eq!(received.timestamp(), leaf.timestamp());
+        assert_eq!(received.sequence(), leaf.sequence());
+        assert_eq!(received.payload(), leaf.payload());
+        assert_eq!(received.prev_hash(), leaf.prev_hash());
+        assert_eq!(received.signature(), leaf.signature());
+        assert_eq!(received.signing_key_id(), leaf.signing_key_id());
+        assert_eq!(received.key_state_head(), leaf.key_state_head());
+        assert_eq!(received.preimage(), leaf.preimage());
+        assert_eq!(received.canonical_hash(), leaf.canonical_hash());
+        assert_eq!(received.encode(), leaf.encode());
+        assert_eq!(received.leaf_hash(), leaf.leaf_hash());
+        let verified: Event = received.verify_context_leaf(&inputs()).unwrap();
+        assert_eq!(verified, leaf);
+    }
+
+    /// The nine fields of `active_fields` as a `MessagePack` map, followed by
+    /// an unknown key `"zz"` whose value is `zz`.
+    fn map_form_with_unknown(zz: &[u8]) -> Vec<u8> {
+        let f = active_fields();
+        let mut out = vec![0x8a];
+        for (key, value) in [
+            ("event_type", mp_str(f.name)),
+            ("actor_did", mp_str(&f.actor)),
+            ("timestamp", mp_uint(f.timestamp)),
+            ("sequence", mp_uint(f.sequence)),
+            ("payload", [&[0x91][..], &mp_bin(&f.payload)].concat()),
+            ("prev_hash", mp_int_array(&f.prev)),
+            ("signature", mp_bin(&f.signature)),
+            ("signing_key_id", mp_str(f.key_id)),
+            ("key_state_head", mp_bin(&f.head)),
+            ("zz", zz.to_vec()),
+        ] {
+            out.extend(mp_str(key));
+            out.extend(value);
+        }
+        out
+    }
+
+    #[test]
+    fn decode_refuses_nesting_deeper_than_a_leaf() {
+        // A shallow unknown value reaches the canonical comparison, so the
+        // depth refusal below is the only thing that changes.
+        assert_eq!(
+            Event::decode(&map_form_with_unknown(&[0xc0])),
+            Err(LeafError::NonCanonical)
+        );
+        // 1,023 one-element arrays around nil: within `rmp_serde`'s default
+        // depth of 1,024, and deep enough to exhaust a debug-build stack.
+        let mut deep = vec![0x91; 1023];
+        deep.push(0xc0);
+        assert_eq!(
+            Event::decode(&map_form_with_unknown(&deep)),
+            Err(LeafError::Malformed)
+        );
     }
 
     #[cfg(target_pointer_width = "64")]

@@ -555,7 +555,7 @@ async fn vector_33_checkpoint_root_equals_tree_root() {
 // drift apart.
 // ---------------------------------------------------------------------------
 
-use scp_event_log::leaf::{self, Actor, ContextLeafInputs, KeyId};
+use scp_event_log::leaf::{self, Actor, ContextLeafInputs, SigningKeyId};
 
 const SPEC_25: &str = include_str!("../../../.docs/specs/25-test-vectors.md");
 
@@ -610,29 +610,26 @@ fn context_leaf_vector_matches_spec() {
 
     let inputs = ContextLeafInputs {
         event_type: EventType::MemberJoined,
-        actor_did: Actor::parse(actor_text).unwrap(),
+        actor_did: actor_text.parse::<Actor>().unwrap(),
         timestamp: 1_700_000_000,
         sequence: 2,
         payload: EventPayload { data: payload },
         prev_hash,
     };
     let leaf = leaf::Event::context_leaf(inputs.clone()).unwrap();
-    assert_eq!(leaf.signing_key_id(), KeyId::Ctx);
+    assert_eq!(leaf.signing_key_id(), SigningKeyId::Ctx);
     assert_eq!(leaf.preimage(), spec_hex(&values, "preimage"));
     assert_eq!(
         leaf.canonical_hash().to_vec(),
         spec_hex(&values, "canonical_hash")
     );
     let bytes = spec_hex(&values, "leaf");
-    assert_eq!(leaf.encode().unwrap(), bytes);
-    assert_eq!(
-        leaf.leaf_hash().unwrap().to_vec(),
-        spec_hex(&values, "leaf_hash")
-    );
+    assert_eq!(leaf.encode(), bytes.as_slice());
+    assert_eq!(leaf.leaf_hash().to_vec(), spec_hex(&values, "leaf_hash"));
 
-    // A receiver decodes the printed bytes to the same leaf and verifies it by
-    // derivation from the same inputs.
+    // A receiver decodes the printed bytes and verifies the leaf by derivation
+    // from the same inputs, which returns the leaf the context built.
     let received = leaf::Event::decode(&bytes).unwrap();
-    assert_eq!(received, leaf);
-    assert_eq!(received.verify_context_leaf(&inputs), Ok(()));
+    assert_eq!(received.leaf_hash(), leaf.leaf_hash());
+    assert_eq!(received.verify_context_leaf(&inputs), Ok(leaf));
 }
