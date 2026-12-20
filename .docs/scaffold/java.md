@@ -243,7 +243,7 @@ public final class Identity implements AutoCloseable {
     // bridge's KeyCustodyConfig and carries no default, because that slot
     // decides where an identity's private key lives. Only SCP.identityCreate
     // calls this, passing its own instance pointer, because the instance's
-    // Supervisor owns the identity store; no public static create exists.
+    // The bridge instance's identity registry owns the identity store; no public static create exists.
     static CompletableFuture<Identity> create(Pointer instance, IdentityConfig config) {
         return CompletableFuture.supplyAsync(() -> {
             var ref = new PointerByReference();
