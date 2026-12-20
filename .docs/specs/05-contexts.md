@@ -216,6 +216,7 @@ OutletRegistration {
     input:          JSONSchema,      // MCP-compatible JSON Schema for input. Max 64 KiB serialized.
     output:         JSONSchema,      // MCP-compatible JSON Schema for output. Max 64 KiB serialized.
     aggregate:      Option<JSONSchema>, // The terminal streamed aggregate's shape (§5.4.5). Absent = nil.
+                                     // Max 64 KiB serialized.
   },
   implementation_hash: [u8; 32],    // SHA-256 of the outlet's implementation artifact (see below).
   test_vectors:     Vec<TestVector>, // Known input-output pairs. Min 0, max 100.
@@ -259,15 +260,15 @@ OutletKind {
 }
 
 TestVector {
-  input:            Value,           // MessagePack value matching the input schema.
+  input:            Value,           // MessagePack value matching the input schema. Max 64 KiB as JSON text.
   expected_output:  Value,           // MessagePack value. Verification uses structural comparison,
-                                     // not byte equality (§7.3.3).
+                                     // not byte equality (§7.3.3). Max 64 KiB as JSON text.
   description:      String,          // Human-readable description of what this tests. Max 4096 UTF-8 bytes.
 }
 
 MessageTemplate {
   key:              String,          // Catalog key. Regex `^[a-z][a-z0-9-]{0,63}(\.[a-z][a-z0-9-]{0,63})*$`.
-                                     // Unique within a catalog.
+                                     // At most 256 bytes. Unique within a catalog.
   template:         String,          // Pure UTF-8 string. NO interpolation slots. Max 1024 bytes.
 }
 

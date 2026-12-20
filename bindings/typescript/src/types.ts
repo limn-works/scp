@@ -978,7 +978,8 @@ export interface OutletDefinition {
   readonly readsContext: ReadonlySet<OutletReadArea>;
   /**
    * Spec section 5.3.1 capability names the executor exercises through the
-   * invoker's handle, ascending by UTF-8 bytes with no repeats.
+   * invoker's handle, with no repeats, in any order: the bridge sorts them
+   * ascending by UTF-8 bytes.
    */
   readonly declaredCapabilities: readonly string[];
   /** The outlet's message catalog, in the order the registration commits. */

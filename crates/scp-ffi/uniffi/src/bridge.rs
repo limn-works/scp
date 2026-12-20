@@ -2670,7 +2670,8 @@ pub struct OutletDefinition {
     /// `reads_context`). Empty: the executor reads none.
     pub reads_context: Vec<OutletReadArea>,
     /// §5.3.1 capability names the executor exercises through the invoker's
-    /// handle, ascending by UTF-8 bytes with no repeats (§5.4.1).
+    /// handle, with no repeats, in any order: the bridge sorts them ascending
+    /// by UTF-8 bytes (§5.4.1).
     pub declared_capabilities: Vec<String>,
     /// JSON Schema for outlet input (as a JSON string).
     pub input_schema_json: String,

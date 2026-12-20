@@ -12274,7 +12274,8 @@ public struct OutletDefinition {
     public var readsContext: [OutletReadArea]
     /**
      * §5.3.1 capability names the executor exercises through the invoker's
-     * handle, ascending by UTF-8 bytes with no repeats (§5.4.1).
+     * handle, with no repeats, in any order: the bridge sorts them ascending
+     * by UTF-8 bytes (§5.4.1).
      */
     public var declaredCapabilities: [String]
     /**
@@ -12331,7 +12332,8 @@ public struct OutletDefinition {
          */readsContext: [OutletReadArea], 
         /**
          * §5.3.1 capability names the executor exercises through the invoker's
-         * handle, ascending by UTF-8 bytes with no repeats (§5.4.1).
+         * handle, with no repeats, in any order: the bridge sorts them ascending
+         * by UTF-8 bytes (§5.4.1).
          */declaredCapabilities: [String], 
         /**
          * JSON Schema for outlet input (as a JSON string).
