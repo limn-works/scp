@@ -2,12 +2,11 @@
  * Process exit with SDK calls in flight and no completed `shutdown`
  * (persistence spec §17.6, Connections at Process Exit).
  *
- * Each case runs a `bun` child that opens an `SCP` over SQLCipher storage,
- * creates one context, starts eight more `contextCreate` calls without
- * awaiting them, and calls `process.exit(0)` while they run: after 0 ms or
- * after 5 ms. bun frees every NAPI object
- * when its environment tears down at exit, whether or not a call still uses
- * it, so each in-flight call runs on state it owns: every async export clones
+ * The case runs 100 `bun` children. Each opens an `SCP` over SQLCipher
+ * storage, creates one context, starts eight more `contextCreate` calls
+ * without awaiting them, and calls `process.exit(0)` at once while they run.
+ * bun frees every NAPI object when its environment tears down at exit,
+ * whether or not a call still uses it, so each in-flight call runs on state it owns: every async export clones
  * what it reads on the JS thread before it spawns its future. The instance's
  * connection fence fences every connection before SQLCipher's and libcrypto's
  * exit teardown. So every child exits 0. A child that dies of a signal
@@ -15,9 +14,9 @@
  *
  * CI runs this file on Linux, where it fails when an async export reads an
  * object the host freed: against an addon whose exports borrowed what they
- * read, 8 of 100 children (0 ms) and 1 of 100 (5 ms) died of `SIGILL`. A case
- * that first gave `shutdown` 1 ms exited 0 in 100 of 100 runs against that
- * addon, so no edit could fail it on Linux, and this file has none.
+ * read, 8 of 100 children died of `SIGILL`. Against the same addon, a case
+ * that exited after 5 ms failed 1 of 100 children and a case that first gave
+ * `shutdown` 1 ms failed none, so this file holds neither.
  *
  * Requires the NAPI addon built with the bridge's `testing` feature, for the
  * in-memory identity.
@@ -44,10 +43,7 @@ const PARALLEL = 8;
 const CASES: readonly {
   readonly name: string;
   readonly delayMillis: number;
-}[] = [
-  { name: "exit at once", delayMillis: 0 },
-  { name: "exit after 5 ms", delayMillis: 5 },
-];
+}[] = [{ name: "exit at once", delayMillis: 0 }];
 
 /** How one child ended. */
 interface ChildResult {

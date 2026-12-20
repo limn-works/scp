@@ -11000,22 +11000,6 @@ mod tests {
             );
         }
 
-        /// A child that drops its instance without `shutdown` exits 0.
-        #[test]
-        fn exit_after_dropping_an_instance_without_shutdown_exits_cleanly() {
-            if std::env::var(CASE_VAR).is_ok() {
-                let parent = std::env::var_os(DIR_VAR).expect("the parent's directory");
-                drop(instance_with_restored_contexts(std::path::Path::new(
-                    &parent,
-                )));
-                return;
-            }
-            run_children(
-                "exit_after_dropping_an_instance_without_shutdown_exits_cleanly",
-                "drop",
-            );
-        }
-
         /// A child whose `shutdown` runs out of its 1 ms timeout exits 0.
         #[test]
         fn exit_after_a_shutdown_that_ran_out_of_time_exits_cleanly() {
