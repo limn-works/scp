@@ -1594,18 +1594,18 @@ The regenerator is `#[ignore]` by default so the default `cargo test` run does n
 tests/conformance/vectors/outlet_catalog_hash.json
 ```
 
-This fixture pins `catalog_hash` and `schema_hash` for inputs that cross every bridge (SCP-OUT-040 criterion 10). `scripts/gen-outlet-catalog-hash-fixture.py` writes its bytes from §5.4.1's "The MessagePack form of each hashed term" with an encoder that shares no code with the bridges under test, and checks each number case against the bytes §5.4.1 lists. Each case carries `name`, `term` (`catalog` or `schema`), `input` (the JSON text a bridge receives), `messagepack` (the hex of the term's MessagePack form) and `hash` (the hex of its SHA-256). The cases:
+This fixture pins `catalog_hash` and `schema_hash` for inputs that cross every bridge (SCP-OUT-040 criterion 10). `scripts/gen-outlet-catalog-hash-fixture.py` writes its bytes from §5.4.1's "The MessagePack form of each hashed term" with an encoder that shares no code with the bridges under test, and checks each number case against the bytes §5.4.1 lists. Each case carries `name`, `term` (`catalog` or `schema`), the JSON text a bridge receives, `messagepack` (the hex of the term's MessagePack form) and `hash` (the hex of its SHA-256). A catalog case's text is `catalog`; a schema case's texts are `input_schema`, `output_schema` and `aggregate_schema`, `null` for a schema with no aggregate, and a NAPI or UniFFI test passes each text to the bridge unchanged. The cases:
 
 - three catalogs: empty, one entry, and two entries one of whose templates is 300 bytes, so its string takes `str 16`;
-- one schema with an object whose keys arrive out of byte order, a negative and a multi-byte integer, a fraction, a 40-byte string, `true`, `false`, `null`, an array, and an `aggregate`;
-- the nine number cases of §5.4.1, each as the schema `{"input":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"x":<literal>},"output":{"type":"object"}}` with no `aggregate`, so that registration accepts it: the schema names a `type`, and its input declares the two fields the schema specificity floor of `09-security-model.md` §9.2.1 requires: `1`, `1.0`, `1e2`, `-0`, `0.5`, `18446744073709551615`, `-9223372036854775808`, `18446744073709551616` and `9007199254740993.5`.
+- one schema with an object whose keys arrive out of byte order, a negative and a multi-byte integer, a fraction, a 40-byte string, `true`, `false`, `null`, an array, and an aggregate schema;
+- the nine number cases of §5.4.1, each as the input schema `{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"x":<literal>}` with the output schema `{"type":"object"}` and no aggregate schema, so that registration accepts it: the schema names a `type`, and its input declares the two fields the schema specificity floor of `09-security-model.md` §9.2.1 requires: `1`, `1.0`, `1e2`, `-0`, `0.5`, `18446744073709551615`, `-9223372036854775808`, `18446744073709551616` and `9007199254740993.5`.
 
 Each of the PyO3, NAPI and UniFFI bridges registers every case through its `outlet_register` export and checks that the registered terms hash to the fixture's `hash`:
 
 ```bash
 cargo test -p scp-ffi --features testing --test outlet_catalog_hash
 cargo test -p scp-ffi-napi --features testing outlet_catalog_hash
-cargo test -p scp-ffi-uniffi --features testing --test outlet_catalog_hash
+cargo test -p scp-ffi-uniffi --features testing outlet_catalog_hash
 ```
 
 ## 25.25 Custody Violation and Counter-Attestation Signing Vectors — deleted 2026-09-10
