@@ -401,6 +401,7 @@ mod tests {
         let roles = ContextRoleState::new(
             "ctx-test",
             admin,
+            crate::context::ContextMode::Encrypted,
             CapabilityCeiling::new([Capability::OutletRegister, Capability::MessagesRead]),
             vec![],
             &scp_clock::SystemClock,

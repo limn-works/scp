@@ -22895,6 +22895,7 @@ fn build_prepared_a_fields_with_escrow_for_test()
     let role_state = ContextRoleState::new(
         "ctx-drain-escrow",
         "did:example:xctx-drain-escrow",
+        scp_protocol::context::ContextMode::Encrypted,
         default_ceiling(),
         vec![],
         &scp_clock::SystemClock,
@@ -23024,6 +23025,7 @@ fn build_prepared_a_fields_for_test() -> scp_runtime_core::context::actor::comma
     let role_state = ContextRoleState::new(
         "ctx-extractor",
         "did:example:xctx-extractor",
+        scp_protocol::context::ContextMode::Encrypted,
         default_ceiling(),
         vec![],
         &scp_clock::SystemClock,

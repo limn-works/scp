@@ -3578,9 +3578,15 @@ mod tests {
         );
 
         let creator = "did:key:z6MkNapiWithholdPassThrough";
-        let role_state =
-            ContextRoleState::new(ctx_id, creator, default_ceiling(), Vec::new(), &SystemClock)
-                .expect("default role state");
+        let role_state = ContextRoleState::new(
+            ctx_id,
+            creator,
+            scp_core::context::ContextMode::Encrypted,
+            default_ceiling(),
+            Vec::new(),
+            &SystemClock,
+        )
+        .expect("default role state");
         let passed = withhold_before_authz(
             ctx_id,
             active(),

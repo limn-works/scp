@@ -94,6 +94,7 @@ fn registering_role_state(ctx_id: &str, creator: &str) -> ContextRoleState {
     let mut role_state = ContextRoleState::new(
         ctx_id.to_owned(),
         creator,
+        scp_core::context::ContextMode::Encrypted,
         default_ceiling(),
         vec![],
         &scp_clock::TestClock::new(1_700_000_000),
