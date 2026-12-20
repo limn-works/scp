@@ -376,6 +376,20 @@ pub fn seal(
     seal_with_salt(key, label, genesis_hash, &salt, plaintext)
 }
 
+/// [`seal`] under a caller-fixed salt, so a known-answer test reproduces spec
+/// 25's sealed bytes. Compiled only under `cfg(test)`, so no production path
+/// seals twice under one salt.
+#[cfg(test)]
+pub(crate) fn seal_with_fixed_salt(
+    key: &JoinKey,
+    label: SealLabel,
+    genesis_hash: &[u8; 32],
+    salt: &[u8; SEAL_SALT_LEN],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, JoinKeyError> {
+    seal_with_salt(key, label, genesis_hash, salt, plaintext)
+}
+
 /// The seal under a given salt. [`seal`] calls it with a fresh random salt.
 fn seal_with_salt(
     key: &JoinKey,
@@ -801,6 +815,138 @@ mod tests {
             .map(|_| ()),
             Err(JoinKeyError::GrantKeyMismatch)
         );
+        Ok(())
+    }
+
+    /// Spec 25 Vector 119's `genesis_hash`, Vector 101's.
+    const VECTOR_101_GENESIS_HASH: &str =
+        "1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7";
+
+    fn vector_101_genesis_hash() -> TestResult<[u8; 32]> {
+        Ok(hex::decode(VECTOR_101_GENESIS_HASH)?
+            .try_into()
+            .map_err(|_| "genesis hash is not 32 bytes")?)
+    }
+
+    #[test]
+    fn join_key_hash_and_head_route_match_vector_119() -> TestResult {
+        let key = fixture_key();
+        assert_eq!(
+            hex::encode(key.hash()),
+            "4750d291653b408c99b4756f40259f135136235180855a9ddfa181252f734b0c"
+        );
+        assert_eq!(
+            hex::encode(head_route(&key, &vector_101_genesis_hash()?)),
+            "7c9854ddda33a62ed1367387f0270626784fe216a37b495096734f9cedff407f"
+        );
+        Ok(())
+    }
+
+    /// Spec 25 Vector 119: each label's seal key and sealed bytes under the
+    /// salt fixture "seal salt <label>".
+    #[test]
+    fn each_label_seals_to_vector_119() -> TestResult {
+        let key = fixture_key();
+        let genesis_hash = vector_101_genesis_hash()?;
+        let plaintext = b"SCP test vector sealed record";
+        let expected = [
+            (
+                SealLabel::Head,
+                "head",
+                "06138b730d4f3fc38337ce3dd3a74a484c621ca6499067fd0c60252254a1886b",
+                "6c2b0c25be1497968669f010247d891bd07e84fe1260e35646a6f70be463b64d701fdc13970d277d7fba64d12ee19d387e3f7c3f2e37622ab550fc1cbc1e3d486b2b9cc82ba8d93bacff81a951",
+            ),
+            (
+                SealLabel::Divergence,
+                "divergence",
+                "469fcf431e32b3d275292c343733a32b54eb03e7836e56f1f80b5b0b541be57c",
+                "6ff8e3caaeda0a33c42385077d73951770d5cc7d4bdf323c269a7193d7eabcda53fe1d8dddac25367b5beffb0a81ee67ab6dd7f0bb4662d54806a930136b82c18088e61e4a9e3beffd2da3a440",
+            ),
+            (
+                SealLabel::Resubmit,
+                "resubmit",
+                "8f5a267f6317a396f0c025e3147292f053291f3b65eee1fc3e37f5790b871290",
+                "f7a5a2dcaae768941a8d089f2fab05825d1d3d5096656085956dc67cecc547f170c05cd98a2de92d2cc22c5773c15998d930a1bf163da53a2ebc8bb478d8a69fc5f7626ee6c8fddbb6153f2bb0",
+            ),
+            (
+                SealLabel::Evidence,
+                "evidence",
+                "5c841a42617a68ee75282dcf6b8382aac04a0d56d9bd8c68530e43c561c1b88c",
+                "57ddfa9b1870c8a14b60d0a7e6f07e0d3163edc5bb04da68a62b07c17c43b6d2fc264f01c0fe2a162693fca9d504476b27964b21ea0c3387fa52f7f14115bfb4041cc63ba1518a3f8a4d3e9a86",
+            ),
+            (
+                SealLabel::Founding,
+                "founding",
+                "e059a7ef194b24c94c296be49095bc726694d80edc81d1a77edbd50d9e2f7161",
+                "ee06afe91446aa39001da645028b480582f13aef07570a493a15eb12ca3edaf0b28326d8c83392a43a7d1ba6d8b0c8bc19c60bcf1b3b3b8eae6a6b90252287070c13a284041b82508db0f36fea",
+            ),
+            (
+                SealLabel::Close,
+                "close",
+                "88c1f4c1a06c5b6367a31d76e9a3b9fdebc71e1da7677a9582903013979d8ff6",
+                "456cb8d548295b12a6573af22381f7d504f7bf0c44be01dcbf98dab11b0ab3fc1734b1e5f9ceaa278e5e26e500b06de36afa73bf0f244ebe1da33f6868d76dc3a07c79b17e5cb7a42936e0f9d7",
+            ),
+        ];
+        assert_eq!(expected.map(|(label, ..)| label), SealLabel::ALL);
+        for (label, name, seal_key_hex, sealed_hex) in expected {
+            let salt = fixture(&format!("seal salt {name}"));
+            assert_eq!(
+                hex::encode(seal_key(&key, label, &salt)?.as_ref()),
+                seal_key_hex,
+                "{name} seal key"
+            );
+            let sealed = seal_with_fixed_salt(&key, label, &genesis_hash, &salt, plaintext)?;
+            assert_eq!(hex::encode(&sealed), sealed_hex, "{name} sealed bytes");
+            assert_eq!(open(&key, label, &genesis_hash, &sealed)?, plaintext);
+        }
+        Ok(())
+    }
+
+    /// §25.2 secondary scalar: the HPKE ephemeral key in Vector 119.
+    const SECONDARY_SCALAR: &str =
+        "0fed5549df222a5cf0b537e423fbd60875c6fb2b334b381a0c0a6c89eae9ac6a";
+
+    /// Spec 25 Vector 119's grant, whose bytes the generator computes from
+    /// RFC 9180's key schedule after reproducing RFC 9180 Appendix A.3.1.
+    #[test]
+    fn grant_matches_vector_119() -> TestResult {
+        let joiner = joiner_key()?;
+        let ephemeral_bytes: [u8; 32] = hex::decode(SECONDARY_SCALAR)?
+            .try_into()
+            .map_err(|_| "scalar is not 32 bytes")?;
+        let ephemeral = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&ephemeral_bytes)?;
+        let genesis_hash = vector_101_genesis_hash()?;
+        let id: [u8; 32] =
+            hex::decode("142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40")?
+                .try_into()
+                .map_err(|_| "joiner is not 32 bytes")?;
+        assert_eq!(
+            hex::encode(grant_info(&genesis_hash, 3, &id)),
+            "5343502d434f4e544558542d4a4f494e2d4b45592d4752414e542d56313a1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb70000000000000003142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40"
+        );
+        let key = fixture_key();
+        let grant = seal_grant_with(
+            &joiner.point,
+            &genesis_hash,
+            3,
+            &id,
+            &key,
+            |pk, info, aad, pt| hpke_p256::seal_with_fixed_ephemeral(&ephemeral, pk, info, aad, pt),
+        )?;
+        assert_eq!(
+            hex::encode(grant),
+            "0423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da6\
+             0e0c2b58a1aa86dd041159ccdee322459a764cfb5db8151043840c838d7204ca8694faefa2160bae54be47119912cda1"
+        );
+        let opened = open_join_key_grant(
+            &grant,
+            GrantRecipient::Software(&joiner.secret),
+            &genesis_hash,
+            3,
+            &id,
+            &key.hash(),
+        )?;
+        assert_eq!(*opened.0, *key.0);
         Ok(())
     }
 

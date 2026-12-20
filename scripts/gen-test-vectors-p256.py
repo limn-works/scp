@@ -4416,17 +4416,24 @@ def context_params_c() -> bytes:
     return c
 
 
-def emit_context_leaf_commits() -> None:
-    section("§25.37 Vectors 101-110 Commits a context leaf authors")
-    admin_key, member_key = REF_KEY_1, REF_KEY_2
-    ops = {
-        identifier_bytes(CTX_ADMIN): ("admin", admin_key, fixture_digest("admin genesis head"), 3),
-        identifier_bytes(CTX_MEMBER): ("member", member_key, fixture_digest("member genesis head"), 0),
+def vector_101_operators() -> dict:
+    """Vector 101's two operators by identifier: role, signing key, genesis
+    head digest and key position."""
+    return {
+        identifier_bytes(CTX_ADMIN): ("admin", REF_KEY_1, fixture_digest("admin genesis head"), 3),
+        identifier_bytes(CTX_MEMBER): ("member", REF_KEY_2, fixture_digest("member genesis head"), 0),
     }
+
+
+def vector_101_genesis() -> tuple[bytes, bytes, str, bytes]:
+    """Vector 101's genesis: `genesis_body`, `genesis_hash`, `context_id` and
+    the genesis record (`genesis_body` followed by each operator's signature
+    in ascending identifier order). Every vector that takes Vector 101's
+    genesis calls this function, so a change to the genesis construction
+    reaches them all."""
+    ops = vector_101_operators()
     order = sorted(ops)
     admin = identifier_bytes(CTX_ADMIN)
-
-    # --- Vector 101: a genesis record under genesis_body with roles and creator.
     params_hash = sha256(context_params_c())
     nonce = fixture_digest("genesis nonce")
     created_at = 1_700_000_000
@@ -4443,6 +4450,19 @@ def emit_context_leaf_commits() -> None:
         signature = ecdsa_sign(key.d, genesis_hash)
         assert ecdsa_verify(key.point, genesis_hash, signature)
         sigs += signature
+    return body, genesis_hash, context_id, body + sigs
+
+
+def emit_context_leaf_commits() -> None:
+    section("§25.37 Vectors 101-110 Commits a context leaf authors")
+    ops = vector_101_operators()
+    admin_key = ops[identifier_bytes(CTX_ADMIN)][1]
+    order = sorted(ops)
+    admin = identifier_bytes(CTX_ADMIN)
+
+    # --- Vector 101: a genesis record under genesis_body with roles and creator.
+    body, genesis_hash, context_id, genesis_record = vector_101_genesis()
+    sigs = genesis_record[len(body):]
     emit("vector_101.operator_order", ",".join(ops[op][0] for op in order))
     emit("vector_101.genesis_body_len", len(body))
     emit_hex("vector_101.genesis_body", body)
@@ -5042,6 +5062,159 @@ def emit_founding_region_and_close() -> None:
     emit_hex("vector_112.sealed_sha256", sha256(sealed))
 
 
+# ---------------------------------------------------------------------------
+# §25.39 Vectors 119 and 120: the join-time key, its seals, its grant and the
+# record carrier (`05-contexts.md` §5.16.7 "Join-time key" and "Records
+# larger than one blob"; `09-security-model.md` §9.5, §9.18.11).
+
+JOIN_KEY_SEAL_LABELS = ("HEAD", "DIVERGENCE", "RESUBMIT", "EVIDENCE", "FOUNDING", "CLOSE")
+SEALED_RECORD_FIXTURE = b"SCP test vector sealed record"
+MAX_RECORD_CHUNK_BYTES = 261_120
+
+
+def join_key_seal(join_key: bytes, label: str, genesis_hash: bytes, salt: bytes, pt: bytes) -> bytes:
+    """`salt ‖ AES-256-GCM(HKDF-SHA256(salt, join_key, label, 32), 0^96,
+    aad = genesis_hash, pt)` (§5.16.7 "Join-time key")."""
+    key = hkdf(join_key, salt, f"SCP-CONTEXT-{label}-SEAL-V1".encode(), 32)
+    return salt + aes_gcm_encrypt(key, bytes(12), pt, genesis_hash)
+
+
+def hpke_base_seal_fixed_ephemeral(
+    ephemeral: KeyPair, recipient: KeyPair, info: bytes, aad: bytes, pt: bytes
+) -> tuple[bytes, bytes]:
+    """RFC 9180 §4.1 and §5.1, Base mode, DHKEM(P-256, HKDF-SHA256),
+    HKDF-SHA256, AES-128-GCM, single shot (sequence 0), under a given
+    ephemeral key. Returns `(enc, ct)`."""
+    enc = ephemeral.uncompressed
+    dh = ecdh_p256(ephemeral.d, recipient.point)
+    assert dh == ecdh_p256(recipient.d, ephemeral.point)
+    eae_prk = hpke_labeled_extract(HPKE_SUITE_KEM, b"", b"eae_prk", dh)
+    shared_secret = hpke_labeled_expand(
+        HPKE_SUITE_KEM, eae_prk, b"shared_secret", enc + recipient.uncompressed, 32
+    )
+    psk_id_hash = hpke_labeled_extract(HPKE_SUITE, b"", b"psk_id_hash", b"")
+    info_hash = hpke_labeled_extract(HPKE_SUITE, b"", b"info_hash", info)
+    context = b"\x00" + psk_id_hash + info_hash
+    secret = hpke_labeled_extract(HPKE_SUITE, shared_secret, b"secret", b"")
+    key = hpke_labeled_expand(HPKE_SUITE, secret, b"key", context, 16)
+    base_nonce = hpke_labeled_expand(HPKE_SUITE, secret, b"base_nonce", context, 12)
+    return enc, aes128_gcm_encrypt(key, base_nonce, pt, aad)
+
+
+def check_hpke_base_against_rfc9180() -> None:
+    """RFC 9180 Appendix A.3.1 (DHKEM(P-256, HKDF-SHA256), HKDF-SHA256,
+    AES-128-GCM, Base mode), sequence number 0: the seal above reproduces the
+    RFC's `enc` and ciphertext, so Vector 119's grant rests on the RFC and
+    not only on this file."""
+    ephemeral = KeyPair(
+        int("4995788ef4b9d6132b249ce59a77281493eb39af373d236a1fe415cb0c2d7beb", 16), "A.3.1 skEm"
+    )
+    recipient = KeyPair(
+        int("f3ce7fdae57e1a310d87f1ebbde6f328be0a99cdbcadf4d6589cf29de4b8ffd2", 16), "A.3.1 skRm"
+    )
+    enc, ct = hpke_base_seal_fixed_ephemeral(
+        ephemeral,
+        recipient,
+        bytes.fromhex("4f6465206f6e2061204772656369616e2055726e"),
+        bytes.fromhex("436f756e742d30"),
+        bytes.fromhex("4265617574792069732074727574682c20747275746820626561757479"),
+    )
+    assert enc == bytes.fromhex(
+        "04a92719c6195d5085104f469a8b9814d5838ff72b60501e2c4466e5e67b325ac9"
+        "8536d7b61a1af4b78e5b7f951c0900be863c403ce65c9bfcb9382657222d18c4"
+    ), "RFC 9180 A.3.1 pkEm"
+    assert ct == bytes.fromhex(
+        "5ad590bb8baa577f8619db35a36311226a896e7342a6d836d8b7bcd2f20b6c7f"
+        "9076ac232e3ab2523f39513434"
+    ), "RFC 9180 A.3.1 sequence 0 ciphertext"
+
+
+def length_prefixed(*fields: bytes) -> bytes:
+    return b"".join(u32(len(f)) + f for f in fields)
+
+
+def emit_join_key_and_carrier() -> None:
+    section("§25.39 Vectors 119-120 The join-time key, its seals and grant, and the record carrier")
+    _, genesis_hash, _, genesis_record = vector_101_genesis()
+    join_key = fixture_digest("join key")
+
+    # --- Vector 119: join_key_hash, head_route, one seal per label, the grant.
+    emit_hex("vector_119.join_key", join_key)
+    emit_hex("vector_119.genesis_hash", genesis_hash)
+    emit_hex("vector_119.join_key_hash", sha256(b"SCP-CONTEXT-JOIN-KEY-V1:", join_key))
+    emit_hex("vector_119.head_route", sha256(b"SCP-CONTEXT-HEADS-V1:", join_key, genesis_hash))
+    emit("vector_119.sealed_plaintext", SEALED_RECORD_FIXTURE.decode())
+    for label in JOIN_KEY_SEAL_LABELS:
+        salt = fixture_digest(f"seal salt {label.lower()}")
+        sealed = join_key_seal(join_key, label, genesis_hash, salt, SEALED_RECORD_FIXTURE)
+        assert len(sealed) == 32 + len(SEALED_RECORD_FIXTURE) + 16
+        name = label.lower()
+        emit_hex(f"vector_119.{name}_key", hkdf(join_key, salt, f"SCP-CONTEXT-{label}-SEAL-V1".encode(), 32))
+        emit_hex(f"vector_119.{name}_sealed", sealed)
+
+    check_hpke_base_against_rfc9180()
+    p_add = 3
+    joiner = identifier_bytes(CTX_MEMBER)
+    info = b"SCP-CONTEXT-JOIN-KEY-GRANT-V1:" + genesis_hash + u64(p_add) + joiner
+    assert len(info) == 102
+    enc, ct = hpke_base_seal_fixed_ephemeral(REF_KEY_2, REF_KEY_1, info, b"", join_key)
+    grant = enc + ct
+    assert len(enc) == 65 and len(ct) == 48 and len(grant) == 113
+    emit("vector_119.p_add", p_add)
+    emit_hex("vector_119.joiner", joiner)
+    emit_hex("vector_119.recipient_public_key", REF_KEY_1.uncompressed)
+    emit_hex("vector_119.ephemeral_scalar", REF_KEY_2.private_bytes)
+    emit_hex("vector_119.grant_info", info)
+    emit_hex("vector_119.join_key_seal", grant)
+
+    # --- Vector 120: founding evidence one byte past one chunk.
+    c = context_params_c()
+    si = fixture_digest("carrier start item")
+    se = fixture_digest("carrier start entry")
+    bh = fixture_digest("carrier baseline hash form")
+    head = length_prefixed(genesis_record, c, si, se, bh)
+    record_len = MAX_RECORD_CHUNK_BYTES + 1
+    v_fixed = 4 + (8 + 32) + (8 + 32) + 8
+    filler = record_len - 1 - len(head) - 4 - v_fixed
+    v = (
+        u32(3)
+        + u32(1) + u32(32) + fixture_digest("carrier governance state")
+        + u32(7) + u32(32) + fixture_digest("carrier host assignments")
+        + u32(8) + u32(filler) + b"\x6f" * filler
+    )
+    record = b"\x04" + head + u32(len(v)) + v
+    assert len(record) == record_len
+    chunks = [record[i : i + MAX_RECORD_CHUNK_BYTES] for i in range(0, record_len, MAX_RECORD_CHUNK_BYTES)]
+    assert [len(x) for x in chunks] == [MAX_RECORD_CHUNK_BYTES, 1]
+    sealed_chunks = [
+        join_key_seal(join_key, "EVIDENCE", genesis_hash, fixture_digest(f"carrier chunk {i} salt"), x)
+        for i, x in enumerate(chunks)
+    ]
+    manifest = u64(record_len) + u32(len(chunks)) + b"".join(sha256(s) for s in sealed_chunks)
+    manifest_hash = sha256(b"SCP-RECORD-MANIFEST-V1:", manifest)
+    first = b"\x01" + u32(len(head)) + head + manifest
+    sealed_first = join_key_seal(
+        join_key, "EVIDENCE", genesis_hash, fixture_digest("carrier first blob salt"), first
+    )
+    emit("vector_120.genesis_record_len", len(genesis_record))
+    emit_hex("vector_120.genesis_record", genesis_record)
+    emit("vector_120.c_len", len(c))
+    emit("vector_120.v_field_8_len", filler)
+    emit("vector_120.record_len", record_len)
+    emit_hex("vector_120.evidence_hash", sha256(b"SCP-CONTEXT-EVIDENCE-V1:", record))
+    emit("vector_120.len_a", len(head))
+    emit("vector_120.first_blob_len", len(first))
+    emit_hex("vector_120.first_blob_sha256", sha256(first))
+    emit_hex("vector_120.manifest", manifest)
+    emit_hex("vector_120.manifest_hash", manifest_hash)
+    for i, sealed in enumerate(sealed_chunks):
+        emit_hex(f"vector_120.chunk_route_{i}", sha256(b"SCP-RECORD-CHUNK-V1:", manifest_hash, u32(i)))
+        emit(f"vector_120.sealed_chunk_{i}_len", len(sealed))
+        emit_hex(f"vector_120.sealed_chunk_{i}_sha256", sha256(sealed))
+    emit("vector_120.sealed_first_blob_len", len(sealed_first))
+    emit_hex("vector_120.sealed_first_blob_sha256", sha256(sealed_first))
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -5080,6 +5253,7 @@ def main() -> int:
     emit_device_attestation()
     emit_context_leaf_commits()
     emit_founding_region_and_close()
+    emit_join_key_and_carrier()
     print("\n".join(_LINES))
     return 0
 

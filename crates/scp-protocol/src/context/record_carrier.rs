@@ -1514,6 +1514,173 @@ mod tests {
         Ok(())
     }
 
+    /// Spec 25, read for the two inputs of Vector 120 too long to repeat
+    /// here: Vector 101's genesis record and Vector 111's `c`.
+    const SPEC_25: &str = include_str!("../../../../.docs/specs/25-test-vectors.md");
+
+    /// The lines under `header` in spec 25 that carry its two-space indent,
+    /// joined with the indent removed.
+    fn spec_block(header: &str) -> TestResult<String> {
+        let mut lines = SPEC_25.lines().skip_while(|line| *line != header);
+        if lines.next().is_none() {
+            return Err(format!("spec 25 has no line {header:?}").into());
+        }
+        Ok(lines
+            .map_while(|line| line.strip_prefix("  "))
+            .collect::<String>())
+    }
+
+    /// A seal under the EVIDENCE label whose salts are fixed in the order
+    /// [`post`] seals: every chunk, then the first blob.
+    struct FixedSaltSeal {
+        key: JoinKey,
+        genesis_hash: [u8; 32],
+        salts: std::cell::RefCell<std::collections::VecDeque<[u8; 32]>>,
+    }
+
+    impl RecordSeal for FixedSaltSeal {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+            let salt = self
+                .salts
+                .borrow_mut()
+                .pop_front()
+                .ok_or(RecordSealError::Seal)?;
+            join_key::seal_with_fixed_salt(
+                &self.key,
+                SealLabel::Evidence,
+                &self.genesis_hash,
+                &salt,
+                plaintext,
+            )
+            .map_err(|_| RecordSealError::Seal)
+        }
+
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, RecordSealError> {
+            join_key::open(&self.key, SealLabel::Evidence, &self.genesis_hash, sealed)
+                .map_err(|_| RecordSealError::Open)
+        }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    /// Vector 120's `A` fields and its record `R`.
+    fn vector_120_record() -> TestResult<([Vec<u8>; 5], Vec<u8>)> {
+        let g = hex::decode(spec_block("genesis record (g, 469 bytes):")?)?;
+        let c = spec_block("c (2253 bytes):")?.into_bytes();
+        assert_eq!((g.len(), c.len()), (469, 2253));
+        let head = [
+            g,
+            c,
+            fixture("carrier start item").to_vec(),
+            fixture("carrier start entry").to_vec(),
+            fixture("carrier baseline hash form").to_vec(),
+        ];
+        let mut v = 3u32.to_be_bytes().to_vec();
+        for (index, value) in [
+            (1u32, fixture("carrier governance state").to_vec()),
+            (7, fixture("carrier host assignments").to_vec()),
+            (8, vec![0x6f; 258_186]),
+        ] {
+            v.extend_from_slice(&index.to_be_bytes());
+            v.extend_from_slice(&u32::try_from(value.len())?.to_be_bytes());
+            v.extend_from_slice(&value);
+        }
+        let mut record = vec![0x04];
+        for field in head.iter().map(Vec::as_slice).chain([v.as_slice()]) {
+            record.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
+            record.extend_from_slice(field);
+        }
+        Ok((head, record))
+    }
+
+    /// Spec 25 Vector 120: founding evidence one byte past one chunk, posted
+    /// under fixed salts, read back through every carrier step.
+    #[test]
+    fn carrier_matches_vector_120() -> TestResult {
+        let (head, record) = vector_120_record()?;
+        assert_eq!(record.len(), 261_121);
+        assert_eq!(
+            hex::encode(crate::context::evidence::evidence_hash(&record)),
+            "ad1ecd22cc3442347479dcc9d924cc811f5fb827d524fd6e5010e2f82513ce67"
+        );
+
+        let seal = FixedSaltSeal {
+            key: fixture_key(),
+            genesis_hash: <[u8; 32]>::try_from(hex::decode(
+                "1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7",
+            )?)
+            .map_err(|_| "genesis hash is not 32 bytes")?,
+            salts: std::cell::RefCell::new(
+                [
+                    fixture("carrier chunk 0 salt"),
+                    fixture("carrier chunk 1 salt"),
+                    fixture("carrier first blob salt"),
+                ]
+                .into(),
+            ),
+        };
+        let refs: Vec<&[u8]> = head.iter().map(Vec::as_slice).collect();
+        let PostedRecord::Chunked { first_blob, chunks } =
+            post(CarrierKind::FoundingEvidence, &record, &refs, &seal)?
+        else {
+            return Err("Vector 120's record was posted whole".into());
+        };
+        assert_eq!(first_blob.len(), 2967);
+        assert_eq!(
+            sha256_hex(&first_blob),
+            "9c742c5381b800b28a66e8be3e69d69e7f82308af2d1e4de1a43715b303834a9"
+        );
+        let expected_chunks = [
+            (
+                "5359bc036d029d4059c60977c086b6c123ff14504185c4e60be74b7d80882210",
+                261_168,
+                "0179216499a86dd42b24d59a6ae66997bffcf0255bfad858cc9e77759edcd266",
+            ),
+            (
+                "0fcaa762cdc4f8f03a7a622fadcffcc41b6ba825c17f6f5142a145df07430d73",
+                49,
+                "3631871cf3a5a849a8b3e123880a79c0ff15fb8b2a70967e3129fc9182e8b537",
+            ),
+        ];
+        assert_eq!(chunks.len(), expected_chunks.len());
+        for (chunk, (route, len, hash)) in chunks.iter().zip(expected_chunks) {
+            assert_eq!(hex::encode(chunk.route), route);
+            assert_eq!(
+                (chunk.blob.len(), sha256_hex(&chunk.blob)),
+                (len, hash.to_owned())
+            );
+        }
+
+        let opened = seal.open(&first_blob)?;
+        assert_eq!(opened.len(), 2919);
+        assert_eq!(
+            sha256_hex(&opened),
+            "69f748597808f78c2509ba9c9ef882b15af51546dadee561581287a6543f974c"
+        );
+        let ReadPost::First(first) = read_post(CarrierKind::FoundingEvidence, &opened)? else {
+            return Err("Vector 120's first blob read as a single blob".into());
+        };
+        assert_eq!(
+            hex::encode(first.manifest.encode()?),
+            "000000000003fc01000000020179216499a86dd42b24d59a6ae66997bffcf0255bfad858cc9e77759edcd266\
+             3631871cf3a5a849a8b3e123880a79c0ff15fb8b2a70967e3129fc9182e8b537"
+        );
+        assert_eq!(
+            hex::encode(first.manifest_hash),
+            "e575f0900a68a0271d246d7dc2a558fad3beb7077481ef5f8bb832c4119a1079"
+        );
+        assert_eq!(first.head_fields(), head.as_slice());
+        let check = RecordingCheck::new(CarrierKind::FoundingEvidence, true);
+        let mut authorized = first.authorize(&check, None)?;
+        for (index, chunk) in (0u32..).zip(&chunks) {
+            authorized.accept_chunk(index, &chunk.blob, &seal)?;
+        }
+        assert_eq!(authorized.finish()?, record);
+        Ok(())
+    }
+
     #[test]
     fn read_post_rejects_an_unknown_form() {
         assert_eq!(
