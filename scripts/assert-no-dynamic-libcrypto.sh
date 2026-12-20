@@ -7,7 +7,8 @@
 #   - its format is one that platform ships (ELF on Linux and Android, PE on Windows,
 #     Mach-O or a static archive on an Apple platform);
 #   - its dependency list is non-empty and every entry is on that platform's ALLOWED
-#     list below (a Mach-O image may also name its own install name);
+#     list below, compared as full install paths on Apple platforms (a Mach-O image
+#     may also name its own install name, as `otool -D` prints it);
 #   - it imports no OpenSSL symbol: an ELF or Mach-O image leaves none undefined, a PE
 #     image imports none from any DLL, and no member of a static archive leaves one
 #     undefined;
@@ -21,10 +22,15 @@
 # whole of it; the dependency allowlist stands on its own and names no OpenSSL library
 # under any spelling, so a renamed libcrypto fails as an unlisted dependency.
 #
-# A ZIP file (a wheel, an AAR, a JAR) passes when every machine-code member does, and a
-# directory passes when every machine-code file under it does. A file of any other
-# content holds no machine code and passes; the file name never decides, so a library
-# uploaded under any name is read. A run fails unless it read at least one library.
+# The format comes from the leading bytes, never the file name, so a library uploaded
+# under any name is read. The formats read: ELF; PE; ar; Mach-O thin in both widths and
+# both byte orders; universal (fat) Mach-O in both widths and both byte orders, each
+# slice of which must be a thin image (or each a static archive); ZIP. A file named on
+# the command line in any other format fails. A ZIP file (a wheel, an AAR, a JAR) passes
+# when every machine-code member does, and a directory passes when every machine-code
+# file under it does; a member of other content (a header, a plist, Python source) is
+# skipped, except one that starts with a Mach-O-family word this script cannot classify,
+# which fails. A run fails unless it read at least one library.
 #
 # WHY THIS EXISTS. `.docs/standards/sdk-common.md` §OpenSSL in Prebuilt Client Artifacts:
 # a client artifact for a non-Apple target embeds an OpenSSL compiled from source, an
@@ -65,7 +71,9 @@ SYMBOLS='^_?(EVP|OPENSSL|CRYPTO|ERR|RAND|HMAC|PKCS5|SSL|BIO|X509|OSSL)_'
 ALLOWED_LINUX='^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libdl\.so\.2|libpthread\.so\.0|ld-linux-[a-z0-9_-]+\.so\.[0-9]+)$'
 ALLOWED_ANDROID='^(libc\.so|libm\.so|libdl\.so|liblog\.so)$'
 ALLOWED_WINDOWS='^(kernel32|ws2_32|api-ms-win-core-synch-l1-2-0|bcryptprimitives|crypt32|advapi32|ntdll|user32|bcrypt|vcruntime140|api-ms-win-crt-(string|math|heap|stdio|utility|convert|time|runtime|environment|filesystem)-l1-1-0|python3[0-9]*)\.dll$'
-ALLOWED_APPLE='^(libSystem\.B\.dylib|libiconv\.2\.dylib|Security|CoreFoundation)$'
+# Apple entries are full install paths, because dyld loads the file a load command
+# names by path, and a library installed as `@rpath/Security` is not the framework.
+ALLOWED_APPLE='^(/usr/lib/libSystem\.B\.dylib|/usr/lib/libiconv\.2\.dylib|/System/Library/Frameworks/Security\.framework/Versions/A/Security|/System/Library/Frameworks/CoreFoundation\.framework/Versions/A/CoreFoundation)$'
 
 ARCHIVE_MAGIC=213c617263683e0a
 
@@ -79,30 +87,63 @@ platform_of() {
   esac
 }
 
-# format_of <file>: elf, macho, pe, archive, fat-archive, zip, or nothing. A Java class
-# file shares the universal header's magic, cafebabe; its next word is the class-file
-# version (45 or more), where a universal header holds its slice count, which no
-# universal file reaches, so a word of 45 or more reads as a class file, which holds no
-# machine code. A universal file is an archive when its first slice is one; the first
-# slice's offset is the big-endian word at byte 16 of the fat header.
+# format_of <file>: elf, macho, pe, archive, fat-archive, zip, unrecognised, or nothing
+# (content of no format this script reads). A universal file is classified by every
+# slice (fat_format).
 format_of() {
-  local magic offset
+  local magic
   magic="$(od -An -tx1 -N8 "$1" | tr -d ' \n')"
   case "$magic" in
     7f454c46*) echo elf ;;
     cafebabe*)
+      # A Java class file shares this magic; its next word, the class-file major
+      # version, is 45 or more, where a universal binary's slice count is small.
       [[ "$((16#${magic:8:8}))" -lt 45 ]] || return 0
-      offset="$(od -An -tu1 -j16 -N4 "$1" | awk 'NF == 4 { print (($1 * 256 + $2) * 256 + $3) * 256 + $4 }')"
-      if [[ -n "$offset" && "$(od -An -tx1 -j"$offset" -N8 "$1" | tr -d ' \n')" == "$ARCHIVE_MAGIC" ]]; then
-        echo fat-archive
-      else
-        echo macho
-      fi ;;
-    cffaedfe*|cefaedfe*|feedfacf*|feedface*|bebafeca*) echo macho ;;
+      fat_format "$1" be 32 ;;
+    cafebabf*) fat_format "$1" be 64 ;;
+    bebafeca*) fat_format "$1" le 32 ;;
+    bfbafeca*) fat_format "$1" le 64 ;;
+    cffaedfe*|cefaedfe*|feedfacf*|feedface*) echo macho ;;
     4d5a*) echo pe ;;
     "$ARCHIVE_MAGIC") echo archive ;;
     504b0304*) echo zip ;;
+    # Any other leading word of the Mach-O family is a variant this script does not
+    # read, never content to skip.
+    cafeba*|feedfa*|??faedfe*|??bafeca*) echo unrecognised ;;
   esac
+}
+
+# fat_format <file> <be|le> <32|64>: `fat-archive` when every slice of a universal file
+# is a static archive, `macho` when every slice is a thin Mach-O image, and
+# `unrecognised` otherwise (no slices, more than 64, an offset past the file, or a mix).
+# The header is the magic, the slice count, then one record per slice (20 bytes in the
+# 32-bit form, 32 in the 64-bit form) whose third field is the slice's offset.
+fat_format() {
+  local file="$1" order="$2" width="$3" count offsets offset kind seen=""
+  count="$(od -An -tu1 -j4 -N4 "$file" | awk -v o="$order" 'NF == 4 { print (o == "be" ? (($1 * 256 + $2) * 256 + $3) * 256 + $4 : (($4 * 256 + $3) * 256 + $2) * 256 + $1) }')"
+  [[ -n "$count" && "$count" -ge 1 && "$count" -le 64 ]] || { echo unrecognised; return 0; }
+  offsets="$(od -An -v -tu1 -j8 -N"$((count * (width == 64 ? 32 : 20)))" "$file" | tr -s ' \n' '\n\n' | sed '/^$/d' | awk -v o="$order" -v w="$width" -v n="$count" '
+    { b[NR - 1] = $1 }
+    END {
+      rec = (w == 64) ? 32 : 20; len = (w == 64) ? 8 : 4
+      for (i = 0; i < n; i++) {
+        v = 0; short = 0
+        for (k = 0; k < len; k++) { idx = (o == "be") ? i * rec + 8 + k : i * rec + 8 + len - 1 - k; if (!(idx in b)) short = 1; else v = v * 256 + b[idx] }
+        print (short ? "x" : v)
+      }
+    }')"
+  [[ "$(printf '%s\n' "$offsets" | grep -c .)" -eq "$count" ]] || { echo unrecognised; return 0; }
+  while IFS= read -r offset; do
+    [[ "$offset" =~ ^[0-9]+$ ]] || { echo unrecognised; return 0; }
+    case "$(od -An -tx1 -j"$offset" -N8 "$file" | tr -d ' \n')" in
+      "$ARCHIVE_MAGIC") kind=fat-archive ;;
+      cffaedfe*|cefaedfe*|feedfacf*|feedface*) kind=macho ;;
+      *) echo unrecognised; return 0 ;;
+    esac
+    [[ -z "$seen" || "$seen" == "$kind" ]] || { echo unrecognised; return 0; }
+    seen="$kind"
+  done <<<"$offsets"
+  echo "$seen"
 }
 
 # The formats each platform ships.
@@ -130,18 +171,20 @@ macho_needed() {
   out="$("${OTOOL:-otool}" -L "$1")" || return 1
   # Dependency lines are indented; header lines (`<file>:` and, for a universal image,
   # `<file> (architecture <arch>):`) are not.
-  printf '%s\n' "$out" | sed -nE 's/^[[:space:]]+([^ ]+) \(compatibility.*$/\1/p' | sed -E 's#.*/##'
+  printf '%s\n' "$out" | sed -nE 's/^[[:space:]]+([^ ]+) \(compatibility.*$/\1/p'
 }
 macho_install_name() {
   local out
   out="$("${OTOOL:-otool}" -D "$1")" || return 1
-  printf '%s\n' "$out" | grep -vE ':$' | sed -E 's#.*/##' || true
+  printf '%s\n' "$out" | grep -vE ':$' || true
 }
 macho_symbols() { # <file> <-u|-g --defined-only>
   local out
   # shellcheck disable=SC2086 # the second argument is one or two flags on purpose.
   out="$("${NM:-nm}" $2 --arch=all "$1")" || return 1
-  printf '%s\n' "$out" | grep -vE '(^$|:$)' | awk '{ print $NF }'
+  # A listing with no symbol lines is valid (an image may import nothing), so grep's
+  # exit 1 for no match is not a failure here.
+  { printf '%s\n' "$out" | grep -vE '(^$|:$)' || true; } | awk '{ print $NF }'
 }
 # pe_listing <file> <imports|exports>: the import or export listing, from llvm-readobj
 # when it is on PATH, else from objdump -p. Imports print `dll <name>` and
@@ -270,13 +313,15 @@ unzip_to() {
   fi
 }
 
-# check_path <platform> <path> <label>: check a file, every machine-code member of a ZIP
-# file, or every machine-code file under a directory. Prints `checked <n>` last.
+# check_path <platform> <path> <label> <named|member>: check a file, every machine-code
+# member of a ZIP file, or every machine-code file under a directory. A file named on the
+# command line (`named`) must be a format this script reads; only a member of a ZIP file
+# or a directory may hold other content, which is skipped. Prints `checked <n>` last.
 check_path() {
   local platform="$1" path="$2" label="$3" format dir member n=0 failures=0 out
   if [[ -d "$path" ]]; then
     while IFS= read -r -d '' member; do
-      out="$(check_path "$platform" "$member" "$label/${member#"$path"/}")" || failures=$((failures + 1))
+      out="$(check_path "$platform" "$member" "$label/${member#"$path"/}" member)" || failures=$((failures + 1))
       printf '%s\n' "$out" | sed '$d'
       n=$((n + ${out##*checked }))
     done < <(find "$path" -type f -print0 | sort -z)
@@ -288,10 +333,14 @@ check_path() {
     zip)
       dir="$(mktemp -d)" || return 1
       if ! unzip_to "$path" "$dir" >&2; then echo "FAIL — could not open $label"; rm -rf "$dir"; echo "checked 0"; return 1; fi
-      out="$(check_path "$platform" "$dir" "$label")" || failures=1
+      out="$(check_path "$platform" "$dir" "$label" member)" || failures=1
       rm -rf "$dir"
       printf '%s\n' "$out"; [[ "$failures" -eq 0 ]]; return ;;
     "")
+      if [[ "$4" == named ]]; then
+        echo "FAIL — $label is not an ELF, Mach-O, PE, ar or ZIP file, and a path named to this check must be one"
+        echo "checked 0"; return 1
+      fi
       echo "    $label holds no machine code"; echo "checked 0"; return 0 ;;
   esac
   check_one "$platform" "$path" "$label" || failures=1
@@ -306,7 +355,7 @@ run() {
   [[ -n "$platform" ]] || { echo "assert-no-dynamic-libcrypto.sh: no client platform for target '$target'" >&2; return 2; }
   [[ $# -gt 0 ]] || { echo "assert-no-dynamic-libcrypto.sh: name at least one file or directory" >&2; return 2; }
   for path in "$@"; do
-    out="$(check_path "$platform" "$path" "$path")" || failures=$((failures + 1))
+    out="$(check_path "$platform" "$path" "$path" named)" || failures=$((failures + 1))
     printf '%s\n' "$out" | sed '$d'
     n=$((n + ${out##*checked }))
   done
@@ -335,9 +384,24 @@ self_test() {
   # Universal files with one slice at offset 32: an archive slice, then a dylib slice.
   printf '\xca\xfe\xba\xbe\x00\x00\x00\x01\x01\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00!<arch>\n' > "$dir/fat.a"
   printf '\xca\xfe\xba\xbe\x00\x00\x00\x01\x01\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\xcf\xfa\xed\xfe\x07\x00\x00\x01' > "$dir/fat.dylib"
+  # One universal file per fat magic, each with one thin Mach-O slice: big-endian 32-bit
+  # (cafebabe, fat.dylib above), big-endian 64-bit (cafebabf, slice at 48), little-endian
+  # 32-bit (bebafeca, slice at 32) and little-endian 64-bit (bfbafeca, slice at 48).
+  printf '\xca\xfe\xba\xbf\x00\x00\x00\x01\x01\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x30\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xcf\xfa\xed\xfe\x07\x00\x00\x01' > "$dir/fat64.dylib"
+  printf '\xbe\xba\xfe\xca\x01\x00\x00\x00\x0c\x00\x00\x01\x00\x00\x00\x00\x20\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xcf\xfa\xed\xfe\x07\x00\x00\x01' > "$dir/fatle.dylib"
+  printf '\xbf\xba\xfe\xca\x01\x00\x00\x00\x0c\x00\x00\x01\x00\x00\x00\x00\x30\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xcf\xfa\xed\xfe\x07\x00\x00\x01' > "$dir/fat64le.dylib"
+  # Two slices (offsets 64 and 72): an archive and a dylib, a dylib and text, and one
+  # slice whose offset lies past the end of the file.
+  printf '\xca\xfe\xba\xbe\x00\x00\x00\x02\x01\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x08\x00\x00\x00\x00\x01\x00\x00\x07\x00\x00\x00\x03\x00\x00\x00\x48\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00!<arch>\n\xcf\xfa\xed\xfe\x07\x00\x00\x01' > "$dir/fatmixed.dylib"
+  printf '\xca\xfe\xba\xbe\x00\x00\x00\x02\x01\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x08\x00\x00\x00\x00\x01\x00\x00\x07\x00\x00\x00\x03\x00\x00\x00\x48\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xcf\xfa\xed\xfe\x07\x00\x00\x01notmacho' > "$dir/fattext.dylib"
+  printf '\xca\xfe\xba\xbe\x00\x00\x00\x01\x01\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00' > "$dir/fatpast.dylib"
+  # A Mach-O-family word no format above takes.
+  printf '\xfe\xed\xfa\xcd\x07\x00\x00\x01' > "$dir/odd.dylib"
   printf 'not a library' > "$dir/a.txt"
   printf '\xca\xfe\xba\xbe\x00\x00\x00\x3d' > "$dir/A.class"
-  mkdir -p "$dir/pkg/lib" "$dir/empty"
+  mkdir -p "$dir/pkg/lib" "$dir/empty" "$dir/xcf" "$dir/jar"
+  cp "$dir/a.dylib" "$dir/xcf/ok.dylib"; cp "$dir/fat64.dylib" "$dir/xcf/fat64.dylib"; printf 'plist' > "$dir/xcf/Info.plist"
+  cp "$dir/A.class" "$dir/jar/A.class"; cp "$dir/a.so" "$dir/jar/a.so"
   cp "$dir/a.so" "$dir/pkg/lib/renamed.bin"; printf 'header' > "$dir/pkg/lib/a.h"
   printf 'text only' > "$dir/empty/README"
   local tool upper
@@ -393,6 +457,8 @@ self_test() {
   STUB_OTOOL="$clean_macho"$'\n\t/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib (compatibility version 3.0.0, current version 3.0.0)' expect "a Mach-O image loading libcrypto.3.dylib FAILS" FAIL run --target "$apple" "$dir/a.dylib"
   STUB_OTOOL="$clean_macho"$'\n\t/usr/local/lib/libmycrypto.dylib (compatibility version 1.0.0, current version 1.0.0)' expect "a Mach-O image loading a renamed libcrypto FAILS" FAIL run --target "$apple" "$dir/a.dylib"
   STUB_OTOOL_ID="$dir/a.dylib:" expect "a Mach-O image whose first entry is not its own install name FAILS" FAIL run --target "$apple" "$dir/a.dylib"
+  STUB_OTOOL="${clean_macho//\/System\/Library\/Frameworks\/Security.framework\/Versions\/A\/Security/@rpath/Security}" expect "a Mach-O image linking a file installed as @rpath/Security FAILS, because Apple paths compare whole" FAIL run --target "$apple" "$dir/a.dylib"
+  STUB_OTOOL="${clean_macho//\/usr\/lib\/libSystem.B.dylib/\/tmp\/libSystem.B.dylib}" expect "a Mach-O image linking libSystem.B.dylib from another directory FAILS" FAIL run --target "$apple" "$dir/a.dylib"
   STUB_READOBJ="$clean_pe"$'\n  Name: LIBCRYPTO-3-X64.DLL' expect "a PE image importing LIBCRYPTO-3-X64.DLL FAILS" FAIL run --target "$windows" "$dir/a.dll"
   STUB_READOBJ="$clean_pe"$'\n  Name: scpcrypto.dll' expect "a PE image importing a renamed libcrypto FAILS" FAIL run --target "$windows" "$dir/a.dll"
 
@@ -482,9 +548,30 @@ _uniffi_x T 0 0"
   expect "a directory is read by content, so a library under any name is checked" PASS run --target "$linux" "$dir/pkg"
   STUB_READELF="$clean_elf"$'\n 0x1 (NEEDED) Shared library: [libcrypto.so.3]' expect "a directory holding a bad library under another name FAILS" FAIL run --target "$linux" "$dir/pkg"
   expect "a run whose only path is a directory holding no machine code FAILS" FAIL run --target "$linux" "$dir/empty"
-  STUB_READELF="$android_elf" expect "a Java class file beside a library is not read as a universal Mach-O image, and PASSES" PASS run --target "$android" "$dir/A.class" "$dir/a.so"
-  expect "a text file beside a library PASSES" PASS run --target "$linux" "$dir/a.txt" "$dir/a.so"
-  expect "text files alone FAIL, because nothing was checked" FAIL run --target "$linux" "$dir/a.txt"
+  STUB_READELF="$android_elf" expect "a Java class file in a package beside a library is not read as a universal Mach-O image, and PASSES" PASS run --target "$android" "$dir/jar"
+  STUB_READELF="$android_elf" expect "a Java class file named on the command line FAILS, because it is no format this check reads" FAIL run --target "$android" "$dir/A.class" "$dir/a.so"
+  expect "a text file named on the command line FAILS, even beside a library" FAIL run --target "$linux" "$dir/a.txt" "$dir/a.so"
+  expect "text files alone FAIL" FAIL run --target "$linux" "$dir/a.txt"
+
+  # Every universal (fat) Mach-O magic is read, slice by slice.
+  expect "fat magic cafebabe (big-endian, 32-bit) is read as Mach-O and PASSES clean" PASS run --target "$apple" "$dir/fat.dylib"
+  expect "fat magic cafebabf (big-endian, 64-bit) is read as Mach-O and PASSES clean" PASS run --target "$apple" "$dir/fat64.dylib"
+  expect "fat magic bebafeca (little-endian, 32-bit) is read as Mach-O and PASSES clean" PASS run --target "$apple" "$dir/fatle.dylib"
+  expect "fat magic bfbafeca (little-endian, 64-bit) is read as Mach-O and PASSES clean" PASS run --target "$apple" "$dir/fat64le.dylib"
+  for n in fat fat64 fatle fat64le; do
+    STUB_OTOOL="$clean_macho"$'\n\t/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib (compatibility version 3.0.0, current version 3.0.0)' \
+      expect "$n.dylib loading libcrypto.3.dylib FAILS, so its slices are read" FAIL run --target "$apple" "$dir/$n.dylib"
+  done
+  STUB_OTOOL="$clean_macho"$'\n\t/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib (compatibility version 3.0.0, current version 3.0.0)' \
+    expect "a 64-bit universal image loading libcrypto inside a directory beside a clean one FAILS" FAIL run --target "$apple" "$dir/xcf"
+  expect "a directory holding a clean image, a 64-bit universal image and a plist PASSES" PASS run --target "$apple" "$dir/xcf"
+  expect "a universal file mixing an archive slice and an image slice FAILS" FAIL run --target "$apple" "$dir/fatmixed.dylib"
+  expect "a universal file whose second slice is not Mach-O FAILS" FAIL run --target "$apple" "$dir/fattext.dylib"
+  expect "a universal file whose slice lies past its end FAILS" FAIL run --target "$apple" "$dir/fatpast.dylib"
+  expect "a Mach-O-family word no format takes FAILS when named" FAIL run --target "$apple" "$dir/odd.dylib"
+  cp "$dir/odd.dylib" "$dir/xcf/odd.dylib"
+  expect "a Mach-O-family word no format takes FAILS inside a directory" FAIL run --target "$apple" "$dir/xcf"
+  rm -f "$dir/xcf/odd.dylib"
   if command -v python3 >/dev/null 2>&1; then
     python3 -I -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w"); z.write(sys.argv[2], "pkg/_core.so"); z.write(sys.argv[3], "pkg/x.py"); z.close()' "$dir/a.whl" "$dir/a.so" "$dir/a.txt"
     expect "a wheel whose extension is clean PASSES" PASS run --target "$linux" "$dir/a.whl"
