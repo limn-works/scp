@@ -14121,7 +14121,7 @@
       "description": "No in-memory network and no always-accept publisher exists on any build. Identity tests run against `scp-testing::nodes::AdversarialNode`, a real `scp-node` public-record store (SCP-366) bound on loopback and wrapped in a policy that misbehaves the way a hostile or faulty node can. The fixture is compiled only under the `testing` feature, which no shipped artifact enables. Node backend execution plan code PR C5.",
       "acceptanceCriteria": [
         "`scp_testing::nodes::AdversarialNode` exists only under `#[cfg(feature = \"testing\")]` and runs the SCP-366 store on a loopback port",
-        "One test per policy shows the misbehavior on the wire: truncate a page, pad a page, serve a same-second burst, serve a fork, withhold a branch, answer `OK` to a PUBLISH it discards, and refuse under a quota class",
+        "For every clause of a story that names `AdversarialNode`, a policy produces the clause's wire behavior, and one test per policy shows it on the wire: truncate a page, pad a page, serve a same-second burst, serve records the store admitted that no client published (a chain ahead, a fork), serve records the store's admission refuses at an address the test names, withhold one branch of a fork with every event that descends from it while the store holds both (`09-security-model.md` §9.9.1), serve a chain prefix truncated before a sequence (§9.7.4.3), serve bytes that differ from the record the store holds, answer `OK` to a PUBLISH it discards, answer a legal PUBLISH with a refusal code the test names, leave QUERY or every message unanswered on an open connection, delay every answer by a time the test names, and refuse under a quota class. A policy that adds, drops or changes a page's frames keeps the page walk of §9.7.4.2 R9 sound: a walk to exhaustion at limits 1 and 2 serves every stored blob the policy does not withhold exactly once and ends",
         "`scripts/check-shipped-feature-graph.sh` passes, so no shipped artifact reaches the fixture",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
@@ -14141,6 +14141,14 @@
         {
           "file": ".docs/specs/09-security-model.md",
           "section": "### 9.7.4.2 Root-Authority Recovery and Fork Precedence"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.4.3 Fork Reports"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.1 Node Capabilities and Limitations"
         }
       ],
       "details": {}
@@ -14517,7 +14525,8 @@
         "crates/scp-node/src/public_records/private.rs",
         ".docs/specs/25-test-vectors.md",
         "scripts/gen-test-vectors-p256.py",
-        "crates/scp-runtime/tests/test_vectors.rs"
+        "crates/scp-runtime/tests/test_vectors.rs",
+        "crates/scp-testing/src/nodes.rs"
       ],
       "description": "An identity's private state is stored as encrypted blobs on its private-state nodes, one copy per node, at a routing id each node cannot compute for any other node (`03-identity.md` §3.7). Each target's 32-byte derivation id, its node identifier `SHA-256(\"SCP-NODE-URL-ID-V1:\" ‖ canonical URL)`, feeds three per-node derivations: the routing id, the write key and, independent of the node, the encryption key. The first write to a routing id stores `SHA-256(write_key)` at the node, and every later append or delete presents `write_key` (`10-infrastructure-and-self-hosting.md` §10.4, ADR-065 decision 4). Node backend execution plan code PR C11.",
       "acceptanceCriteria": [
@@ -14529,6 +14538,7 @@
         "After a PSK rotation each device keeps the derived old (`routing_id`, `write_key`) pair per target until the delete at that routing id succeeds, and holds no old PSK: a test with one target offline at rotation and online later (`03-identity.md` §3.7)",
         "`25-test-vectors.md` pins the three derivations, `python3.12 scripts/check-test-vectors-p256.py` passes, and `test_vectors.rs` asserts each",
         "The old `derive_private_state_routing_id` form and its tests are deleted",
+        "`NodePolicy::Refuse` on this class answers the write past `bound` with `5001`: a test against `AdversarialNode`",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
@@ -14577,7 +14587,8 @@
         "crates/scp-identity/src/network/key_packages.rs",
         "crates/scp-runtime/src/context/supervisor/key_package_actor.rs",
         ".docs/specs/25-test-vectors.md",
-        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs",
+        "crates/scp-testing/src/nodes.rs"
       ],
       "description": "Each device of an identity publishes its KeyPackages as one `KeyPackageSet {subject, device, sequence, packages}`, signed in the attestation class over `SCP-KEY-PACKAGE-SET-V1:` with no `key_state_head`, in the `0x07` frame (`09-security-model.md` §9.7.4, §9.10.12, `10-infrastructure-and-self-hosting.md` §10.7.1). A node holds one set per (subject, device), bounded by the subject's `Current` wrapping-key entries, and admits a set only at a sequence above the one it holds. Node backend execution plan code PR C13.",
       "acceptanceCriteria": [
@@ -14587,6 +14598,7 @@
         "Admission reads each retained chain the set names, and each package passes the admission of `10-infrastructure-and-self-hosting.md` §10.7.1, with a failing package refused with `4042`: a test per refusal",
         "Consumption of a package republishes the set at `sequence + 1`, and the device's buffer counts a package as published once a node answers `OK`: a test",
         "`pipeline_wiring.rs` asserts that the replenish path in `key_package_actor.rs` reaches `IdentityBackend::publish_key_packages`",
+        "`NodePolicy::Refuse` on this class answers the write past `bound` with `5001`: a test against `AdversarialNode`",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
