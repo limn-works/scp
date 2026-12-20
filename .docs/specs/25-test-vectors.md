@@ -3364,7 +3364,7 @@ join_key_seal (113 bytes):
 
 ### Vector 120: founding evidence one byte past one chunk
 
-The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si`, `se` and `bh` are the fixtures "carrier start item", "carrier start entry" and "carrier baseline hash form". `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 258209 bytes of 0x6f. `A` is BE32-length-prefixed `g`, `c`, `si`, `se` and `bh`, 2815 bytes. `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
+The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si` and `bh` are the fixtures "carrier start item" and "carrier baseline hash form", and `se` is empty, which the second condition allows; a non-empty `se` is a `chain_entry` that a reader decodes. `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 258241 bytes of 0x6f. `A` is BE32-length-prefixed `g`, `c`, `si`, `se` and `bh`, 2783 bytes. `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
 
 ```
 genesis record (g, 446 bytes):
@@ -3376,24 +3376,24 @@ genesis record (g, 446 bytes):
   4d8349a8087b574400e5e219e633b703a5ccb71f7ac5a8e31c703926adab2d86de8ea49d92eec709d414164b183e2a2b0c31c25b712cd1d99b2e9ddc010fe3ab
   7249464a5904125614d771a61d7d6aa9bb67138e8d73358da48e775590fc1f939b65b635178967d34931177e9b4e506bccdc6149cbc8e7563fc0a08055ae
 evidence_hash of R:
-  0x2a67c05d1386c77a6651540447f8f8989be26f8fd45ab1d059d517c1929a2ac4
+  0xf254a41d5b916e551f11e37e1c0ee5715315cb4e6380abd29f0ddbc12d78ed8b
 manifest (76 bytes):
-  000000000003fc0100000002924a35f9db3a908900fffaaa2b787941cf1f91a34e871e2398b6a60252c24a2c574bebb93013af24c6a677fd4b55f4511d19ccdd
+  000000000003fc0100000002070dc301535ffee06c0fbb374ba48148ef50e77c208b82ebc13101b870d57076574bebb93013af24c6a677fd4b55f4511d19ccdd
   28868b6b3ef7402b67faa894
 manifest_hash:
-  0x2819d56659c63474faf2e69ca502529c87259de05610b037a2de91a001944209
+  0x78f0f1f2b02fbf49bdf65fcb85c07512eaacd4dab61661cf8d4f8965adccc129
 chunk_route_0:
-  0x7ae8079182e8771ac252486ebcff2ea7808482f2bf0d8318727a736c9f1e54e6
+  0x9136fdd07930bc2f4c5ff3d4569e4f5842cac1ba49645b1f4a51ce9818c84620
 chunk_route_1:
-  0xc15929a2763a07a393a490910c9255fa5d26ec48769a77bcd7603fbfa1bca257
+  0x0a0c320a14f912f54f9da01c3f798c8c551e1de33bb286d05a989c868a1f4fcb
 sealed chunk 0: 261168 bytes, SHA-256
-  0x924a35f9db3a908900fffaaa2b787941cf1f91a34e871e2398b6a60252c24a2c
+  0x070dc301535ffee06c0fbb374ba48148ef50e77c208b82ebc13101b870d57076
 sealed chunk 1: 49 bytes, SHA-256
   0x574bebb93013af24c6a677fd4b55f4511d19ccdd28868b6b3ef7402b67faa894
-first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 2896 bytes, SHA-256
-  0x3b9395507bf46a4a4bfbc5b072d531a4dc084038b1e1f5496c855dd3c3ee6fa1
-sealed first blob: 2944 bytes, SHA-256
-  0x19ee45dfbcd84ea051407b2020d85e1460baffb1317212324c5c7a1fbb72d000
+first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 2864 bytes, SHA-256
+  0xe79b8f679a5064571237efffc7816e530ddc3f95935d695cbd390b77f27ef0d6
+sealed first blob: 2912 bytes, SHA-256
+  0x2b748781679790d0a9ac8ceb3a7f376a03c8157ef0af55750b00af80c3801951
 ```
 
 ## 25.38 Submissions, Record Signatures, Answers and Address Records (`05-contexts.md` §5.16.5, §5.16.7)
