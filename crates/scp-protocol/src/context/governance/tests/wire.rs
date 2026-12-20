@@ -503,6 +503,131 @@ fn decoder_rejects_non_minimal_integer_header() -> TestResult {
     Ok(())
 }
 
+/// A header of `marker` followed by the big-endian `value` in `width` bytes.
+fn header(marker: u8, width: usize, value: u64) -> Vec<u8> {
+    let mut out = vec![marker];
+    out.extend_from_slice(&value.to_be_bytes()[8 - width..]);
+    out
+}
+
+/// The decoder's answer to a header that is longer than its value needs.
+const fn non_minimal<T>(item: Item) -> Result<T, GovernanceWireError> {
+    Err(GovernanceWireError::NonMinimalHeader { item })
+}
+
+/// Every multi-byte header width, at the least value it may carry and one
+/// below it: the first is accepted, the second is `NonMinimalHeader`.
+#[test]
+fn every_header_width_rejects_a_value_one_below_its_minimum() -> TestResult {
+    for (marker, width, min) in [
+        (0xcc, 1, 1u64 << 7),
+        (0xcd, 2, 1 << 8),
+        (0xce, 4, 1 << 16),
+        (0xcf, 8, 1 << 32),
+    ] {
+        assert_eq!(
+            Reader::new(&header(marker, width, min)).uint(),
+            Ok(min),
+            "{marker:#x}"
+        );
+        assert_eq!(
+            Reader::new(&header(marker, width, min - 1)).uint(),
+            non_minimal(Item::Integer),
+            "{marker:#x}"
+        );
+    }
+    for (marker, width, min) in [(0xd9, 1, 32usize), (0xda, 2, 1 << 8), (0xdb, 4, 1 << 16)] {
+        for len in [min, min - 1] {
+            let mut bytes = header(marker, width, u64::try_from(len)?);
+            bytes.resize(bytes.len() + len, b'a');
+            let want = if len == min {
+                Ok(len)
+            } else {
+                non_minimal(Item::String)
+            };
+            assert_eq!(
+                Reader::new(&bytes).str(Field::Reason).map(str::len),
+                want,
+                "{marker:#x}"
+            );
+        }
+    }
+    for (marker, width, min) in [(0xc5, 2, 1usize << 8), (0xc6, 4, 1 << 16)] {
+        for len in [min, min - 1] {
+            let mut bytes = header(marker, width, u64::try_from(len)?);
+            bytes.resize(bytes.len() + len, 0xaa);
+            let want = if len == min {
+                Ok(len)
+            } else {
+                non_minimal(Item::Binary)
+            };
+            assert_eq!(
+                Reader::new(&bytes).bin().map(<[u8]>::len),
+                want,
+                "{marker:#x}"
+            );
+        }
+    }
+    for (marker, width, min) in [(0xdc, 2, 16usize), (0xdd, 4, 1 << 16)] {
+        let at_min = header(marker, width, u64::try_from(min)?);
+        assert_eq!(Reader::new(&at_min).array(), Ok(min), "{marker:#x}");
+        let below = header(marker, width, u64::try_from(min - 1)?);
+        assert_eq!(
+            Reader::new(&below).array(),
+            non_minimal(Item::Array),
+            "{marker:#x}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_vote_record_of_other_than_five_items() -> TestResult {
+    let mut items = vote_value(&fx()?.vote(VoteChoice::Approve, 7));
+    if let Value::Array(fields) = &mut items {
+        fields.pop();
+    }
+    assert_eq!(
+        VoteMessage::decode(&raw_vote_message(items)?),
+        Err(GovernanceWireError::ItemCount {
+            record: Record::Vote,
+            found: 4
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_vote_message_of_other_than_two_items() -> TestResult {
+    let vote = vote_value(&fx()?.vote(VoteChoice::Approve, 7));
+    let bytes = mp(&Value::Array(vec![bin(&[0; 32]), vote, Value::Nil]))?;
+    assert_eq!(
+        VoteMessage::decode(&bytes),
+        Err(GovernanceWireError::ItemCount {
+            record: Record::VoteMessage,
+            found: 3
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_rejects_reset_request_record_of_other_than_ten_items() -> TestResult {
+    let mut record = reset_value(&fx()?.reset("extended offline (8 days)", 1));
+    if let Value::Array(items) = &mut record {
+        items.pop();
+    }
+    let bytes = raw_body(Value::Nil, Vec::new(), vec![bin(b"l")], vec![record])?;
+    assert_eq!(
+        GovernanceBody::decode(&bytes),
+        Err(GovernanceWireError::ItemCount {
+            record: Record::ResetRequest,
+            found: 9
+        })
+    );
+    Ok(())
+}
+
 #[test]
 fn decoder_rejects_trailing_bytes_after_body() {
     let mut bytes = SMALL_BODY.to_vec();
