@@ -1362,7 +1362,7 @@ mod tests {
     }
 
     const BRIDGE_URL: &str = "wss://bridge.example.com/scp/v1";
-    /// Entry 3's `bridgeTarget` in Vector 48 of `25-test-vectors.md` §25.28.
+    /// Vector 70c's `bridge_target` in `25-test-vectors.md` §25.28.
     const BRIDGE_TARGET_HEX: &str =
         "94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a";
 

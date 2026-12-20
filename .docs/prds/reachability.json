@@ -1065,7 +1065,7 @@
       "gate": "gate-reachability-4",
       "priority": "P1",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/node/service.rs",
         "crates/scp-protocol/src/node/mod.rs",
