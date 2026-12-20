@@ -52,6 +52,12 @@ saga-witness-test-mint = []
 # writer it calls compiles under `scp-protocol/testing`, so the feature enables
 # that one, and every test shard resolves the same scp-protocol feature set.
 outlet-capability-test-grant = ["scp-protocol/testing"]
+# Compiles `context::store`, a running context's sealed store
+# (`05-contexts.md` §5.16.2 items 8 and 9): one SQLite file opened through
+# `scp-sqlite-pools`, per-object AES-256-GCM, and keys derived by HMAC-SHA-256.
+# Only a crate that hosts a running context enables it, so no other crate that
+# depends on this one compiles SQLCipher for it.
+context-store = ["dep:rusqlite", "dep:scp-sqlite-pools", "dep:aes-gcm", "dep:hmac-zeroize", "dep:sha2-zeroize"]
 
 [dependencies]
 scp-runtime-types = { workspace = true }
@@ -71,10 +77,7 @@ scp-protocol = { workspace = true }
 # The push registrar maps relay `ERR` codes through `scp_relay_client::code`.
 scp-relay-client = { workspace = true }
 scp-mls = { workspace = true }
-# `sqlite` compiles `scp_platform::context_store`, the sealed store that
-# `context::store` opens, creates and rotates through host custody
-# (`05-contexts.md` §5.16.2 items 8 and 9).
-scp-platform = { workspace = true, features = ["sqlite"] }
+scp-platform = { workspace = true }
 scp-event-log = { workspace = true }
 async-trait = { workspace = true }
 rand = { workspace = true }
@@ -92,6 +95,22 @@ subtle = { workspace = true }
 dashmap = { workspace = true }
 arc-swap = { workspace = true }
 futures = { workspace = true }
+
+# `context-store` dependencies. The store's connection comes from
+# `scp-sqlite-pools`, the Layer 0 crate that opens every SQLCipher connection
+# with SQLite's reusable pools off (spec 17 §17.6).
+rusqlite = { workspace = true, optional = true }
+scp-sqlite-pools = { path = "../scp-sqlite-pools", version = "=0.1.0-beta.2", optional = true }
+# `zeroize` wipes the AES key schedule when a cipher drops; aes-gcm leaves that
+# feature off by default.
+aes-gcm = { workspace = true, features = ["zeroize"], optional = true }
+# The store computes every HKDF-Expand of a storage key as one HMAC-SHA-256
+# (RFC 5869 §2.3 with L = 32) through `hmac` 0.13 and `sha2` 0.11, whose
+# `zeroize` features wipe the HMAC inner and outer hash states and the block
+# buffer on drop; those states are keyed by the storage key itself. `hmac` 0.12
+# wipes none of them. Both packages are already in `Cargo.lock`.
+hmac-zeroize = { package = "hmac", version = "0.13", features = ["zeroize"], optional = true }
+sha2-zeroize = { package = "sha2", version = "0.11", default-features = false, features = ["zeroize"], optional = true }
 
 [dev-dependencies]
 # The shared valid-P-256-point test fixture (`scp_crypto::p256::testing`).

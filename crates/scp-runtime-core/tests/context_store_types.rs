@@ -1,13 +1,13 @@
 //! Positive controls for the `compile_fail` doctests on
-//! `scp_platform::context_store`'s key types.
+//! `scp_runtime_core::context::store`'s key types.
 //!
 //! `cargo nextest` runs no doctest, so each control that pairs with a
 //! `compile_fail` doctest also runs here: if a control stops compiling, the
 //! doctest's failure no longer proves the property it names.
 
-#![cfg(feature = "sqlite")]
+#![cfg(feature = "context-store")]
 
-use scp_platform::context_store::{
+use scp_runtime_core::context::store::{
     ContextSealedStorage, CreateStoreConfig, RotationInput, StorageKey, StoredWrap,
 };
 use zeroize::Zeroizing;

@@ -47,6 +47,7 @@ pub mod restored_crypto;
 pub mod shared;
 pub mod snapshot;
 pub mod state;
+#[cfg(feature = "context-store")]
 pub mod store;
 pub mod supervisor;
 pub mod ttl;

@@ -11,7 +11,7 @@
 //! stored.
 //!
 //! [`create_context_store`], [`open_context_store`] and
-//! [`rotate_context_store`] drive `scp_platform::context_store` with these
+//! [`rotate_context_store`] drive [`ContextSealedStorage`] with these
 //! wraps; each new storage key is 32 bytes from the operating system's random
 //! source.
 
@@ -19,9 +19,12 @@ use std::path::Path;
 
 use rand::RngCore;
 use rand::rngs::OsRng;
-use scp_platform::context_store::{
-    ContextSealedStorage, ContextStoreError, CreateStoreConfig, FreshStorageKey, OpenStoreConfig,
-    RotationInput, StorageKey, StoredWrap, WrapOpener,
+mod sealed;
+
+pub use self::sealed::{
+    ContextSealedStorage, ContextStoreError, CreateStoreConfig, FreshStorageKey, ObjectKind,
+    OpenStoreConfig, RotationInput, StorageKey, StoredWrap, WRAP_CT_LEN, WRAP_ENC_LEN, WRITE_BOUND,
+    WrapOpener,
 };
 use scp_platform::traits::KeyHandle;
 use scp_protocol::context::ContextError;
@@ -315,5 +318,5 @@ pub async fn rotate_context_store(
 }
 
 #[cfg(all(test, feature = "testing"))]
-#[path = "store_tests.rs"]
+#[path = "store/tests.rs"]
 mod tests;

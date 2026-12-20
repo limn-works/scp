@@ -4,9 +4,10 @@
 //! `DhCountingCustody` is an in-memory custody that answers `dh_agree` with
 //! the real P-256 ECDH of the key it holds, as every backend must.
 
+#![cfg(test)]
+
 use std::sync::Arc;
 
-use scp_platform::context_store::{ContextStoreError, ObjectKind};
 use scp_platform::traits::{KeyCustody, KeyHandle, KeyType};
 use scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody;
 
