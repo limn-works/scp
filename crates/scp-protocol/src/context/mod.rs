@@ -26,6 +26,8 @@ pub mod pseudonym;
 pub mod roles;
 pub mod state_machine;
 pub mod templates;
+// Running-context codecs (05-contexts.md §5.16.7).
+pub mod join_key;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
