@@ -36,7 +36,7 @@ Each test specifies:
 | **Spec Sections** | §3.1, §3.2, `09-security-model.md` §9.7.4.2 R2, R13, definitions |
 | **Preconditions** | None. |
 | **Steps** | 1. Generate the root set's P-256 keypairs and the pre-rotation keypairs. 2. Compose the inception event under the preimage field order `09-security-model.md` §9.7.4.2's definitions fix, carrying the root set and its threshold, the first commitment list and next threshold, and the initial key state. 3. Sign it with a root signature verifying against the set it installs. 4. Compute the identifier as `SHA-256("SCP-KEL-ID-V1:" \|\| inception_signed_preimage)`. 5. Publish the key-event record frame at `SHA-256("scp:did:" \|\| identifier_bytes)`. |
-| **Expected Outcome** | The identifier recomputes from the served inception event under R2. The derived key state names one `#active` key, no `Host` key, and no agent key. The identity resolves the moment its inception event is published, with no witness cosignature. |
+| **Expected Outcome** | The identifier recomputes from the served inception event under R2. The derived key state names one `#active` key, no `Host` key, and no agent key. The identity resolves the moment its inception event is published. |
 
 ### CONF-002: Key-State Resolution and Self-Certification
 
@@ -44,10 +44,10 @@ Each test specifies:
 |-------|-------|
 | **Layer** | Identity |
 | **Tier** | Core |
-| **Spec Sections** | §3.1, §9.6.1, `03-identity.md` §3.10.4, `09-security-model.md` §9.7.4.2 R2, R8, R11 |
-| **Preconditions** | A key-event log published to two listed nodes of distinct operators (`09-security-model.md` §9.6.3). The resolver holds no baseline. |
-| **Steps** | 1. Query both nodes at the identifier's routing id with `proof_nonce` set. 2. Decode each frame and verify every event. 3. Recompute the identifier under R2. 4. Apply the node proof's five checks. 5. Derive the key state under R8. |
-| **Expected Outcome** | The recomputed identifier equals the one queried, so the binding verifies from the served bytes alone. Both node proofs verify, R11's floor is met, and the resolver returns the derived key state rather than `Inconclusive{SingleSource}`. |
+| **Spec Sections** | §3.1, §9.6.1, `03-identity.md` §3.10.4, `09-security-model.md` §9.7.4.2 R2, R6, R8, R11, §9.7.4.3 |
+| **Preconditions** | A key-event log published to `FIRST_CONTACT_FLOOR` listed nodes (`09-security-model.md` §9.6.3, §9.18.17), one of which also holds a second valid branch of that log that R6 ranks below the first. The resolver holds no baseline. |
+| **Steps** | 1. Query every listed node at the identifier's routing id and read each to exhaustion. 2. Decode each frame and verify every event. 3. Recompute the identifier under R2. 4. Rank the branches under R6. 5. Derive the key state under R8. |
+| **Expected Outcome** | The recomputed identifier equals the one queried, so the binding verifies from the served bytes alone. R11's floor is met, the resolver returns the key state the first-ranked branch derives rather than `Inconclusive{BelowFloor}`, and the outcome carries the second branch's head in `unadopted_heads`. |
 
 ### CONF-003: Key Rotation (Active Key Update)
 
