@@ -26,10 +26,12 @@ use sha2::{Digest, Sha256};
 use super::refusal_reason::RefusalReason;
 
 mod mls_header;
+mod side;
 
 pub use mls_header::{
     MlsContentType, MlsHeaderError, MlsMessageHeader, MlsWireFormat, read_mls_message_header,
 };
+pub use side::{CommitSide, RejoinProof, ReseatRequest, SideError, SideField};
 
 /// The domain separator that opens `ad`.
 pub const SUBMIT_AD_TAG: &[u8; 17] = b"SCP-SUBMIT-AD-V1:";
@@ -345,6 +347,114 @@ pub enum SubmissionError {
     /// `mls` does not open with an `MLSMessage` header the reader accepts.
     #[error("mls header: {0}")]
     Mls(#[from] MlsHeaderError),
+    /// `class` is outside the range its kind allows: 1 to 3 on a Commit of
+    /// kind 0x01 or 0x10, and 0 on every other item.
+    #[error("class {class} is not allowed on kind {kind_byte:#04x}")]
+    ClassOutOfRange {
+        /// The item's kind byte.
+        kind_byte: u8,
+        /// The item's class.
+        class: u8,
+    },
+    /// The `MLSMessage`'s `content_type` is not the one the kind pairs with.
+    #[error("kind {kind_byte:#04x} does not carry {content_type:?}")]
+    ContentType {
+        /// The item's kind byte.
+        kind_byte: u8,
+        /// The content type the `MLSMessage` carries.
+        content_type: MlsContentType,
+    },
+    /// A header field differs from the field it must equal: an `ad` field
+    /// from the submission's, or a re-seat request's field from the
+    /// submission's.
+    #[error("{0:?} differs between the submission and the field it must equal")]
+    HeaderMismatch(HeaderField),
+    /// A field that kinds 0x04 and 0x05 carry as 0 is not 0.
+    #[error("{0:?} is not 0")]
+    NotZero(HeaderField),
+    /// A kind that carries no `MLSMessage` (0x04 or 0x05) carries `mls`.
+    #[error("kind {0:?} carries a non-empty mls")]
+    MlsNotEmpty(SubmissionKind),
+    /// `side` does not take the form its kind gives it.
+    #[error("side: {0}")]
+    MalformedSide(#[from] SideError),
+    /// A resubmission's inner submission is of a kind other than 0x01,
+    /// 0x02 or 0x03.
+    #[error("a resubmission carries an inner submission of kind {0:?}")]
+    InnerKind(SubmissionKind),
+    /// A resubmission's inner submission is malformed.
+    #[error("inner submission: {0}")]
+    Inner(Box<Self>),
+}
+
+/// A field a header check compares, named in
+/// [`SubmissionError::HeaderMismatch`] and [`SubmissionError::NotZero`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeaderField {
+    /// `kind`.
+    Kind,
+    /// `class`.
+    Class,
+    /// `sender_seq`.
+    SenderSeq,
+    /// `side_hash` against SHA-256(`side`).
+    SideHash,
+    /// `sender` against a re-seat request's `identifier`.
+    Sender,
+    /// `leaf_index` against a re-seat request's `lost_leaf_index`.
+    LeafIndex,
+}
+
+/// What [`Submission::check_header`] read from a submission whose header
+/// checks pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckedHeader {
+    /// A member's Commit (kind 0x01).
+    Commit {
+        /// The `ad` its `authenticated_data` carries.
+        ad: SubmitAd,
+        /// Its `side`.
+        side: CommitSide,
+    },
+    /// An application message or governance message (kind 0x02 or 0x03).
+    Message {
+        /// The `ad` its `authenticated_data` carries.
+        ad: SubmitAd,
+    },
+    /// A re-seat request (kind 0x04).
+    Reseat {
+        /// The request its `side` carries.
+        request: ReseatRequest,
+    },
+    /// A resubmission (kind 0x05).
+    Resubmission {
+        /// The inner submission its `side` carries.
+        inner: Box<Submission>,
+        /// The inner submission's checked header.
+        header: Box<Self>,
+    },
+}
+
+/// The class range a Commit allows: 1 for a Remove, 2 for a re-join, 3 for
+/// an arrival (§5.16.2 item 1).
+const COMMIT_CLASSES: std::ops::RangeInclusive<u8> = 1..=3;
+
+/// Reads `mls`'s clear header, checks that its `content_type` is `expected`,
+/// and splits its `authenticated_data` in `form`.
+fn read_paired_mls(
+    kind_byte: u8,
+    mls: &[u8],
+    expected: MlsContentType,
+    form: AadForm,
+) -> Result<AadParts<'_>, SubmissionError> {
+    let header = read_mls_message_header(mls)?;
+    if header.content_type != expected {
+        return Err(SubmissionError::ContentType {
+            kind_byte,
+            content_type: header.content_type,
+        });
+    }
+    split_authenticated_data(form, header.authenticated_data)
 }
 
 impl SubmissionError {
@@ -591,6 +701,141 @@ impl Submission {
         })
     }
 
+    /// Checks the rules §5.16.5 gives each kind that read the submission
+    /// alone, with no chain or member state.
+    ///
+    /// - Kinds 0x01, 0x02 and 0x03: `class` is 1 to 3 on a Commit and 0
+    ///   otherwise; `mls` is an `MLSMessage` whose `content_type` is
+    ///   `commit` for kind 0x01 and `application` for 0x02 and 0x03; its
+    ///   `authenticated_data` has its form's length; the `ad` in it decodes,
+    ///   and its `kind`, `class`, `sender_seq` and `side_hash` equal the
+    ///   submission's `kind`, `class`, `sender_seq` and SHA-256(`side`); a
+    ///   Commit's `side` takes the Commit form.
+    /// - Kind 0x04: `class` and `sender_seq` are 0, `mls` is empty, `side`
+    ///   is one re-seat request, and `sender` and `leaf_index` equal its
+    ///   `identifier` and `lost_leaf_index`.
+    /// - Kind 0x05: `class` and `sender_seq` are 0, `mls` is empty, and
+    ///   `side` is exactly one submission of kind 0x01, 0x02 or 0x03 whose
+    ///   own header passes these checks.
+    ///
+    /// A subscriber submission carries a subscriber envelope in place of
+    /// `mls`, so its sender's role, not this method, decides its checks.
+    ///
+    /// # Errors
+    ///
+    /// The [`SubmissionError`] of the first rule that fails; a running
+    /// context refuses each with reason 11.
+    pub fn check_header(&self) -> Result<CheckedHeader, SubmissionError> {
+        let kind_byte = self.kind.byte();
+        match self.kind {
+            SubmissionKind::Commit => {
+                if !COMMIT_CLASSES.contains(&self.class) {
+                    return Err(SubmissionError::ClassOutOfRange {
+                        kind_byte,
+                        class: self.class,
+                    });
+                }
+                let parts = read_paired_mls(
+                    kind_byte,
+                    &self.mls,
+                    MlsContentType::Commit,
+                    AadForm::MemberCommit,
+                )?;
+                let ad = self.check_ad(parts)?;
+                let side = CommitSide::decode(&self.side)?;
+                Ok(CheckedHeader::Commit { ad, side })
+            }
+            SubmissionKind::ApplicationMessage | SubmissionKind::Governance => {
+                if self.class != 0 {
+                    return Err(SubmissionError::ClassOutOfRange {
+                        kind_byte,
+                        class: self.class,
+                    });
+                }
+                let parts = read_paired_mls(
+                    kind_byte,
+                    &self.mls,
+                    MlsContentType::Application,
+                    AadForm::MemberApplication,
+                )?;
+                Ok(CheckedHeader::Message {
+                    ad: self.check_ad(parts)?,
+                })
+            }
+            SubmissionKind::ReseatRequest => {
+                self.check_carries_no_mls()?;
+                let request = ReseatRequest::decode(&self.side)?;
+                if self.sender != request.identifier {
+                    return Err(SubmissionError::HeaderMismatch(HeaderField::Sender));
+                }
+                if self.leaf_index != request.lost_leaf_index {
+                    return Err(SubmissionError::HeaderMismatch(HeaderField::LeafIndex));
+                }
+                Ok(CheckedHeader::Reseat { request })
+            }
+            SubmissionKind::Resubmission => {
+                self.check_carries_no_mls()?;
+                let inner = Self::decode(&self.side)
+                    .map_err(|error| SubmissionError::Inner(Box::new(error)))?;
+                if !matches!(
+                    inner.kind,
+                    SubmissionKind::Commit
+                        | SubmissionKind::ApplicationMessage
+                        | SubmissionKind::Governance
+                ) {
+                    return Err(SubmissionError::InnerKind(inner.kind));
+                }
+                let header = inner
+                    .check_header()
+                    .map_err(|error| SubmissionError::Inner(Box::new(error)))?;
+                Ok(CheckedHeader::Resubmission {
+                    inner: Box::new(inner),
+                    header: Box::new(header),
+                })
+            }
+        }
+    }
+
+    /// Kinds 0x04 and 0x05: `class` and `sender_seq` are 0 and `mls` is
+    /// empty.
+    const fn check_carries_no_mls(&self) -> Result<(), SubmissionError> {
+        if self.class != 0 {
+            return Err(SubmissionError::NotZero(HeaderField::Class));
+        }
+        if self.sender_seq != 0 {
+            return Err(SubmissionError::NotZero(HeaderField::SenderSeq));
+        }
+        if !self.mls.is_empty() {
+            return Err(SubmissionError::MlsNotEmpty(self.kind));
+        }
+        Ok(())
+    }
+
+    /// Decodes the `ad` in `parts` and compares its `kind`, `class`,
+    /// `sender_seq` and `side_hash` with this submission's.
+    fn check_ad(&self, parts: AadParts<'_>) -> Result<SubmitAd, SubmissionError> {
+        let ad = SubmitAd::decode(parts.ad().map_or(&[][..], |ad| ad.as_slice()))?;
+        self.compare_ad(&ad)?;
+        Ok(ad)
+    }
+
+    /// The `ad` comparison of §5.16.5, shared with the subscriber envelope.
+    pub(crate) fn compare_ad(&self, ad: &SubmitAd) -> Result<(), SubmissionError> {
+        if ad.kind != self.kind {
+            return Err(SubmissionError::HeaderMismatch(HeaderField::Kind));
+        }
+        if ad.class != self.class {
+            return Err(SubmissionError::HeaderMismatch(HeaderField::Class));
+        }
+        if ad.sender_seq != self.sender_seq {
+            return Err(SubmissionError::HeaderMismatch(HeaderField::SenderSeq));
+        }
+        if ad.side_hash != <[u8; 32]>::from(Sha256::digest(&self.side)) {
+            return Err(SubmissionError::HeaderMismatch(HeaderField::SideHash));
+        }
+        Ok(())
+    }
+
     /// `submission_hash = SHA-256(submission)`.
     ///
     /// # Errors
@@ -601,5 +846,92 @@ impl Submission {
     }
 }
 
+/// A context leaf's context Commit item (kind 0x10, §5.16.5):
+/// `BE8(class) ‖ BE32(len(side)) ‖ side ‖ BE32(len(mls)) ‖ mls`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ContextCommitItem {
+    /// The Commit's class (§5.16.2 item 1).
+    pub class: u8,
+    /// The Commit's `side`.
+    pub side: Vec<u8>,
+    /// The Commit's `MLSMessage`.
+    pub mls: Vec<u8>,
+}
+
+impl ContextCommitItem {
+    /// The item's bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`SubmissionError::FieldTooLong`] when `side` or `mls` is longer than
+    /// a `BE32` length holds.
+    pub fn encode(&self) -> Result<Vec<u8>, SubmissionError> {
+        let mut out = Vec::with_capacity(9 + self.side.len() + self.mls.len());
+        out.push(self.class);
+        put_prefixed(&mut out, &self.side, || {
+            SubmissionError::FieldTooLong(SubmissionField::Side)
+        })?;
+        put_prefixed(&mut out, &self.mls, || {
+            SubmissionError::FieldTooLong(SubmissionField::Mls)
+        })?;
+        Ok(out)
+    }
+
+    /// Reads a context Commit item.
+    ///
+    /// # Errors
+    ///
+    /// [`SubmissionError::Truncated`] naming the field the bytes end inside,
+    /// and [`SubmissionError::TrailingBytes`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, SubmissionError> {
+        use SubmissionError::Truncated as Cut;
+        use SubmissionField as F;
+        let mut reader = Reader::new(bytes);
+        let class = reader.u8().ok_or(Cut(F::Class))?;
+        let side = reader
+            .prefixed()
+            .map_err(|in_prefix| Cut(if in_prefix { F::SideLength } else { F::Side }))?;
+        let mls = reader
+            .prefixed()
+            .map_err(|in_prefix| Cut(if in_prefix { F::MlsLength } else { F::Mls }))?;
+        if reader.remaining() != 0 {
+            return Err(SubmissionError::TrailingBytes(reader.remaining()));
+        }
+        Ok(Self {
+            class,
+            side: side.to_vec(),
+            mls: mls.to_vec(),
+        })
+    }
+
+    /// Checks the rules §5.16.5 gives kind 0x10 that read the item alone:
+    /// `class` is 1 to 3, `mls` is an `MLSMessage` whose `content_type` is
+    /// `commit` and whose `authenticated_data` is the 32,805-byte block
+    /// alone, and `side` takes the Commit form.
+    ///
+    /// # Errors
+    ///
+    /// The [`SubmissionError`] of the first rule that fails.
+    pub fn check_header(&self) -> Result<CommitSide, SubmissionError> {
+        let kind_byte = ItemKind::ContextCommit.byte();
+        if !COMMIT_CLASSES.contains(&self.class) {
+            return Err(SubmissionError::ClassOutOfRange {
+                kind_byte,
+                class: self.class,
+            });
+        }
+        read_paired_mls(
+            kind_byte,
+            &self.mls,
+            MlsContentType::Commit,
+            AadForm::ContextLeafCommit,
+        )?;
+        Ok(CommitSide::decode(&self.side)?)
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod check_tests;

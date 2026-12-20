@@ -295,7 +295,7 @@ proptest! {
 
 /// `aad` of `len` bytes whose byte at offset `i` is `i mod 251`, so every
 /// window of it is distinct from every other window of equal length.
-fn patterned(len: usize) -> Vec<u8> {
+pub(super) fn patterned(len: usize) -> Vec<u8> {
     (0..len)
         .map(|i| u8::try_from(i % 251).unwrap_or(0))
         .collect()
@@ -400,7 +400,12 @@ fn mls_size(len: usize) -> Vec<u8> {
 
 /// A `PrivateMessage` header (RFC 9420 §6.3): version 1, wire format 2,
 /// `group_id`, epoch, `content_type`, `authenticated_data`, then a body.
-fn private_message(group_id: &[u8], epoch: u64, content_type: u8, aad: &[u8]) -> Vec<u8> {
+pub(super) fn private_message(
+    group_id: &[u8],
+    epoch: u64,
+    content_type: u8,
+    aad: &[u8],
+) -> Vec<u8> {
     let mut out = vec![0, 1, 0, 2];
     out.extend(mls_size(group_id.len()));
     out.extend_from_slice(group_id);
