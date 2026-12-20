@@ -22,7 +22,7 @@ Every establishment event commits to the digests of the next root keys before an
 
 **The root decides a fork.** Given two valid chains for one identifier, a verifier ranks them by the root authority behind each, and arrival order decides nothing (§9.7.4.2 R6, R7).
 
-**Witnesses watch and report.** An identity designates relays to cosign its log head. A witness runs one check, then signs or refuses, and adjudicates nothing. Its cosigned heads and conflict statements are evidence of equivocation, and no validity rule reads a cosignature, so an identity is usable the moment it publishes its inception event (§9.7.4.3).
+**Readers report forks.** A node keeps every validly signed branch of a key-event log and signs nothing. A reader queries several nodes, adopts the branch the ranking puts first, and reports every other valid branch; no rule reads a report, so an identity is usable the moment it publishes its inception event (§9.7.4.3).
 
 **One ciphersuite, ECDSA on NIST P-256 with SHA-256**, no negotiation and no fallback (§9.5). Root custody defaults to a passkey, whose private key no code path exports, so the person manages no key material (§9.7.4.1 item 4).
 

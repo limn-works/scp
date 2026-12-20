@@ -299,7 +299,7 @@ On a first contact, where the resolver holds no earlier chain for the identifier
 
 Publishing to the fallback set is a MUST, which stops the network fragmenting into separate resolution namespaces, and a publish cycle that no fallback relay accepted is reported as a failed publication, because a relay at its declared budget answers the publisher and stores nothing (`03-identity.md` §3.10.6). Freshness rests on the log's own highest-sequence event: a relay re-serves an event the controller already signed and signs none itself, and a resolver rejects a lower sequence on the chain it accepted, so a relay that withholds the newest event denies service and cannot roll a reader back onto a superseded key state (`09-security-model.md` §9.7.4.2 R12).
 
-An identity may designate relays as **witnesses** that cosign its log head. A witness runs one check — the offered chain carries the head it last cosigned for that identity — then signs or refuses, emitting a signed conflict statement where the chain carries a different event. A witness adjudicates nothing: its cosigned heads and conflict statements are portable evidence of a fork, which a relying party decides under Section 4.2 (`09-security-model.md` §9.7.4.3).
+No witness signs an identity's log head. A node keeps every validly signed branch of the log and signs nothing; a reader queries several nodes, adopts the branch the ranking of Section 4.2 puts first, and reports every other valid branch as a fork (`09-security-model.md` §9.7.4.3).
 
 ### 4.4 The Human-Agent Relationship
 
