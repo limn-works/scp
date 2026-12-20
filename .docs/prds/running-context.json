@@ -321,18 +321,19 @@
         "crates/scp-protocol/src/context/genesis.rs",
         "crates/scp-protocol/src/context/mod.rs"
       ],
-      "description": "`05-contexts.md` §5.16.6 defines the genesis record that founds a context: the genesis body under `\"SCP-CONTEXT-GENESIS-V2:\"`, its operators with roles, `operator_threshold`, `leaf_operator` and `creator`, and one signature per operator. `context_id` derives from `genesis_hash`. §5.16.4 defines the operator set and its digests, and §5.16.2 \"Start\" derives the MLS group ID from `genesis_hash` and `context_metadata_key`. A standing-pair genesis carries the pair digest and `id_lo`'s consent after the operator signatures. This story builds the pure codec and checks in `scp-protocol`; RCTX-034 builds and signs a record, RCTX-015 starts a running context from one, and RCTX-035 checks one at join. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.6 defines the genesis record that founds a context: the genesis record's `operator_set` and `genesis_rest`, committed as `genesis_hash` under `\"SCP-CONTEXT-GENESIS-V3:\"` over `set_digest` and `rest_digest` (`\"SCP-CONTEXT-GENESIS-REST-V1:\"`), its operators with roles, `operator_threshold`, `leaf_operator` and `creator`, and one signature per operator. `context_id` derives from `genesis_hash`. §5.16.4 defines the operator set and its digests, and §5.16.2 \"Start\" derives the MLS group ID from `genesis_hash` and `context_metadata_key`. A standing-pair genesis carries the pair digest and `id_lo`'s consent after the operator signatures. This story builds the pure codec and checks in `scp-protocol`; RCTX-034 builds and signs a record, RCTX-015 starts a running context from one, and RCTX-035 checks one at join. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "The genesis body and record encode as §5.16.6 lays out (`\"SCP-CONTEXT-GENESIS-V2:\"`), and a vector fixes `genesis_hash` and `context_id` = `\"ctx-\"` ‖ hex(SHA-256(`\"SCP-CONTEXT-ID-V1:\"` ‖ `genesis_hash`)).",
-        "Strict parsing rejects, one test each: `n` = 0 or 17, unsorted or repeated operators, `operator_threshold` 0 or above `n`, `leaf_operator` or `creator` absent from the operators, a role of 0 or 65 bytes, a role naming neither a built-in role nor a role of `c`, a `creator` whose role is not `admin`, and trailing bytes.",
-        "Every operator signature verifies as log-anchored evidence over `genesis_body`, and a signature by a key that the operator list does not name is rejected.",
+        "The genesis record encodes as `operator_set ‖ genesis_rest ‖ signatures ‖ [consent]` as §5.16.6 lays out, and a vector fixes `set_digest`, `rest_digest`, `genesis_hash` = SHA-256(`\"SCP-CONTEXT-GENESIS-V3:\"` ‖ `set_digest` ‖ `rest_digest`) and `context_id` = `\"ctx-\"` ‖ hex(SHA-256(`\"SCP-CONTEXT-ID-V1:\"` ‖ `genesis_hash`)).",
+        "Strict parsing rejects, one test each: `n` = 0 or 17, unsorted or repeated operators, `operator_threshold` 0 or above `n`, `leaf_operator` or `creator` absent from the operators, a role of 0 or 65 bytes, a role naming neither a built-in role nor a role of `c`, a `creator` whose role is not `admin`, trailing bytes, bytes after the signatures that are neither empty nor a 96-byte consent tail, and a `has_predecessor` other than 0 or 1.",
+        "Every operator signature verifies as log-anchored evidence over `genesis_hash`, and a signature by a key that the operator list does not name is rejected.",
+        "`genesis_hash` recomputed from `operator_set` and `rest_digest` alone equals the one recomputed from the whole record, and changing any byte of `genesis_rest` changes `rest_digest`: one test each.",
         "`set_digest` (V1) and `operator_set_hash` (`\"SCP-CONTEXT-OPERATOR-SET-V2:\"` over the operator set and assignment digests) match fixed vectors.",
         "The group ID is SHA-256(`\"SCP-MLS-GROUP-ID-V1:\"` ‖ `genesis_hash` ‖ `context_metadata_key`), and two genesis records that differ only in `context_metadata_key` give different IDs.",
         "A standing-pair genesis carries `pair_digest` (`\"SCP-STANDING-PAIR-V1:\"`) and `id_lo`'s consent (`\"SCP-STANDING-CONSENT-V1:\"`) after the operator signatures, and a record that fails the standing-pair validity rule is rejected.",
         "The verified genesis record yields the held `genesis_hash` value that RCTX-007's `Submission::check` takes, and that value's type has no other production constructor."
       ],
       "actionItems": [
-        "Add the genesis body, record and strict parser.",
+        "Add the `operator_set` and `genesis_rest` encodings, the genesis record and its strict parser.",
         "Add the `context_id`, operator-set digest and MLS group ID derivations.",
         "Add the standing-pair fields and their validity rule.",
         "Add the vectors and tests the criteria name."
