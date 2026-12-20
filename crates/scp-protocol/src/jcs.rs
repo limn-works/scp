@@ -22,7 +22,7 @@
 //! # I-JSON
 //!
 //! [`to_vec`] and [`to_string`] are the only canonicalization paths in the
-//! workspace, and both run [`require_i_json`] first, so no JCS preimage or
+//! workspace, and both run `require_i_json` first, so no JCS preimage or
 //! hash can carry a number whose canonical bytes also stand for another
 //! number. Every one of the three takes the [`IntegerBound`] its caller's
 //! spec row names, and none applies a bound its caller did not name. A typed
@@ -30,28 +30,28 @@
 //! `economy::types::Amount` is.
 
 /// Serializes a value to canonical JSON bytes per RFC 8785, after
-/// [`require_i_json`] accepts it under `bound`.
+/// `require_i_json` accepts it under `bound`.
 ///
 /// # Errors
 ///
 /// Returns an error string if serialization fails, or if the value carries a
-/// number that [`require_i_json`] rejects under `bound`.
+/// number that `require_i_json` rejects under `bound`.
 pub fn to_vec(value: &impl serde::Serialize, bound: IntegerBound) -> Result<Vec<u8>, String> {
     serde_json_canonicalizer::to_vec(&i_json_value(value, bound)?).map_err(|e| e.to_string())
 }
 
 /// Serializes a value to a canonical JSON string per RFC 8785, after
-/// [`require_i_json`] accepts it under `bound`.
+/// `require_i_json` accepts it under `bound`.
 ///
 /// # Errors
 ///
 /// Returns an error string if serialization fails, or if the value carries a
-/// number that [`require_i_json`] rejects under `bound`.
+/// number that `require_i_json` rejects under `bound`.
 pub fn to_string(value: &impl serde::Serialize, bound: IntegerBound) -> Result<String, String> {
     serde_json_canonicalizer::to_string(&i_json_value(value, bound)?).map_err(|e| e.to_string())
 }
 
-/// The JSON value of `value`, after [`require_i_json`] accepts it under
+/// The JSON value of `value`, after `require_i_json` accepts it under
 /// `bound`.
 fn i_json_value(
     value: &impl serde::Serialize,
@@ -78,7 +78,7 @@ pub const I_JSON_MAX_INTEGER: u64 = 1 << 53;
 pub const I_JSON_SAFE_MAX_INTEGER: u64 = (1 << 53) - 1;
 
 /// The integer range a JCS value is checked against, which every caller of
-/// [`to_vec`], [`to_string`] and [`require_i_json`] names.
+/// [`to_vec`], [`to_string`] and `require_i_json` names.
 ///
 /// `09-security-model.md` §9.5.2 bounds an attestation `claim` at
 /// [`Exact`](Self::Exact), and `27-attestations.md` §27.3.2 quotes it;
@@ -155,7 +155,7 @@ pub struct IJsonViolation {
 ///
 /// Returns [`IJsonViolation`] naming the JSON Pointer of the first number that
 /// is not finite or whose integer magnitude exceeds `bound`.
-pub fn require_i_json(
+pub(crate) fn require_i_json(
     value: &serde_json::Value,
     bound: IntegerBound,
 ) -> Result<(), IJsonViolation> {

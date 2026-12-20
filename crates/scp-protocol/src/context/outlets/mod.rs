@@ -430,7 +430,7 @@ pub enum OutletError {
     /// empty preimage. A `serde_json::Value` reaches it when it carries an
     /// integer beyond 2^53 or another number outside I-JSON (RFC 7493), whose
     /// canonical bytes would also stand for a different number
-    /// ([`crate::jcs::require_i_json`]); any value whose `Serialize` impl fails
+    /// (`jcs::require_i_json`); any value whose `Serialize` impl fails
     /// reaches it too.
     #[error("canonicalization failed: {reason}")]
     CanonicalizationFailed {
