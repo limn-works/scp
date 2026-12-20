@@ -40,6 +40,10 @@ use scp_testing::transport::InMemoryTransport;
 use scp_transport::traits::{RoutingId, TransportAdapter, TransportEvent};
 use tls_codec::Serialize as TlsSerializeTrait;
 
+/// The empty governance leaf block every test Commit here carries.
+const EMPTY_BLOCK: scp_core::crypto::mls::governance_leaf_block::GovernanceLeafBlockInput<'static> =
+    scp_core::crypto::mls::governance_leaf_block::GovernanceLeafBlockInput::empty("test-context");
+
 // -------------------------------------------------------------------------
 // The demo
 // -------------------------------------------------------------------------
@@ -185,9 +189,7 @@ async fn end_to_end_network_demo() {
     let add_result = add_member(
         &mut alice_group,
         kp_in,
-        &scp_core::crypto::mls::governance_leaf_block::GovernanceLeafBlockInput::empty(
-            "test-context",
-        ),
+        &EMPTY_BLOCK,
         &scp_clock::SystemClock,
     )
     .unwrap();

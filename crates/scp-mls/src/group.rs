@@ -1861,6 +1861,10 @@ mod tests {
     use super::*;
     use scp_clock::SystemClock;
 
+    /// The empty governance leaf block every test Commit here carries.
+    const EMPTY_BLOCK: crate::GovernanceLeafBlockInput<'static> =
+        crate::GovernanceLeafBlockInput::empty("test-context");
+
     #[allow(clippy::unwrap_used)]
     fn test_credential(name: &str) -> ScpCredential {
         ScpCredential::new(
@@ -2324,13 +2328,7 @@ mod tests {
         .unwrap();
 
         let bob_kp: KeyPackageIn = bob_kp_bundle.key_package().clone().into();
-        let result = add_member(
-            &mut alice_group,
-            bob_kp,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let result = add_member(&mut alice_group, bob_kp, &EMPTY_BLOCK, &SystemClock).unwrap();
 
         // Verify we got both messages.
         assert!(
@@ -2371,13 +2369,7 @@ mod tests {
         .unwrap();
 
         let bob_kp: KeyPackageIn = bob_kp_bundle.key_package().clone().into();
-        let result = add_member(
-            &mut alice_group,
-            bob_kp,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let result = add_member(&mut alice_group, bob_kp, &EMPTY_BLOCK, &SystemClock).unwrap();
 
         // Bob joins using the Welcome message.
         let bob_group =
@@ -2414,13 +2406,7 @@ mod tests {
         )
         .unwrap();
         let bob_kp: KeyPackageIn = bob_kp_bundle.key_package().clone().into();
-        let _add_result = add_member(
-            &mut alice_group,
-            bob_kp,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let _add_result = add_member(&mut alice_group, bob_kp, &EMPTY_BLOCK, &SystemClock).unwrap();
 
         // Epoch should be 1 after add.
         assert_eq!(alice_group.epoch().unwrap(), 1);
@@ -2434,7 +2420,7 @@ mod tests {
         let remove_result = remove_member(
             &mut alice_group,
             bob_member.index,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .unwrap();
@@ -2568,7 +2554,7 @@ mod tests {
         let add = add_member(
             &mut alice,
             bob_kp.key_package().clone().into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .unwrap();
@@ -2649,12 +2635,7 @@ mod tests {
         .unwrap();
         let bob_kp: KeyPackageIn = bob_kp_bundle.key_package().clone().into();
 
-        let result = add_member(
-            &mut group,
-            bob_kp,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        );
+        let result = add_member(&mut group, bob_kp, &EMPTY_BLOCK, &SystemClock);
         assert!(result.is_err());
     }
 
@@ -2813,14 +2794,9 @@ mod tests {
         let hundred_days = 100 * 24 * 60 * 60;
         let future = scp_clock::TestClock::new(real_now + hundred_days);
         // `.err()` avoids requiring `AddMemberResult: Debug` for `unwrap_err`.
-        let err = add_member(
-            &mut alice,
-            bob_kp,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &future,
-        )
-        .err()
-        .expect("add_member must reject an expired-lifetime KP");
+        let err = add_member(&mut alice, bob_kp, &EMPTY_BLOCK, &future)
+            .err()
+            .expect("add_member must reject an expired-lifetime KP");
         assert!(
             matches!(err, MlsError::KeyPackageLifetimeInvalid { .. }),
             "expected KeyPackageLifetimeInvalid, got {err:?}"
@@ -2839,13 +2815,7 @@ mod tests {
         )
         .unwrap();
         let carol_kp: KeyPackageIn = carol_bundle.key_package().clone().into();
-        add_member(
-            &mut alice,
-            carol_kp,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        add_member(&mut alice, carol_kp, &EMPTY_BLOCK, &SystemClock).unwrap();
         assert_eq!(
             alice.epoch().unwrap(),
             epoch_before + 1,
@@ -2888,27 +2858,16 @@ mod tests {
         .unwrap();
         let epoch_before = alice.epoch().unwrap();
 
-        let err = add_member(
-            &mut alice,
-            bob_kp.clone(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &past_min,
-        )
-        .err()
-        .expect("one second short of the minimum must be refused");
+        let err = add_member(&mut alice, bob_kp.clone(), &EMPTY_BLOCK, &past_min)
+            .err()
+            .expect("one second short of the minimum must be refused");
         assert!(
             matches!(err, MlsError::KeyPackageLifetimeInvalid { now, .. } if now == past_min.now_secs()),
             "expected KeyPackageLifetimeInvalid at the refused clock, got {err:?}"
         );
         assert_eq!(alice.epoch().unwrap(), epoch_before);
 
-        add_member(
-            &mut alice,
-            bob_kp,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &at_min,
-        )
-        .unwrap();
+        add_member(&mut alice, bob_kp, &EMPTY_BLOCK, &at_min).unwrap();
         assert_eq!(alice.epoch().unwrap(), epoch_before + 1);
     }
 
@@ -2994,14 +2953,9 @@ mod tests {
             &SystemClock,
         )
         .unwrap();
-        let err = add_member(
-            &mut alice,
-            kp_in,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .err()
-        .expect("add_member must reject an over-long-range KP");
+        let err = add_member(&mut alice, kp_in, &EMPTY_BLOCK, &SystemClock)
+            .err()
+            .expect("add_member must reject an over-long-range KP");
         assert!(
             matches!(err, MlsError::KeyPackageLifetimeInvalid { .. }),
             "add_member must reject an over-long-range KP openmls would accept, got {err:?}"
@@ -3069,7 +3023,7 @@ mod tests {
         let add = add_member(
             &mut alice,
             bob_bundle.key_package().clone().into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )?;
 
@@ -3166,7 +3120,7 @@ mod tests {
         let add = add_member(
             &mut alice,
             bob_bundle.key_package().clone().into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )?;
 
@@ -3273,7 +3227,7 @@ mod tests {
         let add = add_member(
             &mut alice,
             bob_bundle.key_package().clone().into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )?;
         let bob = join_group(&add.welcome, bob_provider, bob_signer, &SystemClock)?;
@@ -3303,7 +3257,7 @@ mod tests {
         let add = add_member(
             &mut alice,
             bob_bundle.key_package().clone().into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )?;
         Ok(BobWelcome {

@@ -221,6 +221,10 @@ mod tests {
     use crate::group::SCP_CIPHERSUITE;
     use scp_clock::SystemClock;
 
+    /// The empty governance leaf block every test Commit here carries.
+    const EMPTY_BLOCK: crate::GovernanceLeafBlockInput<'static> =
+        crate::GovernanceLeafBlockInput::empty("test-context");
+
     #[allow(clippy::unwrap_used)]
     fn test_credential(name: &str) -> ScpCredential {
         ScpCredential::new(
@@ -391,13 +395,8 @@ mod tests {
         .unwrap();
 
         let kp_in: KeyPackageIn = entry.bundle.key_package().clone().into();
-        let add_result = crate::group::add_member(
-            &mut alice_group,
-            kp_in,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let add_result =
+            crate::group::add_member(&mut alice_group, kp_in, &EMPTY_BLOCK, &SystemClock).unwrap();
 
         // Bob joins using the Welcome, with the provider and signer from the buffer entry.
         let bob_group = crate::group::join_group(

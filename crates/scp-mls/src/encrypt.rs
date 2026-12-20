@@ -977,6 +977,10 @@ mod tests {
     use openmls_basic_credential::SignatureKeyPair;
     use scp_clock::{Clock, SystemClock, TestClock};
 
+    /// The empty governance leaf block every test Commit here carries.
+    const EMPTY_BLOCK: crate::GovernanceLeafBlockInput<'static> =
+        crate::GovernanceLeafBlockInput::empty("test-context");
+
     #[allow(clippy::unwrap_used)]
     fn test_credential(name: &str) -> ScpCredential {
         ScpCredential::new(
@@ -1008,13 +1012,7 @@ mod tests {
         .unwrap();
         let bob_kp: KeyPackageIn = bob_kp_bundle.key_package().clone().into();
 
-        let add_result = add_member(
-            &mut alice_group,
-            bob_kp,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let add_result = add_member(&mut alice_group, bob_kp, &EMPTY_BLOCK, &SystemClock).unwrap();
 
         // Bob joins using the Welcome message.
         let bob_group =
@@ -1419,13 +1417,7 @@ mod tests {
         .unwrap();
         let bob_kp: KeyPackageIn = bob_kp_bundle.key_package().clone().into();
 
-        let add_result = add_member(
-            &mut alice_group,
-            bob_kp,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let add_result = add_member(&mut alice_group, bob_kp, &EMPTY_BLOCK, &SystemClock).unwrap();
         let mut bob_group =
             join_group(&add_result.welcome, bob_provider, bob_signer, &SystemClock).unwrap();
 
@@ -1517,13 +1509,7 @@ mod tests {
         )
         .unwrap();
         let bob_kp: KeyPackageIn = bob_kp_bundle.key_package().clone().into();
-        let add_bob = add_member(
-            &mut alice_group,
-            bob_kp,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let add_bob = add_member(&mut alice_group, bob_kp, &EMPTY_BLOCK, &SystemClock).unwrap();
         let mut bob_group =
             join_group(&add_bob.welcome, bob_provider, bob_signer, &SystemClock).unwrap();
 
@@ -1608,7 +1594,7 @@ mod tests {
         let add_bob = add_member(
             &mut alice_group,
             bob_kp_bundle.key_package().clone().into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .unwrap();
@@ -1654,7 +1640,7 @@ mod tests {
         let remove = crate::group::remove_member(
             &mut alice_group,
             carol_member.index,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .unwrap();
@@ -1886,7 +1872,7 @@ mod tests {
         let add_carol = add_member(
             &mut alice_group,
             carol_kp.into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &adder_clock,
         )
         .unwrap();
@@ -2193,7 +2179,7 @@ mod tests {
         let add_bob = add_member(
             &mut alice_group,
             bob_kp_bundle.key_package().clone().into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .unwrap();
@@ -2250,7 +2236,7 @@ mod tests {
             &mut alice_group,
             bob_index,
             fresh_kp_bundle.key_package().clone().into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .unwrap();

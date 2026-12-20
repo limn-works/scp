@@ -50,6 +50,10 @@ use scp_clock::{Clock, SystemClock};
 use scp_protocol::context::context_routing_id;
 use scp_protocol::context::membership::ContextEvent;
 
+/// The empty governance leaf block every test Commit here carries.
+const EMPTY_BLOCK: scp_mls::GovernanceLeafBlockInput<'static> =
+    scp_mls::GovernanceLeafBlockInput::empty("test-context");
+
 const CTX: &str = "ctx-adr057-slice2-multi-party";
 const ALICE_DID: &str = "did:key:z6MkAliceMultiPartyFixtureKeyAAAAAAAAAAAAAA";
 const BOB_DID: &str = "did:key:z6MkBobMultiPartyFixtureKeyBBBBBBBBBBBBBBBB";
@@ -623,13 +627,8 @@ fn remove_commit_is_rejected_fail_closed_without_skew() {
         .generate_key_package_for_join(CTX)
         .expect("Bob key package");
     let bob_kp_in = scp_mls::wire::parse_key_package_in(&bob_kp_bytes).expect("bob kp deserialize");
-    let add_bob = add_member(
-        &mut alice_group,
-        bob_kp_in,
-        &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-        &SystemClock,
-    )
-    .expect("Alice adds Bob");
+    let add_bob = add_member(&mut alice_group, bob_kp_in, &EMPTY_BLOCK, &SystemClock)
+        .expect("Alice adds Bob");
     let bob_welcome = add_bob
         .welcome
         .tls_serialize_detached()
@@ -702,13 +701,8 @@ fn remove_commit_is_rejected_fail_closed_without_skew() {
         })
         .map(|m| m.index)
         .expect("Carol's leaf index");
-    let remove_carol = remove_member(
-        &mut alice_group,
-        carol_leaf,
-        &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-        &SystemClock,
-    )
-    .expect("Alice removes Carol");
+    let remove_carol = remove_member(&mut alice_group, carol_leaf, &EMPTY_BLOCK, &SystemClock)
+        .expect("Alice removes Carol");
     let remove_carol_commit = remove_carol
         .commit
         .tls_serialize_detached()

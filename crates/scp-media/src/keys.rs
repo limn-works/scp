@@ -257,6 +257,13 @@ mod tests {
         add_member, create_group, destroy_group, generate_key_package, join_group, remove_member,
     };
 
+    /// The empty governance leaf block every test Commit here carries.
+    const EMPTY_BLOCK: scp_core::crypto::mls::governance_leaf_block::GovernanceLeafBlockInput<
+        'static,
+    > = scp_core::crypto::mls::governance_leaf_block::GovernanceLeafBlockInput::empty(
+        "test-context",
+    );
+
     #[allow(clippy::unwrap_used)]
     fn test_credential(name: &str) -> ScpCredential {
         ScpCredential::new(
@@ -385,15 +392,7 @@ mod tests {
         )
         .unwrap();
         let bob_kp = bob_kp_bundle.key_package().clone().into();
-        let _add_result = add_member(
-            &mut group,
-            bob_kp,
-            &scp_core::crypto::mls::governance_leaf_block::GovernanceLeafBlockInput::empty(
-                "test-context",
-            ),
-            &SystemClock,
-        )
-        .unwrap();
+        let _add_result = add_member(&mut group, bob_kp, &EMPTY_BLOCK, &SystemClock).unwrap();
 
         let keys_after = export_media_keys(&group, b"ctx-1", TEST_KEY_LENGTH).unwrap();
         assert_eq!(keys_after.epoch, 1, "epoch must advance after member add");
@@ -423,15 +422,7 @@ mod tests {
         )
         .unwrap();
         let bob_kp = bob_kp_bundle.key_package().clone().into();
-        let _add_result = add_member(
-            &mut group,
-            bob_kp,
-            &scp_core::crypto::mls::governance_leaf_block::GovernanceLeafBlockInput::empty(
-                "test-context",
-            ),
-            &SystemClock,
-        )
-        .unwrap();
+        let _add_result = add_member(&mut group, bob_kp, &EMPTY_BLOCK, &SystemClock).unwrap();
 
         let keys_epoch_1 = export_media_keys(&group, b"ctx-1", TEST_KEY_LENGTH).unwrap();
         assert_eq!(keys_epoch_1.epoch, 1);
@@ -443,9 +434,7 @@ mod tests {
         let _remove_result = remove_member(
             &mut group,
             bob_member.index,
-            &scp_core::crypto::mls::governance_leaf_block::GovernanceLeafBlockInput::empty(
-                "test-context",
-            ),
+            &EMPTY_BLOCK,
             &scp_clock::SystemClock,
         )
         .unwrap();
@@ -503,15 +492,7 @@ mod tests {
         )
         .unwrap();
         let bob_kp = bob_kp_bundle.key_package().clone().into();
-        let add_result = add_member(
-            &mut alice_group,
-            bob_kp,
-            &scp_core::crypto::mls::governance_leaf_block::GovernanceLeafBlockInput::empty(
-                "test-context",
-            ),
-            &SystemClock,
-        )
-        .unwrap();
+        let add_result = add_member(&mut alice_group, bob_kp, &EMPTY_BLOCK, &SystemClock).unwrap();
 
         let bob_group =
             join_group(&add_result.welcome, bob_provider, bob_signer, &SystemClock).unwrap();

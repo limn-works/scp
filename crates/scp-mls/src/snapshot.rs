@@ -444,6 +444,10 @@ mod tests {
     use scp_did::SigningKeyId;
     use tls_codec::Serialize as TlsSerialize;
 
+    /// The empty governance leaf block every test Commit here carries.
+    const EMPTY_BLOCK: crate::GovernanceLeafBlockInput<'static> =
+        crate::GovernanceLeafBlockInput::empty("test-context");
+
     const ALICE: &str = "did:key:z6MkAliceMlsSnapshotFixtureAAAAAAAAAAAAAAA";
     const BOB: &str = "did:key:z6MkBobMlsSnapshotFixtureBBBBBBBBBBBBBBBBBB";
 
@@ -499,13 +503,7 @@ mod tests {
             &bundle.key_package().tls_serialize_detached().unwrap(),
         )
         .unwrap();
-        let add = add_member(
-            &mut alice,
-            kp_in,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let add = add_member(&mut alice, kp_in, &EMPTY_BLOCK, &SystemClock).unwrap();
         let bob = join_group(&add.welcome, bob_provider, bob_signer, &SystemClock).unwrap();
 
         // Snapshot Bob, then restore into a fresh group.
@@ -624,13 +622,7 @@ mod tests {
             &bundle.key_package().tls_serialize_detached().unwrap(),
         )
         .unwrap();
-        let add = add_member(
-            &mut alice,
-            kp_in,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let add = add_member(&mut alice, kp_in, &EMPTY_BLOCK, &SystemClock).unwrap();
         let bob = join_group(&add.welcome, bob_provider, bob_signer, &SystemClock).unwrap();
         let blob = bob.serialize_state().unwrap();
 
@@ -688,13 +680,7 @@ mod tests {
             &bundle.key_package().tls_serialize_detached().unwrap(),
         )
         .unwrap();
-        let add = add_member(
-            &mut alice,
-            kp_in,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let add = add_member(&mut alice, kp_in, &EMPTY_BLOCK, &SystemClock).unwrap();
 
         // The RESTORED pending pair must process the Welcome into a live group.
         let bob = join_group(

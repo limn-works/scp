@@ -48,6 +48,10 @@ use scp_platform::testing::{
 };
 use scp_platform::traits::{DeviceAttestation, KeyCustody, KeyType, Push, Storage};
 
+/// The empty governance leaf block every test Commit here carries.
+const EMPTY_BLOCK: scp_mls::GovernanceLeafBlockInput<'static> =
+    scp_mls::GovernanceLeafBlockInput::empty("test-context");
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -267,7 +271,7 @@ fn media_session_mls_key_derivation() {
     let add_result = add_member(
         &mut alice_group,
         bob_kp,
-        &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
+        &EMPTY_BLOCK,
         &scp_clock::SystemClock,
     )
     .expect("add bob");
@@ -577,7 +581,7 @@ fn media_session_keys_derived_from_mls_group_state() {
     let add_result = add_member(
         &mut alice_group,
         bob_kp,
-        &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
+        &EMPTY_BLOCK,
         &scp_clock::SystemClock,
     )
     .expect("add bob");

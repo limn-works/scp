@@ -803,6 +803,10 @@ mod tests {
     use scp_mls::credential::ScpCredential;
     use scp_platform::in_memory::InMemoryStorage;
 
+    /// The empty governance leaf block every test Commit here carries.
+    const EMPTY_BLOCK: scp_mls::GovernanceLeafBlockInput<'static> =
+        scp_mls::GovernanceLeafBlockInput::empty("test-context");
+
     /// Runs the Welcome-join signer restore on a wrapper whose signer bytes
     /// hold `signer` and whose storage is empty.
     fn restore_signer(signer: &SignatureKeyPair) -> Result<(), MlsError> {
@@ -1045,11 +1049,7 @@ mod tests {
             .await
             .unwrap();
         let added_a = backend
-            .add_member_raw(
-                &mut grp_a,
-                &kp_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut grp_a, &kp_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
 
@@ -1062,11 +1062,7 @@ mod tests {
             .await
             .unwrap();
         let added_b = backend
-            .add_member_raw(
-                &mut grp_b,
-                &kp_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut grp_b, &kp_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
 
@@ -1140,11 +1136,7 @@ mod tests {
             "Carol's leaf must be expired under the real clock"
         );
         let added = ProductionMlsBackend::new(Arc::new(SystemClock))
-            .add_member_raw(
-                &mut alice,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
 
@@ -1204,11 +1196,7 @@ mod tests {
             .await
             .unwrap();
         let bob_add = adder
-            .add_member_raw(
-                &mut alice,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
 
@@ -1293,11 +1281,7 @@ mod tests {
             .await
             .unwrap();
         let bob_add = adder
-            .add_member_raw(
-                &mut alice,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
         let mut bob = bob_backend
@@ -1320,11 +1304,7 @@ mod tests {
             .await
             .unwrap();
         let carol_add = adder
-            .add_member_raw(
-                &mut alice,
-                &carol_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice, &carol_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
 
@@ -1501,11 +1481,7 @@ mod tests {
             .await
             .unwrap();
         let bob_add = adder
-            .add_member_raw(
-                &mut alice,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
         joiner
@@ -1608,11 +1584,7 @@ mod tests {
             .await
             .unwrap();
         let bob_add = adder
-            .add_member_raw(
-                &mut alice,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
 
@@ -1679,11 +1651,7 @@ mod tests {
             .await
             .unwrap();
         let bob_add = adder
-            .add_member_raw(
-                &mut alice,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
 
@@ -1740,11 +1708,7 @@ mod tests {
             group::group_holding_carol_leaf_over_max_range().unwrap();
         let adder = ProductionMlsBackend::new(Arc::new(SystemClock));
         let over_range_add = adder
-            .add_member_raw(
-                &mut alice,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
 
@@ -1783,11 +1747,7 @@ mod tests {
             .await
             .unwrap();
         let clean_added = adder
-            .add_member_raw(
-                &mut clean,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut clean, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
         joiner
@@ -1872,11 +1832,7 @@ mod tests {
 
         // Alice adds Bob via backend primitive.
         let added = backend
-            .add_member_raw(
-                &mut alice_grp,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice_grp, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
         assert!(!added.commit.is_empty());
@@ -1922,11 +1878,7 @@ mod tests {
             .await
             .unwrap();
         let added = backend
-            .add_member_raw(
-                &mut alice_grp,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice_grp, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
         let mut bob_grp = backend
@@ -1975,11 +1927,7 @@ mod tests {
             .await
             .unwrap();
         let _added = backend
-            .add_member_raw(
-                &mut alice_grp,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice_grp, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
         assert_eq!(alice_grp.epoch().unwrap(), 1);
@@ -1989,11 +1937,7 @@ mod tests {
         let bob = members.iter().find(|m| m.index != own_index).unwrap();
 
         let removed = backend
-            .remove_member_raw(
-                &mut alice_grp,
-                bob.index,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .remove_member_raw(&mut alice_grp, bob.index, &EMPTY_BLOCK)
             .await
             .unwrap();
 
@@ -2017,11 +1961,7 @@ mod tests {
         let wrap_pub = scp_crypto::p256::testing::valid_uncompressed_point(0x22);
 
         let commit_bytes = backend
-            .advance_epoch(
-                &mut alice_grp,
-                &wrap_pub,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .advance_epoch(&mut alice_grp, &wrap_pub, &EMPTY_BLOCK)
             .await
             .unwrap();
         assert!(!commit_bytes.is_empty());
@@ -2169,11 +2109,7 @@ mod tests {
             .await
             .unwrap();
         let added = backend
-            .add_member_raw(
-                &mut alice_grp,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice_grp, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
         let mut bob_grp = backend
@@ -2187,11 +2123,7 @@ mod tests {
 
         // Alice advances epoch again; Bob processes the Commit.
         let adv_commit = backend
-            .advance_epoch(
-                &mut alice_grp,
-                &wrap_pub,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .advance_epoch(&mut alice_grp, &wrap_pub, &EMPTY_BLOCK)
             .await
             .unwrap();
         assert_eq!(alice_grp.epoch().unwrap(), 2);
@@ -2231,11 +2163,7 @@ mod tests {
             .await
             .unwrap();
         let added = backend
-            .add_member_raw(
-                &mut alice_grp,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice_grp, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
         let mut bob_grp = backend
@@ -2328,11 +2256,7 @@ mod tests {
 
         // The Add SUCCEEDS: bob's leaf declares 0xFF02, satisfying valn0502.
         let added = backend
-            .add_member_raw(
-                &mut alice_group,
-                &bob_gen.key_package_bytes,
-                &scp_mls::GovernanceLeafBlockInput::empty("test-context"),
-            )
+            .add_member_raw(&mut alice_group, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .expect("production KP must satisfy valn0502 for a context group");
 

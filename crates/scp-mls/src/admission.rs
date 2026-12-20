@@ -486,6 +486,10 @@ mod tests {
         generate_key_package, generate_key_package_without_wrapping_key, join_group,
     };
 
+    /// The empty governance leaf block every test Commit here carries.
+    const EMPTY_BLOCK: crate::GovernanceLeafBlockInput<'static> =
+        crate::GovernanceLeafBlockInput::empty("test-context");
+
     fn cred(name: &str) -> ScpCredential {
         ScpCredential::new(
             format!("did:dht:z6Mk{name}"),
@@ -542,7 +546,7 @@ mod tests {
             let add = add_member(
                 alice,
                 bundle.key_package().clone().into(),
-                &crate::GovernanceLeafBlockInput::empty("test-context"),
+                &EMPTY_BLOCK,
                 &SystemClock,
             )
             .unwrap();
@@ -608,7 +612,7 @@ mod tests {
         let err = add_member(
             &mut f.alice,
             keyless_kp("carol").into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .err()
@@ -645,7 +649,7 @@ mod tests {
         let err = add_member(
             &mut f.alice,
             kp("bob", &other).into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .err()
@@ -736,7 +740,7 @@ mod tests {
         let err = add_member(
             &mut f.alice,
             kp("frank", &key).into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .err()
@@ -907,7 +911,7 @@ mod tests {
         let add = add_member(
             &mut f.alice,
             kp("bob", &new_key).into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .expect("the post-commit tree holds one Bob leaf, under the new key");
@@ -948,7 +952,7 @@ mod tests {
         let add = add_member(
             &mut f.alice,
             kp("frank", &key).into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .expect("ten leaves after the commit");
@@ -1000,13 +1004,8 @@ mod tests {
 
         // Removing one of Bob's two leaves leaves him a member.
         let first = leaf_of(&f.alice, "bob");
-        let remove = crate::group::remove_member(
-            &mut f.alice,
-            first,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let remove =
+            crate::group::remove_member(&mut f.alice, first, &EMPTY_BLOCK, &SystemClock).unwrap();
         let leaf_dids = received(&mut f.dave, &remove.commit_bytes);
         assert_eq!(count(&leaf_dids.before, "bob"), 2);
         assert_eq!(count(&leaf_dids.after, "bob"), 1);
@@ -1018,13 +1017,8 @@ mod tests {
 
         // Removing Bob's last leaf is one RemoveMember.
         let last = leaf_of(&f.alice, "bob");
-        let remove = crate::group::remove_member(
-            &mut f.alice,
-            last,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let remove =
+            crate::group::remove_member(&mut f.alice, last, &EMPTY_BLOCK, &SystemClock).unwrap();
         let change = classify_commit_membership(&received(&mut f.dave, &remove.commit_bytes));
         assert_eq!(change.removed_dids, vec![did("bob")]);
         assert!(change.added_dids.is_empty());
@@ -1033,7 +1027,7 @@ mod tests {
         let add = add_member(
             &mut f.alice,
             kp("erin", &uncompressed_point_for(&did("erin"))).into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .unwrap();
@@ -1069,7 +1063,7 @@ mod tests {
         let err = crate::ratchet::propose_update_with_wrapping_key(
             &mut f.bob,
             &new_key,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
+            &EMPTY_BLOCK,
             &SystemClock,
         )
         .err()

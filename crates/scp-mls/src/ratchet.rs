@@ -190,6 +190,10 @@ mod tests {
     use crate::group::{add_member, create_group, generate_key_package, join_group};
     use scp_clock::SystemClock;
 
+    /// The empty governance leaf block every test Commit here carries.
+    const EMPTY_BLOCK: crate::GovernanceLeafBlockInput<'static> =
+        crate::GovernanceLeafBlockInput::empty("test-context");
+
     #[allow(clippy::unwrap_used)]
     fn test_credential(name: &str) -> ScpCredential {
         ScpCredential::new(
@@ -221,13 +225,7 @@ mod tests {
         .unwrap();
         let bob_kp: KeyPackageIn = bob_kp_bundle.key_package().clone().into();
 
-        let add_result = add_member(
-            &mut alice_group,
-            bob_kp,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap();
+        let add_result = add_member(&mut alice_group, bob_kp, &EMPTY_BLOCK, &SystemClock).unwrap();
 
         let bob_group =
             join_group(&add_result.welcome, bob_provider, bob_signer, &SystemClock).unwrap();
@@ -241,13 +239,9 @@ mod tests {
         let (mut alice_group, _bob_group) = setup_alice_bob();
         let epoch_before = alice_group.epoch().unwrap();
 
-        let _commit = propose_update(
-            &mut alice_group,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap()
-        .commit;
+        let _commit = propose_update(&mut alice_group, &EMPTY_BLOCK, &SystemClock)
+            .unwrap()
+            .commit;
 
         let epoch_after = alice_group.epoch().unwrap();
         assert_eq!(
@@ -262,13 +256,9 @@ mod tests {
     fn propose_update_returns_serializable_commit() {
         let (mut alice_group, _bob_group) = setup_alice_bob();
 
-        let commit = propose_update(
-            &mut alice_group,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap()
-        .commit;
+        let commit = propose_update(&mut alice_group, &EMPTY_BLOCK, &SystemClock)
+            .unwrap()
+            .commit;
         let bytes = serialize_mls_message(&commit).unwrap();
 
         assert!(!bytes.is_empty(), "serialized commit should not be empty");
@@ -280,11 +270,7 @@ mod tests {
         let (mut alice_group, _bob_group) = setup_alice_bob();
         crate::group::destroy_group(&mut alice_group).unwrap();
 
-        let result = propose_update(
-            &mut alice_group,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        );
+        let result = propose_update(&mut alice_group, &EMPTY_BLOCK, &SystemClock);
         assert!(
             result.is_err(),
             "propose_update must fail on destroyed group"
@@ -320,13 +306,9 @@ mod tests {
         let ciphertext_bytes = serialize_ciphertext(&ciphertext_msg).unwrap();
 
         // Alice issues an update, advancing her group to epoch 2.
-        let commit = propose_update(
-            &mut alice_group,
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )
-        .unwrap()
-        .commit;
+        let commit = propose_update(&mut alice_group, &EMPTY_BLOCK, &SystemClock)
+            .unwrap()
+            .commit;
         let commit_bytes = serialize_mls_message(&commit).unwrap();
 
         // Alice processes Bob's old-epoch ciphertext AFTER advancing her own
@@ -406,13 +388,9 @@ mod tests {
         // Advance three times: epoch 1 → 2 → 3 → 4.
         // With max_past_epochs=2, at epoch 4 only epochs 2 and 3 are retained.
         for _ in 0..3 {
-            let commit = propose_update(
-                &mut alice_group,
-                &crate::GovernanceLeafBlockInput::empty("test-context"),
-                &SystemClock,
-            )
-            .unwrap()
-            .commit;
+            let commit = propose_update(&mut alice_group, &EMPTY_BLOCK, &SystemClock)
+                .unwrap()
+                .commit;
             let commit_bytes = serialize_mls_message(&commit).unwrap();
             crate::encrypt::decrypt_with_sender_did(&mut bob_group, &commit_bytes).unwrap();
         }
@@ -447,13 +425,9 @@ mod tests {
         // Advance twice: epoch 1 → 2 → 3. At epoch 3, max_past_epochs=2
         // retains epochs 1 and 2.
         for _ in 0..2 {
-            let commit = propose_update(
-                &mut alice_group,
-                &crate::GovernanceLeafBlockInput::empty("test-context"),
-                &SystemClock,
-            )
-            .unwrap()
-            .commit;
+            let commit = propose_update(&mut alice_group, &EMPTY_BLOCK, &SystemClock)
+                .unwrap()
+                .commit;
             let commit_bytes = serialize_mls_message(&commit).unwrap();
             crate::encrypt::decrypt_with_sender_did(&mut bob_group, &commit_bytes).unwrap();
         }
