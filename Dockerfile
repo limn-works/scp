@@ -107,9 +107,17 @@ ENV CARGO_NET_OFFLINE=true
 # Cook only the two binaries' dependencies. Cooking the whole workspace pulls in
 # `scp-ffi`, whose `pyo3-build-config` build script fails with "no Python 3.x
 # interpreter found" — and this image ships neither Python bindings nor a Python.
-RUN cargo chef cook --release --offline --recipe-path recipe.json -p scp-relay -p scp-node
+#
+# One package per command, so each binary compiles with its own feature set. One
+# command naming both unifies their features: `scp-transport/webpush`, which only
+# `scp-node` enables, would then compile into `scp-relay` too, and
+# `scripts/check-shipped-feature-graph.sh` excludes that feature from `scp-relay` and
+# holds every cargo line of this file to one package.
+RUN cargo chef cook --release --offline --recipe-path recipe.json -p scp-relay
+RUN cargo chef cook --release --offline --recipe-path recipe.json -p scp-node
 COPY . .
-RUN cargo build --release --offline -p scp-relay -p scp-node
+RUN cargo build --release --offline -p scp-relay
+RUN cargo build --release --offline -p scp-node
 
 # Stage 4: Runtime — minimal Debian with both binaries
 #

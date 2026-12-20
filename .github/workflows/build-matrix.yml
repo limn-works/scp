@@ -34,8 +34,13 @@ jobs:
   # ---------------------------------------------------------------------------
   # Rust crates — build and test on all platforms
   # ---------------------------------------------------------------------------
-  rust:
-    name: Rust (${{ matrix.target }})
+  # Compile coverage and the Windows DLLs release.yml signs, one job per target.
+  # Job rust below runs the tests for the same targets in its own job: on a 3-vCPU
+  # macOS runner the release-profile test compile alone takes 50-55 minutes and the
+  # build of `default-members` another 18, so the two in one job came within minutes
+  # of its 90-minute limit, and with the bridge build on top they exceeded it.
+  rust-build:
+    name: Rust build (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -44,8 +49,12 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
+          # A native arm64 runner, not a cross-compile from x86_64: `scp-node` and
+          # `scp-relay` link SQLCipher against the host's libcrypto, and an x86_64
+          # runner has no arm64 OpenSSL headers or library, so the cross-compile
+          # failed on `openssl/opensslconf.h`.
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-latest
+            runner: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
             runner: macos-latest
           - target: aarch64-apple-darwin
@@ -58,7 +67,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       # Every cargo step below compiles scp-ffi, whose pyo3-ffi build script reads the
@@ -76,19 +85,111 @@ jobs:
         shell: bash
         run: echo "PYO3_PYTHON=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
 
-      - name: Install cross-compilation tools (aarch64-linux)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
+      # Job sign-windows of `.github/workflows/release.yml` downloads artifact
+      # `rust-x86_64-pc-windows-msvc` and Authenticode-signs every DLL in it; no
+      # workflow names the `rust-<target>` artifact of any other target, so only the
+      # Windows leg builds and uploads one. The two DLLs are the npm addon and the
+      # uniffi library, each built in the configuration its client artifact ships
+      # (jobs typescript-napi and cbindgen), so each carries an OpenSSL compiled from
+      # source and loads no libcrypto from the user's machine.
+      #
+      # These steps run before any other cargo step, and the upload follows them, so
+      # the DLLs uploaded are the ones these two invocations wrote: no later build or
+      # test step can overwrite them before the upload reads them. One package per
+      # invocation, because resolver 2 unifies features across the packages of one
+      # invocation, and `scripts/check-shipped-feature-graph.sh` gates each package's
+      # own set.
+      #
+      # pwsh, not bash: Git Bash puts its MSYS perl first on PATH, and openssl-src's
+      # Configure exits 2 under that perl. Under pwsh, `perl` is the runner image's
+      # Strawberry Perl, as jobs typescript-napi and cbindgen rely on.
+      - name: Setup NASM (Windows)
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/pinned-tool
+        with:
+          tool: nasm
 
-      # Compile coverage for this target across `default-members`. Its outputs
-      # are not uploaded: a later `cargo test` step rewrites them.
+      - name: Build the npm addon DLL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo build -p scp-ffi-napi --release --target ${{ matrix.target }} --features vendored-openssl
+
+      - name: Build the uniffi DLL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo build --release --target ${{ matrix.target }} -p scp-ffi-uniffi --features vendored-openssl
+
+      # The action fails unless each DLL's imports are all on the Windows list in
+      # scripts/assert-no-dynamic-libcrypto.sh, and none imports or exports an OpenSSL
+      # symbol; it prints each DLL's import list, then uploads exactly those two files.
+      - name: Check and upload the Windows DLLs
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/upload-client-artifact
+        with:
+          name: rust-${{ matrix.target }}
+          triple: ${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/scp_ffi_napi.dll
+            target/${{ matrix.target }}/release/scp_ffi_uniffi.dll
+
+      - name: Provide the host OpenSSL the server crates link
+        uses: ./.github/actions/server-openssl
+
+      # Compile coverage for this target across `default-members`. Nothing it
+      # writes is uploaded.
       - name: Build all crates
         shell: bash
         run: cargo build --release --target ${{ matrix.target }}
+
+  rust:
+    name: Rust (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          # A native arm64 runner, not a cross-compile from x86_64: `scp-node` and
+          # `scp-relay` link SQLCipher against the host's libcrypto, and an x86_64
+          # runner has no arm64 OpenSSL headers or library, so the cross-compile
+          # failed on `openssl/opensslconf.h`. On this runner the leg also runs the
+          # tests, which a cross-compile could not.
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # Every crate Cargo.lock names, downloaded once with retries; every later cargo
+      # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
+      - name: Fetch crates, then go offline
+        uses: ./.github/actions/cargo-fetch
+
+      # Every cargo step below compiles scp-ffi, whose pyo3-ffi build script reads the
+      # interpreter PYO3_PYTHON names and fails when its version is newer than the
+      # newest one pyo3 supports. Without the pin it reads the runner image's default
+      # Python, which moves with the image.
+      - name: Setup Python 3.12
+        id: python
+        uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+
+      - name: Point PyO3 at Python 3.12
+        shell: bash
+        run: echo "PYO3_PYTHON=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
+
+      - name: Provide the host OpenSSL the server crates link
+        uses: ./.github/actions/server-openssl
 
       # The feature list is the one job rust-clippy's `workspace` leg in ci.yml lints
       # every pull request with, under `-- -D warnings`. With the same list, a
@@ -97,49 +198,9 @@ jobs:
       # pull request and then fail `dead_code` here, at tag time. Check
       # `release-test-features` in scripts/tests/ci-gate/ci_gate_selftest.py fails
       # when the two lists differ.
-      - name: Run tests (native targets only)
-        if: >-
-          matrix.target != 'aarch64-unknown-linux-gnu'
+      - name: Run tests
         shell: bash
         run: cargo test --workspace --release --target ${{ matrix.target }} --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
-
-      # Builds every uploaded binary, one package per invocation, into a target
-      # directory no other step writes.
-      #
-      # Two hazards make both properties load-bearing. Resolver 2 unifies
-      # normal-dependency features per invocation, so building several packages
-      # at once resolves a union rather than each package's own set — and
-      # `scripts/check-shipped-feature-graph.sh` gates each package's own set.
-      # A `cargo test` step rebuilds these same cdylib targets under its test
-      # feature flags and overwrites them in `target/`, so an upload reading
-      # `target/` would ship whatever ran last rather than a release build.
-      # `.github/workflows/release.yml` Authenticode-signs every DLL in this
-      # artifact, so a signature would otherwise cover a test-featured binary.
-      #
-      # `shell: bash` is load-bearing on runner windows-latest, where GitHub
-      # runs a `run:` script under PowerShell unless a step names a shell.
-      # PowerShell parses neither `for pkg in …; do` nor `done`, so this step
-      # failed before its first `cargo build`, job rust for target
-      # x86_64-pc-windows-msvc uploaded no artifact, and job sign-windows in
-      # .github/workflows/release.yml found no DLL to Authenticode-sign.
-      - name: Build shipped bridge artifacts (one package per invocation)
-        shell: bash
-        run: |
-          for pkg in scp-core scp-ffi scp-ffi-napi scp-ffi-uniffi; do
-            cargo build --release --target ${{ matrix.target }} \
-              -p "$pkg" --target-dir target-shipped
-          done
-
-      - name: Upload Rust artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: rust-${{ matrix.target }}
-          path: |
-            target-shipped/${{ matrix.target }}/release/libscp_core*
-            target-shipped/${{ matrix.target }}/release/scp_core*
-            target-shipped/${{ matrix.target }}/release/libscp_ffi*
-            target-shipped/${{ matrix.target }}/release/scp_ffi*
-          retention-days: 7
 
   # ---------------------------------------------------------------------------
   # Python wheels — maturin-built manylinux_2_28 / macOS / Windows wheels
@@ -225,7 +286,7 @@ jobs:
         with:
           tool: maturin
 
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       # MACOSX_DEPLOYMENT_TARGET sets the macOS floor the universal2 wheel's tag
@@ -247,12 +308,16 @@ jobs:
           maturin build --release --out dist --target $env:TARGET
           -i python3.10 python3.11 python3.12 python3.13
 
-      - name: Upload Python wheel
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The action opens each wheel and fails unless its extension module's
+      # dependencies are all on its platform's list in
+      # scripts/assert-no-dynamic-libcrypto.sh, and it neither imports nor exports an
+      # OpenSSL symbol; it prints each dependency list, then uploads the wheels.
+      - name: Check and upload the Python wheels
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: python-wheel-${{ matrix.target }}
+          triple: ${{ matrix.target }}
           path: bindings/python/dist/*.whl
-          retention-days: 7
 
   # ---------------------------------------------------------------------------
   # Python wheels for Linux, built in the pypa manylinux_2_28 image of the
@@ -298,7 +363,7 @@ jobs:
         with:
           tool: maturin
 
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         id: cargo-fetch
         uses: ./.github/actions/cargo-fetch
 
@@ -369,12 +434,16 @@ jobs:
             "$IMAGE" \
             bash -euo pipefail -c "$IN_CONTAINER"
 
-      - name: Upload Python wheel
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The action opens each wheel and fails unless its extension module's
+      # dependencies are all on its platform's list in
+      # scripts/assert-no-dynamic-libcrypto.sh, and it neither imports nor exports an
+      # OpenSSL symbol; it prints each dependency list, then uploads the wheels.
+      - name: Check and upload the Python wheels
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: python-wheel-${{ matrix.target }}
+          triple: ${{ matrix.target }}
           path: bindings/python/dist/*.whl
-          retention-days: 7
 
   python-sdist:
     name: Python sdist
@@ -386,7 +455,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       - name: Install maturin
@@ -440,7 +509,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       - name: Install cross-compilation tools (aarch64-linux)
@@ -451,9 +520,22 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
 
+      - name: Setup NASM (Windows)
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/pinned-tool
+        with:
+          tool: nasm
+
+      # `vendored-openssl` compiles OpenSSL from source into SQLCipher on every
+      # non-Apple target, so the library carries its own OpenSSL rather than needing the
+      # installing machine's libcrypto; on an Apple target SQLCipher keeps CommonCrypto.
+      # `crates/scp-platform/Cargo.toml` states why each client artifact selects it.
+      # pwsh, not bash: Git Bash puts its MSYS perl first on PATH, and openssl-src's
+      # Configure exits 2 under that perl. Under pwsh, `perl` is the runner image's
+      # Strawberry Perl, as job python-wheels relies on.
       - name: Build NAPI addon
-        shell: bash
-        run: cargo build -p scp-ffi-napi --release --target ${{ matrix.target }}
+        shell: pwsh
+        run: cargo build -p scp-ffi-napi --release --target ${{ matrix.target }} --features vendored-openssl
 
       - name: Stage index.node (Unix)
         if: runner.os != 'Windows'
@@ -471,12 +553,15 @@ jobs:
           New-Item -ItemType Directory -Force napi-out | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/scp_ffi_napi.dll" napi-out/index.node
 
-      - name: Upload NAPI artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The action fails unless index.node's dependencies are all on its platform's
+      # list in scripts/assert-no-dynamic-libcrypto.sh, and it neither imports nor
+      # exports an OpenSSL symbol; it prints the dependency list, then uploads the file.
+      - name: Check and upload the NAPI artifact
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: napi-${{ matrix.target }}
+          triple: ${{ matrix.target }}
           path: napi-out/index.node
-          retention-days: 7
 
   # ---------------------------------------------------------------------------
   # Swift — XCFramework (macOS universal2 + iOS arm64 + iOS Simulator)
@@ -486,29 +571,42 @@ jobs:
     # Pinned: Package.swift requires swift-tools-version 6.2, which the macOS 26 image ships
     runs-on: macos-26
     timeout-minutes: 90
+    # The platform floors `bindings/swift/Package.swift` declares (`.iOS(.v17)`,
+    # `.macOS(.v14)`). rustc reads these to set the minimum OS version it links for, and
+    # cc-rs reads them to compile the C code in SQLCipher and ring. Without them rustc
+    # links aarch64-apple-ios for iOS 10.0 while cc-rs compiles for the SDK's own version,
+    # and the link fails on the `___chkstk_darwin` stack probe SQLCipher's object calls,
+    # which the iOS 10.0 libSystem does not export.
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
+      # `vendored-openssl` changes nothing on an Apple target, where SQLCipher keeps
+      # CommonCrypto; it is named so that this job builds the one configuration every
+      # uniffi client artifact ships, which `scripts/check-shipped-feature-graph.sh` and
+      # `scripts/check-vendored-openssl-scope.sh` hold.
       - name: Build for macOS (x86_64)
-        run: cargo build --release --target x86_64-apple-darwin -p scp-ffi-uniffi
+        run: cargo build --release --target x86_64-apple-darwin -p scp-ffi-uniffi --features vendored-openssl
 
       - name: Build for macOS (aarch64)
-        run: cargo build --release --target aarch64-apple-darwin -p scp-ffi-uniffi
+        run: cargo build --release --target aarch64-apple-darwin -p scp-ffi-uniffi --features vendored-openssl
 
       - name: Build for iOS (arm64)
-        run: cargo build --release --target aarch64-apple-ios -p scp-ffi-uniffi
+        run: cargo build --release --target aarch64-apple-ios -p scp-ffi-uniffi --features vendored-openssl
 
       - name: Build for iOS Simulator (arm64)
-        run: cargo build --release --target aarch64-apple-ios-sim -p scp-ffi-uniffi
+        run: cargo build --release --target aarch64-apple-ios-sim -p scp-ffi-uniffi --features vendored-openssl
 
       - name: Build for iOS Simulator (x86_64)
-        run: cargo build --release --target x86_64-apple-ios -p scp-ffi-uniffi
+        run: cargo build --release --target x86_64-apple-ios -p scp-ffi-uniffi --features vendored-openssl
 
       - name: Create universal macOS binary
         run: |
@@ -531,56 +629,94 @@ jobs:
       # binary alone and reuses that step's ~650 dependencies. Without both flags cargo
       # compiles the same crate graph a second time, under the dev profile, into
       # `target/debug` — six minutes on this runner, measured on run 34724307976 of the
-      # same shape in ci.yml. `cargo run` executes what it builds, and this runner is
+      # same shape in ci.yml. `--features vendored-openssl` matches that step's feature set,
+      # without which cargo recompiles scp-ffi-uniffi and overwrites the dylib it built.
+      # `cargo run` executes what it builds, and this runner is
       # arm64, so the triple it names is the host's. The library it reads is the one that
       # step built, so the bindings match the dylib the XCFramework ships.
       # `scripts/check-workflow-compile-steps.py` holds every uniffi-bindgen step to this.
+      #
+      # uniffi-bindgen writes three files named after the UniFFI namespace: the Swift
+      # bindings, the C header and a module map naming that header. The step writes them
+      # outside the package and copies each into it: the bindings over the tracked `Sources/SCP/Internal/ScpBindings.swift`,
+      # because a second copy under `Sources/SCP` declares every type twice and fails the
+      # DocC compile below; the header, under the name uniffi gave it (`scpFFI.h`), and
+      # uniffi's module map, as `module.modulemap`, into `bindings/swift/Headers`, the
+      # directory the XCFramework takes its headers from, so the `scpFFI` module that
+      # `ScpBindings.swift` imports ships inside it. `bindings/swift/build-xcframework.sh`
+      # differs: it renames the header `ScpFFI.h` and writes a module map of its own when
+      # uniffi wrote none.
       - name: Generate UniFFI Swift bindings
+        shell: bash
         run: |
-          cargo run --release --target aarch64-apple-darwin -p scp-ffi-uniffi --bin uniffi-bindgen -- generate \
+          set -euo pipefail
+          out="$RUNNER_TEMP/uniffi-swift"
+          rm -rf "$out"
+          cargo run --release --target aarch64-apple-darwin -p scp-ffi-uniffi --features vendored-openssl --bin uniffi-bindgen -- generate \
             --library target/aarch64-apple-darwin/release/libscp_ffi_uniffi.dylib \
             --language swift \
-            --out-dir bindings/swift/Sources/SCP
-
-      - name: Create module map
-        run: |
-          mkdir -p bindings/swift/ScpFFI.xcframework/Headers
-          cat > bindings/swift/ScpFFI.xcframework/Headers/module.modulemap <<'MODULEMAP'
-          framework module ScpFFI {
-            header "scpFFI.h"
-            export *
+            --out-dir "$out"
+          ls -l "$out"
+          one() {
+            local matches
+            matches=$(find "$out" -maxdepth 1 -type f -name "$1")
+            if [ "$(printf '%s\n' "$matches" | grep -c .)" -ne 1 ]; then
+              echo "::error::uniffi-bindgen wrote $(printf '%s\n' "$matches" | grep -c .) files matching $1 in $out, expected one" >&2
+              exit 1
+            fi
+            printf '%s\n' "$matches"
           }
-          MODULEMAP
+          swift_file=$(one '*.swift')
+          header=$(one '*FFI.h')
+          modulemap=$(one '*.modulemap')
+          cp "$swift_file" bindings/swift/Sources/SCP/Internal/ScpBindings.swift
+          rm -rf bindings/swift/Headers
+          mkdir -p bindings/swift/Headers
+          cp "$header" "bindings/swift/Headers/$(basename "$header")"
+          cp "$modulemap" bindings/swift/Headers/module.modulemap
+          cat bindings/swift/Headers/module.modulemap
 
       - name: Build XCFramework
         run: |
+          rm -rf bindings/swift/ScpFFI.xcframework
           xcodebuild -create-xcframework \
             -library target/universal-macos/release/libscp_ffi_uniffi.a \
-            -headers bindings/swift/ScpFFI.xcframework/Headers \
+            -headers bindings/swift/Headers \
             -library target/aarch64-apple-ios/release/libscp_ffi_uniffi.a \
-            -headers bindings/swift/ScpFFI.xcframework/Headers \
+            -headers bindings/swift/Headers \
             -library target/universal-ios-sim/release/libscp_ffi_uniffi.a \
-            -headers bindings/swift/ScpFFI.xcframework/Headers \
+            -headers bindings/swift/Headers \
             -output bindings/swift/ScpFFI.xcframework
 
-      - name: Upload XCFramework
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The action fails unless every archive in the XCFramework names no OpenSSL
+      # symbol in its global symbol table, on any architecture it holds; the archives
+      # take their cipher from CommonCrypto. It then uploads the XCFramework directory.
+      - name: Check and upload the XCFramework
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: swift-xcframework
+          triple: aarch64-apple-darwin
           path: bindings/swift/ScpFFI.xcframework/
-          retention-days: 7
 
+      # SwiftPM runs the DocC plugin in a sandbox that may write only under `.build`
+      # unless the command grants it another directory, so `docs` is granted by name.
       - name: Generate Swift DocC
         working-directory: bindings/swift
-        run: swift package generate-documentation --target SCP --output-path docs
+        run: swift package --allow-writing-to-directory docs generate-documentation --target SCP --output-path docs
+
+      # DocC names a page after the symbol it documents, so operator pages carry a
+      # colon (`!=(_:_:).json`), and upload-artifact rejects any path holding one. The
+      # archive carries the tree with its names intact.
+      - name: Archive Swift docs
+        run: tar -czf swift-docs.tar.gz -C bindings/swift/docs .
 
       - name: Upload Swift docs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: docs-swift
-          path: bindings/swift/docs/
+          path: swift-docs.tar.gz
           retention-days: 7
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   # ---------------------------------------------------------------------------
   # Kotlin — Android AAR with bundled .so (UniFFI)
@@ -640,13 +776,15 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
+      # `vendored-openssl` compiles OpenSSL from source into each `.so`, through the NDK
+      # tools the step above names; an Android device ships no libcrypto an app may link.
       - name: Build for Android targets
         run: |
           for target in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android; do
-            cargo build --release --target "$target" -p scp-ffi-uniffi
+            cargo build --release --target "$target" -p scp-ffi-uniffi --features vendored-openssl
           done
 
       # uniffi-bindgen reads the UniFFI metadata symbols out of a library and never loads
@@ -681,14 +819,17 @@ jobs:
         working-directory: bindings/kotlin
         run: ./gradlew :scp-kt:jar
 
-      - name: Upload Kotlin AAR
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The action opens the AAR and the JAR and fails unless every `.so` inside needs
+      # only Android's libc, libm, libdl and liblog and neither imports nor exports an
+      # OpenSSL symbol; it prints each `.so`'s DT_NEEDED entries, then uploads both files.
+      - name: Check and upload the Kotlin AAR
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: kotlin-aar
+          triple: aarch64-linux-android
           path: |
             bindings/kotlin/scp-kt-android/build/outputs/aar/*-release.aar
             bindings/kotlin/scp-kt/build/libs/*.jar
-          retention-days: 7
 
   # ---------------------------------------------------------------------------
   # C ABI — cbindgen shared library for Go, C#, Java JNA consumers
@@ -710,9 +851,11 @@ jobs:
           - target: x86_64-apple-darwin
             runner: macos-latest
             lib-ext: dylib
+            archive: target/x86_64-apple-darwin/release/libscp_ffi_uniffi.a
           - target: aarch64-apple-darwin
             runner: macos-latest
             lib-ext: dylib
+            archive: target/aarch64-apple-darwin/release/libscp_ffi_uniffi.a
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
             lib-ext: dll
@@ -722,7 +865,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       - name: Install cross-compilation tools (aarch64-linux)
@@ -733,20 +876,40 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
 
+      - name: Setup NASM (Windows)
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/pinned-tool
+        with:
+          tool: nasm
+
       # cbindgen crate will be added in a future story; for now build the
       # cdylib from scp-ffi-uniffi which already produces a C-compatible .so
+      # `vendored-openssl` compiles OpenSSL from source into SQLCipher on every
+      # non-Apple target, so the library carries its own OpenSSL rather than needing the
+      # installing machine's libcrypto; on an Apple target SQLCipher keeps CommonCrypto.
+      # `crates/scp-platform/Cargo.toml` states why each client artifact selects it.
+      # pwsh, not bash: Git Bash puts its MSYS perl first on PATH, and openssl-src's
+      # Configure exits 2 under that perl. Under pwsh, `perl` is the runner image's
+      # Strawberry Perl, as job python-wheels relies on.
       - name: Build cdylib
-        shell: bash
-        run: cargo build --release --target ${{ matrix.target }} -p scp-ffi-uniffi
+        shell: pwsh
+        run: cargo build --release --target ${{ matrix.target }} -p scp-ffi-uniffi --features vendored-openssl
 
-      - name: Upload C ABI artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The action fails unless the library's dependencies are all on its platform's
+      # list in scripts/assert-no-dynamic-libcrypto.sh, and it neither imports nor
+      # exports an OpenSSL symbol; it prints the dependency list, then uploads the files.
+      # A static archive ships for an Apple target only (`matrix.archive`): a Linux or
+      # Windows archive would carry the OpenSSL it embeds as global symbols, which collide
+      # with a linking program's own OpenSSL (`.docs/standards/sdk-common.md` §OpenSSL in
+      # Prebuilt Client Artifacts), and the check rejects an archive for those targets.
+      - name: Check and upload the C ABI library
+        uses: ./.github/actions/upload-client-artifact
         with:
           name: cbindgen-${{ matrix.target }}
+          triple: ${{ matrix.target }}
           path: |
             target/${{ matrix.target }}/release/*scp_ffi_uniffi*.${{ matrix.lib-ext }}
-            target/${{ matrix.target }}/release/*scp_ffi_uniffi*.a
-          retention-days: 7
+            ${{ matrix.archive }}
 
   # ---------------------------------------------------------------------------
   # Aggregate — collect all artifacts into a single summary
@@ -756,6 +919,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs:
+      - rust-build
       - rust
       - python-wheels
       - python-wheels-linux

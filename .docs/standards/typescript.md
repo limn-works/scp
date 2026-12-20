@@ -14,6 +14,10 @@ TypeScript coding standards, toolchain, and CI for the SCP TypeScript SDK. Refer
 | bun:test | (built-in) | Test framework (Bun's built-in runner) |
 | tsup | latest | Bundler (ESM + CJS output) |
 
+### Native addon and OpenSSL
+
+Each prebuilt npm addon (`scp-ffi-napi`) for a Linux or Windows target embeds an OpenSSL compiled from source (`scp-ffi-napi/vendored-openssl`) that SQLCipher uses; a macOS addon's SQLCipher uses CommonCrypto. An addon loads no `libcrypto` or `libssl` and exports no OpenSSL symbol. `sdk-common.md` §OpenSSL in Prebuilt Client Artifacts states that rule for every client artifact, and its reason and cost.
+
 ## Biome Configuration
 
 ```json

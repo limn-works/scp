@@ -86,7 +86,7 @@ jobs:
 
       # Every crate Cargo.lock names, downloaded once with retries; every later cargo
       # command in this job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
-      - name: Fetch crates, then take cargo offline
+      - name: Fetch crates, then go offline
         uses: ./.github/actions/cargo-fetch
 
       # Every workspace cargo step below compiles scp-ffi, whose pyo3-ffi build script
@@ -354,9 +354,9 @@ jobs:
           path: repo
 
       # The two directories arrive from independent build-matrix.yml jobs
-      # (rust and cbindgen), and the guard requires a DLL in each one, so a
-      # rust leg that regresses to .lib and .pdb output cannot hide behind a
-      # healthy cbindgen leg.
+      # (rust-build and cbindgen), and the guard requires a DLL in each one, so
+      # a rust-build leg that regresses to .lib and .pdb output cannot hide
+      # behind a healthy cbindgen leg.
       - name: Assert both Windows build legs produced DLLs to sign
         shell: bash
         run: bash repo/scripts/assert-nonempty-signing-set.sh --name '*.dll' windows-artifacts windows-cbindgen
@@ -1055,6 +1055,30 @@ jobs:
           echo "checksum=$CHECKSUM" >> "$GITHUB_OUTPUT"
           echo "XCFramework zip: $ZIP ($CHECKSUM)"
 
+      # The upload action reads the zip's static archives with the llvm-nm of the pinned
+      # toolchain's `llvm-tools` component, the LLVM that wrote their bitcode.
+      - name: Install the pinned Rust toolchain
+        uses: ./.github/actions/rust-toolchain
+        with:
+          components: llvm-tools
+
+      # This job runs no cargo command; the step keeps the rule that a job with a
+      # toolchain fetches once and runs offline.
+      - name: Fetch crates, then go offline
+        uses: ./.github/actions/cargo-fetch
+
+      # The action opens the zip and fails unless every archive in it names no OpenSSL
+      # symbol in its global symbol table, then uploads it. It runs before the steps
+      # below push a commit to main and the scp-swift tag, so a failed check leaves
+      # nothing public; the upload itself publishes nothing.
+      - name: Check and upload the XCFramework zip for GitHub Release
+        uses: ./.github/actions/upload-client-artifact
+        with:
+          name: xcframework-zip
+          triple: aarch64-apple-darwin
+          path: ScpFFI-${{ env.VERSION }}.xcframework.zip
+          retention-days: "1"
+
       # The GitHub Release URL is deterministic — the zip will be uploaded
       # to the scp-core@{version} release in Step 7.
       - name: Update Package.swift with URL binary target
@@ -1090,13 +1114,6 @@ jobs:
           git push origin HEAD:main
           git tag -a "scp-swift@${{ env.VERSION }}" -m "Swift SDK ${{ env.VERSION }}"
           git push origin "scp-swift@${{ env.VERSION }}"
-
-      - name: Upload XCFramework zip for GitHub Release
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: xcframework-zip
-          path: ScpFFI-${{ env.VERSION }}.xcframework.zip
-          retention-days: 1
 
   # ===========================================================================
   # Step 7: Create GitHub Release

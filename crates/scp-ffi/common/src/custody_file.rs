@@ -227,6 +227,17 @@ mod tests {
         Zeroizing::new(PASSPHRASE.to_owned())
     }
 
+    /// An absolute directory on the platform running the test. `Path::is_absolute`
+    /// needs a drive prefix on Windows, where `/home/op` is relative.
+    #[cfg(windows)]
+    const ABSOLUTE_ROOT: &str = r"C:\scp-test";
+    #[cfg(not(windows))]
+    const ABSOLUTE_ROOT: &str = "/scp-test";
+
+    fn absolute(name: &str) -> PathBuf {
+        Path::new(ABSOLUTE_ROOT).join(name)
+    }
+
     /// An unset or empty `$HOME` is rejected: `Path::new("").join(".scp")` is
     /// the relative path `.scp`, which lands under the working directory.
     #[test]
@@ -256,7 +267,8 @@ mod tests {
     /// An unset or empty passphrase is rejected before `$HOME` is read.
     #[test]
     fn unset_or_empty_passphrase_is_rejected() {
-        let home = Some(OsStr::new("/home/op"));
+        let home_dir = absolute("op");
+        let home = Some(home_dir.as_os_str());
         for pass in [None, Some(Zeroizing::new(String::new()))] {
             assert!(matches!(
                 resolve_file_custody_inputs_from(pass, home),
@@ -269,10 +281,10 @@ mod tests {
     /// `$HOME/.scp/keys.bin`.
     #[test]
     fn absolute_home_yields_dot_scp_keys_bin() {
-        let inputs =
-            resolve_file_custody_inputs_from(Some(passphrase()), Some(OsStr::new("/home/op")))
-                .expect("valid inputs");
-        assert_eq!(inputs.key_path(), PathBuf::from("/home/op/.scp/keys.bin"));
+        let home = absolute("op");
+        let inputs = resolve_file_custody_inputs_from(Some(passphrase()), Some(home.as_os_str()))
+            .expect("valid inputs");
+        assert_eq!(inputs.key_path(), home.join(".scp").join("keys.bin"));
     }
 
     /// Resolution touches no file; opening creates the directory and the key
@@ -387,9 +399,9 @@ mod tests {
     /// The passphrase never reaches `Debug` output.
     #[test]
     fn debug_redacts_the_passphrase() {
-        let inputs =
-            resolve_file_custody_inputs_from(Some(passphrase()), Some(OsStr::new("/home/op")))
-                .expect("valid inputs");
+        let home = absolute("op");
+        let inputs = resolve_file_custody_inputs_from(Some(passphrase()), Some(home.as_os_str()))
+            .expect("valid inputs");
         let debug = format!("{inputs:?}");
         assert!(!debug.contains(PASSPHRASE), "{debug}");
     }

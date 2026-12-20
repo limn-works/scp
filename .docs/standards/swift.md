@@ -103,6 +103,10 @@ The following sections apply to the SCP Swift SDK (`bindings/swift/`). The app-l
 | SwiftFormat | latest | Formatter |
 | SwiftLint | latest | Linter |
 
+### XCFramework and CommonCrypto
+
+An XCFramework's libraries (`scp-ffi-uniffi`) build for Apple targets only, where SQLCipher takes its cipher from CommonCrypto; no XCFramework library embeds or loads OpenSSL. `sdk-common.md` §OpenSSL in Prebuilt Client Artifacts states which client artifacts embed an OpenSSL compiled from source instead, and why.
+
 ### Package layout, UniFFI bridge, and type definitions
 
 See `.docs/scaffold/swift.md` for the build blueprint: package structure, UniFFI bridge patterns, XCFramework build, and SDK type definitions (Identity, ScpError, Message, ToolDefinition).

@@ -410,6 +410,11 @@ jobs:
               # `scaffold-typescript-web-check` fail to link without it. A `[build]`
               # stanza added there would change what every other lane compiles.
               - '.cargo/**'
+              # Git applies its attributes to every file of every checkout, so this file
+              # decides the bytes each lane reads: a line that turns on text conversion
+              # rewrites LF as CRLF on a Windows runner, which breaks every test that
+              # pins a file's digest.
+              - '.gitattributes'
               # The step every Rust job runs before its first cargo command: it installs
               # the channel `rust-toolchain.toml` names with the job's components and
               # targets and makes it the checkout's override, so a change to it decides
@@ -846,9 +851,10 @@ jobs:
         run: bash scripts/check-shipped-feature-graph.sh
 
   # ── Vendored-OpenSSL scope ──
-  # scripts/check-vendored-openssl-scope.sh: `openssl-src` reaches the PyPI
-  # wheel's configuration with libsqlite3-sys's
-  # `bundled-sqlcipher-vendored-openssl` feature on, and no other configuration
+  # scripts/check-vendored-openssl-scope.sh: `openssl-src` reaches each client
+  # artifact's configuration (the PyPI wheel, the npm addon, the uniffi libraries)
+  # with libsqlite3-sys's `bundled-sqlcipher-vendored-openssl` feature on, and no
+  # other configuration
   # scripts/check-shipped-feature-graph.sh --print-artifacts lists and no package
   # of a shipped workspace root the script lists, each resolved under
   # `cargo tree --target all`. Its fixture harness runs first and must pass. It
@@ -871,7 +877,7 @@ jobs:
         with:
           tool: python
           version: "3.12"
-      - name: openssl-src reaches the PyPI wheel's configuration and no other shipped configuration
+      - name: openssl-src reaches each client artifact's configuration and no other shipped configuration
         run: bash scripts/check-vendored-openssl-scope.sh
 
   # ── Examples type-check ──
@@ -6104,6 +6110,13 @@ jobs:
       - run: bash scripts/tests/signing-guard/run-tests.sh
       # The criterion that decides whether the native-c-* jobs run.
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
+      # Jobs rust-build, python-wheels, python-wheels-linux, typescript-napi,
+      # swift-xcframework, kotlin-aar and cbindgen of build-matrix.yml upload each
+      # client library through .github/actions/upload-client-artifact, which runs
+      # scripts/assert-no-dynamic-libcrypto.sh on exactly the files it uploads. Its
+      # self-test plants each library format with stub listing tools and proves every
+      # rejection fires on any runner.
+      - run: bash scripts/assert-no-dynamic-libcrypto.sh --self-test
       # Two fuzz.yml jobs size `timeout-minutes` by selecting a whole-minute
       # budget per `fuzz_time` option, because GitHub expressions carry no
       # arithmetic. scripts/tests/ci-gate reads those chains and assumes an

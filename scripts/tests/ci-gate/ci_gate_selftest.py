@@ -3607,6 +3607,489 @@ def check_signing_guard(documents: list[tuple[Path, dict]]) -> None:
     )
 
 
+# CRITERION for check_client_uploads, over every workflow
+# scripts/check-shipped-feature-graph.sh lists in SHIPPING_FILES
+# (shipping_workflows):
+#   1. A step that uploads a client library either is CLIENT_UPLOAD_ACTION, which
+#      checks exactly the files it uploads with scripts/assert-no-dynamic-libcrypto.sh,
+#      or is a direct `actions/upload-artifact` whose every path lies under a
+#      directory the same job filled only by `actions/download-artifact` of
+#      artifacts that were checked: an artifact named by a CLIENT_UPLOAD_ACTION step,
+#      an artifact a direct upload of this kind produced, or (a download naming no
+#      artifact) every artifact of a workflow whose direct uploads are all exempt or
+#      of this kind. Such a job re-uploads checked bytes after signing them.
+#      A download whose path is empty, `.`, or holds an expression fills no
+#      directory this rule can name, so it gives no provenance.
+#   2. Any other direct upload is exempt only when every path it names is a
+#      literal file outside `target/` whose name ends in a suffix on the closed list
+#      EXEMPT_UPLOAD_SUFFIXES: no `${{` anywhere, and no `*`, `?` or `[` outside the
+#      stem before that suffix. The artifact's name never decides.
+#   3. No step that runs a package-less `cargo build`, which builds every
+#      default member (the three bridge crates among them, without
+#      `vendored-openssl`) into `target/`, precedes a client-library upload in its
+#      job, so no upload can take a library that build wrote.
+#   4. A job that uses `${{ matrix.target }}` has a literal `strategy.matrix`: a
+#      mapping whose `target` values, and whose `include` list and its entries, are
+#      written out rather than computed by an expression. The cargo-line grammar
+#      of check-shipped-feature-graph.sh admits `--target ${{ matrix.target }}`
+#      only because it reads each literal `target:` value; a computed matrix has
+#      none for it to read.
+#   5. In each job, no step that checks a client library's content (a
+#      CLIENT_UPLOAD_ACTION step, or a step that runs
+#      scripts/assert-no-dynamic-libcrypto.sh) comes after a step that pushes a
+#      commit or a tag, or publishes a package or a release (IRREVERSIBLE_RUN,
+#      IRREVERSIBLE_USES). A failed check then leaves nothing public.
+CLIENT_UPLOAD_ACTION = "./.github/actions/upload-client-artifact"
+UPLOAD_ACTION_PREFIX = "actions/upload-artifact"
+DOWNLOAD_ACTION_PREFIX = "actions/download-artifact"
+# The sdist (`dist/*.tar.gz`) and the Swift DocC archive (`swift-docs.tar.gz`) are
+# the only exempt uploads, and both are gzip tar files.
+EXEMPT_UPLOAD_SUFFIXES = (".tar.gz",)
+FEATURE_GRAPH_GATE = REPO / "scripts/check-shipped-feature-graph.sh"
+IRREVERSIBLE_RUN = re.compile(
+    r"\bgit\s+push\b|\bcargo\s+publish\b|\b(npm|bun|yarn|pnpm)\s+publish\b|\btwine\s+upload\b"
+    r"|\bmaturin\s+(publish|upload)\b|\bgh\s+release\s+(create|upload|edit)\b"
+    r"|\bgradlew\b[^\n]*\bpublish|\bswift\s+package-registry\s+publish\b"
+)
+IRREVERSIBLE_USES = ("pypa/gh-action-pypi-publish", "softprops/action-gh-release")
+CONTENT_CHECK_SCRIPT = "assert-no-dynamic-libcrypto.sh"
+
+
+def shipping_workflows(gate_text: str | None = None) -> list[str]:
+    """Return the workflow file names SHIPPING_FILES lists in the feature-graph gate."""
+    text = FEATURE_GRAPH_GATE.read_text() if gate_text is None else gate_text
+    block = re.search(r"^SHIPPING_FILES=\((.*?)^\)", text, re.S | re.M)
+    if block is None:
+        raise SystemExit("check-shipped-feature-graph.sh declares no SHIPPING_FILES array")
+    names = re.findall(r'"\.github/workflows/([^"/]+)"', block.group(1))
+    if not names:
+        raise SystemExit("SHIPPING_FILES lists no workflow")
+    return names
+
+
+def upload_paths(step: dict) -> list[str]:
+    return [line.strip() for line in str((step.get("with") or {}).get("path", "")).splitlines() if line.strip()]
+
+
+def is_exempt_path(path: str) -> bool:
+    """A literal file outside target/ whose name ends in an exempt suffix; a glob
+    may stand only in the stem before that suffix (criterion rule 2)."""
+    if "${{" in path:
+        return False
+    if path.startswith("target/") or "/target/" in path or path.startswith("./target/"):
+        return False
+    directory, _, name = path.rpartition("/")
+    if re.search(r"[*?\[]", directory):
+        return False
+    suffix = next((suffix for suffix in EXEMPT_UPLOAD_SUFFIXES if name.endswith(suffix)), None)
+    return suffix is not None and len(name) > len(suffix)
+
+
+def is_library_path(path: str) -> bool:
+    """A path that may hold a client library: every path that is not exempt."""
+    return not is_exempt_path(path)
+
+
+def gives_provenance(download_path: str) -> bool:
+    """A download path that names a directory rule 1 can match an upload against."""
+    path = download_path.strip()
+    return path not in ("", ".", "./") and "${{" not in path
+
+
+def _steps(job: dict) -> list[dict]:
+    return [step for step in job.get("steps") or [] if isinstance(step, dict)]
+
+
+def _uses(step: dict, prefix: str) -> bool:
+    return str(step.get("uses") or "").startswith(prefix)
+
+
+def matrix_rows(job: dict) -> list[dict]:
+    """Return each literal combination of a job's strategy.matrix (one empty row
+    without a matrix). A computed matrix yields no row; matrix_target_gaps reports it."""
+    matrix = (job.get("strategy") or {}).get("matrix")
+    if not isinstance(matrix, dict):
+        return [{}]
+    axes = {key: value for key, value in matrix.items() if key not in ("include", "exclude")}
+    rows = [{}]
+    for key, values in axes.items():
+        values = values if isinstance(values, list) else [values]
+        rows = [row | {key: value} for row in rows for value in values]
+    include = matrix.get("include") if isinstance(matrix.get("include"), list) else []
+    if not axes and include:
+        rows = []
+    return rows + [entry for entry in include if isinstance(entry, dict)]
+
+
+def expanded_names(job: dict, name: str) -> set[str]:
+    """Return a step's artifact name under every row of its job's matrix."""
+    names = set()
+    for row in matrix_rows(job):
+        names.add(re.sub(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}", lambda m: str(row.get(m.group(1), m.group(0))), name))
+    return names
+
+
+def client_upload_gaps(docs: dict[str, dict]) -> list[str]:
+    """Return each violation of rules 1 to 3 of the criterion above, as text."""
+    action_names = {
+        expanded
+        for doc in docs.values()
+        for job in (doc.get("jobs") or {}).values()
+        for step in _steps(job)
+        if step.get("uses") == CLIENT_UPLOAD_ACTION
+        for expanded in expanded_names(job, str((step.get("with") or {}).get("name", "")))
+    }
+    direct = [
+        (wf, job_id, job, index, step)
+        for wf, doc in docs.items()
+        for job_id, job in (doc.get("jobs") or {}).items()
+        for index, step in enumerate(_steps(job))
+        if _uses(step, UPLOAD_ACTION_PREFIX)
+    ]
+    exempt = {
+        (wf, job_id, index)
+        for wf, job_id, job, index, step in direct
+        if upload_paths(step) and not any(is_library_path(path) for path in upload_paths(step))
+    }
+    checked_names = set(action_names)
+    resolved = set(exempt)
+
+    def filled_dirs(wf: str, job: dict, before: int) -> list[tuple[str, str | None]]:
+        return [
+            (str((step.get("with") or {}).get("path", "")).strip().rstrip("/") + "/", (step.get("with") or {}).get("name"))
+            for step in _steps(job)[:before]
+            if _uses(step, DOWNLOAD_ACTION_PREFIX)
+            and gives_provenance(str((step.get("with") or {}).get("path", "")))
+        ]
+
+    def provenance_ok(wf: str, job: dict, index: int, step: dict) -> bool:
+        dirs = filled_dirs(wf, job, index)
+        for path in upload_paths(step):
+            target = path.rstrip("/") + "/"
+            sources = [name for prefix, name in dirs if target.startswith(prefix)]
+            if not sources:
+                return False
+            for name in sources:
+                if name is None:
+                    if not all((o[0], o[1], o[3]) in resolved for o in direct if o[0] == wf and o[4] is not step):
+                        return False
+                elif not expanded_names(job, str(name)) <= checked_names:
+                    return False
+        return True
+
+    changed = True
+    while changed:
+        changed = False
+        for wf, job_id, job, index, step in direct:
+            key = (wf, job_id, index)
+            if key in resolved:
+                continue
+            if provenance_ok(wf, job, index, step):
+                resolved.add(key)
+                checked_names.update(expanded_names(job, str((step.get("with") or {}).get("name", ""))))
+                changed = True
+    gaps = [
+        f"{wf}:{job_id}: a direct upload of {str((step.get('with') or {}).get('name', ''))!r} "
+        f"names {upload_paths(step)}, which may hold a client library, outside {CLIENT_UPLOAD_ACTION} "
+        "and not only from checked downloads"
+        for wf, job_id, job, index, step in direct
+        if (wf, job_id, index) not in resolved
+    ]
+    for wf, doc in docs.items():
+        for job_id, job in (doc.get("jobs") or {}).items():
+            steps = _steps(job)
+            uploads = [
+                index
+                for index, step in enumerate(steps)
+                if step.get("uses") == CLIENT_UPLOAD_ACTION
+                or (_uses(step, UPLOAD_ACTION_PREFIX) and (wf, job_id, index) not in exempt)
+            ]
+            for index, step in enumerate(steps):
+                for line in logical_lines(str(step.get("run") or "")):
+                    if re.search(r"(^|\s)cargo build(\s|$)", line) and not re.search(r"(\s|^)(-p|--package)(\s|=)", line):
+                        if any(u > index for u in uploads):
+                            gaps.append(
+                                f"{wf}:{job_id}: step {index} runs {line.strip()!r}, which builds every default "
+                                f"member into target/, before a client-library upload at step {max(uploads)}"
+                            )
+    return gaps
+
+
+def is_irreversible(step: dict) -> bool:
+    return bool(IRREVERSIBLE_RUN.search(str(step.get("run") or ""))) or str(step.get("uses") or "").startswith(IRREVERSIBLE_USES)
+
+
+def is_content_check(step: dict) -> bool:
+    return step.get("uses") == CLIENT_UPLOAD_ACTION or CONTENT_CHECK_SCRIPT in str(step.get("run") or "")
+
+
+def check_order_gaps(docs: dict[str, dict]) -> list[str]:
+    """Return each content check that runs after an irreversible step of its job (rule 5)."""
+    gaps = []
+    for wf, doc in docs.items():
+        for job_id, job in (doc.get("jobs") or {}).items():
+            first = next((index for index, step in enumerate(_steps(job)) if is_irreversible(step)), None)
+            if first is None:
+                continue
+            for index, step in enumerate(_steps(job)):
+                if index > first and is_content_check(step):
+                    gaps.append(
+                        f"{wf}:{job_id}: step {index} ({step.get('name')!r}) checks a client library after "
+                        f"step {first} ({_steps(job)[first].get('name')!r}) pushed or published"
+                    )
+    return gaps
+
+
+def matrix_target_gaps(docs: dict[str, dict]) -> list[str]:
+    """Return each job that uses `${{ matrix.target }}` without a literal matrix."""
+    gaps = []
+    expr = re.compile(r"\$\{\{")
+
+    def literal(value) -> bool:
+        if isinstance(value, str):
+            return not expr.search(value)
+        if isinstance(value, list):
+            return all(literal(item) for item in value)
+        if isinstance(value, dict):
+            return all(literal(item) for item in value.values())
+        return True
+
+    for wf, doc in docs.items():
+        for job_id, job in (doc.get("jobs") or {}).items():
+            if not re.search(r"\$\{\{\s*matrix\.target\s*\}\}", yaml.safe_dump(job)):
+                continue
+            matrix = (job.get("strategy") or {}).get("matrix")
+            ok = isinstance(matrix, dict) and (
+                literal(matrix.get("target", ""))
+                and ("include" not in matrix or (isinstance(matrix["include"], list) and all(isinstance(entry, dict) and literal(entry) for entry in matrix["include"])))
+                and not any(isinstance(value, str) and expr.search(value) for value in matrix.values())
+            )
+            if not ok:
+                gaps.append(f"{wf}:{job_id}: uses ${{{{ matrix.target }}}} with a strategy.matrix that is not a literal mapping: {matrix!r}")
+    return gaps
+
+
+def check_client_uploads(documents: list[tuple[Path, dict]]) -> None:
+    """Every client-library upload in a shipping workflow is checked (criterion above)."""
+    by_name = {path.name: doc for path, doc in documents}
+    names = shipping_workflows()
+    check(
+        "SHIPPING_FILES names build-matrix.yml and release.yml",
+        {"build-matrix.yml", "release.yml"} <= set(names),
+        f"{names}",
+    )
+    # Looked up by key, so a renamed workflow raises here rather than passing over nothing.
+    docs = {name: by_name[name] for name in names}
+    gaps = client_upload_gaps(docs)
+    check(
+        "every client-library upload in a shipping workflow goes through the checking action, or re-uploads checked downloads",
+        not gaps,
+        "\n".join(gaps),
+    )
+    gaps = matrix_target_gaps(docs)
+    check("every job using ${{ matrix.target }} in a shipping workflow has a literal matrix", not gaps, "\n".join(gaps))
+    gaps = check_order_gaps(docs)
+    check("no client-library check in a shipping workflow runs after its job pushes or publishes", not gaps, "\n".join(gaps))
+    pushes = [
+        f"{wf}:{job_id}"
+        for wf, doc in docs.items()
+        for job_id, job in (doc.get("jobs") or {}).items()
+        if any(is_irreversible(step) for step in _steps(job)) and any(is_content_check(step) for step in _steps(job))
+    ]
+    check(
+        "release.yml:publish-spm both checks the XCFramework zip and pushes, so the order rule ran over it",
+        "release.yml:publish-spm" in pushes,
+        f"{pushes}",
+    )
+    action_names = [
+        str((step.get("with") or {}).get("name", ""))
+        for doc in docs.values()
+        for job in (doc.get("jobs") or {}).values()
+        for step in _steps(job)
+        if step.get("uses") == CLIENT_UPLOAD_ACTION
+    ]
+    for prefix in ("rust-", "python-wheel-", "napi-", "swift-xcframework", "kotlin-aar", "cbindgen-", "xcframework-zip"):
+        check(
+            f"a shipping workflow uploads {prefix}… through {CLIENT_UPLOAD_ACTION}",
+            any(name.startswith(prefix) for name in action_names),
+            f"action uploads: {action_names}",
+        )
+    signed = {"swift-xcframework-signed", "windows-signed", "maven-signed", "scp-release-bundle"}
+    direct_names = {
+        str((step.get("with") or {}).get("name", ""))
+        for doc in docs.values()
+        for job in (doc.get("jobs") or {}).values()
+        for step in _steps(job)
+        if _uses(step, UPLOAD_ACTION_PREFIX)
+    }
+    check(
+        "the signed and bundled re-uploads this check accepts by provenance are still present, so the provenance rule ran over them",
+        signed <= direct_names,
+        f"direct uploads: {sorted(direct_names)}",
+    )
+
+    up = lambda name, path: {"uses": "actions/upload-artifact@x", "with": {"name": name, "path": path}}
+    down = lambda name, path: {"uses": "actions/download-artifact@x", "with": ({"name": name} if name else {}) | {"path": path}}
+    act = lambda name, path: {"uses": CLIENT_UPLOAD_ACTION, "with": {"name": name, "triple": "x86_64-unknown-linux-gnu", "path": path}}
+    base = {"jobs": {"build": {"steps": [act("napi-x", "napi-out/index.node"), up("docs-swift", "swift-docs.tar.gz")]}}}
+    for path in ("dist/*.tar.gz", "swift-docs.tar.gz", "bindings/python/dist/*.tar.gz"):
+        check(f"(K2) `{path}` is exempt", is_exempt_path(path), "")
+    check("a clean planted workflow reports nothing", client_upload_gaps({"w.yml": base}) == [], f"{client_upload_gaps({'w.yml': base})}")
+    for label, steps in (
+        ("(a) a direct upload named docs-swift that uploads a library under target/", [up("docs-swift", "target/x/release/libscp_ffi_uniffi.so")]),
+        ("(a) a direct upload named python-sdist that uploads a .node file", [up("python-sdist", "napi-out/index.node")]),
+        ("(a) a direct upload of a directory filled by no download", [up("docs-swift", "out/")]),
+        ("(a) a direct upload of a file named *.xcframework.zip", [up("docs-swift", "ScpFFI-1.xcframework.zip")]),
+        ("(a) a direct upload of a suffix-free text file under target/", [up("docs-swift", "target/x/release/build.txt")]),
+        ("(a) a direct upload of a versioned shared object", [up("docs-swift", "out/libcrypto.so.3")]),
+        ("(K2) a direct upload of `dist/*.*`", [up("python-sdist", "dist/*.*")]),
+        ("(K2) a direct upload of `**/*.*`", [up("python-sdist", "**/*.*")]),
+        ("(K2) a direct upload of `**/docs.tar.gz`, a glob outside the stem", [up("docs-swift", "**/docs.tar.gz")]),
+        ("(K2) a direct upload of `${{ steps.b.outputs.file }}`", [up("docs-swift", "${{ steps.b.outputs.file }}")]),
+        ("(K2) a direct upload of `${{ steps.b.outputs.dir }}/docs.tar.gz`", [up("docs-swift", "${{ steps.b.outputs.dir }}/docs.tar.gz")]),
+        ("(K2) a direct upload of `target/docs.tar.gz`", [up("docs-swift", "target/docs.tar.gz")]),
+        ("(K2) a direct upload of `.tar.gz` with no stem", [up("docs-swift", "dist/.tar.gz")]),
+        ("(K2) a re-upload from a download into `.`", [down("napi-x", "."), up("windows-signed", "./target/x/release/libscp_ffi_uniffi.so")]),
+        ("(K2) a re-upload from a download with an empty path", [down("napi-x", ""), up("windows-signed", "/target/x/release/libscp_ffi_uniffi.so")]),
+        ("(K2) a re-upload from a download into an expression", [down("napi-x", "${{ runner.temp }}"), up("windows-signed", "${{ runner.temp }}/w/")]),
+        ("(c) a signing job re-uploading a download of an unchecked artifact", [down("napi-unchecked", "w/"), up("windows-signed", "w/")]),
+        ("(c) a signing job re-uploading a directory beside its download", [down("napi-x", "w/"), up("windows-signed", "w/\nv/")]),
+        ("(b) a package-less cargo build before the checking action", [{"run": "cargo build --release --target x"}, act("rust-x", "target/x/release/a.dll")]),
+    ):
+        planted = {"w.yml": {"jobs": {"build": base["jobs"]["build"], "other": {"steps": steps}}}}
+        check(f"client-upload reports {label}", bool(client_upload_gaps(planted)), f"{client_upload_gaps(planted)}")
+    planted = {"w.yml": {"jobs": {"build": base["jobs"]["build"], "sign": {"steps": [down("napi-x", "w/"), up("windows-signed", "w/")]},
+                                  "agg": {"steps": [down(None, "all/"), up("bundle", "all/")]},
+                                  "late": {"steps": [act("rust-y", "target/y/release/a.dll"), {"run": "cargo build --release --target y"}]}}}}
+    check(
+        "client-upload accepts a signed re-upload of a checked download, a bundle of every artifact, and a package-less build after the upload",
+        client_upload_gaps(planted) == [],
+        f"{client_upload_gaps(planted)}",
+    )
+    matrix_act = {"strategy": {"matrix": {"include": [{"target": "x86_64-pc-windows-msvc"}]}}, "steps": [act("rust-${{ matrix.target }}", "target/a.dll")]}
+    for label, name, want in (
+        ("accepts a download of a matrix-named checked artifact by its expanded name", "rust-x86_64-pc-windows-msvc", False),
+        ("reports a download whose name no matrix row of the checked artifact produces", "rust-aarch64-pc-windows-msvc", True),
+    ):
+        expanded = {"w.yml": {"jobs": {"rb": matrix_act, "sign": {"steps": [down(name, "w/"), up("windows-signed", "w/")]}}}}
+        check(f"client-upload {label}", bool(client_upload_gaps(expanded)) == want, f"{client_upload_gaps(expanded)}")
+    chained = {"w.yml": {"jobs": {
+        "rb": matrix_act,
+        "sign": {"strategy": {"matrix": {"target": ["x86_64-pc-windows-msvc"]}},
+                 "steps": [down("rust-${{ matrix.target }}", "w/"), up("signed-${{ matrix.target }}", "w/")]},
+        "zip": {"steps": [down("signed-x86_64-pc-windows-msvc", "z/"), up("bundle", "z/")]},
+    }}}
+    check(
+        "client-upload accepts a re-upload of a matrix-named signed artifact by its expanded name",
+        client_upload_gaps(chained) == [],
+        f"{client_upload_gaps(chained)}",
+    )
+    planted["w.yml"]["jobs"]["leak"] = {"steps": [up("docs-swift", "target/z/libx.so")]}
+    check(
+        "a bundle of every artifact is rejected once the workflow holds an unchecked library upload",
+        any("'bundle'" in gap for gap in client_upload_gaps(planted)),
+        f"{client_upload_gaps(planted)}",
+    )
+    act_step = act("xcframework-zip", "z.xcframework.zip")
+    for label, irreversible in (
+        ("`git push origin HEAD:main`", {"run": "git commit -m x\ngit push origin HEAD:main"}),
+        ("`git push` of a tag", {"run": 'git push origin "scp-swift@1"'}),
+        ("`cargo publish`", {"run": "cargo publish -p scp-crypto"}),
+        ("`npm publish`", {"run": "npm publish --access public"}),
+        ("a PyPI publish action", {"uses": "pypa/gh-action-pypi-publish@x"}),
+        ("`gh release create`", {"run": "gh release create v1 z.zip"}),
+    ):
+        planted = {"w.yml": {"jobs": {"spm": {"steps": [irreversible, act_step]}}}}
+        check(f"(K1) the checking action after {label} is reported", bool(check_order_gaps(planted)), "")
+    planted = {"w.yml": {"jobs": {"spm": {"steps": [{"run": "git push origin HEAD:main"}, {"run": "bash scripts/assert-no-dynamic-libcrypto.sh --target t z"}]}}}}
+    check("(K1) a direct run of the libcrypto check after `git push` is reported", bool(check_order_gaps(planted)), "")
+    planted = {"w.yml": {"jobs": {"spm": {"steps": [act_step, {"run": "git push origin HEAD:main"}]}}}}
+    check("(K1) the checking action before `git push` passes", check_order_gaps(planted) == [], f"{check_order_gaps(planted)}")
+    matrix_job = lambda matrix: {"w.yml": {"jobs": {"j": {"strategy": {"matrix": matrix}, "steps": [{"run": "cargo build --target ${{ matrix.target }} -p scp-ffi"}]}}}}
+    check("(N4) a literal target list passes", matrix_target_gaps(matrix_job({"target": ["x86_64-unknown-linux-gnu"]})) == [], "")
+    check("(N4) a literal include list passes", matrix_target_gaps(matrix_job({"include": [{"target": "x86_64-unknown-linux-gnu", "runner": "r"}]})) == [], "")
+    for label, matrix in (
+        ("a matrix that is one expression", "${{ fromJSON(inputs.m) }}"),
+        ("an include that is an expression", {"include": "${{ fromJSON(inputs.m) }}"}),
+        ("a target value that is an expression", {"target": "${{ inputs.t }}"}),
+        ("an include entry holding an expression", {"include": [{"target": "${{ inputs.t }}"}]}),
+        ("a job with no matrix", None),
+    ):
+        check(f"(N4) {label} is reported", bool(matrix_target_gaps(matrix_job(matrix))), f"{matrix!r}")
+    check(
+        "shipping_workflows reads SHIPPING_FILES, and fails on a gate without one",
+        shipping_workflows('SHIPPING_FILES=(\n  "Dockerfile"\n  ".github/workflows/a.yml"\n)\n') == ["a.yml"],
+        "",
+    )
+
+
+# CRITERION for line_ending_gaps: the tree holds exactly one `.gitattributes`, at
+# the repository root, and its only non-comment line is `* -text`. Git applies a
+# deeper attributes file over the root one, and attributes such as text, eol,
+# crlf, ident, filter and working-tree-encoding each rewrite bytes on checkout, so
+# any other file or line could change what a checkout holds. With this one line,
+# every checkout holds each file's bytes as the index stores them, Windows included
+# (Git for Windows sets core.autocrlf=true system-wide).
+def line_ending_gaps(root_text: str | None, attribute_files: list[str]) -> list[str]:
+    gaps = [
+        f"{path} is an attributes file below the root, which Git applies over the root's `* -text`"
+        for path in attribute_files
+        if path != ".gitattributes"
+    ]
+    if root_text is None:
+        return gaps + [".gitattributes is absent, so core.autocrlf rewrites line endings on a Windows checkout"]
+    lines = [line.split("#", 1)[0].split() for line in root_text.splitlines()]
+    lines = [line for line in lines if line]
+    if ["*", "-text"] not in lines:
+        gaps.append(".gitattributes has no line `* -text`")
+    gaps += [
+        f".gitattributes line {' '.join(line)!r} is not `* -text`, the one line the file may hold"
+        for line in lines
+        if line != ["*", "-text"]
+    ]
+    return gaps
+
+
+def attribute_files() -> list[str]:
+    """Every tracked or untracked, unignored `.gitattributes` in the tree."""
+    listed = subprocess.run(
+        ["git", "-C", str(REPO), "ls-files", "--cached", "--others", "--exclude-standard", "--", ":(glob)**/.gitattributes"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    if not listed:
+        raise SystemExit("git ls-files lists no .gitattributes, so the line-endings check would read nothing")
+    return listed
+
+
+def check_line_endings() -> None:
+    path = REPO / ".gitattributes"
+    gaps = line_ending_gaps(path.read_text() if path.exists() else None, attribute_files())
+    check("the tree's one .gitattributes is at the root and holds only `* -text`", not gaps, "\n".join(gaps))
+    root = [".gitattributes"]
+    for label, text, files in (
+        ("an absent file", None, []),
+        ("a file without `* -text`", "*.json binary\n", root),
+        ("`* text=auto eol=lf`", "* text=auto eol=lf\n", root),
+        ("`* -text` then `*.json text`", "* -text\n*.json text\n", root),
+        ("`* -text` then `*.bat eol=crlf`", "* -text\n*.bat eol=crlf\n", root),
+        ("`* -text` then `*.txt crlf`", "* -text\n*.txt crlf\n", root),
+        ("`* -text` then `*.rs ident`", "* -text\n*.rs ident\n", root),
+        ("`* -text` then `*.bin filter=lfs`", "* -text\n*.bin filter=lfs\n", root),
+        ("`* -text` then `*.ps1 working-tree-encoding=UTF-16LE`", "* -text\n*.ps1 working-tree-encoding=UTF-16LE\n", root),
+        ("`* -text` commented out", "# * -text\n", root),
+        ("a nested attributes file", "* -text\n", [".gitattributes", "crates/scp-crypto/tests/wycheproof/.gitattributes"]),
+    ):
+        check(f"line-endings reports {label}", bool(line_ending_gaps(text, files)), f"{text!r} {files}")
+    check(
+        "line-endings accepts the root file as it stands",
+        line_ending_gaps(path.read_text(), root) == [],
+        f"{line_ending_gaps(path.read_text(), root)}",
+    )
+    check("line-endings accepts `* -text` with comments", line_ending_gaps("# why\n* -text  # note\n", root) == [], "")
+
+
 def cargo_doc_commands(doc: dict) -> list[tuple[str, str]]:
     """Return (job_id, command) for every `cargo doc` a workflow's steps run."""
     found = []
@@ -15551,6 +16034,20 @@ def run_empty_input(inputs: Inputs) -> None:
     check_signing_guard(documents)
 
 
+def run_client_upload(inputs: Inputs) -> None:
+    print(
+        "client-upload — each shipping workflow uploads a client library only through "
+        "the action that checks it, or re-uploads artifacts that action checked; each "
+        "matrix.target job has a literal matrix"
+    )
+    check_client_uploads(inputs.documents)
+
+
+def run_line_endings(inputs: Inputs) -> None:
+    print("line-endings — a checkout on any platform holds the bytes the index stores")
+    check_line_endings()
+
+
 def run_downloaded_module(inputs: Inputs) -> None:
     workflow = inputs.workflow
     print(
@@ -16723,6 +17220,8 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
     "linted-features": run_linted_features,
     "release-test-features": run_release_test_features,
     "empty-input": run_empty_input,
+    "client-upload": run_client_upload,
+    "line-endings": run_line_endings,
     "downloaded-module": run_downloaded_module,
     "downloaded-addon": run_downloaded_addon,
     "retention": run_retention,
@@ -16787,6 +17286,8 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "linted-features",
         "release-test-features",
         "empty-input",
+        "client-upload",
+        "line-endings",
         "downloaded-module",
         "downloaded-addon",
         "retention",
