@@ -1,0 +1,644 @@
+//! A running context's chain entries and the record signatures they carry.
+//!
+//! Source: `05-contexts.md` §5.16.5 "Chain entry" and "Record signature":
+//!
+//! ```text
+//! item_hash     = SHA-256(submission)                                  for a member item
+//!               = SHA-256(ITEM_TAG ‖ BE8(kind) ‖ item)                 for a context leaf's item
+//!               = genesis_hash                                         at position 0
+//! entry_digest  = SHA-256(CHAIN_TAG ‖ genesis_hash ‖ BE64(position) ‖ item_hash ‖ previous_hash)
+//! chain_entry   = genesis_hash ‖ BE64(position) ‖ item_hash ‖ previous_hash ‖ BE32(k) ‖ k × record_sig
+//! signer_digest = SHA-256(RECORD_SIG_TAG ‖ record_digest ‖ operator (32) ‖ host_key (33) ‖ key_state_head (32))
+//! record_sig    = operator ‖ host_key ‖ key_state_head ‖ Sign(host_key, signer_digest)        // 161 bytes
+//! ```
+//!
+//! `CHAIN_TAG`, `ITEM_TAG` and `RECORD_SIG_TAG` are the three domain
+//! separators this module defines once.
+//!
+//! A chain entry carries at most [`MAX_OPERATORS`] record signatures, in
+//! ascending byte order of operators, one per operator
+//! (`09-security-model.md` §9.9.3, §9.18.11).
+
+use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
+use scp_did::Identifier;
+use scp_kel::ResolvedState;
+use sha2::{Digest, Sha256};
+
+use super::genesis::MAX_OPERATORS;
+use super::submission::{CheckedSubmission, ItemKind, ReceiptSubject};
+use crate::bytes::Reader;
+use crate::crypto::anchored_key::{AnchoredHost, AnchoredKeyError, host_entry_at};
+
+/// The `previous_hash` of the entry at position 0: SHA-256 of the one byte
+/// 0x00.
+pub const ENTRY0_PREVIOUS: [u8; 32] = [
+    0x6e, 0x34, 0x0b, 0x9c, 0xff, 0xb3, 0x7a, 0x98, 0x9c, 0xa5, 0x44, 0xe6, 0xbb, 0x78, 0x0a, 0x2c,
+    0x78, 0x90, 0x1d, 0x3f, 0xb3, 0x37, 0x38, 0x76, 0x85, 0x11, 0xa3, 0x06, 0x17, 0xaf, 0xa0, 0x1d,
+];
+
+/// The length of one `record_sig`.
+pub const RECORD_SIG_LEN: usize = 161;
+
+/// The bytes of a chain entry before its record signatures: `genesis_hash`,
+/// `BE64(position)`, `item_hash`, `previous_hash`.
+pub(crate) const CHAIN_ENTRY_HEADER_LEN: usize = 32 + 8 + 32 + 32;
+
+const _: () = assert!(32 + 33 + 32 + SIGNATURE_LEN == RECORD_SIG_LEN);
+
+/// The domain separator of `entry_digest`.
+const CHAIN_TAG: &[u8] = b"SCP-CONTEXT-CHAIN-V2:";
+/// The domain separator of a context leaf's `item_hash`.
+const ITEM_TAG: &[u8] = b"SCP-CONTEXT-ITEM-V1:";
+/// The domain separator of `signer_digest`.
+const RECORD_SIG_TAG: &[u8] = b"SCP-CONTEXT-RECORD-SIG-V1:";
+
+/// The field of a chain entry that ended early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChainField {
+    /// `genesis_hash`.
+    GenesisHash,
+    /// `BE64(position)`.
+    Position,
+    /// `item_hash`.
+    ItemHash,
+    /// `previous_hash`.
+    PreviousHash,
+    /// `BE32(k)`.
+    SignatureCount,
+    /// A `record_sig`.
+    RecordSignature,
+}
+
+/// Why bytes are not a chain entry, an item has no item hash, or a record
+/// signature cannot join an entry.
+///
+/// No variant carries bytes from the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ChainError {
+    /// The bytes end inside this field.
+    #[error("chain entry ends inside {0:?}")]
+    Truncated(ChainField),
+    /// This many bytes follow the last record signature.
+    #[error("{0} bytes follow the last record signature")]
+    TrailingBytes(usize),
+    /// The entry carries more than [`MAX_OPERATORS`] record signatures.
+    #[error("{0} record signatures exceed MAX_OPERATORS")]
+    TooManySignatures(u32),
+    /// A record signature's operator sorts before the one ahead of it.
+    #[error("record signatures out of ascending operator order")]
+    SignatureOrder,
+    /// Two record signatures name one operator.
+    #[error("two record signatures name one operator")]
+    DuplicateOperator,
+    /// A position-0 entry whose `item_hash` is not `genesis_hash` or whose
+    /// `previous_hash` is not [`ENTRY0_PREVIOUS`].
+    #[error("position 0 entry breaks the founding rule")]
+    FoundingEntry,
+    /// A re-seat request (kind 0x04) is no chain item; the re-seat Commit
+    /// that seats it is.
+    #[error("a re-seat request is no chain item")]
+    ReseatRequestIsNoItem,
+    /// A record signature's `host_key` is no P-256 point.
+    #[error("record signature: {0}")]
+    RecordSig(RecordSigError),
+}
+
+/// The item a chain entry orders.
+#[derive(Debug, Clone, Copy)]
+pub enum ChainItem<'a> {
+    /// The genesis record, at position 0.
+    Genesis,
+    /// A member's or a subscriber's submission.
+    Member(&'a CheckedSubmission),
+    /// A context leaf's item of `kind`.
+    Context {
+        /// The item's kind, 0x10 or 0x11.
+        kind: ItemKind,
+        /// The item's bytes.
+        item: &'a [u8],
+    },
+}
+
+/// The `item_hash` of `item` in the context `genesis_hash`.
+///
+/// A resubmission's item is its inner submission, so its `item_hash` is
+/// that inner `submission_hash`.
+///
+/// # Errors
+///
+/// [`ChainError::ReseatRequestIsNoItem`] for a re-seat request.
+pub fn item_hash(genesis_hash: &[u8; 32], item: ChainItem<'_>) -> Result<[u8; 32], ChainError> {
+    match item {
+        ChainItem::Genesis => Ok(*genesis_hash),
+        ChainItem::Member(checked) => match checked.receipt_subject() {
+            ReceiptSubject::Hash(hash) => Ok(hash),
+            ReceiptSubject::ReseatCommit => Err(ChainError::ReseatRequestIsNoItem),
+        },
+        ChainItem::Context { kind, item } => {
+            let mut hasher = Sha256::new();
+            hasher.update(ITEM_TAG);
+            hasher.update([kind.byte()]);
+            hasher.update(item);
+            Ok(hasher.finalize().into())
+        }
+    }
+}
+
+/// `entry_digest`, which excludes the record signatures, so adding a
+/// signature changes no chain.
+#[must_use]
+pub fn entry_digest(
+    genesis_hash: &[u8; 32],
+    position: u64,
+    item_hash: &[u8; 32],
+    previous_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(CHAIN_TAG);
+    hasher.update(genesis_hash);
+    hasher.update(position.to_be_bytes());
+    hasher.update(item_hash);
+    hasher.update(previous_hash);
+    hasher.finalize().into()
+}
+
+/// The header of a chain entry: every field `entry_digest` covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChainEntryFields {
+    /// The context's `genesis_hash`.
+    pub genesis_hash: [u8; 32],
+    /// The entry's position.
+    pub position: u64,
+    /// The `item_hash` of the item at `position`.
+    pub item_hash: [u8; 32],
+    /// The predecessor's `entry_digest`, or [`ENTRY0_PREVIOUS`] at position 0.
+    pub previous_hash: [u8; 32],
+}
+
+impl ChainEntryFields {
+    /// The entry's `entry_digest`.
+    #[must_use]
+    pub fn entry_digest(&self) -> [u8; 32] {
+        entry_digest(
+            &self.genesis_hash,
+            self.position,
+            &self.item_hash,
+            &self.previous_hash,
+        )
+    }
+
+    /// Refuses a position-0 header whose item is not the genesis record or
+    /// whose `previous_hash` is not SHA-256(0x00).
+    fn check_founding(&self) -> Result<(), ChainError> {
+        if self.position == 0
+            && (self.item_hash != self.genesis_hash || self.previous_hash != ENTRY0_PREVIOUS)
+        {
+            return Err(ChainError::FoundingEntry);
+        }
+        Ok(())
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.genesis_hash);
+        out.extend_from_slice(&self.position.to_be_bytes());
+        out.extend_from_slice(&self.item_hash);
+        out.extend_from_slice(&self.previous_hash);
+    }
+}
+
+/// A chain entry a running context builds: its header and the record
+/// signatures its operators' host keys made over its `entry_digest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainEntry {
+    fields: ChainEntryFields,
+    signatures: Vec<RecordSig>,
+    count: u32,
+}
+
+impl ChainEntry {
+    /// A chain entry with no record signature yet.
+    ///
+    /// # Errors
+    ///
+    /// [`ChainError::FoundingEntry`] for a position-0 header whose
+    /// `item_hash` is not `genesis_hash` or whose `previous_hash` is not
+    /// [`ENTRY0_PREVIOUS`].
+    pub fn new(fields: ChainEntryFields) -> Result<Self, ChainError> {
+        fields.check_founding()?;
+        Ok(Self {
+            fields,
+            signatures: Vec::new(),
+            count: 0,
+        })
+    }
+
+    /// The entry's header.
+    #[must_use]
+    pub const fn fields(&self) -> &ChainEntryFields {
+        &self.fields
+    }
+
+    /// The entry's `entry_digest`.
+    #[must_use]
+    pub fn entry_digest(&self) -> [u8; 32] {
+        self.fields.entry_digest()
+    }
+
+    /// The record signatures, in ascending byte order of operators.
+    #[must_use]
+    pub fn signatures(&self) -> &[RecordSig] {
+        &self.signatures
+    }
+
+    /// Adds `sig` in its place in ascending byte order of operators. Only a
+    /// [`RecordSig`] joins an entry; a [`ReceivedRecordSig`] read from bytes
+    /// does not type-check:
+    ///
+    /// ```compile_fail,E0308
+    /// use scp_protocol::context::{ChainEntry, ReceivedRecordSig};
+    /// fn misuse(entry: &mut ChainEntry, received: ReceivedRecordSig) {
+    ///     let _ = entry.push_signature(received);
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// use scp_protocol::context::{ChainEntry, RecordSig};
+    /// fn intended(entry: &mut ChainEntry, sig: RecordSig) {
+    ///     let _ = entry.push_signature(sig);
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`ChainError::DuplicateOperator`] when the entry holds a signature of
+    /// `sig`'s operator, and [`ChainError::TooManySignatures`] when it holds
+    /// [`MAX_OPERATORS`].
+    pub fn push_signature(&mut self, sig: RecordSig) -> Result<(), ChainError> {
+        let Err(at) = self
+            .signatures
+            .binary_search_by(|held| held.operator.as_bytes().cmp(sig.operator.as_bytes()))
+        else {
+            return Err(ChainError::DuplicateOperator);
+        };
+        if self.signatures.len() >= MAX_OPERATORS {
+            return Err(ChainError::TooManySignatures(self.count + 1));
+        }
+        self.signatures.insert(at, sig);
+        self.count += 1;
+        Ok(())
+    }
+
+    /// The entry's bytes: header, `BE32(k)` and the `k` record signatures.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(CHAIN_ENTRY_HEADER_LEN + 4 + self.signatures.len() * RECORD_SIG_LEN);
+        self.fields.write(&mut out);
+        out.extend_from_slice(&self.count.to_be_bytes());
+        for sig in &self.signatures {
+            out.extend_from_slice(&sig.encode());
+        }
+        out
+    }
+}
+
+/// A chain entry read from bytes; each record signature still has to verify
+/// against its operator's key-event log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceivedChainEntry {
+    fields: ChainEntryFields,
+    signatures: Vec<ReceivedRecordSig>,
+    bytes: Vec<u8>,
+}
+
+impl ReceivedChainEntry {
+    /// Reads a chain entry. The count of record signatures is checked
+    /// against [`MAX_OPERATORS`] before any signature byte is read.
+    ///
+    /// # Errors
+    ///
+    /// [`ChainError::Truncated`] naming the field the bytes end in;
+    /// [`ChainError::TooManySignatures`]; [`ChainError::RecordSig`] for a
+    /// `host_key` that is no P-256 point; [`ChainError::SignatureOrder`]
+    /// and [`ChainError::DuplicateOperator`]; [`ChainError::TrailingBytes`];
+    /// and [`ChainError::FoundingEntry`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, ChainError> {
+        let mut reader = Reader::new(bytes);
+        let fields = ChainEntryFields {
+            genesis_hash: reader
+                .array()
+                .ok_or(ChainError::Truncated(ChainField::GenesisHash))?,
+            position: reader
+                .be64()
+                .ok_or(ChainError::Truncated(ChainField::Position))?,
+            item_hash: reader
+                .array()
+                .ok_or(ChainError::Truncated(ChainField::ItemHash))?,
+            previous_hash: reader
+                .array()
+                .ok_or(ChainError::Truncated(ChainField::PreviousHash))?,
+        };
+        let count = reader
+            .be32()
+            .ok_or(ChainError::Truncated(ChainField::SignatureCount))?;
+        // A count that does not fit a `usize` is above the bound too.
+        if !usize::try_from(count).is_ok_and(|n| n <= MAX_OPERATORS) {
+            return Err(ChainError::TooManySignatures(count));
+        }
+        let mut signatures: Vec<ReceivedRecordSig> = Vec::new();
+        for _ in 0..count {
+            let raw: [u8; RECORD_SIG_LEN] = reader
+                .array()
+                .ok_or(ChainError::Truncated(ChainField::RecordSignature))?;
+            let sig = ReceivedRecordSig::decode(&raw).map_err(ChainError::RecordSig)?;
+            if let Some(last) = signatures.last() {
+                match last.operator.as_bytes().cmp(sig.operator.as_bytes()) {
+                    std::cmp::Ordering::Less => {}
+                    std::cmp::Ordering::Equal => return Err(ChainError::DuplicateOperator),
+                    std::cmp::Ordering::Greater => return Err(ChainError::SignatureOrder),
+                }
+            }
+            signatures.push(sig);
+        }
+        if reader.remaining() != 0 {
+            return Err(ChainError::TrailingBytes(reader.remaining()));
+        }
+        fields.check_founding()?;
+        Ok(Self {
+            fields,
+            signatures,
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    /// The entry's header.
+    #[must_use]
+    pub const fn fields(&self) -> &ChainEntryFields {
+        &self.fields
+    }
+
+    /// The record signatures, in ascending byte order of operators.
+    #[must_use]
+    pub fn signatures(&self) -> &[ReceivedRecordSig] {
+        &self.signatures
+    }
+
+    /// The entry's `entry_digest`.
+    #[must_use]
+    pub fn entry_digest(&self) -> [u8; 32] {
+        self.fields.entry_digest()
+    }
+
+    /// The bytes the entry was read from.
+    #[must_use]
+    pub fn encode(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// `signer_digest`, which an operator's host key signs over a
+/// `record_digest`.
+#[must_use]
+pub fn signer_digest(
+    record_digest: &[u8; 32],
+    operator: &Identifier,
+    host_key: &[u8; 33],
+    key_state_head: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(RECORD_SIG_TAG);
+    hasher.update(record_digest);
+    hasher.update(operator.as_bytes());
+    hasher.update(host_key);
+    hasher.update(key_state_head);
+    hasher.finalize().into()
+}
+
+/// Writes the 161 bytes of a `record_sig`.
+const fn record_sig_bytes(
+    operator: &Identifier,
+    host_key: &[u8; 33],
+    key_state_head: &[u8; 32],
+    signature: &[u8; SIGNATURE_LEN],
+) -> [u8; RECORD_SIG_LEN] {
+    let mut out = [0u8; RECORD_SIG_LEN];
+    let (op, rest) = out.split_at_mut(32);
+    op.copy_from_slice(operator.as_bytes());
+    let (key, rest) = rest.split_at_mut(33);
+    key.copy_from_slice(host_key);
+    let (head, sig) = rest.split_at_mut(32);
+    head.copy_from_slice(key_state_head);
+    sig.copy_from_slice(signature);
+    out
+}
+
+/// A record signature a running context made under one of its operators'
+/// host keys. It has no public constructor: a running context's record
+/// signer builds it, so no caller wraps bytes it did not sign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordSig {
+    operator: Identifier,
+    host_key: [u8; 33],
+    key_state_head: [u8; 32],
+    signature: [u8; SIGNATURE_LEN],
+}
+
+impl RecordSig {
+    /// The operator whose host key signed.
+    #[must_use]
+    pub const fn operator(&self) -> &Identifier {
+        &self.operator
+    }
+
+    /// The host key that signed.
+    #[must_use]
+    pub const fn host_key(&self) -> &[u8; 33] {
+        &self.host_key
+    }
+
+    /// The key-state head of the operator's log that lists the host key.
+    #[must_use]
+    pub const fn key_state_head(&self) -> &[u8; 32] {
+        &self.key_state_head
+    }
+
+    /// The signature over `signer_digest`.
+    #[must_use]
+    pub const fn signature(&self) -> &[u8; SIGNATURE_LEN] {
+        &self.signature
+    }
+
+    /// The 161 bytes of the `record_sig`.
+    #[must_use]
+    pub const fn encode(&self) -> [u8; RECORD_SIG_LEN] {
+        record_sig_bytes(
+            &self.operator,
+            &self.host_key,
+            &self.key_state_head,
+            &self.signature,
+        )
+    }
+}
+
+/// Why a record signature does not count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RecordSigError {
+    /// The key-event log handed in is another identity's than the
+    /// signature's operator.
+    #[error("the key-event log is another operator's")]
+    OperatorMismatch,
+    /// The host key is not `Current` in a host role at `key_state_head`, or
+    /// that head is not on the operator's chain.
+    #[error("host key: {0}")]
+    Key(AnchoredKeyError),
+    /// The signature does not verify, or is in high-S form.
+    #[error("record signature: {0}")]
+    Signature(P256Error),
+    /// `host_key` is no P-256 point.
+    #[error("the host key is not a P-256 point")]
+    NotAPoint,
+}
+
+/// A record signature read from bytes. Its fields are public because every
+/// value of them is well formed; [`Self::verify_log_anchored`] decides
+/// whether it counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceivedRecordSig {
+    /// The operator whose host key signed.
+    pub operator: Identifier,
+    /// The host key that signed.
+    pub host_key: [u8; 33],
+    /// The key-state head of the operator's log that lists the host key.
+    pub key_state_head: [u8; 32],
+    /// The signature over `signer_digest`.
+    pub signature: [u8; SIGNATURE_LEN],
+}
+
+/// Whether the operator's log marks a counted signature's host key
+/// `Compromised` anywhere on its chain.
+///
+/// Attribution outside a first-seen record refuses `Compromised`;
+/// re-founding counts it (`05-contexts.md` §5.16.5 "Attribution").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostKeyStanding {
+    /// No event lists the host key `Compromised`.
+    Uncompromised,
+    /// An event lists the host key `Compromised{from}`.
+    Compromised {
+        /// The position the `Compromised` entry names.
+        from: u64,
+    },
+}
+
+/// A record signature that verified as log-anchored evidence, with its host
+/// key's standing, which every caller matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountedRecordSig {
+    sig: ReceivedRecordSig,
+    standing: HostKeyStanding,
+}
+
+impl CountedRecordSig {
+    /// The verified signature.
+    #[must_use]
+    pub const fn sig(&self) -> &ReceivedRecordSig {
+        &self.sig
+    }
+
+    /// Whether the operator's log marks the host key `Compromised`.
+    #[must_use]
+    pub const fn standing(&self) -> HostKeyStanding {
+        self.standing
+    }
+}
+
+impl ReceivedRecordSig {
+    /// Reads a record signature from its 161 bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordSigError::NotAPoint`] when `host_key` is no P-256 point.
+    pub fn decode(bytes: &[u8; RECORD_SIG_LEN]) -> Result<Self, RecordSigError> {
+        let (operator_bytes, rest) = bytes.split_at(32);
+        let (host_key_bytes, rest) = rest.split_at(33);
+        let (head_bytes, signature_bytes) = rest.split_at(32);
+        let (mut operator, mut host_key, mut key_state_head, mut signature) =
+            ([0u8; 32], [0u8; 33], [0u8; 32], [0u8; SIGNATURE_LEN]);
+        operator.copy_from_slice(operator_bytes);
+        host_key.copy_from_slice(host_key_bytes);
+        key_state_head.copy_from_slice(head_bytes);
+        signature.copy_from_slice(signature_bytes);
+        P256PublicKey::from_sec1(&host_key).map_err(|_| RecordSigError::NotAPoint)?;
+        Ok(Self {
+            operator: Identifier::from_bytes(operator),
+            host_key,
+            key_state_head,
+            signature,
+        })
+    }
+
+    /// The 161 bytes of the `record_sig`.
+    #[must_use]
+    pub const fn encode(&self) -> [u8; RECORD_SIG_LEN] {
+        record_sig_bytes(
+            &self.operator,
+            &self.host_key,
+            &self.key_state_head,
+            &self.signature,
+        )
+    }
+
+    /// Verifies the signature over `record_digest` as log-anchored evidence
+    /// (`09-security-model.md` §9.7.1): the host key is `Current` in a host
+    /// role of the operator's key state at `key_state_head`, and the
+    /// signature verifies over `signer_digest` in low-S form. A later
+    /// rotation or retirement of the host key leaves it counted; a
+    /// `Compromised` mark anywhere on the chain is named in
+    /// [`CountedRecordSig::standing`].
+    ///
+    /// # Errors
+    ///
+    /// [`RecordSigError::OperatorMismatch`] when `operator_state` is another
+    /// identity's, before any key read; [`RecordSigError::Key`]; and
+    /// [`RecordSigError::Signature`].
+    pub fn verify_log_anchored(
+        &self,
+        record_digest: &[u8; 32],
+        operator_state: &ResolvedState,
+    ) -> Result<CountedRecordSig, RecordSigError> {
+        if operator_state.identifier() != &self.operator {
+            return Err(RecordSigError::OperatorMismatch);
+        }
+        let (entry, standing) = match host_entry_at(
+            operator_state,
+            &self.operator,
+            &self.key_state_head,
+            &self.host_key,
+        )
+        .map_err(RecordSigError::Key)?
+        {
+            AnchoredHost::Uncompromised(entry) => (entry, HostKeyStanding::Uncompromised),
+            AnchoredHost::Compromised { entry, from } => {
+                (entry, HostKeyStanding::Compromised { from })
+            }
+        };
+        verify_prehash_strict(
+            &entry.key,
+            &signer_digest(
+                record_digest,
+                &self.operator,
+                &self.host_key,
+                &self.key_state_head,
+            ),
+            &self.signature,
+        )
+        .map_err(RecordSigError::Signature)?;
+        Ok(CountedRecordSig {
+            sig: *self,
+            standing,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
