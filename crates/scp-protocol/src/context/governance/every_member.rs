@@ -47,7 +47,7 @@ pub const SINGLE_ADMIN_VOTING_WINDOW_SECS: u64 = 172_800;
 /// a repeated approval or an approval from a non-member never stands in for a
 /// member's own.
 #[must_use]
-pub fn missing_approvers<'m>(
+pub(crate) fn missing_approvers<'m>(
     members: &'m [(DID, String)],
     approvals: &[SignedVote],
 ) -> Vec<&'m DID> {
@@ -62,7 +62,7 @@ pub fn missing_approvers<'m>(
 /// any current member may (`07-trust-validation-and-capabilities.md`
 /// §7.3.1.1 step 1.4).
 #[must_use]
-pub fn may_approve(voter: &DID, members: &[(DID, String)]) -> bool {
+pub(crate) fn may_approve(voter: &DID, members: &[(DID, String)]) -> bool {
     members.iter().any(|(did, _)| did == voter)
 }
 
