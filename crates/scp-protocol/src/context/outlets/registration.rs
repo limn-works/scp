@@ -808,7 +808,7 @@ impl OutletRegistration {
 /// ```compile_fail,E0451
 /// use scp_protocol::context::outlets::{OutletRegistration, VerifiedOutletRegistration};
 /// fn forge(registration: OutletRegistration) -> VerifiedOutletRegistration {
-///     VerifiedOutletRegistration { registration }
+///     VerifiedOutletRegistration { registration, context_term: [0; 32] }
 /// }
 /// ```
 ///
@@ -823,6 +823,7 @@ impl OutletRegistration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedOutletRegistration {
     registration: OutletRegistration,
+    context_term: [u8; 32],
 }
 
 impl VerifiedOutletRegistration {
@@ -836,6 +837,14 @@ impl VerifiedOutletRegistration {
     #[must_use]
     pub fn into_registration(self) -> OutletRegistration {
         self.registration
+    }
+
+    /// The term of the context the signature verified for
+    /// ([`OutletContext::term`]). A context installs the registration only
+    /// when this equals its own context's term (§5.4.1, "Signature scope").
+    #[must_use]
+    pub const fn context_term(&self) -> &[u8; 32] {
+        &self.context_term
     }
 }
 
@@ -881,8 +890,17 @@ pub fn verify_outlet_registration_signature(
             return Err(OutletSignatureError::CompromisedUnrecorded { from });
         }
     };
-    verify_prehash_strict(&key, &registration.digest(context), &registration.signature)?;
-    Ok(VerifiedOutletRegistration { registration })
+    let context_term = context.term();
+    let digest = outlet_registration_v3_digest(
+        &registration.terms,
+        &context_term,
+        &registration.key_state_head,
+    );
+    verify_prehash_strict(&key, &digest, &registration.signature)?;
+    Ok(VerifiedOutletRegistration {
+        registration,
+        context_term,
+    })
 }
 
 /// The flat wire form of [`OutletRegistration`], §5.4.1's field order.
@@ -1327,6 +1345,7 @@ mod signed_tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
+    use crate::context::outlets::HeldGenesisOutletTerm;
     use crate::context::outlets::OutletRegistrationHeader;
     use crate::context::outlets::OutletRegistry;
     use crate::context::outlets::hash::{
@@ -1812,10 +1831,7 @@ mod signed_tests {
         let state = op.resolved()?;
         for other in [
             OutletContext::Committed(HeldGenesis::for_testing([0x43; 32])),
-            OutletContext::Genesis {
-                set_digest: [0x01; 32],
-                rest_digest_0: [0x02; 32],
-            },
+            OutletContext::Genesis(HeldGenesisOutletTerm::for_testing([0x01; 32], [0x02; 32])),
         ] {
             assert_ne!(registration.digest(&other), registration.digest(&CONTEXT));
             assert_eq!(
@@ -1831,6 +1847,30 @@ mod signed_tests {
             );
         }
         verify(&registration, &op)?;
+        Ok(())
+    }
+
+    /// A verified registration reports the term of the context it verified
+    /// for, after genesis and as a genesis outlet, so an installer can refuse
+    /// one verified for another context.
+    #[test]
+    fn a_verified_registration_reports_the_term_it_verified_for() -> TestResult {
+        let op = operator()?;
+        let state = op.resolved()?;
+        let committed = verify(&sign(terms(&op), &op), &op)?;
+        assert_eq!(committed.context_term(), &TERM);
+        let genesis =
+            OutletContext::Genesis(HeldGenesisOutletTerm::for_testing([0x01; 32], [0x02; 32]));
+        let registration =
+            UnsignedOutletRegistration::new(terms(&op), &genesis, op.head)?.sign(&key(1))?;
+        let verified = verify_outlet_registration_signature(
+            registration,
+            &genesis,
+            &state,
+            FirstSeen::Unrecorded,
+        )?;
+        assert_eq!(verified.context_term(), &genesis.term());
+        assert_ne!(verified.context_term(), &TERM);
         Ok(())
     }
 

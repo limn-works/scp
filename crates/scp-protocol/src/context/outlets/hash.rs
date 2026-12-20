@@ -68,18 +68,8 @@ pub enum OutletContext {
     /// `genesis_hash` (§5.16.6).
     Committed(HeldGenesis),
     /// A genesis outlet, whose own signature `genesis_hash` commits: the term
-    /// is `SHA-256("SCP-OUTLET-GENESIS-CONTEXT-V1:" || set_digest ||
-    /// rest_digest_0)`.
-    Genesis {
-        /// The genesis record's `set_digest` (§5.16.6).
-        set_digest: [u8; 32],
-        /// The genesis record's `rest_digest` computed with `params_hash`
-        /// replaced by SHA-256(`c_0`), where `c_0` is the RFC 8785 form of
-        /// the genesis `ContextParams` with each `outlets` entry's
-        /// signature replaced by 64 zero bytes
-        /// ([`super::OutletRegistrationHeader::encode_with_zeroed_signature`]).
-        rest_digest_0: [u8; 32],
-    },
+    /// is [`HeldGenesisOutletTerm::term`].
+    Genesis(HeldGenesisOutletTerm),
 }
 
 impl OutletContext {
@@ -88,16 +78,71 @@ impl OutletContext {
     pub fn term(&self) -> [u8; 32] {
         match self {
             Self::Committed(genesis) => *genesis.genesis_hash(),
-            Self::Genesis {
-                set_digest,
-                rest_digest_0,
-            } => Sha256::new()
-                .chain_update(OUTLET_GENESIS_CONTEXT_DOMAIN)
-                .chain_update(set_digest)
-                .chain_update(rest_digest_0)
-                .finalize()
-                .into(),
+            Self::Genesis(genesis) => genesis.term(),
         }
+    }
+}
+
+/// The two digests of a context's verified genesis record that a genesis
+/// outlet's context term hashes (§5.4.1, "Signature scope"; ADR-066 decision
+/// 42).
+///
+/// - `set_digest` is the genesis record's `set_digest` (§5.16.6).
+/// - `rest_digest_0` is the genesis record's `rest_digest` computed with
+///   `params_hash` replaced by SHA-256(`c_0`). `c_0` is the RFC 8785 form of
+///   the genesis `ContextParams` with each `outlets` entry's signature
+///   replaced by 64 zero bytes
+///   ([`super::OutletRegistrationHeader::encode_with_zeroed_signature`]).
+///
+/// Its fields are private and its only constructor is for tests, as
+/// [`HeldGenesis`]'s is. A receiver therefore cannot take the two digests from
+/// a peer or from the item that carried the header. The verified genesis
+/// record gains the production constructor, which computes both digests from
+/// that record's own bytes (RCTX-004). Code outside this crate cannot build
+/// the genesis variant from two byte arrays:
+///
+/// ```compile_fail,E0451
+/// use scp_protocol::context::outlets::{HeldGenesisOutletTerm, OutletContext};
+/// fn forge(set_digest: [u8; 32], rest_digest_0: [u8; 32]) -> OutletContext {
+///     OutletContext::Genesis(HeldGenesisOutletTerm { set_digest, rest_digest_0 })
+/// }
+/// ```
+///
+/// The positive control wraps a held value:
+///
+/// ```
+/// use scp_protocol::context::outlets::{HeldGenesisOutletTerm, OutletContext};
+/// fn wrap(held: HeldGenesisOutletTerm) -> OutletContext {
+///     OutletContext::Genesis(held)
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HeldGenesisOutletTerm {
+    set_digest: [u8; 32],
+    rest_digest_0: [u8; 32],
+}
+
+impl HeldGenesisOutletTerm {
+    /// A held genesis outlet term for tests and fuzz targets.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub const fn for_testing(set_digest: [u8; 32], rest_digest_0: [u8; 32]) -> Self {
+        Self {
+            set_digest,
+            rest_digest_0,
+        }
+    }
+
+    /// `SHA-256("SCP-OUTLET-GENESIS-CONTEXT-V1:" || set_digest ||
+    /// rest_digest_0)`.
+    #[must_use]
+    pub fn term(&self) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(OUTLET_GENESIS_CONTEXT_DOMAIN)
+            .chain_update(self.set_digest)
+            .chain_update(self.rest_digest_0)
+            .finalize()
+            .into()
     }
 }
 

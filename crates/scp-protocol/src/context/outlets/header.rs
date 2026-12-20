@@ -477,6 +477,7 @@ mod tests {
     use scp_crypto::p256::{P256SecretKey, SeedLabel, verify_prehash_strict};
 
     use super::*;
+    use crate::context::outlets::HeldGenesisOutletTerm;
     use crate::context::outlets::message_catalog::MessageTemplate;
     use crate::context::outlets::registry::{OutletCost, OutletSchema};
     use crate::context::outlets::{OutletRegistrationTerms, UnsignedOutletRegistration};
@@ -505,10 +506,10 @@ mod tests {
 
     /// Vector 101's genesis outlet context with `rest_digest_0`.
     fn genesis_context(rest_digest_0: &str) -> OutletContext {
-        OutletContext::Genesis {
-            set_digest: hash32(VECTOR_101_SET_DIGEST),
-            rest_digest_0: hash32(rest_digest_0),
-        }
+        OutletContext::Genesis(HeldGenesisOutletTerm::for_testing(
+            hash32(VECTOR_101_SET_DIGEST),
+            hash32(rest_digest_0),
+        ))
     }
 
     /// A context after genesis, for the headers these tests sign.
