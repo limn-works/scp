@@ -573,6 +573,36 @@ async fn closed_store_refuses_every_operation() -> TestResult {
     Ok(())
 }
 
+/// The close truncates the write-ahead log and closes the file's last
+/// connection, so `SQLite` removes the `-wal` file while the handle is still
+/// alive; the context host's `Stop` relies on it (RCTX-015).
+#[tokio::test]
+async fn close_removes_the_wal_file() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let config = config_in(&dir)?;
+    let mut wal = config.path.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    let mut store = create_context_store(&host, config).await?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
+    assert!(
+        wal.exists(),
+        "an open store in WAL mode keeps its -wal file"
+    );
+
+    store.close().await?;
+    assert!(
+        !wal.exists(),
+        "closing the last connection removes the -wal file"
+    );
+    drop(store);
+    Ok(())
+}
+
 /// A successful close drops the body, so the handle holds no key: the
 /// handle is `Closed`, a second close returns `Ok` and leaves it `Closed`,
 /// and an operation returns `StoreClosed`.

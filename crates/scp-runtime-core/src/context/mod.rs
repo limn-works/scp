@@ -38,6 +38,8 @@ pub mod app_sandbox;
 pub mod builder;
 pub mod domains;
 pub mod export_import;
+#[cfg(feature = "context-store")]
+pub mod host;
 pub mod manager_methods;
 pub mod params_validation;
 pub mod persistence;
