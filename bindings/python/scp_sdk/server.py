@@ -473,7 +473,7 @@ class Node:
         return self
 
     # ------------------------------------------------------------------
-    # Broadcast deployment lifecycle (SCP-296, spec §18.11.8)
+    # Broadcast deployment lifecycle (spec §18.11.8)
     # ------------------------------------------------------------------
 
     async def enable_site_projection(

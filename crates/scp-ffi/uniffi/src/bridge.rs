@@ -7397,7 +7397,7 @@ pub struct BatchPublishResult {
 // with client-side validation. It is NOT a UniFFI record to avoid type ambiguity with
 // the auto-generated ScpBindings.swift. The SDK types will be mapped to the Rust
 // `scp_node::projection::SiteConfig` at the FFI call site when lifecycle methods
-// are wired (SCP-295).
+// are wired.
 
 // ---------------------------------------------------------------------------
 // Free functions — membership queries (#387)

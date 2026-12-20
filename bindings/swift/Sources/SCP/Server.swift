@@ -106,7 +106,7 @@ public struct Relay: Sendable {
 /// methods ``startInMemory(scp:identity:)`` or
 /// ``startLocal(scp:dataDir:identity:passphrase:)`` to create an instance.
 ///
-/// Broadcast deployment lifecycle methods (SCP-296, spec section 18.11.8):
+/// Broadcast deployment lifecycle methods (spec section 18.11.8):
 /// ``enableSiteProjection``, ``commitDeploy``, ``rollbackDeploy``,
 /// ``disableSiteProjection``.
 ///
@@ -245,7 +245,7 @@ public struct Node: Sendable {
         await handle.httpUrl()
     }
 
-    // MARK: - Broadcast deployment lifecycle (SCP-296, spec section 18.11.8)
+    // MARK: - Broadcast deployment lifecycle (spec section 18.11.8)
 
     /// Activates HTTP broadcast projection for a context.
     ///

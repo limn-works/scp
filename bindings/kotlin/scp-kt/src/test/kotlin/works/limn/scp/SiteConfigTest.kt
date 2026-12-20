@@ -1,9 +1,9 @@
-// SiteConfigTest.kt — Unit tests for SiteConfig (SCP-293, spec §18.11.12)
+// SiteConfigTest.kt — Unit tests for SiteConfig (spec §18.11.12)
 //
 // Verifies construction, defaults, hostname validation (RFC 1123),
 // deploy retention count bounds, CSP validation, and JSON serialization.
 //
-// Provenance: spec §18.11.12, SCP-293
+// Provenance: spec §18.11.12
 
 package works.limn.scp
 
@@ -259,7 +259,7 @@ class SiteConfigTest {
         assertEquals("default-src 'self'", obj["csp_override"]?.jsonPrimitive?.content)
     }
 
-    // MARK: - Admission Validation (SCP-296)
+    // MARK: - Admission Validation
 
     @Test
     fun `valid admission open accepted`() {
@@ -295,7 +295,7 @@ class SiteConfigTest {
         }.also { assertTrue(it.message!!.contains("admission must be")) }
     }
 
-    // MARK: - BroadcastKeyHex Validation (SCP-296)
+    // MARK: - BroadcastKeyHex Validation
 
     @Test
     fun `valid 64-char hex accepted`() {

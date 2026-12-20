@@ -1,10 +1,10 @@
-// Provenance.kt — Kotlin SDK provenance wrappers (#421, SCP-RG-012)
+// Provenance.kt — Kotlin SDK provenance wrappers
 //
 // Wraps provenance-related UniFFI bridge functions as suspend functions
 // with proper dispatcher assignment per ADR-028. All FFI calls are
 // dispatched on Dispatchers.IO via the CoroutineBridge.
 //
-// Provenance: ADR-019 (Provenance Attachment), §24.3, SCP-RG-012
+// Provenance: ADR-019 (Provenance Attachment), §24.3
 
 package works.limn.scp
 

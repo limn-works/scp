@@ -1,5 +1,5 @@
 //! The owner's pure producer half (`09-security-model.md` §9.3.1, "What the
-//! owner's SDK does"), SCP-317 AC2, AC3 and AC5.
+//! owner's SDK does"), SCP-317 AC2 and AC3.
 //!
 //! Every AC3 case runs the owner's whole path through [`publish`]: the
 //! response is read, the verdict assembled and checked, and the entry string
@@ -592,11 +592,12 @@ fn assemble_verdict_matches_vector_87() -> TestResult {
     Ok(())
 }
 
-// ── AC5: renewal ────────────────────────────────────────────────────────────
+// ── §9.3.1 "What the owner's SDK does", re-attestation ──────────────────────
 
-/// AC5: the renewal deadline is `minted_at + device_attestation_max_age_secs`,
-/// saturating at `u64::MAX`, and it is the last second the owner's check (the
-/// reader's checks) passes the entry.
+/// §9.3.1 "What the owner's SDK does" (fourth item): the renewal deadline is
+/// `minted_at + device_attestation_max_age_secs`, saturating at `u64::MAX`, and
+/// it is the last second the owner's check (the reader's checks) passes the
+/// entry.
 #[test]
 fn renew_before_deadline_saturating() -> TestResult {
     let a = verifier_a()?;

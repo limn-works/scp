@@ -16,7 +16,6 @@ import Foundation
 ///
 /// - Spec section 19 (Economic Governance)
 /// - ADR-033 in `.docs/adrs/phase-3.md`
-/// - Story SCP-613
 public enum Economy {
     // MARK: - Cost Estimation (pure helpers)
 

@@ -585,12 +585,12 @@ fn flip_r_bit(signature: &mut [u8; 64]) {
 }
 
 rejection_cases! {
-    // AC32.
+    // §9.3.1 Play Integrity check 1.
     empty_packages_no_verifier_named: VerifierNamed => Unverifiable(U::NoVerifierNamed), |f| {
         f.policy.accepted_android_packages.clear();
         Ok(())
     };
-    // AC33.
+    // SCP-385 criterion 5.
     verdict_zero_bytes_absent: VerdictPresent => Unverifiable(U::VerdictAbsent), |f| {
         f.verdict_hook = |verdict| verdict.fill(0);
         Ok(())
@@ -621,7 +621,7 @@ rejection_cases! {
         f.token_issued_at = f.checked_at + 1;
         Ok(())
     };
-    // AC34.
+    // §9.3.1 Play Integrity check 2.
     package_hash_unmatched: Package => Rejected(R::PackageNotAccepted), |f| {
         f.package_hash = Sha256::digest(OTHER_PACKAGE).into();
         Ok(())
@@ -630,14 +630,16 @@ rejection_cases! {
         f.cert_digest = [0x99; 32];
         Ok(())
     };
+    // §9.3.1 Play Integrity check 3: elements match the package and the
+    // certificate, and none names the verdict's verifier.
     package_unnamed_verifier: Verifier => Unverifiable(U::VerdictFromUnnamedVerifier), |f| {
         let b = verifier_b()?;
         f.policy.accepted_android_packages = vec![package(PACKAGE, b.identifier)];
         f.key_states.push(b.resolved(NOW - 10)?);
         Ok(())
     };
-    // AC36, binding B4 part one: the verdict for this package is signed by
-    // the verifier another accepted package names.
+    // §9.3.1 Play Integrity check 3, binding B4 part one: the verdict for this
+    // package is signed by the verifier another accepted package names.
     verdict_signed_by_other_packages_verifier:
         Verifier => Unverifiable(U::VerdictFromUnnamedVerifier), |f| {
         let b = verifier_b()?;
@@ -648,7 +650,7 @@ rejection_cases! {
         f.key_states.push(b.resolved(NOW - 10)?);
         Ok(())
     };
-    // AC35.
+    // §9.3.1 Play Integrity check 4.
     checked_at_301_past_now_not_yet_valid: NotYetValid => Rejected(R::NotYetValid), |f| {
         f.checked_at = NOW + 301;
         Ok(())
@@ -664,7 +666,7 @@ rejection_cases! {
         f.now = Duration::new(NOW, 500_000_000);
         Ok(())
     };
-    // AC37.
+    // SCP-385 criterion 6.
     verifier_absent_from_list: VerifierKeyState => Unverifiable(U::VerifierKeyStateUnresolved), |f| {
         f.key_states.clear();
         Ok(())
@@ -681,12 +683,12 @@ rejection_cases! {
         f.key_states = vec![verifier_a()?.resolved(NOW - 300)?];
         Ok(())
     };
-    // AC38.
+    // SCP-386 criterion 1.
     subject_not_reader_identifier: Signature => Rejected(R::VerdictSignatureInvalid), |f| {
         f.signed.subject = fixture_identifier("the reader's own identifier");
         Ok(())
     };
-    // AC39.
+    // SCP-386 criterion 2.
     verdict_signature_flipped_bit: Signature => Rejected(R::VerdictSignatureInvalid), |f| {
         f.signature_hook = flip_r_bit;
         Ok(())
@@ -724,7 +726,8 @@ rejection_cases! {
 
 // ── Must-pass cases ─────────────────────────────────────────────────────────
 
-/// AC35: `checked_at` exactly the skew past the reader's time.
+/// §9.3.1 Play Integrity check 4: `checked_at` exactly the skew past the
+/// reader's time.
 #[test]
 fn checked_at_300_past_now_passes() -> TestResult {
     passes(|f| {
@@ -733,7 +736,8 @@ fn checked_at_300_past_now_passes() -> TestResult {
     })
 }
 
-/// AC35: the reader's time exactly `token_issued_at` plus the maximum age.
+/// §9.3.1 Play Integrity check 4: the reader's time exactly `token_issued_at`
+/// plus the maximum age.
 #[test]
 fn issued_exactly_max_age_ago_passes() -> TestResult {
     passes(|f| {
@@ -751,8 +755,8 @@ fn key_state_resolved_299_seconds_ago_passes() -> TestResult {
     })
 }
 
-/// AC34: two elements name one package and certificate with two verifiers,
-/// and a verdict from either passes.
+/// §9.3.1 Play Integrity check 2: two elements name one package and certificate
+/// with two verifiers, and a verdict from either passes.
 #[test]
 fn package_two_verifiers_accepts_either() -> TestResult {
     passes(|f| {
@@ -774,9 +778,9 @@ fn package_two_verifiers_accepts_either() -> TestResult {
     })
 }
 
-/// AC39: after Vector 69's rotation and after Vector 54's recovery, a verdict
-/// under the new Current `#active` key passes, which makes each rotation case
-/// fail on the key alone.
+/// SCP-386 criterion 2: after Vector 69's rotation and after Vector 54's
+/// recovery, a verdict under the new Current `#active` key passes, which makes
+/// each rotation case fail on the key alone.
 #[test]
 fn signed_by_current_active_after_rotation_passes() -> TestResult {
     passes(|f| {
@@ -830,10 +834,10 @@ fn token_issued_at_equals_checked_at_passes() -> TestResult {
     })
 }
 
-/// AC38: the preimage's `subject` is the identifier being read. The reader
-/// takes no identifier of its own, so a reader whose identifier differs from
-/// the subject reads a verdict over the subject as `Verified`; the case
-/// `subject_not_reader_identifier` shows a verdict over the reader's own
+/// SCP-386 criterion 1: the preimage's `subject` is the identifier being read.
+/// The reader takes no identifier of its own, so a reader whose identifier
+/// differs from the subject reads a verdict over the subject as `Verified`; the
+/// case `subject_not_reader_identifier` shows a verdict over the reader's own
 /// identifier fails.
 #[test]
 fn subject_differs_from_reader_identifier_passes() -> TestResult {
@@ -883,9 +887,11 @@ fn prerequisite_fails_closed() {
 
 // ── Spec 25 §25.35 Vector 87 ────────────────────────────────────────────────
 
-/// AC33: the verdict splits into Vector 87's fields, and check 6's preimage,
-/// recomputed from that verdict, the reader's `D` and the token, is Vector
-/// 87's 238 bytes and digest.
+/// §9.3.1 Play Integrity check 6 and spec 25 §25.35 Vector 87: the verdict
+/// splits into Vector 87's fields, and check 6's preimage, recomputed from that
+/// verdict, the reader's `D` and the token, is Vector 87's 238 bytes and
+/// digest. The last assertions show a verdict of 175 or 177 bytes does not
+/// parse (SCP-385 criterion 5).
 #[test]
 fn verdict_preimage_238_bytes_matches_generator() -> TestResult {
     let verdict_bytes = hex::decode(V87_VERDICT)?;
@@ -924,10 +930,10 @@ fn verdict_preimage_238_bytes_matches_generator() -> TestResult {
     Ok(())
 }
 
-/// AC39: Vector 87's signature verifies through check 6's verification under
-/// a key state whose Current `#active` key is §25.2's reference key, and fails
-/// in its high-`s` form and under Vector 41's state, where the reference key
-/// is a root member and not `#active`.
+/// SCP-386 criterion 2: Vector 87's signature verifies through check 6's
+/// verification under a key state whose Current `#active` key is §25.2's
+/// reference key, and fails in its high-`s` form and under Vector 41's state,
+/// where the reference key is a root member and not `#active`.
 #[test]
 fn generator_verdict_signature_verifies() -> TestResult {
     let resolved = reference_active_state([0x51; 32], bytes32(REFERENCE_SEED)?)?;

@@ -1197,7 +1197,7 @@ public extension Context {
 
 // MARK: - Participation Requirements (Bridge)
 
-// MARK: - SiteConfig (SCP-293, spec §18.11.12)
+// MARK: - SiteConfig (spec §18.11.12)
 
 /// Node-local site configuration for broadcast projection (spec section 18.11.12).
 ///
@@ -1209,7 +1209,6 @@ public extension Context {
 /// ## Provenance
 ///
 /// - Spec section 18.11.12 (Site Projection Configuration)
-/// - SCP-293
 public struct SiteConfig: Sendable, Equatable {
     /// Virtual host hostname (e.g., `"mysite.example.com"`). RFC 1123 validated.
     public let hostname: String
@@ -1360,7 +1359,7 @@ public struct SiteConfig: Sendable, Equatable {
     }
 }
 
-// MARK: - Projection Parameter Validation (SCP-296 post-merge audit)
+// MARK: - Projection Parameter Validation
 
 /// Validates an admission policy string before FFI.
 ///

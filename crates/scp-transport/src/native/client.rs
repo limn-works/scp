@@ -1437,7 +1437,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Blob integrity verification tests (SCP-193)
+    // Blob integrity verification tests
     // -----------------------------------------------------------------------
 
     /// Helper: creates a `ClientInner` and a sibling subscription map with a
@@ -1816,7 +1816,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Pending request timeout cleanup tests (SCP-196)
+    // Pending request timeout cleanup tests
     // -----------------------------------------------------------------------
 
     /// Starts a WebSocket server that accepts connections and upgrades them

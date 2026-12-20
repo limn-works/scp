@@ -41,9 +41,11 @@ import java.security.MessageDigest
  * verifier, named in the context's `accepted_android_packages`, to decode the
  * token and sign a verdict, and requires each reader to check that verdict.
  * §9.3.1 of `09-security-model.md` defines the procedure. No code implements
- * the verifier, the producer that publishes the token and verdict, or the
- * reader yet: story SCP-318 tracks the reference verifier, SCP-317 the
- * producer, and SCP-316 the reader.
+ * the verifier yet; story SCP-318 tracks the reference verifier. The Rust
+ * module `scp_protocol::trust::device_attestation` holds the pure half of the
+ * producer that publishes the token and verdict (SCP-317) and the reader's
+ * checks (SCP-316 and SCP-383 to SCP-386), and no production path calls
+ * either yet.
  *
  * See ADR-027 in `.docs/adrs/phase-6.md` and `crates/scp-ffi/uniffi/src/lib.rs`
  * `DeviceAttestationProvider`.

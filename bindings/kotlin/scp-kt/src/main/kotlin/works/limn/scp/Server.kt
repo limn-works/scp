@@ -133,7 +133,7 @@ interface ServerBindings {
      */
     fun nodeShutdown(handleJson: String)
 
-    // Broadcast deployment lifecycle (SCP-296, spec section 18.11.8)
+    // Broadcast deployment lifecycle (spec section 18.11.8)
 
     /**
      * Activates HTTP broadcast projection for a context.
@@ -416,7 +416,7 @@ class Node internal constructor(
      */
     suspend fun httpUrl(): String? = bridge.httpUrl(this)
 
-    // Broadcast deployment lifecycle (SCP-296, spec section 18.11.8)
+    // Broadcast deployment lifecycle (spec section 18.11.8)
 
     /**
      * Activates HTTP broadcast projection for a context.
@@ -766,7 +766,7 @@ class ServerBridge internal constructor(
             bindings.nodeHttpUrl(node.handleJson)
         }
 
-    // Broadcast deployment lifecycle (SCP-296, spec section 18.11.8)
+    // Broadcast deployment lifecycle (spec section 18.11.8)
 
     /**
      * Activates HTTP broadcast projection for a context.

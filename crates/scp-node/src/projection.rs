@@ -8014,7 +8014,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // E2E workflow: broadcast content delivery lifecycle (SCP-298)
+    // E2E workflow: broadcast content delivery lifecycle
     // -----------------------------------------------------------------------
 
     /// Asserts all 8 security headers are present on a response.
@@ -8124,7 +8124,7 @@ mod tests {
         }
     }
 
-    /// Full lifecycle: publish, commit, serve, update, rollback (SCP-298).
+    /// Full lifecycle: publish, commit, serve, update, rollback.
     #[tokio::test]
     async fn site_e2e_publish_commit_serve_rollback() {
         let key = generate_broadcast_key("did:dht:alice");
@@ -8230,7 +8230,7 @@ mod tests {
         assert_security_headers(&headers);
     }
 
-    /// Gated variant: publish, commit, serve with UCAN auth, rollback (SCP-298).
+    /// Gated variant: publish, commit, serve with UCAN auth, rollback.
     #[tokio::test]
     async fn site_e2e_gated_publish_commit_serve_rollback() {
         let key = generate_broadcast_key("did:dht:alice");

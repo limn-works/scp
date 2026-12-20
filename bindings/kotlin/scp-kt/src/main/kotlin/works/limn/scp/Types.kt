@@ -352,7 +352,7 @@ class ScopedHandle internal constructor(
 }
 
 // ---------------------------------------------------------------------------
-// Broadcast Site Configuration (SCP-293, spec §18.11.12)
+// Broadcast Site Configuration (spec §18.11.12)
 // ---------------------------------------------------------------------------
 
 /**
@@ -579,7 +579,7 @@ data class TestVector(
 )
 
 // ---------------------------------------------------------------------------
-// Projection Parameter Validation (SCP-296 post-merge audit)
+// Projection Parameter Validation
 // ---------------------------------------------------------------------------
 
 private val HEX_64_REGEX = Regex("^[0-9a-fA-F]{64}\$")

@@ -1,8 +1,8 @@
-// ServerTest.kt -- Unit tests for Node broadcast deployment lifecycle (SCP-296)
+// ServerTest.kt -- Unit tests for Node broadcast deployment lifecycle
 //
 // Tests use stub ServerBindings; no Rust binary required.
 //
-// Provenance: spec section 18.11.8, SCP-296
+// Provenance: spec section 18.11.8
 
 package works.limn.scp
 

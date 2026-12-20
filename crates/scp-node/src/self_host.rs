@@ -1636,7 +1636,7 @@ where
 /// sequence guard) and resolve via the same DHT client the node uses. Each arm
 /// builds a `DualLayerResolver` over the concrete `DidDht`'s shared
 /// `cache()`/`dht_client()`, then lowers it to the object-safe governance
-/// `KeyResolver` (ADR-053 / spec §10.17, SHB-002). The two DHT modes produce
+/// `KeyResolver` (ADR-053 / spec §10.17). The two DHT modes produce
 /// DIFFERENT concrete DID-method types (`DidDht<DisabledDhtClient>` /
 /// `DidDht<InMemoryDhtClient>` / `DidDht<PkarrDhtClient>`), so the rest of the
 /// flow is generic over `D` and called from each arm.
@@ -1715,7 +1715,7 @@ where
 /// [`KeyResolver`](scp_core::context::governance::KeyResolver) over a
 /// [`DualLayerResolver`](scp_identity::DualLayerResolver) that SHARES the node's
 /// [`DidCache`](scp_identity::DidCache) and resolves via the node's `dht_client`
-/// (ADR-053 / spec §10.17, SHB-002).
+/// (ADR-053 / spec §10.17).
 ///
 /// Sharing the cache is load-bearing: the cache-level sequence check inside
 /// [`resolve`](scp_identity::resolver::DidResolver::resolve) is the authoritative
@@ -3883,7 +3883,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Co-located participant KeyResolver (ADR-053 / spec §10.17, SHB-002)
+    // Co-located participant KeyResolver (ADR-053 / spec §10.17)
     //
     // Proves the bundled self-host participant's governance resolver is the REAL
     // document-derived resolver — it resolves a registered DID's #active key and
@@ -3935,7 +3935,7 @@ mod tests {
         (did, active_public)
     }
 
-    /// SHB-002: the co-located participant's `KeyResolver`, built via
+    /// The co-located participant's `KeyResolver`, built via
     /// [`colocated_document_vm_key_resolver`] over a `DualLayerResolver` sharing an
     /// in-memory DHT + cache, resolves a registered DID's `#active` key and
     /// returns `None` for an unknown DID — proving it is the REAL

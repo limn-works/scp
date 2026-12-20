@@ -1,10 +1,10 @@
-// Discovery.kt — Kotlin SDK discovery wrappers (#421, SCP-RG-012)
+// Discovery.kt — Kotlin SDK discovery wrappers
 //
 // Wraps discovery-related UniFFI bridge functions as suspend functions
 // with proper dispatcher assignment per ADR-028. All FFI calls are
 // dispatched on Dispatchers.IO via the CoroutineBridge.
 //
-// Provenance: §6.2.2 (Protocol-Level Discovery), SCP-RG-012
+// Provenance: §6.2.2 (Protocol-Level Discovery)
 
 package works.limn.scp
 

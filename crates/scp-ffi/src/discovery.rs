@@ -181,7 +181,7 @@ pub fn py_discovery_normalize_address(address: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// context_discover — DHT-based context discovery (SCP-336)
+// context_discover — DHT-based context discovery
 // ---------------------------------------------------------------------------
 
 // `map_discovery_source` and `discovery_result_to_json` live in scp-ffi-common.

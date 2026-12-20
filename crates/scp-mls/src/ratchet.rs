@@ -266,7 +266,7 @@ mod tests {
     /// the epoch, Bob sends a message encrypted under the old epoch (within
     /// the 30s grace window), and Alice can still decrypt it.
     ///
-    /// **Documented finding (SCP-171, issue #324):** `OpenMLS`'s
+    /// **Documented finding:** `OpenMLS`'s
     /// `merge_staged_commit()` and `merge_pending_commit()` automatically
     /// call `delete_previous_epoch_keypairs()`, which removes the previous
     /// epoch's encryption key pairs. However, `max_past_epochs = 2` ensures

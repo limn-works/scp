@@ -1,9 +1,9 @@
-// Sync.kt — Kotlin SDK sync/offline wrappers (#421, #528, SCP-RG-012)
+// Sync.kt — Kotlin SDK sync/offline wrappers
 //
 // Wraps sync-related UniFFI bridge functions as suspend functions
 // with proper dispatcher assignment per ADR-028.
 //
-// Provenance: §23.6 (Conflict Resolution), §23.11-23.13, SCP-RG-012
+// Provenance: §23.6 (Conflict Resolution), §23.11-23.13
 
 package works.limn.scp
 

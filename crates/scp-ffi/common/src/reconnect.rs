@@ -180,7 +180,7 @@ async fn shared_routing_id(supervisor: &Supervisor, context_id: &str) -> Routing
 /// (`SHA-256(serialized outer envelope)`) so cross-relay dedup keys
 /// match. `stored_at` is set to the local receive time (`now`) — the
 /// relay-assigned timestamp is not carried on the wire and is not
-/// trusted for protocol decisions (§9.8.3; SCP-182). `epoch` is
+/// trusted for protocol decisions (§9.8.3). `epoch` is
 /// `None`: the MLS epoch of an opaque application message is only
 /// known after decryption (which the actor performs in Phase 2).
 ///

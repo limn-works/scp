@@ -1,13 +1,13 @@
 /**
- * Unit tests for Node broadcast deployment lifecycle (SCP-296), and for
+ * Unit tests for Node broadcast deployment lifecycle, and for
  * `SCP.nodeStart` and `NodeStartConfig` (SCP-324).
  *
- * The SCP-296 tests and the nodeStart config and error-table tests mock the
+ * The lifecycle tests and the nodeStart config and error-table tests mock the
  * native addon. The last nodeStart block, which also starts the dev pair
  * (SCP-327), runs against the built napi addon and skips itself when none is
  * installed.
  *
- * See spec section 18.11.8 and `.docs/prds/http-features.json` SCP-296.
+ * See spec section 18.11.8.
  */
 
 import { afterAll, beforeAll, describe, expect, it, mock } from "bun:test";
@@ -95,7 +95,7 @@ function createMockHandle(): MockNodeHandle {
 // native addon loading, we test the lifecycle method signatures and validation
 // at the type level and through integration patterns.
 
-describe("Node lifecycle methods (SCP-296)", () => {
+describe("Node lifecycle methods", () => {
   // We test the method signatures exist and the type constraints are correct.
   // Full integration tests require a running native addon (see real-napi.test.ts).
 

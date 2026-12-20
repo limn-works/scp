@@ -3,9 +3,8 @@
 //! store retains it.
 //!
 //! Sources: `09-security-model.md` §9.7.1 log-anchored and current-key rows;
-//! §9.7.4.2 R8; §9.5.2 **`ContextOperatorBinding`** "Class"; §9.6.3 "The
-//! binding" and "The record"; `03-identity.md` §3.10.10 `ResolvedState`,
-//! `RetainedLog` and `RetainedChain`; §9.10.12.
+//! §9.7.4.2 R8; §9.6.3 "The binding" and "The record"; `03-identity.md`
+//! §3.10.10 `ResolvedState`, `RetainedLog` and `RetainedChain`; §9.10.12.
 //!
 //! A verifier that takes a bare key trusts its caller to have read the key
 //! at the right position of the right identity's log. These functions read

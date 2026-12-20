@@ -4,7 +4,7 @@
 // IdentityAdvancedBindings with correct argument forwarding, return value
 // propagation, and error handling.
 //
-// Provenance: SCP-RG-019, §3.2 (Key Custody), §3.2.1 (Key Custody Migration),
+// Provenance: §3.2 (Key Custody), §3.2.1 (Key Custody Migration),
 //   §3.4 (Linking Identities), ADR-039 (Shared-DID Agent Binding)
 
 package works.limn.scp.bridge

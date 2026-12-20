@@ -126,7 +126,7 @@ struct BuiltNode {
 impl BuiltNode {
     /// Builds the co-located participant's REAL document-derived governance
     /// `KeyResolver` over a `DualLayerResolver` that SHARES this node's DHT
-    /// client and `DidCache` (ADR-053 / spec §10.17, SHB-002) — the same shape
+    /// client and `DidCache` (ADR-053 / spec §10.17) — the same shape
     /// the production `host_site` path uses, never the `|_, _| None` stub.
     fn key_resolver(&self) -> scp_core::context::governance::KeyResolver {
         let resolver = Arc::new(scp_identity::DualLayerResolver::without_healing(
@@ -263,7 +263,7 @@ fn event_log_over(
 async fn self_host_deploys_embedded_site_and_serves_index_over_http() {
     let built = build_self_host_node().await;
     // The REAL document-derived governance resolver, sharing the node's cache +
-    // DHT client (ADR-053 / spec §10.17, SHB-002).
+    // DHT client (ADR-053 / spec §10.17).
     let key_resolver = built.key_resolver();
     let BuiltNode {
         node,
@@ -919,7 +919,7 @@ async fn self_host_shares_single_root_storage_handle_and_serves() {
 
     // -- Custody + DID method (offline in-memory DHT), as in `build_self_host_node`.
     //    Retain clones of the DHT client + cache so the co-located participant's
-    //    governance resolver shares them (ADR-053 / spec §10.17, SHB-002). --
+    //    governance resolver shares them (ADR-053 / spec §10.17). --
     let custody = build_custody(&storage_dir, &storage_key).await;
     let dht_client = Arc::new(InMemoryDhtClient::new());
     let cache = Arc::new(DidCache::new());
@@ -963,7 +963,7 @@ async fn self_host_shares_single_root_storage_handle_and_serves() {
     );
 
     // -- The REAL document-derived governance resolver over the node's shared
-    //    DHT client + cache (ADR-053 / spec §10.17, SHB-002). --
+    //    DHT client + cache (ADR-053 / spec §10.17). --
     let key_resolver = {
         let resolver = Arc::new(scp_identity::DualLayerResolver::without_healing(
             Arc::new(scp_identity::resolver::NoOpRelayQuerier),
