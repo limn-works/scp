@@ -1115,28 +1115,48 @@ mod tests {
         }
     }
 
-    /// Five 32-byte fixtures standing for founding evidence's `g`, `c`, `si`,
-    /// `se` and `bh`; the carrier reads them as opaque fields.
-    fn evidence_head() -> [[u8; 32]; 5] {
+    /// The bytes of `SE`: a chain entry at position 1 with no record
+    /// signature, the shortest `se` the evidence codec decodes.
+    const SE_LEN: usize = 108;
+
+    /// Founding evidence's `g`, `c`, `si`, `se` and `bh`: four 32-byte
+    /// fixtures and, as `se`, a [`SE_LEN`]-byte chain entry whose fields are
+    /// fixtures. The carrier reads them as opaque fields.
+    fn evidence_head() -> [Vec<u8>; 5] {
+        let mut se = fixture("carrier genesis record").to_vec();
+        se.extend_from_slice(&1u64.to_be_bytes());
+        se.extend_from_slice(&fixture("carrier start item"));
+        se.extend_from_slice(&fixture("carrier start entry"));
+        se.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(se.len(), SE_LEN);
         [
-            fixture("carrier genesis record"),
-            fixture("carrier params"),
-            fixture("carrier start item"),
-            fixture("carrier start entry"),
-            fixture("carrier baseline hash form"),
+            fixture("carrier genesis record").to_vec(),
+            fixture("carrier params").to_vec(),
+            fixture("carrier start item").to_vec(),
+            se,
+            fixture("carrier baseline hash form").to_vec(),
         ]
     }
 
-    fn head_refs(head: &[[u8; 32]; 5]) -> [&[u8]; 5] {
-        head.each_ref().map(<[u8; 32]>::as_slice)
+    fn head_refs(head: &[Vec<u8>; 5]) -> [&[u8]; 5] {
+        head.each_ref().map(Vec::as_slice)
     }
 
     /// Founding evidence of `head`'s fields and a `v` holding fields 1 and 7
     /// (the fixtures "carrier governance state" and "carrier host
-    /// assignments") and field 8 of `filler` bytes 0x6f. With 32-byte head
-    /// fields it is 277 + `filler` bytes, so a `filler` of 260,844 makes it
-    /// 261,121 bytes, one past one chunk; Vector 120 builds its record here
-    /// too.
+    /// assignments") and field 8 of `filler` bytes 0x6f. With
+    /// [`evidence_head`]'s fields it is [`EVIDENCE_FIXED`] + `filler` bytes,
+    /// so a `filler` of [`ONE_PAST_A_CHUNK`] makes it 261,121 bytes, one past
+    /// one chunk; Vector 120 builds its record here too.
+    /// The bytes of [`evidence`] over [`evidence_head`] other than `filler`:
+    /// the tag, five length-prefixed head fields, and `v` with its own
+    /// framing and two 32-byte fields.
+    const EVIDENCE_FIXED: usize = 1 + 5 * 4 + 4 * 32 + SE_LEN + 4 + 4 + 2 * (8 + 32) + 8;
+
+    /// The `filler` that makes [`evidence`] over [`evidence_head`]
+    /// `MAX_RECORD_CHUNK_BYTES` + 1 bytes.
+    const ONE_PAST_A_CHUNK: usize = MAX_RECORD_CHUNK_BYTES + 1 - EVIDENCE_FIXED;
+
     fn evidence(head: &[&[u8]; 5], filler: usize) -> TestResult<FoundingEvidence> {
         Ok(FoundingEvidence::new(FoundingEvidenceFields {
             g: head[0].to_vec(),
@@ -1162,7 +1182,7 @@ mod tests {
         seal: &dyn RecordSeal<FoundingEvidenceKind>,
         read: CarrierRead<'a>,
     ) -> TestResult<(FirstBlob<'a>, Vec<PostedChunk>)> {
-        let evidence = evidence(&head_refs(&evidence_head()), 260_844)?;
+        let evidence = evidence(&head_refs(&evidence_head()), ONE_PAST_A_CHUNK)?;
         let PostedRecord::Chunked { first_blob, chunks } = CarrierRecord::FoundingEvidence {
             evidence: &evidence,
             seal,
@@ -1362,8 +1382,9 @@ mod tests {
     /// and the reader refuses a first blob carrying it.
     #[test]
     fn head_bound_round_trips_at_each_side() -> TestResult {
-        // A is five 4-byte length prefixes, `g`, and four 32-byte fields.
-        let others = 4 * 5 + 4 * 32;
+        // A is five 4-byte length prefixes, `g`, three 32-byte fields and
+        // `se`.
+        let others = 4 * 5 + 3 * 32 + SE_LEN;
         let head = evidence_head();
         for head_len in [
             MAX_RECORD_HEAD_BYTES - 1,
@@ -1446,7 +1467,7 @@ mod tests {
             (2 * max, 2),
             (2 * max + 1, 3),
         ] {
-            let evidence = evidence(&head_refs(&evidence_head()), len - 277)?;
+            let evidence = evidence(&head_refs(&evidence_head()), len - EVIDENCE_FIXED)?;
             let record = evidence.encode()?;
             assert_eq!(record.len(), len);
             let posted = CarrierRecord::FoundingEvidence {
@@ -1568,7 +1589,7 @@ mod tests {
             first.authorize().map(|head| head.chunk_routes()).err(),
             Some(CarrierError::HeadCheckFailed)
         );
-        let expected: Vec<Vec<u8>> = evidence_head().iter().map(|f| f.to_vec()).collect();
+        let expected: Vec<Vec<u8>> = evidence_head().to_vec();
         assert_eq!(*refusing.seen.borrow(), vec![expected]);
 
         let (first, chunks) = evidence_posted(&PlainSeal, evidence_read(&PlainSeal))?;
@@ -1695,7 +1716,7 @@ mod tests {
         );
         head.accept_chunk(1, &chunks[1].blob)?;
         head.accept_chunk(0, &chunks[0].blob)?;
-        let record = evidence_record(&head_refs(&evidence_head()), 260_844)?;
+        let record = evidence_record(&head_refs(&evidence_head()), ONE_PAST_A_CHUNK)?;
         assert_eq!(head.finish()?, record);
         Ok(())
     }
@@ -1796,11 +1817,11 @@ mod tests {
 
     #[test]
     fn a_differs_from_r_rejected() -> TestResult {
-        let record = evidence_record(&head_refs(&evidence_head()), 260_844)?;
+        let record = evidence_record(&head_refs(&evidence_head()), ONE_PAST_A_CHUNK)?;
         for differing in 0..5 {
             let mut head = evidence_head();
             head[differing][0] ^= 0x01;
-            let refs: Vec<&[u8]> = head.iter().map(<[u8; 32]>::as_slice).collect();
+            let refs: Vec<&[u8]> = head.iter().map(Vec::as_slice).collect();
             assert_eq!(
                 reassembled(&record, &refs)?.finish(),
                 Err(CarrierError::FieldMismatch(differing)),
@@ -1813,7 +1834,7 @@ mod tests {
     #[test]
     fn finish_refuses_a_record_that_is_not_founding_evidence() -> TestResult {
         let head = evidence_head();
-        let refs: Vec<&[u8]> = head.iter().map(<[u8; 32]>::as_slice).collect();
+        let refs: Vec<&[u8]> = head.iter().map(Vec::as_slice).collect();
         let mut observation = vec![0x03];
         for field in [vec![0x65; MAX_RECORD_CHUNK_BYTES], b"item".to_vec()] {
             observation.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
@@ -1885,7 +1906,7 @@ mod tests {
         let c = spec_block("c (2253 bytes):")?.into_bytes();
         assert_eq!((g.len(), c.len()), (446, 2253));
         let fixtures = evidence_head();
-        evidence(&[&g, &c, &fixtures[2], &fixtures[3], &fixtures[4]], 258_209)
+        evidence(&[&g, &c, &fixtures[2], &[], &fixtures[4]], 258_241)
     }
 
     /// Spec 25 Vector 120: founding evidence one byte past one chunk, posted
@@ -1898,7 +1919,7 @@ mod tests {
         assert_eq!(record.len(), 261_121);
         assert_eq!(
             hex::encode(Evidence::Founding(evidence.clone()).hash()?),
-            "5ecb57ab0d834126dcf2a580cc70ecadd45497f17e1bb04867cb9a6e44129227"
+            "37b919aefb7d26cb5aa90d803d0a8a67ff17bb5fa623134e1afce7d02a9fb2f4"
         );
 
         let key = fixture_key();
@@ -1922,19 +1943,19 @@ mod tests {
         else {
             return Err("Vector 120's record was posted whole".into());
         };
-        assert_eq!(first_blob.len(), 2944);
+        assert_eq!(first_blob.len(), 2912);
         assert_eq!(
             sha256_hex(&first_blob),
-            "0dc0634d1f392ef1531170c4febd8dc34df38036fa7f1766828bc2b5ec424f3d"
+            "e154588b7c6276ba5f1f9b5466110170e7a20196ad7d938b4857d58d9d4fec33"
         );
         let expected_chunks = [
             (
-                "60712b80f23b63fbcfcd1e7bd4620d0764b819d4690741d221fe81db063bd922",
+                "46bf3fe154737e93ae0eff2aec187c809fb1629ada4993faeea2fe26dd0d5baf",
                 261_168,
-                "e984b4298994230f5d0232442a16990795ac46f74b6b4b6e467cba5f08589ff5",
+                "a3725f533e826ae474b25ea2eb857d62c5e1cf64882be93a1056c0eb62b9ac11",
             ),
             (
-                "b2f8e232a9f2ee537088d7903a972341a382718aa1f52607bc86bd69eb57c2c1",
+                "deab8cdae151d2e2f65886fb780bdad604858223a5953983c036223ad19db378",
                 49,
                 "20578162ed575b928071a0600de4a91220d2df42058d97bffb1e91a865e4ef34",
             ),
@@ -1950,22 +1971,22 @@ mod tests {
 
         let seal = EvidenceSeal::new(&key, genesis_hash);
         let opened = seal.0.open(SealLabel::Evidence, &first_blob)?;
-        assert_eq!(opened.len(), 2896);
+        assert_eq!(opened.len(), 2864);
         assert_eq!(
             sha256_hex(&opened),
-            "34e66efad38528ef6d425b227319f0119508bdc8fb48e723cab2be8d99784753"
+            "df23c0cfb532cdc13c1ca9b4ad86ef9634c230d9b566598b0be915c4e8b17af4"
         );
         let ReadPost::First(first) = evidence_read(&seal).read(&first_blob)? else {
             return Err("Vector 120's first blob read as a single blob".into());
         };
         assert_eq!(
             hex::encode(&opened[opened.len() - 76..]),
-            "000000000003fc0100000002e984b4298994230f5d0232442a16990795ac46f74b6b4b6e467cba5f08589ff5\
+            "000000000003fc0100000002a3725f533e826ae474b25ea2eb857d62c5e1cf64882be93a1056c0eb62b9ac11\
              20578162ed575b928071a0600de4a91220d2df42058d97bffb1e91a865e4ef34"
         );
         assert_eq!(
             hex::encode(first.manifest_hash),
-            "25c5d79b8c901d9e176165afeffcb9cf9d7fdfa47c59e9704400dae5a5eef303"
+            "b5d9e3cd6b87f66e0091365aea0a3141f1b3e2121916a334c90083727556d55f"
         );
         let head: Vec<Vec<u8>> = evidence.head_fields().iter().map(|f| f.to_vec()).collect();
         assert_eq!(first.head_fields(), head.as_slice());
@@ -2029,7 +2050,7 @@ mod tests {
     fn a_chunk_does_not_open_as_the_blob_at_the_route() -> TestResult {
         let key = fixture_key();
         let seal = evidence_seal(&key);
-        let evidence = evidence(&head_refs(&evidence_head()), 260_844)?;
+        let evidence = evidence(&head_refs(&evidence_head()), ONE_PAST_A_CHUNK)?;
         let PostedRecord::Chunked { first_blob, chunks } = CarrierRecord::FoundingEvidence {
             evidence: &evidence,
             seal: &seal,
