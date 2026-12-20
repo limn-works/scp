@@ -2684,6 +2684,7 @@ A running context founds its context's MLS group with a leaf of its own, its con
 - A host key carries no per-context scope. One host key serves every context that its operator assigns to its host computer.
 - An identity may list several host keys `Current` at once.
 - An operator lists, rotates and retires its host keys with `03-identity.md` §3.10.10's `add_host_key`, `rotate_host_key` and `retire_host_key`, each a `KeyState` its standing root signs.
+- A host key's fingerprint is `host_key_fingerprint`, the first 20 bytes of `SHA-256("SCP-HOST-KEY-FINGERPRINT-V1:" ‖ operator (32) ‖ host_key (33) ‖ host_wrap_key (33))`, where `operator` is the identity that lists the pair, in the form a host assignment carries. It has that one 20-byte form wherever it is displayed, passed or compared. `host_key_generate(operator)` returns it beside the pair's public keys, and the host surface displays it. `add_host_key` and `rotate_host_key` take, as a required argument, the fingerprint the caller read from the generating host computer, and refuse a pair whose fingerprint for the listing identity differs (`03-identity.md` §3.10.10).
 - A host key attests only a context leaf (§5.16.3) and signs only records of contexts that its operator's host assignments name. No member treats a host key as its operator's member device.
 
 **Host assignment.** An operator names, in a host assignment, a host key and host wrapping key that one context runs under:
