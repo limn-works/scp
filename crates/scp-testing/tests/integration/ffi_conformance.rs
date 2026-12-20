@@ -461,7 +461,7 @@ impl<'ast> Visit<'ast> for FnCollector {
 // SCP bridge outlet (PyO3, NAPI, UniFFI) accepts the macro on
 // any visibility (pub, pub(crate), naked fn). PyO3 even has many real
 // examples of `#[pyfunction] fn name(...)` without `pub` — see
-// `runtime_is_initialized` / `version` / `shutdown_runtime` in
+// `runtime_is_initialized` / `version` in
 // `crates/scp-ffi/src/lib.rs`. Visibility controls Rust-internal access; the
 // macro generates a separate language-callable wrapper that exports
 // regardless. The phantom-alias attack surface this PR closes is "alias

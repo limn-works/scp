@@ -36,9 +36,7 @@
 //!
 //! # Shutdown
 //!
-//! A Python `atexit` handler calls `shutdown_runtime()`, which sleeps 100 ms
-//! on the runtime with the GIL released so cooperative tasks can observe
-//! shutdown, and waits on nothing else. Rust never drops a `static`, so the
+//! The module registers no exit hook. Rust never drops a `static`, so the
 //! runtime in `RUNTIME` is never dropped and its tasks are never awaited:
 //! worker threads can still be running SCP code when C `exit` runs.
 //!
@@ -77,7 +75,6 @@ pub mod economy;
 use scp_alloc as _;
 
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use pyo3::prelude::*;
 
@@ -118,10 +115,6 @@ pub mod testing;
 
 /// Global tokio runtime, created once at module import.
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
-/// Brief drain window for in-flight tokio tasks during Python atexit.
-/// Kept short (100ms) to avoid blocking the Python GIL unnecessarily.
-const SHUTDOWN_DRAIN: Duration = Duration::from_millis(100);
 
 /// Returns a reference to the shared tokio runtime.
 ///
@@ -200,43 +193,6 @@ fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Signals the tokio runtime to begin graceful shutdown.
-///
-/// Phase D (#1695) removed the default bridge instance. This function now
-/// only drains in-flight tokio tasks that are not owned by any live
-/// `PyScp` handle; per-instance shutdown is the caller's responsibility via
-/// `SCP.shutdown(timeout_millis)`.
-///
-/// This function is idempotent — calling it after the runtime is already
-/// shut down (or before it was initialized) is a no-op. `timeout_millis`
-/// is retained for API stability and ignored post-demolition.
-#[pyfunction]
-fn shutdown_runtime(py: Python<'_>, _timeout_millis: u64) {
-    // Give in-flight tokio tasks a brief drain window. 100ms is sufficient
-    // for cooperative tasks to observe shutdown. The GIL is released for the
-    // drain so a task that calls back into Python can finish. An absent
-    // runtime is a no-op, so this does not go through `block_on_released`,
-    // which fails on an absent runtime.
-    if let Some(rt) = RUNTIME.get() {
-        py.allow_threads(|| drain_runtime(rt));
-    }
-}
-
-/// Sleeps [`SHUTDOWN_DRAIN`] on `rt` from a thread outside any runtime.
-///
-/// The sleep is built inside the `async` block, on the runtime: a
-/// `tokio::time::sleep` built on the calling thread needs a current runtime
-/// and panics on the atexit thread, which has none.
-fn drain_runtime(rt: &tokio::runtime::Runtime) {
-    // The atexit drain sleeps with the GIL released and waits on no context
-    // actor. A refusal (a current-thread ambient runtime) skips the drain.
-    if let Err(e) = scp_ffi_common::bridge_wait::bridge_block_on(|| Ok(rt), async {
-        tokio::time::sleep(SHUTDOWN_DRAIN).await;
-    }) {
-        tracing::warn!("SCP runtime shutdown drain skipped: {e}");
-    }
-}
-
 /// The `_scp_core` Python extension module.
 ///
 /// This is the entry point for the FFI bridge. It initializes the tokio
@@ -245,10 +201,9 @@ fn drain_runtime(rt: &tokio::runtime::Runtime) {
 /// # Module initialization
 ///
 /// 1. Creates the tokio runtime (multi-threaded, default thread count).
-/// 2. Registers an `atexit` handler for graceful shutdown.
-/// 3. Registers bridge functions and classes (added by subsequent stories).
+/// 2. Registers bridge functions and classes.
 #[pymodule]
-pub fn _scp_core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+pub fn _scp_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Step 1: Initialize the tokio runtime.
     init_runtime()?;
 
@@ -261,27 +216,11 @@ pub fn _scp_core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Step 4: Register bridge functions.
     m.add_function(wrap_pyfunction!(runtime_is_initialized, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
-    m.add_function(wrap_pyfunction!(shutdown_runtime, m)?)?;
 
     // Step 4b: Register the SCP #[pyclass] (Phase 4 PR 1 — #1549).
     m.add_class::<scp::PyScp>()?;
 
-    // Step 5: Register atexit handler for graceful shutdown.
-    // Must come AFTER shutdown_runtime is added to the module (step 4).
-    // Python cleanup (GC, __del__, atexit handlers) completes BEFORE Rust
-    // module finalization, so this ordering is safe.
-    //
-    // `shutdown_runtime` now requires `timeout_millis: int` (Phase 4
-    // breaking change; unit unified to ms across all Rust bridges). We
-    // register via a `functools.partial` so atexit can invoke it without
-    // arguments. 100ms matches the previous fixed drain window.
-    let atexit = py.import("atexit")?;
-    let functools = py.import("functools")?;
-    let shutdown_fn = m.getattr("shutdown_runtime")?;
-    let partial = functools.call_method1("partial", (shutdown_fn, 100_u64))?;
-    atexit.call_method1("register", (partial,))?;
-
-    // Step 6: Register domain bridge modules.
+    // Step 5: Register domain bridge modules.
     context::register_context(m)?;
     discovery::register_discovery(m)?;
     economy::register_economy(m)?;
@@ -333,15 +272,6 @@ pub use _scp_core::__pyo3_init;
 mod tests {
     use super::*;
 
-    /// The atexit drain runs on a thread with no current runtime.
-    #[test]
-    fn drain_runtime_runs_off_a_runtime_thread() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        std::thread::spawn(move || drain_runtime(&rt))
-            .join()
-            .expect("the drain must not panic off a runtime thread");
-    }
-
     #[test]
     fn init_runtime_creates_runtime() {
         // Ensure the runtime can be initialized.
@@ -373,7 +303,7 @@ mod tests {
         assert!(rt.is_some());
         let rt = rt.map(|r| {
             r.block_on(async {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 42
             })
         });
