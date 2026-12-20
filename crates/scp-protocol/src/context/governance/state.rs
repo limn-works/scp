@@ -682,12 +682,21 @@ impl LeafStep {
             | EventType::EconomicPolicyApplied
             | EventType::PseudonymRotationPolicyModified
             | EventType::MemberBlocked
+            | EventType::ChildContextCreated
+            | EventType::GovernanceDeadlockRecovery
+            | EventType::PruningPolicyModified
+            | EventType::HardRateLimitModified
+            | EventType::ContentKeysRotated
+            | EventType::ContextMigrationStarted
+            | EventType::ContextMigrationCancelled
+            | EventType::SpendApproved
+            | EventType::OutletInterfaceEstablished
+            | EventType::ConsequenceEscalatedToSuspendAll
             // Step 1.6 derives it only for a consequence rule, and creation
             // rejects every consequence rule while the open-questions entries
             // "Consequence triggers over governance state" and "Rate-triggered
             // consequences" stand (§7.3.7, "Where consequences run").
-            | EventType::ConsequenceEnforced
-            | EventType::ConsequenceEscalatedToSuspendAll => {
+            | EventType::ConsequenceEnforced => {
                 return Err(GovernanceStateError::NotDerived(event_type));
             }
             EventType::ContextCreated
@@ -696,7 +705,6 @@ impl LeafStep {
             | EventType::MessageSent
             | EventType::OutletInvoked
             | EventType::OutletVerified
-            | EventType::OutletInterfaceEstablished
             | EventType::GovernanceAction
             | EventType::ConsistencyCheckpoint
             | EventType::AbsenceProofRequested
@@ -712,21 +720,13 @@ impl LeafStep {
             | EventType::GovernanceProposalResolved
             | EventType::GovernanceConflictDetected
             | EventType::GovernanceConflictResolved
-            | EventType::GovernanceDeadlockRecovery
             | EventType::ProvenanceAttached
             | EventType::ProvenanceReceived
-            | EventType::ChildContextCreated
-            | EventType::ContentKeysRotated
             | EventType::GovernanceFreezeExpired
-            | EventType::HardRateLimitModified
-            | EventType::ContextMigrationStarted
-            | EventType::PruningPolicyModified
             | EventType::CommitBroadcasted
             | EventType::CommitBroadcastPending
             | EventType::ContextTombstoned
-            | EventType::ContextMigrationCancelled
             | EventType::TtlExtensionRejected
-            | EventType::SpendApproved
             | EventType::PaymentCaptureFailed
             | EventType::ConsequenceTriggered
             | EventType::ConsequenceEnforcementFailed
