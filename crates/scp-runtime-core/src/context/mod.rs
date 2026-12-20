@@ -47,6 +47,7 @@ pub mod restored_crypto;
 pub mod shared;
 pub mod snapshot;
 pub mod state;
+pub mod store;
 pub mod supervisor;
 pub mod ttl;
 

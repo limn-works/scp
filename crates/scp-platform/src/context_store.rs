@@ -977,6 +977,13 @@ impl ContextSealedStorage {
         self.state_key_seq
     }
 
+    /// The genesis hash every row's `aad` binds, which a rotation's wrap
+    /// also binds.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> &[u8; 32] {
+        &self.genesis_hash
+    }
+
     /// The number of AES-256-GCM seals under the current storage key.
     #[must_use]
     pub const fn write_count(&self) -> u64 {
