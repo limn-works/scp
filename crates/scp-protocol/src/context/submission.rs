@@ -31,8 +31,8 @@ mod mls_header;
 mod side;
 mod subscriber;
 
+use kind::SubmissionPairing;
 pub use kind::{AdKind, CommitClass, ItemKind, SubmissionKind};
-use kind::{ItemPairing, SubmissionPairing};
 pub use mls_header::{MlsContentType, MlsFraming, MlsHeaderError, MlsMessageHeader, MlsSender};
 pub use side::{CommitSide, RejoinProof, ReseatRequest, SideError, SideField};
 pub use subscriber::{SUBSCRIBER_SUBMIT_TAG, SubscriberEnvelope, SubscriberSignatureError};
@@ -736,20 +736,27 @@ impl SubmitAd {
     /// does not carry, and [`SubmissionError::KindCarriesNoAd`] for kind
     /// 0x04 or 0x05.
     pub fn decode(bytes: &[u8; SUBMIT_AD_LEN]) -> Result<Self, SubmissionError> {
-        // Every read below is within the 99 bytes the type fixes, so none
-        // returns `None`; one that did would be a separator fault.
-        let mut reader = Reader::new(bytes);
-        if reader.take(SUBMIT_AD_TAG.len()) != Some(SUBMIT_AD_TAG.as_slice()) {
+        /// `N` bytes as an array; each split below names its own length.
+        fn fixed<const N: usize>(bytes: &[u8]) -> [u8; N] {
+            let mut out = [0u8; N];
+            out.copy_from_slice(bytes);
+            out
+        }
+        let (tag, rest) = bytes.split_at(SUBMIT_AD_TAG.len());
+        if tag != SUBMIT_AD_TAG {
             return Err(SubmissionError::AdTag);
         }
-        let kind = reader.u8().ok_or(SubmissionError::AdTag)?;
-        let class = reader.u8().ok_or(SubmissionError::AdTag)?;
+        let (kind, rest) = rest.split_at(1);
+        let (class, rest) = rest.split_at(1);
+        let (head_position, rest) = rest.split_at(8);
+        let (head_entry_digest, rest) = rest.split_at(32);
+        let (sender_seq, side_hash) = rest.split_at(8);
         Ok(Self {
-            kind: AdKind::try_from(SubmissionKind::decode(kind, class)?)?,
-            head_position: reader.u64().ok_or(SubmissionError::AdTag)?,
-            head_entry_digest: reader.array().ok_or(SubmissionError::AdTag)?,
-            sender_seq: reader.u64().ok_or(SubmissionError::AdTag)?,
-            side_hash: reader.array().ok_or(SubmissionError::AdTag)?,
+            kind: AdKind::try_from(SubmissionKind::decode(kind[0], class[0])?)?,
+            head_position: u64::from_be_bytes(fixed(head_position)),
+            head_entry_digest: fixed(head_entry_digest),
+            sender_seq: u64::from_be_bytes(fixed(sender_seq)),
+            side_hash: fixed(side_hash),
         })
     }
 }
@@ -1088,14 +1095,10 @@ impl ContextCommitItem {
     ///
     /// The [`SubmissionError`] of the first rule that fails.
     pub fn check(self) -> Result<CheckedContextCommit, SubmissionError> {
-        let kind = ItemKind::ContextCommit;
-        let ItemPairing::ContextLeafCommit { content_type } = kind.pairing() else {
-            return Err(SubmissionError::UnknownItemKind(kind.byte()));
-        };
         let (_, side) = check_commit(
-            kind.byte(),
+            ItemKind::ContextCommit.byte(),
             &self.mls,
-            content_type,
+            ItemKind::CONTEXT_COMMIT_CONTENT,
             ContextLeafCommitAad::read,
             &self.side,
         )?;
