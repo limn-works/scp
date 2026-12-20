@@ -13,9 +13,10 @@ use std::collections::HashSet;
 use std::time::SystemTime;
 
 use scp_kel::{
-    Continuation, EncodedPreimage, EventPreimage, InceptionFields, KeyStateFields,
-    KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState, SignatureForm,
-    SignerGroup, SourceExhaustion, SourceRead, classify, encode_preimage, prerotation_commitment,
+    CommitmentRolloverFields, Continuation, EncodedPreimage, EventPreimage, InceptionFields,
+    KeyStateFields, KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState,
+    RootRecoveryFields, SignatureForm, SignerGroup, SourceExhaustion, SourceRead,
+    StandingRootSigning, classify, encode_preimage, prerotation_commitment,
 };
 use sha2::{Digest, Sha256};
 
@@ -34,10 +35,23 @@ pub fn point(seed: u8) -> [u8; 33] {
     key(seed).public_key().to_compressed()
 }
 
-/// One identity: its root key, its log, and the digest and snapshot of the
-/// log's last event.
+/// A key for `index` from a space wider than [`key`]'s 256 seeds: spec 25's
+/// seed-to-scalar rule over the seed `0xA5` followed by `index` big-endian,
+/// for a log that installs more keys than [`key`] names.
+#[must_use]
+pub fn wide_key(index: u32) -> P256SecretKey {
+    let mut seed = [0xA5; 32];
+    seed[28..].copy_from_slice(&index.to_be_bytes());
+    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &seed)
+}
+
+/// One identity: its root key, the key its standing commitment names, its
+/// log, and the digest and snapshot of the log's last event. A clone is the
+/// same log, which a test extends into a second branch.
+#[derive(Clone)]
 pub struct Identity {
     root: P256SecretKey,
+    next: P256SecretKey,
     /// The identity's identifier.
     pub identifier: Identifier,
     units: Vec<Vec<u8>>,
@@ -67,12 +81,32 @@ fn root_group() -> SignerGroup {
 
 /// `BE32(len) ‖ signed preimage ‖ the root key's raw signature`.
 fn unit(encoded: &EncodedPreimage, root: &P256SecretKey) -> TestResult<Vec<u8>> {
+    signed_unit(encoded, &[root])
+}
+
+/// `BE32(len) ‖ signed preimage ‖ one raw signature per signer`, the
+/// signers in the event's group order.
+fn signed_unit(encoded: &EncodedPreimage, signers: &[&P256SecretKey]) -> TestResult<Vec<u8>> {
     let signed = encoded.signed_preimage();
-    let signature = sign_prehash_rfc6979(root, &Sha256::digest(&signed).into())?;
+    let digest: [u8; 32] = Sha256::digest(&signed).into();
     let mut unit = u32::try_from(signed.len())?.to_be_bytes().to_vec();
     unit.extend_from_slice(&signed);
-    unit.extend_from_slice(&signature);
+    for signer in signers {
+        unit.extend_from_slice(&sign_prehash_rfc6979(signer, &digest)?);
+    }
     Ok(unit)
+}
+
+/// A commitment list of the one key `next` at threshold 1.
+fn commit_to(next: &P256SecretKey) -> Continuation {
+    Continuation::FixesCommitment(FixedCommitment {
+        commitments: vec![CommitmentEntry {
+            commitment: prerotation_commitment(&next.public_key().to_compressed()),
+            custody_type: CustodyType::Software,
+            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        }],
+        next_threshold: 1,
+    })
 }
 
 /// An inception with one root member at threshold 1, one `#active` key and
@@ -99,14 +133,7 @@ pub fn incept(root_seed: u8, active_seed: u8, next_seed: u8) -> TestResult<Ident
     let encoded = encode_preimage(&EventPreimage::inception(InceptionFields {
         root_group: root_group(),
         key_state: snapshot.clone(),
-        continuation: Continuation::FixesCommitment(FixedCommitment {
-            commitments: vec![CommitmentEntry {
-                commitment: prerotation_commitment(&point(next_seed)),
-                custody_type: CustodyType::Software,
-                key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-            }],
-            next_threshold: 1,
-        }),
+        continuation: commit_to(&key(next_seed)),
     }))?;
     let identifier = encoded
         .inception_identifier()
@@ -115,6 +142,7 @@ pub fn incept(root_seed: u8, active_seed: u8, next_seed: u8) -> TestResult<Ident
         units: vec![unit(&encoded, &root)?],
         head: encoded.event_digest(),
         root,
+        next: key(next_seed),
         identifier,
         snapshot,
     })
@@ -140,6 +168,16 @@ impl Identity {
     ///
     /// A signing, encoding or key-event-log error, boxed.
     pub fn rotate_dropping(self, active_seed: u8, condition: KeyCondition) -> TestResult<Self> {
+        self.rotate_to(point(active_seed), condition)
+    }
+
+    /// [`Self::rotate_dropping`] installing the `#active` key `active`, a
+    /// compressed point.
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed.
+    pub fn rotate_to(self, active: [u8; 33], condition: KeyCondition) -> TestResult<Self> {
         let sequence = u64::try_from(self.units.len())?;
         // A key list names the keys `Current` here and the keys this event
         // drops (§9.7.4.2 R8), so an entry an earlier event dropped is not
@@ -153,11 +191,9 @@ impl Identity {
             .partition(|entry| entry.role == EntryRole::Active);
         let mut snapshot = self.snapshot.clone();
         snapshot.keys = kept;
-        snapshot.keys.push(entry(
-            point(active_seed),
-            EntryRole::Active,
-            KeyCondition::Current,
-        ));
+        snapshot
+            .keys
+            .push(entry(active, EntryRole::Active, KeyCondition::Current));
         snapshot
             .keys
             .extend(dropped.into_iter().map(|entry| KeyEntry {
@@ -170,6 +206,123 @@ impl Identity {
                 ..entry
             }));
         self.append(snapshot)
+    }
+
+    /// The log extended by a `CommitmentRollover` that reveals the standing
+    /// commitment's key, signed by it and by the standing root, and commits
+    /// to `next_seed`'s key: the reveal R6 ranks 1 (§9.7.4.2).
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed.
+    pub fn rollover(mut self, next_seed: u8) -> TestResult<Self> {
+        let next = key(next_seed);
+        let encoded = encode_preimage(&EventPreimage::commitment_rollover(
+            CommitmentRolloverFields {
+                identifier: self.identifier,
+                sequence: u64::try_from(self.units.len())?,
+                predecessor_digest: self.head,
+                reveal_group: root_group(),
+                standing_root_group: root_group(),
+                revealed_keys: vec![self.next.public_key().to_compressed()],
+                continuation: commit_to(&next),
+            },
+        ))?;
+        self.units
+            .push(signed_unit(&encoded, &[&self.next, &self.root])?);
+        self.head = encoded.event_digest();
+        self.next = next;
+        Ok(self)
+    }
+
+    /// The log extended by a `RootRecovery{CoSigns}` that reveals the
+    /// standing commitment's key, installs `root_seed`'s key as the one root
+    /// member and `active_seed`'s as `#active`, drops the earlier root and
+    /// `#active` keys `Superseded`, and commits to `next_seed`'s key.
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed.
+    pub fn recover(self, root_seed: u8, active_seed: u8, next_seed: u8) -> TestResult<Self> {
+        self.recover_with(root_seed, active_seed, next_seed, true)
+    }
+
+    /// [`Self::recover`] as a `RootRecovery{Lost}`: the standing root signs
+    /// nothing, so the reveal R6 ranks 2 (§9.7.4.2).
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed.
+    pub fn recover_lost(self, root_seed: u8, active_seed: u8, next_seed: u8) -> TestResult<Self> {
+        self.recover_with(root_seed, active_seed, next_seed, false)
+    }
+
+    fn recover_with(
+        mut self,
+        root_seed: u8,
+        active_seed: u8,
+        next_seed: u8,
+        co_signs: bool,
+    ) -> TestResult<Self> {
+        let root = key(root_seed);
+        let next = key(next_seed);
+        let mut keys = vec![
+            entry(
+                point(root_seed),
+                EntryRole::RootMember,
+                KeyCondition::Current,
+            ),
+            entry(point(active_seed), EntryRole::Active, KeyCondition::Current),
+        ];
+        keys.extend(
+            self.snapshot
+                .keys
+                .iter()
+                .filter(|entry| entry.condition == KeyCondition::Current)
+                .map(|entry| KeyEntry {
+                    condition: KeyCondition::Superseded,
+                    ..*entry
+                }),
+        );
+        let snapshot = KeyStateSnapshot {
+            keys,
+            ..self.snapshot.clone()
+        };
+        let encoded = encode_preimage(&EventPreimage::root_recovery(RootRecoveryFields {
+            identifier: self.identifier,
+            sequence: u64::try_from(self.units.len())?,
+            predecessor_digest: self.head,
+            standing_root_signing: if co_signs {
+                StandingRootSigning::CoSigns {
+                    standing_root_group: root_group(),
+                }
+            } else {
+                StandingRootSigning::Lost
+            },
+            reveal_group: root_group(),
+            replacement_root_group: root_group(),
+            revealed_keys: vec![self.next.public_key().to_compressed()],
+            key_state: snapshot.clone(),
+            continuation: commit_to(&next),
+        }))?;
+        let signers: &[&P256SecretKey] = if co_signs {
+            &[&self.next, &root, &self.root]
+        } else {
+            &[&self.next, &root]
+        };
+        self.units.push(signed_unit(&encoded, signers)?);
+        self.head = encoded.event_digest();
+        self.root = root;
+        self.next = next;
+        self.snapshot = snapshot;
+        Ok(self)
+    }
+
+    /// Each event unit of the log, `BE32(len) ‖ signed preimage ‖ signature
+    /// field`, from the inception.
+    #[must_use]
+    pub fn units(&self) -> &[Vec<u8>] {
+        &self.units
     }
 
     /// The log extended by a root-signed `KeyState` carrying `snapshot`.
