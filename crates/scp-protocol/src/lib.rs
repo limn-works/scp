@@ -17,6 +17,7 @@ pub mod sync;
 pub mod trust;
 pub mod uri;
 
+pub(crate) mod bytes;
 #[cfg(test)]
 pub(crate) mod test_kel;
 

@@ -25,6 +25,7 @@ use scp_kel::constants::MAX_SERVICE_RECORD_ENTRIES;
 use sha2::{Digest, Sha256};
 
 use super::frame::{FramePrefixError, MAX_RECORD_FRAME_VALUE_LEN, join_frame, split_frame};
+use crate::bytes::{Reader, put_var};
 
 /// The frame's version byte (§9.10.12).
 pub const SERVICE_RECORD_FRAME_VERSION: u8 = 5;
@@ -99,36 +100,17 @@ pub enum ServiceRecordFrameError {
     Signature(P256Error),
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let (head, rest) = self.bytes.split_at_checked(len)?;
-        self.bytes = rest;
-        Some(head)
-    }
-
-    fn be32(&mut self) -> Option<u32> {
-        self.take(4)
-            .and_then(|b| <[u8; 4]>::try_from(b).ok())
-            .map(u32::from_be_bytes)
-    }
-
-    fn string(&mut self) -> Option<String> {
-        let len = usize::try_from(self.be32()?).ok()?;
-        let bytes = self.take(len)?;
-        String::from_utf8(bytes.to_vec()).ok()
-    }
+/// `str := BE32(len) ‖ bytes`, read as UTF-8.
+fn read_string(reader: &mut Reader<'_>) -> Option<String> {
+    String::from_utf8(reader.var()?.to_vec()).ok()
 }
 
 fn read_entry(reader: &mut Reader<'_>) -> Option<ServiceEntry> {
-    let id = reader.string()?;
-    let entry_type = reader.string()?;
-    let service_endpoint = reader.string()?;
+    let id = read_string(reader)?;
+    let entry_type = read_string(reader)?;
+    let service_endpoint = read_string(reader)?;
     let derivation_id = if entry_type == IDENTITY_PRIVATE_STATE_TYPE {
-        Some(<[u8; 32]>::try_from(reader.take(32)?).ok()?)
+        Some(reader.array::<32>()?)
     } else {
         None
     };
@@ -163,10 +145,8 @@ pub fn service_record_fields(
     out.extend_from_slice(&count.to_be_bytes());
     for (index, entry) in (0u32..).zip(entries) {
         for text in [&entry.id, &entry.entry_type, &entry.service_endpoint] {
-            let len = u32::try_from(text.len())
-                .map_err(|_| ServiceRecordFrameError::EntryMalformed(index))?;
-            out.extend_from_slice(&len.to_be_bytes());
-            out.extend_from_slice(text.as_bytes());
+            put_var(&mut out, text.as_bytes())
+                .ok_or(ServiceRecordFrameError::EntryMalformed(index))?;
         }
         match (
             entry.entry_type == IDENTITY_PRIVATE_STATE_TYPE,
@@ -248,19 +228,14 @@ pub fn decode_service_record_frame(
     else {
         return Err(ServiceRecordFrameError::Truncated);
     };
-    let mut reader = Reader { bytes: fields };
+    let mut reader = Reader::new(fields);
     let signed_identifier = reader
-        .take(32)
-        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .array::<32>()
         .ok_or(ServiceRecordFrameError::Truncated)?;
     if signed_identifier != *identifier.as_bytes() {
         return Err(ServiceRecordFrameError::IdentifierMismatch);
     }
-    let sequence = reader
-        .take(8)
-        .and_then(|b| <[u8; 8]>::try_from(b).ok())
-        .map(u64::from_be_bytes)
-        .ok_or(ServiceRecordFrameError::Truncated)?;
+    let sequence = reader.be64().ok_or(ServiceRecordFrameError::Truncated)?;
     if sequence == u64::MAX {
         return Err(ServiceRecordFrameError::SequenceExhausted);
     }
@@ -268,7 +243,7 @@ pub fn decode_service_record_frame(
     let fits = usize::try_from(count)
         .ok()
         .and_then(|count| count.checked_mul(MIN_ENTRY_LEN))
-        .is_some_and(|min| min <= reader.bytes.len());
+        .is_some_and(|min| min <= reader.remaining());
     if count > MAX_SERVICE_RECORD_ENTRIES || !fits {
         return Err(ServiceRecordFrameError::TooManyEntries(count));
     }
@@ -277,7 +252,7 @@ pub fn decode_service_record_frame(
         entries
             .push(read_entry(&mut reader).ok_or(ServiceRecordFrameError::EntryMalformed(index))?);
     }
-    if !reader.bytes.is_empty() {
+    if reader.remaining() != 0 {
         return Err(ServiceRecordFrameError::TrailingBytes);
     }
     let mut sig = [0u8; SIGNATURE_LEN];

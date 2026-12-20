@@ -20,6 +20,8 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::bytes::{Reader, be32_len, put_var};
+
 /// Domain separator of `evidence_hash`.
 const EVIDENCE_HASH_SEPARATOR: &[u8] = b"SCP-CONTEXT-EVIDENCE-V1:";
 
@@ -408,26 +410,26 @@ impl Evidence {
     /// The [`EvidenceError`] variant of the first rule the bytes break.
     pub fn decode(bytes: &[u8]) -> Result<Self, EvidenceError> {
         let (&tag, rest) = bytes.split_first().ok_or(EvidenceError::Empty)?;
-        let mut reader = Reader { bytes: rest };
+        let mut reader = Reader::new(rest);
         let evidence = match tag {
             0x01 => {
-                let e1 = reader.field()?.to_vec();
-                let e2 = reader.field()?.to_vec();
-                reader.finish()?;
+                let e1 = field(&mut reader)?.to_vec();
+                let e2 = field(&mut reader)?.to_vec();
+                finish(&reader)?;
                 check_equivocation_order(&e1, &e2)?;
                 Self::Equivocation(Equivocation { e1, e2 })
             }
             0x02 => {
-                let r = reader.field()?.to_vec();
-                let e = reader.field()?.to_vec();
-                let s = reader.field()?.to_vec();
-                reader.finish()?;
+                let r = field(&mut reader)?.to_vec();
+                let e = field(&mut reader)?.to_vec();
+                let s = field(&mut reader)?.to_vec();
+                finish(&reader)?;
                 Self::Drop { r, e, s }
             }
             0x03 => {
-                let e = reader.field()?.to_vec();
-                let i = reader.field()?.to_vec();
-                reader.finish()?;
+                let e = field(&mut reader)?.to_vec();
+                let i = field(&mut reader)?.to_vec();
+                finish(&reader)?;
                 Self::Observation { e, i }
             }
             0x04 => Self::Founding(decode_founding(&mut reader)?),
@@ -437,45 +439,79 @@ impl Evidence {
     }
 }
 
-fn decode_founding(reader: &mut Reader<'_>) -> Result<FoundingEvidence, EvidenceError> {
-    let g = reader.field()?.to_vec();
-    let c = reader.field()?.to_vec();
-    let si = reader.field()?.to_vec();
-    let se = reader.field()?.to_vec();
-    let bh = reader.field()?.to_vec();
-    let v_bytes = reader.field()?;
-    reader.finish()?;
-    let mut v_reader = Reader { bytes: v_bytes };
-    let count = v_reader.be32()?;
+/// Founding evidence's fields, borrowed from its bytes after every reader
+/// rule has run: `A` (`g`, `c`, `si`, `se`, `bh`) and the fields `v` holds.
+struct FoundingView<'a> {
+    head: [&'a [u8]; 5],
+    v: Option<[&'a [u8]; 3]>,
+}
+
+/// Reads tag-0x04 evidence after its tag, applying every reader rule and
+/// copying nothing.
+fn read_founding<'a>(reader: &mut Reader<'a>) -> Result<FoundingView<'a>, EvidenceError> {
+    let head = [
+        field(reader)?,
+        field(reader)?,
+        field(reader)?,
+        field(reader)?,
+        field(reader)?,
+    ];
+    let mut v_reader = Reader::new(field(reader)?);
+    finish(reader)?;
     // The count is checked against the two allowed sets before any entry is
-    // read, so no allocation follows an unbounded count.
-    let expected: &[u32] = match count {
-        0 => &[],
-        3 => &OPERATOR_SET_CONDITION_INDICES,
+    // read, so no read follows an unbounded count.
+    let v = match v_reader.be32().ok_or(EvidenceError::Truncated)? {
+        0 => None,
+        3 => {
+            let mut values = [&[][..]; 3];
+            for (value, want) in values.iter_mut().zip(OPERATOR_SET_CONDITION_INDICES) {
+                if v_reader.be32().ok_or(EvidenceError::Truncated)? != want {
+                    return Err(EvidenceError::BaselineFieldSet);
+                }
+                *value = field(&mut v_reader)?;
+            }
+            Some(values)
+        }
         _ => return Err(EvidenceError::BaselineFieldSet),
     };
-    let mut v = Vec::with_capacity(expected.len());
-    for &want in expected {
-        if v_reader.be32()? != want {
-            return Err(EvidenceError::BaselineFieldSet);
-        }
-        v.push(v_reader.field()?.to_vec());
+    finish(&v_reader)?;
+    Ok(FoundingView { head, v })
+}
+
+/// `A`'s fields of founding evidence, borrowed from `evidence` after every
+/// rule [`Evidence::decode`] applies to tag 0x04, or `None` for evidence of
+/// tag 0x01, 0x02 or 0x03, whose fields it does not read. The record
+/// carrier compares `A` through this, so it holds no second copy of `R`.
+pub(crate) fn founding_head_fields(evidence: &[u8]) -> Result<Option<[&[u8]; 5]>, EvidenceError> {
+    match evidence.split_first() {
+        None => Err(EvidenceError::Empty),
+        Some((0x04, rest)) => Ok(Some(read_founding(&mut Reader::new(rest))?.head)),
+        Some((0x01..=0x03, _)) => Ok(None),
+        Some((&other, _)) => Err(EvidenceError::UnknownTag(other)),
     }
-    v_reader.finish()?;
-    let condition = match <[Vec<u8>; 3]>::try_from(v) {
-        Ok([governance_state, host_assignments, operator_set]) => FoundingCondition::OperatorSet {
-            governance_state,
-            host_assignments,
-            operator_set,
-        },
-        Err(_) => FoundingCondition::FoundingRegion,
+}
+
+fn decode_founding(reader: &mut Reader<'_>) -> Result<FoundingEvidence, EvidenceError> {
+    let FoundingView {
+        head: [g, c, si, se, bh],
+        v,
+    } = read_founding(reader)?;
+    let condition = match v {
+        Some([governance_state, host_assignments, operator_set]) => {
+            FoundingCondition::OperatorSet {
+                governance_state: governance_state.to_vec(),
+                host_assignments: host_assignments.to_vec(),
+                operator_set: operator_set.to_vec(),
+            }
+        }
+        None => FoundingCondition::FoundingRegion,
     };
     Ok(FoundingEvidence {
-        g,
-        c,
-        si,
-        se,
-        bh,
+        g: g.to_vec(),
+        c: c.to_vec(),
+        si: si.to_vec(),
+        se: se.to_vec(),
+        bh: bh.to_vec(),
         condition,
     })
 }
@@ -495,19 +531,17 @@ fn entry_digest(chain_entry: &[u8]) -> Result<[u8; 32], EvidenceError> {
     let header = chain_entry
         .get(..CHAIN_ENTRY_HEADER_LEN)
         .ok_or(EvidenceError::MalformedChainEntry)?;
-    let mut reader = Reader {
-        bytes: chain_entry
+    let mut reader = Reader::new(
+        chain_entry
             .get(CHAIN_ENTRY_HEADER_LEN..)
             .ok_or(EvidenceError::MalformedChainEntry)?,
-    };
-    let k = reader
-        .be32()
-        .map_err(|_| EvidenceError::MalformedChainEntry)?;
+    );
+    let k = reader.be32().ok_or(EvidenceError::MalformedChainEntry)?;
     let sigs_len = usize::try_from(k)
         .ok()
         .and_then(|k| k.checked_mul(RECORD_SIG_LEN))
         .ok_or(EvidenceError::MalformedChainEntry)?;
-    if reader.bytes.len() != sigs_len {
+    if reader.remaining() != sigs_len {
         return Err(EvidenceError::MalformedChainEntry);
     }
     let mut hasher = Sha256::new();
@@ -518,64 +552,31 @@ fn entry_digest(chain_entry: &[u8]) -> Result<[u8; 32], EvidenceError> {
 
 /// Appends `BE32(len(field)) ‖ field`.
 fn push_field(out: &mut Vec<u8>, field: &[u8]) -> Result<(), EvidenceError> {
-    out.extend_from_slice(&be32(field.len())?);
-    out.extend_from_slice(field);
-    Ok(())
+    put_var(out, field).ok_or(EvidenceError::FieldTooLong)
 }
 
 fn be32(len: usize) -> Result<[u8; 4], EvidenceError> {
-    u32::try_from(len)
-        .map(u32::to_be_bytes)
-        .map_err(|_| EvidenceError::FieldTooLong)
+    be32_len(len).ok_or(EvidenceError::FieldTooLong)
 }
 
-/// A cursor over evidence bytes. Every read checks the bytes present first.
-struct Reader<'a> {
-    bytes: &'a [u8],
+/// Reads `BE32(len(f)) ‖ f`, checking `len(f)` against the bytes present.
+fn field<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], EvidenceError> {
+    reader.var().ok_or(EvidenceError::Truncated)
 }
 
-impl<'a> Reader<'a> {
-    fn be32(&mut self) -> Result<u32, EvidenceError> {
-        let (head, rest) = self
-            .bytes
-            .split_first_chunk::<4>()
-            .ok_or(EvidenceError::Truncated)?;
-        self.bytes = rest;
-        Ok(u32::from_be_bytes(*head))
-    }
-
-    /// Reads `BE32(len(f)) ‖ f`, checking `len(f)` against the bytes present.
-    fn field(&mut self) -> Result<&'a [u8], EvidenceError> {
-        let len = usize::try_from(self.be32()?).map_err(|_| EvidenceError::Truncated)?;
-        if len > self.bytes.len() {
-            return Err(EvidenceError::Truncated);
-        }
-        let (field, rest) = self.bytes.split_at(len);
-        self.bytes = rest;
-        Ok(field)
-    }
-
-    const fn finish(&self) -> Result<(), EvidenceError> {
-        if self.bytes.is_empty() {
-            Ok(())
-        } else {
-            Err(EvidenceError::TrailingBytes(self.bytes.len()))
-        }
+/// Refuses bytes after the last field.
+const fn finish(reader: &Reader<'_>) -> Result<(), EvidenceError> {
+    match reader.remaining() {
+        0 => Ok(()),
+        n => Err(EvidenceError::TrailingBytes(n)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::test_fixtures::{VECTOR_101_GENESIS_HASH, fixture};
     use crate::test_kel::TestResult;
-
-    fn fixture(label: &str) -> [u8; 32] {
-        Sha256::digest(format!("SCP test vector {label}").as_bytes()).into()
-    }
-
-    /// Spec 25 Vector 101's `genesis_hash`.
-    const VECTOR_101_GENESIS_HASH: &str =
-        "1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7";
 
     /// A chain entry of Vector 109's shape: Vector 101's genesis hash,
     /// position 7, the fixture item hash and previous hash, and `k` record
@@ -627,6 +628,7 @@ mod tests {
         };
         assert_eq!((read.e1(), read.e2()), (e1.as_slice(), e2.as_slice()));
         assert_eq!(evidence.encode()?, bytes);
+        assert_eq!(Evidence::equivocation(e1.clone(), e2.clone())?, evidence);
         assert_eq!(Evidence::equivocation(e2, e1)?, evidence);
         Ok(())
     }
@@ -744,8 +746,11 @@ mod tests {
 
     #[test]
     fn founding_evidence_rejects_another_v_index_set() -> TestResult {
+        // Counts 1, 2 and 4 sit beside the two allowed, 0 and 3.
         for entries in [
             vec![(1u32, &b"a"[..])],
+            vec![(1, &b"a"[..]), (7, b"b")],
+            vec![(1, &b"a"[..]), (7, b"b"), (8, b"c"), (9, b"d")],
             vec![(1, &b"a"[..]), (8, b"b"), (7, b"c")],
             vec![(0, &b"a"[..]), (7, b"b"), (8, b"c")],
         ] {
@@ -784,20 +789,66 @@ mod tests {
         Ok(())
     }
 
+    /// One valid encoding of each tag.
+    fn one_of_each_tag() -> TestResult<[Vec<u8>; 4]> {
+        let (e1, e2) = (
+            chain_entry("equivocation item b", 2)?,
+            chain_entry("equivocation item a", 2)?,
+        );
+        Ok([
+            framed(0x01, &[&e1, &e2])?,
+            framed(0x02, &[b"receipt", b"entry", b"submission"])?,
+            framed(0x03, &[b"entry", b"item"])?,
+            framed(0x04, &[b"g", b"c", b"si", b"se", b"bh", &v_bytes(&[])?])?,
+        ])
+    }
+
+    /// Each tag's decoder refuses one byte after its last field.
     #[test]
     fn decode_rejects_bytes_after_the_last_field() -> TestResult {
-        let mut trailing = framed(0x03, &[b"entry", b"item"])?;
-        trailing.push(0);
-        assert_eq!(
-            Evidence::decode(&trailing),
-            Err(EvidenceError::TrailingBytes(1))
-        );
+        for valid in one_of_each_tag()? {
+            assert!(Evidence::decode(&valid).is_ok(), "tag {:#04x}", valid[0]);
+            let mut trailing = valid.clone();
+            trailing.push(0);
+            assert_eq!(
+                Evidence::decode(&trailing),
+                Err(EvidenceError::TrailingBytes(1)),
+                "tag {:#04x}",
+                valid[0]
+            );
+        }
         let mut v = v_bytes(&[])?;
         v.push(0);
         assert_eq!(
             Evidence::decode(&framed(0x04, &[b"g", b"c", b"si", b"se", b"bh", &v])?),
             Err(EvidenceError::TrailingBytes(1))
         );
+        Ok(())
+    }
+
+    /// The carrier's borrowed read of founding evidence applies the rules
+    /// `decode` applies and returns `A`; other tags give `None`.
+    #[test]
+    fn founding_head_fields_borrows_a_and_applies_the_reader_rules() -> TestResult {
+        let [equivocation, drop, observation, founding] = one_of_each_tag()?;
+        assert_eq!(
+            founding_head_fields(&founding)?,
+            Some([&b"g"[..], b"c", b"si", b"se", b"bh"])
+        );
+        for other in [equivocation, drop, observation] {
+            assert_eq!(founding_head_fields(&other)?, None);
+        }
+        let mut trailing = founding;
+        trailing.push(0);
+        assert_eq!(
+            founding_head_fields(&trailing),
+            Err(EvidenceError::TrailingBytes(1))
+        );
+        assert_eq!(
+            founding_head_fields(&[0x05]),
+            Err(EvidenceError::UnknownTag(0x05))
+        );
+        assert_eq!(founding_head_fields(&[]), Err(EvidenceError::Empty));
         Ok(())
     }
 }

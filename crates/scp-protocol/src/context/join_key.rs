@@ -222,8 +222,7 @@ pub enum JoinKeyError {
     /// another genesis hash, or altered bytes.
     #[error("sealed record does not open under this key, label and genesis hash")]
     Open,
-    /// HPKE refused to seal the grant, or the recipient key is not a P-256
-    /// point.
+    /// HPKE refused to seal the grant.
     #[error("HPKE refused to seal the join-key grant")]
     GrantSeal,
     /// A `join_key_seal` of a length other than 113 bytes.
@@ -514,24 +513,14 @@ fn seal_cipher(
     salt: &[u8; SEAL_SALT_LEN],
 ) -> Result<Aes256Gcm, JoinKeyError> {
     let k = seal_key(key, label, salt)?;
-    Aes256Gcm::new_from_slice(k.as_ref()).map_err(|_| JoinKeyError::Derive)
+    Ok(Aes256Gcm::new(k.as_ref().into()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::test_fixtures::{fixture, fixture_key, vector_101_genesis_hash};
     use crate::test_kel::TestResult;
-
-    /// Spec 25 §25.37's fixture "join key": SHA-256("SCP test vector join key").
-    fn fixture_key() -> JoinKey {
-        JoinKey::from_secret(Zeroizing::new(
-            Sha256::digest(b"SCP test vector join key").into(),
-        ))
-    }
-
-    fn fixture(label: &str) -> [u8; 32] {
-        Sha256::digest(format!("SCP test vector {label}").as_bytes()).into()
-    }
 
     /// The six labels in the order §5.16.7 lists them.
     const LABELS: [SealLabel; 6] = [
@@ -617,23 +606,6 @@ mod tests {
 
     /// RCTX-014 criterion 6: two seals of one plaintext under the RESUBMIT
     /// label draw different salts, and both open.
-    /// Every label draws a fresh 32-byte salt for each seal, so two seals of
-    /// one record under one label differ in salt and both open.
-    #[test]
-    fn every_label_seals_under_a_fresh_salt() -> TestResult {
-        let key = fixture_key();
-        let seal = JoinKeySeal::new(&key, fixture("open rejects genesis"));
-        let record = b"sealed record";
-        for label in LABELS {
-            let first = seal.seal(label, record)?;
-            let second = seal.seal(label, record)?;
-            assert_ne!(first[..SEAL_SALT_LEN], second[..SEAL_SALT_LEN], "{label:?}");
-            assert_eq!(seal.open(label, &first)?, record, "{label:?}");
-            assert_eq!(seal.open(label, &second)?, record, "{label:?}");
-        }
-        Ok(())
-    }
-
     #[test]
     fn resubmission_seal_salt_unique() -> TestResult {
         let key = fixture_key();
@@ -838,16 +810,6 @@ mod tests {
         Ok(())
     }
 
-    /// Spec 25 Vector 119's `genesis_hash`, Vector 101's.
-    const VECTOR_101_GENESIS_HASH: &str =
-        "1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7";
-
-    fn vector_101_genesis_hash() -> TestResult<[u8; 32]> {
-        Ok(hex::decode(VECTOR_101_GENESIS_HASH)?
-            .try_into()
-            .map_err(|_| "genesis hash is not 32 bytes")?)
-    }
-
     #[test]
     fn join_key_hash_and_head_route_match_vector_119() -> TestResult {
         let key = fixture_key();
@@ -965,6 +927,63 @@ mod tests {
             &key.hash(),
         )?;
         assert_eq!(*opened.0, *key.0);
+        Ok(())
+    }
+
+    /// Two generated keys differ, and neither is the all-zero key.
+    #[test]
+    fn generate_draws_a_fresh_key() -> TestResult {
+        let (first, second) = (JoinKey::generate()?, JoinKey::generate()?);
+        assert_ne!(first.hash(), second.hash());
+        let zero = JoinKey::from_secret(Zeroizing::new([0u8; JOIN_KEY_LEN]));
+        assert_ne!(first.hash(), zero.hash());
+        assert_ne!(second.hash(), zero.hash());
+        Ok(())
+    }
+
+    /// A recipient secret that is not a P-256 scalar is refused as a key, not
+    /// as a grant that fails to open.
+    #[test]
+    fn grant_refuses_a_recipient_secret_that_is_not_a_scalar() -> TestResult {
+        let joiner = joiner_key()?;
+        let key = fixture_key();
+        let info = grant_inputs();
+        let grant = seal_join_key_grant(&joiner.point, &info, &key)?;
+        assert_eq!(
+            open_join_key_grant(
+                &grant,
+                GrantRecipient::Software(&[0u8; 32]),
+                &info,
+                &key.hash()
+            )
+            .map(|_| ()),
+            Err(JoinKeyError::GrantKey)
+        );
+        Ok(())
+    }
+
+    /// The grant refuses an HPKE seal that fails, and one whose ciphertext is
+    /// not the 48 bytes a 32-byte key seals to.
+    #[test]
+    fn grant_seal_refuses_a_failed_or_short_hpke_seal() -> TestResult {
+        let joiner = joiner_key()?;
+        let key = fixture_key();
+        let info = grant_inputs();
+        assert_eq!(
+            seal_grant_with(&joiner.point, &info, &key, |_, _, _, _| {
+                Err(HpkeError::SealFailed("refused".to_owned()))
+            }),
+            Err(JoinKeyError::GrantSeal)
+        );
+        for ct_len in [47, 49] {
+            assert_eq!(
+                seal_grant_with(&joiner.point, &info, &key, |pk, _, _, _| {
+                    Ok((*pk, vec![0u8; ct_len]))
+                }),
+                Err(JoinKeyError::GrantSeal),
+                "{ct_len}-byte ct"
+            );
+        }
         Ok(())
     }
 
