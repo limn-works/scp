@@ -85,8 +85,8 @@ pub use state_machine::transition;
 pub use submission::{
     AadForm, AdKind, CheckedHeader, CommitClass, CommitSide, ContextCommitItem,
     ContextLeafCommitAad, GOVERNANCE_LEAF_BLOCK_LEN, HeaderField, ItemKind, MEMBER_COMMIT_AAD_LEN,
-    MemberCommitAad, MessageAad, MlsContentType, MlsHeaderError, MlsMessageHeader, MlsWireFormat,
-    RejoinProof, ReseatRequest, SUBMISSION_VERSION, SUBMIT_AD_LEN, SUBMIT_AD_TAG,
+    MemberCommitAad, MessageAad, MlsContentType, MlsFraming, MlsHeaderError, MlsMessageHeader,
+    MlsSender, RejoinProof, ReseatRequest, SUBMISSION_VERSION, SUBMIT_AD_LEN, SUBMIT_AD_TAG,
     SUBSCRIBER_SUBMIT_TAG, SideError, SideField, Submission, SubmissionError, SubmissionField,
     SubmissionKind, SubmitAd, SubmitAdFields, SubscriberEnvelope, SubscriberSignatureError,
 };
