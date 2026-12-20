@@ -6,11 +6,11 @@
 //! blob, for both record kinds (`05-contexts.md` §5.16.7 "Records larger than
 //! one blob"; `09-security-model.md` §9.18.11).
 //!
-//! I1: no input panics the reader. A single blob that reads is at most
-//! `MAX_RECORD_CHUNK_BYTES`, and `0x00` followed by its record is its input. A first blob that
+//! I1: no input panics the reader. A single blob that reads carries a record
+//! of at most `MAX_RECORD_CHUNK_BYTES`, and `0x00` followed by its record is its input. A first blob that
 //! reads holds exactly its kind's fields, an `A` of at most
 //! `MAX_RECORD_HEAD_BYTES`, a `len(R)` within its kind's bound, and
-//! `k = ⌈len(R) / MAX_RECORD_CHUNK_BYTES⌉ ≥ 2`; its fields, `len(R)` and `k`
+//! `len(R) > MAX_RECORD_CHUNK_BYTES`, so `k = ⌈len(R) / MAX_RECORD_CHUNK_BYTES⌉ ≥ 2`; its fields, `len(R)` and `k`
 //! re-encode to every input byte before the `k` chunk hashes, which follow
 //! them to the input's end. Authorizing it names exactly `k` chunk routes.
 
@@ -42,7 +42,7 @@ fuzz_target!(|data: &[u8]| {
     for kind in [CarrierKind::FoundingEvidence, CarrierKind::InvitationBundle] {
         match read_post(kind, data) {
             Ok(ReadPost::Single(record)) => {
-                assert!(data.len() <= MAX_RECORD_CHUNK_BYTES);
+                assert!(data.len() - 1 <= MAX_RECORD_CHUNK_BYTES);
                 assert_eq!(data[0], 0x00);
                 assert_eq!(record, &data[1..]);
             }
@@ -57,6 +57,9 @@ fuzz_target!(|data: &[u8]| {
                 }
                 assert!(a.len() <= MAX_RECORD_HEAD_BYTES);
                 let k = first.chunk_count();
+                // The form predicate: a first blob's record is longer than
+                // one chunk, so it has at least two.
+                assert!(first.record_len() > MAX_RECORD_CHUNK_BYTES as u64);
                 assert!(k >= 2);
                 assert!(first.record_len() <= kind.max_record_len());
                 assert_eq!(
