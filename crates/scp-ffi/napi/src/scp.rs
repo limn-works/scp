@@ -6438,27 +6438,44 @@ impl Scp {
 // bridge's not(testing) `identity_attest_device` /
 // `identity_verify_device_attestation`.
 // ---------------------------------------------------------------------------
-// Each `#[napi]` method below that carries `js_name` and calls a method of
-// the plain `impl` block after this one is that method's JS entry point: it
-// clones what the call reads on the JS thread, checks the handles it was
-// passed, and returns `env.spawn_future` over a future that owns the
-// clones, so the future never reads an object the host finalizes at exit
-// (persistence spec §17.6).
+// Each `#[napi]` method below clones the instance on the JS thread and
+// returns `env.spawn_future` over a future that owns the clone, so the
+// future never reads an object the host finalizes at exit (persistence spec
+// §17.6). The future holds the whole fail-closed body: the `testing` block
+// below defines the `run_*` method each `testing` entry point calls.
 #[cfg(not(feature = "testing"))]
 #[napi]
 impl Scp {
-    /// The JS entry point of [`Self::run_identity_attest_device`].
+    /// Attests the device for `did`; fails closed in this build.
     #[napi(js_name = "identityAttestDevice")]
     pub fn identity_attest_device<'env>(
         &self,
         env: &'env napi::Env,
         did: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        // A build without `testing` has no device-attestation backend: the
+        // identity is resolved against this instance's registry, so an
+        // unregistered DID reports the standard not-found error, and a
+        // registered DID fails closed with `SCP-IDENT-1015` (spec §9:187,
+        // ADR-062 §Decision 3).
         let this = self.clone();
-        env.spawn_future(async move { this.run_identity_attest_device(did) })
+        env.spawn_future(async move {
+            crate::runtime::with_identity(&this.inner, &did, |_entry| {
+                Err(ScpNapiError::Identity {
+                    message: "device attestation unavailable: no production \
+                              device-attestation backend is wired yet — Apple App Attest / \
+                              Google Play Integrity are hardware/platform-backed and are \
+                              intentionally deferred (with hardware keychain custody) until \
+                              an e2e-driven integration lands (spec §9:187). See #2171."
+                        .to_owned(),
+                    code: codes::IDENT_1015.to_owned(),
+                })
+            })
+            .map_err(NapiError::from)
+        })
     }
 
-    /// The JS entry point of [`Self::run_identity_verify_device_attestation`].
+    /// Verifies a device attestation for `did`; fails closed in this build.
     #[napi(js_name = "identityVerifyDeviceAttestation")]
     pub fn identity_verify_device_attestation<'env>(
         &self,
@@ -6466,65 +6483,27 @@ impl Scp {
         did: String,
         token_base64: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
+        // A build without `testing` has no device-attestation backend: the
+        // identity is resolved against this instance's registry, so an
+        // unregistered DID reports the standard not-found error, and a
+        // registered DID fails closed with `SCP-IDENT-1016` rather than a
+        // silently valid result (spec §9:187, ADR-062 §Decision 3).
         let this = self.clone();
-        env.spawn_future(
-            async move { this.run_identity_verify_device_attestation(did, token_base64) },
-        )
-    }
-}
-
-#[cfg(not(feature = "testing"))]
-impl Scp {
-    /// Fail-closed [`Self::identity_attest_device`] on a shipped build.
-    ///
-    /// Returns [`codes::IDENT_1015`] (device attestation unavailable — no
-    /// production backend wired yet; spec §9:187 / ADR-062 §Decision 3) rather
-    /// than reaching for the severed `InMemoryDeviceAttestation` nullifier.
-    // It dereferences `self`: the identity is resolved
-    // against THIS instance's registry first, so an unregistered DID surfaces
-    // the standard not-found identity error while a registered DID fails closed
-    // with the typed honest-absent IDENT_1015.
-    pub fn run_identity_attest_device(&self, did: String) -> napi::Result<String> {
-        crate::runtime::with_identity(&self.inner, &did, |_entry| {
-            Err(ScpNapiError::Identity {
-                message: "device attestation unavailable: no production \
-                          device-attestation backend is wired yet — Apple App Attest / \
-                          Google Play Integrity are hardware/platform-backed and are \
-                          intentionally deferred (with hardware keychain custody) until \
-                          an e2e-driven integration lands (spec §9:187). See #2171."
-                    .to_owned(),
-                code: codes::IDENT_1015.to_owned(),
+        env.spawn_future(async move {
+            let _ = token_base64;
+            crate::runtime::with_identity(&this.inner, &did, |_entry| {
+                Err(ScpNapiError::Identity {
+                    message: "device attestation verification unavailable: no production \
+                              device-attestation backend is wired yet — Apple App Attest / \
+                              Google Play Integrity are hardware/platform-backed and are \
+                              intentionally deferred (with hardware keychain custody) until \
+                              an e2e-driven integration lands (spec §9:187). See #2171."
+                        .to_owned(),
+                    code: codes::IDENT_1016.to_owned(),
+                })
             })
+            .map_err(NapiError::from)
         })
-        .map_err(NapiError::from)
-    }
-
-    /// Fail-closed [`Self::identity_verify_device_attestation`] on a shipped
-    /// build.
-    ///
-    /// Returns [`codes::IDENT_1016`] (device attestation unavailable — no
-    /// production backend wired yet; spec §9:187 / ADR-062 §Decision 3) rather
-    /// than a silently-valid result.
-    // It dereferences `self` by resolving
-    // the identity against THIS instance's registry before the typed decline.
-    pub fn run_identity_verify_device_attestation(
-        &self,
-        did: String,
-        token_base64: String,
-    ) -> napi::Result<bool> {
-        let _ = token_base64;
-        crate::runtime::with_identity(&self.inner, &did, |_entry| {
-            Err(ScpNapiError::Identity {
-                message: "device attestation verification unavailable: no production \
-                          device-attestation backend is wired yet — Apple App Attest / \
-                          Google Play Integrity are hardware/platform-backed and are \
-                          intentionally deferred (with hardware keychain custody) until \
-                          an e2e-driven integration lands (spec §9:187). See #2171."
-                    .to_owned(),
-                code: codes::IDENT_1016.to_owned(),
-            })
-        })
-        .map_err(NapiError::from)
     }
 }
 

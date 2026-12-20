@@ -582,73 +582,98 @@ impl NapiIdentity {
         self.inner.verifying_key_hex.clone()
     }
 
-    /// The JS entry point of [`Self::run_rotate_key`].
+    /// The JS entry point of `run_rotate_key`, which a build with `testing` runs;
+    /// a build without it returns `SCP-IDENT-1059`.
     #[napi(js_name = "rotateKey")]
     pub fn rotate_key<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        let this = self.clone();
         #[cfg(feature = "testing")]
-        let update = async move { this.run_rotate_key().await };
+        let update = {
+            let this = self.clone();
+            async move { this.run_rotate_key().await }
+        };
+        // A build without `testing` has no pre-rotation custody, so the
+        // operation fails closed here, before any work (ADR-062 §Decision 6).
         #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(this.run_rotate_key());
+        let update = std::future::ready(Err(NapiError::from(no_pre_rotation_backend())));
         env.spawn_future(update)
     }
 
-    /// The JS entry point of [`Self::run_add_agent_key`].
+    /// The JS entry point of `run_add_agent_key`, which a build with `testing` runs;
+    /// a build without it returns `SCP-IDENT-1059`.
     #[napi(js_name = "addAgentKey")]
     pub fn add_agent_key<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        let this = self.clone();
         #[cfg(feature = "testing")]
-        let update = async move { this.run_add_agent_key().await };
+        let update = {
+            let this = self.clone();
+            async move { this.run_add_agent_key().await }
+        };
+        // A build without `testing` has no pre-rotation custody, so the
+        // operation fails closed here, before any work (ADR-062 §Decision 6).
         #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(this.run_add_agent_key());
+        let update = std::future::ready(Err(NapiError::from(no_pre_rotation_backend())));
         env.spawn_future(update)
     }
 
-    /// The JS entry point of [`Self::run_rotate_agent_key`].
+    /// The JS entry point of `run_rotate_agent_key`, which a build with `testing` runs;
+    /// a build without it returns `SCP-IDENT-1059`.
     #[napi(js_name = "rotateAgentKey")]
     pub fn rotate_agent_key<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        let this = self.clone();
         #[cfg(feature = "testing")]
-        let update = async move { this.run_rotate_agent_key().await };
+        let update = {
+            let this = self.clone();
+            async move { this.run_rotate_agent_key().await }
+        };
+        // A build without `testing` has no pre-rotation custody, so the
+        // operation fails closed here, before any work (ADR-062 §Decision 6).
         #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(this.run_rotate_agent_key());
+        let update = std::future::ready(Err(NapiError::from(no_pre_rotation_backend())));
         env.spawn_future(update)
     }
 
-    /// The JS entry point of [`Self::run_remove_agent_key`].
+    /// The JS entry point of `run_remove_agent_key`, which a build with `testing` runs;
+    /// a build without it returns `SCP-IDENT-1059`.
     #[napi(js_name = "removeAgentKey")]
     pub fn remove_agent_key<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        let this = self.clone();
         #[cfg(feature = "testing")]
-        let update = async move { this.run_remove_agent_key().await };
+        let update = {
+            let this = self.clone();
+            async move { this.run_remove_agent_key().await }
+        };
+        // A build without `testing` has no pre-rotation custody, so the
+        // operation fails closed here, before any work (ADR-062 §Decision 6).
         #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(this.run_remove_agent_key());
+        let update = std::future::ready(Err(NapiError::from(no_pre_rotation_backend())));
         env.spawn_future(update)
     }
 
-    /// The JS entry point of [`Self::run_migrate`].
+    /// The JS entry point of `run_migrate`, which a build with `testing` runs;
+    /// a build without it returns `SCP-IDENT-1059`.
     #[napi(js_name = "migrate")]
     pub fn migrate<'env>(
         &self,
         env: &'env napi::Env,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        let this = self.clone();
         #[cfg(feature = "testing")]
-        let update = async move { this.run_migrate().await };
+        let update = {
+            let this = self.clone();
+            async move { this.run_migrate().await }
+        };
+        // A build without `testing` has no pre-rotation custody, so the
+        // operation fails closed here, before any work (ADR-062 §Decision 6).
         #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(this.run_migrate());
+        let update = std::future::ready(Err(NapiError::from(no_pre_rotation_backend())));
         env.spawn_future(update)
     }
 
@@ -684,19 +709,10 @@ impl NapiIdentity {
     /// - `SCP-IDENT-1001`: Key generation or DHT publishing failed.
     ///
     /// See §3.9 Key Lifecycle, ADR-003 DID Creation.
-    #[cfg(not(feature = "testing"))]
-    pub fn run_rotate_key(&self) -> napi::Result<Self> {
-        // FAIL CLOSED on a shipped (no-`testing`) build: no identity can exist
-        // (every production create path fails closed before building a registry
-        // entry — ADR-062 §Decision 6), so key rotation is unreachable. The
-        // `NapiIdentityEntry.pre_rotation_custody` field this method reads and
-        // rebuilds exists only under `testing`, so the original body must be
-        // `testing`-gated to compile. Mirror the create-path fail-closed shape.
-        Err(NapiError::from(no_pre_rotation_backend()))
-    }
-
-    /// The `testing` build of [`Self::rotate_key`], which runs the update on the
-    /// in-memory pre-rotation custody only that build has.
+    ///
+    /// This body compiles only under `testing`, the one build with the
+    /// in-memory pre-rotation custody it updates. In a build without
+    /// `testing`, the entry point returns `SCP-IDENT-1059` itself.
     #[cfg(feature = "testing")]
     pub async fn run_rotate_key(&self) -> napi::Result<Self> {
         let (_, custody, _) = self.extract_in_memory_state("rotateKey")?;
@@ -811,17 +827,10 @@ impl NapiIdentity {
     /// - `SCP-IDENT-1001`: Key generation or DHT publishing failed.
     ///
     /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    #[cfg(not(feature = "testing"))]
-    pub fn run_add_agent_key(&self) -> napi::Result<Self> {
-        // FAIL CLOSED on a shipped build: no identity can exist, so agent-key
-        // add is unreachable; the `testing`-gated `pre_rotation_custody` field
-        // rebuilt below forces the original body under `testing`
-        // (ADR-062 §Decision 6).
-        Err(NapiError::from(no_pre_rotation_backend()))
-    }
-
-    /// The `testing` build of [`Self::add_agent_key`], which runs the update on the
-    /// in-memory pre-rotation custody only that build has.
+    ///
+    /// This body compiles only under `testing`, the one build with the
+    /// in-memory pre-rotation custody it updates. In a build without
+    /// `testing`, the entry point returns `SCP-IDENT-1059` itself.
     #[cfg(feature = "testing")]
     pub async fn run_add_agent_key(&self) -> napi::Result<Self> {
         let (_, custody, _) = self.extract_in_memory_state("addAgentKey")?;
@@ -934,17 +943,10 @@ impl NapiIdentity {
     /// - `SCP-IDENT-1001`: Key generation or DHT publishing failed.
     ///
     /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    #[cfg(not(feature = "testing"))]
-    pub fn run_rotate_agent_key(&self) -> napi::Result<Self> {
-        // FAIL CLOSED on a shipped build: no identity can exist, so agent-key
-        // rotation is unreachable; the `testing`-gated `pre_rotation_custody`
-        // field rebuilt below forces the original body under `testing`
-        // (ADR-062 §Decision 6).
-        Err(NapiError::from(no_pre_rotation_backend()))
-    }
-
-    /// The `testing` build of [`Self::rotate_agent_key`], which runs the update on the
-    /// in-memory pre-rotation custody only that build has.
+    ///
+    /// This body compiles only under `testing`, the one build with the
+    /// in-memory pre-rotation custody it updates. In a build without
+    /// `testing`, the entry point returns `SCP-IDENT-1059` itself.
     #[cfg(feature = "testing")]
     pub async fn run_rotate_agent_key(&self) -> napi::Result<Self> {
         let (_, custody, _) = self.extract_in_memory_state("rotateAgentKey")?;
@@ -1056,17 +1058,10 @@ impl NapiIdentity {
     /// - `SCP-IDENT-1001`: DHT publishing failed.
     ///
     /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    #[cfg(not(feature = "testing"))]
-    pub fn run_remove_agent_key(&self) -> napi::Result<Self> {
-        // FAIL CLOSED on a shipped build: no identity can exist, so agent-key
-        // removal is unreachable; the `testing`-gated `pre_rotation_custody`
-        // field rebuilt below forces the original body under `testing`
-        // (ADR-062 §Decision 6).
-        Err(NapiError::from(no_pre_rotation_backend()))
-    }
-
-    /// The `testing` build of [`Self::remove_agent_key`], which runs the update on the
-    /// in-memory pre-rotation custody only that build has.
+    ///
+    /// This body compiles only under `testing`, the one build with the
+    /// in-memory pre-rotation custody it updates. In a build without
+    /// `testing`, the entry point returns `SCP-IDENT-1059` itself.
     #[cfg(feature = "testing")]
     pub async fn run_remove_agent_key(&self) -> napi::Result<Self> {
         let (_, custody, _) = self.extract_in_memory_state("removeAgentKey")?;
@@ -1189,18 +1184,10 @@ impl NapiIdentity {
     /// (spec §9.12, ADR-003 §4b/4c). The SDK distributes the event to
     /// active context members per spec §9.12, ADR-003 §4b. Wire shape is
     /// `serde_json::to_string(&scp_did::DidRotationEvent)`.
-    #[cfg(not(feature = "testing"))]
-    pub fn run_migrate(&self) -> napi::Result<Self> {
-        // FAIL CLOSED on a shipped build: no identity can exist, so DID
-        // migration is unreachable. Migration reveals the committed pre-rotation
-        // key from the `testing`-gated `pre_rotation_custody`, so the original
-        // body must be `testing`-gated to compile (ADR-062 §Decision 6). Mirrors
-        // the `PyO3` reference bridge's `identity_migrate` fail-closed arm.
-        Err(NapiError::from(no_pre_rotation_backend()))
-    }
-
-    /// The `testing` build of [`Self::migrate`], which runs the update on the
-    /// in-memory pre-rotation custody only that build has.
+    ///
+    /// This body compiles only under `testing`, the one build with the
+    /// in-memory pre-rotation custody it updates. In a build without
+    /// `testing`, the entry point returns `SCP-IDENT-1059` itself.
     #[cfg(feature = "testing")]
     pub async fn run_migrate(&self) -> napi::Result<Self> {
         let (_, custody, _) = self.extract_in_memory_state("migrate")?;
