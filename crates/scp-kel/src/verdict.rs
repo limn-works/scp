@@ -312,6 +312,14 @@ impl ResolvedState {
         crate::key_state_at(&self.chain, digest).map(|state| state.key_state().clone())
     }
 
+    /// Each event's preimage digest on the resolved chain, from the
+    /// inception to the head, read as
+    /// [`RetainedChain::event_digests`](crate::RetainedChain::event_digests)
+    /// reads it.
+    pub fn event_digests(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.chain.event_digests()
+    }
+
     /// The commitment the latest reveal-authorized event fixed, or the
     /// abandonment that ended the chain.
     #[must_use]
