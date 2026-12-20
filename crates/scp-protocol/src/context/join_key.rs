@@ -173,8 +173,12 @@ pub enum SealLabel {
     Divergence,
     /// A resubmission (§5.16.7, "Resubmission").
     Resubmit,
-    /// A context misconduct attestation (`09-security-model.md` §9.9.3 step 1).
+    /// A context misconduct attestation (`09-security-model.md` §9.9.3 step 1),
+    /// or the first blob of one larger than one blob.
     Evidence,
+    /// A chunk of founding evidence larger than one blob (§5.16.7, "Records
+    /// larger than one blob"), so a chunk opens under no head-route label.
+    EvidenceChunk,
     /// A founding confirmation (§5.16.7, "Founding confirmation").
     Founding,
     /// A close notice (§5.16.7, "Close notice").
@@ -190,6 +194,7 @@ impl SealLabel {
             Self::Divergence => b"SCP-CONTEXT-DIVERGENCE-SEAL-V1",
             Self::Resubmit => b"SCP-CONTEXT-RESUBMIT-SEAL-V1",
             Self::Evidence => b"SCP-CONTEXT-EVIDENCE-SEAL-V1",
+            Self::EvidenceChunk => b"SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1",
             Self::Founding => b"SCP-CONTEXT-FOUNDING-SEAL-V1",
             Self::Close => b"SCP-CONTEXT-CLOSE-SEAL-V1",
         }
