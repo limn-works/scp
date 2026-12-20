@@ -63,7 +63,11 @@ pub const GOVERNANCE_LEAF_TAG_LEN: usize = 16;
 /// The one `ciphertext_len` a block carries: the padded plaintext plus the tag.
 pub const GOVERNANCE_LEAF_CIPHERTEXT_LEN: usize =
     GOVERNANCE_LEAF_PLAINTEXT_LEN + GOVERNANCE_LEAF_TAG_LEN;
-/// The whole block, which is the whole of a Commit's `authenticated_data`.
+/// The whole block.
+///
+/// The block is the last 32,805 bytes of a Commit's `authenticated_data`,
+/// and the whole of it in a Commit whose committer is its context's context
+/// leaf (`07-trust-validation-and-capabilities.md` §7.3.1.1 "Wire placement").
 pub const GOVERNANCE_LEAF_BLOCK_LEN: usize =
     GOVERNANCE_LEAF_HEADER_LEN + GOVERNANCE_LEAF_CIPHERTEXT_LEN;
 /// The largest body one block carries: the padded plaintext less `body_len`.
