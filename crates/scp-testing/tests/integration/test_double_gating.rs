@@ -36,8 +36,10 @@ use std::path::{Path, PathBuf};
 /// it delivers no wake (ADR-062 §0, amended 2026-10-12).
 /// `InMemoryNextSetCustody` holds next-set keys in process memory beside the
 /// operational keys, so the §9.7.4.1 substrate isolation does not hold
-/// (SCP-345).
+/// (SCP-345). `AdversarialNode` serves pages its store never selected and
+/// acknowledges PUBLISH frames it discards (SCP-367).
 const GATED_DOUBLES: &[&str] = &[
+    "AdversarialNode",
     "InMemoryFfiTrustStore",
     "InMemoryViolationStore",
     "NoOpRevocationChecker",
