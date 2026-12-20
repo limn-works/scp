@@ -2758,10 +2758,16 @@ mod tests {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let dict = valid_registration_dict(py);
+            let missing = format!(
+                "{}",
+                PyErr::from(ScpPyError::validation("missing 'kind' field"))
+            );
             dict.del_item("kind").unwrap();
-            assert!(extract_kind(&dict.as_borrowed()).is_err());
+            let absent = extract_kind(&dict.as_borrowed()).unwrap_err().to_string();
+            assert_eq!(absent, missing);
             dict.set_item("kind", py.None()).unwrap();
-            assert!(extract_kind(&dict.as_borrowed()).is_err());
+            let none = extract_kind(&dict.as_borrowed()).unwrap_err().to_string();
+            assert_eq!(none, missing);
         });
     }
 
@@ -2775,7 +2781,10 @@ mod tests {
             for other in ["readonly", "query", "action"] {
                 dict.set_item("kind", other).unwrap();
                 let err_str = format!("{}", extract_kind(&dict.as_borrowed()).unwrap_err());
-                assert!(err_str.contains("kind"), "{other}: {err_str}");
+                let expected = ScpPyError::validation(format!(
+                    "'kind' must be 'Query' or 'Action', got {other:?}"
+                ));
+                assert_eq!(err_str, format!("{}", PyErr::from(expected)), "{other}");
             }
         });
     }
