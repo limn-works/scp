@@ -1,0 +1,25 @@
+# fuzz_context_submission: spec 05 §5.16.5 "Submission" wire bytes.
+# Domain separators.
+"SCP-SUBMIT-AD-V1:"
+"SCP-SUBSCRIBER-SUBMIT-V1:"
+"SCPG\x01"
+# Submission version and kinds.
+"\x01\x01"
+"\x01\x02"
+"\x01\x03"
+"\x01\x04"
+"\x01\x05"
+"\x10"
+"\x11"
+# RFC 9420 MLSMessage: mls10 with PublicMessage and PrivateMessage.
+"\x00\x01\x00\x01"
+"\x00\x01\x00\x02"
+# RFC 9420 §2.1.2 sizes: 99 (ad), 32,805 (block), 32,904 (ad and block).
+"\x40\x63"
+"\x80\x00\x80\x25"
+"\x80\x00\x80\x88"
+# BE32 lengths: 99, 32,805, 64 and the empty field.
+"\x00\x00\x00\x63"
+"\x00\x00\x80\x25"
+"\x00\x00\x00\x00"
+"\x00\x00\x00\x01"
