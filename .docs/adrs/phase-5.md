@@ -884,11 +884,15 @@ public nonisolated struct ContextParams: Sendable {
 public nonisolated struct OutletDefinition: Sendable {
     public let name: String
     public let description: String
+    public let kind: OutletKind                       // Query or Action (§5.4.2)
+    public let readsContext: Set<OutletReadArea>      // areas the executor reads (§5.4.1)
+    public let declaredCapabilities: [String]         // §5.3.1 names, no repeats
+    public let messageCatalog: [OutletMessageTemplate]
     public let inputSchema: String      // JSON Schema string
     public let outputSchema: String     // JSON Schema string
-    public let operatorDid: String
+    public let implementationHash: Data                // 32-byte SHA-256 (§5.4.1)
+    public let operatorIdentifier: String              // identifier text (03-identity.md §3.1)
     public let testVectors: [TestVector]?
-    public let implementationHash: Data?
 }
 
 /// What one resolution learned, mirroring `03-identity.md` §3.10.10.
@@ -1062,11 +1066,15 @@ private func makeMessageStream(handle: ContextHandle) -> AsyncStream<Message> {
    let outletId = try await context.registerOutlet(OutletDefinition(
        name: "summarize",
        description: "Summarize text",
+       kind: .query,
+       readsContext: [.messages],
+       declaredCapabilities: ["messages:read"],
+       messageCatalog: [],
        inputSchema: #"{"type":"object","properties":{"text":{"type":"string"}}}"#,
        outputSchema: #"{"type":"object","properties":{"summary":{"type":"string"}}}"#,
-       operatorDid: await scp.identity.identifier,
-       testVectors: nil,
-       implementationHash: nil
+       implementationHash: implementationDigest,
+       operatorIdentifier: operatorIdentifier,
+       testVectors: nil
    ))
    #expect(outletId.hasPrefix("outlet-"))
    ```
