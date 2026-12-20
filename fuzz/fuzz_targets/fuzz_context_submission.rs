@@ -23,9 +23,13 @@
 //! names SHA-256(`side`).
 //!
 //! The subscriber role's key state is a test identity's, not Vector 116's
-//! subscriber's (spec 25 gives that subscriber no key-event log), so an
-//! input that passes the subscriber header comparison stops at the key
-//! lookup; the target reports on stderr how many inputs got that far.
+//! subscriber's (spec 25 gives that subscriber no key-event log). The seed
+//! `seed_subscriber_submission_accepted` is that identity's submission,
+//! signed by its `#active` at its inception head, so mutations of it reach
+//! the signature verification. The target reports on stderr, separately,
+//! how many inputs the subscriber check refused at the key lookup, refused
+//! at the signature, and accepted. The identity's chain lists no key
+//! `Compromised`, so no input reaches the first-seen refusal.
 
 use std::cell::Cell;
 
@@ -35,7 +39,7 @@ use scp_protocol::context::{
     CheckInput, CheckedKind, CommitSide, ContextCommitItem, ContextLeafCommitAad, FirstSeen,
     GOVERNANCE_LEAF_BLOCK_LEN, HeldGenesis, MEMBER_COMMIT_AAD_LEN, MemberCommitAad, MessageAad,
     MlsMessageHeader, ReceiptSubject, ReseatRequest, SUBMIT_AD_LEN, SenderRole, Submission,
-    SubmissionError, SubmitAd, SubscriberEnvelope,
+    SubmissionError, SubmitAd, SubscriberEnvelope, SubscriberSignatureError,
 };
 use scp_protocol::test_kel::incept;
 use sha2::{Digest, Sha256};
@@ -50,8 +54,12 @@ thread_local! {
     /// A test identity's resolved key state, for the subscriber role.
     static KEY_STATE: Option<ResolvedState> =
         incept(0x01, 0x02, 0x03).ok().and_then(|identity| identity.resolved().ok());
-    /// Inputs that passed the subscriber header comparison.
-    static SUBSCRIBER_PAST_HEADER: Cell<u64> = const { Cell::new(0) };
+    /// Subscriber checks refused at the key lookup.
+    static SUBSCRIBER_KEY: Cell<u64> = const { Cell::new(0) };
+    /// Subscriber checks refused at the signature verification.
+    static SUBSCRIBER_SIGNATURE: Cell<u64> = const { Cell::new(0) };
+    /// Subscriber checks that accepted.
+    static SUBSCRIBER_ACCEPTED: Cell<u64> = const { Cell::new(0) };
     /// Kind-0x05 inputs the member check accepted.
     static RESUBMISSIONS_ACCEPTED: Cell<u64> = const { Cell::new(0) };
 }
@@ -96,8 +104,21 @@ fn check_submission(data: &[u8], submission: &Submission) {
                 first_seen: FirstSeen::Unrecorded,
             },
         });
-        if matches!(checked, Ok(_) | Err(SubmissionError::SubscriberSignature(_))) {
-            note(&SUBSCRIBER_PAST_HEADER, "passed the subscriber header comparison");
+        match checked {
+            Ok(checked) => {
+                assert_eq!(checked.submission(), submission);
+                note(&SUBSCRIBER_ACCEPTED, "accepted by the subscriber check");
+            }
+            Err(SubmissionError::SubscriberSignature(SubscriberSignatureError::Key(_))) => {
+                note(&SUBSCRIBER_KEY, "refused at the subscriber key lookup");
+            }
+            Err(SubmissionError::SubscriberSignature(SubscriberSignatureError::Signature(_))) => {
+                note(&SUBSCRIBER_SIGNATURE, "refused at the subscriber signature");
+            }
+            Err(SubmissionError::SubscriberSignature(
+                SubscriberSignatureError::CompromisedUnrecorded { from },
+            )) => panic!("the test identity lists no key Compromised, yet from {from}"),
+            Err(_) => {}
         }
     });
 }
