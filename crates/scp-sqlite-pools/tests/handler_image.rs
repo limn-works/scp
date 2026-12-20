@@ -17,7 +17,7 @@
 #![cfg(target_os = "linux")]
 
 use std::ffi::{CString, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The variable that carries the case into the child process.
@@ -25,25 +25,81 @@ const CASE_VAR: &str = "SCP_HANDLER_IMAGE_CASE";
 /// The line prefix the child reports its result with.
 const REPORT: &str = "handler-image: loaded after dlclose = ";
 
-/// The fixture library cargo builds beside this test binary.
+/// The fixture library, from the `examples` directory beside this test
+/// binary's own directory. Cargo builds it there when it builds every target
+/// of this crate; a run that selected this test alone did not, so the test
+/// builds it with the cargo that built the test.
 fn fixture() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let profile_dir = exe
         .parent()
-        .and_then(std::path::Path::parent)
+        .and_then(Path::parent)
         .ok_or_else(|| format!("{} does not sit in <profile>/deps", exe.display()))?;
     let path = profile_dir.join("examples").join(format!(
         "{}handler_image_fixture{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     ));
+    if !path.is_file() {
+        build_fixture(profile_dir)?;
+    }
     if path.is_file() {
         Ok(path)
     } else {
-        Err(format!(
-            "cargo builds the handler_image_fixture example with this crate's tests; {} is missing",
-            path.display()
-        ))
+        Err(format!("building the fixture left no {}", path.display()))
+    }
+}
+
+/// Builds the fixture example into `profile_dir`, the profile directory of
+/// this test binary, with the same profile, target directory and target.
+fn build_fixture(profile_dir: &Path) -> Result<(), String> {
+    let name = |dir: &Path| {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{} has no UTF-8 name", dir.display()))
+    };
+    // Cargo names the dev profile's directory `debug`, and every other
+    // profile's directory after the profile.
+    let profile = match name(profile_dir)?.as_str() {
+        "debug" => String::from("dev"),
+        other => other.to_owned(),
+    };
+    let parent = profile_dir
+        .parent()
+        .ok_or_else(|| format!("{} has no parent", profile_dir.display()))?;
+    let mut command = Command::new(env!("CARGO"));
+    command.args([
+        "build",
+        "--manifest-path",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+        "--example",
+        "handler_image_fixture",
+        "--profile",
+        &profile,
+    ]);
+    // Cargo marks the root of a target directory with `CACHEDIR.TAG`. Under
+    // a `--target` build the profile directory's parent is the triple's
+    // directory instead, one level below that root.
+    if parent.join("CACHEDIR.TAG").is_file() {
+        command.arg("--target-dir").arg(parent);
+    } else {
+        let root = parent
+            .parent()
+            .ok_or_else(|| format!("{} has no parent", parent.display()))?;
+        command
+            .arg("--target-dir")
+            .arg(root)
+            .arg("--target")
+            .arg(name(parent)?);
+    }
+    let status = command
+        .status()
+        .map_err(|e| format!("could not start {command:?}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{command:?} failed to build the fixture: {status}"))
     }
 }
 
