@@ -22,7 +22,7 @@ final class ContextParamsTypedInitTests: XCTestCase {
             ttlSeconds: 3600,
             promotable: false,
             consequenceRules: nil,
-            consequenceConfig: nil,
+            allowAutomaticAccessRevocation: false,
             capabilityRequirements: capabilityRequirements
         )
     }

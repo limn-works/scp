@@ -1,8 +1,8 @@
 // TypedContextParams.kt — The typed construction path for the UniFFI
 // `ContextParams` record (ADR-058, spec 07 §7.3.4.4, ADR-017).
 //
-// The UniFFI record carries consequence rules, consequence config and
-// capability requirements as JSON strings. This class carries them as the
+// The UniFFI record carries consequence rules and capability requirements as
+// JSON strings. This class carries them as the
 // SDK's typed values and encodes them itself, as the Swift SDK's
 // `ContextParams` convenience initializer in `ConsequenceRule.swift` does.
 
@@ -16,8 +16,8 @@ import uniffi.scp.MemoryScope
 import uniffi.scp.PseudonymRotationPolicy
 
 /**
- * Context creation parameters with typed consequence rules, consequence
- * config and capability requirements; pass it to [SCP.contextCreate].
+ * Context creation parameters with typed consequence rules and capability
+ * requirements; pass it to [SCP.contextCreate].
  *
  * Every other field means what the [ContextParams] field of the same name
  * means. `ceiling` is forwarded as written: an empty list makes the create
@@ -26,8 +26,8 @@ import uniffi.scp.PseudonymRotationPolicy
  *
  * @property consequenceRules The context's consequence rules; `null` sets
  *   none.
- * @property consequenceConfig The context's consequence config; `null` takes
- *   the protocol default.
+ * @property allowAutomaticAccessRevocation Whether a consequence rule may
+ *   name [EnforcementSeverity.RevokeAccess] (spec 05 §5.12.3.5).
  * @property capabilityRequirements The admission requirements the context's
  *   governance holds (spec 07 §7.3.4.4); `null` sets none.
  * @property pseudonymRotation The context's pseudonym rotation policy;
@@ -47,7 +47,7 @@ data class TypedContextParams(
     val sessionCap: UInt? = null,
     val economicPolicy: String? = null,
     val consequenceRules: List<ConsequenceRule>?,
-    val consequenceConfig: ConsequenceConfig?,
+    val allowAutomaticAccessRevocation: Boolean,
     val capabilityRequirements: List<CapabilityRequirement>? = null,
     val pseudonymRotation: PseudonymRotationPolicy? = null,
 ) {
@@ -67,7 +67,7 @@ data class TypedContextParams(
             sessionCap = sessionCap,
             economicPolicy = economicPolicy,
             consequenceRulesJson = consequenceRules?.let { encodeConsequenceRulesJson(it) },
-            consequenceConfigJson = consequenceConfig?.let { encodeConsequenceConfigJson(it) },
+            allowAutomaticAccessRevocation = allowAutomaticAccessRevocation,
             capabilityRequirementsJson = capabilityRequirements?.let { encodeCapabilityRequirementsJson(it) },
             pseudonymRotation = pseudonymRotation,
         )

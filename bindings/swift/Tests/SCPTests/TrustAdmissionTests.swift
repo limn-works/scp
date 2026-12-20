@@ -552,7 +552,7 @@ func contextRequiring(_ scp: SCP, _ requirements: [CapabilityRequirement]) async
             ttlSeconds: 3600,
             promotable: false,
             consequenceRules: nil,
-            consequenceConfig: nil,
+            allowAutomaticAccessRevocation: false,
             capabilityRequirements: requirements
         )
     ).contextId()

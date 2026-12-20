@@ -958,7 +958,6 @@ mod context_params {
         );
         let decoded = result.unwrap();
         // Verify known fields are preserved at their defaults
-        assert!(!decoded.discoverable);
         assert!(decoded.ttl.is_none());
         assert!(decoded.economic_policy.is_none());
         assert!(decoded.template_id.is_none());
@@ -979,7 +978,6 @@ mod context_params {
             result.unwrap_err()
         );
         let decoded = result.unwrap();
-        assert!(!decoded.discoverable);
         assert!(decoded.ttl.is_none());
     }
 }

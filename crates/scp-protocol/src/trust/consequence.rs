@@ -242,8 +242,7 @@ pub const fn consequence_action_type(action: &ConsequenceAction) -> &'static str
 /// - `SuspendCapability`, `SuspendAccess` — always allowed. These are pure
 ///   application-level suspensions with no cryptographic side effects.
 /// - `RevokeAccess` — allowed **only** when the context's
-///   [`ConsequenceConfig::allow_automatic_access_revocation`](crate::context::params::ConsequenceConfig::allow_automatic_access_revocation) is `true`
-///   ([`ContextParams.consequence_config`](crate::context::params::ContextParams::consequence_config)).
+///   [`ContextParams::allow_automatic_access_revocation`](crate::context::params::ContextParams::allow_automatic_access_revocation) is `true`.
 ///   Defaults to `false`: cryptographic revocation is governance-only unless
 ///   the context explicitly opts in at creation time.
 /// - `RemoveMember` — never allowed in consequence rules. MLS ejection is
@@ -295,7 +294,7 @@ pub enum EnforcementSeverity {
     /// auditability.
     ///
     /// **Cannot be referenced by a consequence rule** unless the
-    /// context's [`ConsequenceConfig::allow_automatic_access_revocation`](crate::context::params::ConsequenceConfig::allow_automatic_access_revocation) is
+    /// context's [`ContextParams::allow_automatic_access_revocation`](crate::context::params::ContextParams::allow_automatic_access_revocation) is
     /// explicitly set to `true` at context creation time.
     RevokeAccess {
         /// DID of the member whose access is being cryptographically
@@ -394,7 +393,7 @@ pub enum ConsequenceAction {
     /// The severity's [`is_consequence_eligible`](EnforcementSeverity::is_consequence_eligible)
     /// gate MUST be checked by [`ConsequenceRule::validate`] against the
     /// context's
-    /// [`ConsequenceConfig::allow_automatic_access_revocation`](crate::context::params::ConsequenceConfig::allow_automatic_access_revocation)
+    /// [`ContextParams::allow_automatic_access_revocation`](crate::context::params::ContextParams::allow_automatic_access_revocation)
     /// before the rule is accepted.
     Enforcement(EnforcementSeverity),
 
@@ -452,7 +451,7 @@ impl ConsequenceRule {
     ///   duplicated capability set, or more than 32 capabilities
     /// - `Enforcement(RevokeAccess { .. })`: unless the context's
     ///   `allow_automatic_access_revocation` flag is `true` (checked via
-    ///   [`validate_against_config`](Self::validate_against_config))
+    ///   [`validate_against_params`](Self::validate_against_params))
     /// - `Enforcement(RemoveMember { .. })`: always rejected — MLS ejection
     ///   is governance-only
     /// - `AssignRole { to_role }`: role name with control/HTML chars or
@@ -469,11 +468,10 @@ impl ConsequenceRule {
     /// `RemoveMember` (which is always rejected regardless of config).
     ///
     /// `RevokeAccess` is accepted here and rejected later by
-    /// [`validate_against_config`](Self::validate_against_config) when the
-    /// context's opt-in flag is `false`. Callers that do not have access to
-    /// a [`ConsequenceConfig`](crate::context::params::ConsequenceConfig) MUST
-    /// still call [`validate_against_config`](Self::validate_against_config)
-    /// before accepting the rule into an active context.
+    /// [`validate_against_params`](Self::validate_against_params) when the
+    /// context's opt-in flag is `false`. A caller MUST call
+    /// [`validate_against_params`](Self::validate_against_params) with the
+    /// context's params before accepting the rule into an active context.
     pub fn validate(&self) -> Result<(), ConsequenceValidationError> {
         // M5: threshold of 0 would trigger on every evaluation — reject.
         if self.threshold == 0 {
@@ -515,33 +513,34 @@ impl ConsequenceRule {
         Ok(())
     }
 
-    /// Validates this rule against the per-context [`ConsequenceConfig`](crate::context::params::ConsequenceConfig).
+    /// Validates this rule against the context's
+    /// [`ContextParams`](crate::context::params::ContextParams).
     ///
     /// Performs all checks of [`validate`](Self::validate) plus:
     ///
     /// - `Enforcement(RevokeAccess { .. })` is rejected unless
-    ///   [`ConsequenceConfig::allow_automatic_access_revocation`](crate::context::params::ConsequenceConfig::allow_automatic_access_revocation)
+    ///   [`ContextParams::allow_automatic_access_revocation`](crate::context::params::ContextParams::allow_automatic_access_revocation)
     ///   is `true`.
     ///
     /// Call this in `ContextParams` validation and at any FFI boundary that
-    /// accepts a rule against an existing config.
+    /// accepts a rule for an existing context.
     ///
     /// # Errors
     ///
     /// Returns all errors from [`validate`](Self::validate), plus a
     /// config-rejection error when the rule references a severity that is
     /// not permitted by the config.
-    pub fn validate_against_config(
+    pub fn validate_against_params(
         &self,
-        config: &crate::context::params::ConsequenceConfig,
+        params: &crate::context::params::ContextParams,
     ) -> Result<(), ConsequenceValidationError> {
         self.validate()?;
         if let ConsequenceAction::Enforcement(severity) = &self.action
-            && !severity.is_consequence_eligible(config.allow_automatic_access_revocation)
+            && !severity.is_consequence_eligible(params.allow_automatic_access_revocation)
         {
             return Err(ConsequenceValidationError(format!(
                 "{} severity is not eligible for automatic consequence dispatch in this \
-                 context; set ContextParams.consequence_config.allow_automatic_access_revocation = \
+                 context; set ContextParams.allow_automatic_access_revocation = \
                  true to permit RevokeAccess in consequence rules, or use a governance \
                  proposal for one-off enforcement",
                 severity.variant_name()
@@ -1158,7 +1157,7 @@ fn payload_starts_with(data: &[u8], prefix: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::context::params::ConsequenceConfig;
+    use crate::context::params::ContextParams;
     use scp_event_log::EventPayload;
 
     /// Creates a test event with the given parameters. Signature and `prev_hash`
@@ -2058,11 +2057,12 @@ mod tests {
             "should reject RemoveMember, got: {err}"
         );
 
-        // Also rejected under validate_against_config regardless of opt-in.
-        let opt_in = ConsequenceConfig {
+        // Also rejected under validate_against_params regardless of opt-in.
+        let opt_in = ContextParams {
             allow_automatic_access_revocation: true,
+            ..ContextParams::default()
         };
-        assert!(rule.validate_against_config(&opt_in).is_err());
+        assert!(rule.validate_against_params(&opt_in).is_err());
     }
 
     #[test]
@@ -2079,10 +2079,10 @@ mod tests {
         };
         // Shape-level validate() passes (RevokeAccess is well-formed).
         assert!(rule.validate().is_ok());
-        // But validate_against_config() with default (opt-in false) rejects.
-        let default_config = ConsequenceConfig::default();
+        // But validate_against_params() with default (opt-in false) rejects.
+        let default_config = ContextParams::default();
         assert!(!default_config.allow_automatic_access_revocation);
-        let err = rule.validate_against_config(&default_config).unwrap_err();
+        let err = rule.validate_against_params(&default_config).unwrap_err();
         assert!(
             err.to_string().contains("RevokeAccess")
                 && err
@@ -2104,16 +2104,18 @@ mod tests {
             threshold: 1,
             window: Duration::from_mins(1),
         };
-        let opt_in = ConsequenceConfig {
+        let opt_in = ContextParams {
             allow_automatic_access_revocation: true,
+            ..ContextParams::default()
         };
-        assert!(rule.validate_against_config(&opt_in).is_ok());
+        assert!(rule.validate_against_params(&opt_in).is_ok());
     }
 
     #[test]
     fn opt_in_config_accepts_standard_severities() {
-        let opt_in = ConsequenceConfig {
+        let opt_in = ContextParams {
             allow_automatic_access_revocation: true,
+            ..ContextParams::default()
         };
         let rule = ConsequenceRule {
             trigger: ConsequenceTrigger::MessageVelocity,
@@ -2121,7 +2123,7 @@ mod tests {
             threshold: 1,
             window: Duration::from_mins(1),
         };
-        assert!(rule.validate_against_config(&opt_in).is_ok());
+        assert!(rule.validate_against_params(&opt_in).is_ok());
 
         let rule = ConsequenceRule {
             trigger: ConsequenceTrigger::MessageVelocity,
@@ -2129,7 +2131,7 @@ mod tests {
             threshold: 1,
             window: Duration::from_mins(1),
         };
-        assert!(rule.validate_against_config(&opt_in).is_ok());
+        assert!(rule.validate_against_params(&opt_in).is_ok());
     }
 
     #[test]

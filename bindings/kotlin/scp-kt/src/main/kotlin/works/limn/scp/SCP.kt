@@ -605,9 +605,9 @@ class SCP internal constructor(
 
     /**
      * Creates a context from typed parameters: the SDK encodes
-     * [TypedContextParams.consequenceRules],
-     * [TypedContextParams.consequenceConfig] and
-     * [TypedContextParams.capabilityRequirements] to the bridge's JSON and
+     * [TypedContextParams.consequenceRules] and
+     * [TypedContextParams.capabilityRequirements] to the bridge's JSON, passes
+     * [TypedContextParams.allowAutomaticAccessRevocation] as written, and
      * forwards to [NativeScp.contextCreate] on [inner].
      *
      * @throws uniffi.scp.ScpException.Validation with the requirement's code
