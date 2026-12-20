@@ -843,6 +843,13 @@ const EUR: CurrencyCode = match CurrencyCode::from_code("EUR") {
     Err(_) => unreachable!(),
 };
 
+/// A 4-character code, which no other fixture uses, so the form pins the
+/// cost schedule's own currency and `CurrencyCode::as_str`'s 4-byte branch.
+const USDC: CurrencyCode = match CurrencyCode::from_code("USDC") {
+    Ok(code) => code,
+    Err(_) => unreachable!(),
+};
+
 fn outlet_registration() -> OutletRegistrationTerms {
     OutletRegistrationTerms {
         outlet_id: "search".into(),
@@ -2135,7 +2142,7 @@ const NO_POLICY_HASH: &str = "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c
 /// strings, each list ascending by its elements' bytes (`[10,…]` before
 /// `[9,…]`).
 const FULL_POLICY_FORM: &str = concat!(
-    r#"{"cost_schedule":{"currency":"USD","per_byte_stored":"400","per_join":"300","#,
+    r#"{"cost_schedule":{"currency":"USDC","per_byte_stored":"400","per_join":"300","#,
     r#""per_message":"100","per_outlet_call":"200","per_period":{"amount":"500","#,
     r#""currency":"EUR","period":"Monthly"}},"locked":true,"#,
     r#""payee":"scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa","#,
@@ -2146,14 +2153,15 @@ const FULL_POLICY_FORM: &str = concat!(
 );
 
 /// SHA-256 of [`FULL_POLICY_FORM`], computed outside this crate.
-const FULL_POLICY_HASH: &str = "036f44a89d9cb7991983e328db4586d20de535a96233710f9327bc6db12805ff";
+const FULL_POLICY_HASH: &str = "883f5bfb403ba3c470b743b7c5be50943edc0836737829b0bd9894045362ab1d";
 
 /// SHA-256 of the form of `policy(3)`, computed outside this crate.
 const POLICY_3_HASH: &str = "a83f85e6b2662fd0753594596691999ae4b41bf2b783d4b1cb2bc3b8a344a2c7";
 
 /// A policy in which every field holds a value no other field of its type
 /// holds, so a swap of two fields changes the pinned form: `locked` is true,
-/// which a genesis policy may be, and every amount differs.
+/// which a genesis policy may be, every amount differs, and the two
+/// currencies are `USDC` and `EUR`.
 fn full_policy() -> EconomicPolicy {
     use crate::economy::types::{
         Coefficient, PricingFormula, PricingMetric, PricingVariable, SubscriptionCost,
@@ -2162,7 +2170,7 @@ fn full_policy() -> EconomicPolicy {
     EconomicPolicy {
         locked: true,
         cost_schedule: CostSchedule {
-            currency: USD,
+            currency: USDC,
             per_message: Some(Amount::new(100)),
             per_outlet_call: Some(Amount::new(200)),
             per_join: Some(Amount::new(300)),
