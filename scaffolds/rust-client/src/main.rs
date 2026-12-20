@@ -52,7 +52,7 @@ use scp_node::self_host::{
     validate_storage_path, HostSiteError, SELF_HOST_DRAIN_DEADLINE,
 };
 use scp_platform::sqlite::{SqliteKeyCustody, SqliteStorage};
-use scp_platform::{CustodySigner, PlatformError};
+use scp_platform::{CustodySigner, KeyCustody, PlatformError};
 use scp_transport::native::adapter::{CoverTraffic, NativeRelayAdapter};
 use scp_transport::native::TransportRelayQuerier;
 use scp_transport::profile::TransportProfile;
@@ -99,16 +99,19 @@ enum ClientError {
     DhtClient(HostSiteError),
     /// The `#active` key cannot sign.
     Signer(PlatformError),
+    /// The routing pseudonym for the context could not be derived.
+    Pseudonym(PlatformError),
     /// The context could not be created.
     CreateContext(ContextCreationError),
     /// The message could not be sent.
     SendMessage(ContextError),
     /// A context snapshot did not reach storage during teardown.
     Flush(ContextError),
-    /// The `Supervisor` drain missed its deadline; the stores stay open.
+    /// The `Supervisor` drain missed its deadline. The MLS store closes only
+    /// once the drain ends.
     DrainTimedOut,
-    /// The `Supervisor` drain task panicked or was cancelled; the stores stay
-    /// open.
+    /// The `Supervisor` drain task panicked or was cancelled; the MLS store
+    /// stays open.
     DrainFailed(JoinFailure),
     /// The MLS store refused to close.
     Close(PlatformError),
@@ -128,13 +131,14 @@ impl fmt::Display for ClientError {
             Self::Transport(e) => write!(f, "connecting to the server: {e}"),
             Self::DhtClient(e) => write!(f, "DHT client: {e}"),
             Self::Signer(e) => write!(f, "the #active key cannot sign: {e}"),
+            Self::Pseudonym(e) => write!(f, "deriving the routing pseudonym: {e}"),
             Self::CreateContext(e) => write!(f, "creating the context: {e}"),
             Self::SendMessage(e) => write!(f, "sending the message: {e}"),
             Self::Flush(e) => write!(f, "flushing context snapshots: {e}"),
             Self::DrainTimedOut => write!(
                 f,
-                "the Supervisor drain missed its {}-second deadline; storage was left open",
-                SELF_HOST_DRAIN_DEADLINE.as_secs()
+                "the Supervisor drain missed its deadline; the MLS store closes only once the \
+                 drain ends"
             ),
             Self::DrainFailed(failure) => write!(
                 f,
@@ -271,6 +275,11 @@ async fn build_supervisor(
 
 /// Creates an encrypted context hosted on `transport_url` and sends
 /// [`GREETING`] into it, returning the context's identifier.
+///
+/// The client is the context's only member, and a send into an encrypted
+/// context with no other member addresses no one, so the runtime publishes
+/// nothing and returns `Ok`. The greeting reaches a member who joins before
+/// the send.
 async fn converse(
     supervisor: &Arc<Supervisor>,
     identity: &ScpIdentity,
@@ -290,12 +299,19 @@ async fn converse(
         ],
         ..ContextParams::default()
     };
+    // A context identifier is 32 random bytes in lowercase hex (§18.4.1), and
+    // an encrypted context routes by the creator's pseudonym for it (§9.10.4).
+    let context_id = hex::encode(rand::random::<[u8; 32]>());
+    let pseudonym = custody
+        .derive_pseudonym(&identity.identity_key, context_id.as_bytes())
+        .await
+        .map_err(ClientError::Pseudonym)?;
     let handle = supervisor
         .create_context(
-            hex::encode(rand::random::<[u8; 16]>()),
+            context_id,
             params,
             did.clone(),
-            None,
+            Some(*pseudonym.routing_id()),
             vec![transport_url.to_owned()],
         )
         .await
@@ -324,34 +340,48 @@ async fn converse(
     Ok(handle.context_id().to_owned())
 }
 
-/// Flushes every context snapshot, drains the `Supervisor` (ADR-049 Decision
-/// 16), and only then closes the MLS store it writes through. A drain that
-/// misses its deadline or ends without returning leaves the store open, since
-/// a task may still write to it.
+/// Flushes every context snapshot, then drains the `Supervisor` (ADR-049
+/// Decision 16) and closes the MLS store it writes through in the drain's
+/// after-drain step, which runs only once every tracked task has exited. A
+/// drain that misses `deadline` returns before anything is closed; one that
+/// ends without returning never closes the store.
+///
+/// The flush comes first because it reports a snapshot write that did not
+/// land as an error, where the actor's own write on exit only logs it.
 ///
 /// # Errors
 ///
 /// [`ClientError::DrainTimedOut`] or [`ClientError::DrainFailed`] when the
-/// drain does not finish, [`ClientError::Flush`] when a snapshot did not land,
-/// and [`ClientError::Close`] when the store refuses to close.
-async fn teardown(supervisor: &Arc<Supervisor>, mls: &SqliteStorage) -> Result<(), ClientError> {
+/// drain does not finish by `deadline`, then [`ClientError::Flush`] when a
+/// snapshot did not land, then [`ClientError::Close`] when the store refuses
+/// to close.
+async fn teardown(
+    supervisor: &Arc<Supervisor>,
+    mls: &Arc<SqliteStorage>,
+    deadline: tokio::time::Instant,
+) -> Result<(), ClientError> {
     let flushed = supervisor.flush_all_contexts().await;
-    let deadline = tokio::time::Instant::now() + SELF_HOST_DRAIN_DEADLINE;
-    let on_late = |late: Result<(), JoinFailure>| {
-        if let Err(failure) = late {
+    let store = Arc::clone(mls);
+    let on_late = |late: Result<Result<(), PlatformError>, JoinFailure>| match late {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            eprintln!("error: after the late Supervisor drain, closing the MLS store: {e}")
+        }
+        Err(failure) => {
             eprintln!("error: the late Supervisor drain ended without returning ({failure:?})");
         }
     };
     match supervisor
-        .drain_with_deadline(deadline, || (), on_late)
+        .drain_with_deadline(deadline, move || store.close(), on_late)
         .await
     {
-        DrainWithDeadline::Finished(()) => {}
-        DrainWithDeadline::TimedOut => return Err(ClientError::DrainTimedOut),
-        DrainWithDeadline::Failed(failure) => return Err(ClientError::DrainFailed(failure)),
+        DrainWithDeadline::Finished(closed) => {
+            flushed.map_err(ClientError::Flush)?;
+            closed.map_err(ClientError::Close)
+        }
+        DrainWithDeadline::TimedOut => Err(ClientError::DrainTimedOut),
+        DrainWithDeadline::Failed(failure) => Err(ClientError::DrainFailed(failure)),
     }
-    mls.close().map_err(ClientError::Close)?;
-    flushed.map_err(ClientError::Flush)
 }
 
 /// Runs the client's session as `identity`: builds the `Supervisor`, creates
@@ -370,7 +400,12 @@ async fn run_session(
 ) -> Result<String, ClientError> {
     let supervisor = build_supervisor(identity, transport_url, storage).await?;
     let session = converse(&supervisor, identity, transport_url, &storage.custody).await;
-    let closed = teardown(&supervisor, &storage.mls).await;
+    let closed = teardown(
+        &supervisor,
+        &storage.mls,
+        tokio::time::Instant::now() + SELF_HOST_DRAIN_DEADLINE,
+    )
+    .await;
     match (session, closed) {
         (Ok(context_id), Ok(())) => Ok(context_id),
         (Err(e), Ok(())) | (Ok(_), Err(e)) => Err(e),
@@ -410,7 +445,7 @@ async fn main() -> ExitCode {
 mod tests {
     use super::{
         build_supervisor, converse, create_identity, open_storage, run_session, teardown,
-        ClientConfig, ClientStorage,
+        ClientConfig, ClientError, ClientStorage,
     };
     use scp_identity::{DidCache, DidMethod, IdentityError, SequenceStore};
     use scp_node::self_host::{build_production_did_method, StorageSequenceStore};
@@ -497,12 +532,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_session_creates_a_context_sends_and_closes_its_store() {
+    async fn the_session_tears_down_and_closes_its_store() {
         let f = fixture().await;
         let context_id = run_session(&f.identity, &f.url, &f.storage)
             .await
             .expect("the session runs");
-        assert_eq!(context_id.len(), 32, "{context_id}");
+        assert_eq!(context_id.len(), 64, "{context_id}");
         assert!(
             f.storage.mls.retrieve("any key").await.is_err(),
             "the session's teardown closed the MLS store"
@@ -520,7 +555,7 @@ mod tests {
             .await
             .expect("converse");
         assert!(supervisor.has_known_contexts());
-        teardown(&supervisor, &f.storage.mls)
+        teardown(&supervisor, &f.storage.mls, far_deadline())
             .await
             .expect("teardown");
         assert!(
@@ -532,5 +567,55 @@ mod tests {
             "the teardown closed the MLS store"
         );
         f.relay.shutdown();
+    }
+
+    /// A snapshot write that does not land fails the teardown. The actor's
+    /// own write as it exits only logs such a failure, so the flush is the one
+    /// step that reports it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_write_that_does_not_land_fails_the_teardown() {
+        let f = fixture().await;
+        let supervisor = build_supervisor(&f.identity, &f.url, &f.storage)
+            .await
+            .expect("supervisor");
+        converse(&supervisor, &f.identity, &f.url, &f.storage.custody)
+            .await
+            .expect("converse");
+        f.storage
+            .mls
+            .close()
+            .expect("close the store under the session");
+        let outcome = teardown(&supervisor, &f.storage.mls, far_deadline()).await;
+        assert!(
+            matches!(outcome, Err(ClientError::Flush(_))),
+            "expected ClientError::Flush, got {outcome:?}"
+        );
+        f.relay.shutdown();
+    }
+
+    /// A drain that misses its deadline returns `DrainTimedOut`. A deadline
+    /// set before this runtime started has elapsed when the timer is first
+    /// polled, and on a `current_thread` runtime the spawned drain cannot run
+    /// before that poll, so the outcome holds on every run.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_past_its_deadline_returns_drain_timed_out() {
+        let past = tokio::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("the monotonic clock is past one second");
+        let f = fixture().await;
+        let supervisor = build_supervisor(&f.identity, &f.url, &f.storage)
+            .await
+            .expect("supervisor");
+        let outcome = teardown(&supervisor, &f.storage.mls, past).await;
+        assert!(
+            matches!(outcome, Err(ClientError::DrainTimedOut)),
+            "expected ClientError::DrainTimedOut, got {outcome:?}"
+        );
+        f.relay.shutdown();
+    }
+
+    /// A deadline no test teardown reaches.
+    fn far_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + std::time::Duration::from_secs(60)
     }
 }

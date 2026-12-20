@@ -24,10 +24,10 @@ error: SCP-IDENT-1100: no substrate satisfies the independent-residence requirem
    - The identity's own custody as its wrapping-key source.
    - Governance key resolution over a second connection to the same server and the Mainline DHT.
 2. Creates an encrypted context hosted on that server.
-3. Signs and sends one message with the `#active` key.
-4. Tears down on every exit after step 1: flushes every context snapshot, drains the `Supervisor` (ADR-049 Decision 16), and closes the `mls/` store. A drain that misses its deadline leaves the store open, because a task may still write to it.
+3. Signs and sends one message with the `#active` key. The client is the context's only member, and a send into an encrypted context with no other member addresses no one, so the runtime publishes nothing and the send succeeds. The message reaches a member who joins before the send.
+4. Tears down on every exit after step 1: flushes every context snapshot, drains the `Supervisor` (ADR-049 Decision 16), and closes the `mls/` store in the drain's after-drain step, which runs only once every task the `Supervisor` tracks has exited. A drain that misses its deadline returns before the store closes. The flush comes first because it reports a snapshot write that did not land; the context's own write as it exits only logs one.
 
-The tests in `src/main.rs` run steps 1 to 4 against a relay started in the test process, as an identity that a test-only pre-rotation custody creates. Creating the context and sending the message resolve no DID through the DHT, so the tests need no network.
+The tests in `src/main.rs` run steps 1, 2 and 4, and step 3's call, against a relay started in the test process, as an identity that a test-only pre-rotation custody creates. Creating the context and sending the message resolve no DID through the DHT, so the tests need no network.
 
 ## Configuration
 

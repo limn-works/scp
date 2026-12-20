@@ -1,5 +1,5 @@
-//! The outlet's implementation: the executor Context A runs for a
-//! cross-context call. `main.rs` registers SHA-256 of this file's bytes as the
+//! The outlet's implementation: the executor Context B runs at the Commit
+//! step of a cross-context call. `main.rs` registers SHA-256 of this file's bytes as the
 //! outlet's `implementation_hash`, so an edit here changes the hash members
 //! see (`05-contexts.md` §5.4, implementation hash target).
 
