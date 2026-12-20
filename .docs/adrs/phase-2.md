@@ -1427,7 +1427,7 @@ Implement a complete addressability and deployment layer as specified in §18:
 
 5. **`TransportConfig` struct** with relay_urls (explicit), bootstrap_domain (optional), dedup_cache_size, dedup_cache_ttl. `ResolveRelays` trait implements the bootstrap priority chain (§18.5.1). TransportManager accepts TransportConfig at initialization.
 
-6. **`scp-node` crate** with `ApplicationNode` builder: `.domain()`, `.identity()` / `.generate_identity()`, `.storage()`, `.build()`. Build wires relay server start, service-record publication with `SCPRelay` entries, storage initialization. `node.relay()`, `node.identity()`, `node.storage()` accessors work.
+6. **`scp-node` crate** with `ApplicationNode` builder: `.domain()`, `.identity()` / `.generate_identity()`, `.storage()`, `.build()`. Build wires relay server start, service-record publication with `SCPNode` entries (amended 2026-12-20; was `SCPRelay`), storage initialization. `node.relay()`, `node.identity()`, `node.storage()` accessors work.
 
    > **Superseded by ADR-052 (Unified Construction Pattern).** The fluent typestate builder (`.domain()/.identity()/.storage()/.build()`) mandated here is replaced by a flat `NodeConfig` config object constructed via `Node::start(config)` / `Node::start_for_testing(config)`. Only this AC is superseded; the rest of ADR-032 stands. See ADR-052 for the rationale and the full pattern.
 
@@ -1449,7 +1449,7 @@ Implement a complete addressability and deployment layer as specified in §18:
 
 | File | Change |
 |------|--------|
-| `scp-core/src/identity/document.rs` | Add SCPRelay service entry type |
+| `scp-core/src/identity/document.rs` | Add SCPNode service entry type (amended 2026-12-20; was SCPRelay) |
 | `scp-core/src/identity/dht.rs` | Wire relay URL publication into the service-record publish |
 | `scp-core/src/uri.rs` (new) | ScpUri type, parsing, serialization |
 | `scp-core/src/well_known.rs` (new) | WellKnownScp type, serialization |

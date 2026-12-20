@@ -1120,9 +1120,11 @@ pub trait IdentityBackend: sealed::Sealed + Send + Sync {
     fn read_service_record(&self, identifier: &Identifier)
         -> impl Future<Output = Result<ServiceRecordVerdict, IdentityError>> + Send;
 
-    /// Publishes the identity's service record under its designated key
-    /// (§3.10.13), addressing the same publication set `publish` addresses.
-    fn publish_service_record(&self, identifier: &Identifier, record: &[u8])
+    /// Publishes the identity's service record, signed under its designated
+    /// key and verified against the writer's own key state (§3.10.13), to the
+    /// same publication set `publish` addresses. Each entry receives
+    /// `record.frame()`, the signed frame a node stores.
+    fn publish_service_record(&self, identifier: &Identifier, record: &VerifiedServiceRecord)
         -> impl Future<Output = Result<PublishOutcome, IdentityError>> + Send;
 
     /// Reads one node's declared write policy from the `node_config` object
@@ -1174,7 +1176,7 @@ pub trait IdentityBackend: sealed::Sealed + Send + Sync {
 /// The fallback set of `09-security-model.md` §9.7.4.2's definitions: the
 /// entries of `list` that `record` does not name, or every entry where that
 /// set is empty or `record` is `None`. Pure.
-pub fn fallback_set(list: &AcceptedNodeList, record: Option<&ServiceRecord>) -> Vec<NodeUrl>;
+pub fn fallback_set(list: &AcceptedNodeList, record: Option<&VerifiedServiceRecord>) -> Vec<NodeUrl>;
 
 /// The first write to a private-state routing id carries `FirstWrite`, which
 /// stores `SHA-256(write_key)` at the node; every later append and every
@@ -1747,15 +1749,17 @@ pub struct ResolutionSources {
     pub head_provenance: HeadProvenance,
 }
 
-/// What a service-record read returned (§3.10.13). `Adopted` carries the
-/// record's encoded bytes, which is the form the designated key's signature
-/// covers and the form `publish_service_record` takes.
+/// What a service-record read returned (§3.10.13). `Adopted` carries a
+/// `VerifiedServiceRecord`, the type `publish_service_record` takes and the
+/// only value from which a caller reads a record's entries: only verification
+/// under the identifier read and that identity's key state builds one.
 pub enum ServiceRecordVerdict {
-    /// The record's encoded bytes. A reader holding a `Contested` resolution
+    /// The record the reader verified. `record.frame()` gives the signed
+    /// frame bytes a node stores. A reader holding a `Contested` resolution
     /// verdict returns the retained record here where that record still meets
     /// both conditions §3.10.13 states, and the caller reads the contest off
     /// the resolution verdict it already holds.
-    Adopted { record: Vec<u8> },
+    Adopted { record: VerifiedServiceRecord },
     Rejected { cause: ServiceRecordRejection },
     Absent,
     /// The reader holds no accepted record and could not meet the
