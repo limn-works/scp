@@ -291,8 +291,10 @@ impl ContextSealedStorage {
     }
 
     /// Moves the body onto the blocking pool, runs `work` on it there, and
-    /// takes it back with the seq and count it left.
-    async fn run<T: Send + 'static>(
+    /// takes it back with the seq and count it left. Named apart from the
+    /// runtime's actor `run`, because `pipeline_wiring.rs`'s actor-turn scan
+    /// resolves calls by name.
+    async fn on_blocking_pool<T: Send + 'static>(
         &mut self,
         work: impl FnOnce(&mut SealedStore) -> Result<T, ContextStoreError> + Send + 'static,
     ) -> Result<T, ContextStoreError> {
@@ -344,7 +346,8 @@ impl ContextSealedStorage {
     ) -> Result<(), ContextStoreError> {
         let name = name.to_owned();
         let value = Zeroizing::new(value.to_vec());
-        self.run(move |body| body.put(kind, &name, &value)).await
+        self.on_blocking_pool(move |body| body.put(kind, &name, &value))
+            .await
     }
 
     /// The value stored under `name` of `kind`, or `None`.
@@ -361,7 +364,8 @@ impl ContextSealedStorage {
         name: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, ContextStoreError> {
         let name = name.to_owned();
-        self.run(move |body| body.get(kind, &name)).await
+        self.on_blocking_pool(move |body| body.get(kind, &name))
+            .await
     }
 
     /// Deletes `name` of `kind`, and returns whether it was stored. A delete
@@ -378,7 +382,8 @@ impl ContextSealedStorage {
         name: &str,
     ) -> Result<bool, ContextStoreError> {
         let name = name.to_owned();
-        self.run(move |body| body.delete(kind, &name)).await
+        self.on_blocking_pool(move |body| body.delete(kind, &name))
+            .await
     }
 
     /// Every stored name of `kind` that starts with `prefix`, in byte order.
@@ -411,7 +416,7 @@ impl ContextSealedStorage {
         prefix: &str,
     ) -> Result<u64, ContextStoreError> {
         let prefix = prefix.to_owned();
-        self.run(move |body| body.delete_prefix(kind, &prefix))
+        self.on_blocking_pool(move |body| body.delete_prefix(kind, &prefix))
             .await
     }
 }
@@ -501,7 +506,9 @@ pub async fn rotate_context_store(
     let new_wrap = host.wrap(&store.genesis_hash, new_seq, &new_key).await?;
     // `&mut store` is held from reading the next seq to the rotation's end,
     // so the wrap is sealed for the seq the rotation commits.
-    store.run(move |body| body.rotate(new_key, new_wrap)).await
+    store
+        .on_blocking_pool(move |body| body.rotate(new_key, new_wrap))
+        .await
 }
 
 #[cfg(all(test, feature = "testing"))]

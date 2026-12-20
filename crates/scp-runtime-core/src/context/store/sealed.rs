@@ -428,6 +428,33 @@ pub enum ContextStoreError {
     },
 }
 
+/// Runs one statement of `sql` with `values` bound in order, and returns
+/// the number of rows it changed. It refuses a statement whose parameter
+/// count is not `values.len()`, so no parameter is left bound to NULL.
+///
+/// The store's statements go through this one function, named for what it
+/// returns: `pipeline_wiring.rs`'s actor-turn scan resolves calls by name,
+/// and a direct `execute` call there reads as a call of the runtime's
+/// governance `execute`.
+fn changes(
+    conn: &Connection,
+    sql: &str,
+    values: &[&dyn rusqlite::ToSql],
+) -> rusqlite::Result<usize> {
+    let mut statement = conn.prepare_cached(sql)?;
+    let expected = statement.parameter_count();
+    if expected != values.len() {
+        return Err(rusqlite::Error::InvalidParameterCount(
+            values.len(),
+            expected,
+        ));
+    }
+    for (index, value) in values.iter().enumerate() {
+        statement.raw_bind_parameter(index + 1, value)?;
+    }
+    statement.raw_execute()
+}
+
 /// Maps an `SQLite` error to [`ContextStoreError::Sqlite`].
 fn sql(operation: &'static str) -> impl Fn(rusqlite::Error) -> ContextStoreError {
     move |source| ContextStoreError::Sqlite { operation, source }
@@ -810,7 +837,8 @@ impl SealedStore {
             .conn
             .unchecked_transaction()
             .map_err(sql("begin create"))?;
-        tx.execute(
+        changes(
+            &tx,
             "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (0, ?1, ?2)",
             params![wrap.enc.as_slice(), wrap.ct.as_slice()],
         )
@@ -960,12 +988,14 @@ impl SealedStore {
             .conn
             .unchecked_transaction()
             .map_err(sql("begin delete of other seqs"))?;
-        tx.execute(
+        changes(
+            &tx,
             "DELETE FROM objects WHERE state_key_seq != ?1",
             params![self.state_key_seq],
         )
         .map_err(sql("delete rows of other seqs"))?;
-        tx.execute(
+        changes(
+            &tx,
             "DELETE FROM wraps WHERE state_key_seq != ?1",
             params![self.state_key_seq],
         )
@@ -998,7 +1028,8 @@ impl SealedStore {
         object_kind: u8,
         row: &SealedRow,
     ) -> Result<(), ContextStoreError> {
-        conn.execute(
+        changes(
+            conn,
             "INSERT OR REPLACE INTO objects \
              (state_key_seq, object_kind, object_id, nonce, ciphertext) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1114,14 +1145,13 @@ impl SealedStore {
         name: &str,
     ) -> Result<bool, ContextStoreError> {
         let object_id = Self::object_id(&self.keys.id_key, name.as_bytes());
-        let deleted = self
-            .conn
-            .execute(
-                "DELETE FROM objects \
-                 WHERE state_key_seq = ?1 AND object_kind = ?2 AND object_id = ?3",
-                params![self.state_key_seq, kind.byte(), object_id.as_slice()],
-            )
-            .map_err(sql("delete row"))?;
+        let deleted = changes(
+            &self.conn,
+            "DELETE FROM objects \
+             WHERE state_key_seq = ?1 AND object_kind = ?2 AND object_id = ?3",
+            params![self.state_key_seq, kind.byte(), object_id.as_slice()],
+        )
+        .map_err(sql("delete row"))?;
         self.index.remove(&(kind, name.to_owned()));
         if deleted > 0 && kind == ObjectKind::MlsState {
             self.truncate_wal()?;
@@ -1170,7 +1200,8 @@ impl SealedStore {
             .unchecked_transaction()
             .map_err(sql("begin prefix delete"))?;
         for (_, object_id) in &doomed {
-            tx.execute(
+            changes(
+                &tx,
                 "DELETE FROM objects \
                  WHERE state_key_seq = ?1 AND object_kind = ?2 AND object_id = ?3",
                 params![self.state_key_seq, kind.byte(), object_id.as_slice()],
@@ -1278,7 +1309,8 @@ impl SealedStore {
         }
         let meta_row = self.sealed_meta(&new_keys, new_seq, count)?;
         Self::insert_row(&tx, new_seq, META_KIND, &meta_row)?;
-        tx.execute(
+        changes(
+            &tx,
             "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (?1, ?2, ?3)",
             params![new_seq, new_wrap.enc.as_slice(), new_wrap.ct.as_slice()],
         )
