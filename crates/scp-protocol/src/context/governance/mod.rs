@@ -625,7 +625,7 @@ impl Default for PruningPolicy {
 /// When two conflicting proposals land at the same event log sequence,
 /// governance enters a freeze. A `ResolveConflict` action with this payload
 /// specifies how to lift the freeze.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConflictResolution {
     /// Accept one proposal, invalidate the other.
     AcceptProposal {
@@ -644,7 +644,7 @@ pub enum ConflictResolution {
 ///
 /// These modify governance parameters without changing the model type.
 /// Used by `ReconfigureGovernance`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GovernanceReconfigAction {
     /// Remove an inactive signer (Threshold model).
     RemoveInactiveSigner {
@@ -662,7 +662,7 @@ pub enum GovernanceReconfigAction {
 /// Justification for a deadlock recovery action (ADR-031 §10).
 ///
 /// Attached to `ReconfigureGovernance` to record evidence of deadlock.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeadlockJustification {
     /// DIDs that are unavailable.
     pub unavailable_dids: Vec<DID>,
@@ -682,7 +682,7 @@ pub struct DeadlockJustification {
 /// The governance engine evaluates proposals containing these actions. This
 /// covers: membership, roles, settings, ceiling, content access, outlet
 /// interfaces, pruning, conflict resolution, and deadlock recovery.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GovernanceAction {
     /// Add a member to the context with a specified role.
     AddMember {

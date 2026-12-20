@@ -374,10 +374,10 @@ pub fn validate_reset_request<'a>(
     // eliminating the TOCTOU window. The returned NonceGuard auto-rolls-back
     // on drop if not committed.
     let nonce_guard = nonce_tracker
-        .check_and_tentatively_record(&request.member_did.to_string(), &request.nonce, now)
+        .check_and_tentatively_record(&request.member_did.to_string(), request.nonce(), now)
         .ok_or_else(|| WeeksOfflineError::ReplayedResetRequest {
             context_id: context_id.to_owned(),
-            nonce: request.nonce,
+            nonce: *request.nonce(),
         })?;
 
     Ok(ValidatedResetRequest {
@@ -1171,6 +1171,7 @@ mod tests {
     use super::*;
     use scp_did::Identifier;
     use scp_protocol::context::governance::wire::{CatchUpSource, CatchUpSources};
+    use scp_protocol::context::governance::wire::{ResetRequestConfig, UnsignedResetRequest};
     use scp_protocol::sync::SyncPolicy;
     use std::str::FromStr;
 
@@ -1844,7 +1845,7 @@ mod tests {
     /// verify for another.
     #[test]
     fn validated_hash_covers_the_receiving_context() {
-        let request = make_test_request([0x01; 16], BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
         let tracker = ResetRequestNonceTracker::with_default_ttl();
         let here = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP, &tracker).unwrap();
         let here_hash = here.canonical_hash;
@@ -1909,7 +1910,7 @@ mod tests {
     #[tokio::test]
     async fn publish_reset_request_sends_the_wire_record() {
         let executor = RelayBackedReJoinExecutor::new(RecordingTransport::default());
-        let request = make_test_request([0x07; 16], BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
         executor
             .publish_reset_request("ctx-test", &request)
             .await
@@ -1920,13 +1921,19 @@ mod tests {
         assert_eq!(ResetRequestRecord::decode(data).unwrap(), request);
     }
 
-    /// `25-test-vectors.md` §25.6 Vector 8: the request signs the
-    /// "SCP-RESET-REQUEST-V2:" hash of these fields.
+    /// `25-test-vectors.md` §25.6 Vector 8: the hash `validate_reset_request`
+    /// returns is the "SCP-RESET-REQUEST-V2:" hash of these fields. The nonce
+    /// of a record is written only by the signer entry or by the decoder, so
+    /// the vector's nonce reaches the record through the wire.
     #[test]
     fn canonical_hash_is_the_v2_preimage_of_vector_8() {
         use sha2::{Digest, Sha256};
 
-        let request = ResetRequestRecord {
+        const VECTOR_NONCE: [u8; 16] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x10, 0x11, 0x12, 0x13, 0x14,
+            0x15, 0x16,
+        ];
+        let drawn = UnsignedResetRequest::create(ResetRequestConfig {
             member_did: Identifier::from_str(MEMBER).unwrap(),
             last_known_epoch: 42,
             reset_counter: 3,
@@ -1935,13 +1942,22 @@ mod tests {
             replaced_leaf_key_hash: Sha256::digest(b"SCP test vector reset replaced leaf key")
                 .into(),
             reason: ResetReason::extended_offline(691_200),
-            nonce: [
-                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x10, 0x11, 0x12, 0x13, 0x14,
-                0x15, 0x16,
-            ],
             timestamp: 1_700_000_000,
-            signature: [0; 64],
-        };
+        })
+        .unwrap()
+        .signed([0; 64]);
+        // The nonce is a bin8 of 16 bytes: `c4 10` and the nonce.
+        let mut drawn_field = vec![0xc4, 0x10];
+        drawn_field.extend_from_slice(drawn.nonce());
+        let mut bytes = drawn.encode().unwrap();
+        let at = bytes
+            .windows(drawn_field.len())
+            .position(|w| w == drawn_field.as_slice())
+            .expect("the encoded nonce");
+        bytes[at + 2..at + 18].copy_from_slice(&VECTOR_NONCE);
+        let request = ResetRequestRecord::decode(&bytes).unwrap();
+        assert_eq!(request.nonce(), &VECTOR_NONCE);
+
         let tracker = ResetRequestNonceTracker::with_default_ttl();
         let validated =
             validate_reset_request("sync-test-context", &request, 1_700_000_000, &tracker).unwrap();
@@ -2062,8 +2078,10 @@ mod tests {
     // validate_reset_request tests
     // -----------------------------------------------------------------------
 
-    fn make_test_request(nonce: [u8; 16], timestamp: u64) -> ResetRequestRecord {
-        ResetRequestRecord {
+    /// A request built through the signer entry, so its nonce is drawn from
+    /// the CSPRNG; a test that needs a nonce reads it back.
+    fn make_test_request(timestamp: u64) -> ResetRequestRecord {
+        UnsignedResetRequest::create(ResetRequestConfig {
             member_did: Identifier::from_str(MEMBER).unwrap(),
             last_known_epoch: 100,
             reset_counter: 3,
@@ -2071,16 +2089,16 @@ mod tests {
             key_package_hash: [0x55; 32],
             replaced_leaf_key_hash: [0x66; 32],
             reason: ResetReason::extended_offline(EIGHT_DAYS_SECS),
-            nonce,
             timestamp,
-            signature: [0u8; 64],
-        }
+        })
+        .unwrap()
+        .signed([0u8; 64])
     }
 
     #[test]
     fn validate_accepts_fresh_unique_request() {
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let request = make_test_request([0x01; 16], BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
         let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 5, &tracker);
         assert!(result.is_ok());
         let validated = result.unwrap();
@@ -2094,7 +2112,7 @@ mod tests {
     #[test]
     fn validate_rejects_stale_request() {
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let request = make_test_request([0x01; 16], BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
         // 31 seconds later — exceeds 30-second freshness window.
         let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 31, &tracker);
         assert!(result.is_err());
@@ -2114,7 +2132,7 @@ mod tests {
     #[test]
     fn validate_accepts_request_at_exact_freshness_boundary() {
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let request = make_test_request([0x01; 16], BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
         // Exactly 30 seconds — NOT exceeded (must be strictly >).
         let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 30, &tracker);
         assert!(result.is_ok());
@@ -2124,8 +2142,7 @@ mod tests {
     #[test]
     fn validate_rejects_replayed_request() {
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let nonce = [0x42; 16];
-        let request = make_test_request(nonce, BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
 
         // First submission succeeds — nonce is tentatively recorded atomically.
         let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 1, &tracker);
@@ -2140,7 +2157,7 @@ mod tests {
                 nonce: replayed_nonce,
                 ..
             } => {
-                assert_eq!(replayed_nonce, nonce);
+                assert_eq!(replayed_nonce, *request.nonce());
             }
             other => panic!("expected ReplayedResetRequest, got {other:?}"),
         }
@@ -2151,7 +2168,7 @@ mod tests {
         // A stale request should be rejected even if the nonce is new.
         // This verifies that freshness is checked first (fail fast).
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let request = make_test_request([0xFF; 16], BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
         let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 100, &tracker);
         assert!(matches!(
             result,
@@ -2165,7 +2182,7 @@ mod tests {
         // rejected — §23.5.2 requires |relay_clock - timestamp| <= 30s.
         let tracker = ResetRequestNonceTracker::with_default_ttl();
         let future_ts = BASE_TIMESTAMP + 31;
-        let request = make_test_request([0xFE; 16], future_ts);
+        let request = make_test_request(future_ts);
         let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP, &tracker);
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -2186,7 +2203,7 @@ mod tests {
         // A request 30 seconds in the future is at the boundary — should pass.
         let tracker = ResetRequestNonceTracker::with_default_ttl();
         let future_ts = BASE_TIMESTAMP + 30;
-        let request = make_test_request([0xFD; 16], future_ts);
+        let request = make_test_request(future_ts);
         let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP, &tracker);
         assert!(result.is_ok());
         result.unwrap().nonce_guard.commit();
@@ -2197,8 +2214,7 @@ mod tests {
         // validate_reset_request atomically records the nonce to prevent
         // TOCTOU replay. Second call with same nonce must be rejected.
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let nonce = [0xCC; 16];
-        let request = make_test_request(nonce, BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
 
         // First validation succeeds — nonce tentatively recorded.
         let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 1, &tracker);
@@ -2219,8 +2235,7 @@ mod tests {
         // (which drops the NonceGuard) auto-rolls-back the nonce so the
         // legitimate request can still succeed.
         let tracker = ResetRequestNonceTracker::with_default_ttl();
-        let nonce = [0xCC; 16];
-        let request = make_test_request(nonce, BASE_TIMESTAMP);
+        let request = make_test_request(BASE_TIMESTAMP);
 
         // First validation succeeds — nonce tentatively recorded.
         let result = validate_reset_request("ctx-test", &request, BASE_TIMESTAMP + 1, &tracker);

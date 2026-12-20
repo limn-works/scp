@@ -185,7 +185,7 @@ fn err_of<T: std::fmt::Debug>(
 /// A `CloseContext` action whose RFC 8785 form is exactly `len` bytes.
 fn close_action_of_len(len: usize) -> BoxResult<ActionBytes> {
     // {"CloseContext":{"reason":"…"}} is 30 bytes around the reason.
-    let action = encode_action(GovernanceAction::CloseContext {
+    let action = encode_action(&GovernanceAction::CloseContext {
         reason: Some("r".repeat(len - 30)),
     })?;
     assert_eq!(action.as_bytes().len(), len);
@@ -193,13 +193,13 @@ fn close_action_of_len(len: usize) -> BoxResult<ActionBytes> {
 }
 
 fn child_action() -> BoxResult<ActionBytes> {
-    Ok(encode_action(GovernanceAction::CreateChildContext {
+    Ok(encode_action(&GovernanceAction::CreateChildContext {
         params: Box::default(),
     })?)
 }
 
 fn add_member_action() -> BoxResult<ActionBytes> {
-    Ok(encode_action(add_member(NEW_MEMBER))?)
+    Ok(encode_action(&add_member(NEW_MEMBER))?)
 }
 
 fn vote_value(record: &VoteRecord) -> Value {
@@ -483,7 +483,7 @@ fn block_proposal_record_with_uint64_integers_encodes_in_177_bytes() -> TestResu
 /// is 75), so the 506 bytes are written by `rmpv`; the decoder accepts the
 /// length and then refuses the text, which is neither text form.
 #[test]
-fn reset_request_record_with_256_byte_reason_encodes_in_506_bytes() -> TestResult {
+fn reset_request_record_with_256_byte_reason_is_506_bytes_and_refused() -> TestResult {
     let record = fx()?.max_reset()?;
     let bytes = mp(&reset_value_with_reason(
         &record,
@@ -1062,7 +1062,7 @@ fn body_max_votes_encodes_in_32022() -> TestResult {
 /// The largest body a member's records make, with 75-byte reasons, is
 /// 23,718 − 16 × (506 − 324) = 20,806 bytes, and it round-trips.
 #[test]
-fn body_16_resets_encodes_in_23718() -> TestResult {
+fn body_16_resets_encodes_in_20806_and_refuses_23718() -> TestResult {
     let f = fx()?;
     let record = f.max_reset()?;
     let reason = "x".repeat(MAX_RESET_REASON_BYTES);
@@ -1168,7 +1168,7 @@ fn checkpoint_body_encodes_in_15613() -> TestResult {
     assert_eq!(payload.len(), 15_338);
     assert_eq!(event.len(), 15_605);
     let body = GovernanceBody::NoProposal {
-        leaves: vec![event],
+        leaves: vec![event.clone()],
         reset_requests: Vec::new(),
     };
     let bytes = round_trip(&body)?;
@@ -1177,7 +1177,10 @@ fn checkpoint_body_encodes_in_15613() -> TestResult {
     // array and before the empty reset-request array: fixarray 1, a bin16
     // header of 15,605, the leaf.
     let leaves_array = bytes.get(3..bytes.len() - 1).ok_or("short body")?;
-    assert_eq!(leaves_array.len(), 15_609);
+    assert_eq!(
+        leaves_array,
+        mp(&Value::Array(vec![bin(&event)]))?.as_slice()
+    );
     assert_eq!(leaves_array.get(..4), Some(&[0x91, 0xc5, 0x3c, 0xf5][..]));
     assert_eq!(bytes.last(), Some(&0x90));
     Ok(())
@@ -1283,7 +1286,7 @@ fn proposal_id_matches_vector_104() -> TestResult {
 fn proposal_id_changes_with_each_field() -> TestResult {
     let f = fx()?;
     let action = add_member_action()?;
-    let other_action = encode_action(transfer_admin(NEW_MEMBER))?;
+    let other_action = encode_action(&transfer_admin(NEW_MEMBER))?;
     let lkh = arr32(V104_PROPOSER_LEAF_KEY_HASH)?;
     let base = v104_proposal(&f.proposer, &action, &lkh);
     let id = base.proposal_id()?;
@@ -1342,7 +1345,7 @@ fn governance_proposal_digest_matches_vector_104() -> TestResult {
 fn governance_proposal_digest_changes_with_each_field() -> TestResult {
     let f = fx()?;
     let action = add_member_action()?;
-    let other_action = encode_action(transfer_admin(NEW_MEMBER))?;
+    let other_action = encode_action(&transfer_admin(NEW_MEMBER))?;
     let lkh = arr32(V104_PROPOSER_LEAF_KEY_HASH)?;
     let mut other_lkh = lkh;
     other_lkh[31] ^= 1;
@@ -1558,8 +1561,8 @@ fn unchecked_action_bytes(action: &GovernanceAction) -> BoxResult<Vec<u8>> {
 
 /// Asserts that `encode_action` refuses `action` and that `decode_action`
 /// refuses its canonical bytes, each with `ActionNotIJson` at `path`.
-fn assert_action_out_of_range(action: GovernanceAction, path: &str) -> TestResult {
-    let bytes = unchecked_action_bytes(&action)?;
+fn assert_action_out_of_range(action: &GovernanceAction, path: &str) -> TestResult {
+    let bytes = unchecked_action_bytes(action)?;
     for err in [
         err_of(encode_action(action))?,
         err_of(decode_action(&bytes))?,
@@ -1573,7 +1576,7 @@ fn assert_action_out_of_range(action: GovernanceAction, path: &str) -> TestResul
 }
 
 /// Asserts that `action` encodes and that its bytes decode back to them.
-fn assert_action_in_range(action: GovernanceAction) -> TestResult {
+fn assert_action_in_range(action: &GovernanceAction) -> TestResult {
     let encoded = encode_action(action)?;
     assert_eq!(decode_action(encoded.as_bytes())?, encoded);
     Ok(())
@@ -1611,24 +1614,24 @@ fn child_with_min_strength(strength: f64) -> GovernanceAction {
 #[test]
 fn canonicalize_action_rejects_2pow53() -> TestResult {
     assert_action_out_of_range(
-        GovernanceAction::ExtendTtl {
+        &GovernanceAction::ExtendTtl {
             additional_secs: 1 << 53,
         },
         "/ExtendTtl/additional_secs",
     )?;
     assert_action_out_of_range(
-        outlet_with_schema_number(-9_007_199_254_740_992),
+        &outlet_with_schema_number(-9_007_199_254_740_992),
         "/RegisterOutlet/registration/schema/input_schema/maximum",
     )?;
     assert_action_out_of_range(
-        child_with_min_strength(-9_007_199_254_740_992.0),
+        &child_with_min_strength(-9_007_199_254_740_992.0),
         "/CreateChildContext/params/sybil_policy/min_weighted_strength",
     )
 }
 
 #[test]
 fn canonicalize_action_accepts_2pow53_minus_1() -> TestResult {
-    let encoded = encode_action(GovernanceAction::ExtendTtl {
+    let encoded = encode_action(&GovernanceAction::ExtendTtl {
         additional_secs: (1 << 53) - 1,
     })?;
     assert_eq!(
@@ -1636,8 +1639,84 @@ fn canonicalize_action_accepts_2pow53_minus_1() -> TestResult {
         br#"{"ExtendTtl":{"additional_secs":9007199254740991}}"#
     );
     assert_eq!(decode_action(encoded.as_bytes())?, encoded);
-    assert_action_in_range(outlet_with_schema_number(-9_007_199_254_740_991))?;
-    assert_action_in_range(child_with_min_strength(-9_007_199_254_740_991.0))
+    assert_action_in_range(&outlet_with_schema_number(-9_007_199_254_740_991))?;
+    assert_action_in_range(&child_with_min_strength(-9_007_199_254_740_991.0))
+}
+
+/// `ActionBytes` compare by their bytes: two different actions are unequal,
+/// and the value `encode_action` returns equals the one `decode_action`
+/// returns for its bytes.
+#[test]
+fn action_bytes_equal_exactly_when_their_bytes_are() -> TestResult {
+    let add = add_member_action()?;
+    let close = close_action_of_len(40)?;
+    assert_ne!(add, close);
+    assert_eq!(decode_action(add.as_bytes())?, add);
+    assert_eq!(decode_action(close.as_bytes())?, close);
+    Ok(())
+}
+
+/// A child context whose first capacity tier's `min_weighted_strength`, a
+/// plain `f64`, is `strength`.
+fn child_with_tier_strength(strength: f64) -> BoxResult<GovernanceAction> {
+    let mut policy = crate::trust::sybil::ContextSybilPolicy::casual();
+    policy
+        .capacity_policy
+        .tiers
+        .first_mut()
+        .ok_or("the default capacity policy has no tier")?
+        .min_weighted_strength = strength;
+    Ok(GovernanceAction::CreateChildContext {
+        params: Box::new(ContextParams {
+            sybil_policy: Some(policy),
+            ..ContextParams::default()
+        }),
+    })
+}
+
+/// JSON writes a non-finite float as `null`. A `Some(NaN)` in an
+/// `Option<f64>` would decode to `None`, so the proposer would hold another
+/// action than every receiver under one proposal ID; `encode_action`
+/// refuses it.
+#[test]
+fn encode_action_refuses_some_nan() {
+    assert_eq!(
+        encode_action(&child_with_min_strength(f64::NAN)),
+        Err(GovernanceWireError::ActionChangedByEncoding)
+    );
+}
+
+/// A NaN or an infinity in a plain `f64` writes `null`, which no receiver
+/// decodes; `encode_action` refuses both instead of signing bytes every
+/// receiver rejects.
+#[test]
+fn encode_action_refuses_non_finite_plain_float() -> TestResult {
+    for strength in [f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            encode_action(&child_with_tier_strength(strength)?),
+            Err(GovernanceWireError::ActionChangedByEncoding),
+            "{strength}"
+        );
+    }
+    Ok(())
+}
+
+/// `-0.0` encodes as `0` and compares equal, so `encode_action` accepts it
+/// and returns the action every receiver decodes: one holding `+0.0`.
+#[test]
+fn encode_action_returns_the_decoded_action_for_negative_zero() -> TestResult {
+    let encoded = encode_action(&child_with_min_strength(-0.0))?;
+    let GovernanceAction::CreateChildContext { params } = encoded.action() else {
+        return Err("not a CreateChildContext".into());
+    };
+    let strength = params
+        .sybil_policy
+        .as_ref()
+        .and_then(|p| p.min_weighted_strength)
+        .ok_or("no strength")?;
+    assert!(strength == 0.0 && strength.is_sign_positive(), "{strength}");
+    assert_eq!(decode_action(encoded.as_bytes())?, encoded);
+    Ok(())
 }
 
 /// The bound reaches an integer inside an array: a capacity tier's
@@ -1656,7 +1735,7 @@ fn canonicalize_action_checks_integers_inside_arrays() -> TestResult {
         ..ContextParams::default()
     };
     assert_action_out_of_range(
-        GovernanceAction::CreateChildContext {
+        &GovernanceAction::CreateChildContext {
             params: Box::new(params),
         },
         "/CreateChildContext/params/sybil_policy/capacity_policy/tiers/0/min_identity_age_secs",
@@ -1703,7 +1782,7 @@ fn action_errors_carry_no_sender_text() -> TestResult {
     let mut registration = registration(PROPOSER, VOTER);
     registration.schema.input_schema =
         serde_json::json!({ "a\nb\u{1b}/~": 9_007_199_254_740_992_u64 });
-    let err = err_of(encode_action(GovernanceAction::RegisterOutlet {
+    let err = err_of(encode_action(&GovernanceAction::RegisterOutlet {
         registration: Box::new(registration),
     }))?;
     let GovernanceWireError::ActionNotIJson(violation) = &err else {
@@ -1876,7 +1955,7 @@ fn assert_identifier_refused(text: &str) -> TestResult {
     ] {
         assert!(
             matches!(
-                encode_action(action),
+                encode_action(&action),
                 Err(GovernanceWireError::InvalidActionIdentifier { member: m, source: s })
                     if m == member && s == source
             ),
@@ -1909,11 +1988,11 @@ fn action_identifier_of_56_invalid_bytes_is_rejected() -> TestResult {
 #[test]
 fn action_identifier_of_56_valid_bytes_is_accepted() -> TestResult {
     for action in [add_member(NEW_MEMBER), transfer_admin(NEW_MEMBER)] {
-        let encoded = encode_action(action)?;
+        let encoded = encode_action(&action)?;
         let decoded = decode_action(encoded.as_bytes())?;
         assert_eq!(decoded, encoded);
         assert_eq!(
-            encode_action(decoded.into_action())?.as_bytes(),
+            encode_action(&decoded.into_action())?.as_bytes(),
             encoded.as_bytes()
         );
     }
@@ -2224,11 +2303,11 @@ fn every_action_identifier_site_is_checked() -> TestResult {
         .chain(params_identifier_sites());
     assert_eq!(sites.clone().count(), 21);
     for (site, build, member) in sites {
-        encode_action(build(NEW_MEMBER)).map_err(|e| format!("{site}: valid: {e}"))?;
+        encode_action(&build(NEW_MEMBER)).map_err(|e| format!("{site}: valid: {e}"))?;
         let invalid = build(INVALID_56);
         let bytes = unchecked_action_bytes(&invalid)?;
         for err in [
-            err_of(encode_action(invalid))?,
+            err_of(encode_action(&invalid))?,
             err_of(decode_action(&bytes))?,
         ] {
             assert!(
@@ -2245,13 +2324,62 @@ fn every_action_identifier_site_is_checked() -> TestResult {
 
 #[test]
 fn add_member_action_bytes_hold_did_as_string() -> TestResult {
-    let encoded = encode_action(add_member(NEW_MEMBER))?;
+    let encoded = encode_action(&add_member(NEW_MEMBER))?;
     let json: serde_json::Value = serde_json::from_slice(encoded.as_bytes())?;
     assert_eq!(
         json["AddMember"]["did"],
         serde_json::Value::String(NEW_MEMBER.into())
     );
     assert_eq!(fx()?.new_member.to_string(), NEW_MEMBER);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The signer entry (`09-security-model.md` §9.5.2 `nonce`)
+// ---------------------------------------------------------------------------
+
+fn reset_config(f: Fx) -> ResetRequestConfig {
+    ResetRequestConfig {
+        member_did: f.proposer,
+        last_known_epoch: 42,
+        reset_counter: 3,
+        member_since: 7,
+        key_package_hash: [0x55; 32],
+        replaced_leaf_key_hash: [0x66; 32],
+        reason: EIGHT_DAYS,
+        timestamp: 1_700_000_000,
+    }
+}
+
+/// Two requests created from identical fields carry different nonces, drawn
+/// from the CSPRNG.
+#[test]
+fn unsigned_reset_requests_from_identical_fields_carry_different_nonces() -> TestResult {
+    let config = reset_config(fx()?);
+    let a = UnsignedResetRequest::create(config)?;
+    let b = UnsignedResetRequest::create(config)?;
+    assert_ne!(a.nonce(), b.nonce());
+    assert_ne!(a.digest("c")?, b.digest("c")?);
+    Ok(())
+}
+
+/// The signed record holds the config's fields, the drawn nonce and the
+/// signature, its preimage hashes to the digest the signer signed, and it
+/// round-trips through the wire.
+#[test]
+fn signed_reset_request_is_the_record_the_signer_hashed() -> TestResult {
+    let config = reset_config(fx()?);
+    let unsigned = UnsignedResetRequest::create(config)?;
+    let digest = unsigned.digest("ctx")?;
+    let nonce = *unsigned.nonce();
+    let record = unsigned.signed([0x99; 64]);
+    assert_eq!(record.preimage("ctx").digest()?, digest);
+    assert_eq!(record.nonce(), &nonce);
+    assert_eq!(record.signature, [0x99; 64]);
+    assert_eq!(record.member_did, config.member_did);
+    assert_eq!(record.reason, config.reason);
+    assert_eq!(record.timestamp, config.timestamp);
+    assert_eq!(ResetRequestRecord::decode(&record.encode()?)?, record);
     Ok(())
 }
 

@@ -372,6 +372,15 @@ pub enum GovernanceWireError {
     /// them.
     #[error("action_bytes are not the RFC 8785 form of the action they decode to")]
     ActionNotCanonical,
+    /// The RFC 8785 bytes of the action to encode decode to another action,
+    /// or to none: JSON writes a non-finite float as `null`, so a NaN or an
+    /// infinity does not survive its own bytes.
+    #[error("the action's RFC 8785 bytes do not decode to the same action")]
+    ActionChangedByEncoding,
+    /// The operating system's CSPRNG gave no bytes for a reset request's
+    /// nonce.
+    #[error("no random bytes are available for the reset request nonce")]
+    NonceUnavailable,
     /// An identifier field of a `GovernanceAction` is not an identifier in its
     /// 56-byte text form (`05-contexts.md` §5.9.1 check 3).
     #[error("the action's {member} is not an identifier in text form: {source}")]
@@ -660,8 +669,8 @@ impl ActionBytes {
     }
 }
 
-/// Two `ActionBytes` are equal when their bytes are: each holds the one RFC
-/// 8785 form of its action, so equal bytes hold equal actions.
+/// Two `ActionBytes` are equal when their bytes are: each holds the action
+/// its bytes decode to, so equal bytes hold equal actions.
 /// `GovernanceAction` has no `Eq` of its own, because some actions hold a
 /// float.
 impl PartialEq for ActionBytes {
@@ -679,11 +688,22 @@ impl Eq for ActionBytes {}
 ///
 /// [`GovernanceWireError::InvalidActionIdentifier`],
 /// [`GovernanceWireError::ActionNotIJson`],
-/// [`GovernanceWireError::ActionTooLarge`], or
-/// [`GovernanceWireError::ActionUnserializable`].
-pub fn encode_action(action: GovernanceAction) -> Result<ActionBytes, GovernanceWireError> {
-    let bytes = canonical_action_bytes(&action)?;
-    Ok(ActionBytes { bytes, action })
+/// [`GovernanceWireError::ActionTooLarge`],
+/// [`GovernanceWireError::ActionUnserializable`], or
+/// [`GovernanceWireError::ActionChangedByEncoding`] when the bytes do not
+/// decode to `action`.
+///
+/// The returned value holds the action every receiver decodes from the
+/// bytes, so equal bytes hold equal actions. A `-0.0` encodes as `0` and
+/// compares equal, so the returned action holds `0.0`.
+pub fn encode_action(action: &GovernanceAction) -> Result<ActionBytes, GovernanceWireError> {
+    let bytes = canonical_action_bytes(action)?;
+    let decoded =
+        decode_action(&bytes).map_err(|_| GovernanceWireError::ActionChangedByEncoding)?;
+    if decoded.action != *action {
+        return Err(GovernanceWireError::ActionChangedByEncoding);
+    }
+    Ok(decoded)
 }
 
 /// Decodes `action_bytes` as one `GovernanceAction` and accepts them only when
@@ -742,9 +762,16 @@ fn canonical_action_bytes(action: &GovernanceAction) -> Result<Vec<u8>, Governan
 /// outlets, its economic policy and its consequence rules. Each struct the
 /// walk enters is destructured with every field named and no `..` rest, so a
 /// field added to one of them does not compile until it is given a row or a
-/// `_`. `ModifyCapabilityRequirements` holds `CanonicalIdentifier`s and a
-/// sybil policy holds an `Identifier`, types whose own parsers already refuse
-/// any other form.
+/// `_`. A sybil policy's `AcceptedAndroidPackage.verifier_identifier` is an
+/// `Identifier`, whose own parser refuses any other form.
+///
+/// Not covered: the `trusted_verifiers` of a `CapabilityRequirement`, which
+/// `ModifyCapabilityRequirements` and a `ContextParams`'s
+/// `capability_requirements` hold. They are `CanonicalIdentifier`s, whose
+/// parser (`trust/identifier.rs`) accepts only `did:dht:`, so an action that
+/// names a verifier carries an identifier outside the 56-byte form check 3
+/// requires. Story SCP-315 moves that type to the `03-identity.md` §3.1 form;
+/// until then the walk does not read them.
 ///
 /// # Errors
 ///
@@ -841,8 +868,11 @@ fn action_identifiers<'a>(action: &'a GovernanceAction, out: &mut Found<'a>) {
         | A::LockEconomicPolicy
         | A::CancelContextMigration
         | A::ModifyHardRateLimit { new_config: _ }
-        | A::ModifyCapabilityRequirements { requirements: _ }
-        | A::ModifyPseudonymRotationPolicy { new_policy: _ } => {}
+        | A::ModifyPseudonymRotationPolicy { new_policy: _ }
+        // Stub — see SCP-315
+        // The walk does not read a requirement's `trusted_verifiers` until
+        // `CanonicalIdentifier` takes the `03-identity.md` §3.1 form.
+        | A::ModifyCapabilityRequirements { requirements: _ } => {}
     }
 }
 
@@ -945,6 +975,9 @@ fn params_identifiers<'a>(params: &'a ContextParams, out: &mut Found<'a>) {
         session_cap: _,
         counterparty_policy: _,
         participation_requirements: _,
+        // Stub — see SCP-315
+        // The walk does not read a requirement's `trusted_verifiers` until
+        // `CanonicalIdentifier` takes the `03-identity.md` §3.1 form.
         capability_requirements: _,
         incomplete_verification_policy: _,
         min_protocol_version: _,
@@ -1942,15 +1975,122 @@ pub struct ResetRequestRecord {
     /// The reason.
     pub reason: ResetReason,
     /// 16 random bytes from the CSPRNG, which a receiver checks for
-    /// uniqueness.
-    pub nonce: [u8; 16],
+    /// uniqueness. Only [`UnsignedResetRequest::create`] and
+    /// [`ResetRequestRecord::decode`] write it.
+    nonce: [u8; 16],
     /// Unix seconds.
     pub timestamp: u64,
     /// The `r ‖ s` P-256 signature over [`ResetRequestPreimage::digest`].
     pub signature: [u8; 64],
 }
 
+/// The fields a member chooses for a reset request (`09-security-model.md`
+/// §9.5.2 `ResetRequest`).
+///
+/// They are every field of the `"SCP-RESET-REQUEST-V2:"` preimage except
+/// `context_id`, which the signer names when it hashes, and `nonce`, which
+/// [`UnsignedResetRequest::create`] draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResetRequestConfig {
+    /// The requesting member.
+    pub member_did: Identifier,
+    /// The last MLS epoch the member holds state for.
+    pub last_known_epoch: u64,
+    /// Greater than every counter the member signed before in this
+    /// membership.
+    pub reset_counter: u64,
+    /// The member's join point.
+    pub member_since: u64,
+    /// SHA-256 of the TLS-serialized MLS `KeyPackage` the reset re-adds.
+    pub key_package_hash: [u8; 32],
+    /// SHA-256 of the removed leaf's `signature_key`, or `SHA-256(0x00)`.
+    pub replaced_leaf_key_hash: [u8; 32],
+    /// The reason.
+    pub reason: ResetReason,
+    /// Unix seconds.
+    pub timestamp: u64,
+}
+
+/// A reset request whose nonce is drawn and whose signature is not yet made:
+/// the one way a signer builds a [`ResetRequestRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsignedResetRequest {
+    record: ResetRequestRecord,
+}
+
+impl UnsignedResetRequest {
+    /// The request of `config`, with 16 nonce bytes from the operating
+    /// system's CSPRNG (`09-security-model.md` §9.5.2: "random, from the
+    /// CSPRNG").
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceWireError::NonceUnavailable`] when the operating system
+    /// gives no random bytes.
+    pub fn create(config: ResetRequestConfig) -> Result<Self, GovernanceWireError> {
+        let ResetRequestConfig {
+            member_did,
+            last_known_epoch,
+            reset_counter,
+            member_since,
+            key_package_hash,
+            replaced_leaf_key_hash,
+            reason,
+            timestamp,
+        } = config;
+        let mut nonce = [0u8; 16];
+        rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut nonce)
+            .map_err(|_| GovernanceWireError::NonceUnavailable)?;
+        Ok(Self {
+            record: ResetRequestRecord {
+                member_did,
+                last_known_epoch,
+                reset_counter,
+                member_since,
+                key_package_hash,
+                replaced_leaf_key_hash,
+                reason,
+                nonce,
+                timestamp,
+                signature: [0; 64],
+            },
+        })
+    }
+
+    /// The drawn nonce.
+    #[must_use]
+    pub const fn nonce(&self) -> &[u8; 16] {
+        &self.record.nonce
+    }
+
+    /// The `"SCP-RESET-REQUEST-V2:"` hash the member's `#active` key signs,
+    /// for the context `context_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceWireError::Canonical`] when `context_id` exceeds the 4-byte
+    /// length prefix.
+    pub fn digest(&self, context_id: &str) -> Result<[u8; 32], GovernanceWireError> {
+        self.record.preimage(context_id).digest()
+    }
+
+    /// The record carrying `signature`, the `r ‖ s` P-256 signature over
+    /// [`UnsignedResetRequest::digest`].
+    #[must_use]
+    pub const fn signed(self, signature: [u8; 64]) -> ResetRequestRecord {
+        let mut record = self.record;
+        record.signature = signature;
+        record
+    }
+}
+
 impl ResetRequestRecord {
+    /// The nonce, which a receiver checks for uniqueness.
+    #[must_use]
+    pub const fn nonce(&self) -> &[u8; 16] {
+        &self.nonce
+    }
+
     /// The preimage this record's signature covers, with the receiver's
     /// `context_id`.
     #[must_use]
