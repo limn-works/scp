@@ -1517,7 +1517,7 @@ key_positions_hash with the resolved position in place of the contested one:
 
 ## 25.24 Outlet Registration V3 Vectors (§5.4.1)
 
-Domain: `"SCP-OUTLET-REGISTRATION-V3:"` (ADR-066 decisions 31, 33 and 35). It replaces `"SCP-OUTLET-REGISTRATION-V2:"`, which replaced the deleted pre-rename `"SCP-TOOL-REGISTRATION-V1:"` (ADR-049 §1, hard break, no aliases). The V3 preimage adds `reads_context_byte` and `capabilities_hash` after `kind_byte`, and the operator's `key_state_head` after `registered_at_be`, so no signature under the V1 or the V2 domain verifies under V3.
+Domain: `"SCP-OUTLET-REGISTRATION-V3:"` (ADR-066 decisions 31, 33 and 35). It replaces `"SCP-OUTLET-REGISTRATION-V2:"`, which replaced the deleted pre-rename `"SCP-TOOL-REGISTRATION-V1:"` (ADR-049 §1, hard break, no aliases). The V3 preimage adds the 32-byte `context_term` after the separator (ADR-066 decision 42), `reads_context_byte` and `capabilities_hash` after `kind_byte`, and the operator's `key_state_head` after `registered_at_be`, so no signature under the V1 or the V2 domain verifies under V3.
 
 The canonical conformance fixture lives at:
 
@@ -1525,7 +1525,7 @@ The canonical conformance fixture lives at:
 tests/conformance/vectors/outlet_registration_v3.json
 ```
 
-The fixture holds **18 known-input / known-output vectors**. Each is signed under the §25.2 reference key with RFC 6979 deterministic nonces and a low `s` (§25.1, §9.5). The operator is Vector 111's admin operator, whose `#active` key is the §25.2 reference key: every vector names it by its `scp:` text form (`09-security-model.md` §9.5.2) and carries its key-state head from Vector 111. Every entry carries:
+The fixture holds **18 known-input / known-output vectors**. Each is signed under the §25.2 reference key with RFC 6979 deterministic nonces and a low `s` (§25.1, §9.5). The operator is Vector 111's admin operator, whose `#active` key is the §25.2 reference key: every vector names it by its `scp:` text form (`09-security-model.md` §9.5.2) and carries its key-state head from Vector 111. Every vector registers into one context after genesis, whose `genesis_hash`, the file's `context_term`, is SHA-256(`SCP test vector outlet registration context`); the file's `other_context_term`, SHA-256(`SCP test vector outlet registration other context`), stands for another context's `genesis_hash`. Every entry carries:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -1533,12 +1533,13 @@ The fixture holds **18 known-input / known-output vectors**. Each is signed unde
 | `notes` | string | Human-readable description and spec cross-reference. |
 | `input` | object | The registration's terms: every §5.4.1 field except `key_state_head` and `signature`. |
 | `key_state_head` | hex string | The operator's key-state head (32 bytes / 64 hex). |
-| `expected_preimage` | hex string | Raw byte sequence fed into SHA-256, beginning `"SCP-OUTLET-REGISTRATION-V3:"`. |
+| `expected_preimage` | hex string | Raw byte sequence fed into SHA-256, beginning `"SCP-OUTLET-REGISTRATION-V3:"` and the file's `context_term`. |
 | `expected_canonical_hash` | hex string | SHA-256 of `expected_preimage` (32 bytes / 64 hex), the V3 digest the operator signs. |
 | `expected_signature` | hex string | The operator's P-256 signature over `expected_canonical_hash` (64 bytes / 128 hex). |
 | `expected_header` | hex string | The vector's `OutletRegistrationHeader`, the 15-element positional array of §5.4.1. |
 | `operator_did` | string | The operator's `scp:` text form, the same in every vector. |
 | `operator_public_key` | hex string | The §25.2 reference public key, 33 bytes / 66 hex, SEC1 compressed. |
+| `other_context_canonical_hash` | hex string | The V3 digest of the same terms and head under `other_context_term`; `expected_signature` does not verify over it. |
 
 ### 25.24.1 Vector index
 
@@ -1575,7 +1576,9 @@ The fixture also carries 18 entries under `rejection_corpus`, one for each vecto
 - `v2_canonical_hash` — `SHA-256(v2_preimage)`;
 - `v3_canonical_hash` — a copy of the matching vector's `expected_canonical_hash`.
 
-Conformance test `CONF-045` checks that for every entry `v1_canonical_hash` and `v2_canonical_hash` each differ from `v3_canonical_hash`, that `v3_canonical_hash` equals the V3 digest the Rust core computes, and that the vector's signature over the V2 digest fails verification under the reference key's V3 check. A signature over a V1 or V2 preimage verifies under no V3 code path.
+**Context-term refusals.** Each vector's `other_context_canonical_hash` is a refusal vector for a header under another context's term: the header verifies in the context it was signed for and fails in every other, because the receiver supplies its own context's term. A genesis outlet signs under the genesis term of `05-contexts.md` §5.4.1, not under `genesis_hash`, which commits its signature; Vector 111 derives that term for its genesis outlet and carries the two refusals that term adds, the header under `genesis_hash` and the header under the term of a sibling genesis record whose `outlets` list alone differs.
+
+Conformance test `CONF-045` checks that for every entry `v1_canonical_hash` and `v2_canonical_hash` each differ from `v3_canonical_hash`, that `v3_canonical_hash` equals the V3 digest the Rust core computes, and that the vector's signature over the V2 digest fails verification under the reference key's V3 check. `CONF-044` checks that each vector's signature fails over its `other_context_canonical_hash` and that this digest is the one the Rust core computes under `other_context_term`. A signature over a V1 or V2 preimage verifies under no V3 code path.
 
 ### 25.24.3 Conformance procedure
 
@@ -1589,7 +1592,7 @@ cargo test -p scp-testing --test conformance \
   conf_046_outlet_registration_v3_matches_generator -- --nocapture
 ```
 
-Independent implementations SHOULD parse `outlet_registration_v3.json`, reconstruct each registration from `input` and `key_state_head`, recompute the V3 preimage byte for byte, check that its SHA-256 equals `expected_canonical_hash`, verify the signature under `operator_public_key`, and decode and re-encode `expected_header` byte for byte. Implementers MUST also confirm that each rejection-corpus entry's V1 and V2 hashes differ from its `v3_canonical_hash`.
+Independent implementations SHOULD parse `outlet_registration_v3.json`, reconstruct each registration from `input`, `key_state_head` and the file's `context_term`, recompute the V3 preimage byte for byte, check that its SHA-256 equals `expected_canonical_hash`, verify the signature under `operator_public_key`, and decode and re-encode `expected_header` byte for byte. Implementers MUST also confirm that each rejection-corpus entry's V1 and V2 hashes differ from its `v3_canonical_hash`.
 
 ### 25.24.4 Regenerating the fixture
 
@@ -3376,7 +3379,7 @@ K5, K5:              K5 accepted run=1; K5 rejected run=1
 
 Vector 101's context, founded with one genesis outlet. Its genesis `ContextParams` are the RFC 8785 form `c` below (2253 bytes), whose 38 members `05-contexts.md` §5.12.3.5 fixes, and `params_hash` is SHA-256(`c`), so this vector exercises `05-contexts.md` §5.16.6 check 1. The values the founding region reads from `c` are: `ttl` 3600, so `ttl_deadline` is 1700003600; `promotion_policy` 0, `context_mode` 0, `ceiling_policy` 0; no economic policy and no parent; the ceiling `governance:propose`, `governance:vote`, `member:invite`, `member:remove`, `messages:read`, `messages:write`, `metadata:edit`, `outlet:call:*`, `outlet:query:*`, `role:assign`; `roles` `[]`, so the context has the four built-in roles of §5.5.1 and no custom role; voters the admin operator, whose `admin` role holds `governance:vote`; `outlet_registration_policy` `{"rules":[]}`; `memory_scope` `"Full"`; `pseudonym_rotation` `null`; and one outlet, whose header `outlets` lists. `context_metadata_key` is the fixture "context metadata key", and every other field holds its §9.18.B default or its empty value.
 
-The outlet's `OutletRegistrationHeader` (§5.4.1) has `outlet_id` `kat-outlet`, kind Query (0), `reads_context` 0x01, no declared capabilities, `name` `KAT outlet`, `description_hash` SHA-256(`KAT outlet description`), `operator_did` the admin operator, `schema_hash` and `implementation_hash` the fixtures "outlet schema" and "outlet implementation", `test_vectors_hash` and `catalog_hash` SHA-256(0x90), no `cost`, `registered_at` 1700000000, and `key_state_head` the admin operator's genesis head. The §25.2 reference key signs its V3 digest.
+The outlet's `OutletRegistrationHeader` (§5.4.1) has `outlet_id` `kat-outlet`, kind Query (0), `reads_context` 0x01, no declared capabilities, `name` `KAT outlet`, `description_hash` SHA-256(`KAT outlet description`), `operator_did` the admin operator, `schema_hash` and `implementation_hash` the fixtures "outlet schema" and "outlet implementation", `test_vectors_hash` and `catalog_hash` SHA-256(0x90), no `cost`, `registered_at` 1700000000, and `key_state_head` the admin operator's genesis head. The §25.2 reference key signs its V3 digest under the genesis term of `05-contexts.md` §5.4.1: `c_0` is `c` with the entry's last 128 hexadecimal characters, the signature, replaced by zeros; `params_hash_0` is SHA-256(`c_0`); `rest_digest_0` is the `rest_digest` of `genesis_rest` with `params_hash_0` in place of `params_hash`; and the term is SHA-256(`SCP-OUTLET-GENESIS-CONTEXT-V1:` ‖ `set_digest` ‖ `rest_digest_0`), with Vector 101's `set_digest`. The vector also prints two refusals: the header's V3 digest under Vector 101's `genesis_hash`, and its V3 digest under the term of a sibling genesis record whose `outlets` list adds a second header, `kat-outlet-sibling` named `KAT outlet sibling` with every other element the genesis outlet's, its signature zeroed as well. The signature verifies over neither.
 
 Each operator's host key is Vector 109's; its host wrapping key is HKDF-derived from the §25.2 tertiary seed under the label `SCP test vector host wrap key admin` or `... member`. Each operator's host assignment has `assign_seq` 0 and its genesis head, and the operator's `#active` key signs it. The start record at position 1 lists both assignments. `entry_digest_2` is Vector 103's fixture "founding entry digest 2", and the join-time key is the fixture "join key".
 
