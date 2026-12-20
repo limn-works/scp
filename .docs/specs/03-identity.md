@@ -1286,7 +1286,7 @@ pub enum IdentityError {
     /// was asked to list, for this identity, so nothing was composed or
     /// signed (§3.10.10, `05-contexts.md` §5.16.5).
     HostKeyFingerprintMismatch { key: [u8; 33] },
-    /// SCP-IDENT-1130. The bridge instance has begun shutdown, so
+    /// SCP-IDENT-1131. The bridge instance has begun shutdown, so
     /// `RegistryHandle` refused the call and no identity's actor ran it
     /// (§3.10.10, "The handle"). SCP-IDENT-1123 through SCP-IDENT-1126 are
     /// assigned to no variant and are never reused.
