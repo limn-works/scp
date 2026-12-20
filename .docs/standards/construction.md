@@ -11,7 +11,6 @@ Every construction entry point is **one flat config object** plus **one entry fu
 ```rust
 let node = Node::start(NodeConfig {
     reach: Reach::Domain { domain: "example.com".into() },
-    identity: IdentitySource::Generate { custody, did_method },
     storage: StorageSlot::Sqlite { path, passphrase }, // core slot; the FFI bridges mirror it as their `StorageConfig` enum
     blob_storage: BlobStorageBackend::sqlite(&blob_db).await?, // required relay blob backend (M4); durable for a public node
     ..NodeConfig::defaults(/* required… */)
@@ -34,7 +33,7 @@ The entry function's verb is **not** left to per-type discretion. There are exac
 
 This fixes the verb at every entry point: `Node::start`, `Relay::start`, `scp.identity_create`, `<manager>.create(ContextConfig)`. `host_site` keeps its verb-named free-function form as the fail-safe sugar tier over `Node::start`.
 
-> **Instance receiver for Identity** (ADR-052 amendment, 2026-11-02). The verb for Identity is `create`, and its receiver is the live SCP instance. An identity's records live in the instance's one encrypted store, its log is published to and resolved from the instance's one `NodeNetwork`, and its acts run on an `IdentityActor` the instance's Supervisor spawns (`03-identity.md` §3.10.10). The Rust-core entry is therefore **`Supervisor::dispatch_identity_create(IdentityConfig, SignerPlan)`**, and the language SDKs surface it as `scp.identity_create(config, signers)` / `scp.identityCreate(config, signers)`. No manager-free `Identity::create` exists.
+> **Instance receiver for Identity** (ADR-052 amendments, 2026-11-02 and 2026-12-20). The verb for Identity is `create`, and its receiver is the live SCP instance. An identity's records live in the instance's one encrypted store, its log is published to and resolved from the instance's one `NodeNetwork`, and its acts run on an identity actor the bridge instance's `IdentityRegistry` spawns, with no Supervisor (`03-identity.md` §3.10.10). The Rust-core entry is therefore **the registry method `create(IdentityConfig, SignerPlan)`**, and the language SDKs surface it as `scp.identity_create(config, signers)` / `scp.identityCreate(config, signers)`. No manager-free `Identity::create` exists.
 
 > **Context receiver carve-out.** The verb for Context is `create`, and its **receiver** is the live manager, as Identity's is. A context is created **within an existing manager runtime** (the Rust-core `Supervisor`, which absorbed the former `ContextManager` per ADR-049 — it owns the MLS group creation, actor spawn, and event-log init that creating a context performs, and is the instance the FFI bridges already drive via `create_context`). There is no manager-free `Context::create(config)` to expose without threading the manager through every caller. The Rust-core context entry is therefore **`<manager>.create(ContextConfig)`** — the verb-`create` method on the `Supervisor`/ContextManager — and the language SDKs surface it as a method on their SDK handle (`sdk.create_context(config)` / `sdk.createContext(opts)`, see sdk-common.md). The verb (`create`) and the flat-config object (`ContextConfig`) are identical to the rest of the pattern; only the receiver is the live manager rather than a bare type.
 
@@ -65,7 +64,7 @@ For each entry point, one choice is designated **security-critical**. It must be
 
 - **Node / host_site:** publishing an address to the DHT discloses location/IP. The security-critical direction is **disclosure**, and only `DhtMode::Production` discloses. `dht: DhtMode` defaults to `Disabled` (no publish) — the fail-safe, non-disclosing value — and `DhtMode::Production` is the deliberate, explicit opt-in that publishes the address. `Disabled` is DHT-*layer*-off: it never publishes, and its resolution arm is honestly empty (`Ok(None)`, never a fabricated or in-memory answer) — unlike the former `Memory` default, whose in-memory client is a §17.17.3 *resolve* nullifier and is now **test-harness-only** (compiled only under `feature = "testing"`; ADR-062 §Decision 1). Because `Disabled` never discloses, **`DhtMode::Disabled` is always valid for every `Reach`**, including a publishing-capable `Reach` (`Domain`, `NatTraversal`): `NatTraversal` (or `Domain`) + `Disabled` is a legitimate, *more-private* config — "publicly reachable, but the address is not published to the DHT; share it out-of-band" — and is never rejected. Erroring on the fail-safe direction would itself violate M2 by nudging callers toward the disclosing one. M2 is satisfied purely by the default direction (`Disabled`) and the explicit-opt-in requirement for `Production`; there is **no** "publishing `Reach` + `Disabled` ⇒ error" rule, because `Disabled` never silently discloses — the one failure M2 guards against. (The genuinely-contradictory TLS checks below — `Domain` + `Plaintext`, `Acme` on a non-`Domain` reach — are unaffected and remain loud errors.)
 - **Site TLS:** `TlsMode::Plaintext` is never a default. A config that omits TLS does not silently serve plaintext on a public reach.
-- **Identity:** the security-critical choices are where the keys live and where the device's record of them lives: `custody` holds the root members and `#active`, `next_set_custody` holds each next-set member apart from `custody` (`09-security-model.md` §9.7.4.1 item 3), and `witnesses` names who can detect a fork of the identity's log (`09-security-model.md` §9.7.4.3). All three are required fields with no default. The store is the instance's own, so `IdentityConfig` names none, and the instance's storage argument carries the `EncryptedStorage` bound (see the EncryptedStorage compile-time split). **No ephemeral identity exists**, because `09-security-model.md` §9.7.4.2 R10 requires `create` to persist the inception's `KeptComposition` in the instance's encrypted store before it returns. A Node's persisted identity persists into the Node's own `storage` slot, and an SDK identity persists into its SCP instance's storage.
+- **Identity:** the security-critical choices are where the keys live and where the device's record of them lives: `custody` holds the root members and `#active`, `next_set_custody` holds each next-set member apart from `custody` (`09-security-model.md` §9.7.4.1 item 3). Both are required fields with no default. The store is the instance's own, so `IdentityConfig` names none, and the instance's storage argument carries the `EncryptedStorage` bound (see the EncryptedStorage compile-time split). **No ephemeral identity exists**, because `09-security-model.md` §9.7.4.2 R10 requires `create` to persist the inception's `KeptComposition` in the instance's encrypted store before it returns. An identity persists into its SCP instance's storage; a node holds none.
 - **Relay:** the security-critical choice is the `BridgeRole` selection. `bridge: BridgeRole` defaults to `Disabled` (the fail-safe — a relay that brokers nothing); `Enabled` is an explicit opt-in never reached by omission. `BridgeRole::Enabled` carries no payload: brokering authenticates each `BRIDGE_REGISTER` by a P-256 signature over the identifier-to-routing-id mapping (SCP-247, §10.12.4), so enabling the broker role requires no shared secret. The relay's `bridge_secret` field is a **separate, orthogonal** concern — the internal-relay WebSocket connection-admission secret (`Authorization: Bearer`), set independently of the broker role (e.g. a Node sets `bridge_secret` on a relay that brokers nothing) — and is not part of the construction-pattern surface.
 - **Context:** the security-critical choice is the `ContextCreation` Template-vs-Explicit selection itself — a required enum with no default, so M2 applies **per-variant**: within `Explicit`, the permission `ceiling` is a required field (no over-broad default ceiling) and must be non-empty, and `Template` resolves only to the named template's fail-safe parameters. A create whose ceiling is absent, null, or empty fails with the typed `ContextError::CeilingRequired` and creates nothing, because an undeclared ceiling leaves the context's security boundary to a default nobody chose and an empty ceiling describes a context no member can use (Alec's ruling, 2026-09-30). The `ContextError::CeilingRequired` doc in `scp-protocol` states which sites raise it and which error code each declaration maps to.
 
@@ -89,7 +88,7 @@ Instead:
 - Provide a `Thing::defaults(required…) -> Config` **factory** that takes the irreducible required fields and fills the rest with fail-safe defaults, enabling the spread idiom:
 
   ```rust
-  NodeConfig { reach, identity, storage, blob_storage, ..NodeConfig::defaults(reach2, identity2, storage2, blob_storage2) }
+  NodeConfig { reach, storage, blob_storage, ..NodeConfig::defaults(reach2, storage2, blob_storage2) }
   ```
 
 A config whose every field is genuinely fail-safe **may** keep `Default`. The rule fires only when a field is security-relevant or irreducible *and lacks a fail-safe default*. `RelayConfig` shows both halves: its `bridge` field alone would not fire M4, because `BridgeRole::default() == Disabled` (a relay that brokers nothing until explicitly enabled) is fail-safe; its `relay_url` field does fire M4, because the relay's public URL fixes its reserved push routing ID (spec §10.7.1 step 2) and no value is safe to invent. `RelayConfig` therefore has no `Default` and is built with `RelayConfig::defaults(relay_url)`.
@@ -123,7 +122,7 @@ This is the **only** sanctioned two-entry-point split. ADR-052 AC-9 additionally
 
 **The seal covers every identity-key persistence path, not just Node.** Identity key material persists only to an encrypted storage slot. Any `StorageSlot` used to persist identity keys is bound by `EncryptedStorage` exactly as `Node::start` is — on **both** production persistence paths:
 
-- **Node** — `NodeConfig.storage` on the production `Node::start` path (`where S: EncryptedStorage`). A Node's persisted identity uses the Node's *own* `storage` slot; there is no separate identity slot to seal.
+- **Node** — `NodeConfig.storage` on the production `Node::start` path (`where S: EncryptedStorage`). A node holds no identity, so it persists no identity key.
 - **Every SCP instance** — the instance's storage argument, `CoreFields::new<S: EncryptedStorage + Clone + 'static>(storage: S, client: NodeClient)`, under the same compile-time bound as `Node::start`. Every SDK constructor passes that argument: `SCP(storage)` in Python and TypeScript, `SCP.create(storage:)` in Swift and `SCP.create(storage)` in Kotlin. An identity's records live in its instance's store, so `IdentityConfig` carries no storage slot to seal (ADR-052 amendment, 2026-11-02).
 
 Consequently identity key material can **never** persist to plaintext: a Node's `StorageSlot::Custom(concrete)` on a production persistence path must carry an `EncryptedStorage` type, not merely any `Storage`, and an instance whose storage is not encrypted cannot be constructed. This is the storage-layer realization of M2 for Identity: every identity persists, and *persisting is encrypted-only*.
@@ -132,7 +131,7 @@ Consequently identity key material can **never** persist to plaintext: a Node's 
 
 `KeyCustody` and `Storage` use return-position `impl Trait` in trait (RPITIT) and are **not object-safe**: `Arc<dyn Storage>` does not compile. Config objects therefore carry providers as **typed enum-selectors or concrete types**, never as trait objects.
 
-`IdentityBackend` is sealed, and its one implementor, `NodeNetwork`, is built by the instance's Supervisor from the instance's storage and node client (`03-identity.md` §3.10.10), so no config object carries an identity-backend selector.
+`IdentityBackend` is sealed, and its one implementor, `NodeNetwork`, is built in the bridge instance from the instance's storage and node client (`03-identity.md` §3.10.10), so no config object carries an identity-backend selector.
 
 This is consistent with injection-through-initializers (architecture.md §2.5): the config object **is** the initializer through which custody/storage/transport are injected. The flat shape is the vehicle for dependency injection, not a bypass of it.
 
@@ -163,11 +162,8 @@ NodeConfig {
     // `Reach` is a NEW enum (P1) that folds the existing addressing machinery —
     // `PublicSurface`, `ReachabilityTier`, and the `skip_nat` / `no_domain` flags
     // (`crates/scp-node/src`) — into one required field.
-    identity: IdentitySource,  // Generate{custody, did_method} | Persisted{custody, did_method} | Explicit{identity, document}
-    // `IdentitySource::Persisted` means "load-or-create the node's identity, persisting it
-    // into the Node's OWN `storage` slot below." It carries no separate storage slot — it
-    // reuses `NodeConfig.storage`. (An SDK identity persists the same way, into its SCP
-    // instance's storage, so `IdentityConfig` carries no storage slot either.)
+    // No identity field: a node holds no key, has no identity and signs nothing
+    // (ADR-052 amendment, 2026-12-20).
     storage: StorageSlot,      // core storage slot, generic over S; fail-closed (M3); EncryptedStorage-bound on the production `Node::start` path. The FFI bridges mirror this as their per-bridge `StorageConfig` enum.
     // Enums (M1):
     tls: TlsMode,
@@ -180,7 +176,7 @@ NodeConfig {
 }
 ```
 
-Entry: `Node::start(NodeConfig)` (production, `where S: EncryptedStorage`) + `Node::start_for_testing(NodeConfig)` (feature-gated). The `Dom`/`Id` typestate markers are deleted; the `<K, D, S>` generics survive, carried by the config and its selectors. (The `IdentitySource` name-reconciliation against the existing private `scp-node` enum is an implementation-sequencing detail — see the ADR-052 Dependencies bullet, not restated here.)
+Entry: `Node::start(NodeConfig)` (production, `where S: EncryptedStorage`) + `Node::start_for_testing(NodeConfig)` (feature-gated). The `Dom`/`Id` typestate markers are deleted; the `<K, D, S>` generics survive, carried by the config and its selectors.
 
 ### Node start — `NodeStartConfig`
 
@@ -191,7 +187,6 @@ Entry: `Node::start(NodeConfig)` (production, `where S: EncryptedStorage`) + `No
 | Field | Type | Status |
 |---|---|---|
 | `reach` | `FfiReach{Domain{domain}, NatTraversal, Local}` | required; `Tunnel` omitted |
-| `identity` | operator handle: each SDK (Python, TypeScript, Swift) takes its own `Identity` handle object, and every bridge receives that handle and checks it under ADR-048. The PyO3 and napi-rs `node_start` take `config_json` plus the handle, and UniFFI takes `Arc<Identity>` in the record. A handle another `SCP` instance minted returns `SCP-PERM-3030` | required |
 | `blob_storage` | `FfiBlobBackend{InMemory, Redb{path}, Sqlite{path}}` | required; S3 and Postgres omitted |
 | `tls` | `FfiTlsMode{SelfSigned, Acme{email?}, Plaintext, Terminated}` | required |
 | `dht` | `FfiDhtMode{Disabled}` | required; `Disabled` only, by keri's scope ruling of 2026-10-13 |
@@ -202,7 +197,7 @@ Entry: `Node::start(NodeConfig)` (production, `where S: EncryptedStorage`) + `No
 
 Field rules:
 
-- **`identity` names the operator.** Alec ruled on 2026-08-17: "nodes don't get identities and don't act. they are not participants". The handle names an operator identity that is already registered on the same `SCP` instance, and the bridge lowers it to `IdentitySource::Explicit`. `NodeStartConfig` has no `Persisted` arm, no passphrase field and no key path.
+- **No `identity` field.** Alec ruled on 2026-08-17: "nodes don't get identities and don't act. they are not participants". A node starts with no identity, holds no key and signs nothing, so `NodeStartConfig` has no identity field, no passphrase field and no key path, and its operator publishes the node's URL in its own service record (`03-identity.md` §3.10.13).
 - **No storage field.** `node_start` takes the `SCP` instance's own storage handle (`17-persistence-and-storage.md` §17.6, first-party storage adapters). A second store on the same directory fails, because `SqliteStorage::new` takes a non-blocking exclusive lock on `scp.db.lock` in that directory. When the instance store is in-memory, `node_start` logs a warning that the node loses all state on drop.
 - **`tls` and `dht` are required at the FFI layer, although the core `NodeConfig` defaults both.** The PyO3 and napi-rs bridges read untyped input, so an optional field with a default would let a misspelled key select that default.
 - **`cors_origins` is required, because the core `NodeConfig` reads `None` as the permissive `*` origin.** `AnyOrigin` selects `*` only when the caller names it. The listed arm is `Allowlist`, not `List`: UniFFI generates a Kotlin data class per data arm, and a class named `List` shadows `kotlin.collections.List` in its own `origins` field, so the Kotlin bindings do not compile.
@@ -222,9 +217,9 @@ Arms and fields that `NodeStartConfig` omits:
 
 keri's scope ruling of 2026-10-13: `dht` exposes `Disabled` only, because ADR-063 removes Mainline publication; under `Disabled` the node runs its relay and publishes nothing. `DnsSubdomain` stays out of the SDK mirror and `dns_provider` stays binary-only, because the DID-derived label collides across one operator's nodes and changes at the `Identifier` cut-over; the keri workstream owns defining that label and a future relay-advertisement variant.
 
-Entry: each bridge's `node_start` resolves the operator identity, takes the instance storage, and calls `server::node_start(cfg, NodeIdentity, InstanceStorage)` in `scp-ffi-common`, which validates and then calls `Node::start`. `sdk-common.md` §"Node start error codes" lists the error code each failure returns.
+Entry: each bridge's `node_start` takes the instance storage and calls `server::node_start(cfg, InstanceStorage)` in `scp-ffi-common`, which validates and then calls `Node::start`. `sdk-common.md` §"Node start error codes" lists the error code each failure returns.
 
-After `server::node_start` returns the running node, the bridge registers it in the `SCP` instance's node registry and binds the instance's `Supervisor` to it in four steps. First, the start refuses when a running node already holds the instance's binding. Second, the start connects to the node's relay. Third, the start attaches a `Supervisor` when the instance holds none, and reuses the instance's `Supervisor` when it holds one. Fourth, the start rebinds the `Supervisor`'s transport and the instance's transport manager to the relay connection, and registers the operator DID as a local DID. Because the connect runs before the attach, a `RelayConnect` failure attaches no `Supervisor`. Any call that attaches a `Supervisor` lazily leaves one on the instance, and a later start reuses it. The complete list of those calls: `context_create`, `context_join_from_welcome`, `context_import`, `reserve_key_package`, `configure_relay_transport` and `configure_local_transport` on every bridge; `context_join` on PyO3; and `invite_member`, `register_local_did` and `is_local_did` on UniFFI. One node at a time holds an instance's binding: while a running node holds it, a second start returns `ServerError::SupervisorWiring` (`SCP-TRANS-5056`). When a step fails, the bridge shuts the started node down, removes it from the node registry, and returns `ServerError::SupervisorWiring` (`SCP-TRANS-5056`). No bridge falls back to a `Supervisor` without relay transport, and `node_start` returns a node handle only after its own rebind succeeds.
+After `server::node_start` returns the running node, the bridge registers it in the `SCP` instance's node registry and binds the instance's `Supervisor` to it in four steps. First, the start refuses when a running node already holds the instance's binding. Second, the start connects to the node's relay. Third, the start attaches a `Supervisor` when the instance holds none, and reuses the instance's `Supervisor` when it holds one. Fourth, the start rebinds the `Supervisor`'s transport and the instance's transport manager to the relay connection, and registers no DID. Because the connect runs before the attach, a `RelayConnect` failure attaches no `Supervisor`. Any call that attaches a `Supervisor` lazily leaves one on the instance, and a later start reuses it. The complete list of those calls: `context_create`, `context_join_from_welcome`, `context_import`, `reserve_key_package`, `configure_relay_transport` and `configure_local_transport` on every bridge; `context_join` on PyO3; and `invite_member`, `register_local_did` and `is_local_did` on UniFFI. One node at a time holds an instance's binding: while a running node holds it, a second start returns `ServerError::SupervisorWiring` (`SCP-TRANS-5056`). When a step fails, the bridge shuts the started node down, removes it from the node registry, and returns `ServerError::SupervisorWiring` (`SCP-TRANS-5056`). No bridge falls back to a `Supervisor` without relay transport, and `node_start` returns a node handle only after its own rebind succeeds.
 
 A node handle's `shutdown` and its drop put back the transport provider and the transport manager the start displaced, so a later start binds again. A send already in flight when the transport is rebound finishes on the provider it loaded, and later sends use the new one. A `Supervisor` attached lazily before the start keeps the DID its attaching call gave its MLS factory; the start rebinds only its transport.
 
@@ -271,14 +266,13 @@ IdentityConfig { // derives Clone; no store, no record lock, no type parameter (
     custody: KeyCustodySlot,              // required: the root members and #active
     next_set_custody: NextSetCustodySlot, // required: each next-set member, apart from custody (09 §9.7.4.1 item 3)
     profile: CustodyProfile,              // required: the profile create checks the next-set method against (09 §9.7.4.1 item 4)
-    witnesses: WitnessChoice,             // required: CommunityDefault | Designated { witnesses: Vec<NodeId> } | NoWitness (09 §9.7.4.3)
 }
 ```
 
-Entry: `scp.identity_create(config, signers)`, which calls `Supervisor::dispatch_identity_create(IdentityConfig, SignerPlan)` and returns `Created { identity: IdentityHandle, outcome, witness_warning }` (`03-identity.md` §3.10.10). The identity's records live in the instance's encrypted store, and the Supervisor holds the instance's one `RecordLock`, so the config names neither. The calls are placed by their subject:
+Entry: `scp.identity_create(config, signers)`, which calls the bridge instance's `IdentityRegistry` method `create(IdentityConfig, SignerPlan)` and returns `Created { identity: IdentityHandle, outcome }` (`03-identity.md` §3.10.10). The identity's records live in the instance's encrypted store, and the bridge instance holds the instance's one `RecordLock`, so the config names neither. The calls are placed by their subject:
 
-- **On `IdentityHandle`, served by the identity's `IdentityActor`:** `cosign(&PendingEvent)`, `abandon_pending(&PendingEvent)`, `attach`, `rotate_active`, `set_witnesses`, `add_host_key`, `rotate_host_key`, `retire_host_key`, `observe_self`, `witness_status` and `recovery()`, which returns `Recovery<'_>` borrowing the handle.
-- **On the instance, served by the Supervisor's `IdentityRegistry`:** `dispatch_identity_load`, `dispatch_identity_unfinished` and `dispatch_identity_abandon_unfinished(&Unfinished)`, which the SDKs surface as `scp.identity_load`, `scp.identity_unfinished` and `scp.identity_abandon_unfinished`. Their subject may have no actor: a creation record names keys and no published identity.
+- **On `IdentityHandle`, served by the identity's actor:** `cosign(&PendingEvent)`, `abandon_pending(&PendingEvent)`, `attach`, `rotate_active`, `add_host_key`, `rotate_host_key`, `retire_host_key`, `observe_self` and `recovery()`, which returns `Recovery<'_>` borrowing the handle.
+- **On the instance, served by the bridge instance's `IdentityRegistry`:** `load`, `unfinished` and `abandon_unfinished(&Unfinished)`, which the SDKs surface as `scp.identity_load`, `scp.identity_unfinished` and `scp.identity_abandon_unfinished`. Their subject may have no actor: a creation record names keys and no published identity.
 
 ## Five-language equivalence
 
