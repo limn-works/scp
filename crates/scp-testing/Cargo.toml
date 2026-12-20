@@ -33,6 +33,7 @@ testing = [
     "dep:scp-node",
     "dep:scp-relay-client",
     "dep:tokio-tungstenite",
+    "dep:tokio-util",
 ]
 
 [dependencies]
@@ -74,6 +75,9 @@ scp-transport = { path = "../scp-transport" }
 # side, so this crate's `testing` feature turns both edges on.
 scp-relay-client = { path = "../scp-relay-client", optional = true }
 tokio-tungstenite = { version = "0.24", features = ["connect"], optional = true }
+# Optional. `nodes.rs` stops its proxy and severs its node links through a
+# `CancellationToken`, so this crate's `testing` feature turns the edge on.
+tokio-util = { workspace = true, optional = true }
 scp-event-log = { path = "../scp-event-log" }
 scp-protocol = { path = "../scp-protocol" }
 ed25519-dalek = { workspace = true }

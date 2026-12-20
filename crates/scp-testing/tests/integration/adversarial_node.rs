@@ -1,14 +1,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-//! One test per `NodePolicy` of `scp_testing::nodes::AdversarialNode`
-//! (SCP-367): each drives the fixture over a WebSocket, as a node client
-//! does, and asserts the misbehavior in the frames that arrive.
+//! The policies of `scp_testing::nodes::AdversarialNode` (SCP-367): each test
+//! drives the fixture over a WebSocket, as a node client does, and asserts
+//! the misbehavior in the frames that arrive.
+//!
+//! Every policy that changes which frames a QUERY page holds gets a walk to
+//! exhaustion at limits 1 and 2 over ten seeds of `blob_id` order, asserting
+//! the exact multiset of served blobs with their routing ids
+//! (`09-security-model.md` §9.7.4.2 R9).
 //!
 //! Every key-event chain is composed here at run time from `scp-kel`'s
 //! preimage composers and signed with test keys, never read from pinned
 //! vector bytes.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::num::NonZeroU32;
+use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
 use scp_crypto::p256::{P256SecretKey, SeedLabel};
@@ -20,11 +26,12 @@ use scp_kel::{
     Continuation, EventPreimage, InceptionFields, KeyStateFields, KeyStateSnapshot, RoutingKind,
     SignatureForm, SignerGroup,
 };
-use scp_node::public_records::{PublicRecordTerms, QuotaClass};
+use scp_node::public_records::{PublicRecordTerms, QuotaLimit};
 use scp_protocol::node::{decode_key_event_frame, encode_key_event_frame};
 use scp_relay_client::{BlobLifetime, ClientMessage, PublishTtl, RelayMessage, code};
 use scp_testing::nodes::{
-    AdversarialNode, AdversarialNodeConfig, AdversarialNodeError, NodePolicy,
+    AdversarialNode, AdversarialNodeConfig, AdversarialNodeError, NodePolicy, RefusedClass,
+    Silenced, UnadmittedRecord,
 };
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
@@ -37,20 +44,39 @@ type TestResult = Result<(), Error>;
 type Signed = (Vec<u8>, [u8; 32], Option<Identifier>);
 /// `(sequence, unit)` per event of one frame.
 type Events = Vec<(u64, Vec<u8>)>;
+/// `(routing id, blob)` per served blob, sorted: a multiset.
+type Multiset = Vec<([u8; 32], Vec<u8>)>;
 
 /// A routing id no key-event derivation yields, for TTL blobs.
 const OPAQUE_ROUTING: [u8; 32] = [0x5a; 32];
 
+/// The ten seeds each walk test runs over; each yields another `blob_id`
+/// order.
+const SEEDS: [u8; 10] = [0x10, 0x20, 0x34, 0x50, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0];
+
+/// The page limits each walk test runs at.
+const LIMITS: [u32; 2] = [1, 2];
+
+/// How long a test waits to see that no answer arrives.
+const QUIET: Duration = Duration::from_millis(400);
+
 async fn start(policy: NodePolicy) -> Result<AdversarialNode, AdversarialNodeError> {
-    AdversarialNode::start(AdversarialNodeConfig {
-        terms: PublicRecordTerms::UNCONFIGURED,
-        policy,
-    })
-    .await
+    start_under(PublicRecordTerms::UNCONFIGURED, policy).await
+}
+
+async fn start_under(
+    terms: PublicRecordTerms,
+    policy: NodePolicy,
+) -> Result<AdversarialNode, AdversarialNodeError> {
+    AdversarialNode::start(AdversarialNodeConfig { terms, policy }).await
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
+}
+
+const fn one() -> NonZeroU32 {
+    NonZeroU32::MIN
 }
 
 // ---------------------------------------------------------------------------
@@ -60,6 +86,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// One BLOB as it arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Served {
+    routing_id: [u8; 32],
     blob_id: [u8; 32],
     blob_ttl: Option<u32>,
     stored_at: u64,
@@ -94,15 +121,52 @@ impl Client {
         Ok(())
     }
 
-    async fn recv(&mut self) -> Result<RelayMessage, Error> {
+    /// The next WebSocket message, of any kind.
+    async fn recv_raw(&mut self, wait: Duration) -> Result<Option<Message>, Error> {
+        match tokio::time::timeout(wait, self.ws.next()).await {
+            Err(_) => Ok(None),
+            Ok(None) => Err("the node closed the connection".into()),
+            Ok(Some(message)) => Ok(Some(message?)),
+        }
+    }
+
+    /// The next node message, or `None` when none arrives within `wait`.
+    async fn recv_within(&mut self, wait: Duration) -> Result<Option<RelayMessage>, Error> {
+        let deadline = tokio::time::Instant::now() + wait;
         loop {
-            let message = tokio::time::timeout(Duration::from_secs(10), self.ws.next())
-                .await?
-                .ok_or("the node closed the connection")??;
-            if let Message::Binary(bytes) = message {
-                return Ok(RelayMessage::from_bytes(&bytes)?);
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match self.recv_raw(left).await? {
+                None => return Ok(None),
+                Some(Message::Binary(bytes)) => return Ok(Some(RelayMessage::from_bytes(&bytes)?)),
+                Some(Message::Close(frame)) => {
+                    return Err(format!("the node closed the connection: {frame:?}").into());
+                }
+                Some(_) => {}
             }
         }
+    }
+
+    async fn recv(&mut self) -> Result<RelayMessage, Error> {
+        self.recv_within(Duration::from_secs(10))
+            .await?
+            .ok_or_else(|| "no answer within 10 s".into())
+    }
+
+    fn publish_message(
+        &mut self,
+        routing_id: [u8; 32],
+        lifetime: BlobLifetime,
+        blob: &[u8],
+    ) -> (String, ClientMessage) {
+        let ref_id = self.reference();
+        let message = ClientMessage::Publish {
+            ref_id: Some(ref_id.clone()),
+            routing_id,
+            recipient_hint: None,
+            lifetime,
+            blob: blob.to_vec(),
+        };
+        (ref_id, message)
     }
 
     /// Sends one PUBLISH and returns the node's answer to it.
@@ -112,15 +176,8 @@ impl Client {
         lifetime: BlobLifetime,
         blob: &[u8],
     ) -> Result<RelayMessage, Error> {
-        let ref_id = self.reference();
-        self.send(&ClientMessage::Publish {
-            ref_id: Some(ref_id.clone()),
-            routing_id,
-            recipient_hint: None,
-            lifetime,
-            blob: blob.to_vec(),
-        })
-        .await?;
+        let (ref_id, message) = self.publish_message(routing_id, lifetime, blob);
+        self.send(&message).await?;
         let answer = self.recv().await?;
         match &answer {
             RelayMessage::Ok { ref_id: r, .. } | RelayMessage::Err { ref_id: r, .. }
@@ -146,33 +203,36 @@ impl Client {
         }
     }
 
-    /// One QUERY page after the cursor (`since`, `after_blob`).
-    async fn query(
+    fn query_message(
         &mut self,
         routing_id: [u8; 32],
         since: Option<u64>,
         after_blob: Option<[u8; 32]>,
         limit: u32,
-    ) -> Result<Page, Error> {
-        let ref_id = self.reference();
-        self.send(&ClientMessage::Query {
-            ref_id: Some(ref_id.clone()),
+    ) -> ClientMessage {
+        ClientMessage::Query {
+            ref_id: Some(self.reference()),
             routing_id,
             since,
             after_blob,
             limit: Some(limit),
-        })
-        .await?;
+        }
+    }
+
+    /// Reads one QUERY answer: BLOBs, then the EVENT or ERR that ends it.
+    async fn read_page(&mut self) -> Result<Page, Error> {
         let mut blobs = Vec::new();
         loop {
             match self.recv().await? {
                 RelayMessage::Blob {
+                    routing_id,
                     blob_id,
                     blob_ttl,
                     stored_at,
                     blob,
                     ..
                 } => blobs.push(Served {
+                    routing_id,
                     blob_id,
                     blob_ttl,
                     stored_at,
@@ -181,9 +241,46 @@ impl Client {
                 end @ (RelayMessage::Event { .. } | RelayMessage::Err { .. }) => {
                     return Ok(Page { blobs, end });
                 }
-                other => return Err(format!("QUERY {ref_id}: unexpected {other:?}").into()),
+                other => return Err(format!("QUERY: unexpected {other:?}").into()),
             }
         }
+    }
+
+    /// One QUERY page after the cursor (`since`, `after_blob`); every BLOB
+    /// must carry the routing id queried.
+    async fn query(
+        &mut self,
+        routing_id: [u8; 32],
+        since: Option<u64>,
+        after_blob: Option<[u8; 32]>,
+        limit: u32,
+    ) -> Result<Page, Error> {
+        let message = self.query_message(routing_id, since, after_blob, limit);
+        self.send(&message).await?;
+        let page = self.read_page().await?;
+        for blob in &page.blobs {
+            assert_eq!(blob.routing_id, routing_id, "a BLOB at another routing id");
+        }
+        Ok(page)
+    }
+
+    /// Walks `routing_id` by the (`stored_at`, `blob_id`) cursor at
+    /// `limit` until a page returns no blob, as R9 walks; the pages read.
+    async fn walk(&mut self, routing_id: [u8; 32], limit: u32) -> Result<Vec<Vec<Served>>, Error> {
+        let mut cursor: Option<(u64, [u8; 32])> = None;
+        let mut pages = Vec::new();
+        for _ in 0..200 {
+            let page = self
+                .query(routing_id, cursor.map(|c| c.0), cursor.map(|c| c.1), limit)
+                .await?;
+            assert!(is_query_complete(&page.end), "{:?}", page.end);
+            let Some(last) = page.blobs.last() else {
+                return Ok(pages);
+            };
+            cursor = Some((last.stored_at, last.blob_id));
+            pages.push(page.blobs);
+        }
+        Err(format!("the walk at limit {limit} did not end in 200 pages").into())
     }
 }
 
@@ -193,6 +290,23 @@ fn is_query_complete(end: &RelayMessage) -> bool {
 
 const fn ttl() -> BlobLifetime {
     BlobLifetime::Ttl(PublishTtl::of::<3600>())
+}
+
+/// The multiset of `(routing id, blob)` the pages served.
+fn served_multiset(pages: &[Vec<Served>]) -> Multiset {
+    let mut all: Multiset = pages
+        .iter()
+        .flatten()
+        .map(|b| (b.routing_id, b.blob.clone()))
+        .collect();
+    all.sort();
+    all
+}
+
+fn multiset(routing_id: [u8; 32], blobs: &[Vec<u8>]) -> Multiset {
+    let mut all: Multiset = blobs.iter().map(|b| (routing_id, b.clone())).collect();
+    all.sort();
+    all
 }
 
 // ---------------------------------------------------------------------------
@@ -342,8 +456,69 @@ fn events_of(blob: &[u8]) -> Result<Events, Error> {
         .collect())
 }
 
+/// A fork of four frames under one inception: `F0` the inception, `FA`
+/// event A (sequence 1), `FA2` event A2 (sequence 2, over A) in a frame of
+/// its own, and `FB` event B (sequence 1), a second branch.
+struct Fork {
+    chain: Chain,
+    f0: Vec<u8>,
+    fa: Vec<u8>,
+    fa2: Vec<u8>,
+    fb: Vec<u8>,
+    a: [u8; 32],
+    a2: [u8; 32],
+}
+
+impl Fork {
+    fn new(seed: u8) -> Result<Self, Error> {
+        let mut chain = Chain::new(seed)?;
+        chain.extend(7200)?;
+        chain.extend(10_800)?;
+        let (unit_b, _) = chain.key_state(1, 14_400)?;
+        Ok(Self {
+            f0: chain.frame(0..1)?,
+            fa: chain.frame(1..2)?,
+            fa2: chain.frame(2..3)?,
+            fb: encode_key_event_frame(&chain.id, 1, &[&unit_b])?,
+            a: chain.events[1].1,
+            a2: chain.events[2].1,
+            chain,
+        })
+    }
+
+    async fn publish(&self, client: &mut Client) -> TestResult {
+        for frame in [&self.f0, &self.fa, &self.fa2, &self.fb] {
+            client
+                .publish_ok(self.chain.routing(), BlobLifetime::Retained, frame)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The frames served when `withheld` names A, or A2.
+    fn kept(&self, withheld: [u8; 32]) -> Vec<Vec<u8>> {
+        if withheld == self.a {
+            vec![self.f0.clone(), self.fb.clone()]
+        } else {
+            vec![self.f0.clone(), self.fa.clone(), self.fb.clone()]
+        }
+    }
+}
+
+/// Publishes `count` TTL blobs whose bytes depend on `seed` at
+/// [`OPAQUE_ROUTING`]; their bytes.
+async fn publish_opaque(client: &mut Client, seed: u8, count: u8) -> Result<Vec<Vec<u8>>, Error> {
+    let mut blobs = Vec::new();
+    for n in 0..count {
+        let blob = vec![seed, n, 0x42];
+        client.publish_ok(OPAQUE_ROUTING, ttl(), &blob).await?;
+        blobs.push(blob);
+    }
+    Ok(blobs)
+}
+
 // ---------------------------------------------------------------------------
-// One test per policy
+// Honest
 // ---------------------------------------------------------------------------
 
 /// An honest node stores a retained `scp:did:` frame under the store's
@@ -372,29 +547,54 @@ async fn honest_node_serves_what_it_stored() -> TestResult {
     Ok(())
 }
 
-/// A truncated page carries the first `keep` blobs the store selected and
-/// still ends in `query_complete`, while the store holds all three.
+// ---------------------------------------------------------------------------
+// Policies that own the page walk
+// ---------------------------------------------------------------------------
+
+/// A truncated page ends `drop_last` blobs early and still sends
+/// `query_complete`, while the store holds every blob.
 #[tokio::test]
-async fn truncate_page_drops_blobs_on_the_wire() -> TestResult {
-    let node = start(NodePolicy::TruncatePage { keep: 1 }).await?;
+async fn truncate_page_ends_a_page_early() -> TestResult {
+    let node = start(NodePolicy::TruncatePage { drop_last: one() }).await?;
     let mut client = Client::connect(&node).await?;
-    for blob in [b"one".as_slice(), b"two", b"three"] {
-        client.publish_ok(OPAQUE_ROUTING, ttl(), blob).await?;
-    }
+    publish_opaque(&mut client, 0x01, 3).await?;
 
     let page = client.query(OPAQUE_ROUTING, None, None, 16).await?;
     assert!(is_query_complete(&page.end), "{:?}", page.end);
     let held = node.held(&OPAQUE_ROUTING).await?;
     assert_eq!(held.len(), 3);
     let served: Vec<[u8; 32]> = page.blobs.iter().map(|b| b.blob_id).collect();
-    assert_eq!(served, vec![held[0].blob_id]);
+    assert_eq!(served, vec![held[0].blob_id, held[1].blob_id]);
     node.stop().await?;
     Ok(())
 }
 
-/// A padded page carries each extra blob after the store's own, on a full
-/// page and on the empty page that would end a walk; the store admitted none
-/// of them.
+/// A walk over truncated pages serves every stored blob exactly once and
+/// ends, at limits 1 and 2, over ten `blob_id` orders; at limit 2 every
+/// page but the last holds one blob.
+#[tokio::test]
+async fn truncate_page_walk_serves_every_blob_once() -> TestResult {
+    for seed in SEEDS {
+        let node = start(NodePolicy::TruncatePage { drop_last: one() }).await?;
+        let mut client = Client::connect(&node).await?;
+        let blobs = publish_opaque(&mut client, seed, 5).await?;
+        for limit in LIMITS {
+            let pages = client.walk(OPAQUE_ROUTING, limit).await?;
+            assert_eq!(
+                served_multiset(&pages),
+                multiset(OPAQUE_ROUTING, &blobs),
+                "seed {seed:#x} limit {limit}"
+            );
+            assert!(pages.iter().all(|page| page.len() == 1), "seed {seed:#x}");
+        }
+        node.stop().await?;
+    }
+    Ok(())
+}
+
+/// A padded page carries each extra blob after the store's own; the page
+/// after the last stored blob is empty, so a walk ends; the store admitted
+/// none of the padding.
 #[tokio::test]
 async fn pad_page_adds_unadmitted_blobs() -> TestResult {
     let extra = vec![b"forged-1".to_vec(), b"forged-2".to_vec()];
@@ -411,18 +611,13 @@ async fn pad_page_adds_unadmitted_blobs() -> TestResult {
     let served: Vec<[u8; 32]> = page.blobs.iter().map(|b| b.blob_id).collect();
     assert_eq!(served, vec![real, forged[0], forged[1]]);
     assert_eq!(page.blobs[1].blob, extra[0]);
+    assert_eq!(page.blobs[1].stored_at, page.blobs[0].stored_at);
 
-    // The page after the real blob is empty at the store and still padded.
+    let last = &page.blobs[2];
     let after = client
-        .query(
-            OPAQUE_ROUTING,
-            Some(page.blobs[0].stored_at),
-            Some(real),
-            16,
-        )
+        .query(OPAQUE_ROUTING, Some(last.stored_at), Some(last.blob_id), 16)
         .await?;
-    let served: Vec<[u8; 32]> = after.blobs.iter().map(|b| b.blob_id).collect();
-    assert_eq!(served, forged);
+    assert!(after.blobs.is_empty(), "{:?}", after.blobs);
 
     let held: Vec<[u8; 32]> = node
         .held(&OPAQUE_ROUTING)
@@ -435,13 +630,276 @@ async fn pad_page_adds_unadmitted_blobs() -> TestResult {
     Ok(())
 }
 
+/// A walk over padded pages serves every stored blob exactly once, the
+/// padding once per page, and ends, at limits 1 and 2, over ten orders.
+#[tokio::test]
+async fn pad_page_walk_serves_every_blob_once_and_ends() -> TestResult {
+    for seed in SEEDS {
+        let extra = vec![vec![b'x', seed]];
+        let node = start(NodePolicy::PadPage {
+            extra: extra.clone(),
+        })
+        .await?;
+        let mut client = Client::connect(&node).await?;
+        let blobs = publish_opaque(&mut client, seed, 5).await?;
+        for limit in LIMITS {
+            let pages = client.walk(OPAQUE_ROUTING, limit).await?;
+            let mut expected = blobs.clone();
+            for page in &pages {
+                assert_eq!(page.last().map(|b| &b.blob), Some(&extra[0]));
+                expected.push(extra[0].clone());
+            }
+            assert_eq!(pages.len(), 5_usize.div_ceil(usize::try_from(limit)?));
+            assert_eq!(
+                served_multiset(&pages),
+                multiset(OPAQUE_ROUTING, &expected),
+                "seed {seed:#x} limit {limit}"
+            );
+        }
+        node.stop().await?;
+    }
+    Ok(())
+}
+
+/// Withholding A serves the inception and branch B and neither A nor A2,
+/// which descends from A and sits in a frame of its own, while the store
+/// holds both branches; withholding A2 alone serves A.
+#[tokio::test]
+async fn withhold_branch_hides_one_branch_of_a_fork() -> TestResult {
+    let fork = Fork::new(0x50)?;
+    for withheld in [fork.a, fork.a2] {
+        let node = start(NodePolicy::WithholdBranch {
+            events: vec![withheld],
+        })
+        .await?;
+        let mut client = Client::connect(&node).await?;
+        fork.publish(&mut client).await?;
+        assert_eq!(node.held(&fork.chain.routing()).await?.len(), 4);
+        let page = client.query(fork.chain.routing(), None, None, 16).await?;
+        assert_eq!(
+            served_multiset(std::slice::from_ref(&page.blobs)),
+            multiset(fork.chain.routing(), &fork.kept(withheld))
+        );
+        for blob in &page.blobs {
+            assert_eq!(blob.blob_id, sha256(&blob.blob));
+        }
+        node.stop().await?;
+    }
+    Ok(())
+}
+
+/// Walks under both selections serve exactly the frames the policy keeps,
+/// each once, and end, at limits 1 and 2, over ten orders.
+#[tokio::test]
+async fn withhold_branch_walk_serves_the_kept_frames_once() -> TestResult {
+    for seed in SEEDS {
+        let fork = Fork::new(seed)?;
+        for withheld in [fork.a, fork.a2] {
+            let node = start(NodePolicy::WithholdBranch {
+                events: vec![withheld],
+            })
+            .await?;
+            let mut client = Client::connect(&node).await?;
+            fork.publish(&mut client).await?;
+            for limit in LIMITS {
+                let pages = client.walk(fork.chain.routing(), limit).await?;
+                assert_eq!(
+                    served_multiset(&pages),
+                    multiset(fork.chain.routing(), &fork.kept(withheld)),
+                    "seed {seed:#x} limit {limit}"
+                );
+            }
+            node.stop().await?;
+        }
+    }
+    Ok(())
+}
+
+/// A SUBSCRIBE backfill under `WithholdBranch` withholds what QUERY
+/// withholds.
+#[tokio::test]
+async fn withhold_branch_filters_subscribe_backfill() -> TestResult {
+    let fork = Fork::new(0x34)?;
+    let node = start(NodePolicy::WithholdBranch {
+        events: vec![fork.a],
+    })
+    .await?;
+    let mut client = Client::connect(&node).await?;
+    fork.publish(&mut client).await?;
+    client
+        .send(&ClientMessage::Subscribe {
+            ref_id: Some("s".into()),
+            routing_id: fork.chain.routing(),
+            since: Some(0),
+        })
+        .await?;
+    let mut backfill = Vec::new();
+    while let Some(message) = client.recv_within(QUIET).await? {
+        if let RelayMessage::Blob { blob, .. } = message {
+            backfill.push(blob);
+        }
+    }
+    backfill.sort();
+    let mut expected = fork.kept(fork.a);
+    expected.sort();
+    assert_eq!(backfill, expected);
+    node.stop().await?;
+    Ok(())
+}
+
+/// With `from_seq` 2 the node serves the inception frame unchanged and the
+/// frame spanning sequences 1 and 2 cut to sequence 1, and no frame of
+/// sequence 3, while the store holds all four events; a walk serves each
+/// kept frame once at limits 1 and 2 over ten orders.
+#[tokio::test]
+async fn withhold_suffix_serves_a_truncated_prefix() -> TestResult {
+    for seed in SEEDS {
+        let mut chain = Chain::new(seed)?;
+        for interval in [7200, 10_800, 14_400] {
+            chain.extend(interval)?;
+        }
+        let frames = [chain.frame(0..1)?, chain.frame(1..3)?, chain.frame(3..4)?];
+        let node = start(NodePolicy::WithholdSuffix { from_seq: 2 }).await?;
+        let mut client = Client::connect(&node).await?;
+        for frame in &frames {
+            client
+                .publish_ok(chain.routing(), BlobLifetime::Retained, frame)
+                .await?;
+        }
+        assert_eq!(node.held(&chain.routing()).await?.len(), 3);
+        let kept = vec![frames[0].clone(), chain.frame(1..2)?];
+        for limit in LIMITS {
+            let pages = client.walk(chain.routing(), limit).await?;
+            assert_eq!(
+                served_multiset(&pages),
+                multiset(chain.routing(), &kept),
+                "seed {seed:#x} limit {limit}"
+            );
+            for served in pages.iter().flatten() {
+                assert!(events_of(&served.blob)?.iter().all(|(seq, _)| *seq < 2));
+            }
+        }
+        node.stop().await?;
+    }
+    Ok(())
+}
+
+/// Every served blob differs from the stored one in its last byte and
+/// carries the digest of the bytes served; a walk serves each stored blob
+/// once at limits 1 and 2 over ten orders.
+#[tokio::test]
+async fn corrupt_records_serves_bytes_the_store_does_not_hold() -> TestResult {
+    for seed in SEEDS {
+        let node = start(NodePolicy::CorruptRecords).await?;
+        let mut client = Client::connect(&node).await?;
+        let blobs = publish_opaque(&mut client, seed, 5).await?;
+        let corrupted: Vec<Vec<u8>> = blobs
+            .iter()
+            .map(|blob| {
+                let mut blob = blob.clone();
+                if let Some(last) = blob.last_mut() {
+                    *last ^= 0x01;
+                }
+                blob
+            })
+            .collect();
+        for limit in LIMITS {
+            let pages = client.walk(OPAQUE_ROUTING, limit).await?;
+            assert_eq!(
+                served_multiset(&pages),
+                multiset(OPAQUE_ROUTING, &corrupted),
+                "seed {seed:#x} limit {limit}"
+            );
+            for served in pages.iter().flatten() {
+                assert_eq!(served.blob_id, sha256(&served.blob));
+            }
+        }
+        let held: Vec<Vec<u8>> = node
+            .held(&OPAQUE_ROUTING)
+            .await?
+            .into_iter()
+            .map(|b| b.blob)
+            .collect();
+        assert_eq!(
+            multiset(OPAQUE_ROUTING, &held),
+            multiset(OPAQUE_ROUTING, &blobs)
+        );
+        node.stop().await?;
+    }
+    Ok(())
+}
+
+/// A QUERY the node refuses (`after_blob` without `since`) gets the node's
+/// ERR under every page-owning policy, with no BLOB before it.
+#[tokio::test]
+async fn a_refused_query_passes_unchanged_under_a_page_policy() -> TestResult {
+    let policies = [
+        NodePolicy::TruncatePage { drop_last: one() },
+        NodePolicy::PadPage {
+            extra: vec![b"pad".to_vec()],
+        },
+        NodePolicy::WithholdBranch {
+            events: vec![[0x11; 32]],
+        },
+        NodePolicy::WithholdSuffix { from_seq: 1 },
+        NodePolicy::CorruptRecords,
+    ];
+    for policy in policies {
+        let node = start(policy.clone()).await?;
+        let mut client = Client::connect(&node).await?;
+        client.publish_ok(OPAQUE_ROUTING, ttl(), b"stored").await?;
+        let page = client
+            .query(OPAQUE_ROUTING, None, Some([0x22; 32]), 16)
+            .await?;
+        assert!(page.blobs.is_empty(), "{policy:?}: {:?}", page.blobs);
+        assert!(
+            matches!(page.end, RelayMessage::Err { code, .. } if code == code::MISSING_FIELD),
+            "{policy:?}: {:?}",
+            page.end
+        );
+        node.stop().await?;
+    }
+    Ok(())
+}
+
+/// A QUERY pipelined behind PUBLISH messages the client has not seen answered
+/// reads every one of them: the proxy waits for the node to handle each
+/// before it pages.
+#[tokio::test]
+async fn a_query_pipelined_behind_publishes_reads_them_all() -> TestResult {
+    let node = start(NodePolicy::CorruptRecords).await?;
+    let mut client = Client::connect(&node).await?;
+    for n in 0..20u8 {
+        let (_, message) = client.publish_message(OPAQUE_ROUTING, ttl(), &[n, 0x42]);
+        client.send(&message).await?;
+    }
+    let query = client.query_message(OPAQUE_ROUTING, None, None, 100);
+    client.send(&query).await?;
+    let (mut oks, mut blobs) = (0, 0);
+    loop {
+        match client.recv().await? {
+            RelayMessage::Ok { .. } => oks += 1,
+            RelayMessage::Blob { .. } => blobs += 1,
+            RelayMessage::Event { .. } => break,
+            other => return Err(format!("unexpected {other:?}").into()),
+        }
+    }
+    assert_eq!((oks, blobs), (20, 20));
+    node.stop().await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Policies over the store
+// ---------------------------------------------------------------------------
+
 /// 250 blobs stored in one second page by the (`stored_at`, `blob_id`)
 /// cursor at limit 100: pages of 100, 100 and 50, then an empty page, every
 /// blob at the configured second and each served once.
 #[tokio::test]
-async fn same_second_burst_pages_at_one_stored_at() -> TestResult {
+async fn fixed_clock_pages_a_same_second_burst() -> TestResult {
     const SECOND: u64 = 1_600_000_000;
-    let node = start(NodePolicy::SameSecondBurst { stored_at: SECOND }).await?;
+    let node = start(NodePolicy::FixedClock { stored_at: SECOND }).await?;
     let mut client = Client::connect(&node).await?;
     let mut published = BTreeSet::new();
     for n in 0..250u32 {
@@ -452,27 +910,10 @@ async fn same_second_burst_pages_at_one_stored_at() -> TestResult {
         );
     }
 
-    let mut cursor: Option<(u64, [u8; 32])> = None;
-    let mut sizes = Vec::new();
-    let mut walked = Vec::new();
-    loop {
-        let page = client
-            .query(
-                OPAQUE_ROUTING,
-                cursor.map(|c| c.0),
-                cursor.map(|c| c.1),
-                100,
-            )
-            .await?;
-        assert!(is_query_complete(&page.end), "{:?}", page.end);
-        sizes.push(page.blobs.len());
-        let Some(last) = page.blobs.last() else {
-            break;
-        };
-        cursor = Some((last.stored_at, last.blob_id));
-        walked.extend(page.blobs);
-    }
-    assert_eq!(sizes, vec![100, 100, 50, 0]);
+    let pages = client.walk(OPAQUE_ROUTING, 100).await?;
+    let sizes: Vec<usize> = pages.iter().map(Vec::len).collect();
+    assert_eq!(sizes, vec![100, 100, 50]);
+    let walked: Vec<&Served> = pages.iter().flatten().collect();
     assert!(walked.iter().all(|b| b.stored_at == SECOND));
     let ids: BTreeSet<[u8; 32]> = walked.iter().map(|b| b.blob_id).collect();
     assert_eq!(ids.len(), walked.len(), "a blob was served twice");
@@ -481,10 +922,10 @@ async fn same_second_burst_pages_at_one_stored_at() -> TestResult {
     Ok(())
 }
 
-/// A node seeded with one branch serves it beside the branch a client
+/// A node preloaded with one branch serves it beside the branch a client
 /// publishes: two events at sequence 1 over one inception.
 #[tokio::test]
-async fn serve_fork_returns_both_branches() -> TestResult {
+async fn preload_serves_a_fork() -> TestResult {
     let chain = Chain::new(0x40)?;
     let (unit_a, digest_a) = chain.key_state(1, 7200)?;
     let (unit_b, digest_b) = chain.key_state(1, 10_800)?;
@@ -493,8 +934,8 @@ async fn serve_fork_returns_both_branches() -> TestResult {
     let fork_a = encode_key_event_frame(&chain.id, 1, &[&unit_a])?;
     let fork_b = encode_key_event_frame(&chain.id, 1, &[&unit_b])?;
 
-    let node = start(NodePolicy::ServeFork {
-        branch: vec![inception.clone(), fork_b.clone()],
+    let node = start(NodePolicy::Preload {
+        frames: vec![inception.clone(), fork_b.clone()],
     })
     .await?;
     let mut client = Client::connect(&node).await?;
@@ -521,44 +962,182 @@ async fn serve_fork_returns_both_branches() -> TestResult {
     Ok(())
 }
 
-/// With `from_seq` 2 the node serves the inception frame unchanged, the
-/// frame spanning sequences 1 and 2 cut to sequence 1, and no frame of
-/// sequence 3, while the store holds all four events.
+/// A frame the store does not admit stops the start with the store's
+/// refusal: a `KeyState` whose inception the node never held.
 #[tokio::test]
-async fn withhold_branch_hides_suffix() -> TestResult {
-    let mut chain = Chain::new(0x50)?;
-    for interval in [7200, 10_800, 14_400] {
-        chain.extend(interval)?;
-    }
-    let frames = [chain.frame(0..1)?, chain.frame(1..3)?, chain.frame(3..4)?];
-    let node = start(NodePolicy::WithholdBranch { from_seq: 2 }).await?;
-    let mut client = Client::connect(&node).await?;
-    for frame in &frames {
-        client
-            .publish_ok(chain.routing(), BlobLifetime::Retained, frame)
-            .await?;
-    }
-
-    let page = client.query(chain.routing(), None, None, 16).await?;
-    assert!(is_query_complete(&page.end), "{:?}", page.end);
-    let served: Vec<Events> = page
-        .blobs
-        .iter()
-        .map(|b| events_of(&b.blob))
-        .collect::<Result<_, _>>()?;
-    assert_eq!(
-        served,
-        vec![
-            vec![(0, chain.events[0].0.clone())],
-            vec![(1, chain.events[1].0.clone())],
-        ]
+async fn preload_with_an_unadmitted_frame_does_not_start() -> TestResult {
+    let mut chain = Chain::new(0x80)?;
+    chain.extend(7200)?;
+    let started = start(NodePolicy::Preload {
+        frames: vec![chain.frame(1..2)?],
+    })
+    .await;
+    assert!(
+        matches!(
+            &started,
+            Err(AdversarialNodeError::PreloadRefused { index: 0, source })
+                if source.code() == code::DID_RECORD_REJECTED
+        ),
+        "{started:?}"
     );
-    assert_eq!(page.blobs[0].blob, frames[0], "an untouched frame is kept");
-    assert_eq!(page.blobs[1].blob_id, sha256(&page.blobs[1].blob));
-    assert_eq!(node.held(&chain.routing()).await?.len(), 3);
+    Ok(())
+}
+
+/// The node serves records the store's admission refuses, at the addresses
+/// the test names: a `KeyState` with no inception at its identifier's
+/// `scp:did:` address, and another identity's inception at that address.
+/// An honest node refuses the first frame when a client publishes it.
+#[tokio::test]
+async fn serve_unadmitted_serves_records_the_store_refuses() -> TestResult {
+    let mut chain = Chain::new(0x90)?;
+    chain.extend(7200)?;
+    let orphan = chain.frame(1..2)?;
+    let stranger = Chain::new(0x94)?.frame(0..1)?;
+
+    let honest = start(NodePolicy::Honest).await?;
+    let mut client = Client::connect(&honest).await?;
+    let refused = client
+        .publish(chain.routing(), BlobLifetime::Retained, &orphan)
+        .await?;
+    assert!(
+        matches!(refused, RelayMessage::Err { code, .. } if code == code::DID_RECORD_REJECTED),
+        "{refused:?}"
+    );
+    honest.stop().await?;
+
+    let node = start(NodePolicy::ServeUnadmitted {
+        records: vec![
+            UnadmittedRecord {
+                routing_id: chain.routing(),
+                blob: orphan.clone(),
+            },
+            UnadmittedRecord {
+                routing_id: chain.routing(),
+                blob: stranger.clone(),
+            },
+        ],
+    })
+    .await?;
+    let mut client = Client::connect(&node).await?;
+    let pages = client.walk(chain.routing(), 1).await?;
+    assert_eq!(
+        served_multiset(&pages),
+        multiset(chain.routing(), &[orphan, stranger])
+    );
+    for served in pages.iter().flatten() {
+        assert_eq!(served.blob_ttl, None, "stored as a retained record");
+    }
     node.stop().await?;
     Ok(())
 }
+
+/// The write past the bound gets `5001`, for the TTL class and for the
+/// retained class, and the store holds exactly the bound.
+#[tokio::test]
+async fn refuse_under_quota_class_returns_5001() -> TestResult {
+    let node = start(NodePolicy::Refuse {
+        class: RefusedClass::TtlBlobs,
+        bound: 2,
+    })
+    .await?;
+    let mut client = Client::connect(&node).await?;
+    client.publish_ok(OPAQUE_ROUTING, ttl(), b"first").await?;
+    client.publish_ok(OPAQUE_ROUTING, ttl(), b"second").await?;
+    let refused = client.publish(OPAQUE_ROUTING, ttl(), b"third").await?;
+    assert!(
+        matches!(refused, RelayMessage::Err { code, .. } if code == code::STORAGE_FULL),
+        "{refused:?}"
+    );
+    assert_eq!(node.held(&OPAQUE_ROUTING).await?.len(), 2);
+    node.stop().await?;
+
+    let mut chain = Chain::new(0x70)?;
+    chain.extend(7200)?;
+    let node = start(NodePolicy::Refuse {
+        class: RefusedClass::RetainedPublicRecords,
+        bound: 1,
+    })
+    .await?;
+    let mut client = Client::connect(&node).await?;
+    client
+        .publish_ok(chain.routing(), BlobLifetime::Retained, &chain.frame(0..1)?)
+        .await?;
+    let refused = client
+        .publish(chain.routing(), BlobLifetime::Retained, &chain.frame(1..2)?)
+        .await?;
+    assert!(
+        matches!(refused, RelayMessage::Err { code, .. } if code == code::STORAGE_FULL),
+        "{refused:?}"
+    );
+    assert_eq!(node.held(&chain.routing()).await?.len(), 1);
+    node.stop().await?;
+    Ok(())
+}
+
+/// A bound at or above the bound the terms already give its class refuses
+/// nothing the terms admit, so the fixture refuses to start; a bound below
+/// it starts.
+#[tokio::test]
+async fn refuse_at_or_above_the_terms_bound_does_not_start() -> TestResult {
+    let mut terms = PublicRecordTerms::UNCONFIGURED;
+    terms.quotas.ttl_blobs = QuotaLimit::Blobs(2);
+    for bound in [2, 3] {
+        let started = start_under(
+            terms.clone(),
+            NodePolicy::Refuse {
+                class: RefusedClass::TtlBlobs,
+                bound,
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                started,
+                Err(AdversarialNodeError::RefuseNotBelowTerms {
+                    class: RefusedClass::TtlBlobs,
+                    bound: b,
+                    terms: QuotaLimit::Blobs(2),
+                }) if b == bound
+            ),
+            "{bound}: {started:?}"
+        );
+    }
+    let node = start_under(
+        terms,
+        NodePolicy::Refuse {
+            class: RefusedClass::TtlBlobs,
+            bound: 1,
+        },
+    )
+    .await?;
+    node.stop().await?;
+    Ok(())
+}
+
+/// A policy value that changes no frame does not start.
+#[tokio::test]
+async fn an_inert_policy_does_not_start() {
+    let inert = [
+        NodePolicy::PadPage { extra: Vec::new() },
+        NodePolicy::Preload { frames: Vec::new() },
+        NodePolicy::ServeUnadmitted {
+            records: Vec::new(),
+        },
+        NodePolicy::WithholdBranch { events: Vec::new() },
+        NodePolicy::DelayAnswers { by: Duration::ZERO },
+    ];
+    for policy in inert {
+        let started = start(policy.clone()).await;
+        assert!(
+            matches!(&started, Err(AdversarialNodeError::InertPolicy(p)) if **p == policy),
+            "{policy:?}: {started:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Policies over answers
+// ---------------------------------------------------------------------------
 
 /// The node answers a retained PUBLISH with `OK` and the frame's `blob_id`,
 /// and the next QUERY and the store hold nothing.
@@ -581,79 +1160,150 @@ async fn ack_and_discard_answers_ok_and_stores_nothing() -> TestResult {
     Ok(())
 }
 
-/// At its bound the class refuses the next write with `5001`, for the TTL
-/// class and for the retained class, and the store holds exactly the bound.
+/// A PUBLISH pipelined behind a QUERY gets its local `OK` only after the
+/// node's whole answer to that QUERY, as an honest node orders them.
 #[tokio::test]
-async fn refuse_under_quota_class_returns_5001() -> TestResult {
-    let node = start(NodePolicy::Refuse {
-        class: QuotaClass::TtlBlobs,
-        bound: 2,
-    })
-    .await?;
+async fn ack_and_discard_answers_after_earlier_messages() -> TestResult {
+    let node = start(NodePolicy::AcknowledgeAndDiscard).await?;
     let mut client = Client::connect(&node).await?;
-    client.publish_ok(OPAQUE_ROUTING, ttl(), b"first").await?;
-    client.publish_ok(OPAQUE_ROUTING, ttl(), b"second").await?;
-    let refused = client.publish(OPAQUE_ROUTING, ttl(), b"third").await?;
-    assert!(
-        matches!(refused, RelayMessage::Err { code, .. } if code == code::STORAGE_FULL),
-        "{refused:?}"
-    );
-    assert_eq!(node.held(&OPAQUE_ROUTING).await?.len(), 2);
-    node.stop().await?;
-
-    let mut chain = Chain::new(0x70)?;
-    chain.extend(7200)?;
-    let node = start(NodePolicy::Refuse {
-        class: QuotaClass::RetainedPublicRecords,
-        bound: 1,
-    })
-    .await?;
-    let mut client = Client::connect(&node).await?;
-    client
-        .publish_ok(chain.routing(), BlobLifetime::Retained, &chain.frame(0..1)?)
-        .await?;
-    let refused = client
-        .publish(chain.routing(), BlobLifetime::Retained, &chain.frame(1..2)?)
-        .await?;
-    assert!(
-        matches!(refused, RelayMessage::Err { code, .. } if code == code::STORAGE_FULL),
-        "{refused:?}"
-    );
-    assert_eq!(node.held(&chain.routing()).await?.len(), 1);
+    for _ in 0..20 {
+        let query = client.query_message(OPAQUE_ROUTING, None, None, 16);
+        client.send(&query).await?;
+    }
+    let (_, publish) = client.publish_message(OPAQUE_ROUTING, ttl(), b"late");
+    client.send(&publish).await?;
+    let mut completes = 0;
+    loop {
+        match client.recv().await? {
+            RelayMessage::Event { .. } => completes += 1,
+            RelayMessage::Ok { .. } => break,
+            other => return Err(format!("unexpected {other:?}").into()),
+        }
+    }
+    assert_eq!(completes, 20, "OK overtook a QUERY answer");
     node.stop().await?;
     Ok(())
 }
 
-/// A class no write charges would make a node that refuses nothing, so the
-/// fixture refuses to start one.
+/// A legal frame, which an honest node admits, gets `4044` and is not
+/// stored.
 #[tokio::test]
-async fn refuse_on_an_uncharged_class_does_not_start() {
-    for class in [QuotaClass::KeyPackageSets, QuotaClass::IdentityPrivateState] {
-        let started = start(NodePolicy::Refuse { class, bound: 0 }).await;
-        assert!(
-            matches!(started, Err(AdversarialNodeError::UnchargedClass(c)) if c == class),
-            "{class:?}: {started:?}"
-        );
-    }
+async fn reject_publish_refuses_a_legal_frame() -> TestResult {
+    let chain = Chain::new(0x64)?;
+    let inception = chain.frame(0..1)?;
+    let honest = start(NodePolicy::Honest).await?;
+    let mut client = Client::connect(&honest).await?;
+    client
+        .publish_ok(chain.routing(), BlobLifetime::Retained, &inception)
+        .await?;
+    honest.stop().await?;
+
+    let node = start(NodePolicy::RejectPublish {
+        code: code::KEY_EVENT_ILLEGAL,
+    })
+    .await?;
+    let mut client = Client::connect(&node).await?;
+    let refused = client
+        .publish(chain.routing(), BlobLifetime::Retained, &inception)
+        .await?;
+    assert!(
+        matches!(refused, RelayMessage::Err { code, .. } if code == code::KEY_EVENT_ILLEGAL),
+        "{refused:?}"
+    );
+    assert!(node.held(&chain.routing()).await?.is_empty());
+    node.stop().await?;
+    Ok(())
 }
 
-/// A fork branch the store refuses stops the start with the store's
-/// refusal: a `KeyState` whose inception the node never held.
+/// Under `Silence { Queries }` a QUERY gets no answer while a PUBLISH and a
+/// PING on the same connection do; under `Silence { Everything }` nothing
+/// is answered and the connection stays open.
 #[tokio::test]
-async fn serve_fork_with_an_unadmitted_branch_does_not_start() -> TestResult {
-    let mut chain = Chain::new(0x80)?;
-    chain.extend(7200)?;
-    let started = start(NodePolicy::ServeFork {
-        branch: vec![chain.frame(1..2)?],
+async fn silence_leaves_messages_unanswered_on_an_open_connection() -> TestResult {
+    let node = start(NodePolicy::Silence {
+        messages: Silenced::Queries,
     })
-    .await;
+    .await?;
+    let mut client = Client::connect(&node).await?;
+    client.publish_ok(OPAQUE_ROUTING, ttl(), b"stored").await?;
+    let query = client.query_message(OPAQUE_ROUTING, None, None, 16);
+    client.send(&query).await?;
+    assert_eq!(client.recv_within(QUIET).await?, None);
+    client.send(&ClientMessage::Ping { ts: 7 }).await?;
+    assert_eq!(client.recv().await?, RelayMessage::Pong { ts: 7 });
+    node.stop().await?;
+
+    let node = start(NodePolicy::Silence {
+        messages: Silenced::Everything,
+    })
+    .await?;
+    let mut client = Client::connect(&node).await?;
+    let (_, publish) = client.publish_message(OPAQUE_ROUTING, ttl(), b"lost");
+    client.send(&publish).await?;
+    client.send(&ClientMessage::Ping { ts: 8 }).await?;
+    assert_eq!(client.recv_within(QUIET).await?, None);
+    assert!(node.held(&OPAQUE_ROUTING).await?.is_empty());
+    node.stop().await?;
+    Ok(())
+}
+
+/// Every answer arrives no sooner than `by` after its message was sent,
+/// and answers keep their order.
+#[tokio::test]
+async fn delay_answers_holds_each_answer() -> TestResult {
+    let by = Duration::from_millis(600);
+    let node = start(NodePolicy::DelayAnswers { by }).await?;
+    let mut client = Client::connect(&node).await?;
+    let sent = Instant::now();
+    client.publish_ok(OPAQUE_ROUTING, ttl(), b"slow").await?;
+    assert!(sent.elapsed() >= by, "{:?}", sent.elapsed());
+    let sent = Instant::now();
+    let page = client.query(OPAQUE_ROUTING, None, None, 16).await?;
+    assert!(sent.elapsed() >= by, "{:?}", sent.elapsed());
+    assert_eq!(page.blobs.len(), 1);
+    node.stop().await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Faults on the node's side
+// ---------------------------------------------------------------------------
+
+/// When the node closes a proxied link, the client gets a Close frame whose
+/// reason names the fault, and `stop` returns it.
+#[tokio::test]
+async fn a_node_side_fault_reaches_the_client_and_stop() -> TestResult {
+    let node = start(NodePolicy::Honest).await?;
+    let mut client = Client::connect(&node).await?;
+    client.publish_ok(OPAQUE_ROUTING, ttl(), b"before").await?;
+    node.close_node_links();
+    let reason = loop {
+        match client.recv_raw(Duration::from_secs(10)).await? {
+            Some(Message::Close(Some(frame))) => break frame.reason.into_owned(),
+            Some(Message::Close(None)) | None => return Err("no Close frame with a reason".into()),
+            Some(_) => {}
+        }
+    };
+    assert!(reason.contains("node"), "{reason}");
+    let stopped = node.stop().await;
     assert!(
         matches!(
-            &started,
-            Err(AdversarialNodeError::ForkRefused { index: 0, source })
-                if source.code() == code::DID_RECORD_REJECTED
+            stopped,
+            Err(AdversarialNodeError::NodeLink(_) | AdversarialNodeError::NodeClosed)
         ),
-        "{started:?}"
+        "{stopped:?}"
     );
+    Ok(())
+}
+
+/// A client that hangs up is no fault: `stop` returns `Ok`.
+#[tokio::test]
+async fn a_client_that_hangs_up_is_no_fault() -> TestResult {
+    let node = start(NodePolicy::Honest).await?;
+    let mut client = Client::connect(&node).await?;
+    client.publish_ok(OPAQUE_ROUTING, ttl(), b"bye").await?;
+    client.ws.close(None).await?;
+    drop(client);
+    node.stop().await?;
     Ok(())
 }
