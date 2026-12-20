@@ -245,7 +245,8 @@ fn wrap_error(error: StateWrapError) -> ContextStoreError {
 /// within the custody budget; [`ContextStoreError::WrapOpenFailed`] when the
 /// new wrap does not open through custody;
 /// [`ContextStoreError::StoreExists`] when the file already holds a store;
-/// and the connection and `SQLite` errors.
+/// [`ContextStoreError::StoreInUse`] when the file is open as a store
+/// elsewhere; and the connection and `SQLite` errors.
 pub async fn create_context_store(
     host: &HostWrapping<'_>,
     config: ContextStoreConfig,
@@ -263,7 +264,10 @@ pub async fn create_context_store(
 /// [`ContextStoreError::Custody`] when custody refuses or does not answer
 /// within the custody budget; [`ContextStoreError::WrapOpenFailed`] when the
 /// highest wrap does not open through `host`, in which case the store deleted
-/// nothing and tried no lower `state_key_seq`; and every refusal of the
+/// nothing and tried no lower `state_key_seq`;
+/// [`ContextStoreError::StoreInUse`] when the file is open as a store
+/// elsewhere; [`ContextStoreError::WalNotTruncated`] when the open's
+/// write-ahead log truncate does not complete; and every refusal of the
 /// store's open.
 pub async fn open_context_store(
     host: &HostWrapping<'_>,
@@ -284,8 +288,10 @@ pub async fn open_context_store(
 ///
 /// [`ContextStoreError::Custody`] when custody refuses or does not answer
 /// within the custody budget; [`ContextStoreError::WrapOpenFailed`] when the
-/// new wrap does not open through custody; and the store's refusals of the
-/// rotation.
+/// new wrap does not open through custody; the re-seal's refusals, after
+/// which the store is unchanged; and [`ContextStoreError::OldSeqNotDeleted`]
+/// when the rotation committed but the cleanup of older seqs failed, after
+/// which the store works at the new seq and returns no [`FreshStorageKey`].
 pub async fn rotate_context_store(
     store: &mut ContextSealedStorage,
     host: &HostWrapping<'_>,

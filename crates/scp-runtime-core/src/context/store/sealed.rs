@@ -34,10 +34,19 @@
 //! written again.
 //!
 //! Rotation re-seals every row under the next storage key and inserts that
-//! key's wrap in one transaction, deletes every row and the wrap of the old
-//! key in a second, and then truncates the write-ahead log. The parent
-//! module's open opens only the highest wrap, and [`ContextSealedStorage::load`]
-//! deletes nothing until that wrap and every row under it open.
+//! key's wrap in one transaction, and at that commit the store takes the new
+//! key, seq and rows as its own. It then deletes every row and wrap of every
+//! other seq in a second transaction and truncates the write-ahead log; a
+//! failure there is [`ContextStoreError::OldSeqNotDeleted`], after which the
+//! store keeps working at the new seq. The parent module's open opens only
+//! the highest wrap, and [`ContextSealedStorage::load`] deletes nothing until
+//! that wrap and every row under it open; it then runs the same cleanup on
+//! every open.
+//!
+//! One connection holds the file: it runs in `EXCLUSIVE` locking mode and
+//! takes the write lock when it opens, so a second open of the same file
+//! returns [`ContextStoreError::StoreInUse`] instead of reading rows a
+//! rotation is replacing.
 //!
 //! What a reader of the file without the host wrapping key learns: the
 //! number of rows of each kind, their sizes, and when they change.
@@ -234,6 +243,42 @@ pub enum ContextStoreError {
         source: rusqlite::Error,
     },
 
+    /// Another connection holds the store file's lock: the file is open as
+    /// a store elsewhere.
+    #[error("context store file is open elsewhere")]
+    StoreInUse,
+
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` did not empty the write-ahead log,
+    /// so earlier page images of deleted rows or wraps may remain in the
+    /// `-wal` file. The rows in the database are unchanged.
+    #[error(
+        "write-ahead log not truncated: busy {busy}, log frames {log}, checkpointed {checkpointed}"
+    )]
+    WalNotTruncated {
+        /// The checkpoint's `busy` column: 1 when a lock blocked it.
+        busy: i64,
+        /// The checkpoint's `log` column: frames in the log, or −1.
+        log: i64,
+        /// The checkpoint's `checkpointed` column, or −1.
+        checkpointed: i64,
+    },
+
+    /// A rotation committed its new storage key at `state_key_seq` and the
+    /// store works at that seq, but the rows and wraps of other seqs were not
+    /// deleted or the write-ahead log was not truncated. The next rotation
+    /// or open deletes them again. No [`FreshStorageKey`] is returned,
+    /// because the old key's ciphertexts may still be on disk.
+    #[error(
+        "rotation to state_key_seq {state_key_seq} committed, but older seqs were not deleted: {source}"
+    )]
+    OldSeqNotDeleted {
+        /// The seq the store now works at.
+        state_key_seq: u64,
+        /// The cleanup's failure.
+        #[source]
+        source: Box<Self>,
+    },
+
     /// The store file holds no wrap.
     #[error("context store holds no storage key wrap")]
     NoStorageKeyWrap,
@@ -365,6 +410,36 @@ pub enum ContextStoreError {
 /// Maps an `SQLite` error to [`ContextStoreError::Sqlite`].
 fn sql(operation: &'static str) -> impl Fn(rusqlite::Error) -> ContextStoreError {
     move |source| ContextStoreError::Sqlite { operation, source }
+}
+
+/// Maps an `SQLite` error met while taking the file's lock: a busy or
+/// locked file is [`ContextStoreError::StoreInUse`], anything else
+/// [`ContextStoreError::Sqlite`].
+fn lock(operation: &'static str) -> impl Fn(rusqlite::Error) -> ContextStoreError {
+    move |source| match source.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            ContextStoreError::StoreInUse
+        }
+        _ => ContextStoreError::Sqlite { operation, source },
+    }
+}
+
+/// The verdict on a `wal_checkpoint(TRUNCATE)` result row: a truncate that
+/// completed reports `(0, 0, 0)`.
+const fn checkpoint_verdict(
+    busy: i64,
+    log: i64,
+    checkpointed: i64,
+) -> Result<(), ContextStoreError> {
+    if busy == 0 && log == 0 && checkpointed == 0 {
+        Ok(())
+    } else {
+        Err(ContextStoreError::WalNotTruncated {
+            busy,
+            log,
+            checkpointed,
+        })
+    }
 }
 
 /// One HMAC-SHA-256 under `key` over the concatenation of `parts`.
@@ -590,10 +665,14 @@ impl ContextSealedStorage {
     }
 
     /// Opens `path` as an unkeyed `SQLCipher` connection with memory security
-    /// on, `secure_delete` on and the write-ahead log, and creates the two
-    /// tables when they are absent.
+    /// on, `secure_delete` on, `EXCLUSIVE` locking and the write-ahead log,
+    /// creates the two tables when they are absent, and takes the file's
+    /// write lock, which the connection holds until it closes.
     fn connect(path: &Path) -> Result<Connection, ContextStoreError> {
         let conn = scp_sqlite_pools::open(path).map_err(ContextStoreError::Connection)?;
+        // A held lock is refused at once, not after rusqlite's default wait.
+        conn.busy_timeout(std::time::Duration::ZERO)
+            .map_err(sql("busy timeout"))?;
         // Memory security is set and read back before any statement reads a
         // page (spec 17 §17.6), as every SQLCipher connection in scp-platform
         // does; this connection runs no key statement.
@@ -604,8 +683,12 @@ impl ContextSealedStorage {
         // so a deleted wrap or row leaves no bytes in the database file.
         conn.execute_batch("PRAGMA secure_delete = ON;")
             .map_err(sql("secure_delete pragma"))?;
+        // Set before WAL mode, so the WAL index lives in this connection's
+        // memory and no other connection reads the file while it is open.
+        conn.pragma_update(None, "locking_mode", "EXCLUSIVE")
+            .map_err(sql("locking_mode pragma"))?;
         conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(sql("journal_mode pragma"))?;
+            .map_err(lock("journal_mode pragma"))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS wraps (\
                 state_key_seq INTEGER PRIMARY KEY, \
@@ -621,7 +704,12 @@ impl ContextSealedStorage {
                 PRIMARY KEY (state_key_seq, object_kind, object_id)\
              ) WITHOUT ROWID;",
         )
-        .map_err(sql("schema"))?;
+        .map_err(lock("schema"))?;
+        // In `EXCLUSIVE` mode the first write transaction's lock is never
+        // released, so this empty one takes the write lock for the
+        // connection's life.
+        conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;")
+            .map_err(lock("take write lock"))?;
         Ok(conn)
     }
 
@@ -656,10 +744,19 @@ impl ContextSealedStorage {
 
     /// Truncates the write-ahead log, so no earlier page image of a deleted
     /// row or wrap stays in the `-wal` file.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::WalNotTruncated`] when the checkpoint reports a
+    /// lock or frames it did not remove, and the `SQLite` errors.
     fn truncate_wal(&self) -> Result<(), ContextStoreError> {
-        self.conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-            .map_err(sql("wal checkpoint"))
+        let (busy, log, checkpointed) = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(sql("wal checkpoint"))?;
+        checkpoint_verdict(busy, log, checkpointed)
     }
 
     /// Creates a store at `state_key_seq` 0 in a file that holds no wrap,
@@ -669,8 +766,10 @@ impl ContextSealedStorage {
     /// # Errors
     ///
     /// [`ContextStoreError::StoreExists`] when the file already holds a wrap;
-    /// [`ContextStoreError::Connection`] or [`ContextStoreError::Sqlite`] when
-    /// the file does not open or a statement fails.
+    /// [`ContextStoreError::StoreInUse`] when the file is open as a store
+    /// elsewhere; [`ContextStoreError::Connection`] or
+    /// [`ContextStoreError::Sqlite`] when the file does not open or a
+    /// statement fails.
     pub(super) fn create(
         path: &Path,
         genesis_hash: [u8; 32],
@@ -711,9 +810,10 @@ impl ContextSealedStorage {
     ///
     /// # Errors
     ///
-    /// [`ContextStoreError::NoStorageKeyWrap`] when the file holds no wrap,
-    /// [`ContextStoreError::MalformedObject`] when the wrap's columns have
-    /// the wrong length, and the connection and `SQLite` errors.
+    /// [`ContextStoreError::StoreInUse`] when the file is open as a store
+    /// elsewhere, [`ContextStoreError::NoStorageKeyWrap`] when the file holds
+    /// no wrap, [`ContextStoreError::MalformedObject`] when the wrap's columns
+    /// have the wrong length, and the connection and `SQLite` errors.
     pub(super) fn open_file(path: &Path) -> Result<StoreFile, ContextStoreError> {
         let conn = Self::connect(path)?;
         let (state_key_seq, wrap) =
@@ -730,12 +830,15 @@ impl ContextSealedStorage {
     /// It opens every row of that `state_key_seq`, and refuses on the first
     /// row that does not open, whose name does not map to its `object_id`, or
     /// whose kind is not registered. Only then does it delete the rows and
-    /// wraps of every other `state_key_seq`: the leftovers of a rotation that
+    /// wraps of every other `state_key_seq` (the leftovers of a rotation that
     /// crashed before its delete, or of one that crashed before its wrap
-    /// committed.
+    /// committed) and truncate the write-ahead log, which it does on every
+    /// open.
     ///
     /// # Errors
     ///
+    /// [`ContextStoreError::WalNotTruncated`] when the write-ahead log does
+    /// not truncate,
     /// [`ContextStoreError::ObjectOpenFailed`],
     /// [`ContextStoreError::ObjectIdMismatch`],
     /// [`ContextStoreError::UnregisteredObjectKind`],
@@ -846,30 +949,25 @@ impl ContextSealedStorage {
     }
 
     /// Deletes every row and wrap whose `state_key_seq` is not the current
-    /// one, in one transaction, and truncates the write-ahead log when it
-    /// deleted anything.
+    /// one, in one transaction, then truncates the write-ahead log. Running
+    /// it again after a failure, or when nothing is left to delete, is safe.
     fn delete_other_seqs(&self) -> Result<(), ContextStoreError> {
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(sql("begin delete of other seqs"))?;
-        let rows = tx
-            .execute(
-                "DELETE FROM objects WHERE state_key_seq != ?1",
-                params![self.state_key_seq],
-            )
-            .map_err(sql("delete rows of other seqs"))?;
-        let wraps = tx
-            .execute(
-                "DELETE FROM wraps WHERE state_key_seq != ?1",
-                params![self.state_key_seq],
-            )
-            .map_err(sql("delete wraps of other seqs"))?;
+        tx.execute(
+            "DELETE FROM objects WHERE state_key_seq != ?1",
+            params![self.state_key_seq],
+        )
+        .map_err(sql("delete rows of other seqs"))?;
+        tx.execute(
+            "DELETE FROM wraps WHERE state_key_seq != ?1",
+            params![self.state_key_seq],
+        )
+        .map_err(sql("delete wraps of other seqs"))?;
         tx.commit().map_err(sql("commit delete of other seqs"))?;
-        if rows + wraps > 0 {
-            self.truncate_wal()?;
-        }
-        Ok(())
+        self.truncate_wal()
     }
 
     /// The meta row for `count` under `keys` at `state_key_seq`.
@@ -1105,11 +1203,11 @@ impl ContextSealedStorage {
         self.state_key_seq.saturating_add(1)
     }
 
-    /// Re-seals every object under `new_key` at [`Self::next_seq`], commits
-    /// `new_wrap`, which the caller opened through custody, in the same
-    /// transaction as the last re-sealed row, then deletes every row and the
-    /// wrap of the old `state_key_seq`, truncates the write-ahead log, and
-    /// drops the old storage key, which wipes it.
+    /// Re-seals every object under `new_key` at [`Self::next_seq`] and
+    /// commits `new_wrap`, which the caller opened through custody, in the
+    /// same transaction. At that commit the store adopts the new key, seq and
+    /// rows, and the old storage key drops and wipes. It then deletes every
+    /// row and wrap of every other seq and truncates the write-ahead log.
     ///
     /// A crash before the first transaction commits leaves the store at the
     /// old `state_key_seq`; a crash after it leaves two wraps, and an open
@@ -1117,18 +1215,23 @@ impl ContextSealedStorage {
     ///
     /// # Errors
     ///
-    /// The errors of opening a stored row, and the `SQLite` errors. On an
-    /// error the store stays at its current `state_key_seq`.
+    /// Before the commit: the errors of opening a stored row,
+    /// [`ContextStoreError::WriteBoundReached`], and the `SQLite` errors; the
+    /// store then stays at its old `state_key_seq` and nothing changed on
+    /// disk. After the commit: [`ContextStoreError::OldSeqNotDeleted`], with
+    /// the store at the new seq.
     pub(super) fn rotate(
         &mut self,
         new_key: StorageKey,
         new_wrap: StoredWrap,
     ) -> Result<FreshStorageKey, ContextStoreError> {
-        let old_seq = self.state_key_seq;
-        let new_keys = self.reseal_under(new_key, &new_wrap)?;
-        self.delete_seq(old_seq)?;
-        self.truncate_wal()?;
-        self.adopt(new_keys);
+        let resealed = self.reseal_under(new_key, &new_wrap)?;
+        self.adopt(resealed);
+        self.delete_other_seqs()
+            .map_err(|source| ContextStoreError::OldSeqNotDeleted {
+                state_key_seq: self.state_key_seq,
+                source: Box::new(source),
+            })?;
         Ok(FreshStorageKey {
             state_key_seq: self.state_key_seq,
         })
@@ -1210,26 +1313,6 @@ impl ContextSealedStorage {
                 },
             )
             .map_err(sql("read row for re-seal"))
-    }
-
-    /// Rotation's second transaction: every row and the wrap of
-    /// `state_key_seq`.
-    fn delete_seq(&self, state_key_seq: u64) -> Result<(), ContextStoreError> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(sql("begin delete of old seq"))?;
-        tx.execute(
-            "DELETE FROM objects WHERE state_key_seq = ?1",
-            params![state_key_seq],
-        )
-        .map_err(sql("delete rows of old seq"))?;
-        tx.execute(
-            "DELETE FROM wraps WHERE state_key_seq = ?1",
-            params![state_key_seq],
-        )
-        .map_err(sql("delete wrap of old seq"))?;
-        tx.commit().map_err(sql("commit delete of old seq"))
     }
 
     /// Installs a completed re-seal; the old keys drop here and wipe.
