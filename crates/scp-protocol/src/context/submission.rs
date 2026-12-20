@@ -21,6 +21,7 @@
 //! ([`SubmissionError::refusal_reason`]).
 
 use scp_did::Identifier;
+use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
 use super::refusal_reason::RefusalReason;
@@ -286,6 +287,10 @@ pub enum SubmissionError {
     /// A subscriber submission is of a kind other than 0x02.
     #[error("a subscriber submission is kind {0:?}, not 0x02")]
     SubscriberKind(SubmissionKind),
+    /// A subscriber envelope's signature does not verify as log-anchored
+    /// evidence.
+    #[error("subscriber envelope: {0}")]
+    SubscriberSignature(#[from] SubscriberSignatureError),
     /// A subscriber submission names a leaf index other than 0.
     #[error("a subscriber submission names leaf index {0}, not 0")]
     SubscriberLeafIndex(u32),
@@ -298,6 +303,8 @@ pub enum SubmissionError {
 /// [`SubmissionError::HeaderMismatch`] and [`SubmissionError::NotZero`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeaderField {
+    /// `genesis_hash` against its context's held `genesis_hash`.
+    GenesisHash,
     /// `kind`, with a Commit's `class`.
     Kind,
     /// `sender_seq`.
@@ -310,10 +317,56 @@ pub enum HeaderField {
     LeafIndex,
 }
 
-/// What [`Submission::check_header`] read from a submission whose header
-/// checks pass.
+/// A context's `genesis_hash` as its verified genesis record gives it: the
+/// value [`Submission::check`] compares a submission's `genesis_hash` with.
+///
+/// Its field is private and its only constructor is for tests, so a
+/// submission's own `genesis_hash` cannot stand in for it; the verified
+/// genesis record gains the production constructor (RCTX-004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HeldGenesis([u8; 32]);
+
+impl HeldGenesis {
+    /// A held `genesis_hash` for tests and fuzz targets.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub const fn for_testing(genesis_hash: [u8; 32]) -> Self {
+        Self(genesis_hash)
+    }
+
+    /// The `genesis_hash`.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// The role of the party that sent a submission, which decides its checks.
+#[derive(Debug, Clone, Copy)]
+pub enum SenderRole<'a> {
+    /// A member, over a member or re-seat link: kinds 0x01 to 0x05.
+    Member,
+    /// A broadcast subscriber, over a subscriber link: kind 0x02 carrying a
+    /// subscriber envelope.
+    Subscriber {
+        /// The subscriber's resolved key state, under which the envelope's
+        /// signature is verified at its `key_state_head`.
+        key_state: &'a ResolvedState,
+    },
+}
+
+/// What [`Submission::check`] takes besides the submission.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckInput<'a> {
+    /// The context's held `genesis_hash`.
+    pub genesis: &'a HeldGenesis,
+    /// The sender's role.
+    pub sender_role: SenderRole<'a>,
+}
+
+/// What a submission's check read, by kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CheckedHeader {
+pub enum CheckedKind {
     /// A member's Commit (kind 0x01).
     Commit {
         /// The `ad` its `authenticated_data` carries.
@@ -321,10 +374,16 @@ pub enum CheckedHeader {
         /// Its `side`.
         side: CommitSide,
     },
-    /// An application message or governance message (kind 0x02 or 0x03).
+    /// A member's application message or governance message (kind 0x02 or
+    /// 0x03).
     Message {
         /// The `ad` its `authenticated_data` carries.
         ad: SubmitAd,
+    },
+    /// A subscriber's submission (kind 0x02 from a subscriber).
+    Subscriber {
+        /// The envelope whose signature verified.
+        envelope: SubscriberEnvelope,
     },
     /// A re-seat request (kind 0x04).
     Reseat {
@@ -333,11 +392,91 @@ pub enum CheckedHeader {
     },
     /// A resubmission (kind 0x05).
     Resubmission {
-        /// The inner submission its `side` carries.
-        inner: Box<Submission>,
-        /// The inner submission's checked header.
-        header: Box<Self>,
+        /// The inner submission its `side` carries, checked.
+        inner: Box<CheckedSubmission>,
     },
+}
+
+/// The `submission_hash` a receipt names (§5.16.5 "Receipt and refusal").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReceiptSubject {
+    /// The receipt names this hash: a submission's own `submission_hash`
+    /// for kinds 0x01 to 0x03 and a subscriber submission, and the inner
+    /// submission's for kind 0x05.
+    Hash([u8; 32]),
+    /// A re-seat request (kind 0x04) has no receipt of its own; the
+    /// receipt of the re-seat Commit that seats it answers it.
+    ReseatCommit,
+}
+
+/// A submission whose checks for its sender's role passed, with what they
+/// read. Only [`Submission::check`] builds one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedSubmission {
+    submission: Submission,
+    submission_hash: [u8; 32],
+    kind: CheckedKind,
+}
+
+impl CheckedSubmission {
+    /// The submission.
+    #[must_use]
+    pub const fn submission(&self) -> &Submission {
+        &self.submission
+    }
+
+    /// What its check read.
+    #[must_use]
+    pub const fn kind(&self) -> &CheckedKind {
+        &self.kind
+    }
+
+    /// Its `submission_hash`, SHA-256 of its bytes.
+    #[must_use]
+    pub const fn submission_hash(&self) -> &[u8; 32] {
+        &self.submission_hash
+    }
+
+    /// The `submission_hash` its receipt names, or the re-seat Commit's
+    /// receipt for kind 0x04.
+    #[must_use]
+    pub const fn receipt_subject(&self) -> ReceiptSubject {
+        match &self.kind {
+            CheckedKind::Reseat { .. } => ReceiptSubject::ReseatCommit,
+            CheckedKind::Resubmission { inner } => ReceiptSubject::Hash(inner.submission_hash),
+            CheckedKind::Commit { .. }
+            | CheckedKind::Message { .. }
+            | CheckedKind::Subscriber { .. } => ReceiptSubject::Hash(self.submission_hash),
+        }
+    }
+
+    /// The submission, consuming the checked value.
+    #[must_use]
+    pub fn into_submission(self) -> Submission {
+        self.submission
+    }
+}
+
+/// A context leaf's Commit item whose checks passed, with its `side`.
+/// Only [`ContextCommitItem::check`] builds one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedContextCommit {
+    item: ContextCommitItem,
+    side: CommitSide,
+}
+
+impl CheckedContextCommit {
+    /// The item.
+    #[must_use]
+    pub const fn item(&self) -> &ContextCommitItem {
+        &self.item
+    }
+
+    /// Its `side`, in the Commit form.
+    #[must_use]
+    pub const fn side(&self) -> &CommitSide {
+        &self.side
+    }
 }
 
 /// Reads `mls`'s clear header, checks that a public message's sender is a
@@ -670,31 +809,84 @@ impl Submission {
         })
     }
 
-    /// Checks the rules §5.16.5 gives each kind that read the submission
-    /// alone, with no chain or member state.
+    /// Checks the rules §5.16.5 gives a submission from a sender of
+    /// `input.sender_role` that read the submission, its context's held
+    /// `genesis_hash` and, for a subscriber, its resolved key state, and
+    /// returns the checked submission.
     ///
-    /// - Kinds 0x01, 0x02 and 0x03: `class` is 1 to 3 on a Commit and 0
-    ///   otherwise; `mls` is an `MLSMessage` whose `content_type` is
-    ///   `commit` for kind 0x01 and `application` for 0x02 and 0x03; its
-    ///   `authenticated_data` has its form's length; the `ad` in it decodes,
-    ///   and its `kind`, `class`, `sender_seq` and `side_hash` equal the
-    ///   submission's `kind`, `class`, `sender_seq` and SHA-256(`side`); a
-    ///   Commit's `side` takes the Commit form.
-    /// - Kind 0x04: `class` and `sender_seq` are 0, `mls` is empty, `side`
-    ///   is one re-seat request, and `sender` and `leaf_index` equal its
-    ///   `identifier` and `lost_leaf_index`.
-    /// - Kind 0x05: `class` and `sender_seq` are 0, `mls` is empty, and
-    ///   `side` is exactly one submission of kind 0x01, 0x02 or 0x03 whose
-    ///   own header passes these checks.
+    /// Every role: `genesis_hash` equals the held one.
     ///
-    /// A subscriber submission carries a subscriber envelope in place of
-    /// `mls`, so its sender's role, not this method, decides its checks.
+    /// A member:
+    /// - Kinds 0x01, 0x02 and 0x03: `mls` is an `MLSMessage` from a member
+    ///   sender whose `content_type` is `commit` for kind 0x01 and
+    ///   `application` for 0x02 and 0x03; its `authenticated_data` has its
+    ///   form's length; the `ad` in it decodes, and its `kind`, `class`,
+    ///   `sender_seq` and `side_hash` equal the submission's `kind`,
+    ///   `class`, `sender_seq` and SHA-256(`side`); a Commit's `side` takes
+    ///   the Commit form.
+    /// - Kind 0x04: `sender_seq` is 0, `mls` is empty, `side` is one re-seat
+    ///   request, and `sender` and `leaf_index` equal its `identifier` and
+    ///   `lost_leaf_index`.
+    /// - Kind 0x05: `sender_seq` is 0, `mls` is empty, and `side` is exactly
+    ///   one submission of kind 0x01, 0x02 or 0x03 that passes these checks
+    ///   with the same held `genesis_hash`.
+    ///
+    /// A subscriber: kind 0x02, `leaf_index` 0, `mls` one subscriber
+    /// envelope whose `ad` equals the submission's header, and whose
+    /// signature verifies under `sender`'s `#active` key at its
+    /// `key_state_head` (`09-security-model.md` §9.7.1, log-anchored).
+    ///
+    /// `class` is the one its kind carries by decoding.
+    ///
+    /// A submission's own `genesis_hash` is not a held one:
+    ///
+    /// ```compile_fail,E0308
+    /// use scp_protocol::context::{CheckInput, SenderRole, Submission};
+    /// fn check(submission: Submission) {
+    ///     let genesis = submission.genesis_hash;
+    ///     let _ = submission.check(CheckInput {
+    ///         genesis: &genesis,
+    ///         sender_role: SenderRole::Member,
+    ///     });
+    /// }
+    /// ```
     ///
     /// # Errors
     ///
     /// The [`SubmissionError`] of the first rule that fails; a running
     /// context refuses each with reason 11.
-    pub fn check_header(&self) -> Result<CheckedHeader, SubmissionError> {
+    pub fn check(self, input: CheckInput<'_>) -> Result<CheckedSubmission, SubmissionError> {
+        let submission_hash = self.submission_hash()?;
+        self.check_as(input, submission_hash)
+    }
+
+    /// [`Self::check`] with the submission's hash already computed: a
+    /// resubmission's inner submission takes SHA-256 of the bytes its
+    /// `side` carries.
+    fn check_as(
+        self,
+        input: CheckInput<'_>,
+        submission_hash: [u8; 32],
+    ) -> Result<CheckedSubmission, SubmissionError> {
+        if self.genesis_hash != *input.genesis.genesis_hash() {
+            return Err(SubmissionError::HeaderMismatch(HeaderField::GenesisHash));
+        }
+        let kind = match input.sender_role {
+            SenderRole::Member => self.check_member(input.genesis)?,
+            SenderRole::Subscriber { key_state } => CheckedKind::Subscriber {
+                envelope: self.verify_subscriber(input.genesis, key_state)?,
+            },
+        };
+        Ok(CheckedSubmission {
+            submission: self,
+            submission_hash,
+            kind,
+        })
+    }
+
+    /// The member checks of [`Self::check`], after its `genesis_hash`
+    /// comparison.
+    fn check_member(&self, genesis: &HeldGenesis) -> Result<CheckedKind, SubmissionError> {
         let kind_byte = self.kind.byte();
         match self.kind.pairing() {
             SubmissionPairing::Commit { content_type } => {
@@ -706,11 +898,11 @@ impl Submission {
                     &self.side,
                 )?;
                 let ad = self.check_ad(aad.ad)?;
-                Ok(CheckedHeader::Commit { ad, side })
+                Ok(CheckedKind::Commit { ad, side })
             }
             SubmissionPairing::Message { content_type } => {
                 let aad = MessageAad::read(read_paired_mls(kind_byte, &self.mls, content_type)?)?;
-                Ok(CheckedHeader::Message {
+                Ok(CheckedKind::Message {
                     ad: self.check_ad(aad.ad)?,
                 })
             }
@@ -723,21 +915,24 @@ impl Submission {
                 if self.leaf_index != request.lost_leaf_index {
                     return Err(SubmissionError::HeaderMismatch(HeaderField::LeafIndex));
                 }
-                Ok(CheckedHeader::Reseat { request })
+                Ok(CheckedKind::Reseat { request })
             }
             SubmissionPairing::Inner => {
                 self.check_carries_no_mls()?;
-                let inner = Self::decode(&self.side)
-                    .map_err(|error| SubmissionError::Inner(Box::new(error)))?;
+                let in_inner = |error| SubmissionError::Inner(Box::new(error));
+                let inner = Self::decode(&self.side).map_err(in_inner)?;
                 if !inner.kind.pairing().carries_ad() {
                     return Err(SubmissionError::InnerKind(inner.kind));
                 }
-                let header = inner
-                    .check_header()
-                    .map_err(|error| SubmissionError::Inner(Box::new(error)))?;
-                Ok(CheckedHeader::Resubmission {
+                let input = CheckInput {
+                    genesis,
+                    sender_role: SenderRole::Member,
+                };
+                let inner = inner
+                    .check_as(input, Sha256::digest(&self.side).into())
+                    .map_err(in_inner)?;
+                Ok(CheckedKind::Resubmission {
                     inner: Box::new(inner),
-                    header: Box::new(header),
                 })
             }
         }
@@ -784,35 +979,6 @@ impl Submission {
     /// [`SubmissionError::FieldTooLong`], as [`Self::encode`] returns it.
     pub fn submission_hash(&self) -> Result<[u8; 32], SubmissionError> {
         Ok(Sha256::digest(self.encode()?).into())
-    }
-
-    /// The `submission_hash` a receipt names (§5.16.5 "Receipt and
-    /// refusal"): for a resubmission (kind 0x05), its inner submission's,
-    /// which is SHA-256(`side`) and the appended entry's `item_hash`; for
-    /// every other kind, the submission's own.
-    ///
-    /// # Errors
-    ///
-    /// [`SubmissionError::FieldTooLong`], as [`Self::encode`] returns it.
-    pub fn receipt_hash(&self) -> Result<[u8; 32], SubmissionError> {
-        match self.kind.pairing() {
-            SubmissionPairing::Inner => Ok(Sha256::digest(&self.side).into()),
-            SubmissionPairing::Commit { .. }
-            | SubmissionPairing::Message { .. }
-            | SubmissionPairing::NoMls => self.submission_hash(),
-        }
-    }
-
-    /// The `submission_hash` a refusal names (§5.16.5 "Receipt and
-    /// refusal"): the submission's own for every kind, so a refusal of a
-    /// resubmission answers that one member's resubmission and not the
-    /// original sender's submission.
-    ///
-    /// # Errors
-    ///
-    /// [`SubmissionError::FieldTooLong`], as [`Self::encode`] returns it.
-    pub fn refusal_hash(&self) -> Result<[u8; 32], SubmissionError> {
-        self.submission_hash()
     }
 }
 
@@ -880,14 +1046,15 @@ impl ContextCommitItem {
     }
 
     /// Checks the rules §5.16.5 gives kind 0x10 that read the item alone:
-    /// `mls` is an `MLSMessage` whose `content_type` is `commit` and whose
-    /// `authenticated_data` is the 32,805-byte block alone, and `side` takes
-    /// the Commit form. Its class is 1 to 3 by decoding.
+    /// `mls` is an `MLSMessage` from a member sender whose `content_type`
+    /// is `commit` and whose `authenticated_data` is the 32,805-byte block
+    /// alone, and `side` takes the Commit form. Its class is 1 to 3 by
+    /// decoding.
     ///
     /// # Errors
     ///
     /// The [`SubmissionError`] of the first rule that fails.
-    pub fn check_header(&self) -> Result<CommitSide, SubmissionError> {
+    pub fn check(self) -> Result<CheckedContextCommit, SubmissionError> {
         let kind = ItemKind::ContextCommit;
         let ItemPairing::ContextLeafCommit { content_type } = kind.pairing() else {
             return Err(SubmissionError::UnknownItemKind(kind.byte()));
@@ -899,7 +1066,7 @@ impl ContextCommitItem {
             ContextLeafCommitAad::read,
             &self.side,
         )?;
-        Ok(side)
+        Ok(CheckedContextCommit { item: self, side })
     }
 }
 
