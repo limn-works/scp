@@ -34,8 +34,8 @@ use scp_event_log::{Event, EventLog, EventPayload, EventType};
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{KeyCustody, KeyType};
 use scp_protocol::context::outlets::lifecycle::OutletStatus;
-use scp_protocol::context::outlets::registry::{
-    OutletRegistration, OutletRegistry, OutletSchema, register_outlet,
+use scp_protocol::context::outlets::{
+    OutletRegistrationTerms, OutletRegistry, OutletSchema, register_outlet,
 };
 use scp_protocol::context::roles::{
     Capability, CapabilityCeiling, ContextRoleState, RoleDefinition, RoleError, assign_role,
@@ -258,9 +258,11 @@ async fn phase2_end_to_end_integration() {
                 capabilities: HashSet::from([Capability::MessagesRead]),
             },
         ],
-        outlets: vec![OutletRegistration {
+        outlets: vec![OutletRegistrationTerms {
             outlet_id: "calculator".to_owned(),
             kind: scp_protocol::context::outlets::OutletKind::default(),
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "calculator".to_owned(),
             description: "Calculator outlet".to_owned(),
             schema: OutletSchema {
@@ -274,7 +276,6 @@ async fn phase2_end_to_end_integration() {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: 0,
-            signature: Vec::new(),
         }],
         ttl: Some(Duration::from_mins(5)), // 5 minutes
         memory_scope: MemoryScope::Ephemeral,
@@ -303,9 +304,11 @@ async fn phase2_end_to_end_integration() {
 
     // Register the calculator outlet.
     let mut outlet_registry = OutletRegistry::new();
-    let calc_registration = OutletRegistration {
+    let calc_registration = OutletRegistrationTerms {
         outlet_id: "calculator".to_owned(),
         kind: scp_protocol::context::outlets::OutletKind::default(),
+        reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: "Calculator".to_owned(),
         description: "A simple arithmetic calculator".to_owned(),
         schema: OutletSchema {
@@ -331,7 +334,6 @@ async fn phase2_end_to_end_integration() {
         cost: None,
         message_catalog: Vec::new(),
         registered_at: 0,
-        signature: Vec::new(),
     };
     let (outlet_id, _outlet_registered_event) = register_outlet(
         &mut outlet_registry,

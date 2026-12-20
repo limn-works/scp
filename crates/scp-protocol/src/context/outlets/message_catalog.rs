@@ -1,6 +1,6 @@
 //! Outlet `message_catalog` types and validators (SCP-OUT-040, spec §5.4.1, §5.4.4).
 //!
-//! Every [`OutletRegistration`](super::registration::OutletRegistration) carries a
+//! Every [`OutletRegistrationTerms`](super::registration::OutletRegistrationTerms) carries a
 //! `message_catalog: Vec<MessageTemplate>` of at most 256 entries. The catalog
 //! defines the bounded set of human-readable strings the outlet may surface
 //! through the `OutletError.message` HMAC channel (§5.4.4 "Message structural
@@ -26,7 +26,7 @@
 //!   segment). The grammar matches the §5.4.4 `OutletError.slug` grammar so
 //!   catalog keys and slugs share a vocabulary.
 //! - Keys are unique within a catalog (uniqueness is enforced by
-//!   [`OutletRegistration::try_new`](super::registration::OutletRegistration::try_new)).
+//!   [`OutletRegistrationTerms::try_new`](super::registration::OutletRegistrationTerms::try_new)).
 //!
 //! # Canonical `MessagePack` encoding rule
 //!

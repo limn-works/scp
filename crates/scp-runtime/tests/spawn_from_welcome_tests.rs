@@ -758,13 +758,15 @@ async fn spawn_from_welcome_yields_a_live_send_capable_actor() {
 // (GitHub #2250, on top of the genesis-seeding fix for GitHub #2020).
 // ---------------------------------------------------------------------------
 
-/// Builds a minimal valid genesis [`OutletRegistration`] fixture (GitHub #2020),
+/// Builds a minimal valid genesis [`OutletRegistrationTerms`] fixture (GitHub #2020),
 /// operated by the creator (`ALICE_DID`) — the genesis declarant.
-fn genesis_outlet(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegistration {
-    use scp_protocol::context::outlets::{OutletKind, OutletRegistration, OutletSchema};
-    OutletRegistration {
+fn genesis_outlet(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegistrationTerms {
+    use scp_protocol::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
+    OutletRegistrationTerms {
         outlet_id: outlet_id.to_owned(),
         kind: OutletKind::Action,
+        reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: outlet_id.to_owned(),
         description: "genesis outlet fixture".to_owned(),
         // Two properties per schema: Precheck C runs
@@ -789,7 +791,6 @@ fn genesis_outlet(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegi
         operator_did: ALICE_DID.into(),
         cost: None,
         registered_at: 0,
-        signature: Vec::new(),
     }
 }
 

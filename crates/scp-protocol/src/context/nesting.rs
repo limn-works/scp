@@ -76,7 +76,7 @@ pub enum ApprovalRequirement {
     /// Changes to the child's governance model.
     GovernanceChange,
     /// New outlets registered in the child.
-    OutletRegistration,
+    OutletRegistrationTerms,
     /// Modifications to the child's capability ceiling (only applicable
     /// if the child has `Governed` ceiling policy).
     CeilingChange,
@@ -1350,7 +1350,7 @@ mod tests {
             can_restrict_ceiling: true,
             requires_approval_for: [
                 ApprovalRequirement::GovernanceChange,
-                ApprovalRequirement::OutletRegistration,
+                ApprovalRequirement::OutletRegistrationTerms,
             ]
             .into_iter()
             .collect(),
@@ -1381,7 +1381,7 @@ mod tests {
     fn approval_requirement_variants_are_distinct() {
         let variants = [
             ApprovalRequirement::GovernanceChange,
-            ApprovalRequirement::OutletRegistration,
+            ApprovalRequirement::OutletRegistrationTerms,
             ApprovalRequirement::CeilingChange,
             ApprovalRequirement::MembershipChange,
         ];

@@ -10,7 +10,7 @@ use scp_protocol::context::outlets::error_codes::{
     CODE_AUTHORIZATION_DENIED, CODE_OUTPUT_VIOLATION, CODE_TRANSPORT_FAULT,
 };
 use scp_protocol::context::outlets::lifecycle::OutletInvokedEvent;
-use scp_protocol::context::outlets::registration::OutletRegistration;
+use scp_protocol::context::outlets::registration::OutletRegistrationTerms;
 use scp_protocol::context::outlets::registry::OutletRegistry;
 use scp_protocol::context::outlets::stream::{ChunkPayload, OutletStreamChunk, RequestId};
 use scp_protocol::context::roles::ContextRoleState;
@@ -57,9 +57,11 @@ fn setup_registry_with_outlet(
     registrant_did: &str,
 ) -> OutletRegistry {
     let mut registry = OutletRegistry::new();
-    let registration = OutletRegistration {
+    let registration = OutletRegistrationTerms {
         outlet_id: "calculator".to_owned(),
         kind: OutletKind::default(),
+        reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: "Calculator".to_owned(),
         description: "A simple calculator".to_owned(),
         schema: OutletSchema {
@@ -84,7 +86,6 @@ fn setup_registry_with_outlet(
         cost: None,
         message_catalog: Vec::new(),
         registered_at: 0,
-        signature: Vec::new(),
     };
     register_outlet(&mut registry, role_state, registration, registrant_did).unwrap();
     registry
@@ -1113,10 +1114,12 @@ mod cross_context_036 {
 
     // ---- AC12: zero-escrow economy gate.
 
-    fn registration_with_cost(kind: OutletKind, amount: u64) -> OutletRegistration {
-        OutletRegistration {
+    fn registration_with_cost(kind: OutletKind, amount: u64) -> OutletRegistrationTerms {
+        OutletRegistrationTerms {
             outlet_id: OUTLET.to_owned(),
             kind,
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Calc".to_owned(),
             description: "d".to_owned(),
             schema: OutletSchema {
@@ -1129,13 +1132,12 @@ mod cross_context_036 {
             operator_did: "did:dht:z6MkOperator".into(),
             cost: (amount > 0).then(|| scp_protocol::context::outlets::registry::OutletCost {
                 amount: scp_protocol::economy::types::Amount::new(amount),
-                currency: "USD".to_owned(),
+                currency: scp_protocol::economy::types::CurrencyCode::from_code("USD").unwrap(),
                 payee: "did:dht:z6MkPayee".into(),
                 cost_formula: None,
             }),
             message_catalog: Vec::new(),
             registered_at: 0,
-            signature: Vec::new(),
         }
     }
 

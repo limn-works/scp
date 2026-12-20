@@ -14,7 +14,7 @@
 //! It does NOT exercise the FFI bridges: the live per-bridge
 //! registration-signature scheme is unwired — `register_outlet`
 //! (registry.rs) does not compute or verify a signature, and the PyO3 /
-//! NAPI / UniFFI bridges build `OutletRegistration { signature: vec![] }`.
+//! NAPI / UniFFI bridges build `OutletRegistrationTerms { signature: vec![] }`.
 //! Wiring the §5.4.1 registration signature through production
 //! `register_outlet` and each bridge is tracked in #2229. (The WASM bridge
 //! is genuinely N/A per ADR-057.)
@@ -65,15 +65,15 @@
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey};
-use scp_core::context::outlets::registry::{
-    OutletCost, OutletRegistration, OutletSchema, OutletTestVector,
-    compute_outlet_registration_canonical_bytes, verify_outlet_registration_signature,
+use scp_core::context::outlets::{
+    OutletCost, OutletRegistrationTerms, OutletSchema, OutletTestVector,
+    compute_outlet_registration_canonical_bytes,
 };
 use scp_protocol::context::outlets::message_catalog::MessageTemplate;
 use scp_protocol::context::outlets::{
     OutletKind, catalog_hash, cost_hash, description_hash, schema_hash, test_vectors_hash,
 };
-use scp_protocol::economy::types::Amount;
+use scp_protocol::economy::types::{Amount, CurrencyCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -184,16 +184,18 @@ pub fn reference_signing_key() -> SigningKey {
 /// fields, so independent implementers regenerate against the in-tree preimage
 /// byte-for-byte.
 #[must_use]
-pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
+pub fn reference_registrations() -> Vec<(String, String, OutletRegistrationTerms)> {
     let mut out = Vec::with_capacity(12);
 
     // 1. Minimal Query — read-only outlet, no cost.
     out.push((
         "minimal-query".to_owned(),
         "Read-only outlet (Query semantics). cost = None. Smallest valid registration.".to_owned(),
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: "minimal-query-outlet".to_owned(),
             kind: OutletKind::Query,
+            reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Minimal Query".to_owned(),
             description: "Smallest valid Query outlet — no cost, two-field schema.".to_owned(),
             schema: OutletSchema::new(
@@ -206,7 +208,6 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: REF_TIMESTAMP,
-            signature: Vec::new(),
         },
     ));
 
@@ -214,9 +215,11 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
     out.push((
         "minimal-action".to_owned(),
         "Mutating outlet (Action semantics, the fail-safe default). cost = None.".to_owned(),
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: "minimal-action-outlet".to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Minimal Action".to_owned(),
             description: "Smallest valid Action outlet — no cost, two-field schema.".to_owned(),
             schema: OutletSchema::new(
@@ -229,7 +232,6 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: REF_TIMESTAMP,
-            signature: Vec::new(),
         },
     ));
 
@@ -237,9 +239,11 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
     out.push((
         "query-cost-none".to_owned(),
         "Query outlet with explicit cost=None — exercises the absent-cost preimage branch (0x00 sentinel).".to_owned(),
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: "query-cost-none-outlet".to_owned(),
             kind: OutletKind::Query,
+            reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Query Without Cost".to_owned(),
             description: "Query outlet, cost field omitted (None). Free read-only access.".to_owned(),
             schema: OutletSchema::new(
@@ -252,7 +256,6 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: REF_TIMESTAMP,
-            signature: Vec::new(),
         },
     ));
 
@@ -260,9 +263,11 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
     out.push((
         "query-cost-zero".to_owned(),
         "Query outlet with explicit OutletCost { amount: 0 } — cost present but zero. §5.4.2 Query structural floor.".to_owned(),
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: "query-cost-zero-outlet".to_owned(),
             kind: OutletKind::Query,
+            reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Query With Zero Cost".to_owned(),
             description: "Query outlet, cost present with amount=0. Demonstrates the cost-present-but-zero preimage path.".to_owned(),
             schema: OutletSchema::new(
@@ -274,13 +279,12 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
             operator_did: REF_OPERATOR_DID.into(),
             cost: Some(OutletCost {
                 amount: Amount(0),
-                currency: "USD".to_owned(),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 payee: REF_OPERATOR_DID.into(),
                 cost_formula: None,
             }),
             message_catalog: Vec::new(),
             registered_at: REF_TIMESTAMP,
-            signature: Vec::new(),
         },
     ));
 
@@ -288,9 +292,11 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
     out.push((
         "action-cost-positive".to_owned(),
         "Action outlet with cost.amount > 0. Exercises the cost-present-positive preimage path including currency + payee fields.".to_owned(),
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: "action-cost-positive-outlet".to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Action With Positive Cost".to_owned(),
             description: "Paid Action outlet — cost amount=12345 USD, payee = operator DID.".to_owned(),
             schema: OutletSchema::new(
@@ -302,13 +308,12 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
             operator_did: REF_OPERATOR_DID.into(),
             cost: Some(OutletCost {
                 amount: Amount(12_345),
-                currency: "USD".to_owned(),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 payee: REF_OPERATOR_DID.into(),
                 cost_formula: None,
             }),
             message_catalog: Vec::new(),
             registered_at: REF_TIMESTAMP,
-            signature: Vec::new(),
         },
     ));
 
@@ -319,9 +324,11 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
     out.push((
         "with-aggregate-schema".to_owned(),
         "Registration whose schema declares a dedicated `aggregate_schema` describing the streamed-aggregate shape (§5.4.5). Exercises the three-field OutletSchema MessagePack encoding under `schema_hash`.".to_owned(),
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: "aggregate-schema-outlet".to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Outlet With Aggregate Output Schema".to_owned(),
             description: "Outlet that streams chunks plus an aggregate value. The aggregate_schema describes the terminal End.aggregate shape.".to_owned(),
             schema: OutletSchema::new(
@@ -338,7 +345,6 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: REF_TIMESTAMP,
-            signature: Vec::new(),
         },
     ));
 
@@ -350,9 +356,11 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
     out.push((
         "max-size-schema".to_owned(),
         "Registration with input schema that approaches the 64 KiB serialized cap (§5.4.1). Stress-tests preimage byte concatenation across large variable-length fields.".to_owned(),
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: "max-size-schema-outlet".to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Outlet With Maximum-Size Schema".to_owned(),
             description: "Stress vector for large schemas approaching the 64 KiB serialized boundary.".to_owned(),
             schema: OutletSchema::new(
@@ -371,7 +379,6 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: REF_TIMESTAMP,
-            signature: Vec::new(),
         },
     ));
 
@@ -388,9 +395,11 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
     out.push((
         "with-100-test-vectors".to_owned(),
         "Registration carrying the §5.4.1 maximum-supported test vector count (100 entries). Exercises the test-vector iteration path in the canonical preimage construction.".to_owned(),
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: "hundred-vectors-outlet".to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Outlet With 100 Test Vectors".to_owned(),
             description: "Outlet carrying the maximum-supported number of registration test vectors.".to_owned(),
             schema: OutletSchema::new(
@@ -403,7 +412,6 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: REF_TIMESTAMP,
-            signature: Vec::new(),
         },
     ));
 
@@ -418,9 +426,11 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
     out.push((
         "llm-backed-impl-hash".to_owned(),
         "Registration whose implementation_hash is computed per §5.4.1 LLM-backed rule (SHA-256(model_id || \":\" || system_prompt_utf8)).".to_owned(),
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: "llm-outlet".to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "LLM-Backed Outlet".to_owned(),
             description: "Outlet backed by a hosted LLM (model gpt-4-turbo, fixed system prompt).".to_owned(),
             schema: OutletSchema::new(
@@ -432,13 +442,12 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
             operator_did: REF_OPERATOR_DID.into(),
             cost: Some(OutletCost {
                 amount: Amount(100),
-                currency: "USD".to_owned(),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 payee: REF_OPERATOR_DID.into(),
                 cost_formula: Some("per_token_v1".to_owned()),
             }),
             message_catalog: Vec::new(),
             registered_at: REF_TIMESTAMP,
-            signature: Vec::new(),
         },
     ));
 
@@ -447,9 +456,11 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
     out.push((
         "remote-service-impl-hash".to_owned(),
         "Registration whose implementation_hash is computed per §5.4.1 remote-service rule (SHA-256(canonical_jcs(openapi_spec))). Includes a cost_formula for dynamic pricing (§19.4).".to_owned(),
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: "remote-service-outlet".to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Remote-Service Outlet".to_owned(),
             description: "Outlet backed by an external HTTP API; impl hash covers the canonical OpenAPI spec.".to_owned(),
             schema: OutletSchema::new(
@@ -461,13 +472,12 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
             operator_did: REF_OPERATOR_DID.into(),
             cost: Some(OutletCost {
                 amount: Amount(50),
-                currency: "USD".to_owned(),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 payee: REF_OPERATOR_DID.into(),
                 cost_formula: Some("per_call_dynamic_v1".to_owned()),
             }),
             message_catalog: Vec::new(),
             registered_at: REF_TIMESTAMP,
-            signature: Vec::new(),
         },
     ));
 
@@ -476,9 +486,11 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
     out.push((
         "multi-caveat-invocation-target".to_owned(),
         "Registration intended for invocation under a UCAN with multiple caveats (§7.3.8 InvocationCaveats — amount_max_per_call, valid_until, allowed_adapters, etc.). The vector exercises a representative paid-Action shape against which a multi-caveat token would be minted.".to_owned(),
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: "multi-caveat-outlet".to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Multi-Caveat-Compatible Action".to_owned(),
             description: "Action outlet whose registered shape is compatible with multi-caveat UCAN invocation (amount_max_per_call + valid_until + allowed_adapters).".to_owned(),
             schema: OutletSchema::new(
@@ -498,13 +510,12 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
             operator_did: REF_OPERATOR_DID.into(),
             cost: Some(OutletCost {
                 amount: Amount(250),
-                currency: "USD".to_owned(),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 payee: REF_OPERATOR_DID.into(),
                 cost_formula: None,
             }),
             message_catalog: Vec::new(),
             registered_at: REF_TIMESTAMP,
-            signature: Vec::new(),
         },
     ));
 
@@ -513,9 +524,11 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
     out.push((
         "cross-context-invocation-target".to_owned(),
         "Registration intended for cross-context invocation through a §6.2.0.1 InterfaceOffer. Description signals the cross-context nature; preimage shape is the same as any Action outlet.".to_owned(),
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: "cross-context-outlet".to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Cross-Context Action".to_owned(),
             description: "Action outlet exposed via cross-context interface (§6.2.0.1). Operator DID accountable across the bridged peer context.".to_owned(),
             schema: OutletSchema::new(
@@ -536,7 +549,6 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: REF_TIMESTAMP,
-            signature: Vec::new(),
         },
     ));
 
@@ -556,7 +568,7 @@ pub fn reference_registrations() -> Vec<(String, String, OutletRegistration)> {
 /// is the real conformance check, so the reconstruction must track §5.4.1
 /// exactly. Independent implementers regenerate this layout and check equality.
 #[must_use]
-pub fn compute_v2_preimage(reg: &OutletRegistration) -> Vec<u8> {
+pub fn compute_v2_preimage(reg: &OutletRegistrationTerms) -> Vec<u8> {
     let mut buf = Vec::with_capacity(256);
     buf.extend_from_slice(b"SCP-OUTLET-REGISTRATION-V2:");
 
@@ -588,7 +600,7 @@ pub fn compute_v2_preimage(reg: &OutletRegistration) -> Vec<u8> {
 /// pre-rename shape). Used to demonstrate that the V1 hash differs from the
 /// V2 hash for the same input.
 #[must_use]
-pub fn compute_v1_rejected_preimage(reg: &OutletRegistration) -> Vec<u8> {
+pub fn compute_v1_rejected_preimage(reg: &OutletRegistrationTerms) -> Vec<u8> {
     let mut buf = Vec::new();
     // Pre-rename domain separator (deleted post-merge, preserved here only
     // so independent implementers can confirm it does NOT match the V2 hash).
@@ -622,7 +634,7 @@ pub fn compute_v1_rejected_preimage(reg: &OutletRegistration) -> Vec<u8> {
 
     if let Some(tc) = &reg.cost {
         buf.extend_from_slice(&tc.amount.0.to_be_bytes());
-        buf.extend_from_slice(tc.currency.as_bytes());
+        buf.extend_from_slice(tc.currency.as_str().as_bytes());
         if let Some(f) = &tc.cost_formula {
             buf.extend_from_slice(f.as_bytes());
         }
@@ -641,7 +653,7 @@ pub fn build_vector_file() -> OutletRegistrationVectorFile {
     let mut entries = Vec::with_capacity(12);
     let mut v1_corpus = Vec::with_capacity(12);
 
-    for (name, notes, mut reg) in reference_registrations() {
+    for (name, notes, reg) in reference_registrations() {
         // Step 1: compute manual preimage AND check it matches the in-tree hasher.
         let manual_preimage = compute_v2_preimage(&reg);
         let manual_hash: [u8; 32] = Sha256::digest(&manual_preimage).into();
@@ -654,10 +666,11 @@ pub fn build_vector_file() -> OutletRegistrationVectorFile {
 
         // Step 2: sign the canonical hash with the reference key.
         let signature = signing_key.sign(&manual_hash);
-        reg.signature = signature.to_bytes().to_vec();
 
-        // Step 3: round-trip verify with verify_outlet_registration_signature.
-        verify_outlet_registration_signature(&reg, &signing_key.verifying_key())
+        // Step 3: round-trip verify the signature over the canonical hash.
+        signing_key
+            .verifying_key()
+            .verify_strict(&manual_hash, &signature)
             .unwrap_or_else(|e| panic!("vector '{name}' must round-trip verify: {e:?}"));
 
         // V1-rejection corpus entry: same logical input, V1 preimage, V1 hash.
@@ -702,14 +715,14 @@ pub fn build_vector_file() -> OutletRegistrationVectorFile {
     }
 }
 
-/// Serialize an `OutletRegistration` into a JSON object that captures every
+/// Serialize an `OutletRegistrationTerms` into a JSON object that captures every
 /// preimage-relevant field except the trailing `signature` (which is the
 /// vector's expected output, not its input).
-fn serialize_registration_for_json(reg: &OutletRegistration) -> Value {
+fn serialize_registration_for_json(reg: &OutletRegistrationTerms) -> Value {
     let cost_value = reg.cost.as_ref().map(|c| {
         let mut m = serde_json::Map::new();
         m.insert("amount".to_owned(), Value::from(c.amount.0));
-        m.insert("currency".to_owned(), Value::from(c.currency.clone()));
+        m.insert("currency".to_owned(), Value::from(c.currency.as_str()));
         m.insert("payee".to_owned(), Value::from(c.payee.0.clone()));
         if let Some(f) = &c.cost_formula {
             m.insert("cost_formula".to_owned(), Value::from(f.clone()));
@@ -778,17 +791,14 @@ fn serialize_registration_for_json(reg: &OutletRegistration) -> Value {
     Value::Object(m)
 }
 
-/// Reconstruct an `OutletRegistration` from the JSON `input` payload (so we
+/// Reconstruct an `OutletRegistrationTerms` from the JSON `input` payload (so we
 /// can re-run the verifier against the on-disk fixture without trusting the
 /// in-memory generator).
 ///
 /// # Errors
 ///
 /// Returns an error string describing the first malformed field encountered.
-pub fn registration_from_json_input(
-    input: &Value,
-    expected_signature_hex: &str,
-) -> Result<OutletRegistration, String> {
+pub fn registration_from_json_input(input: &Value) -> Result<OutletRegistrationTerms, String> {
     let obj = input
         .as_object()
         .ok_or_else(|| "input not an object".to_owned())?;
@@ -880,8 +890,8 @@ pub fn registration_from_json_input(
             let currency = cm
                 .get("currency")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "missing cost.currency".to_owned())?
-                .to_owned();
+                .ok_or_else(|| "missing cost.currency".to_owned())
+                .and_then(|code| CurrencyCode::from_code(code).map_err(|e| e.to_string()))?;
             let payee = cm
                 .get("payee")
                 .and_then(Value::as_str)
@@ -938,17 +948,17 @@ pub fn registration_from_json_input(
         .get("registered_at")
         .and_then(Value::as_u64)
         .ok_or_else(|| "missing registered_at".to_owned())?;
-    let signature_bytes =
-        hex::decode(expected_signature_hex).map_err(|e| format!("bad signature hex: {e}"))?;
 
     let schema = match aggregate_schema {
         Some(agg) => OutletSchema::new(input_schema, output_schema).with_aggregate_schema(agg),
         None => OutletSchema::new(input_schema, output_schema),
     };
 
-    Ok(OutletRegistration {
+    Ok(OutletRegistrationTerms {
         outlet_id,
         kind,
+        reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name,
         description,
         schema,
@@ -958,7 +968,6 @@ pub fn registration_from_json_input(
         cost,
         message_catalog,
         registered_at,
-        signature: signature_bytes,
     })
 }
 

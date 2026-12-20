@@ -29,7 +29,7 @@ use scp_protocol::context::governance::{
 };
 use scp_protocol::context::membership::ContextEvent;
 use scp_protocol::context::outlets::interface::OutletInterface;
-use scp_protocol::context::params::OutletRegistration;
+use scp_protocol::context::params::OutletRegistrationTerms;
 use scp_protocol::context::roles::{self, Capability, CapabilityCeiling};
 use scp_protocol::context::{ContextError, ContextParams, ContextState};
 use scp_protocol::economy::types::EconomicPolicy;
@@ -1722,7 +1722,7 @@ pub async fn execute_register_outlet(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: &str,
-    registration: &OutletRegistration,
+    registration: &OutletRegistrationTerms,
     meta: CommitMeta<'_>,
 ) -> Result<(), ContextError> {
     let CommitMeta {
@@ -1765,7 +1765,7 @@ pub async fn execute_register_outlet(
     // registrations (GitHub #2250).
     registration.validate_registrable().map_err(|e| {
         ContextError::InvalidState(format!(
-            "outlet {:?} is not a registrable OutletRegistration: {e}",
+            "outlet {:?} is not a registrable OutletRegistrationTerms: {e}",
             registration.outlet_id,
         ))
     })?;

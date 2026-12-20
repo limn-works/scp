@@ -1551,7 +1551,7 @@ pub enum MutationIntent {
     /// Register a new outlet in the context registry (deny-list: "registry").
     RegisterOutlet {
         /// Canonical-bytes-equivalent registration payload (caller-prepared
-        /// so the runtime can verify against `OutletRegistration::validate`).
+        /// so the runtime can verify against `OutletRegistrationTerms::validate`).
         registration: serde_json::Value,
     },
     /// Append an event log entry (deny-list: "event log"). The runtime
@@ -2000,7 +2000,7 @@ impl<'a> ReadOnlyInvocation<'a> {
     pub fn get_outlet(
         &self,
         outlet_id: &OutletId,
-    ) -> Option<&scp_protocol::context::outlets::registry::OutletRegistration> {
+    ) -> Option<&scp_protocol::context::outlets::OutletRegistrationTerms> {
         self.registry.get(outlet_id)
     }
 
@@ -2157,7 +2157,7 @@ impl<'a> MutableInvocation<'a> {
     pub fn get_outlet(
         &self,
         outlet_id: &OutletId,
-    ) -> Option<&scp_protocol::context::outlets::registry::OutletRegistration> {
+    ) -> Option<&scp_protocol::context::outlets::OutletRegistrationTerms> {
         self.inner.get_outlet(outlet_id)
     }
 
@@ -4654,7 +4654,7 @@ use scp_protocol::context::outlets::error_codes::{
     SLUG_AUTHORIZATION_DENIED, SLUG_OUTPUT_SCHEMA_VIOLATION,
     SLUG_TRANSPORT_CROSS_CONTEXT_BRIDGE_FAILURE,
 };
-use scp_protocol::context::outlets::registration::OutletRegistration;
+use scp_protocol::context::outlets::registration::OutletRegistrationTerms;
 use scp_protocol::context::outlets::stream::{compute_chunk_manifest_root, verify_chunk_signature};
 use scp_protocol::trust::caveats::InvocationCaveats;
 
@@ -4780,7 +4780,7 @@ pub(crate) fn verify_forwarded_chunk(
 /// Every error [`cross_context_economy_gate`] returns.
 #[cfg(any(test, feature = "testing"))]
 pub fn cross_context_economy_gate_for_test(
-    registration: &OutletRegistration,
+    registration: &OutletRegistrationTerms,
     cost_per_chunk: scp_protocol::economy::types::Amount,
 ) -> Result<(), InvocationError> {
     cross_context_economy_gate(registration, cost_per_chunk)
@@ -4824,7 +4824,7 @@ pub fn cross_context_economy_gate_for_test(
 /// registered cost OR the billed `cost_per_chunk` is positive; `Ok(())`
 /// otherwise (both zero — the only shape the zero-escrow bridge serves).
 pub(crate) fn cross_context_economy_gate(
-    registration: &OutletRegistration,
+    registration: &OutletRegistrationTerms,
     cost_per_chunk: scp_protocol::economy::types::Amount,
 ) -> Result<(), InvocationError> {
     let registered_paid = registration
@@ -6368,9 +6368,7 @@ mod tests {
     }
     use scp_protocol::context::ContextParams;
     use scp_protocol::context::outlets::OutletKind;
-    use scp_protocol::context::outlets::registry::{
-        OutletRegistration, OutletSchema, register_outlet,
-    };
+    use scp_protocol::context::outlets::{OutletRegistrationTerms, OutletSchema, register_outlet};
     use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
 
     /// Creates a test capability ceiling with all capabilities.
@@ -6441,9 +6439,11 @@ mod tests {
         registrant_did: &str,
     ) -> OutletRegistry {
         let mut registry = OutletRegistry::new();
-        let registration = OutletRegistration {
+        let registration = OutletRegistrationTerms {
             outlet_id: "calculator".to_owned(),
             kind: OutletKind::default(),
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Calculator".to_owned(),
             description: "A simple calculator".to_owned(),
             schema: OutletSchema {
@@ -6468,7 +6468,6 @@ mod tests {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: 0,
-            signature: Vec::new(),
         };
         register_outlet(&mut registry, role_state, registration, registrant_did).unwrap();
         registry
@@ -6482,9 +6481,11 @@ mod tests {
         kind: OutletKind,
     ) -> OutletRegistry {
         let mut registry = OutletRegistry::new();
-        let registration = OutletRegistration {
+        let registration = OutletRegistrationTerms {
             outlet_id: "calculator".to_owned(),
             kind,
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Calculator".to_owned(),
             description: "A simple calculator".to_owned(),
             schema: OutletSchema {
@@ -6509,7 +6510,6 @@ mod tests {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: 0,
-            signature: Vec::new(),
         };
         register_outlet(&mut registry, role_state, registration, registrant_did).unwrap();
         // The registered kind must round-trip through the registry — this is

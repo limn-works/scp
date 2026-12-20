@@ -29,7 +29,7 @@ use scp_protocol::context::outlets::stream::{
     ChunkPayload, CreditGrantSigningInputs, OutletStreamChunk, OutletStreamCredit, RequestId,
     compute_caveats_binding, sign_chunk, sign_credit_grant, verify_chunk_signature,
 };
-use scp_protocol::context::outlets::{OutletKind, OutletRegistration, OutletSchema};
+use scp_protocol::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
 use scp_protocol::context::params::MemoryScope;
 use scp_protocol::economy::types::Amount;
 use scp_protocol::provenance::{DataProvenance, DiscoveryMethod, SourceType};
@@ -436,10 +436,12 @@ impl ReceiverSequenceTracker {
 // Shared outlet registration
 // ---------------------------------------------------------------------------
 
-pub fn registration(outlet_id: &str, kind: OutletKind, operator: &DID) -> OutletRegistration {
-    OutletRegistration {
+pub fn registration(outlet_id: &str, kind: OutletKind, operator: &DID) -> OutletRegistrationTerms {
+    OutletRegistrationTerms {
         outlet_id: outlet_id.to_owned(),
         kind,
+        reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: "Conformance outlet".to_owned(),
         description: "SCP-OUT-039 streaming conformance outlet".to_owned(),
         // The §5.4.2 schema-specificity floor requires >= 2 declared fields.
@@ -462,7 +464,6 @@ pub fn registration(outlet_id: &str, kind: OutletKind, operator: &DID) -> Outlet
         cost: None,
         message_catalog: Vec::new(),
         registered_at: 0,
-        signature: Vec::new(),
     }
 }
 

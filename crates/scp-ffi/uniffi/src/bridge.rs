@@ -2617,6 +2617,42 @@ impl From<OutletKind> for scp_core::context::outlets::OutletKind {
     }
 }
 
+/// One area of context content an outlet's executor reads (spec 05 §5.4.1
+/// `ContextReadAreas`). An outlet definition lists the areas it reads; the
+/// bridge converts the list to the bit set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OutletReadArea {
+    /// The context's messages (`0x01`).
+    Messages,
+    /// The context's event log (`0x02`).
+    EventLog,
+    /// The context's membership and roles (`0x04`).
+    Membership,
+    /// The context's outlet registry (`0x08`).
+    OutletRegistry,
+}
+
+impl From<OutletReadArea> for scp_core::context::outlets::ContextReadAreas {
+    fn from(area: OutletReadArea) -> Self {
+        match area {
+            OutletReadArea::Messages => Self::MESSAGES,
+            OutletReadArea::EventLog => Self::EVENT_LOG,
+            OutletReadArea::Membership => Self::MEMBERSHIP,
+            OutletReadArea::OutletRegistry => Self::OUTLET_REGISTRY,
+        }
+    }
+}
+
+/// One entry of an outlet's wire-time message catalog (spec 05 §5.4.1,
+/// §5.4.4).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct OutletMessageTemplate {
+    /// The catalog key, matching the §5.4.1 key grammar.
+    pub key: String,
+    /// The template text, at most 1,024 UTF-8 bytes.
+    pub template: String,
+}
+
 /// Outlet definition for registration in a context.
 ///
 /// See ADR-010 (Outlet Registry) and spec §5.4.1 (Outlets).
@@ -2630,18 +2666,29 @@ pub struct OutletDefinition {
     /// capability stem required to invoke the outlet. Surfaced as a required
     /// field on the Swift/Kotlin SDK `OutletDefinition`.
     pub kind: OutletKind,
+    /// The areas of context content the outlet's executor reads (§5.4.1
+    /// `reads_context`). Empty: the executor reads none.
+    pub reads_context: Vec<OutletReadArea>,
+    /// §5.3.1 capability names the executor exercises through the invoker's
+    /// handle, ascending by UTF-8 bytes with no repeats (§5.4.1).
+    pub declared_capabilities: Vec<String>,
     /// JSON Schema for outlet input (as a JSON string).
     pub input_schema_json: String,
     /// JSON Schema for outlet output (as a JSON string).
     pub output_schema_json: String,
+    /// JSON Schema of a streaming outlet's terminal aggregate (as a JSON
+    /// string), absent for an outlet that declares none (§5.4.5).
+    pub aggregate_schema_json: Option<String>,
     /// DID of the outlet operator (responsible party).
     pub operator_did: String,
     /// Test vectors for integrity verification (serialized as JSON string).
     pub test_vectors_json: Option<String>,
-    /// SHA-256 hash of the implementation binary (32 bytes).
-    pub implementation_hash: Option<Vec<u8>>,
+    /// SHA-256 hash of the outlet's implementation artifact (32 bytes).
+    pub implementation_hash: Vec<u8>,
     /// Optional per-invocation cost metadata (spec §5.4.1).
     pub cost: Option<OutletCostDefinition>,
+    /// The wire-time message catalog, in the operator's order (§5.4.1).
+    pub message_catalog: Vec<OutletMessageTemplate>,
 }
 
 /// Per-invocation cost metadata for an outlet (spec §5.4.1).
@@ -2649,7 +2696,8 @@ pub struct OutletDefinition {
 pub struct OutletCostDefinition {
     /// Cost per invocation in the smallest currency unit.
     pub amount: u64,
-    /// ISO 4217 or protocol-defined currency code.
+    /// ISO 4217 or protocol-defined currency code: 3 or 4 printable ASCII
+    /// characters (spec 19 §19.15.1).
     pub currency: String,
     /// DID of the payment recipient. May differ from `operator_did`.
     pub payee: String,
@@ -13895,18 +13943,58 @@ impl Scp {
                         }
                     };
 
-                let implementation_hash: [u8; 32] = match definition.implementation_hash.as_deref()
-                {
-                    None => [0u8; 32],
-                    Some(bytes) => scp_ffi_common::validate::expect_fixed_bytes::<32>(
-                        bytes,
+                let aggregate_schema: Option<serde_json::Value> = definition
+                    .aggregate_schema_json
+                    .as_deref()
+                    .map(|json| {
+                        let schema: serde_json::Value =
+                            serde_json::from_str(json).map_err(|e| ScpError::Validation {
+                                msg: format!("invalid aggregate_schema_json: {e}"),
+                                code: codes::VALID_7036.to_owned(),
+                            })?;
+                        if schema.is_object() {
+                            Ok(schema)
+                        } else {
+                            Err(ScpError::Validation {
+                                msg: format!(
+                                    "invalid aggregate_schema_json: expected a JSON object, got {}",
+                                    json_value_type_name(&schema)
+                                ),
+                                code: codes::VALID_7036.to_owned(),
+                            })
+                        }
+                    })
+                    .transpose()?;
+
+                let implementation_hash: [u8; 32] =
+                    scp_ffi_common::validate::expect_fixed_bytes::<32>(
+                        &definition.implementation_hash,
                         "implementation_hash",
                     )
                     .map_err(|msg| ScpError::Validation {
                         msg,
                         code: codes::VALID_7038.to_owned(),
-                    })?,
-                };
+                    })?;
+
+                let reads_context = definition.reads_context.iter().fold(
+                    scp_core::context::outlets::ContextReadAreas::NONE,
+                    |areas, area| areas.union((*area).into()),
+                );
+
+                let message_catalog = definition
+                    .message_catalog
+                    .into_iter()
+                    .map(|entry| {
+                        scp_core::context::outlets::MessageTemplate::try_new(
+                            entry.key,
+                            entry.template,
+                        )
+                        .map_err(|e| ScpError::Validation {
+                            msg: format!("invalid message_catalog entry: {e}"),
+                            code: codes::VALID_7035.to_owned(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
 
                 let outlet_id = format!(
                     "outlet-{}",
@@ -13915,16 +14003,24 @@ impl Scp {
 
                 let cost = definition
                     .cost
-                    .map(|c| scp_core::context::outlets::OutletCost {
-                        // ADR-060: `OutletCost.amount` is the `Amount` newtype. UniFFI
-                        // carries it as a native `u64` (Swift `UInt64` / Kotlin
-                        // `ULong`), which represents the full smallest-unit range
-                        // exactly.
-                        amount: scp_core::economy::Amount(c.amount),
-                        currency: c.currency,
-                        payee: c.payee.into(),
-                        cost_formula: c.cost_formula,
-                    });
+                    .map(|c| {
+                        let currency = scp_core::economy::CurrencyCode::from_code(&c.currency)
+                            .map_err(|e| ScpError::Validation {
+                                msg: format!("invalid cost currency {:?}: {e}", c.currency),
+                                code: codes::VALID_7035.to_owned(),
+                            })?;
+                        Ok::<_, ScpError>(scp_core::context::outlets::OutletCost {
+                            // ADR-060: `OutletCost.amount` is the `Amount` newtype.
+                            // UniFFI carries it as a native `u64` (Swift `UInt64` /
+                            // Kotlin `ULong`), which represents the full
+                            // smallest-unit range exactly.
+                            amount: scp_core::economy::Amount(c.amount),
+                            currency,
+                            payee: c.payee.into(),
+                            cost_formula: c.cost_formula,
+                        })
+                    })
+                    .transpose()?;
 
                 // The input checks above refuse a malformed definition before
                 // the lifecycle gate. The gate asks the supervisor actor, never
@@ -13941,25 +14037,26 @@ impl Scp {
                     )
                     .await?;
 
-                let core_registration = scp_core::context::outlets::OutletRegistration {
+                let core_registration = scp_core::context::outlets::OutletRegistrationTerms {
                     outlet_id,
                     // §5.4.2: caller-supplied semantic class selects the
                     // invocation capability stem (`outlet_query:` vs `outlet_call:`).
                     kind: definition.kind.into(),
+                    reads_context,
+                    declared_capabilities: definition.declared_capabilities,
                     name: definition.name,
                     description: definition.description,
                     schema: scp_core::context::outlets::OutletSchema {
                         input_schema,
                         output_schema,
-                        aggregate_schema: None,
+                        aggregate_schema,
                     },
                     implementation_hash,
                     test_vectors,
                     operator_did: definition.operator_did.into(),
                     cost,
-                    message_catalog: Vec::new(),
+                    message_catalog,
                     registered_at: scp_clock::Clock::now_secs(&scp_clock::SystemClock),
-                    signature: Vec::new(),
                 };
 
                 // The capability check reads the supervisor's role state:
@@ -23143,13 +23240,17 @@ mod tests {
 
         let junk_token = "not-a-real-token".to_owned();
         let definition = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: "uniffi-lifecycle-gate-register-probe".to_owned(),
             description: "a lifecycle-gate fixture outlet".to_owned(),
             kind: OutletKind::Action,
             input_schema_json: r#"{"type":"object"}"#.to_owned(),
             output_schema_json: r#"{"type":"object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: identity.did(),
             cost: None,
         };
@@ -23159,6 +23260,10 @@ mod tests {
             .block_on(scp.outlet_register(
                 Arc::clone(&dead),
                 OutletDefinition {
+                    reads_context: Vec::new(),
+                    declared_capabilities: Vec::new(),
+                    aggregate_schema_json: None,
+                    message_catalog: Vec::new(),
                     name: "uniffi-despawned-malformed-probe".to_owned(),
                     input_schema_json: "not valid json{{{".to_owned(),
                     ..definition.clone()
@@ -26987,12 +27092,16 @@ mod tests {
             name: "test-outlet".to_owned(),
             description: "desc".to_owned(),
             kind: OutletKind::Action,
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
             input_schema_json: "not valid json{{{".to_owned(),
             output_schema_json: r#"{"type": "object"}"#.to_owned(),
+            aggregate_schema_json: None,
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
+            message_catalog: Vec::new(),
         };
 
         let err = scp
@@ -27016,13 +27125,17 @@ mod tests {
         let scp = scp_test();
         let handle = test_handle_for(&scp);
         let def = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: "test-outlet".to_owned(),
             description: "desc".to_owned(),
             kind: OutletKind::Action,
             input_schema_json: r#"{"type": "object"}"#.to_owned(),
             output_schema_json: "{broken".to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
         };
@@ -27050,13 +27163,17 @@ mod tests {
         let scp = scp_test();
         let handle = test_handle_for(&scp);
         let def = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: "test-outlet".to_owned(),
             description: "desc".to_owned(),
             kind: OutletKind::Action,
             input_schema_json: r#""a string""#.to_owned(),
             output_schema_json: r#"{"type": "object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
         };
@@ -27086,13 +27203,17 @@ mod tests {
         let scp = scp_test();
         let handle = test_handle_for(&scp);
         let def = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: "test-outlet".to_owned(),
             description: "desc".to_owned(),
             kind: OutletKind::Action,
             input_schema_json: r#"{"type": "object"}"#.to_owned(),
             output_schema_json: "[1, 2, 3]".to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
         };
@@ -27124,13 +27245,17 @@ mod tests {
         let scp = scp_test();
         let handle = test_handle_for(&scp);
         let def = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: "test-outlet".to_owned(),
             description: "desc".to_owned(),
             kind: OutletKind::Action,
             input_schema_json: r#"{"type": "object"}"#.to_owned(),
             output_schema_json: r#"{"type": "object"}"#.to_owned(),
             test_vectors_json: Some(r#"{"not": "an array"}"#.to_owned()),
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
         };
@@ -27157,13 +27282,17 @@ mod tests {
         let handle = test_handle_for(&scp);
         // Array of objects missing required fields for TestVector deserialization.
         let def = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: "test-outlet".to_owned(),
             description: "desc".to_owned(),
             kind: OutletKind::Action,
             input_schema_json: r#"{"type": "object"}"#.to_owned(),
             output_schema_json: r#"{"type": "object"}"#.to_owned(),
             test_vectors_json: Some(r#"[{"bad": "entry"}]"#.to_owned()),
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
         };
@@ -27187,13 +27316,17 @@ mod tests {
         let scp = scp_test();
         let handle = test_handle_for(&scp);
         let def = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: "test-outlet".to_owned(),
             description: "desc".to_owned(),
             kind: OutletKind::Action,
             input_schema_json: r#"{"type": "object"}"#.to_owned(),
             output_schema_json: r#"{"type": "object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: Some(vec![0u8; 16]), // 16 bytes, not 32
+            implementation_hash: vec![0u8; 16], // 16 bytes, not 32
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
         };
@@ -27223,13 +27356,17 @@ mod tests {
         let scp = scp_test();
         let handle = test_handle_for(&scp);
         let def = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: "test-outlet".to_owned(),
             description: "desc".to_owned(),
             kind: OutletKind::Action,
             input_schema_json: r#"{"type": "object"}"#.to_owned(),
             output_schema_json: r#"{"type": "object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: Some(vec![0u8; 64]), // 64 bytes, not 32
+            implementation_hash: vec![0u8; 64], // 64 bytes, not 32
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
         };
@@ -27257,7 +27394,7 @@ mod tests {
     /// `registered_at` on an outlet registered via the `UniFFI` bridge must be a
     /// seconds-epoch timestamp, not milliseconds or hardcoded 0.
     /// Calls the actual `outlet_register` bridge function and inspects the
-    /// stored `OutletRegistration`. Catches the original bug from issue #871.
+    /// stored `OutletRegistrationTerms`. Catches the original bug from issue #871.
     #[tokio::test]
     async fn registered_at_is_seconds_epoch() {
         let scp = scp_test();
@@ -27271,6 +27408,10 @@ mod tests {
         )
         .await;
         let def = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: "timestamp-probe".to_owned(),
             description: "probes registered_at value".to_owned(),
             kind: OutletKind::Action,
@@ -27279,7 +27420,7 @@ mod tests {
                     .to_owned(),
             output_schema_json: r#"{"type":"object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
         };
@@ -27305,7 +27446,7 @@ mod tests {
     }
 
     /// SCP-OUT-014: a `Query`-kind definition round-trips through the `UniFFI`
-    /// bridge — the stored `OutletRegistration.kind` reflects the caller-
+    /// bridge — the stored `OutletRegistrationTerms.kind` reflects the caller-
     /// supplied kind, which the invocation gate and UCAN stem selection read.
     #[tokio::test]
     async fn register_query_outlet_round_trips_kind() {
@@ -27320,6 +27461,10 @@ mod tests {
         )
         .await;
         let def = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: "query-probe".to_owned(),
             description: "probes kind round-trip".to_owned(),
             kind: OutletKind::Query,
@@ -27328,7 +27473,7 @@ mod tests {
                     .to_owned(),
             output_schema_json: r#"{"type":"object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
         };
@@ -29518,9 +29663,11 @@ mod tests {
             .outlet_registry
             .lock()
             .expect("registry lock")
-            .insert(scp_core::context::outlets::OutletRegistration {
+            .insert(scp_core::context::outlets::OutletRegistrationTerms {
                 outlet_id: "calculator".to_owned(),
                 kind: scp_core::context::outlets::OutletKind::Action,
+                reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
                 name: "Calculator".to_owned(),
                 description: "A simple calculator".to_owned(),
                 schema: scp_core::context::outlets::OutletSchema {
@@ -29534,7 +29681,6 @@ mod tests {
                 cost: None,
                 message_catalog: Vec::new(),
                 registered_at: 0,
-                signature: Vec::new(),
             });
         let ran = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let ran_in_handler = Arc::clone(&ran);
@@ -29665,9 +29811,11 @@ mod tests {
             .outlet_registry
             .lock()
             .expect("registry lock")
-            .insert(scp_core::context::outlets::OutletRegistration {
+            .insert(scp_core::context::outlets::OutletRegistrationTerms {
                 outlet_id: "calculator".to_owned(),
                 kind: scp_core::context::outlets::OutletKind::Action,
+                reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
                 name: "Calculator".to_owned(),
                 description: "A simple calculator".to_owned(),
                 schema: scp_core::context::outlets::OutletSchema {
@@ -29681,7 +29829,6 @@ mod tests {
                 cost: None,
                 message_catalog: Vec::new(),
                 registered_at: 0,
-                signature: Vec::new(),
             });
         handle.outlet_handlers.lock().expect("handler lock").insert(
             "calculator".to_owned(),
@@ -29814,9 +29961,11 @@ mod tests {
             .outlet_registry
             .lock()
             .expect("registry lock")
-            .insert(scp_core::context::outlets::OutletRegistration {
+            .insert(scp_core::context::outlets::OutletRegistrationTerms {
                 outlet_id: "calculator".to_owned(),
                 kind: scp_core::context::outlets::OutletKind::Action,
+                reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
                 name: "Calculator".to_owned(),
                 description: "A simple calculator".to_owned(),
                 schema: scp_core::context::outlets::OutletSchema {
@@ -29830,7 +29979,6 @@ mod tests {
                 cost: None,
                 message_catalog: Vec::new(),
                 registered_at: 0,
-                signature: Vec::new(),
             });
         let ran = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let ran_in_handler = Arc::clone(&ran);
@@ -29994,9 +30142,11 @@ mod tests {
             .outlet_registry
             .lock()
             .expect("registry lock")
-            .insert(scp_core::context::outlets::OutletRegistration {
+            .insert(scp_core::context::outlets::OutletRegistrationTerms {
                 outlet_id: "calculator".to_owned(),
                 kind: scp_core::context::outlets::OutletKind::default(),
+                reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
                 name: "Calculator".to_owned(),
                 description: "A simple calculator".to_owned(),
                 schema: scp_core::context::outlets::OutletSchema {
@@ -30013,7 +30163,6 @@ mod tests {
                 cost: None,
                 message_catalog: Vec::new(),
                 registered_at: 0,
-                signature: Vec::new(),
             });
         let provider = McpUniFfiBridgeProvider {
             bi: Arc::downgrade(&bi),
@@ -30566,6 +30715,10 @@ mod tests {
         let handle = test_handle_for(&scp);
         register_context_handle(&bi, &handle);
         let def = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: "async-probe".to_owned(),
             description: "pins async-dispatch outlet listing".to_owned(),
             kind: OutletKind::Action,
@@ -30574,7 +30727,7 @@ mod tests {
                     .to_owned(),
             output_schema_json: r#"{"type":"object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
         };
@@ -33015,6 +33168,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn outlet_register_follows_the_supervisor_ceiling_not_the_handle_ceiling() {
         let definition = |name: &str, operator: &str| OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: name.to_owned(),
             description: "a live-ceiling fixture outlet".to_owned(),
             kind: OutletKind::Action,
@@ -33023,7 +33180,7 @@ mod tests {
                     .to_owned(),
             output_schema_json: r#"{"type":"object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: operator.to_owned(),
             cost: None,
         };
@@ -34008,6 +34165,10 @@ mod tests {
             .block_on(scp.outlet_register(
                 Arc::clone(&handle),
                 OutletDefinition {
+                    reads_context: Vec::new(),
+                    declared_capabilities: Vec::new(),
+                    aggregate_schema_json: None,
+                    message_catalog: Vec::new(),
                     name: "uniffi-moved-ceiling-probe".to_owned(),
                     description: "a moved-ceiling fixture outlet".to_owned(),
                     kind: OutletKind::Action,
@@ -34016,7 +34177,7 @@ mod tests {
                             .to_owned(),
                     output_schema_json: r#"{"type":"object"}"#.to_owned(),
                     test_vectors_json: None,
-                    implementation_hash: None,
+                    implementation_hash: vec![0xAB; 32],
                     operator_did: owner.did(),
                     cost: None,
                 },
@@ -34758,9 +34919,11 @@ mod tests {
                         "implementation_hash": impl_hash,
                         "test_vectors": [],
                         "operator_did": owner,
+                        "reads_context": 0,
+                        "declared_capabilities": [],
                         "cost": null,
-                        "registered_at": 0,
-                        "signature": []
+                        "message_catalog": [],
+                        "registered_at": 0
                     }
                 }
             });
@@ -34933,6 +35096,10 @@ mod tests {
             // matches the governance registration), then attach the deterministic
             // handler the executor snapshots at Commit-B.
             let definition = OutletDefinition {
+                reads_context: Vec::new(),
+                declared_capabilities: Vec::new(),
+                aggregate_schema_json: None,
+                message_catalog: Vec::new(),
                 name: outlet_name.to_owned(),
                 description: format!("Outlet: {outlet_name}"),
                 kind: OutletKind::Action,
@@ -34954,7 +35121,7 @@ mod tests {
                 .to_string(),
                 operator_did: owner.clone(),
                 test_vectors_json: None,
-                implementation_hash: None,
+                implementation_hash: vec![0xAB; 32],
                 cost: None,
             };
             let ffi_outlet_id = scp
@@ -35111,6 +35278,10 @@ mod tests {
             // output schema — but DO NOT attach a handler. The absence of a handler
             // is what drives the executor's schema-only echo branch.
             let definition = OutletDefinition {
+                reads_context: Vec::new(),
+                declared_capabilities: Vec::new(),
+                aggregate_schema_json: None,
+                message_catalog: Vec::new(),
                 name: outlet_name.to_owned(),
                 description: format!("Outlet: {outlet_name}"),
                 kind: OutletKind::Action,
@@ -35125,7 +35296,7 @@ mod tests {
                 output_schema_json: saga_permissive_echo_output_schema().to_string(),
                 operator_did: owner.clone(),
                 test_vectors_json: None,
-                implementation_hash: None,
+                implementation_hash: vec![0xAB; 32],
                 cost: None,
             };
             let ffi_outlet_id = scp

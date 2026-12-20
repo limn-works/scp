@@ -8,8 +8,8 @@
 
 use scp_did::DID;
 use scp_protocol::context::outlets::lifecycle::OutletStatus;
-use scp_protocol::context::outlets::registry::{
-    OutletRegistration, OutletRegistry, OutletSchema, register_outlet,
+use scp_protocol::context::outlets::{
+    OutletRegistrationTerms, OutletRegistry, OutletSchema, register_outlet,
 };
 use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
 use scp_protocol::context::{ContextParams, ContextState};
@@ -42,9 +42,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 3. Create a outlet registry and register a calculator outlet.
     let mut registry = OutletRegistry::new();
-    let registration = OutletRegistration {
+    let registration = OutletRegistrationTerms {
         outlet_id: "calculator".to_owned(),
         kind: scp_protocol::context::outlets::OutletKind::default(),
+        reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: "Calculator".to_owned(),
         description: "A simple arithmetic calculator".to_owned(),
         schema: OutletSchema {
@@ -72,7 +74,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cost: None,
         message_catalog: Vec::new(),
         registered_at: 0,
-        signature: Vec::new(),
     };
 
     let (outlet_id, event) = register_outlet(&mut registry, &role_state, registration, &creator)
