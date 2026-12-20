@@ -315,6 +315,7 @@ use scp_protocol::context::broadcast::{
 };
 use scp_protocol::context::governance::{
     GovernanceEngine, GovernanceProposal, ProposalId, PruningPolicy,
+    every_member::GovernanceEngines,
 };
 use scp_protocol::context::membership::{MemberInfo, MembershipState, ReceiveBuffer};
 use scp_protocol::context::outlets::interface::OutletInterface;
@@ -922,7 +923,7 @@ pub struct GovernanceClassCMut<'a> {
     /// `&mut` to the mutable economic policy (§19.3).
     economic_policy: &'a mut Option<EconomicPolicy>,
     /// `&mut` to the governance engine (ADR-031).
-    engine: &'a mut Box<dyn GovernanceEngine>,
+    engine: &'a mut GovernanceEngines,
     /// `&mut` to the approved-proposals conflict-tracking map (ADR-031 §7).
     approved_proposals: &'a mut HashMap<ProposalId, (GovernanceProposal, u64, u64)>,
     /// `&mut` to the monotonic proposal sequence counter (H10, ADR-031 §7).
@@ -1082,7 +1083,7 @@ impl<'a> GovernanceClassCMut<'a> {
 
     /// `&mut` access to the governance engine (ADR-031, §5.9). Class-C: the
     /// engine's mutable bookkeeping is best-effort-rollback acceptable.
-    pub const fn engine_mut(&mut self) -> &mut Box<dyn GovernanceEngine> {
+    pub const fn engine_mut(&mut self) -> &mut GovernanceEngines {
         self.engine
     }
 
@@ -1237,7 +1238,7 @@ impl<'a> GovernanceClassCMut<'a> {
     /// and the engine read is configuration. No reference into any Class-S
     /// sub-struct is produced.
     pub fn detection_borrows(&mut self) -> (&mut DeadlockDetectionState, &dyn GovernanceEngine) {
-        (self.deadlock, self.engine.as_ref())
+        (self.deadlock, &*self.engine)
     }
 
     /// Reborrow this view into a shorter-lived [`GovernanceClassCMut`] over the

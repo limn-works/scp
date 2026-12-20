@@ -4165,115 +4165,199 @@ async fn retry_stamps_extended_convergent_deadline() {
     );
 }
 
-/// Spec 05 §5.10.1 step 6, through the Supervisor's propose dispatch: in a
-/// two-member single-admin context, the admin's `ExtendTtl` carries only the
-/// admin's approval, so its auto-execute is refused with `PermissionDenied`
-/// naming one missing approval of two, the deadline stays at the create base,
-/// and no `TtlExtended`, `TtlExtensionRejected` or `GovernanceActionExecuted`
-/// leaf reaches the event log.
+/// A Supervisor over a recording event log and a map persistence, holding a
+/// two-member single-admin context with a TTL: the admin created it and the
+/// member was inserted. The key resolver knows both members' keys.
+#[cfg(feature = "testing")]
+struct TwoMemberTtlContext {
+    sup: Arc<Supervisor>,
+    ctx: String,
+    contexts: Arc<DashMap<String, scp_runtime_core::context::state::ContextSnapshot>>,
+    event_log: FailFirstThenRecordEventLog,
+}
+
+#[cfg(feature = "testing")]
+impl TwoMemberTtlContext {
+    async fn new(
+        admin: &DID,
+        admin_key: &ed25519_dalek::SigningKey,
+        member: &DID,
+        member_key: &ed25519_dalek::SigningKey,
+    ) -> Self {
+        let keys = [
+            (admin.clone(), admin_key.verifying_key()),
+            (member.clone(), member_key.verifying_key()),
+        ];
+        let key_resolver: KeyResolver = Arc::new(move |did: &DID, _: scp_did::SigningKeyId| {
+            keys.iter().find(|(d, _)| d == did).map(|(_, vk)| *vk)
+        });
+        let event_log = FailFirstThenRecordEventLog::default();
+        let persistence = MapPersistence::default();
+        let contexts = Arc::clone(&persistence.contexts);
+        let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(1_700_000_000));
+        let sup = Supervisor::with_providers(
+            Arc::new(NodeMlsFactory::new(
+                "did:dht:z6MktestExtendTtlRefusal".to_owned(),
+                std::sync::Arc::new(scp_clock::SystemClock),
+            )),
+            Box::new(NotConfiguredTransportProvider),
+            Box::new(event_log.clone()),
+            key_resolver,
+            Some(Box::new(persistence)),
+            None,
+            None,
+            Some(clock_dyn),
+            Arc::new(SpawnBlockingStorageAdapter::new(Arc::new(
+                InMemoryStorage::new(),
+            ))),
+            scp_runtime::domain_handlers(),
+        );
+        let ctx = hex::encode([0xE7u8; 32]);
+        sup.create_context(
+            ctx.clone(),
+            scp_protocol::context::ContextParams {
+                ceiling: vec![
+                    scp_protocol::context::roles::Capability::MessagesRead,
+                    scp_protocol::context::roles::Capability::GovernancePropose,
+                ],
+                ttl: Some(std::time::Duration::from_secs(3_600)),
+                ..Default::default()
+            },
+            admin.clone(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("create a context with a TTL");
+        sup.test_insert_member(&ctx, member.clone(), "member")
+            .await
+            .expect("insert the second member");
+        Self {
+            sup,
+            ctx,
+            contexts,
+            event_log,
+        }
+    }
+
+    /// The persisted TTL deadline, after a flush.
+    async fn deadline(&self) -> Option<u64> {
+        self.sup.flush_all_contexts().await.expect("flush");
+        self.contexts
+            .get(&self.ctx)
+            .expect("context persisted")
+            .ttl_deadline_secs
+    }
+
+    /// The decision leaves in the log, in order.
+    fn decision_leaves(&self) -> Vec<scp_event_log::EventType> {
+        self.event_log
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|e| e.event_type)
+            .filter(|t| {
+                matches!(
+                    t,
+                    scp_event_log::EventType::TtlExtended
+                        | scp_event_log::EventType::TtlExtensionRejected
+                        | scp_event_log::EventType::GovernanceActionExecuted
+                )
+            })
+            .collect()
+    }
+
+    /// `voter`'s approval, through `GovernanceCommand::ApproveGovernanceProposal`.
+    async fn approve(
+        &self,
+        proposal_id: scp_protocol::context::governance::ProposalId,
+        voter: DID,
+        key: ed25519_dalek::SigningKey,
+    ) -> Result<scp_protocol::context::governance::ProposalStatus, ContextError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.sup
+            .dispatch_governance_command(
+                scp_runtime_core::context::actor::commands::GovernanceCommand::ApproveGovernanceProposal {
+                    payload: Box::new(
+                        scp_runtime_core::context::actor::commands::VoteOnProposalPayload {
+                            context_id: self.ctx.clone(),
+                            proposal_id,
+                            voter_did: voter,
+                            signer: scp_runtime_core::context::actor::CommandSigner::local_ed25519(
+                                key,
+                            ),
+                        },
+                    ),
+                    reply: tx,
+                },
+            )
+            .await
+            .expect("dispatch the approval");
+        rx.await.expect("the actor replies")
+    }
+}
+
+/// Spec 05 §5.10.1 step 2, through the Supervisor's dispatch: in a
+/// two-member single-admin context, the admin's `ExtendTtl` waits for the
+/// second member. The propose returns `Pending` with no `TtlExtended` or
+/// `GovernanceActionExecuted` leaf and the persisted deadline at the create
+/// base; the second member's approval through `ApproveGovernanceProposal`
+/// executes it, and the persisted deadline rises by `additional_secs` once.
 #[cfg(feature = "testing")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_extend_ttl_short_of_an_approval_is_refused_through_the_supervisor() {
-    const T0: u64 = 1_700_000_000;
-    const TTL_SECS: u64 = 3_600;
+async fn an_extend_ttl_waits_for_the_second_approval_through_the_supervisor() {
     let admin_key = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
+    let member_key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
     let admin = DID("did:example:extend-ttl-admin".to_owned());
     let member = DID("did:example:extend-ttl-member".to_owned());
-    let admin_vk = admin_key.verifying_key();
-    let resolver_admin = admin.clone();
-    let key_resolver: KeyResolver = Arc::new(move |did: &DID, _: scp_did::SigningKeyId| {
-        (did == &resolver_admin).then_some(admin_vk)
-    });
-    let event_log = FailFirstThenRecordEventLog::default();
-    let persistence = MapPersistence::default();
-    let contexts = Arc::clone(&persistence.contexts);
-    let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(T0));
-    let sup = Supervisor::with_providers(
-        Arc::new(NodeMlsFactory::new(
-            "did:dht:z6MktestExtendTtlRefusal".to_owned(),
-            std::sync::Arc::new(scp_clock::SystemClock),
-        )),
-        Box::new(NotConfiguredTransportProvider),
-        Box::new(event_log.clone()),
-        key_resolver,
-        Some(Box::new(persistence)),
-        None,
-        None,
-        Some(clock_dyn),
-        Arc::new(SpawnBlockingStorageAdapter::new(Arc::new(
-            InMemoryStorage::new(),
-        ))),
-        scp_runtime::domain_handlers(),
-    );
-    let ctx = hex::encode([0xE7u8; 32]);
-    sup.create_context(
-        ctx.clone(),
-        scp_protocol::context::ContextParams {
-            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            ..Default::default()
-        },
-        admin.clone(),
-        None,
-        Vec::new(),
-    )
-    .await
-    .expect("create a context with a TTL");
-    sup.test_insert_member(&ctx, member, "member")
-        .await
-        .expect("insert the second member");
-    sup.flush_all_contexts().await.expect("flush");
-    let deadline_before = contexts
-        .get(&ctx)
-        .expect("context persisted")
-        .ttl_deadline_secs;
-    assert!(deadline_before.is_some(), "the context has a TTL deadline");
+    let h = TwoMemberTtlContext::new(&admin, &admin_key, &member, &member_key).await;
+    let deadline_before = h.deadline().await.expect("the context has a TTL deadline");
 
-    let refused = sup
-        .propose_governance_action(
-            &ctx,
+    let outcome = h
+        .sup
+        .propose_governance_action_checked(
+            &h.ctx,
             &admin,
             scp_protocol::context::governance::GovernanceAction::ExtendTtl {
                 additional_secs: 1_800,
             },
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(admin_key),
         )
-        .await;
-    assert!(
-        matches!(
-            &refused,
-            Err(ContextError::PermissionDenied(msg)) if msg.contains("1 of 2 members")
-        ),
-        "the admin's approval is one of two; got {refused:?}"
-    );
-
-    sup.flush_all_contexts().await.expect("flush");
+        .await
+        .expect("the admin's proposal is recorded");
     assert_eq!(
-        contexts
-            .get(&ctx)
-            .expect("context persisted")
-            .ttl_deadline_secs,
-        deadline_before,
-        "the deadline is unchanged"
+        outcome.status,
+        scp_protocol::context::governance::ProposalStatus::Pending,
+        "the admin's approval is one of two"
     );
-    let recorded: Vec<_> = event_log
-        .entries
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .map(|e| e.event_type)
-        .filter(|t| {
-            matches!(
-                t,
-                scp_event_log::EventType::TtlExtended
-                    | scp_event_log::EventType::TtlExtensionRejected
-                    | scp_event_log::EventType::GovernanceActionExecuted
-            )
-        })
-        .collect();
-    assert!(
-        recorded.is_empty(),
-        "a refused extension appends no leaf; got {recorded:?}"
+    assert!(outcome.execution_result.is_none(), "nothing executed");
+    assert_eq!(
+        h.deadline().await,
+        Some(deadline_before),
+        "the deadline is unchanged while the proposal waits"
+    );
+    assert!(h.decision_leaves().is_empty(), "no leaf while it waits");
+
+    let status = h
+        .approve(outcome.proposal.proposal_id, member, member_key)
+        .await
+        .expect("the second approval executes the extension");
+    assert_eq!(
+        status,
+        scp_protocol::context::governance::ProposalStatus::Approved
+    );
+    assert_eq!(
+        h.deadline().await,
+        Some(deadline_before + 1_800),
+        "the deadline rises by additional_secs once"
+    );
+    assert_eq!(
+        h.decision_leaves(),
+        vec![
+            scp_event_log::EventType::TtlExtended,
+            scp_event_log::EventType::GovernanceActionExecuted
+        ]
     );
 }
 

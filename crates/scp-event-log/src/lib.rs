@@ -319,7 +319,8 @@ pub enum EventType {
     /// Payload (positional `MessagePack`): `original_proposal_id: [u8; 32]`.
     /// See [`crate::payload`].
     ContextMigrationCancelled,
-    /// A context TTL was unanimously extended (§5.10).
+    /// A context TTL was extended by an `ExtendTtl` every current member
+    /// approved (spec 05 §5.10.1).
     ///
     /// Payload (positional `MessagePack`): `old_deadline_unix: u64`,
     /// `new_deadline_unix: u64`, `proposal_id: [u8; 32]`,

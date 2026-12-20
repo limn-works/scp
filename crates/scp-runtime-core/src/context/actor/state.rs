@@ -71,6 +71,7 @@ use scp_clock::SystemClock;
 use scp_did::DID;
 use scp_event_log::checkpoint::ConsistencyCheckpoint;
 use scp_protocol::context::broadcast::BroadcastContext as ProtocolBroadcastContext;
+use scp_protocol::context::governance::GovernanceEngine as _;
 use scp_protocol::context::membership::{MembershipState, ReceiveBuffer};
 use scp_protocol::context::pseudonym::PseudonymRecord;
 use scp_protocol::context::roles::ContextRoleState;
@@ -1933,11 +1934,14 @@ impl PerContextState {
     /// 3 (story SCP-330), so
     /// [`note_processed_commit`](crate::context::actor::pseudonym_rotation::note_processed_commit)
     /// deletes only the registry record. Returns whether
-    /// the membership held `did`. Call it inside the fail-closed
+    /// the membership held `did`. The departed member's votes leave every
+    /// pending proposal (ADR-031 §5 "Voter departure"), so a member removed
+    /// and added again approves again. Call it inside the fail-closed
     /// `commit_class_s_keep` that persists the removal (ADR-049 §9).
     pub fn remove_member_state(&mut self, context_id: &str, did: &DID) -> bool {
         let was_member = self.membership.remove_member(did.as_ref());
         self.members.remove(did);
+        self.governance.engine.discard_votes_of(did);
         self.role_state.remove_member(did.as_ref());
         self.access
             .access_key_store

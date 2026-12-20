@@ -5234,9 +5234,10 @@ impl Supervisor {
     /// # TTL-timer ownership
     ///
     /// The TTL timer is a `select!` arm in the actor's `run()` loop.
-    /// This dispatch method routes caller-initiated
-    /// extend/reset/finalize/explicit-expiry commands through that
-    /// actor's mailbox.
+    /// This dispatch method routes the caller-initiated
+    /// `StartTtlTimer`, `ExecuteTtlClose` and `FinalizeClose` commands
+    /// through that actor's mailbox. An executed `ExtendTtl` governance
+    /// action moves the timer inside the governance handler, not here.
     ///
     /// # Errors
     ///
