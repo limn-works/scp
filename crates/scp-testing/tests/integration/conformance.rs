@@ -1756,6 +1756,13 @@ fn conf_043_outlet_registration_v3_shape() {
     let file = load_outlet_registration_vector_file();
     print_step(1, "The file names the V3 domain and the two it replaces");
     assert_eq!(file.domain_separator, "SCP-OUTLET-REGISTRATION-V3:");
+    print_step(1, "The context terms are the two labels' hashes");
+    assert_eq!(file.context_term, hex::encode(orv::context_term()));
+    assert_eq!(
+        file.other_context_term,
+        hex::encode(orv::other_context_term())
+    );
+    assert_ne!(file.context_term, file.other_context_term);
     assert_eq!(
         file.rejected_separators,
         ["SCP-OUTLET-REGISTRATION-V2:", "SCP-TOOL-REGISTRATION-V1:"]
@@ -1831,17 +1838,22 @@ fn conf_043_outlet_registration_v3_shape() {
 /// re-encoding and digest.
 #[test]
 fn conf_044_outlet_registration_v3_sign_verify() {
-    use scp_core::context::outlets::{OutletRegistrationHeader, UnsignedOutletRegistration};
+    use scp_core::context::outlets::{
+        OutletContext, OutletRegistrationHeader, UnsignedOutletRegistration,
+    };
+    use scp_core::context::submission::HeldGenesis;
     use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
     use scp_testing::conformance::outlet_registration as orv;
 
     println!("=== CONF-044: Outlet Registration V3 Sign-Verify ===");
     let file = load_outlet_registration_vector_file();
+    let context = OutletContext::Committed(HeldGenesis::for_testing(hex32(&file.context_term)));
+    let other = OutletContext::Committed(HeldGenesis::for_testing(hex32(&file.other_context_term)));
     for vector in &file.vectors {
         let terms = orv::registration_from_json_input(&vector.input)
             .unwrap_or_else(|e| panic!("vector '{}' input malformed: {e}", vector.name));
         let head = hex32(&vector.key_state_head);
-        let unsigned = UnsignedOutletRegistration::new(terms, head)
+        let unsigned = UnsignedOutletRegistration::new(terms, &context, head)
             .unwrap_or_else(|e| panic!("vector '{}' terms must be valid: {e:?}", vector.name));
 
         let preimage = unsigned.preimage();
@@ -1885,7 +1897,21 @@ fn conf_044_outlet_registration_v3_sign_verify() {
         )
         .unwrap_or_else(|e| panic!("vector '{}' header must decode: {e:?}", vector.name));
         assert_eq!(decoded.encode(), header_bytes);
-        assert_eq!(decoded.digest(), digest);
+        assert_eq!(decoded.digest(&context), digest);
+
+        let other_digest = decoded.digest(&other);
+        assert_eq!(
+            hex::encode(other_digest),
+            vector.other_context_canonical_hash,
+            "vector '{}': the core's digest under another context's term",
+            vector.name
+        );
+        assert_eq!(registration.digest(&other), other_digest);
+        assert!(
+            verify_prehash_strict(&public_key, &other_digest, &fixture_signature).is_err(),
+            "vector '{}' verifies under another context's term",
+            vector.name
+        );
     }
     println!("  PASS: 18 vectors match the core's preimage, signature and header");
 }
@@ -1894,7 +1920,8 @@ fn conf_044_outlet_registration_v3_sign_verify() {
 /// Layer: Context | Tier: Full | Spec: §5.4.1, §25.24.2 | Story: SCP-OUT-040
 #[test]
 fn conf_045_outlet_registration_v1_v2_rejected() {
-    use scp_core::context::outlets::UnsignedOutletRegistration;
+    use scp_core::context::outlets::{OutletContext, UnsignedOutletRegistration};
+    use scp_core::context::submission::HeldGenesis;
     use scp_crypto::p256::{sign_prehash_rfc6979, verify_prehash_strict};
     use scp_testing::conformance::outlet_registration as orv;
 
@@ -1917,7 +1944,8 @@ fn conf_045_outlet_registration_v1_v2_rejected() {
         assert_ne!(entry.v2_canonical_hash, entry.v3_canonical_hash);
 
         let terms = orv::registration_from_json_input(&vector.input).expect("input");
-        let v3 = UnsignedOutletRegistration::new(terms, hex32(&vector.key_state_head))
+        let context = OutletContext::Committed(HeldGenesis::for_testing(hex32(&file.context_term)));
+        let v3 = UnsignedOutletRegistration::new(terms, &context, hex32(&vector.key_state_head))
             .expect("valid terms")
             .digest();
         assert_eq!(

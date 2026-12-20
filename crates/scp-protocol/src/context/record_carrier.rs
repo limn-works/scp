@@ -1898,7 +1898,7 @@ mod tests {
         assert_eq!(record.len(), 261_121);
         assert_eq!(
             hex::encode(Evidence::Founding(evidence.clone()).hash()?),
-            "2a67c05d1386c77a6651540447f8f8989be26f8fd45ab1d059d517c1929a2ac4"
+            "5ecb57ab0d834126dcf2a580cc70ecadd45497f17e1bb04867cb9a6e44129227"
         );
 
         let key = fixture_key();
@@ -1925,18 +1925,18 @@ mod tests {
         assert_eq!(first_blob.len(), 2944);
         assert_eq!(
             sha256_hex(&first_blob),
-            "19ee45dfbcd84ea051407b2020d85e1460baffb1317212324c5c7a1fbb72d000"
+            "0dc0634d1f392ef1531170c4febd8dc34df38036fa7f1766828bc2b5ec424f3d"
         );
         let expected_chunks = [
             (
-                "7ae8079182e8771ac252486ebcff2ea7808482f2bf0d8318727a736c9f1e54e6",
+                "60712b80f23b63fbcfcd1e7bd4620d0764b819d4690741d221fe81db063bd922",
                 261_168,
-                "924a35f9db3a908900fffaaa2b787941cf1f91a34e871e2398b6a60252c24a2c",
+                "e984b4298994230f5d0232442a16990795ac46f74b6b4b6e467cba5f08589ff5",
             ),
             (
-                "c15929a2763a07a393a490910c9255fa5d26ec48769a77bcd7603fbfa1bca257",
+                "b2f8e232a9f2ee537088d7903a972341a382718aa1f52607bc86bd69eb57c2c1",
                 49,
-                "574bebb93013af24c6a677fd4b55f4511d19ccdd28868b6b3ef7402b67faa894",
+                "20578162ed575b928071a0600de4a91220d2df42058d97bffb1e91a865e4ef34",
             ),
         ];
         assert_eq!(chunks.len(), expected_chunks.len());
@@ -1953,19 +1953,19 @@ mod tests {
         assert_eq!(opened.len(), 2896);
         assert_eq!(
             sha256_hex(&opened),
-            "3b9395507bf46a4a4bfbc5b072d531a4dc084038b1e1f5496c855dd3c3ee6fa1"
+            "34e66efad38528ef6d425b227319f0119508bdc8fb48e723cab2be8d99784753"
         );
         let ReadPost::First(first) = evidence_read(&seal).read(&first_blob)? else {
             return Err("Vector 120's first blob read as a single blob".into());
         };
         assert_eq!(
             hex::encode(&opened[opened.len() - 76..]),
-            "000000000003fc0100000002924a35f9db3a908900fffaaa2b787941cf1f91a34e871e2398b6a60252c24a2c\
-             574bebb93013af24c6a677fd4b55f4511d19ccdd28868b6b3ef7402b67faa894"
+            "000000000003fc0100000002e984b4298994230f5d0232442a16990795ac46f74b6b4b6e467cba5f08589ff5\
+             20578162ed575b928071a0600de4a91220d2df42058d97bffb1e91a865e4ef34"
         );
         assert_eq!(
             hex::encode(first.manifest_hash),
-            "2819d56659c63474faf2e69ca502529c87259de05610b037a2de91a001944209"
+            "25c5d79b8c901d9e176165afeffcb9cf9d7fdfa47c59e9704400dae5a5eef303"
         );
         let head: Vec<Vec<u8>> = evidence.head_fields().iter().map(|f| f.to_vec()).collect();
         assert_eq!(first.head_fields(), head.as_slice());

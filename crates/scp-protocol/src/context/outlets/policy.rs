@@ -598,11 +598,17 @@ mod tests {
     fn header(edit: impl FnOnce(&mut OutletRegistrationTerms)) -> OutletRegistrationHeader {
         let mut terms = base_terms();
         edit(&mut terms);
-        UnsignedOutletRegistration::new(terms, operator().head)
-            .unwrap()
-            .sign(&key(1))
-            .unwrap()
-            .header()
+        UnsignedOutletRegistration::new(
+            terms,
+            &crate::context::outlets::OutletContext::Committed(
+                crate::context::submission::HeldGenesis::for_testing([0x42; 32]),
+            ),
+            operator().head,
+        )
+        .unwrap()
+        .sign(&key(1))
+        .unwrap()
+        .header()
     }
 
     /// The header of [`base_terms`] after `edit`, registered one second

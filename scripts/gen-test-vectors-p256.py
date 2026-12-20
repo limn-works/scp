@@ -3980,32 +3980,15 @@ def context_update_run(items: list[str]) -> list[tuple[str, str, int]]:
     return out
 
 
-def genesis_outlet_header() -> bytes:
-    """The genesis outlet's `OutletRegistrationHeader` bytes (`05-contexts.md`
-    §5.4.1), which the genesis `ContextParams` list in `outlets`."""
-    admin_key = REF_KEY_1
+GENESIS_OUTLET_CREATED_AT = 1_700_000_000
+
+
+def outlet_header(outlet_id: str, name: str, signature: bytes) -> bytes:
+    """An `OutletRegistrationHeader` (`05-contexts.md` §5.4.1) of the admin
+    operator's with `outlet_id`, `name` and `signature`; every other element
+    is the genesis outlet's."""
     admin_text = scp_text_form(identifier_bytes(CTX_ADMIN))
-    created_at = 1_700_000_000
-    outlet_id, name = "kat-outlet", "KAT outlet"
     empty_array_hash = sha256(b"\x90")
-    v3_digest = sha256(
-        b"SCP-OUTLET-REGISTRATION-V3:",
-        var_field(outlet_id),
-        b"\x00",
-        b"\x01",
-        empty_array_hash,
-        var_field(name),
-        sha256(b"KAT outlet description"),
-        var_field(admin_text),
-        fixture_digest("outlet schema"),
-        fixture_digest("outlet implementation"),
-        empty_array_hash,
-        sha256(b"\x00"),
-        empty_array_hash,
-        u64(created_at),
-        fixture_digest("admin genesis head"),
-    )
-    signature = ecdsa_sign(admin_key.d, v3_digest)
     return mp_array(
         [
             mp_str(outlet_id),
@@ -4020,16 +4003,86 @@ def genesis_outlet_header() -> bytes:
             mp_bin(empty_array_hash),
             mp_none(),
             mp_bin(empty_array_hash),
-            mp_uint(created_at),
+            mp_uint(GENESIS_OUTLET_CREATED_AT),
             mp_bin(fixture_digest("admin genesis head")),
             mp_bin(signature),
         ]
     )
 
 
-def genesis_params() -> dict:
+def genesis_outlet_v3_digest(context_term: bytes) -> bytes:
+    """The genesis outlet's V3 digest under `context_term` (`05-contexts.md`
+    §5.4.1, "Signature scope")."""
+    admin_text = scp_text_form(identifier_bytes(CTX_ADMIN))
+    empty_array_hash = sha256(b"\x90")
+    assert len(context_term) == 32
+    return sha256(
+        b"SCP-OUTLET-REGISTRATION-V3:",
+        context_term,
+        var_field("kat-outlet"),
+        b"\x00",
+        b"\x01",
+        empty_array_hash,
+        var_field("KAT outlet"),
+        sha256(b"KAT outlet description"),
+        var_field(admin_text),
+        fixture_digest("outlet schema"),
+        fixture_digest("outlet implementation"),
+        empty_array_hash,
+        sha256(b"\x00"),
+        empty_array_hash,
+        u64(GENESIS_OUTLET_CREATED_AT),
+        fixture_digest("admin genesis head"),
+    )
+
+
+def genesis_outlet_term(unsigned_entries: list[bytes]) -> dict:
+    """A genesis outlet's context term (`05-contexts.md` §5.4.1): `c_0` is the
+    RFC 8785 form of the genesis `ContextParams` whose `outlets` are
+    `unsigned_entries`, each header with its signature replaced by 64 zero
+    bytes; `rest_digest_0` is `rest_digest` with `params_hash` replaced by
+    SHA-256(`c_0`)."""
+    for entry in unsigned_entries:
+        assert entry[-66:-64] == b"\xc4\x40" and entry[-64:] == bytes(64)
+    c_0 = jcs(genesis_params([entry.hex() for entry in unsigned_entries]))
+    params_hash_0 = sha256(c_0)
+    set_digest = sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", genesis_operator_set())
+    rest_digest_0 = sha256(b"SCP-CONTEXT-GENESIS-REST-V1:", genesis_rest_with(params_hash_0))
+    term = sha256(b"SCP-OUTLET-GENESIS-CONTEXT-V1:", set_digest, rest_digest_0)
+    return {
+        "c_0": c_0,
+        "params_hash_0": params_hash_0,
+        "set_digest": set_digest,
+        "rest_digest_0": rest_digest_0,
+        "term": term,
+    }
+
+
+def genesis_outlet() -> dict:
+    """The genesis outlet: its header, which the genesis `ContextParams` list
+    in `outlets`, signed by the admin operator under the genesis term
+    (`05-contexts.md` §5.4.1)."""
+    unsigned = outlet_header("kat-outlet", "KAT outlet", bytes(64))
+    term = genesis_outlet_term([unsigned])
+    digest = genesis_outlet_v3_digest(term["term"])
+    signature = ecdsa_sign(REF_KEY_1.d, digest)
+    assert ecdsa_verify(REF_KEY_1.point, digest, signature)
+    header = outlet_header("kat-outlet", "KAT outlet", signature)
+    assert header[:-64] == unsigned[:-64]
+    return {"header": header, "digest": digest, "signature": signature, **term}
+
+
+def genesis_outlet_header() -> bytes:
+    """The genesis outlet's `OutletRegistrationHeader` bytes (`05-contexts.md`
+    §5.4.1), which the genesis `ContextParams` list in `outlets`."""
+    return genesis_outlet()["header"]
+
+
+def genesis_params(outlets: list[str] | None = None) -> dict:
     """The 38 fields of the Vector 101 and 111 context's genesis `ContextParams`
-    (`05-contexts.md` §5.12.3.5). `roles` lists no built-in role (§5.5.1)."""
+    (`05-contexts.md` §5.12.3.5). `roles` lists no built-in role (§5.5.1).
+    `outlets` replaces the signed genesis outlet's entry, as `c_0` does
+    (§5.4.1)."""
     ceiling = sorted(
         [
             "governance:propose",
@@ -4052,7 +4105,7 @@ def genesis_params() -> dict:
         "ceiling_policy": "Immutable",
         "promotion_policy": "NoPromotion",
         "roles": [],
-        "outlets": [genesis_outlet_header().hex()],
+        "outlets": [genesis_outlet_header().hex()] if outlets is None else outlets,
         "outlet_registration_policy": {"rules": []},
         "ttl": 3600,
         "memory_scope": "Full",
@@ -4206,6 +4259,28 @@ def check_standing_pair(parsed: dict, pair: tuple[bytes, bytes] | None) -> None:
         assert len(parsed["tail"]) == 96, "standing pair: id_lo is not an operator, so the record needs a consent tail"
 
 
+def genesis_operator_set() -> bytes:
+    """Vector 101's `operator_set` (`05-contexts.md` §5.16.6)."""
+    order = sorted(vector_101_operators())
+    operator_set = u32(2) + u32(len(order)) + b"".join(order) + identifier_bytes(CTX_ADMIN)
+    assert len(operator_set) == 40 + 32 * len(order)
+    return operator_set
+
+
+def genesis_rest_with(params_hash: bytes) -> bytes:
+    """Vector 101's `genesis_rest` with `params_hash` (`05-contexts.md`
+    §5.16.6); a genesis outlet's term reads it with SHA-256(`c_0`) (§5.4.1)."""
+    ops = vector_101_operators()
+    assert len(params_hash) == 32
+    genesis_rest = params_hash
+    for op in sorted(ops):
+        role = ops[op][0].encode()
+        assert 1 <= len(role) <= 64
+        genesis_rest += ops[op][2] + u8(len(role)) + role
+    genesis_rest += identifier_bytes(CTX_ADMIN) + bytes(32) + u8(0) + u64(CONTEXT_CREATED_AT)
+    return genesis_rest + fixture_digest("genesis nonce")
+
+
 def vector_101_genesis() -> dict:
     """Vector 101's genesis record, the one §25.37's context is founded from
     (`05-contexts.md` §5.16.4, §5.16.6): `operator_set`, `genesis_rest`,
@@ -4214,16 +4289,8 @@ def vector_101_genesis() -> dict:
     change to the genesis construction reaches them all."""
     ops = vector_101_operators()
     order = sorted(ops)
-    admin = identifier_bytes(CTX_ADMIN)
-    operator_set = u32(2) + u32(len(order)) + b"".join(order) + admin
-    assert len(operator_set) == 40 + 32 * len(order)
-    genesis_rest = sha256(context_params_c())
-    for op in order:
-        role = ops[op][0].encode()
-        assert 1 <= len(role) <= 64
-        genesis_rest += ops[op][2] + u8(len(role)) + role
-    genesis_rest += admin + bytes(32) + u8(0) + u64(CONTEXT_CREATED_AT)
-    genesis_rest += fixture_digest("genesis nonce")
+    operator_set = genesis_operator_set()
+    genesis_rest = genesis_rest_with(sha256(context_params_c()))
     set_digest = sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", operator_set)
     rest_digest = sha256(b"SCP-CONTEXT-GENESIS-REST-V1:", genesis_rest)
     genesis_hash = sha256(b"SCP-CONTEXT-GENESIS-V2:", set_digest, rest_digest)
@@ -4532,56 +4599,42 @@ def emit_founding_region_and_close() -> None:
         emit_hex(f"vector_111.assignment_digest_{ops[op][0]}", assignments[op][0])
         emit_hex(f"vector_111.assignment_{ops[op][0]}", assignments[op][1])
 
-    # The genesis outlet's registration header (§5.4.1).
-    outlet_id, name = "kat-outlet", "KAT outlet"
-    description_hash = sha256(b"KAT outlet description")
-    empty_array_hash = sha256(b"\x90")
-    schema_hash = fixture_digest("outlet schema")
-    implementation_hash = fixture_digest("outlet implementation")
-    v3_digest = sha256(
-        b"SCP-OUTLET-REGISTRATION-V3:",
-        var_field(outlet_id),
-        b"\x00",
-        b"\x01",
-        empty_array_hash,
-        var_field(name),
-        description_hash,
-        var_field(admin_text),
-        schema_hash,
-        implementation_hash,
-        empty_array_hash,
-        sha256(b"\x00"),
-        empty_array_hash,
-        u64(created_at),
-        ops[admin][2],
-    )
-    outlet_signature = ecdsa_sign(admin_key.d, v3_digest)
+    # The genesis outlet's registration header (§5.4.1), signed under the
+    # genesis term, not under genesis_hash, which commits the signature.
+    outlet = genesis_outlet()
+    header, v3_digest, outlet_signature = outlet["header"], outlet["digest"], outlet["signature"]
+    assert outlet["set_digest"] == genesis["set_digest"]
     assert ecdsa_verify(admin_key.point, v3_digest, outlet_signature)
-    header = mp_array(
+    # Refusal: the header under genesis_hash, the term of a header a Commit
+    # after genesis carries.
+    under_genesis_hash = genesis_outlet_v3_digest(genesis_hash)
+    assert not ecdsa_verify(admin_key.point, under_genesis_hash, outlet_signature)
+    # Refusal: the header under the term of a sibling record whose outlets
+    # list alone differs, here by a second genesis outlet.
+    sibling = genesis_outlet_term(
         [
-            mp_str(outlet_id),
-            mp_uint(0),
-            mp_uint(1),
-            mp_array([]),
-            mp_str(name),
-            mp_bin(description_hash),
-            mp_str(admin_text),
-            mp_bin(schema_hash),
-            mp_bin(implementation_hash),
-            mp_bin(empty_array_hash),
-            mp_none(),
-            mp_bin(empty_array_hash),
-            mp_uint(created_at),
-            mp_bin(ops[admin][2]),
-            mp_bin(outlet_signature),
+            outlet_header("kat-outlet", "KAT outlet", bytes(64)),
+            outlet_header("kat-outlet-sibling", "KAT outlet sibling", bytes(64)),
         ]
     )
+    assert sibling["set_digest"] == outlet["set_digest"]
+    assert sibling["term"] != outlet["term"]
+    under_sibling = genesis_outlet_v3_digest(sibling["term"])
+    assert not ecdsa_verify(admin_key.point, under_sibling, outlet_signature)
     assert json.loads(c)["outlets"] == [header.hex()]
     emit("vector_111.context_params_len", len(c))
     emit("vector_111.context_params", c.decode())
     emit_hex("vector_111.params_hash", sha256(c))
+    emit_hex("vector_111.params_hash_0", outlet["params_hash_0"])
+    emit_hex("vector_111.rest_digest_0", outlet["rest_digest_0"])
+    emit_hex("vector_111.genesis_outlet_term", outlet["term"])
     emit_hex("vector_111.outlet_v3_digest", v3_digest)
     emit_hex("vector_111.outlet_signature", outlet_signature)
+    emit_hex("vector_111.outlet_header", header)
+    emit_hex("vector_111.outlet_digest_under_genesis_hash", under_genesis_hash)
+    emit_hex("vector_111.sibling_rest_digest_0", sibling["rest_digest_0"])
+    emit_hex("vector_111.sibling_outlet_term", sibling["term"])
+    emit_hex("vector_111.outlet_digest_under_sibling_term", under_sibling)
 
     # The F = 4 founding leaves.
     leaves: list[bytes] = []
