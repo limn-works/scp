@@ -218,6 +218,11 @@ struct State {
     /// only in the event that drops it (R8), so this is the one place a
     /// reader finds the entry once later events stand above it.
     compromised: BTreeMap<[u8; 33], (u64, u64)>,
+    /// Every key an event dropped, in any condition other than `Current`,
+    /// and the dropping event's position. A key list names a dropped key
+    /// only in the event that drops it (R8), and a key's drop is final in
+    /// every role (§9.7.4.2 **Installation**), so each key has one.
+    dropped: BTreeMap<[u8; 33], u64>,
 }
 
 impl ValidatedChain {
@@ -231,6 +236,7 @@ impl ValidatedChain {
                 points: ListedPoints::default(),
                 fixed: BTreeMap::new(),
                 compromised: BTreeMap::new(),
+                dropped: BTreeMap::new(),
             }),
         };
         chain.record(accepted);
@@ -259,6 +265,7 @@ impl ValidatedChain {
             self.state.fixed.entry(*commitment).or_insert(position);
         }
         for entry in &accepted.effect.dropped_keys {
+            self.state.dropped.entry(entry.key).or_insert(position);
             if entry.condition == KeyCondition::Compromised {
                 self.state
                     .compromised
@@ -276,6 +283,21 @@ impl ValidatedChain {
     #[must_use]
     pub fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
         self.state.compromised.get(key).map(|(from, _)| *from)
+    }
+
+    /// The position of the event of the chain that drops `key`, a SEC1
+    /// compressed point, in a condition other than `Current`, when that
+    /// position is above `after`; `None` otherwise, `after` at or past the
+    /// head included. A key list names a dropped key only in the event that
+    /// drops it (§9.7.4.2 R8), so that event is the first one that lists the
+    /// key other than `Current`. One map lookup, whatever the chain's length.
+    #[must_use]
+    pub(crate) fn first_drop_after(&self, key: &[u8; 33], after: u64) -> Option<u64> {
+        self.state
+            .dropped
+            .get(key)
+            .copied()
+            .filter(|position| *position > after)
     }
 
     /// The identifier the chain's inception recomputes to.
@@ -508,6 +530,7 @@ impl ValidatedChain {
                 points: self.state.points.through(position),
                 fixed: filter_positions(&self.state.fixed, position, |at| *at),
                 compromised: filter_positions(&self.state.compromised, position, |(_, at)| *at),
+                dropped: filter_positions(&self.state.dropped, position, |at| *at),
             }),
         })
     }

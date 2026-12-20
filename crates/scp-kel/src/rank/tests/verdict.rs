@@ -14,8 +14,8 @@ use super::super::{
 use scp_did::Identifier;
 
 use super::chain_support::{
-    Ring, current, digest_of, group, identifier_of, key_state_on, point, sign_inception, sign_on,
-    signed_of, v41, v41_changed, v41_v50, v41_v54, v41_v55, vector,
+    Ring, current, digest_of, group, host, identifier_of, key_state_on, point, sign_inception,
+    sign_on, signed_of, v41, v41_changed, v41_v50, v41_v54, v41_v55, vector,
 };
 use super::fixtures::{
     self, TestResult, V41_IDENTIFIER, V41_PREIMAGE, V50_DIGEST, V54_DIGEST, V55_DIGEST,
@@ -1699,5 +1699,237 @@ fn refused_tie_records_no_prefix_and_round_trips() -> TestResult {
         stored,
         a.unit_lens.iter().sum::<u64>() + set.retained_bytes()
     );
+    Ok(())
+}
+
+/// The resolved state a first contact adopts for `branch`, served by two
+/// exhausted sources under two operator keys.
+fn resolved_of(branch: &Branch) -> Result<ResolvedState, Error> {
+    let result = run(None, &two_sources(&[branch]))?;
+    Ok(key_state(&result)?.clone())
+}
+
+/// `entry` listed in `condition`, a `Compromised` entry naming `at` as its
+/// `from`, as §9.12 step 1 has a controller write it.
+fn listed(entry: KeyEntry, condition: KeyCondition, at: u64) -> KeyEntry {
+    KeyEntry {
+        condition,
+        compromised_from: if condition == KeyCondition::Compromised {
+            at
+        } else {
+            0
+        },
+        ..entry
+    }
+}
+
+/// The branch's one `Current` entry in `role`.
+fn current_in(branch: &Branch, role: EntryRole) -> Result<KeyEntry, Error> {
+    Ok(*branch
+        .snapshot
+        .keys
+        .iter()
+        .find(|entry| entry.role == role && entry.condition == KeyCondition::Current)
+        .ok_or("a Current entry in the role")?)
+}
+
+/// Appends a root-signed `KeyState` listing `entries`, with an interval no
+/// other event of these tests carries, and keeps its `Current` entries as
+/// the standing snapshot (§9.7.4.2 R8).
+fn push_key_state(branch: &mut Branch, keys: &Keys, entries: Vec<KeyEntry>) -> TestResult {
+    let mut snapshot = branch.snapshot.clone();
+    snapshot.keys = entries;
+    snapshot.witnessing_interval = 20_000 + u32::try_from(branch.base.len())?;
+    let preimage = key_state_on(&branch.base, snapshot.clone());
+    let unit = keys.sign(&branch.base, &preimage)?;
+    branch.append(&preimage, unit, branch.base.root.clone())?;
+    branch.snapshot = super::current_only(&snapshot);
+    Ok(())
+}
+
+/// Vector 41, a `KeyState` installing host key `host` at 1, a `KeyState`
+/// listing it in `condition` at 2, which installs a successor host key
+/// beside a `Superseded` drop (R3), and one more `KeyState` at 3, so the
+/// drop sits below the head.
+fn host_dropped_at_2(
+    keys: &mut Keys,
+    condition: KeyCondition,
+) -> Result<(Branch, [u8; 33]), Error> {
+    let host_key = keys.point("k3-host");
+    let wrap_key = keys.point("k3-host-wrap");
+    let successor = host(
+        keys.point("k3-successor-host"),
+        keys.point("k3-successor-host-wrap"),
+        KeyCondition::Current,
+    );
+    let mut branch = Branch::of(keys, &[], 0)?;
+    let root = current_in(&branch, EntryRole::RootMember)?;
+    let active = current_in(&branch, EntryRole::Active)?;
+    let installed = host(host_key, wrap_key, KeyCondition::Current);
+    push_key_state(&mut branch, keys, vec![root, active, installed])?;
+    let mut dropping = vec![root, active];
+    if condition == KeyCondition::Superseded {
+        dropping.push(successor);
+    }
+    dropping.push(listed(installed, condition, 2));
+    push_key_state(&mut branch, keys, dropping)?;
+    let standing = branch.snapshot.keys.clone();
+    push_key_state(&mut branch, keys, standing)?;
+    Ok((branch, host_key))
+}
+
+/// K1: the sequence of the inception's digest, of a middle event's and of
+/// the head's.
+///
+/// Mutant (run, then restored): `sequence_of` returns `head_sequence()`
+/// always, so the inception and the middle event read 3.
+#[test]
+fn sequence_of_reads_inception_middle_and_head() -> TestResult {
+    let mut keys = Keys::new()?;
+    let o = Branch::of(
+        &mut keys,
+        &[Kind::KeyState, Kind::KeyState, Kind::KeyState],
+        0,
+    )?;
+    let state = resolved_of(&o)?;
+    assert_eq!(state.sequence_of(&o.digests[0]), Ok(0));
+    assert_eq!(state.sequence_of(&o.digests[2]), Ok(2));
+    assert_eq!(state.sequence_of(&state.head_digest()), Ok(3));
+    assert_eq!(state.head_sequence(), 3);
+    Ok(())
+}
+
+/// K1: an event on a fork the resolution did not adopt is not on the
+/// resolved chain, and the error is the one `key_state_at` returns.
+///
+/// Mutant (run, then restored): a miss returns `Ok(0)`.
+#[test]
+fn sequence_of_digest_on_unadopted_fork_is_not_on_chain() -> TestResult {
+    let mut keys = Keys::new()?;
+    let adopted = Branch::of(&mut keys, &[Kind::KeyState, Kind::KeyState], 0)?;
+    let fork = Branch::of(&mut keys, &[Kind::KeyState], 1)?;
+    let state = resolved_of(&adopted)?;
+    let miss = crate::NotOnChain {
+        digest: fork.head(),
+    };
+    assert_eq!(state.sequence_of(&fork.head()), Err(miss));
+    assert_eq!(
+        state.key_state_at(&fork.head()).map(|_| ()),
+        Err(miss),
+        "the same error key_state_at returns"
+    );
+    Ok(())
+}
+
+/// K2: a chain with no `RootRecovery` has none.
+#[test]
+fn latest_root_recovery_none_without_recovery() -> TestResult {
+    let mut keys = Keys::new()?;
+    let o = Branch::of(
+        &mut keys,
+        &[Kind::KeyState, Kind::Reveal, Kind::KeyState],
+        0,
+    )?;
+    assert_eq!(resolved_of(&o)?.latest_root_recovery(), None);
+    Ok(())
+}
+
+/// K2: of a `{CoSigns}` recovery at 1 and a `{Lost}` recovery at 3, the
+/// later.
+///
+/// Mutant (run, then restored): the first recovery in place of the last,
+/// which reads 1.
+#[test]
+fn latest_root_recovery_takes_the_later_of_two() -> TestResult {
+    let mut keys = Keys::new()?;
+    let o = Branch::of(
+        &mut keys,
+        &[Kind::CoSigns, Kind::KeyState, Kind::Lost, Kind::KeyState],
+        0,
+    )?;
+    assert_eq!(resolved_of(&o)?.latest_root_recovery(), Some(3));
+    Ok(())
+}
+
+/// K3: an `#active` key and a host key the log keeps `Current` have no
+/// non-`Current` listing.
+#[test]
+fn first_non_current_after_none_while_current() -> TestResult {
+    let mut keys = Keys::new()?;
+    let host_key = keys.point("k3-kept-host");
+    let wrap_key = keys.point("k3-kept-host-wrap");
+    let mut o = Branch::of(&mut keys, &[], 0)?;
+    let root = current_in(&o, EntryRole::RootMember)?;
+    let active = current_in(&o, EntryRole::Active)?;
+    let installed = host(host_key, wrap_key, KeyCondition::Current);
+    push_key_state(&mut o, &keys, vec![root, active, installed])?;
+    push_key_state(&mut o, &keys, vec![root, active, installed])?;
+    let state = resolved_of(&o)?;
+    assert_eq!(state.first_non_current_after(&active.key, 0), None);
+    assert_eq!(state.first_non_current_after(&host_key, 0), None);
+    Ok(())
+}
+
+/// K3: a key dropped `Superseded`, `Retired` or `Compromised` at 2, with a
+/// `KeyState` standing above the drop, reads 2 from any position before it.
+///
+/// Mutant (run, then restored): `record` keeps only `Compromised` drops,
+/// as the `compromised` record does, so `Superseded` and `Retired` read
+/// `None`.
+#[test]
+fn first_non_current_after_names_superseded_retired_and_compromised_drops() -> TestResult {
+    for condition in [
+        KeyCondition::Superseded,
+        KeyCondition::Retired,
+        KeyCondition::Compromised,
+    ] {
+        let mut keys = Keys::new()?;
+        let (o, host_key) = host_dropped_at_2(&mut keys, condition)?;
+        let state = resolved_of(&o)?;
+        assert_eq!(state.head_sequence(), 3);
+        assert_eq!(
+            state.first_non_current_after(&host_key, 0),
+            Some(2),
+            "{condition:?}"
+        );
+        assert_eq!(
+            state.first_non_current_after(&host_key, 1),
+            Some(2),
+            "{condition:?}"
+        );
+    }
+    Ok(())
+}
+
+/// K3: a drop at or before `after` is not after it, and a prefix through a
+/// position before the drop records no drop.
+///
+/// Mutants (each run, then restored): `>=` in place of `>` on `after`,
+/// which reads 2 from `after` = 2; `prefix` keeping every drop, which reads
+/// 2 on the prefix through 1.
+#[test]
+fn first_non_current_after_ignores_drops_at_or_before_after() -> TestResult {
+    let mut keys = Keys::new()?;
+    let (o, host_key) = host_dropped_at_2(&mut keys, KeyCondition::Superseded)?;
+    let state = resolved_of(&o)?;
+    assert_eq!(state.first_non_current_after(&host_key, 2), None);
+    let through_1 = o.chain.prefix(1).ok_or("a prefix through 1")?;
+    assert_eq!(through_1.first_drop_after(&host_key, 0), None);
+    let through_2 = o.chain.prefix(2).ok_or("a prefix through 2")?;
+    assert_eq!(through_2.first_drop_after(&host_key, 0), Some(2));
+    Ok(())
+}
+
+/// K3: `after` at or past the head reads `None`.
+#[test]
+fn first_non_current_after_none_at_head() -> TestResult {
+    let mut keys = Keys::new()?;
+    let (o, host_key) = host_dropped_at_2(&mut keys, KeyCondition::Compromised)?;
+    let state = resolved_of(&o)?;
+    assert_eq!(
+        state.first_non_current_after(&host_key, state.head_sequence()),
+        None
+    );
+    assert_eq!(state.first_non_current_after(&host_key, u64::MAX), None);
     Ok(())
 }

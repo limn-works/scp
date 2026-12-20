@@ -339,6 +339,52 @@ impl ResolvedState {
     }
 }
 
+/// Three facts about the resolved chain that `05-contexts.md` §5.16.5 "Host
+/// assignment" composes into its void rule: the position of a key-state
+/// head, the latest `RootRecovery`, and the first event after a position
+/// that lists a key other than `Current`. Each states a fact of one log and
+/// no rule of a context; the rule's one composition is scp-protocol's.
+impl ResolvedState {
+    /// The sequence of the resolved chain's event whose preimage digest
+    /// (`09-security-model.md` §9.5.1) is `digest`.
+    ///
+    /// # Errors
+    ///
+    /// [`NotOnChain`](crate::NotOnChain), as
+    /// [`key_state_at`](Self::key_state_at) returns it, where no event of
+    /// the resolved chain has that digest.
+    pub fn sequence_of(&self, digest: &[u8; 32]) -> Result<u64, crate::NotOnChain> {
+        self.chain
+            .events()
+            .find(|event| event.digest == *digest)
+            .map(|event| event.sequence)
+            .ok_or(crate::NotOnChain { digest: *digest })
+    }
+
+    /// The sequence of the last `RootRecovery` event on the resolved chain,
+    /// or `None` when the chain holds none.
+    #[must_use]
+    pub fn latest_root_recovery(&self) -> Option<u64> {
+        self.chain
+            .events()
+            .filter(|event| event.kind == crate::EventKind::RootRecovery)
+            .map(|event| event.sequence)
+            .last()
+    }
+
+    /// The smallest sequence above `after` of an event of the resolved
+    /// chain that lists `key`, a SEC1 compressed point, in a condition other
+    /// than `Current`, or `None` when none does, `after` at or past the head
+    /// included. A key list names a dropped key only in the event that drops
+    /// it (`09-security-model.md` §9.7.4.2 R8), and a key's drop is final in
+    /// every role (§9.7.4.2 **Installation**). One lookup, whatever the
+    /// chain's length.
+    #[must_use]
+    pub fn first_non_current_after(&self, key: &[u8; 33], after: u64) -> Option<u64> {
+        self.chain.first_drop_after(key, after)
+    }
+}
+
 /// Classifies one resolution under R9, R11, R12 and R14.
 ///
 /// 1. Each source's units go through [`validate_entry`]. An inception that
