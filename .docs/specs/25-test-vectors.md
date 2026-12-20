@@ -3438,3 +3438,69 @@ evidence (off-shape, misconduct): 4248 bytes; evidence_hash
 evidence (honest, no misconduct): 4248 bytes; evidence_hash
   0x3144cbbd36102ab2bd6dd58bfc8d1017c8ad6b33eed0e7b706b1cdb0158c6824
 ```
+
+## 25.38 Submissions, Record Signatures, Answers and Address Records (`05-contexts.md` §5.16.5, §5.16.7)
+
+### Vector 115: submissions in Vector 101's context
+
+Submissions to Vector 101's context, whose `genesis_hash` the generator takes from Vector 101's genesis body. Each names `head_position` 2 and, as `head_entry_digest`, the fixture "submission head entry".
+
+The application message is kind 0x02, class 0, from the member operator's leaf 1 at `sender_seq` 0, with an empty `side`, so `side_hash` is SHA-256 of no bytes. Its `mls` is an RFC 9420 `PrivateMessage` (version 1, wire format 2) in Vector 112's group, epoch 1, `content_type` application (1), whose `authenticated_data` is `ad` alone (99 bytes, under the two-byte size 0x4063). Its two encrypted fields are fixed bytes, as in Vector 112: `encrypted_sender_data` is the fixture "submission encrypted sender data" and the content ciphertext is SHA-256(`SCP test vector submission ciphertext`) twice. `submission_hash` is SHA-256 of the submission bytes.
+
+The Commit is kind 0x01, class 3, `sender_seq` 1. Its `side` carries the 23-byte ASCII `welcome` `SCP test vector welcome`, an empty `reseat_request` and an empty `rejoin_proofs`.
+
+```
+genesis_hash:
+  0x1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7
+head_entry_digest:
+  0x63f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f535
+application message ad (99 bytes):
+  5343502d5355424d49542d41442d56313a0200000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000
+  000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+application message mls (246 bytes):
+  0001000220790c1b078b3404ac66ee4ae3f496b15af8fa2742f42fe4672e52f2c2fe422c7900000000000000010140635343502d5355424d49542d41442d5631
+  3a0200000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000000000e3b0c44298fc1c149afbf4c899
+  6fb92427ae41e4649b934ca495991b7852b855208fc5dbcb5c0697551aea259361686cf8d73de06a699e848d3aa1cd662b77a1ae404059a925b71b227d22142c
+  fad486b68adbed5c2e628c345ef33f34c8b211ce268359a925b71b227d22142cfad486b68adbed5c2e628c345ef33f34c8b211ce2683
+application message submission (333 bytes):
+  0102001d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff0731
+  43cd4000000001000000000000000000000000000000f60001000220790c1b078b3404ac66ee4ae3f496b15af8fa2742f42fe4672e52f2c2fe422c7900000000
+  000000010140635343502d5355424d49542d41442d56313a0200000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283
+  f5350000000000000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855208fc5dbcb5c0697551aea259361686cf8d73de06a69
+  9e848d3aa1cd662b77a1ae404059a925b71b227d22142cfad486b68adbed5c2e628c345ef33f34c8b211ce268359a925b71b227d22142cfad486b68adbed5c2e
+  628c345ef33f34c8b211ce2683
+application message submission_hash:
+  0x0900dc08cce7ea381cea7d415dcc3299432ac18c0074f77e64073f4b8e7a8010
+Commit side (35 bytes):
+  00000017534350207465737420766563746f722077656c636f6d650000000000000000
+Commit side_hash:
+  0xb742dba4902efa035ed9771ba34e5b74074e043f07ea43ce0d616f66dfb9f793
+Commit ad (99 bytes):
+  5343502d5355424d49542d41442d56313a0103000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000
+  000001b742dba4902efa035ed9771ba34e5b74074e043f07ea43ce0d616f66dfb9f793
+```
+
+### Vector 116: a subscriber envelope
+
+A subscriber submission (`05-contexts.md` §5.16.5) to Vector 101's context: kind 0x02, class 0, `leaf_index` 0, `sender_seq` 0, an empty `side`, and a subscriber envelope as its `mls`. The subscriber's identifier is SHA-256(`SCP test vector identifier subscriber`), its `key_state_head` the fixture "subscriber key state head", and its `#active` key §25.2's tertiary key, which signs `subscriber_digest` under RFC 6979 with low `s`. `ad` names `head_position` 2 and Vector 115's `head_entry_digest`. The payload is the 34-byte ASCII `SCP test vector subscriber payload`.
+
+```
+subscriber:
+  0xd89962024d727b23e778fec4c92de1bb62ec37ce42fe270f268620446cd7dc8f
+key_state_head:
+  0xdf196cccc5ddebee9c43ddabbfb7a385147e526cec39f8c256c61fc51a2ad838
+ad (99 bytes):
+  5343502d5355424d49542d41442d56313a0200000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000
+  000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+subscriber_digest:
+  0x35ff5dd2776405cbc036fe2843da452b11d21f24398fe3dda7cf1d72dca27613
+signature:
+  a67d368c9e2807ee7d2afd75b5cb1b93a01e9f98d34376386b9c93af98c58fba278085cbe72671a61cf9443826fbb9beb973567d16dd38b599980da93ddbb066
+envelope (233 bytes):
+  5343502d5355424d49542d41442d56313a0200000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000
+  000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855df196cccc5ddebee9c43ddabbfb7a385147e526cec39f8c256c61fc51a
+  2ad838a67d368c9e2807ee7d2afd75b5cb1b93a01e9f98d34376386b9c93af98c58fba278085cbe72671a61cf9443826fbb9beb973567d16dd38b599980da93d
+  dbb06600000022534350207465737420766563746f722073756273637269626572207061796c6f6164
+submission_hash:
+  0x1cad66931b2d7f59c9d396419aa677fa43e29be91ec9f3d4d5291b75e14e7495
+```
