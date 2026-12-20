@@ -943,6 +943,43 @@ fn off_headless_the_refusal_reads_what_the_profile_offers() -> TestResult {
     Ok(())
 }
 
+// Off Headless, the refusal code reads the admission table: 1121 where it
+// admits another method, 1100 where it admits none (`03-identity.md`
+// §3.10.10). This build's table admits a caller-supplied FIDO2 token on
+// every profile, so the 1100 answer is reached through tables passed as
+// data.
+#[test]
+fn off_headless_a_table_that_admits_nothing_gives_1100() {
+    let software = PreRotationCustodyKind::InMemory;
+    for profile in [CustodyProfile::Desktop, CustodyProfile::Mobile] {
+        assert_eq!(
+            check_offer_off_headless(software, &profile, |_, _| false),
+            Err(IdentityError::NoIndependentSubstrate),
+            "{profile}"
+        );
+        assert_eq!(
+            check_offer_off_headless(software, &profile, |custody, _| {
+                custody == CustodyType::Passkey
+            }),
+            Err(IdentityError::MethodNotOfferedOnProfile),
+            "{profile}"
+        );
+        assert_eq!(
+            check_offer_off_headless(software, &profile, |custody, _| {
+                custody == CustodyType::Software
+            }),
+            Ok(CustodyType::Software),
+            "{profile}"
+        );
+        // A kind that declares no method is refused under every table.
+        assert_eq!(
+            check_offer_off_headless(PreRotationCustodyKind::Callback, &profile, |_, _| true),
+            Err(IdentityError::MethodNotOfferedOnProfile),
+            "{profile}"
+        );
+    }
+}
+
 // AC9.
 #[tokio::test]
 async fn scp_identity_holds_handles_and_the_commitment_list() -> TestResult {
