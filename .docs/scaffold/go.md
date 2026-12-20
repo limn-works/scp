@@ -56,8 +56,9 @@ Rust → cbindgen → C header → cgo → Go
 ```rust
 // crates/scp-ffi/cbindgen/src/lib.rs
 
-/// Create a new SCP identity within one SCP instance, whose Supervisor
-/// owns the identity store and the node network (03-identity.md §3.10.10).
+/// Create a new SCP identity within one SCP instance, whose bridge instance's
+/// identity registry owns the identity store and the node network
+/// (03-identity.md §3.10.10).
 /// Returns an opaque handle. Caller must free with scp_identity_free().
 #[no_mangle]
 pub extern "C" fn scp_identity_create(
