@@ -38,7 +38,7 @@ use scp_protocol::context::membership::{
 };
 use scp_protocol::context::outlets::interface::OutletInterface;
 use scp_protocol::context::params::GovernanceModel;
-use scp_protocol::context::params::OutletRegistration;
+use scp_protocol::context::params::OutletRegistrationTerms;
 use scp_protocol::context::roles::{Capability, ContextRoleState, RoleStateError};
 use scp_protocol::context::{ContextError, ContextParams, ContextState};
 use scp_protocol::economy::budget::MemberBudgetTracker;
@@ -760,7 +760,7 @@ pub struct ContextSnapshot {
     pub ttl_deadline_secs: Option<u64>,
     /// Dynamically registered outlets (beyond initial `ContextParams.outlets`).
     #[serde(default)]
-    pub registered_outlets: Vec<OutletRegistration>,
+    pub registered_outlets: Vec<OutletRegistrationTerms>,
     /// Members excluded from future CEK wrapping (`Revoke { access: AccessScope::Write }`).
     /// These members won't receive new content keys but retain access to
     /// historical content encrypted before the revocation (ADR-038, §9.17).
@@ -1434,7 +1434,7 @@ pub struct GovernanceState {
     /// Pending economic policy change awaiting notification period (§19.3).
     pub pending_economic_policy_change: Option<PendingEconomicPolicyChange>,
     /// Dynamically registered outlets (beyond initial `ContextParams.outlets`).
-    pub registered_outlets: Vec<OutletRegistration>,
+    pub registered_outlets: Vec<OutletRegistrationTerms>,
     /// Established cross-context outlet interfaces (§6.2).
     pub outlet_interfaces: Vec<OutletInterface>,
     /// Pruning policy override (ADR-030 §6).
@@ -2137,7 +2137,7 @@ pub enum OutletRegistrySeed {
     AwaitingLeafReplication,
 }
 
-/// Rejects an `OutletRegistration` set that
+/// Rejects an `OutletRegistrationTerms` set that
 /// `scp_protocol::context::outlets::registry::register_outlet` would refuse.
 ///
 /// Every runtime path that installs a whole set of registrations into a
@@ -2160,15 +2160,15 @@ pub enum OutletRegistrySeed {
 ///
 /// `governance_helpers::execute_register_outlet` installs ONE registration
 /// rather than a set, and runs the same three checks against the live registry:
-/// the [`MAX_REGISTERED_OUTLETS`] bound, `OutletRegistration::validate_registrable`,
+/// the [`MAX_REGISTERED_OUTLETS`] bound, `OutletRegistrationTerms::validate_registrable`,
 /// and a duplicate-`outlet_id` rejection. Those five paths are every writer of
 /// `GovernanceState::registered_outlets` the runtime has, so no path puts an
-/// `OutletRegistration` into a context's live registry without running the
+/// `OutletRegistrationTerms` into a context's live registry without running the
 /// checks (GitHub #2250).
 ///
 /// Three checks run here, in this order:
 /// 1. The per-context registry cap, [`MAX_REGISTERED_OUTLETS`].
-/// 2. `OutletRegistration::validate_registrable` on each registration — the
+/// 2. `OutletRegistrationTerms::validate_registrable` on each registration — the
 ///    §5.4.2 Query cost floor, both JSON Schemas, the §6.2/§9.2.1 schema
 ///    specificity floor, and the operator DID. Without this check the caller
 ///    installs into the live authorization registry whatever the parameters,
@@ -2185,7 +2185,7 @@ pub enum OutletRegistrySeed {
 /// Returns the message naming the failed check and the outlet id it failed on.
 /// Each caller wraps that message in the error type its own path returns.
 pub fn validate_outlet_registry_set(
-    outlets: &[OutletRegistration],
+    outlets: &[OutletRegistrationTerms],
     origin: &str,
 ) -> Result<(), String> {
     if outlets.len() > MAX_REGISTERED_OUTLETS {
@@ -2199,7 +2199,7 @@ pub fn validate_outlet_registry_set(
     for outlet in outlets {
         outlet.validate_registrable().map_err(|e| {
             format!(
-                "{origin} outlet {:?} is not a registrable OutletRegistration: {e}",
+                "{origin} outlet {:?} is not a registrable OutletRegistrationTerms: {e}",
                 outlet.outlet_id,
             )
         })?;
@@ -2228,7 +2228,7 @@ pub fn validate_outlet_registry_set(
 /// Returns [`ContextCreationError::CreationFailed`] naming the failed check and
 /// the outlet id it failed on.
 pub(crate) fn validate_genesis_outlets(
-    outlets: &[OutletRegistration],
+    outlets: &[OutletRegistrationTerms],
 ) -> Result<(), ContextCreationError> {
     validate_outlet_registry_set(outlets, "genesis").map_err(ContextCreationError::CreationFailed)
 }

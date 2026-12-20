@@ -227,7 +227,7 @@ impl From<ParamsRejection> for ContextCreationError {
 #[cfg(any(test, feature = "testing"))]
 pub mod failing {
     use scp_did::DID;
-    use scp_protocol::context::outlets::{OutletKind, OutletRegistration, OutletSchema};
+    use scp_protocol::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
     use scp_protocol::context::params::TemplateId;
     use scp_protocol::context::roles::{Capability, RoleDefinition};
     use scp_protocol::context::{
@@ -415,9 +415,11 @@ pub mod failing {
         #[must_use]
         pub(crate) fn property_free_outlet(base: ContextParams) -> ContextParams {
             ContextParams {
-                outlets: vec![OutletRegistration {
+                outlets: vec![OutletRegistrationTerms {
                     outlet_id: "weather".to_owned(),
                     kind: OutletKind::Action,
+                    reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+                    declared_capabilities: Vec::new(),
                     name: "weather".to_owned(),
                     description: "genesis outlet fixture".to_owned(),
                     schema: OutletSchema {
@@ -431,7 +433,6 @@ pub mod failing {
                     operator_did: "did:dht:z6MkOperator".into(),
                     cost: None,
                     registered_at: 0,
-                    signature: Vec::new(),
                 }],
                 ..base
             }

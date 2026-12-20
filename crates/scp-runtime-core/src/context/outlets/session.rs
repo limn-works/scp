@@ -412,9 +412,7 @@ mod tests {
 
     use super::*;
     use scp_protocol::context::ContextParams;
-    use scp_protocol::context::outlets::registry::{
-        OutletRegistration, OutletSchema, register_outlet,
-    };
+    use scp_protocol::context::outlets::{OutletRegistrationTerms, OutletSchema, register_outlet};
     use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
 
     // -----------------------------------------------------------------------
@@ -495,9 +493,11 @@ mod tests {
         registrant_did: &str,
     ) -> OutletRegistry {
         let mut registry = OutletRegistry::new();
-        let registration = OutletRegistration {
+        let registration = OutletRegistrationTerms {
             outlet_id: "calculator".to_owned(),
             kind: scp_protocol::context::outlets::OutletKind::default(),
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Calculator".to_owned(),
             description: "A simple calculator".to_owned(),
             schema: OutletSchema {
@@ -522,7 +522,6 @@ mod tests {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: 0,
-            signature: Vec::new(),
         };
         register_outlet(&mut registry, role_state, registration, registrant_did).unwrap();
         registry
@@ -538,9 +537,11 @@ mod tests {
         kind: OutletKind,
     ) -> OutletRegistry {
         let mut registry = OutletRegistry::new();
-        let registration = OutletRegistration {
+        let registration = OutletRegistrationTerms {
             outlet_id: "calculator".to_owned(),
             kind,
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Calculator".to_owned(),
             description: "A simple calculator".to_owned(),
             schema: OutletSchema {
@@ -565,7 +566,6 @@ mod tests {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: 0,
-            signature: Vec::new(),
         };
         register_outlet(&mut registry, role_state, registration, registrant_did).unwrap();
         registry

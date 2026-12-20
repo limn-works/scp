@@ -500,7 +500,7 @@ mod tests {
     use crate::context::governance::{
         AccessScope, GovernanceAction, GovernanceProposal, ProposalStatus, VoteType, sign_vote,
     };
-    use crate::context::params::{Capability, ContextParams, OutletRegistration};
+    use crate::context::params::{Capability, ContextParams, OutletRegistrationTerms};
     use scp_did::DID;
 
     fn alice() -> DID {
@@ -609,9 +609,11 @@ mod tests {
     #[test]
     fn classify_register_outlet_is_no_mls_change() {
         let action = GovernanceAction::RegisterOutlet {
-            registration: Box::new(OutletRegistration {
+            registration: Box::new(OutletRegistrationTerms {
                 outlet_id: "search".to_owned(),
                 kind: crate::context::outlets::OutletKind::Action,
+                reads_context: crate::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
                 name: "search".to_owned(),
                 description: "Search outlet".to_owned(),
                 schema: crate::context::outlets::OutletSchema {
@@ -625,7 +627,6 @@ mod tests {
                 operator_did: "did:dht:z6MkTestOperator".into(),
                 cost: None,
                 registered_at: 0,
-                signature: Vec::new(),
             }),
         };
         assert_eq!(classify_action(&action), MlsImpact::NoMlsChange);

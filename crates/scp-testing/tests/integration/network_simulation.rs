@@ -856,8 +856,8 @@ async fn application_layer_demo() {
     use scp_core::context::governance::GovernanceAction;
     use scp_core::context::outlets::OutletKind;
     use scp_core::context::outlets::invoke::{OutletEconomyContext, invoke_outlet_aggregating};
-    use scp_core::context::outlets::registry::{
-        OutletRegistration, OutletRegistry, OutletSchema, register_outlet,
+    use scp_core::context::outlets::{
+        OutletRegistrationTerms, OutletRegistry, OutletSchema, register_outlet,
     };
     use scp_core::context::{
         Capability, ContextHandle, ContextMode, ContextParams, ContextState, context_id_bytes,
@@ -1132,9 +1132,11 @@ async fn application_layer_demo() {
 
     let mut registry = OutletRegistry::new();
 
-    let search_outlet = OutletRegistration {
+    let search_outlet = OutletRegistrationTerms {
         outlet_id: "search-web".to_owned(),
         kind: OutletKind::default(),
+        reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: "Web Search".to_owned(),
         description: "Search the web for information".to_owned(),
         schema: OutletSchema {
@@ -1161,16 +1163,17 @@ async fn application_layer_demo() {
         cost: None,
         message_catalog: Vec::new(),
         registered_at: 1_700_000_000,
-        signature: vec![],
     };
     let (search_id, _reg_event) =
         register_outlet(&mut registry, &role_state, search_outlet, ALICE_DID).unwrap();
     println!("  Registered outlet: 'Web Search' (id={search_id})");
     assert_eq!(registry.len(), 1);
 
-    let calc_outlet = OutletRegistration {
+    let calc_outlet = OutletRegistrationTerms {
         outlet_id: "calculator".to_owned(),
         kind: OutletKind::default(),
+        reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: "Calculator".to_owned(),
         description: "Perform arithmetic operations".to_owned(),
         schema: OutletSchema {
@@ -1197,7 +1200,6 @@ async fn application_layer_demo() {
         cost: None,
         message_catalog: Vec::new(),
         registered_at: 1_700_000_001,
-        signature: vec![],
     };
     let (calc_id, _) = register_outlet(&mut registry, &role_state, calc_outlet, ALICE_DID).unwrap();
     println!("  Registered outlet: 'Calculator' (id={calc_id})");

@@ -49,7 +49,7 @@ use scp_core::context::actor::CommandSigner;
 use scp_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
 use scp_core::context::governance::GovernanceAction;
 use scp_core::context::outlets::interface::OutletInterface;
-use scp_core::context::outlets::{OutletKind, OutletRegistration, OutletSchema};
+use scp_core::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
 use scp_core::context::params::GovernanceModel;
 use scp_core::context::persistence::ContextPersistence;
 use scp_core::context::providers::MerkleEventLogProvider;
@@ -331,11 +331,18 @@ async fn build_supervisor(
     ))
 }
 
-/// The translator outlet's registration, operated by `operator_did`.
-fn translator_registration(operator_did: &DID, registered_at: u64) -> OutletRegistration {
-    OutletRegistration {
+/// The translator outlet's registration terms, operated by `operator_did`.
+// Stub — see SCP-342: the template registers terms in its local registry and
+// `RegisterOutlet` reads no signature; members verify a signed body once
+// SCP-342 replaces this path.
+fn translator_registration(operator_did: &DID, registered_at: u64) -> OutletRegistrationTerms {
+    OutletRegistrationTerms {
         outlet_id: OUTLET_ID.to_owned(),
         kind: OutletKind::Action,
+        // The executor translates the text it is given and reads no context
+        // content, so it declares no read area and no capability.
+        reads_context: scp_core::context::outlets::ContextReadAreas::NONE,
+        declared_capabilities: Vec::new(),
         name: "Translator".to_owned(),
         description: "Translates text between languages".to_owned(),
         schema: OutletSchema::new(
@@ -364,12 +371,6 @@ fn translator_registration(operator_did: &DID, registered_at: u64) -> OutletRegi
         cost: None,
         message_catalog: vec![],
         registered_at,
-        // Stub — see SCP-OUT-040, SCP-342
-        // `RegisterOutlet` reads no signature today. The operator signs the
-        // `SCP-OUTLET-REGISTRATION-V3:` preimage (`05-contexts.md` §5.4.1),
-        // which SCP-OUT-040 defines, and members verify it on the body sent
-        // beside the registration's Commit, which SCP-342 builds.
-        signature: Vec::new(),
     }
 }
 

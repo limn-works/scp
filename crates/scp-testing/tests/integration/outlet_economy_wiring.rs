@@ -59,8 +59,8 @@ use scp_core::context::builder::{
 };
 use scp_core::context::governance::{GovernanceAction, KeyResolver};
 use scp_core::context::outlets::OutletId;
-use scp_core::context::outlets::registry::{
-    OutletRegistration, OutletRegistry, OutletSchema, OutletTestVector,
+use scp_core::context::outlets::{
+    OutletRegistrationTerms, OutletRegistry, OutletSchema, OutletTestVector,
 };
 use scp_core::context::supervisor::Supervisor;
 use scp_core::context::{Capability, ContextParams, LocalTransportProvider};
@@ -268,10 +268,12 @@ fn priced_policy(per_outlet_call: u64) -> EconomicPolicy {
     }
 }
 
-fn echo_outlet() -> OutletRegistration {
-    OutletRegistration {
+fn echo_outlet() -> OutletRegistrationTerms {
+    OutletRegistrationTerms {
         outlet_id: "echo".to_owned(),
         kind: scp_core::context::outlets::OutletKind::default(),
+        reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: "echo".to_owned(),
         description: "echo outlet for C4 wiring test".to_owned(),
         schema: OutletSchema {
@@ -289,7 +291,6 @@ fn echo_outlet() -> OutletRegistration {
         cost: None,
         message_catalog: Vec::new(),
         registered_at: 0,
-        signature: Vec::new(),
     }
 }
 

@@ -117,10 +117,12 @@ fn simple_economic_policy() -> EconomicPolicy {
     }
 }
 
-fn simple_outlet_registration() -> scp_core::context::params::OutletRegistration {
-    scp_core::context::params::OutletRegistration {
+fn simple_outlet_registration() -> scp_core::context::params::OutletRegistrationTerms {
+    scp_core::context::params::OutletRegistrationTerms {
         outlet_id: "search".to_owned(),
         kind: scp_core::context::outlets::OutletKind::default(),
+        reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: "search".to_owned(),
         description: "Search outlet".to_owned(),
         schema: OutletSchema {
@@ -134,7 +136,6 @@ fn simple_outlet_registration() -> scp_core::context::params::OutletRegistration
         cost: None,
         message_catalog: Vec::new(),
         registered_at: 0,
-        signature: Vec::new(),
     }
 }
 

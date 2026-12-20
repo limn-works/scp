@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::lifecycle::{OutletStatus, sha256_json};
-use super::registry::{OutletRegistration, OutletRegistry};
 use super::{DID, OutletError, OutletId, OutletKind, has_admin_role};
+use super::{OutletRegistrationTerms, OutletRegistry};
 use crate::context::roles::ContextRoleState;
 use crate::provenance::DataProvenance;
 use crate::provenance::attach::{SourceContextInfo, attach_provenance, effective_max_chain_depth};
@@ -373,7 +373,7 @@ pub struct ProposeOutletInterface {
 /// **Kind-aware default rate tier (§6.2.0.2).** The
 /// [`outbound_policy.max_calls_per_minute`](OutboundPolicy::max_calls_per_minute)
 /// field on this offer carries the §6.2.0.2 default keyed to
-/// [`outlet_schema.kind`](OutletRegistration::kind) when the source
+/// [`outlet_schema.kind`](OutletRegistrationTerms::kind) when the source
 /// context's `expose_outlet` call did not pass an explicit
 /// [`OutboundPolicy`]: 600 calls/min for [`OutletKind::Query`] and 60
 /// calls/min for [`OutletKind::Action`]. When the source context provided
@@ -391,11 +391,14 @@ pub struct InterfaceOffer {
     /// The context the outlet is offered to.
     pub target_context: ContextId,
     /// Full outlet registration (schema, metadata). The
-    /// [`OutletRegistration::kind`] field on this schema selects the
+    /// [`OutletRegistrationTerms::kind`] field on this schema selects the
     /// §6.2.0.2 default rate tier carried in
     /// [`outbound_policy`](Self::outbound_policy) when no caller-supplied
     /// policy was provided to [`expose_outlet`] / [`create_interface_offer`].
-    pub outlet_schema: OutletRegistration,
+    // Stub — see SCP-342: the offer copies the terms a local registry holds
+    // where spec 06 §6.2.0.1 carries the signed `OutletRegistration`; members
+    // verify a signed body once SCP-342 replaces this path.
+    pub outlet_schema: OutletRegistrationTerms,
     /// Outbound policy set by the source context (§6.2.0.1, §6.2.0.2).
     ///
     /// When the source context's `expose_outlet` call omitted an explicit
@@ -1490,7 +1493,7 @@ pub fn expose_outlet(
 #[must_use]
 pub fn create_interface_offer(
     interface: &OutletInterface,
-    outlet_registration: &OutletRegistration,
+    outlet_registration: &OutletRegistrationTerms,
     timestamp_ms: u64,
 ) -> InterfaceOffer {
     let offer_id = InterfaceOffer::compute_offer_id(
@@ -2024,9 +2027,11 @@ mod tests {
         registrant_did: &str,
     ) -> OutletRegistry {
         let mut registry = OutletRegistry::new();
-        let registration = OutletRegistration {
+        let registration = OutletRegistrationTerms {
             outlet_id: "calculator".to_owned(),
             kind: crate::context::outlets::OutletKind::Action,
+            reads_context: crate::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Calculator".to_owned(),
             description: "A simple calculator".to_owned(),
             schema: OutletSchema {
@@ -2050,7 +2055,6 @@ mod tests {
             operator_did: "did:dht:z6MkOperator".into(),
             cost: None,
             registered_at: 0,
-            signature: Vec::new(),
             message_catalog: Vec::new(),
         };
         register_outlet(&mut registry, role_state, registration, registrant_did).unwrap();
@@ -3152,9 +3156,11 @@ mod tests {
             offer_id: [0u8; 32],
             source_context: "ctx-a".to_owned(),
             target_context: "ctx-b".to_owned(),
-            outlet_schema: OutletRegistration {
+            outlet_schema: OutletRegistrationTerms {
                 outlet_id: "t".to_owned(),
                 kind: crate::context::outlets::OutletKind::Action,
+                reads_context: crate::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
                 name: "T".to_owned(),
                 description: "test".to_owned(),
                 schema: OutletSchema {
@@ -3167,7 +3173,6 @@ mod tests {
                 operator_did: "did:dht:z6MkOp".into(),
                 cost: None,
                 registered_at: 0,
-                signature: Vec::new(),
                 message_catalog: Vec::new(),
             },
             outbound_policy: OutboundPolicy::default(),
@@ -3825,13 +3830,15 @@ mod tests {
     // AC6: A rate-limit unit test for both tiers
     // AC7: cargo test --workspace succeeds (covered by these tests + workspace)
 
-    /// Helper: construct an [`OutletRegistration`] with the given kind for
+    /// Helper: construct an [`OutletRegistrationTerms`] with the given kind for
     /// SCP-OUT-016 tests. Mirrors `setup_registry_with_outlet` but parameterised
     /// on `kind` so the AC3/AC4 tests can register Query *and* Action outlets.
-    fn registration_for_kind(outlet_id: &str, kind: OutletKind) -> OutletRegistration {
-        OutletRegistration {
+    fn registration_for_kind(outlet_id: &str, kind: OutletKind) -> OutletRegistrationTerms {
+        OutletRegistrationTerms {
             outlet_id: outlet_id.to_owned(),
             kind,
+            reads_context: crate::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: format!("Test {kind:?}"),
             description: "SCP-OUT-016 fixture".to_owned(),
             schema: OutletSchema {
@@ -3844,7 +3851,6 @@ mod tests {
             operator_did: "did:dht:z6MkOperator".into(),
             cost: None,
             registered_at: 0,
-            signature: Vec::new(),
             message_catalog: Vec::new(),
         }
     }

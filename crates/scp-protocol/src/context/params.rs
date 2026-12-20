@@ -43,15 +43,15 @@ pub use super::roles::Capability;
 pub use super::roles::RoleDefinition;
 
 // ---------------------------------------------------------------------------
-// OutletRegistration (re-export from outlets/registry module)
+// OutletRegistrationTerms (re-export from outlets/registry module)
 // ---------------------------------------------------------------------------
 
-/// Re-export of the full [`OutletRegistration`] type from
+/// Re-export of the full [`OutletRegistrationTerms`] type from
 /// `outlets/registry.rs`, which includes `outlet_id`, `name`,
 /// `description`, `schema`, `implementation_hash`, `test_vectors`,
 /// `operator_did`, and `cost`. See ADR-010 in
 /// `.docs/adrs/phase-2.md`.
-pub use super::outlets::OutletRegistration;
+pub use super::outlets::OutletRegistrationTerms;
 
 // ---------------------------------------------------------------------------
 // OutletInterfaceDefaults (re-export — spec §6.2.0.2 classification-aware
@@ -630,7 +630,10 @@ pub struct ContextParams {
     pub roles: Vec<RoleDefinition>,
 
     /// Initial outlet registrations available within this context.
-    pub outlets: Vec<OutletRegistration>,
+    // Stub — see RCTX-003: the genesis parameters hold terms where spec 05
+    // §5.12.3.5 makes `outlets` a list of signed registration headers;
+    // members verify a signed body once RCTX-003 replaces this path.
+    pub outlets: Vec<OutletRegistrationTerms>,
 
     /// Optional time-to-live. When set, the context automatically expires
     /// after this duration. Extension requires unanimous member consent.
@@ -1142,9 +1145,11 @@ mod tests {
                     capabilities: HashSet::from([Capability::MessagesRead]),
                 },
             ],
-            outlets: vec![OutletRegistration {
+            outlets: vec![OutletRegistrationTerms {
                 outlet_id: "recipe-search".to_owned(),
                 kind: crate::context::outlets::OutletKind::Action,
+                reads_context: crate::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
                 name: "recipe-search".to_owned(),
                 description: "Search for recipes".to_owned(),
                 schema: OutletSchema {
@@ -1158,7 +1163,6 @@ mod tests {
                 operator_did: "did:dht:z6MkTestOperator".into(),
                 cost: None,
                 registered_at: 0,
-                signature: Vec::new(),
             }],
             ttl: Some(Duration::from_hours(1)),
             memory_scope: MemoryScope::Full,
@@ -1301,9 +1305,11 @@ mod tests {
 
     #[test]
     fn outlet_registration_clone_eq() {
-        let outlet = OutletRegistration {
+        let outlet = OutletRegistrationTerms {
             outlet_id: "search".to_owned(),
             kind: crate::context::outlets::OutletKind::Action,
+            reads_context: crate::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "search".to_owned(),
             description: "Search outlet".to_owned(),
             schema: OutletSchema {
@@ -1317,7 +1323,6 @@ mod tests {
             operator_did: "did:dht:z6MkTestOperator".into(),
             cost: None,
             registered_at: 0,
-            signature: Vec::new(),
         };
         let cloned = outlet.clone();
         assert_eq!(outlet, cloned);

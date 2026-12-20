@@ -1,7 +1,7 @@
 //! `SCP-OUTLET-REGISTRATION-V2:` canonical preimage and digest construction
 //! (SCP-OUT-040, spec §5.4.1).
 //!
-//! The [`OutletRegistration`] operator signs `SHA-256(preimage)` where
+//! The [`OutletRegistrationTerms`] operator signs `SHA-256(preimage)` where
 //! `preimage` is a strict byte concatenation pinned by §5.4.1. This module
 //! is the single canonical builder; every bridge, conformance fixture, and
 //! verifier funnels through [`compute_outlet_registration_canonical_bytes`]
@@ -51,7 +51,7 @@
 use sha2::{Digest, Sha256};
 
 use super::message_catalog::canonical_catalog_messagepack;
-use super::registration::OutletRegistration;
+use super::registration::OutletRegistrationTerms;
 use super::registry::{OutletCost, OutletSchema, OutletTestVector};
 
 /// Domain separator for the V2 outlet-registration signature preimage
@@ -75,7 +75,7 @@ const COST_ABSENT_SENTINEL: u8 = 0x00;
 /// length prefix to `u32::MAX` — see [`push_length_prefixed`] — which
 /// produces a non-matching signature rather than panicking.
 #[must_use]
-pub fn outlet_registration_v2_preimage(registration: &OutletRegistration) -> Vec<u8> {
+pub fn outlet_registration_v2_preimage(registration: &OutletRegistrationTerms) -> Vec<u8> {
     let mut buf = Vec::with_capacity(256);
     buf.extend_from_slice(OUTLET_REGISTRATION_V2_DOMAIN);
 
@@ -98,7 +98,9 @@ pub fn outlet_registration_v2_preimage(registration: &OutletRegistration) -> Vec
 /// This is the message Ed25519 signs and verifies. Equivalent to
 /// `Sha256::digest(outlet_registration_v2_preimage(reg))`.
 #[must_use]
-pub fn compute_outlet_registration_canonical_bytes(registration: &OutletRegistration) -> [u8; 32] {
+pub fn compute_outlet_registration_canonical_bytes(
+    registration: &OutletRegistrationTerms,
+) -> [u8; 32] {
     Sha256::digest(outlet_registration_v2_preimage(registration)).into()
 }
 

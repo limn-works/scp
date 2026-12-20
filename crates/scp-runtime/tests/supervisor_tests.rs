@@ -5565,17 +5565,19 @@ async fn import_rejects_broadcast_export() {
     );
 }
 
-/// Builds an `OutletRegistration` that
-/// `OutletRegistration::validate_registrable` accepts: two properties on each
+/// Builds an `OutletRegistrationTerms` that
+/// `OutletRegistrationTerms::validate_registrable` accepts: two properties on each
 /// schema (the §6.2/§9.2.1 specificity floor is `MIN_SCHEMA_FIELDS == 2`), an
 /// `Action` kind with no cost, and an operator DID that parses.
 fn importable_outlet_fixture(
     outlet_id: &str,
-) -> scp_protocol::context::outlets::OutletRegistration {
-    use scp_protocol::context::outlets::{OutletKind, OutletRegistration, OutletSchema};
-    OutletRegistration {
+) -> scp_protocol::context::outlets::OutletRegistrationTerms {
+    use scp_protocol::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
+    OutletRegistrationTerms {
         outlet_id: outlet_id.to_owned(),
         kind: OutletKind::Action,
+        reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: outlet_id.to_owned(),
         description: "imported outlet fixture".to_owned(),
         schema: OutletSchema {
@@ -5595,7 +5597,6 @@ fn importable_outlet_fixture(
         operator_did: DID("did:dht:z6MkImportedOutletOperator".to_owned()),
         cost: None,
         registered_at: 0,
-        signature: Vec::new(),
     }
 }
 
@@ -5777,7 +5778,7 @@ async fn import_rejects_an_unregistrable_outlet() {
         panic!("expected ImportRejected for an unregistrable outlet, got {err:?}");
     };
     assert!(
-        reason.contains("is not a registrable OutletRegistration"),
+        reason.contains("is not a registrable OutletRegistrationTerms"),
         "the refusal names the registration check, got {reason}"
     );
 }
@@ -17682,7 +17683,7 @@ fn xctx_caller_state(caller_did: &str, creator_did: &str) -> PerContextState {
 /// passing the specificity floor), `caller_did` granted `OutletInterface` +
 /// `OutletCallAll`, `creator_did` the role-state creator / UCAN root issuer.
 fn xctx_target_state(caller_did: &str, creator_did: &str) -> PerContextState {
-    use scp_protocol::context::outlets::registry::{OutletRegistration, OutletSchema};
+    use scp_protocol::context::outlets::{OutletRegistrationTerms, OutletSchema};
     use scp_protocol::context::roles::Capability;
     let mut st = PerContextState::new_for_test_encrypted(
         XCTX_TARGET,
@@ -17704,9 +17705,11 @@ fn xctx_target_state(caller_did: &str, creator_did: &str) -> PerContextState {
     );
     st.governance_mut()
         .registered_outlets
-        .push(OutletRegistration {
+        .push(OutletRegistrationTerms {
             outlet_id: XCTX_OUTLET.to_owned(),
             kind: scp_protocol::context::outlets::OutletKind::default(),
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Calculator".to_owned(),
             description: "adds".to_owned(),
             schema: OutletSchema {
@@ -17726,7 +17729,6 @@ fn xctx_target_state(caller_did: &str, creator_did: &str) -> PerContextState {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: 0,
-            signature: Vec::new(),
         });
     st
 }

@@ -168,6 +168,18 @@ fn create_test_context(bi: &PyBridgeInstance, creator_did: &str) -> String {
     context_id
 }
 
+/// Sets the four registration inputs §5.4.1 makes the caller choose: an
+/// implementation hash, no read area, no declared capability and an empty
+/// message catalog.
+fn set_required_outlet_fields(py: Python<'_>, reg: &Bound<'_, PyDict>) {
+    reg.set_item("implementation_hash", "ab".repeat(32))
+        .unwrap();
+    reg.set_item("reads_context", PyList::empty(py)).unwrap();
+    reg.set_item("declared_capabilities", PyList::empty(py))
+        .unwrap();
+    reg.set_item("message_catalog", PyList::empty(py)).unwrap();
+}
+
 /// Builds an outlet registration `PyDict` with valid schema (2+ properties).
 fn build_outlet_reg<'py>(py: Python<'py>, name: &str, operator_did: &str) -> Bound<'py, PyDict> {
     let reg = PyDict::new(py);
@@ -208,6 +220,7 @@ fn build_outlet_reg<'py>(py: Python<'py>, name: &str, operator_did: &str) -> Bou
     tv.set_item("description", "test vector").unwrap();
     let tv_list = PyList::new(py, &[tv]).unwrap();
     reg.set_item("test_vectors", tv_list).unwrap();
+    set_required_outlet_fields(py, &reg);
     reg
 }
 
@@ -748,6 +761,7 @@ fn outlet_register_and_verify() {
         tv.set_item("description", "identity vector").unwrap();
         let tv_list = PyList::new(py, &[tv]).unwrap();
         reg.set_item("test_vectors", tv_list).unwrap();
+        set_required_outlet_fields(py, &reg);
 
         let outlet_id = scp
             .outlet_register(py, &ctx_id, &reg.as_borrowed())
@@ -2640,9 +2654,11 @@ fn register_outlet_action_json(outlet_id: &str, outlet_name: &str, owner: &str) 
                 "implementation_hash": impl_hash,
                 "test_vectors": [],
                 "operator_did": owner,
+                "reads_context": 0,
+                "declared_capabilities": [],
                 "cost": null,
-                "registered_at": 0,
-                "signature": []
+                "message_catalog": [],
+                "registered_at": 0
             }
         }
     });

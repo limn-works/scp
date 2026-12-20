@@ -29,7 +29,7 @@
 //! - [`OutletId`] -- Unique identifier for a registered outlet.
 //! - [`OutletKind`] -- Structural classification (`Query` / `Action`, §5.4.2).
 //! - [`OutletError`] -- Error type for outlet operations.
-//! - [`OutletRegistration`] -- Full outlet registration with schema, hash, test
+//! - [`OutletRegistrationTerms`] -- Full outlet registration with schema, hash, test
 //!   vectors, and operator DID. (Re-exported from [`registration`].)
 //! - [`OutletSchema`] -- MCP-compatible JSON Schema for input/output.
 //!   (Re-exported from [`registry`].)
@@ -80,7 +80,7 @@ pub use message_catalog::{
     CATALOG_MAX_ENTRIES, MessageTemplate, MessageTemplateError, TEMPLATE_MAX_BYTES,
     canonical_catalog_messagepack, empty_catalog_messagepack,
 };
-pub use registration::{OutletRegistration, RegistrationError};
+pub use registration::{ContextReadAreas, OutletRegistrationTerms, RegistrationError};
 pub use registry::{
     OutletCost, OutletRegistry, OutletSchema, OutletTestVector, OutletVerificationResult,
     VectorResult, register_outlet, update_outlet, verify_outlet,
@@ -99,6 +99,27 @@ pub use stream::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use stream::{sign_cancel, sign_chunk, sign_credit_grant};
+
+// ---------------------------------------------------------------------------
+// §9.18.A outlet bounds
+// ---------------------------------------------------------------------------
+
+/// Longest `MessagePack` `OutletCost` an `OutletRegistrationHeader` carries
+/// (`09-security-model.md` §9.18.A); a registration with a longer cost
+/// registers by no Commit.
+pub const MAX_OUTLET_COST_BYTES: usize = 512;
+
+/// Longest `MessagePack` `declared_capabilities`, its array header included
+/// (`09-security-model.md` §9.18.A).
+pub const MAX_OUTLET_CAPABILITIES_BYTES: usize = 2_048;
+
+/// Most rules an `OutletRegistrationPolicy` holds (`09-security-model.md`
+/// §9.18.A).
+pub const MAX_OUTLET_POLICY_RULES: usize = 32;
+
+/// Longest RFC 8785 form of an `OutletRegistrationPolicy`
+/// (`09-security-model.md` §9.18.A).
+pub const MAX_OUTLET_POLICY_BYTES: usize = 4_096;
 
 // ---------------------------------------------------------------------------
 // OutletKind
@@ -125,7 +146,7 @@ pub use stream::{sign_cancel, sign_chunk, sign_credit_grant};
 ///
 /// **Wire form.** Serializes as the lowercase string `"query"` or `"action"`
 /// (§5.4.2 wire vocabulary). The struct field on
-/// [`registry::OutletRegistration`] is named `kind`, so the on-wire
+/// [`OutletRegistrationTerms`] is named `kind`, so the on-wire
 /// representation is `"kind": "query"` or `"kind": "action"`.
 ///
 /// **Canonical preimage.** The §5.4.1 `SCP-OUTLET-REGISTRATION-V2:` preimage
@@ -388,7 +409,7 @@ pub enum OutletError {
 
     /// Outlet registration signature verification failed (M15).
     ///
-    /// The `signature` field on a [`OutletRegistration`] is a Ed25519 signature
+    /// The `signature` field on a [`OutletRegistrationTerms`] is a Ed25519 signature
     /// over the canonical registration bytes. If the signature is non-empty,
     /// it MUST verify against the registrant's signing key.
     #[error("outlet registration signature verification failed: {reason}")]

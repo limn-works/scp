@@ -9874,6 +9874,10 @@ mod tests {
         operator_did: &str,
     ) -> crate::outlets::NapiOutletDefinition {
         crate::outlets::NapiOutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: name.to_owned(),
             description: "an outlet test fixture".to_owned(),
             kind: crate::outlets::NapiOutletKind::Action,
@@ -9882,7 +9886,7 @@ mod tests {
                     .to_owned(),
             output_schema_json: r#"{"type":"object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: operator_did.to_owned(),
             cost: None,
         }
