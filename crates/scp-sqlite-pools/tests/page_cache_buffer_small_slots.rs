@@ -20,12 +20,12 @@ const SMALLEST_PAGE: i32 = 512;
 
 #[test]
 fn open_refuses_a_buffer_whose_slots_fit_only_small_pages() {
-    let pool = page_cache_buffer::install(SMALLEST_PAGE);
+    let fence = page_cache_buffer::install(SMALLEST_PAGE);
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
     let path = dir.path().join("pools.db");
     let e = scp_sqlite_pools::open(scp_sqlite_pools::OpenConfig {
-        fence: &pool,
+        fence: &fence,
         location: scp_sqlite_pools::Location::File(&path),
         at_rest: scp_sqlite_pools::AtRest::Unkeyed,
     })
@@ -35,7 +35,7 @@ fn open_refuses_a_buffer_whose_slots_fit_only_small_pages() {
         "open must refuse a page-cache buffer with a high-water mark above 0, got {e:?}"
     );
     page_cache_buffer::assert_refused_before_open(
-        &pool,
+        &fence,
         "scp_sqlite_pools::open",
         &e.to_string(),
         &path,

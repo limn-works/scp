@@ -696,7 +696,7 @@ mod tests {
     use tempfile::TempDir;
 
     /// A fence for one store; each registers its own exit handler.
-    fn test_pool() -> ConnectionFence {
+    fn test_fence() -> ConnectionFence {
         ConnectionFence::new().expect("the connection fence should construct")
     }
 
@@ -715,7 +715,7 @@ mod tests {
     fn connection_serves_nothing_from_lookaside() {
         let dir = TempDir::new().expect("tempdir should succeed");
         let storage =
-            SqliteStorage::new(&test_pool(), dir.path(), &[0xAB; 32]).expect("new should succeed");
+            SqliteStorage::new(&test_fence(), dir.path(), &[0xAB; 32]).expect("new should succeed");
         let used = storage
             .with_open_conn(|conn| {
                 conn.execute_batch(
@@ -894,7 +894,8 @@ mod tests {
         let passphrase = b"correct horse battery staple";
 
         // First open: creates db + salt, writes a value.
-        let storage = SqliteStorage::with_passphrase(&test_pool(), dir.path(), passphrase).unwrap();
+        let storage =
+            SqliteStorage::with_passphrase(&test_fence(), dir.path(), passphrase).unwrap();
         storage.store("k", b"v").await.unwrap();
         drop(storage);
 
@@ -902,7 +903,7 @@ mod tests {
         // key is deterministically re-derived, and the value is readable. This
         // proves the derived key is stable across a simulated restart.
         let reopened =
-            SqliteStorage::with_passphrase(&test_pool(), dir.path(), passphrase).unwrap();
+            SqliteStorage::with_passphrase(&test_fence(), dir.path(), passphrase).unwrap();
         let value = reopened.retrieve("k").await.unwrap();
         assert_eq!(
             value.as_deref(),
@@ -917,14 +918,14 @@ mod tests {
 
         // Create with one passphrase and write a value.
         let storage =
-            SqliteStorage::with_passphrase(&test_pool(), dir.path(), b"right-passphrase").unwrap();
+            SqliteStorage::with_passphrase(&test_fence(), dir.path(), b"right-passphrase").unwrap();
         storage.store("k", b"secret").await.unwrap();
         drop(storage);
 
         // Reopen with a WRONG passphrase. SQLCipher rejects the derived key on
         // the first query during `new` — this must surface as an error, NOT a
         // silent fresh/empty database and NOT the old value.
-        let result = SqliteStorage::with_passphrase(&test_pool(), dir.path(), b"wrong-passphrase");
+        let result = SqliteStorage::with_passphrase(&test_fence(), dir.path(), b"wrong-passphrase");
         assert!(
             result.is_err(),
             "wrong passphrase must fail closed (no silent fresh DB)"
@@ -937,7 +938,8 @@ mod tests {
         let passphrase = b"some-passphrase";
 
         // Create a db + salt, then delete the salt to simulate a lost sidecar.
-        let storage = SqliteStorage::with_passphrase(&test_pool(), dir.path(), passphrase).unwrap();
+        let storage =
+            SqliteStorage::with_passphrase(&test_fence(), dir.path(), passphrase).unwrap();
         storage.store("k", b"v").await.unwrap();
         drop(storage);
 
@@ -951,7 +953,7 @@ mod tests {
         // db present + salt missing → fail closed. The system MUST NOT
         // regenerate the salt (that would derive a different key and brick the
         // existing database).
-        let result = SqliteStorage::with_passphrase(&test_pool(), dir.path(), passphrase);
+        let result = SqliteStorage::with_passphrase(&test_fence(), dir.path(), passphrase);
         assert!(
             result.is_err(),
             "missing salt beside existing db must fail closed"
@@ -974,10 +976,10 @@ mod tests {
         let key = [0u8; 32];
 
         let first =
-            SqliteStorage::new(&test_pool(), tmp.path(), &key).expect("first open must succeed");
+            SqliteStorage::new(&test_fence(), tmp.path(), &key).expect("first open must succeed");
 
         // Second open while `first` is alive must fail.
-        let second = SqliteStorage::new(&test_pool(), tmp.path(), &key);
+        let second = SqliteStorage::new(&test_fence(), tmp.path(), &key);
         assert!(
             second.is_err(),
             "second open on the same database directory must fail while the \
@@ -997,7 +999,7 @@ mod tests {
 
         // Dropping `first` releases the lock; a fresh open must succeed.
         drop(first);
-        SqliteStorage::new(&test_pool(), tmp.path(), &key)
+        SqliteStorage::new(&test_fence(), tmp.path(), &key)
             .expect("fresh open after drop of prior instance must succeed");
     }
 
@@ -1014,14 +1016,14 @@ mod tests {
         let key = [0u8; 32];
 
         let first =
-            SqliteStorage::new(&test_pool(), tmp.path(), &key).expect("first open must succeed");
+            SqliteStorage::new(&test_fence(), tmp.path(), &key).expect("first open must succeed");
 
         // Explicit close releases the lock even though `first` is still alive.
         first.close().expect("close must succeed");
 
         // Re-open while `first` is in scope must now succeed on the first
         // attempt (spec §17.6).
-        let second = SqliteStorage::new(&test_pool(), tmp.path(), &key)
+        let second = SqliteStorage::new(&test_fence(), tmp.path(), &key)
             .expect("re-open after close must succeed");
 
         // `close()` is idempotent — a second call is a no-op and must not
@@ -1029,7 +1031,7 @@ mod tests {
         first.close().expect("second close must succeed");
         assert!(
             matches!(
-                SqliteStorage::new(&test_pool(), tmp.path(), &key),
+                SqliteStorage::new(&test_fence(), tmp.path(), &key),
                 Err(PlatformError::StorageLockHeld { .. })
             ),
             "a repeated close on the old handle must not release the new handle's lock"
@@ -1064,11 +1066,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let key = [3u8; 32];
-        let storage = SqliteStorage::new(&test_pool(), tmp.path(), &key)?;
+        let storage = SqliteStorage::new(&test_fence(), tmp.path(), &key)?;
         let inherited = inherit_lock_descriptor(&storage)?;
 
         storage.close()?;
-        let reopened = SqliteStorage::new(&test_pool(), tmp.path(), &key);
+        let reopened = SqliteStorage::new(&test_fence(), tmp.path(), &key);
         assert!(
             reopened.is_ok(),
             "close must unlock, not only close: {:?}",
@@ -1084,11 +1086,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let key = [4u8; 32];
-        let storage = SqliteStorage::new(&test_pool(), tmp.path(), &key)?;
+        let storage = SqliteStorage::new(&test_fence(), tmp.path(), &key)?;
         let inherited = inherit_lock_descriptor(&storage)?;
 
         drop(storage);
-        let reopened = SqliteStorage::new(&test_pool(), tmp.path(), &key);
+        let reopened = SqliteStorage::new(&test_fence(), tmp.path(), &key);
         assert!(
             reopened.is_ok(),
             "drop must unlock, not only close: {:?}",
@@ -1110,7 +1112,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let key = [7u8; 32];
 
-        let store = SqliteStorage::new(&test_pool(), tmp.path(), &key).expect("open must succeed");
+        let store = SqliteStorage::new(&test_fence(), tmp.path(), &key).expect("open must succeed");
         store
             .store("k/live", b"v")
             .await
@@ -1153,7 +1155,7 @@ mod tests {
         // The lock is released: a reopen succeeds on its first attempt and
         // sees the pre-close write, and none of the refused operations.
         let reopened =
-            SqliteStorage::new(&test_pool(), tmp.path(), &key).expect("reopen must succeed");
+            SqliteStorage::new(&test_fence(), tmp.path(), &key).expect("reopen must succeed");
         assert_eq!(
             reopened.retrieve("k/live").await.unwrap().as_deref(),
             Some(&b"v"[..])
@@ -1228,7 +1230,7 @@ mod tests {
     async fn poisoned_mutex_after_close_reports_storage_closed() {
         let tmp = tempfile::TempDir::new().unwrap();
         let key = [9u8; 32];
-        let store = SqliteStorage::new(&test_pool(), tmp.path(), &key).expect("open must succeed");
+        let store = SqliteStorage::new(&test_fence(), tmp.path(), &key).expect("open must succeed");
 
         let poisoner = std::thread::scope(|s| {
             s.spawn(|| {
@@ -1253,7 +1255,7 @@ mod tests {
             store.retrieve("k").await,
             Err(PlatformError::StorageClosed)
         ));
-        SqliteStorage::new(&test_pool(), tmp.path(), &key)
+        SqliteStorage::new(&test_fence(), tmp.path(), &key)
             .expect("reopen after close must succeed");
     }
 }

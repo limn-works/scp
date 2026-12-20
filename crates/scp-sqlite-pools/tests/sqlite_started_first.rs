@@ -18,11 +18,11 @@ fn every_pool_refuses_after_sqlite_started_first() {
     assert_eq!(code, ffi::SQLITE_OK, "SQLite should start");
 
     // The fence's own probe refuses first, before it registers anything.
-    let pool = scp_sqlite_pools::ConnectionFence::new();
+    let fence = scp_sqlite_pools::ConnectionFence::new();
     assert!(
-        matches!(pool, Err(PoolsError::SqliteStartedFirst { code }) if code == ffi::SQLITE_MISUSE),
+        matches!(fence, Err(PoolsError::SqliteStartedFirst { code }) if code == ffi::SQLITE_MISUSE),
         "ConnectionFence::new must refuse when SQLite started before the configuration call, got \
-         {pool:?}"
+         {fence:?}"
     );
     // The record lasts for the process: a later pool refuses with the same
     // code, and so does the explicit configuration call.

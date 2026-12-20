@@ -70,7 +70,7 @@ impl std::fmt::Debug for SqliteBlobStore {
 
 impl SqliteBlobStore {
     /// Opens (or creates) an `SQLite` blob store at the given file path, with
-    /// its connection tracked by `pool`, which fences it at process exit
+    /// its connection tracked by `fence`, which fences it at process exit
     /// (spec §17.6, Connections at Process Exit).
     ///
     /// The database is created with WAL mode and the required schema if it
@@ -79,7 +79,7 @@ impl SqliteBlobStore {
     /// # Errors
     ///
     /// Returns [`StorageError::Internal`] if the database cannot be opened or
-    /// the schema cannot be applied, or once `pool`'s exit fence has begun.
+    /// the schema cannot be applied, or once `fence`'s exit fence has begun.
     pub fn open(fence: &ConnectionFence, path: &Path) -> Result<Self, StorageError> {
         Self::open_with_clock(fence, path, system_clock())
     }
@@ -315,16 +315,16 @@ mod tests {
     #[test]
     fn file_connection_serves_nothing_from_lookaside() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let pool = ConnectionFence::new()?;
-        let store = SqliteBlobStore::open(&pool, &dir.path().join("blobs.db"))?;
+        let fence = ConnectionFence::new()?;
+        let store = SqliteBlobStore::open(&fence, &dir.path().join("blobs.db"))?;
         assert_serves_nothing_from_lookaside(&store)
     }
 
     #[test]
     fn in_memory_connection_serves_nothing_from_lookaside() -> Result<(), Box<dyn std::error::Error>>
     {
-        let pool = ConnectionFence::new()?;
-        let store = SqliteBlobStore::in_memory(&pool)?;
+        let fence = ConnectionFence::new()?;
+        let store = SqliteBlobStore::in_memory(&fence)?;
         assert_serves_nothing_from_lookaside(&store)
     }
 }

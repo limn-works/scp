@@ -51,10 +51,10 @@ fn raw_lookaside_use(conn: &Connection) -> LookasideUse {
 
 #[test]
 fn file_connection_serves_nothing_from_lookaside() {
-    let pool = ConnectionFence::new().expect("the fence should construct");
+    let fence = ConnectionFence::new().expect("the fence should construct");
     let dir = tempfile::tempdir().expect("tempdir should succeed");
     let guarded = open(scp_sqlite_pools::OpenConfig {
-        fence: &pool,
+        fence: &fence,
         location: scp_sqlite_pools::Location::File(&dir.path().join("pools.db")),
         at_rest: scp_sqlite_pools::AtRest::Unkeyed,
     })
@@ -92,9 +92,9 @@ fn default_connection_serves_from_lookaside() {
 
 #[test]
 fn in_memory_connection_serves_nothing_from_lookaside() {
-    let pool = ConnectionFence::new().expect("the fence should construct");
+    let fence = ConnectionFence::new().expect("the fence should construct");
     let guarded = open(scp_sqlite_pools::OpenConfig {
-        fence: &pool,
+        fence: &fence,
         location: scp_sqlite_pools::Location::Memory,
         at_rest: scp_sqlite_pools::AtRest::Unkeyed,
     })

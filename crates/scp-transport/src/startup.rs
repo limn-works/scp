@@ -595,14 +595,14 @@ fn s3_prefix(raw: Option<OsString>) -> Result<String, StartupError> {
     )
 )]
 pub async fn storage_from_env(
-    pool: &scp_sqlite_pools::ConnectionFence,
+    fence: &scp_sqlite_pools::ConnectionFence,
     choice: BackendChoice,
 ) -> Result<BlobStorageBackend, StartupError> {
     match choice {
         #[cfg(feature = "sqlite-blob")]
         BackendChoice::Sqlite => {
             let path = storage_path("sqlite", env::var_os(STORAGE_PATH_VAR))?;
-            let store = BlobStorageBackend::sqlite(pool, &path)
+            let store = BlobStorageBackend::sqlite(fence, &path)
                 .await
                 .map_err(|error| StartupError::StoreOpen {
                     backend: "sqlite",
@@ -1838,7 +1838,7 @@ fn check_owner_only(
 ///   caller's runtime, so an enabled selection polled outside one is refused
 ///   with [`PushRoleError::NoRuntime`] before the store opens.
 pub async fn push_role_from(
-    pool: &scp_sqlite_pools::ConnectionFence,
+    fence: &scp_sqlite_pools::ConnectionFence,
     selection: PushSelection,
 ) -> Result<PushRole, StartupError> {
     let PushBackends { store, senders } = match selection {
@@ -1853,7 +1853,7 @@ pub async fn push_role_from(
     }
     let store = match store {
         PushStoreChoice::Sqlite { path } => {
-            match PushRegistrationStore::open_sqlite(pool, &path, AtRest::Unkeyed).await {
+            match PushRegistrationStore::open_sqlite(fence, &path, AtRest::Unkeyed).await {
                 Ok(store) => store,
                 Err(error) => return Err(PushStartupError::StoreOpen { path, error }.into()),
             }
@@ -1889,7 +1889,7 @@ pub fn log_push_role(role: &PushRole) {
 /// This encapsulates the common pattern of reading config + storage from env,
 /// building the relay, starting it, and logging the result. `backend` comes
 /// from [`backend_choice_from_env`]. Every SQLite store it opens is tracked by
-/// `pool`, which the binary fences before it returns from `main` (spec §17.6,
+/// `fence`, which the binary fences before it returns from `main` (spec §17.6,
 /// Connections at Process Exit).
 ///
 /// # Errors
@@ -1900,7 +1900,7 @@ pub fn log_push_role(role: &PushRole) {
 /// selection is read before any store opens, so a push configuration refusal
 /// leaves no store behind; the push store opens before the blob store.
 pub async fn start_relay_from_env(
-    pool: &scp_sqlite_pools::ConnectionFence,
+    fence: &scp_sqlite_pools::ConnectionFence,
     backend: BackendChoice,
 ) -> Result<
     (
@@ -1918,10 +1918,10 @@ pub async fn start_relay_from_env(
         "starting relay"
     );
 
-    config.push = push_role_from(pool, push_selection_from_env().await?).await?;
+    config.push = push_role_from(fence, push_selection_from_env().await?).await?;
     log_push_role(&config.push);
 
-    let storage = Arc::new(storage_from_env(pool, backend).await?);
+    let storage = Arc::new(storage_from_env(fence, backend).await?);
     let server = crate::native::server::RelayServer::new(config, Arc::clone(&storage));
     let (handle, local_addr) = server.start().await.map_err(StartupError::Relay)?;
 
@@ -3101,8 +3101,8 @@ mod push_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("push.sqlite");
         let env = Env::full(dir.path());
-        let pool = scp_sqlite_pools::ConnectionFence::new().unwrap();
-        let role = push_role_from(&pool, env.parse().unwrap()).await.unwrap();
+        let fence = scp_sqlite_pools::ConnectionFence::new().unwrap();
+        let role = push_role_from(&fence, env.parse().unwrap()).await.unwrap();
         assert!(
             path.exists(),
             "the push store was not opened at {}",
@@ -3184,7 +3184,7 @@ mod push_tests {
         drop(sink);
         drop(stream);
 
-        let reopened = PushRegistrationStore::open_sqlite(&pool, &path, AtRest::Unkeyed)
+        let reopened = PushRegistrationStore::open_sqlite(&fence, &path, AtRest::Unkeyed)
             .await
             .unwrap();
         assert_eq!(reopened.get(&key).await.unwrap(), Some(record));

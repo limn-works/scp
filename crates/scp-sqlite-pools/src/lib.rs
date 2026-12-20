@@ -725,7 +725,7 @@ pub fn open(config: OpenConfig<'_>) -> Result<GuardedConnection, PoolsError> {
 /// holding its lock, and leak it once the fence has begun.
 pub struct GuardedConnection {
     slot: Arc<Slot>,
-    pool: Arc<PoolShared>,
+    fence: Arc<PoolShared>,
 }
 
 impl fmt::Debug for GuardedConnection {
@@ -740,7 +740,7 @@ impl GuardedConnection {
     #[must_use]
     pub fn connection_fence(&self) -> ConnectionFence {
         ConnectionFence {
-            shared: Arc::clone(&self.pool),
+            shared: Arc::clone(&self.fence),
         }
     }
 
@@ -758,7 +758,7 @@ impl GuardedConnection {
             Ok(guard) => (guard, false),
             Err(poison) => (poison.into_inner(), true),
         };
-        if self.pool.exiting.load(Ordering::SeqCst) {
+        if self.fence.exiting.load(Ordering::SeqCst) {
             return Err(PoolsError::ProcessExiting);
         }
         let Some(conn) = guard.as_mut() else {
@@ -791,7 +791,7 @@ impl GuardedConnection {
         let mut guard = lock_recovering(&self.slot.conn);
         let closed = match guard.take() {
             None => Ok(()),
-            Some(conn) if self.pool.exiting.load(Ordering::SeqCst) => {
+            Some(conn) if self.fence.exiting.load(Ordering::SeqCst) => {
                 std::mem::forget(conn);
                 Ok(())
             }
@@ -1065,16 +1065,16 @@ impl Drop for OpenInFlight<'_> {
 }
 
 /// Refuses once the fence has begun, then opens through
-/// [`checked_connection`], secures the connection, and tracks it in `pool`.
+/// [`checked_connection`], secures the connection, and tracks it in `fence`.
 /// [`open`] passes the real configuration record; only this crate's unit
 /// tests pass another.
 fn open_checked(
-    pool: &ConnectionFence,
+    fence: &ConnectionFence,
     configured: c_int,
     at_rest: AtRest<'_>,
     connect: impl FnOnce() -> rusqlite::Result<Connection>,
 ) -> Result<GuardedConnection, PoolsError> {
-    let _in_flight = OpenInFlight::enter(&pool.shared)?;
+    let _in_flight = OpenInFlight::enter(&fence.shared)?;
     let conn = checked_connection(configured, connect)?;
     secure(&conn, at_rest)?;
     let slot = Arc::new(Slot {
@@ -1082,13 +1082,13 @@ fn open_checked(
         conn: Mutex::new(Some(conn)),
         holder: Mutex::new(None),
     });
-    let mut slots = lock_recovering(&pool.shared.slots);
+    let mut slots = lock_recovering(&fence.shared.slots);
     slots.retain(|tracked| tracked.strong_count() > 0);
     slots.push(Arc::downgrade(&slot));
     drop(slots);
     Ok(GuardedConnection {
         slot,
-        pool: Arc::clone(&pool.shared),
+        fence: Arc::clone(&fence.shared),
     })
 }
 
@@ -1596,10 +1596,6 @@ mod tests {
 
     use super::*;
 
-    fn pool() -> Result<ConnectionFence, PoolsError> {
-        ConnectionFence::new()
-    }
-
     fn open_in_memory(fence: &ConnectionFence) -> Result<GuardedConnection, PoolsError> {
         open(OpenConfig {
             fence,
@@ -1614,10 +1610,6 @@ mod tests {
             location: Location::File(path),
             at_rest: AtRest::Unkeyed,
         })
-    }
-
-    fn fence(fence: &ConnectionFence) -> Result<(), PoolsError> {
-        fence_for_testing(fence)
     }
 
     /// Every test in this binary opens through the crate, or configures the
@@ -1662,9 +1654,9 @@ mod tests {
     /// so the probe's connection does not open either.
     #[test]
     fn open_refuses_when_configuration_failed_and_opens_nothing() -> Result<(), PoolsError> {
-        let pool = pool()?;
+        let fence = ConnectionFence::new()?;
         let connected = Cell::new(false);
-        let result = open_checked(&pool, ffi::SQLITE_MISUSE, AtRest::Unkeyed, || {
+        let result = open_checked(&fence, ffi::SQLITE_MISUSE, AtRest::Unkeyed, || {
             connected.set(true);
             Connection::open_in_memory()
         });
@@ -1689,7 +1681,7 @@ mod tests {
     fn a_keyed_open_refuses_a_wrong_key() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("keyed.db");
-        let fence = pool()?;
+        let fence = ConnectionFence::new()?;
         let right = [0x11_u8; 32];
         let wrong = [0x22_u8; 32];
         let keyed = |key| {
@@ -1746,8 +1738,8 @@ mod tests {
     /// counter reads 0 after the probe and a connection have read pages.
     #[test]
     fn page_cache_buffer_check_passes_without_a_buffer() -> Result<(), Box<dyn std::error::Error>> {
-        let pool = pool()?;
-        let conn = open_in_memory(&pool)?;
+        let fence = ConnectionFence::new()?;
+        let conn = open_in_memory(&fence)?;
         conn.lock()?
             .execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);")?;
         require_no_page_cache_buffer()?;
@@ -1793,17 +1785,17 @@ mod tests {
     }
 
     /// After the fence, an open through the fence and a lock on one of its
-    /// connections both refuse with `ProcessExiting`, while a second pool in
+    /// connections both refuse with `ProcessExiting`, while a second fence in
     /// the same process keeps working (spec §17.6, Connections at Process
     /// Exit).
     #[test]
-    fn the_fence_refuses_later_opens_and_locks_on_its_own_pool_only()
+    fn the_fence_refuses_later_opens_and_locks_on_its_own_connections_only()
     -> Result<(), Box<dyn std::error::Error>> {
-        let fenced = pool()?;
-        let other = pool()?;
+        let fenced = ConnectionFence::new()?;
+        let other = ConnectionFence::new()?;
         let conn = open_in_memory(&fenced)?;
         conn.lock()?.execute_batch("CREATE TABLE t (x)")?;
-        fence(&fenced)?;
+        fence_for_testing(&fenced)?;
         assert!(matches!(conn.lock(), Err(PoolsError::ProcessExiting)));
         assert!(matches!(
             open_in_memory(&fenced),
@@ -1824,8 +1816,8 @@ mod tests {
         let path = dir.path().join("scp.db");
         let wal = dir.path().join("scp.db-wal");
 
-        let control_pool = pool()?;
-        let control = open_file(&control_pool, &path)?;
+        let control_fence = ConnectionFence::new()?;
+        let control = open_file(&control_fence, &path)?;
         wal_write(&control)?;
         assert!(wal.exists(), "a WAL write must create the -wal file");
         drop(control);
@@ -1834,10 +1826,10 @@ mod tests {
             "control: closing the last connection must delete the -wal file"
         );
 
-        let fenced_pool = pool()?;
-        let conn = open_file(&fenced_pool, &path)?;
+        let target_fence = ConnectionFence::new()?;
+        let conn = open_file(&target_fence, &path)?;
         wal_write(&conn)?;
-        fence(&fenced_pool)?;
+        fence_for_testing(&target_fence)?;
         drop(conn);
         assert!(
             wal.exists(),
@@ -1859,10 +1851,10 @@ mod tests {
     #[test]
     fn close_after_the_fence_does_not_close() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let pool = pool()?;
-        let conn = open_file(&pool, &dir.path().join("scp.db"))?;
+        let fence = ConnectionFence::new()?;
+        let conn = open_file(&fence, &dir.path().join("scp.db"))?;
         wal_write(&conn)?;
-        fence(&pool)?;
+        fence_for_testing(&fence)?;
         conn.close()?;
         assert!(dir.path().join("scp.db-wal").exists());
         assert!(matches!(conn.lock(), Err(PoolsError::ProcessExiting)));
@@ -1873,8 +1865,8 @@ mod tests {
     /// changes nothing.
     #[test]
     fn lock_after_close_reports_closed() -> Result<(), Box<dyn std::error::Error>> {
-        let pool = pool()?;
-        let conn = open_in_memory(&pool)?;
+        let fence = ConnectionFence::new()?;
+        let conn = open_in_memory(&fence)?;
         conn.close()?;
         assert!(matches!(conn.lock(), Err(PoolsError::Closed)));
         conn.close()?;
@@ -1885,8 +1877,8 @@ mod tests {
     /// refusing with `Poisoned`, and `close` still closes it.
     #[test]
     fn a_poisoned_lock_refuses_until_closed() -> Result<(), Box<dyn std::error::Error>> {
-        let pool = pool()?;
-        let conn = open_in_memory(&pool)?;
+        let fence = ConnectionFence::new()?;
+        let conn = open_in_memory(&fence)?;
         let poisoner = std::thread::scope(|s| {
             s.spawn(|| {
                 let _guard = conn.lock();
@@ -1906,11 +1898,11 @@ mod tests {
     /// `EXIT_LIMIT`.
     #[test]
     fn the_fence_skips_a_lock_the_calling_thread_holds() -> Result<(), Box<dyn std::error::Error>> {
-        let pool = pool()?;
-        let conn = open_in_memory(&pool)?;
+        let fence = ConnectionFence::new()?;
+        let conn = open_in_memory(&fence)?;
         let guard = conn.lock()?;
         let start = Instant::now();
-        fence(&pool)?;
+        fence_for_testing(&fence)?;
         assert!(
             start.elapsed() < EXIT_GRACE,
             "the fence must not wait on its own thread"
@@ -1933,8 +1925,8 @@ mod tests {
     /// §17.6, Connections at Process Exit).
     #[test]
     fn the_fence_waits_for_a_lock_another_thread_holds() -> Result<(), Box<dyn std::error::Error>> {
-        let pool = pool()?;
-        let held = open_in_memory(&pool)?;
+        let fence = ConnectionFence::new()?;
+        let held = open_in_memory(&fence)?;
         let released = AtomicBool::new(false);
         let done = AtomicBool::new(false);
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
@@ -1942,7 +1934,7 @@ mod tests {
             let holder = s.spawn(|| -> Result<(), PoolsError> {
                 let guard = held.lock()?;
                 locked_tx.send(()).ok();
-                while !fence_waiting_or_done(&pool, &done) {
+                while !fence_waiting_or_done(&fence, &done) {
                     std::thread::yield_now();
                 }
                 released.store(true, Ordering::SeqCst);
@@ -1950,7 +1942,7 @@ mod tests {
                 Ok(())
             });
             locked_rx.recv()?;
-            let fenced = fence(&pool);
+            let fenced = fence_for_testing(&fence);
             let released_first = released.load(Ordering::SeqCst);
             done.store(true, Ordering::SeqCst);
             holder.join().map_err(|_| "the holder panicked")??;
@@ -1970,17 +1962,17 @@ mod tests {
     /// fence that ignored opens in flight reads it false.
     #[test]
     fn the_fence_waits_for_an_open_in_flight() -> Result<(), Box<dyn std::error::Error>> {
-        let pool = pool()?;
+        let fence = ConnectionFence::new()?;
         let finished = AtomicBool::new(false);
         let done = AtomicBool::new(false);
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|s| -> Result<(), Box<dyn std::error::Error>> {
-            let (opener_pool, opener_finished) = (&pool, &finished);
+            let (opener_fence, opener_finished) = (&fence, &finished);
             // The receiver moves in, so the closure needs no shared reference
             // to it.
             let opener = s.spawn(move || {
-                open_checked(opener_pool, ffi::SQLITE_OK, AtRest::Unkeyed, || {
+                open_checked(opener_fence, ffi::SQLITE_OK, AtRest::Unkeyed, || {
                     entered_tx.send(()).ok();
                     go_rx.recv().ok();
                     opener_finished.store(true, Ordering::SeqCst);
@@ -1990,12 +1982,12 @@ mod tests {
             });
             entered_rx.recv()?;
             let fencer = s.spawn(|| {
-                let fenced = fence(&pool);
+                let fenced = fence_for_testing(&fence);
                 let finished_first = finished.load(Ordering::SeqCst);
                 done.store(true, Ordering::SeqCst);
                 (fenced, finished_first)
             });
-            while !fence_waiting_or_done(&pool, &done) {
+            while !fence_waiting_or_done(&fence, &done) {
                 std::thread::yield_now();
             }
             go_tx.send(())?;
@@ -2042,7 +2034,7 @@ mod tests {
     #[test]
     fn the_await_ban_reports_a_guard_held_across_an_await() -> Result<(), Box<dyn std::error::Error>>
     {
-        let fence = pool()?;
+        let fence = ConnectionFence::new()?;
         let conn = open_in_memory(&fence)?;
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         assert_eq!(read_across_an_await(&runtime, &conn)?, 1);
@@ -2053,7 +2045,7 @@ mod tests {
     /// clone of a fence with no connection frees its state.
     #[test]
     fn a_dropped_fence_frees_its_state() -> Result<(), PoolsError> {
-        let fence = pool()?;
+        let fence = ConnectionFence::new()?;
         let state = Arc::downgrade(&fence.shared);
         drop(fence);
         assert!(
@@ -2067,8 +2059,8 @@ mod tests {
     /// releases the lock, and the fence returns before `EXIT_LIMIT`.
     #[test]
     fn the_fence_interrupts_a_statement_past_the_grace() -> Result<(), Box<dyn std::error::Error>> {
-        let pool = pool()?;
-        let conn = open_in_memory(&pool)?;
+        let fence = ConnectionFence::new()?;
+        let conn = open_in_memory(&fence)?;
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| -> Result<(), Box<dyn std::error::Error>> {
             let reader = s.spawn(|| -> Result<rusqlite::Error, PoolsError> {
@@ -2086,7 +2078,7 @@ mod tests {
             });
             locked_rx.recv()?;
             let start = Instant::now();
-            fence(&pool)?;
+            fence_for_testing(&fence)?;
             let elapsed = start.elapsed();
             let error = reader.join().map_err(|_| "the reader panicked")??;
             assert_eq!(

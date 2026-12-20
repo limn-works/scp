@@ -354,7 +354,7 @@ mod tests {
     use std::path::PathBuf;
 
     /// A fence for one store; each registers its own exit handler.
-    fn test_pool() -> ConnectionFence {
+    fn test_fence() -> ConnectionFence {
         ConnectionFence::new().expect("the connection fence should construct")
     }
 
@@ -424,7 +424,7 @@ mod tests {
     fn test_storage() -> (AppleStorage, PathBuf) {
         let dir = tempfile::tempdir().unwrap().keep();
         let key = [0x42u8; 32];
-        let storage = AppleStorage::open(&test_pool(), &dir, &key).unwrap();
+        let storage = AppleStorage::open(&test_fence(), &dir, &key).unwrap();
         (storage, dir)
     }
 
@@ -585,7 +585,7 @@ mod tests {
     async fn rejects_wrong_key_length() {
         let dir = tempfile::tempdir().unwrap();
         let short_key = [0u8; 16];
-        let result = AppleStorage::open(&test_pool(), dir.path(), &short_key);
+        let result = AppleStorage::open(&test_fence(), dir.path(), &short_key);
         assert!(result.is_err());
     }
 
@@ -596,13 +596,13 @@ mod tests {
 
         // Write with one instance.
         {
-            let storage = AppleStorage::open(&test_pool(), &dir, &key).unwrap();
+            let storage = AppleStorage::open(&test_fence(), &dir, &key).unwrap();
             storage.store("persist", b"across restarts").await.unwrap();
         }
 
         // Read with a new instance.
         {
-            let storage = AppleStorage::open(&test_pool(), &dir, &key).unwrap();
+            let storage = AppleStorage::open(&test_fence(), &dir, &key).unwrap();
             let result = storage.retrieve("persist").await.unwrap();
             assert_eq!(result, Some(b"across restarts".to_vec()));
         }

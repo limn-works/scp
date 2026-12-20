@@ -1766,9 +1766,9 @@ mod enabled {
             register(&push, REGISTRANT_A, PushPlatform::Apns, b"t1", &[RID]).await?;
             // Drop the routing index from beside the store: its next lookup
             // fails.
-            let pool = scp_sqlite_pools::ConnectionFence::new()?;
+            let fence = scp_sqlite_pools::ConnectionFence::new()?;
             scp_sqlite_pools::open(scp_sqlite_pools::OpenConfig {
-                fence: &pool,
+                fence: &fence,
                 location: scp_sqlite_pools::Location::File(&dir.path().join("push.db")),
                 at_rest: scp_sqlite_pools::AtRest::Unkeyed,
             })?
@@ -2966,9 +2966,9 @@ mod enabled {
 
                 // Move the count table aside: the reset after the delivery
                 // fails.
-                let pool = scp_sqlite_pools::ConnectionFence::new()?;
+                let fence = scp_sqlite_pools::ConnectionFence::new()?;
                 let beside = scp_sqlite_pools::open(scp_sqlite_pools::OpenConfig {
-                    fence: &pool,
+                    fence: &fence,
                     location: scp_sqlite_pools::Location::File(&dir.path().join("push.db")),
                     at_rest: scp_sqlite_pools::AtRest::Unkeyed,
                 })?;
@@ -3021,9 +3021,9 @@ mod enabled {
 
                 // Move the count table aside: the reset after the delivery
                 // fails, and the drain carries it in memory.
-                let pool = scp_sqlite_pools::ConnectionFence::new()?;
+                let fence = scp_sqlite_pools::ConnectionFence::new()?;
                 let beside = scp_sqlite_pools::open(scp_sqlite_pools::OpenConfig {
-                    fence: &pool,
+                    fence: &fence,
                     location: scp_sqlite_pools::Location::File(&dir.path().join("push.db")),
                     at_rest: scp_sqlite_pools::AtRest::Unkeyed,
                 })?;
@@ -3078,9 +3078,9 @@ mod enabled {
                 .await?;
                 drop(registering);
 
-                let pool = scp_sqlite_pools::ConnectionFence::new()?;
+                let fence = scp_sqlite_pools::ConnectionFence::new()?;
                 let beside = scp_sqlite_pools::open(scp_sqlite_pools::OpenConfig {
-                    fence: &pool,
+                    fence: &fence,
                     location: scp_sqlite_pools::Location::File(&dir.path().join("push.db")),
                     at_rest: scp_sqlite_pools::AtRest::Unkeyed,
                 })?;

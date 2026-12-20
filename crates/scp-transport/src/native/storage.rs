@@ -772,7 +772,7 @@ impl BlobStorageBackend {
     }
 
     /// Opens an SQLite-backed blob storage at `path`, with its connection
-    /// tracked by `pool` (spec §17.6, Connections at Process Exit).
+    /// tracked by `fence` (spec §17.6, Connections at Process Exit).
     ///
     /// The open runs on tokio's blocking pool, so it does not stall the
     /// calling worker thread.
@@ -782,14 +782,14 @@ impl BlobStorageBackend {
     /// Returns [`StorageError`] if the database cannot be opened.
     #[cfg(feature = "sqlite-blob")]
     pub async fn sqlite(
-        pool: &scp_sqlite_pools::ConnectionFence,
+        fence: &scp_sqlite_pools::ConnectionFence,
         path: &std::path::Path,
     ) -> Result<Self, StorageError> {
         let path = path.to_path_buf();
-        let pool = pool.clone();
+        let fence = fence.clone();
         open_on_blocking_pool(move || {
             Ok(Self::Sqlite(super::sqlite_blob::SqliteBlobStore::open(
-                &pool, &path,
+                &fence, &path,
             )?))
         })
         .await
@@ -811,7 +811,7 @@ impl BlobStorageBackend {
     }
 
     /// Opens a combined SQLCipher-backed node storage at `dir/node.db`, with
-    /// its connection tracked by `pool` (spec §17.6, Connections at Process
+    /// its connection tracked by `fence` (spec §17.6, Connections at Process
     /// Exit).
     ///
     /// The open runs on tokio's blocking pool, so it does not stall the
@@ -822,16 +822,16 @@ impl BlobStorageBackend {
     /// Returns [`StorageError`] if the database cannot be opened.
     #[cfg(feature = "combined")]
     pub async fn combined(
-        pool: &scp_sqlite_pools::ConnectionFence,
+        fence: &scp_sqlite_pools::ConnectionFence,
         dir: &std::path::Path,
         key: &[u8],
     ) -> Result<Self, StorageError> {
         let dir = dir.to_path_buf();
         let key = zeroize::Zeroizing::new(key.to_vec());
-        let pool = pool.clone();
+        let fence = fence.clone();
         open_on_blocking_pool(move || {
             Ok(Self::Combined(super::combined::CombinedNodeStorage::open(
-                &pool, &dir, &key,
+                &fence, &dir, &key,
             )?))
         })
         .await

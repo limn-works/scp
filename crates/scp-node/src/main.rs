@@ -394,7 +394,7 @@ const CLOUD_BLOBS_FEATURE: &str = "cloud-blobs";
 // ---------------------------------------------------------------------------
 
 /// Runs a bare relay server (same as `scp-relay` binary).
-async fn run_relay_only(pool: &ConnectionFence) -> Run {
+async fn run_relay_only(fence: &ConnectionFence) -> Run {
     let backend = logged(startup::backend_choice_from_env(CLOUD_BLOBS_FEATURE))?;
     let mut config = logged(startup::relay_config_from_env())?;
     tracing::info!(
@@ -408,10 +408,10 @@ async fn run_relay_only(pool: &ConnectionFence) -> Run {
     // exactly as an scp-relay operator does (PUSH-012). Read before the blob
     // store opens, so a refusal leaves no blob store behind.
     let push = logged(startup::push_selection_from_env().await)?;
-    config.push = logged(startup::push_role_from(pool, push).await)?;
+    config.push = logged(startup::push_role_from(fence, push).await)?;
     startup::log_push_role(&config.push);
 
-    let storage = Arc::new(logged(startup::storage_from_env(pool, backend).await)?);
+    let storage = Arc::new(logged(startup::storage_from_env(fence, backend).await)?);
     let shutdown = logged(shutdown::shutdown_signal().map_err(startup::StartupError::from))?;
     let server = RelayServer::new(config, storage);
 
@@ -545,14 +545,14 @@ async fn run_full_node_ephemeral() -> Run {
 // Full node mode — persistent (default)
 // ---------------------------------------------------------------------------
 
-/// Opens an encrypted `SQLite` database under `pool` via
+/// Opens an encrypted `SQLite` database under `fence` via
 /// [`scp_node::self_host::open_sqlite`], logging a failure.
 async fn open_sqlite(
-    pool: &ConnectionFence,
+    fence: &ConnectionFence,
     dir: &std::path::Path,
     key: &Zeroizing<[u8; 32]>,
 ) -> Run<SqliteStorage> {
-    match scp_node::self_host::open_sqlite(pool, dir, key).await {
+    match scp_node::self_host::open_sqlite(fence, dir, key).await {
         Ok(s) => Ok(s),
         Err(e) => {
             tracing::error!(error = %e, path = %dir.display(), "failed to open SQLite storage");
@@ -573,7 +573,7 @@ async fn open_sqlite(
 /// one handle via `Arc::clone` (which implements [`Storage`]/[`EncryptedStorage`]
 /// through the blanket `Arc<T>` impls) keeps exactly one lock holder.
 async fn init_persistent_storage(
-    pool: &ConnectionFence,
+    fence: &ConnectionFence,
     storage_path: Option<&PathBuf>,
 ) -> Run<(
     PathBuf,
@@ -584,8 +584,8 @@ async fn init_persistent_storage(
     let storage_dir = resolve_storage_path(storage_path)?;
     let storage_key = resolve_storage_key(&storage_dir).await?;
 
-    let node_storage = Arc::new(open_sqlite(pool, &storage_dir, &storage_key).await?);
-    let custody_storage = open_sqlite(pool, &storage_dir.join("custody"), &storage_key).await?;
+    let node_storage = Arc::new(open_sqlite(fence, &storage_dir, &storage_key).await?);
+    let custody_storage = open_sqlite(fence, &storage_dir.join("custody"), &storage_key).await?;
 
     let custody = match SqliteKeyCustody::new(custody_storage).await {
         Ok(c) => Arc::new(c),
@@ -618,7 +618,7 @@ async fn validate_storage_path(dir: &std::path::Path) -> Run {
 /// requirement` (`IdentityError::NoIndependentSubstrate`, `SCP-IDENT-1100`) and
 /// exits 1, because the node asks for
 /// a newly generated identity on every run.
-async fn run_full_node_persistent(pool: &ConnectionFence, storage_path: Option<&PathBuf>) -> Run {
+async fn run_full_node_persistent(fence: &ConnectionFence, storage_path: Option<&PathBuf>) -> Run {
     // Parse the blob backend before anything below creates the storage
     // directory, the storage key, or a store, so a backend this build cannot
     // serve exits with nothing left on disk.
@@ -637,7 +637,7 @@ async fn run_full_node_persistent(pool: &ConnectionFence, storage_path: Option<&
     // `SCP_RELAY_STORAGE_PATH` — the same explicit selection relay-only mode
     // makes (SCP-CAPINJECT-010). It opens before the node storage directory and
     // key exist, so a missing or relative blob path exits with neither created.
-    let blob_storage = logged(startup::storage_from_env(pool, backend).await)?;
+    let blob_storage = logged(startup::storage_from_env(fence, backend).await)?;
 
     // Validate the storage path upfront before attempting to open databases.
     let resolved_path = resolve_storage_path(storage_path)?;
@@ -650,12 +650,12 @@ async fn run_full_node_persistent(pool: &ConnectionFence, storage_path: Option<&
     // advisory-lock conflict. The storage key's one further use is the push
     // store below.
     let (storage_dir, storage_key, node_storage_arc, custody) =
-        init_persistent_storage(pool, storage_path).await?;
+        init_persistent_storage(fence, storage_path).await?;
 
     // Push registrations are relay data, kept beside the node's other stores
     // in its storage directory and keyed with the instance storage key, as
     // the node's other databases are (PUSH-012).
-    let push = logged(push_slot_from(pool, push_senders, &storage_dir, &storage_key).await)?;
+    let push = logged(push_slot_from(fence, push_senders, &storage_dir, &storage_key).await)?;
     drop(storage_key);
 
     tracing::info!(
@@ -755,7 +755,7 @@ const PUSH_STORE_FILE: &str = "push.sqlite";
 /// [`startup::PushStartupError::NodeStoreOpen`] when the store cannot be
 /// opened. Nothing falls back to another store (SCP-CAPSEL-8001).
 async fn push_slot_from(
-    pool: &ConnectionFence,
+    fence: &ConnectionFence,
     senders: startup::PushSenderSelection,
     storage_dir: &std::path::Path,
     storage_key: &[u8; 32],
@@ -769,7 +769,7 @@ async fn push_slot_from(
     };
     let path = storage_dir.join(PUSH_STORE_FILE);
     let store =
-        match PushRegistrationStore::open_sqlite(pool, &path, AtRest::Keyed(storage_key)).await {
+        match PushRegistrationStore::open_sqlite(fence, &path, AtRest::Keyed(storage_key)).await {
             Ok(store) => store,
             Err(error) => {
                 return Err(startup::PushStartupError::NodeStoreOpen { path, error }.into());
@@ -1553,10 +1553,10 @@ mod tests {
         };
         let dir = tempfile::tempdir()?;
         let key = [0x5a; 32];
-        let pool = scp_sqlite_pools::ConnectionFence::new()?;
+        let fence = scp_sqlite_pools::ConnectionFence::new()?;
 
         let disabled = push_slot_from(
-            &pool,
+            &fence,
             startup::PushSenderSelection::Disabled,
             dir.path(),
             &key,
@@ -1566,7 +1566,7 @@ mod tests {
         assert!(!dir.path().join(PUSH_STORE_FILE).exists());
 
         let enabled = push_slot_from(
-            &pool,
+            &fence,
             startup::PushSenderSelection::Enabled(Box::new(startup::NodePushSenders {
                 senders: scp_transport::relay::push_gate::PushSenders {
                     apns: Some(apns()?),
@@ -1589,15 +1589,15 @@ mod tests {
 
         // The store is keyed with the instance key: it opens with that key
         // and with no other, and not unkeyed.
-        PushRegistrationStore::open_sqlite(&pool, &path, AtRest::Keyed(&key)).await?;
+        PushRegistrationStore::open_sqlite(&fence, &path, AtRest::Keyed(&key)).await?;
         for other in [AtRest::Unkeyed, AtRest::Keyed(&[0xa5; 32])] {
-            let opened = PushRegistrationStore::open_sqlite(&pool, &path, other).await;
+            let opened = PushRegistrationStore::open_sqlite(&fence, &path, other).await;
             assert!(opened.is_err(), "{other:?} opened the keyed store");
         }
 
         let missing = dir.path().join("no-such-dir");
         let refused = push_slot_from(
-            &pool,
+            &fence,
             startup::PushSenderSelection::Enabled(Box::new(startup::NodePushSenders {
                 senders: scp_transport::relay::push_gate::PushSenders {
                     apns: Some(apns()?),

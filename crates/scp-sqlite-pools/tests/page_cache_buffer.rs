@@ -29,12 +29,12 @@ const _: () = {
 #[test]
 fn open_refuses_a_configured_buffer_before_opening() {
     // `SQLite`'s largest page size, so every page fits a slot.
-    let pool = page_cache_buffer::install(65_536);
+    let fence = page_cache_buffer::install(65_536);
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
     let path = dir.path().join("pools.db");
     let e = scp_sqlite_pools::open(scp_sqlite_pools::OpenConfig {
-        fence: &pool,
+        fence: &fence,
         location: scp_sqlite_pools::Location::File(&path),
         at_rest: scp_sqlite_pools::AtRest::Unkeyed,
     })
@@ -44,7 +44,7 @@ fn open_refuses_a_configured_buffer_before_opening() {
         "open must refuse a page-cache buffer with a high-water mark above 0, got {e:?}"
     );
     page_cache_buffer::assert_refused_before_open(
-        &pool,
+        &fence,
         "scp_sqlite_pools::open",
         &e.to_string(),
         &path,

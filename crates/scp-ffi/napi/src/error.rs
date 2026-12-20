@@ -1086,14 +1086,14 @@ mod tests {
         let Ok(dir) = tempfile::tempdir() else {
             panic!("create a tempdir");
         };
-        let Ok(pool) = scp_sqlite_pools::ConnectionFence::new() else {
+        let Ok(fence) = scp_sqlite_pools::ConnectionFence::new() else {
             panic!("construct the connection fence");
         };
-        let storage = match scp_platform::sqlite::SqliteStorage::new(&pool, dir.path(), &[0x5a; 32])
-        {
-            Ok(storage) => storage,
-            Err(e) => panic!("open the store: {e}"),
-        };
+        let storage =
+            match scp_platform::sqlite::SqliteStorage::new(&fence, dir.path(), &[0x5a; 32]) {
+                Ok(storage) => storage,
+                Err(e) => panic!("open the store: {e}"),
+            };
         if let Err(e) = storage.close() {
             panic!("close the store: {e}");
         }

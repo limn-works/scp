@@ -449,7 +449,7 @@ mod tests {
     use super::*;
 
     /// A fence for one store; each registers its own exit handler.
-    fn test_pool() -> ConnectionFence {
+    fn test_fence() -> ConnectionFence {
         ConnectionFence::new().expect("the connection fence should construct")
     }
 
@@ -494,7 +494,7 @@ mod tests {
     fn make_test_storage(dir: &Path, start_time: u64) -> (CombinedNodeStorage, Arc<AtomicU64>) {
         let key = [0u8; 32]; // Test encryption key.
         let (clock, time) = test_clock(start_time);
-        let storage = CombinedNodeStorage::open_with_clock(&test_pool(), dir, &key, clock)
+        let storage = CombinedNodeStorage::open_with_clock(&test_fence(), dir, &key, clock)
             .expect("failed to create test storage");
         (storage, time)
     }
@@ -505,7 +505,7 @@ mod tests {
     #[test]
     fn connection_serves_nothing_from_lookaside() {
         let dir = tempfile::tempdir().expect("tempdir should succeed");
-        let storage = CombinedNodeStorage::open(&test_pool(), dir.path(), &[0xAB; 32])
+        let storage = CombinedNodeStorage::open(&test_fence(), dir.path(), &[0xAB; 32])
             .expect("open should succeed");
         let conn = storage
             .conn
@@ -1078,7 +1078,7 @@ mod tests {
         {
             let (clock, _time) = test_clock(1_000_000);
             let storage =
-                CombinedNodeStorage::open_with_clock(&test_pool(), dir.path(), &key, clock)
+                CombinedNodeStorage::open_with_clock(&test_fence(), dir.path(), &key, clock)
                     .expect("create storage");
             Storage::store(&storage, "identity/did", b"did:dht:test")
                 .await
@@ -1102,7 +1102,7 @@ mod tests {
         {
             let (clock, _time) = test_clock(1_000_000);
             let storage =
-                CombinedNodeStorage::open_with_clock(&test_pool(), dir.path(), &key, clock)
+                CombinedNodeStorage::open_with_clock(&test_fence(), dir.path(), &key, clock)
                     .expect("reopen storage");
             let did = Storage::retrieve(&storage, "identity/did").await.unwrap();
             assert_eq!(did, Some(b"did:dht:test".to_vec()));

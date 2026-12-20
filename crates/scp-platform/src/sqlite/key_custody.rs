@@ -602,8 +602,8 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    /// A pool for one store; each registers its own exit handler.
-    fn test_pool() -> scp_sqlite_pools::ConnectionFence {
+    /// A fence for one store; each registers its own exit handler.
+    fn test_fence() -> scp_sqlite_pools::ConnectionFence {
         scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct")
     }
 
@@ -614,7 +614,7 @@ mod tests {
     /// Creates a temporary `SqliteKeyCustody` for testing.
     async fn temp_custody(dir: &Path) -> SqliteKeyCustody {
         let key = [0x42u8; 32];
-        let storage = SqliteStorage::new(&test_pool(), dir, &key).unwrap();
+        let storage = SqliteStorage::new(&test_fence(), dir, &key).unwrap();
         SqliteKeyCustody::new(storage).await.unwrap()
     }
 
@@ -639,7 +639,7 @@ mod tests {
         let pubkey_ed;
         let pubkey_x;
         {
-            let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             handle_ed = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
             handle_x = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
@@ -649,7 +649,7 @@ mod tests {
 
         // Reload from the same database.
         {
-            let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             let reloaded_ed = custody.public_key(&handle_ed).await.unwrap();
             let reloaded_x = custody.public_key(&handle_x).await.unwrap();
@@ -712,7 +712,7 @@ mod tests {
             (ROW_LEN, KeyRole::Operational.to_byte())
         );
         drop(custody);
-        let open = || SqliteStorage::new(&test_pool(), dir.path(), &[0x42u8; 32]).unwrap();
+        let open = || SqliteStorage::new(&test_fence(), dir.path(), &[0x42u8; 32]).unwrap();
         blob[1] = 7;
         // An unknown role byte, then a short row.
         for bad in [blob.clone(), blob[..33].to_vec()] {
@@ -772,7 +772,7 @@ mod tests {
 
         let handle;
         {
-            let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             handle = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
             custody.destroy_key(&handle).await.unwrap();
@@ -780,7 +780,7 @@ mod tests {
 
         // Reload — destroyed key should not be present.
         {
-            let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             assert!(custody.public_key(&handle).await.is_err());
         }
@@ -794,7 +794,7 @@ mod tests {
         let key = [0x42u8; 32];
         let (sign_handle, hpke_handle, kept, kept_pub);
         {
-            let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             sign_handle = custody
                 .generate_keypair(KeyType::P256Signing)
@@ -814,7 +814,7 @@ mod tests {
             ));
         }
         {
-            let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             for handle in [sign_handle, hpke_handle] {
                 assert!(
                     storage
@@ -861,14 +861,14 @@ mod tests {
 
         let first_handle;
         {
-            let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             first_handle = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
         }
 
         // Reload and generate a new key — handle should be higher.
         {
-            let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             let second_handle = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
             assert!(second_handle.id() > first_handle.id());
@@ -889,10 +889,10 @@ mod tests {
     ) -> Result<SqliteKeyCustody, PlatformError> {
         let db_key = [0x42u8; 32];
         {
-            let storage = SqliteStorage::new(&test_pool(), dir, &db_key).unwrap();
+            let storage = SqliteStorage::new(&test_fence(), dir, &db_key).unwrap();
             storage.store(key, value).await.unwrap();
         }
-        let storage = SqliteStorage::new(&test_pool(), dir, &db_key).unwrap();
+        let storage = SqliteStorage::new(&test_fence(), dir, &db_key).unwrap();
         SqliteKeyCustody::new(storage).await
     }
 
@@ -981,13 +981,13 @@ mod tests {
         let key = [0x42u8; 32];
         let (handle, public);
         {
-            let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             handle = custody.generate_key_event_keypair().await.unwrap();
             public = custody.public_key(&handle).await.unwrap();
             assert_eq!(public.as_bytes().len(), 33);
         }
-        let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+        let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
         let row = storage
             .retrieve(&format!("{KEY_PREFIX}{}", handle.id()))
             .await
@@ -1020,7 +1020,7 @@ mod tests {
         let key = [0x42u8; 32];
         let (sign_handle, hpke_handle, sign_pub, hpke_pub);
         {
-            let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             sign_handle = custody
                 .generate_keypair(KeyType::P256Signing)
@@ -1033,7 +1033,7 @@ mod tests {
             assert_eq!(hpke_pub.as_bytes().len(), 65);
         }
         {
-            let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let sign_row = storage
                 .retrieve(&format!("{KEY_PREFIX}{}", sign_handle.id()))
                 .await
@@ -1079,7 +1079,7 @@ mod tests {
             for scalar in [[0u8; 32], P256_ORDER, [0xFFu8; 32]] {
                 let dir = tempfile::tempdir().unwrap();
                 let key = [0x42u8; 32];
-                let storage = SqliteStorage::new(&test_pool(), dir.path(), &key).unwrap();
+                let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
                 let mut blob = vec![type_byte];
                 blob.extend_from_slice(&scalar);
                 storage
