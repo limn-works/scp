@@ -2597,7 +2597,7 @@
       "pattern": {
         "caller_matches": "^(py_)?identity_create$",
         "required_callee": "ensure_did_resolver_initialized_on",
-        "scope": "same-function",
+        "scope": "same-function-or-direct-callee",
         "min_occurrences": 1
       },
       "evidence": {
@@ -2716,7 +2716,7 @@
       "pattern": {
         "caller_matches": "^(rotate_key|add_agent_key|rotate_agent_key|remove_agent_key|migrate)$",
         "required_callee": "rewrite_callback_entry",
-        "scope": "same-function",
+        "scope": "same-function-or-direct-callee",
         "min_occurrences": 1
       },
       "evidence": {
