@@ -4819,6 +4819,9 @@ def emit_founding_region_and_close() -> None:
     assert len(extension) == 24
     extension_bytes = jcs(extension)
     emit("vector_111.governance_state", jcs(governance_state).decode())
+    governance_state_hash = sha256(jcs(governance_state))
+    assert extension["governance_state_hash"] == governance_state_hash.hex()
+    emit_hex("vector_111.governance_state_hash", governance_state_hash)
     emit("vector_111.capability_ceiling", jcs(ceiling).decode())
     emit("vector_111.extension_len", len(extension_bytes))
     emit("vector_111.extension", extension_bytes.decode())
