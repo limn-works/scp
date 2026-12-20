@@ -339,8 +339,7 @@ pub enum AdversarialNodeError {
     #[error("encoding a message: {0}")]
     Encode(#[source] RelayProtocolError),
     /// A client QUERY named a cursor (`since`, `after_blob`) that the
-    /// proxy never served and the store does not hold, under a policy
-    /// that owns the walk's cursor.
+    /// proxy never served, under a policy that owns the walk's cursor.
     #[error("never served the QUERY cursor ({since}, {after_blob:02x?})")]
     UnservedCursor {
         /// The cursor's `since`.
@@ -348,8 +347,9 @@ pub enum AdversarialNodeError {
         /// The cursor's `after_blob`.
         after_blob: [u8; 32],
     },
-    /// The proxy would have mapped a served cursor to a second store
-    /// position, which the cursor map's invariant forbids.
+    /// A served cursor would name a second store position: the proxy
+    /// would have moved its entry, or the store now holds a blob at the
+    /// cursor whose entry names another position.
     #[error("a served cursor would name a second position: ({since}, {blob_id:02x?})")]
     CursorCollision {
         /// The cursor's `stored_at`.
@@ -593,19 +593,26 @@ struct Shared {
     /// The node's own reservation, so the proxy selects what the node's
     /// QUERY selects.
     live: LiveRelayUrl,
-    /// Each cursor the proxy served that the store does not hold, keyed by
+    /// Every cursor the proxy served under a page policy, keyed by
     /// (routing id, `stored_at`, served `blob_id`), to the store position
-    /// (`stored_at`, `blob_id`) it stands for. Kept across connections, so
-    /// a walk that reconnects keeps its place.
+    /// (`stored_at`, `blob_id`) it stands for: itself for a blob served
+    /// unchanged, the blob it stands for when cut or changed, and the
+    /// page's last blob for padding. Kept across connections, so a walk
+    /// that reconnects keeps its place, and kept after the store deletes or
+    /// expires the blob, so a served cursor is never refused.
     ///
     /// Invariant: an entry, once written, never changes, so every cursor
     /// the proxy serves names exactly one store position for the node's
     /// lifetime, whichever connection presents it. A cut or changed blob's
     /// cursor is unique because each stored blob it stands for rewrites to
     /// distinct bytes; a padding cursor is unique because the proxy picks
-    /// its `stored_at` so that no other page's padding and no stored blob
-    /// holds it. `remember` refuses a write that would move an entry with
-    /// [`AdversarialNodeError::CursorCollision`].
+    /// its `stored_at` so that no entry and no stored blob holds it, under
+    /// the same lock acquisition that writes it ([`serve_page`]). A write
+    /// that would move an entry, and a QUERY whose cursor's entry names
+    /// another position than the blob the store now holds at that cursor,
+    /// end the connection with [`AdversarialNodeError::CursorCollision`]; a
+    /// cursor with no entry ends it with
+    /// [`AdversarialNodeError::UnservedCursor`].
     cursors: Mutex<HashMap<CursorKey, Position>>,
     cut_links: CancellationToken,
 }
@@ -1068,23 +1075,25 @@ async fn answer_query(
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&(routing_id, since, after))
                 .copied();
-            let held = || {
-                sequence.iter().any(|item| {
-                    item.store == (since, after)
-                        && (item.served.stored_at, item.served.blob_id) == item.store
-                })
+            let Some(position) = mapped else {
+                return Err(AdversarialNodeError::UnservedCursor {
+                    since,
+                    after_blob: after,
+                });
             };
-            let (since, blob_id) = match mapped {
-                Some(position) => position,
-                None if held() => (since, after),
-                None => {
-                    return Err(AdversarialNodeError::UnservedCursor {
-                        since,
-                        after_blob: after,
-                    });
-                }
-            };
-            QueryCursor::After { since, blob_id }
+            // A blob the store came to hold at a cursor that stands for
+            // another position would give the cursor two meanings.
+            let stored_here = || sequence.iter().any(|item| item.store == (since, after));
+            if position != (since, after) && stored_here() {
+                return Err(AdversarialNodeError::CursorCollision {
+                    since,
+                    blob_id: after,
+                });
+            }
+            QueryCursor::After {
+                since: position.0,
+                blob_id: position.1,
+            }
         }
         (Some(since), None) => QueryCursor::Since(since),
         (None, _) => QueryCursor::All,
@@ -1094,62 +1103,70 @@ async fn answer_query(
         .filter(|item| cursor.admits(item.store.0, &item.store.1))
         .take(limit)
         .collect();
-    let mut padding = Vec::new();
-    match &shared.policy {
-        NodePolicy::TruncatePage { drop_last } => {
-            let dropped = usize::try_from(drop_last.get()).unwrap_or(usize::MAX);
-            let kept = page.len().saturating_sub(dropped).max(1).min(page.len());
-            page.truncate(kept);
-        }
-        NodePolicy::PadPage { extra } => {
-            if let Some(last) = page.last() {
-                let ids: Vec<[u8; 32]> = extra
-                    .iter()
-                    .map(|blob| Sha256::digest(blob).into())
-                    .collect();
-                let stored_at = padding_second(shared, routing_id, &sequence, last.store, &ids)?;
-                padding.extend(extra.iter().zip(ids).map(|(blob, blob_id)| Item {
-                    store: last.store,
-                    served: StoredBlob {
-                        blob_id,
-                        stored_at,
-                        lifetime: StoredLifetime::Retained { admission: 0 },
-                        recipient_hint: None,
-                        blob: blob.clone(),
-                        ..last.served.clone()
-                    },
-                }));
-            }
-        }
-        _ => {}
+    if let NodePolicy::TruncatePage { drop_last } = &shared.policy {
+        let dropped = usize::try_from(drop_last.get()).unwrap_or(usize::MAX);
+        let kept = page.len().saturating_sub(dropped).max(1).min(page.len());
+        page.truncate(kept);
     }
-
-    let served: Vec<&Item> = page.into_iter().chain(padding.iter()).collect();
-    remember(shared, routing_id, &served)?;
-    let mut answer: Vec<RelayMessage> = served
+    let mut answer: Vec<RelayMessage> = serve_page(shared, routing_id, &sequence, &page)?
         .into_iter()
-        .map(|item| blob_message(item.served.clone()))
+        .map(blob_message)
         .collect();
     answer.push(end);
     Ok(answer)
 }
 
-/// Keeps the store position of every served blob whose cursor the store
-/// does not hold, never moving an entry already kept.
-fn remember(
+/// The blobs of one page: `page`, then any `PadPage` padding, with every
+/// cursor among them written to [`Shared::cursors`]. The padding's cursor
+/// is chosen and written under one acquisition of the map's lock, held
+/// from the choice to the last write, so two pages that end in one second
+/// never choose one padding cursor, on any runtime. The guard is a
+/// `std::sync::MutexGuard`, which is not `Send`, so the function cannot
+/// await while it holds the lock.
+fn serve_page(
     shared: &Shared,
     routing_id: [u8; 32],
-    served: &[&Item],
-) -> Result<(), AdversarialNodeError> {
+    sequence: &[Item],
+    page: &[&Item],
+) -> Result<Vec<StoredBlob>, AdversarialNodeError> {
     let mut cursors = shared
         .cursors
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let mut padding = Vec::new();
+    if let (NodePolicy::PadPage { extra }, Some(last)) = (&shared.policy, page.last()) {
+        let ids: Vec<[u8; 32]> = extra
+            .iter()
+            .map(|blob| Sha256::digest(blob).into())
+            .collect();
+        let stored_at = padding_second(&cursors, routing_id, sequence, last.store, &ids)?;
+        padding.extend(extra.iter().zip(ids).map(|(blob, blob_id)| Item {
+            store: last.store,
+            served: StoredBlob {
+                blob_id,
+                stored_at,
+                lifetime: StoredLifetime::Retained { admission: 0 },
+                recipient_hint: None,
+                blob: blob.clone(),
+                ..last.served.clone()
+            },
+        }));
+    }
+    let served: Vec<&Item> = page.iter().copied().chain(padding.iter()).collect();
+    remember(&mut cursors, routing_id, &served)?;
+    drop(cursors);
+    Ok(served.into_iter().map(|item| item.served.clone()).collect())
+}
+
+/// Writes the store position of every served blob's cursor, never moving
+/// an entry already written.
+fn remember(
+    cursors: &mut HashMap<CursorKey, Position>,
+    routing_id: [u8; 32],
+    served: &[&Item],
+) -> Result<(), AdversarialNodeError> {
     for item in served {
         let key = (routing_id, item.served.stored_at, item.served.blob_id);
-        if (key.1, key.2) == item.store {
-            continue;
-        }
         match cursors.get(&key) {
             Some(position) if *position == item.store => {}
             Some(_) => {
@@ -1166,7 +1183,6 @@ fn remember(
             }
         }
     }
-    drop(cursors);
     Ok(())
 }
 
@@ -1177,16 +1193,12 @@ fn remember(
 /// it, so no two pages that end at different store positions share a
 /// padding cursor.
 fn padding_second(
-    shared: &Shared,
+    cursors: &HashMap<CursorKey, Position>,
     routing_id: [u8; 32],
     sequence: &[Item],
     last: Position,
     ids: &[[u8; 32]],
 ) -> Result<u64, AdversarialNodeError> {
-    let cursors = shared
-        .cursors
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
     let mut second = last.0;
     // Each second skipped is one an entry or a stored blob holds, so the
     // search ends within the map's size plus the sequence's length.
@@ -1198,7 +1210,6 @@ fn padding_second(
             names_last && !sequence.iter().any(|item| item.store == (second, *id))
         });
         if fits {
-            drop(cursors);
             return Ok(second);
         }
         second = second

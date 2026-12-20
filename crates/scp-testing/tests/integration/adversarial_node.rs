@@ -835,39 +835,67 @@ async fn withholding_leaves_blobs_outside_a_key_event_log_uncut() -> TestResult 
     Ok(())
 }
 
-/// Two clients walk one routing id page by page in turn, A's page k, then
-/// B's page k, until both reach an empty page; the walks' pages.
+/// One walker of [`interleaved_walks`]: a client, its cursor, its pages,
+/// and whether it reached an empty page.
+struct Walker {
+    client: Client,
+    cursor: Option<(u64, [u8; 32])>,
+    pages: Vec<Vec<Served>>,
+    done: bool,
+}
+
+impl Walker {
+    async fn new(node: &AdversarialNode) -> Result<Self, Error> {
+        let client = Client::connect(node).await?;
+        Ok(Self {
+            client,
+            cursor: None,
+            pages: Vec::new(),
+            done: false,
+        })
+    }
+
+    /// Reads the walk's next page, unless the walk has ended.
+    async fn step(&mut self, routing_id: [u8; 32], limit: u32) -> TestResult {
+        if self.done {
+            return Ok(());
+        }
+        let cursor = self.cursor;
+        let page = self
+            .client
+            .query(routing_id, cursor.map(|c| c.0), cursor.map(|c| c.1), limit)
+            .await?;
+        assert!(is_query_complete(&page.end), "{:?}", page.end);
+        match page.blobs.last() {
+            Some(last) => {
+                self.cursor = Some((last.stored_at, last.blob_id));
+                self.pages.push(page.blobs);
+            }
+            None => self.done = true,
+        }
+        Ok(())
+    }
+}
+
+/// Two clients walk one routing id page by page in turn until both reach
+/// an empty page: B first reads `lead` pages alone, then A's page k and
+/// B's page k + `lead` alternate. The walks' pages.
 async fn interleaved_walks(
     node: &AdversarialNode,
     routing_id: [u8; 32],
     limit: u32,
+    lead: usize,
 ) -> Result<[Vec<Vec<Served>>; 2], Error> {
-    let first = Client::connect(node).await?;
-    let second = Client::connect(node).await?;
-    let mut clients = [first, second];
-    let mut cursors: [Option<(u64, [u8; 32])>; 2] = [None, None];
-    let mut done = [false, false];
-    let mut pages: [Vec<Vec<Served>>; 2] = [Vec::new(), Vec::new()];
+    let mut a = Walker::new(node).await?;
+    let mut b = Walker::new(node).await?;
+    for _ in 0..lead {
+        b.step(routing_id, limit).await?;
+    }
     for _ in 0..200 {
-        for walker in 0..2 {
-            if done[walker] {
-                continue;
-            }
-            let cursor = cursors[walker];
-            let page = clients[walker]
-                .query(routing_id, cursor.map(|c| c.0), cursor.map(|c| c.1), limit)
-                .await?;
-            assert!(is_query_complete(&page.end), "{:?}", page.end);
-            match page.blobs.last() {
-                Some(last) => {
-                    cursors[walker] = Some((last.stored_at, last.blob_id));
-                    pages[walker].push(page.blobs);
-                }
-                None => done[walker] = true,
-            }
-        }
-        if done == [true, true] {
-            return Ok(pages);
+        a.step(routing_id, limit).await?;
+        b.step(routing_id, limit).await?;
+        if a.done && b.done {
+            return Ok([a.pages, b.pages]);
         }
     }
     Err(format!("the interleaved walks at limit {limit} did not end in 200 rounds").into())
@@ -875,7 +903,8 @@ async fn interleaved_walks(
 
 /// Two walks interleaved page by page against one node each serve every
 /// stored blob the policy keeps exactly once and end, under each of the
-/// five policies that own the walk's cursor, at limits 1 and 2. Six blobs
+/// five policies that own the walk's cursor, at limits 1 and 2, in step
+/// and with one walk two pages ahead, each on a fresh node. Six blobs
 /// published within one second leave at least two pages that end in one
 /// second, so a padding cursor two pages share would move one walk.
 #[tokio::test]
@@ -902,7 +931,11 @@ async fn interleaved_walks_each_serve_every_kept_blob_once() -> TestResult {
         },
         NodePolicy::WithholdSuffix { from_seq: 2 },
     ];
-    for policy in policies {
+    for (policy, limit, lead) in policies
+        .iter()
+        .flat_map(|policy| LIMITS.map(|limit| (policy, limit)))
+        .flat_map(|(policy, limit)| [0, 2].map(|lead| (policy.clone(), limit, lead)))
+    {
         let node = start(policy.clone()).await?;
         let mut publisher = Client::connect(&node).await?;
         let (routing, expected) = match &policy {
@@ -939,25 +972,197 @@ async fn interleaved_walks_each_serve_every_kept_blob_once() -> TestResult {
                 publish_opaque(&mut publisher, 0x71, 6).await?,
             ),
         };
-        for limit in LIMITS {
-            for (walker, pages) in interleaved_walks(&node, routing, limit)
-                .await?
+        let walks = interleaved_walks(&node, routing, limit, lead).await?;
+        for (walker, pages) in walks.iter().enumerate() {
+            let kept: Vec<Vec<Served>> = pages
                 .iter()
-                .enumerate()
-            {
+                .map(|page| page.iter().filter(|b| b.blob != pad).cloned().collect())
+                .collect();
+            assert_eq!(
+                served_multiset(&kept),
+                multiset(routing, &expected),
+                "{policy:?} limit {limit} lead {lead} walker {walker}"
+            );
+        }
+        node.stop().await?;
+    }
+    Ok(())
+}
+
+/// Four walks of one padded node run at once on a multi-thread runtime,
+/// at limits 1 to 4, so pages that end at different blobs in one second
+/// are answered in parallel; each walk serves every stored blob once and
+/// ends. Each round starts a fresh node, so every page chooses new padding
+/// cursors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_walks_of_a_padded_node_each_serve_every_blob_once() -> TestResult {
+    let pad = b"pad".to_vec();
+    for round in 0..10_u8 {
+        let node = start(NodePolicy::PadPage {
+            extra: vec![pad.clone()],
+        })
+        .await?;
+        let mut publisher = Client::connect(&node).await?;
+        let blobs = publish_opaque(&mut publisher, round, 6).await?;
+        let expected = multiset(OPAQUE_ROUTING, &blobs);
+        let mut walks = Vec::new();
+        for limit in 1..=4 {
+            let mut client = Client::connect(&node).await?;
+            let pad = pad.clone();
+            walks.push(tokio::spawn(async move {
+                let pages = client
+                    .walk(OPAQUE_ROUTING, limit)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let kept: Vec<Vec<Served>> = pages
                     .iter()
                     .map(|page| page.iter().filter(|b| b.blob != pad).cloned().collect())
                     .collect();
-                assert_eq!(
-                    served_multiset(&kept),
-                    multiset(routing, &expected),
-                    "{policy:?} limit {limit} walker {walker}"
-                );
-            }
+                Ok::<_, String>(served_multiset(&kept))
+            }));
+        }
+        for walk in walks {
+            assert_eq!(walk.await??, expected, "round {round}");
         }
         node.stop().await?;
     }
+    Ok(())
+}
+
+/// A cursor the proxy served stays a cursor after the store deletes the
+/// blob behind it: the next QUERY gets the page after it, not a fault.
+#[tokio::test]
+async fn a_served_cursor_outlives_its_blob() -> TestResult {
+    let node = start(NodePolicy::TruncatePage { drop_last: one() }).await?;
+    let mut client = Client::connect(&node).await?;
+    publish_opaque(&mut client, 0x05, 3).await?;
+    let held = node.held(&OPAQUE_ROUTING).await?;
+    let first = client.query(OPAQUE_ROUTING, None, None, 2).await?;
+    assert_eq!(first.blobs.len(), 1, "{:?}", first.blobs);
+    let served = &first.blobs[0];
+    assert_eq!(served.blob_id, held[0].blob_id);
+
+    let ref_id = client.reference();
+    client
+        .send(&ClientMessage::Delete {
+            ref_id: Some(ref_id.clone()),
+            blob_id: served.blob_id,
+        })
+        .await?;
+    match client.recv().await? {
+        RelayMessage::Ok { ref_id: r, .. } if r.as_deref() == Some(ref_id.as_str()) => {}
+        other => return Err(format!("DELETE answered with {other:?}").into()),
+    }
+    assert_eq!(node.held(&OPAQUE_ROUTING).await?.len(), 2);
+
+    let next = client
+        .query(
+            OPAQUE_ROUTING,
+            Some(served.stored_at),
+            Some(served.blob_id),
+            16,
+        )
+        .await?;
+    assert!(is_query_complete(&next.end), "{:?}", next.end);
+    let ids: Vec<[u8; 32]> = next.blobs.iter().map(|b| b.blob_id).collect();
+    assert_eq!(ids, vec![held[1].blob_id]);
+    node.stop().await?;
+    Ok(())
+}
+
+/// A client stores the padding's bytes in the second its padding cursor
+/// carries, so the store holds a blob at a cursor that stands for another
+/// position. The next QUERY with that cursor ends the connection with
+/// `CursorCollision`, which `stop` returns. The page's own blob is chosen
+/// to sort after the padding's id, so a proxy that translated the cursor
+/// would answer an empty page and skip the stored blob without a fault.
+#[tokio::test]
+async fn a_stored_blob_at_a_padding_cursor_is_a_fault() -> TestResult {
+    let pad = b"pad-then-published".to_vec();
+    let first = (0..=u8::MAX)
+        .map(|n| [b"first".as_slice(), &[n]].concat())
+        .find(|blob| sha256(blob) > sha256(&pad))
+        .ok_or("no first blob sorts after the padding")?;
+    // A second boundary between the page and the PUBLISH puts the stored
+    // blob at another cursor; a fresh node retries.
+    for _ in 0..5 {
+        let node = start(NodePolicy::PadPage {
+            extra: vec![pad.clone()],
+        })
+        .await?;
+        let mut client = Client::connect(&node).await?;
+        let routing = OPAQUE_ROUTING;
+        client.publish_ok(routing, ttl(), &first).await?;
+        let page = client.query(routing, None, None, 16).await?;
+        let padding = page
+            .blobs
+            .iter()
+            .find(|b| b.blob == pad)
+            .ok_or("no padding on the page")?
+            .clone();
+        client.publish_ok(routing, ttl(), &pad).await?;
+        let stored = node.held(&routing).await?;
+        if !stored
+            .iter()
+            .any(|b| (b.stored_at, b.blob_id) == (padding.stored_at, padding.blob_id))
+        {
+            node.stop().await?;
+            continue;
+        }
+        let query =
+            client.query_message(routing, Some(padding.stored_at), Some(padding.blob_id), 16);
+        client.send(&query).await?;
+        let reason = loop {
+            match client.recv_raw(Duration::from_secs(10)).await? {
+                Some(Message::Close(Some(frame))) => break frame.reason.into_owned(),
+                Some(Message::Close(None)) | None => {
+                    return Err("no Close frame with a reason".into());
+                }
+                Some(_) => {}
+            }
+        };
+        assert!(reason.contains("second position"), "{reason}");
+        let stopped = node.stop().await;
+        assert!(
+            matches!(
+                stopped,
+                Err(AdversarialNodeError::CursorCollision { since, blob_id })
+                    if (since, blob_id) == (padding.stored_at, padding.blob_id)
+            ),
+            "{stopped:?}"
+        );
+        return Ok(());
+    }
+    Err("five attempts each crossed a second boundary".into())
+}
+
+/// The proxy keeps at most 65,536 served cursors: a page whose padding
+/// would pass the bound ends the connection with `ProxyBound`, which
+/// `stop` returns.
+#[tokio::test]
+async fn the_served_cursor_bound_is_a_fault() -> TestResult {
+    let extra: Vec<Vec<u8>> = (0..65_536_u32).map(|n| n.to_be_bytes().to_vec()).collect();
+    let node = start(NodePolicy::PadPage { extra }).await?;
+    let mut client = Client::connect(&node).await?;
+    client.publish_ok(OPAQUE_ROUTING, ttl(), b"stored").await?;
+    let query = client.query_message(OPAQUE_ROUTING, None, None, 16);
+    client.send(&query).await?;
+    let reason = loop {
+        match client.recv_raw(Duration::from_secs(10)).await? {
+            Some(Message::Close(Some(frame))) => break frame.reason.into_owned(),
+            Some(Message::Close(None)) | None => return Err("no Close frame with a reason".into()),
+            Some(_) => {}
+        }
+    };
+    assert!(reason.contains("served cursors"), "{reason}");
+    let stopped = node.stop().await;
+    assert!(
+        matches!(
+            stopped,
+            Err(AdversarialNodeError::ProxyBound("served cursors"))
+        ),
+        "{stopped:?}"
+    );
     Ok(())
 }
 
