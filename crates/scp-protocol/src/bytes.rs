@@ -33,6 +33,11 @@ impl<'a> Reader<'a> {
         Some(*head)
     }
 
+    /// The next byte.
+    pub fn byte(&mut self) -> Option<u8> {
+        self.array::<1>().map(|[byte]| byte)
+    }
+
     /// The next four bytes as a big-endian `u32`.
     pub fn be32(&mut self) -> Option<u32> {
         self.array().map(u32::from_be_bytes)

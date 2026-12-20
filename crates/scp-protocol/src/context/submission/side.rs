@@ -20,7 +20,8 @@
 
 use scp_did::Identifier;
 
-use super::{Reader, put_prefixed};
+use super::read_var;
+use crate::bytes::{Reader, put_var};
 
 /// A field of a Commit's `side` or of a re-seat request, named in a
 /// [`SideError`].
@@ -108,9 +109,15 @@ pub struct RejoinProof {
 impl RejoinProof {
     fn decode(bytes: &[u8]) -> Result<Self, SideError> {
         let mut reader = Reader::new(bytes);
-        let leaf_index = reader.u64().ok_or(SideError::Truncated(SideField::Proof))?;
-        let tree_size = reader.u64().ok_or(SideError::Truncated(SideField::Proof))?;
-        let m = reader.u8().ok_or(SideError::Truncated(SideField::Proof))?;
+        let leaf_index = reader
+            .be64()
+            .ok_or(SideError::Truncated(SideField::Proof))?;
+        let tree_size = reader
+            .be64()
+            .ok_or(SideError::Truncated(SideField::Proof))?;
+        let m = reader
+            .byte()
+            .ok_or(SideError::Truncated(SideField::Proof))?;
         let mut path = Vec::with_capacity(usize::from(m).min(reader.remaining() / 32));
         for _ in 0..m {
             path.push(
@@ -177,11 +184,11 @@ impl ReseatRequest {
         use SideField as F;
         let mut reader = Reader::new(bytes);
         let identifier = Identifier::from_bytes(reader.array().ok_or(Cut(F::Identifier))?);
-        let lost_leaf_index = reader.u32().ok_or(Cut(F::LostLeafIndex))?;
-        let anchor_seq = reader.u64().ok_or(Cut(F::AnchorSeq))?;
+        let lost_leaf_index = reader.be32().ok_or(Cut(F::LostLeafIndex))?;
+        let anchor_seq = reader.be64().ok_or(Cut(F::AnchorSeq))?;
         let anchor_digest = reader.array().ok_or(Cut(F::AnchorDigest))?;
-        let request_seq = reader.u64().ok_or(Cut(F::RequestSeq))?;
-        let key_package = reader.prefixed(Cut(F::KeyPackageLength), Cut(F::KeyPackage))?;
+        let request_seq = reader.be64().ok_or(Cut(F::RequestSeq))?;
+        let key_package = read_var(&mut reader, Cut(F::KeyPackageLength), Cut(F::KeyPackage))?;
         let signature = reader.array().ok_or(Cut(F::Signature))?;
         if reader.remaining() != 0 {
             return Err(SideError::TrailingBytes {
@@ -213,9 +220,8 @@ impl ReseatRequest {
         out.extend_from_slice(&self.anchor_seq.to_be_bytes());
         out.extend_from_slice(&self.anchor_digest);
         out.extend_from_slice(&self.request_seq.to_be_bytes());
-        put_prefixed(&mut out, &self.key_package, || {
-            SideError::FieldTooLong(SideField::KeyPackage)
-        })?;
+        put_var(&mut out, &self.key_package)
+            .ok_or(SideError::FieldTooLong(SideField::KeyPackage))?;
         out.extend_from_slice(&self.signature);
         Ok(out)
     }
@@ -246,9 +252,17 @@ impl CommitSide {
         use SideError::Truncated as Cut;
         use SideField as F;
         let mut reader = Reader::new(bytes);
-        let welcome = reader.prefixed(Cut(F::WelcomeLength), Cut(F::Welcome))?;
-        let reseat_request = reader.prefixed(Cut(F::ReseatRequestLength), Cut(F::ReseatRequest))?;
-        let rejoin_proofs = reader.prefixed(Cut(F::RejoinProofsLength), Cut(F::RejoinProofs))?;
+        let welcome = read_var(&mut reader, Cut(F::WelcomeLength), Cut(F::Welcome))?;
+        let reseat_request = read_var(
+            &mut reader,
+            Cut(F::ReseatRequestLength),
+            Cut(F::ReseatRequest),
+        )?;
+        let rejoin_proofs = read_var(
+            &mut reader,
+            Cut(F::RejoinProofsLength),
+            Cut(F::RejoinProofs),
+        )?;
         if reader.remaining() != 0 {
             return Err(SideError::TrailingBytes {
                 after: F::Side,
@@ -284,22 +298,16 @@ impl CommitSide {
                 .map_err(|_| SideError::FieldTooLong(SideField::RejoinProofs))?;
             proofs.extend_from_slice(&n.to_be_bytes());
             for proof in &self.rejoin_proofs {
-                put_prefixed(&mut proofs, &proof.encode()?, || {
-                    SideError::FieldTooLong(SideField::Proof)
-                })?;
+                put_var(&mut proofs, &proof.encode()?)
+                    .ok_or(SideError::FieldTooLong(SideField::Proof))?;
             }
         }
         let mut out =
             Vec::with_capacity(12 + self.welcome.len() + reseat_request.len() + proofs.len());
-        put_prefixed(&mut out, &self.welcome, || {
-            SideError::FieldTooLong(SideField::Welcome)
-        })?;
-        put_prefixed(&mut out, &reseat_request, || {
-            SideError::FieldTooLong(SideField::ReseatRequest)
-        })?;
-        put_prefixed(&mut out, &proofs, || {
-            SideError::FieldTooLong(SideField::RejoinProofs)
-        })?;
+        put_var(&mut out, &self.welcome).ok_or(SideError::FieldTooLong(SideField::Welcome))?;
+        put_var(&mut out, &reseat_request)
+            .ok_or(SideError::FieldTooLong(SideField::ReseatRequest))?;
+        put_var(&mut out, &proofs).ok_or(SideError::FieldTooLong(SideField::RejoinProofs))?;
         Ok(out)
     }
 }
@@ -313,14 +321,15 @@ fn decode_rejoin_proofs(bytes: &[u8]) -> Result<Vec<RejoinProof>, SideError> {
     }
     let mut reader = Reader::new(bytes);
     let n = reader
-        .u32()
+        .be32()
         .ok_or(SideError::Truncated(SideField::ProofCount))?;
     if n == 0 {
         return Err(SideError::ZeroProofCount);
     }
     let mut proofs = Vec::new();
     for _ in 0..n {
-        let proof = reader.prefixed(
+        let proof = read_var(
+            &mut reader,
             SideError::Truncated(SideField::ProofLength),
             SideError::Truncated(SideField::Proof),
         )?;
