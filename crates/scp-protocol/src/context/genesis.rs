@@ -15,8 +15,10 @@
 //! `genesis_hash` with [`genesis_hash_from_commitment`] (§5.16.6 "Public
 //! commitment"); it reads no `genesis_rest` and no `ContextParams`. Every
 //! [`OperatorSet`] value passed the operator-set checks of §5.16.6, because
-//! [`OperatorSet::new`] and [`OperatorSet::decode`] run the same checks and no
-//! other constructor exists.
+//! [`OperatorSet::new`], [`OperatorSet::decode`] and
+//! [`OperatorSet::decode_exact`] run the same checks and no other constructor
+//! exists. A [`SetDigest`] comes only from [`set_digest`], so
+//! [`genesis_hash`] commits only to a set that passed them.
 //!
 //! [`OperatorSet::decode`] rejects an `n` outside 1 to 16 before it reads an
 //! operator, and it allocates nothing: the operators sit in a fixed array of
@@ -58,6 +60,15 @@ pub enum GenesisError {
         /// The bytes present.
         len: usize,
     },
+    /// Bytes follow the operator set in an input that holds only the set:
+    /// the input has `len` bytes and the set took `consumed` of them.
+    #[error("input of {len} bytes holds an operator set of {consumed} bytes and more")]
+    TrailingBytes {
+        /// The bytes of the input.
+        len: usize,
+        /// The bytes the operator set took.
+        consumed: usize,
+    },
     /// `n` lies outside 1 to [`MAX_OPERATORS`].
     #[error("operator set lists {0} operators, outside 1 to 16")]
     OperatorCount(u64),
@@ -90,8 +101,9 @@ pub enum GenesisError {
 /// ascending byte order with none repeated, from 1 to 16 of them, a
 /// threshold from 1 to their count, and a leaf operator among them.
 ///
-/// Only [`OperatorSet::new`] and [`OperatorSet::decode`] build one, and both
-/// run every check above, so no value breaks one.
+/// Only [`OperatorSet::new`], [`OperatorSet::decode`] and
+/// [`OperatorSet::decode_exact`] build one, and each runs every check above
+/// through the same two functions, so no value breaks one.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OperatorSet {
     operator_threshold: u32,
@@ -121,7 +133,10 @@ impl OperatorSet {
         operators: &[Identifier],
         leaf_operator: Identifier,
     ) -> Result<Self, GenesisError> {
-        let count = checked_count(operators.len())?;
+        let count = match u32::try_from(operators.len()) {
+            Ok(n) => checked_count(n)?,
+            Err(_) => return Err(GenesisError::OperatorCount(operators.len() as u64)),
+        };
         let mut slots = [Identifier::ZERO; MAX_OPERATORS];
         for (slot, operator) in slots.iter_mut().zip(operators) {
             *slot = *operator;
@@ -136,18 +151,23 @@ impl OperatorSet {
         Ok(set)
     }
 
-    /// Reads an operator set from the start of `bytes` and returns it with
-    /// the number of bytes it took, 40 + 32n, so a caller reads what follows
-    /// it.
+    /// Reads an operator set from the start of `bytes`, a prefix of a longer
+    /// input, and returns it with the number of bytes it took, 40 + 32n, so
+    /// the caller reads what follows it. The genesis record is that caller:
+    /// `genesis_rest` follows `operator_set` (§5.16.6), and so does the rest
+    /// of a node-list record (`09-security-model.md` §9.6.3). A caller whose
+    /// input holds the set alone uses [`OperatorSet::decode_exact`].
     ///
     /// The reader rejects `n` outside 1 to 16 before it reads an operator,
     /// and it allocates nothing.
     ///
     /// # Errors
     ///
-    /// [`GenesisError::Truncated`] when `bytes` end before the set does,
-    /// [`GenesisError::OperatorCount`] when `n` lies outside 1 to 16, and
-    /// every error [`OperatorSet::new`] returns for the fields read.
+    /// [`GenesisError::Truncated`] when `bytes` end before the set does: its
+    /// `needed` is 8 when `bytes` end inside `operator_threshold` or `n`, and
+    /// 40 + 32n after that. [`GenesisError::OperatorCount`] when `n` lies
+    /// outside 1 to 16, and every error [`OperatorSet::new`] returns for the
+    /// fields read.
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize), GenesisError> {
         let truncated = |needed| GenesisError::Truncated {
             needed,
@@ -158,7 +178,7 @@ impl OperatorSet {
             .ok_or_else(|| truncated(OPERATOR_SET_PREFIX_LEN))?;
         let [t0, t1, t2, t3, n0, n1, n2, n3] = *prefix;
         let operator_threshold = u32::from_be_bytes([t0, t1, t2, t3]);
-        let count = checked_count_wire(u32::from_be_bytes([n0, n1, n2, n3]))?;
+        let count = checked_count(u32::from_be_bytes([n0, n1, n2, n3]))?;
         let consumed = encoded_len(count);
         let (listed, rest) = rest
             .split_at_checked(usize::from(count) * IDENTIFIER_LEN)
@@ -178,6 +198,27 @@ impl OperatorSet {
         };
         set.check()?;
         Ok((set, consumed))
+    }
+
+    /// Reads an operator set from an input that holds the set and nothing
+    /// else, such as the baseline record's `operator_set` field, which
+    /// carries its own length (§5.16.6 "Join bundle"). Bytes after the set
+    /// are refused, so the set's digests and a digest over the whole field
+    /// cover the same bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`GenesisError::TrailingBytes`] when bytes follow the set, and every
+    /// error [`OperatorSet::decode`] returns.
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, GenesisError> {
+        let (set, consumed) = Self::decode(bytes)?;
+        if consumed != bytes.len() {
+            return Err(GenesisError::TrailingBytes {
+                len: bytes.len(),
+                consumed,
+            });
+        }
+        Ok(set)
     }
 
     /// The operator set's bytes: `BE32(operator_threshold) ‖ BE32(n) ‖
@@ -253,24 +294,58 @@ impl fmt::Debug for OperatorSet {
     }
 }
 
+/// An operator set's `set_digest` (§5.16.4, §5.16.6).
+///
+/// Only [`set_digest`] builds one, so a `SetDigest` always commits to an
+/// [`OperatorSet`] that passed the §5.16.6 operator-set checks, and
+/// [`genesis_hash`] cannot take `rest_digest` in its place. Code outside this
+/// module cannot build one from 32 bytes:
+///
+/// ```compile_fail,E0423
+/// use scp_protocol::context::genesis::SetDigest;
+/// let forged = SetDigest([0u8; 32]);
+/// ```
+///
+/// and cannot pass two raw digests to [`genesis_hash`]:
+///
+/// ```compile_fail,E0308
+/// use scp_protocol::context::genesis::genesis_hash;
+/// let hash = genesis_hash(&[0u8; 32], &[0u8; 32]);
+/// ```
+///
+/// `crates/scp-protocol/tests/genesis_set_digest_surface.rs` is the positive
+/// control for both blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SetDigest([u8; 32]);
+
+impl SetDigest {
+    /// The digest's 32 bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 /// `set_digest` = SHA-256([`OPERATOR_SET_TAG`] ‖ `operator_set`) (§5.16.4,
 /// §5.16.6).
 #[must_use]
-pub fn set_digest(operator_set: &OperatorSet) -> [u8; 32] {
-    Sha256::new()
-        .chain_update(OPERATOR_SET_TAG)
-        .chain_update(operator_set.encode())
-        .finalize()
-        .into()
+pub fn set_digest(operator_set: &OperatorSet) -> SetDigest {
+    SetDigest(
+        Sha256::new()
+            .chain_update(OPERATOR_SET_TAG)
+            .chain_update(operator_set.encode())
+            .finalize()
+            .into(),
+    )
 }
 
 /// `genesis_hash` = SHA-256([`GENESIS_TAG`] ‖ `set_digest` ‖ `rest_digest`)
 /// (§5.16.6).
 #[must_use]
-pub fn genesis_hash(set_digest: &[u8; 32], rest_digest: &[u8; 32]) -> [u8; 32] {
+pub fn genesis_hash(set_digest: &SetDigest, rest_digest: &[u8; 32]) -> [u8; 32] {
     Sha256::new()
         .chain_update(GENESIS_TAG)
-        .chain_update(set_digest)
+        .chain_update(set_digest.as_bytes())
         .chain_update(rest_digest)
         .finalize()
         .into()
@@ -294,16 +369,9 @@ fn encoded_len(count: u8) -> usize {
     OPERATOR_SET_PREFIX_LEN + usize::from(count) * IDENTIFIER_LEN + IDENTIFIER_LEN
 }
 
-/// Narrows a list length to an operator count of 1 to [`MAX_OPERATORS`].
-fn checked_count(len: usize) -> Result<u8, GenesisError> {
-    match u8::try_from(len) {
-        Ok(count) if (1..=MAX_OPERATORS).contains(&len) => Ok(count),
-        _ => Err(GenesisError::OperatorCount(len as u64)),
-    }
-}
-
-/// Narrows a wire `n` to an operator count of 1 to [`MAX_OPERATORS`].
-fn checked_count_wire(n: u32) -> Result<u8, GenesisError> {
+/// Narrows `n` to an operator count of 1 to [`MAX_OPERATORS`]; both
+/// [`OperatorSet::new`] and [`OperatorSet::decode`] bound `n` here.
+fn checked_count(n: u32) -> Result<u8, GenesisError> {
     match u8::try_from(n) {
         Ok(count) if (1..=MAX_OPERATORS).contains(&usize::from(count)) => Ok(count),
         _ => Err(GenesisError::OperatorCount(u64::from(n))),

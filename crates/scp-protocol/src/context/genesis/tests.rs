@@ -91,8 +91,8 @@ fn operator_set_decodes_vector_101() -> TestResult {
 #[test]
 fn set_digest_matches_vector_101() -> TestResult {
     assert_eq!(
-        set_digest(&vector_101_set()?),
-        hex32(VECTOR_101_SET_DIGEST)?
+        set_digest(&vector_101_set()?).as_bytes(),
+        &hex32(VECTOR_101_SET_DIGEST)?
     );
     Ok(())
 }
@@ -107,7 +107,7 @@ fn set_digest_matches_vector_108() -> TestResult {
     ];
     operators.sort();
     let set = OperatorSet::new(2, &operators, admin)?;
-    assert_eq!(set_digest(&set), hex32(VECTOR_108_SET_DIGEST)?);
+    assert_eq!(set_digest(&set).as_bytes(), &hex32(VECTOR_108_SET_DIGEST)?);
     Ok(())
 }
 
@@ -118,10 +118,12 @@ fn genesis_hash_from_commitment_matches_vector_101() -> TestResult {
     Ok(())
 }
 
+/// `genesis_hash` over Vector 101's computed `set_digest` and its printed
+/// `rest_digest`.
 #[test]
 fn genesis_hash_matches_vector_101_from_its_digests() -> TestResult {
     let hash = genesis_hash(
-        &hex32(VECTOR_101_SET_DIGEST)?,
+        &set_digest(&vector_101_set()?),
         &hex32(VECTOR_101_REST_DIGEST)?,
     );
     assert_eq!(hash, hex32(VECTOR_101_GENESIS_HASH)?);
@@ -131,15 +133,16 @@ fn genesis_hash_matches_vector_101_from_its_digests() -> TestResult {
 /// The 87-byte preimage: the 23-byte separator, `set_digest` and
 /// `rest_digest`, assembled here byte by byte.
 #[test]
-fn genesis_hash_hashes_the_87_byte_preimage() {
-    let set = [0xa5; 32];
+fn genesis_hash_hashes_the_87_byte_preimage() -> TestResult {
+    let set = set_digest(&vector_101_set()?);
     let rest = [0x3c; 32];
     let mut preimage = GENESIS_TAG.to_vec();
-    preimage.extend_from_slice(&set);
+    preimage.extend_from_slice(set.as_bytes());
     preimage.extend_from_slice(&rest);
     assert_eq!(preimage.len(), 87);
     let expected: [u8; 32] = Sha256::digest(&preimage).into();
     assert_eq!(genesis_hash(&set, &rest), expected);
+    Ok(())
 }
 
 #[test]
@@ -194,6 +197,20 @@ fn decode_rejects_seventeen_operators() {
     );
 }
 
+/// `n` whose low byte lies in 1 to 16 (0x102 and 0x10001) over bytes that
+/// hold two operators and a leaf: the reader refuses the whole `n`.
+#[test]
+fn decode_rejects_counts_whose_low_byte_is_in_range() {
+    let ops = ascending(2);
+    for n in [0x0000_0102, 0x0001_0001] {
+        assert_eq!(
+            OperatorSet::decode(&wire(1, n, &ops, ops[0])),
+            Err(GenesisError::OperatorCount(u64::from(n))),
+            "n = {n:#x}"
+        );
+    }
+}
+
 /// `n` = 2^32 − 1 over 8 bytes: the reader refuses `n` before it looks
 /// for the operators, which would report [`GenesisError::Truncated`].
 #[test]
@@ -205,39 +222,97 @@ fn decode_rejects_max_count_before_reading_operators() {
     );
 }
 
+/// One 104-byte, 2-operator encoding cut inside each of its length reads:
+/// the prefix (0 and 7 bytes, `needed` 8), the operator list (8, 40 and 71
+/// bytes, `needed` 104) and the leaf operator (103 bytes, `needed` 104).
 #[test]
-fn decode_rejects_bytes_that_end_inside_the_leaf_operator() {
+fn decode_reports_truncation_at_each_cut() {
     let ops = ascending(2);
     let bytes = wire(1, 2, &ops, ops[0]);
+    for (cut, needed) in [(0, 8), (7, 8), (8, 104), (40, 104), (71, 104), (103, 104)] {
+        assert_eq!(
+            OperatorSet::decode(&bytes[..cut]),
+            Err(GenesisError::Truncated { needed, len: cut }),
+            "cut at {cut} bytes"
+        );
+    }
+}
+
+#[test]
+fn decode_exact_accepts_the_canonical_bytes() -> TestResult {
+    let bytes = hex::decode(VECTOR_101_OPERATOR_SET)?;
+    assert_eq!(OperatorSet::decode_exact(&bytes)?, vector_101_set()?);
+    Ok(())
+}
+
+#[test]
+fn decode_exact_rejects_one_trailing_byte() -> TestResult {
+    let mut bytes = hex::decode(VECTOR_101_OPERATOR_SET)?;
+    bytes.push(0);
     assert_eq!(
-        OperatorSet::decode(&bytes[..103]),
+        OperatorSet::decode_exact(&bytes),
+        Err(GenesisError::TrailingBytes {
+            len: 105,
+            consumed: 104
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn decode_exact_reports_truncation() -> TestResult {
+    let bytes = hex::decode(VECTOR_101_OPERATOR_SET)?;
+    assert_eq!(
+        OperatorSet::decode_exact(&bytes[..103]),
         Err(GenesisError::Truncated {
             needed: 104,
             len: 103
         })
     );
+    Ok(())
 }
 
-#[test]
-fn decode_rejects_unsorted_operators() {
-    let mut ops = ascending(3);
-    ops.swap(1, 2);
-    let bytes = wire(1, 3, &ops, ops[0]);
-    assert_eq!(
-        OperatorSet::decode(&bytes),
-        Err(GenesisError::OperatorsOutOfOrder { index: 2 })
-    );
+/// 16 identifiers in ascending byte order that share bytes 0 to 30 and
+/// differ only at byte 31, which holds the position plus one.
+fn ascending_at_last_byte() -> Vec<[u8; 32]> {
+    (1..=16)
+        .map(|last| {
+            let mut id = [0x11; 32];
+            id[31] = last;
+            id
+        })
+        .collect()
 }
 
+/// A bad adjacent pair at index 1 and at index 15 of a 16-operator set
+/// whose identifiers differ only at byte 31: each row draws its variant
+/// and `index` from `decode` and from `new`.
 #[test]
-fn decode_rejects_repeated_operators() {
-    let mut ops = ascending(3);
-    ops[2] = ops[1];
-    let bytes = wire(1, 3, &ops, ops[0]);
-    assert_eq!(
-        OperatorSet::decode(&bytes),
-        Err(GenesisError::RepeatedOperator { index: 2 })
-    );
+fn decode_and_new_reject_misordered_pairs_at_each_position() {
+    let ops = ascending_at_last_byte();
+    let swapped = |at: usize| {
+        let mut listed = ops.clone();
+        listed.swap(at - 1, at);
+        listed
+    };
+    let repeated = |at: usize| {
+        let mut listed = ops.clone();
+        listed[at] = listed[at - 1];
+        listed
+    };
+    let rows = [
+        (swapped(1), GenesisError::OperatorsOutOfOrder { index: 1 }),
+        (swapped(15), GenesisError::OperatorsOutOfOrder { index: 15 }),
+        (repeated(1), GenesisError::RepeatedOperator { index: 1 }),
+        (repeated(15), GenesisError::RepeatedOperator { index: 15 }),
+    ];
+    for (listed, expected) in rows {
+        let leaf = listed[2];
+        let decoded = OperatorSet::decode(&wire(1, 16, &listed, leaf)).map(|(set, _)| set);
+        assert_eq!(decoded, Err(expected), "decode, {expected:?}");
+        let built = OperatorSet::new(1, &identifiers(&listed), Identifier::from_bytes(leaf));
+        assert_eq!(built, Err(expected), "new, {expected:?}");
+    }
 }
 
 #[test]
@@ -276,6 +351,21 @@ fn decode_rejects_leaf_operator_outside_the_operators() {
     );
 }
 
+/// A leaf of 32 zero bytes, the value the unused slots of a 2-operator set
+/// hold, is still no listed operator.
+#[test]
+fn decode_and_new_reject_a_zero_leaf_outside_the_operators() {
+    let ops = ascending(2);
+    assert_eq!(
+        OperatorSet::decode(&wire(2, 2, &ops, [0; 32])),
+        Err(GenesisError::LeafOperatorNotListed)
+    );
+    assert_eq!(
+        OperatorSet::new(2, &identifiers(&ops), Identifier::ZERO),
+        Err(GenesisError::LeafOperatorNotListed)
+    );
+}
+
 #[test]
 fn new_rejects_zero_operators() {
     assert_eq!(
@@ -293,11 +383,29 @@ fn new_rejects_seventeen_operators() {
     );
 }
 
+#[test]
+fn new_rejects_258_operators() {
+    let ops = vec![Identifier::from_bytes([0x11; 32]); 258];
+    assert_eq!(
+        OperatorSet::new(1, &ops, ops[0]),
+        Err(GenesisError::OperatorCount(258))
+    );
+}
+
+#[test]
+fn new_accepts_sixteen_operators_and_equals_the_decoded_set() -> TestResult {
+    let ops = ascending(16);
+    let built = OperatorSet::new(9, &identifiers(&ops), Identifier::from_bytes(ops[15]))?;
+    let (decoded, _) = OperatorSet::decode(&wire(9, 16, &ops, ops[15]))?;
+    assert_eq!(built, decoded);
+    Ok(())
+}
+
 /// A threshold, the listed operators, a leaf operator and the refusal they
 /// draw.
 type RuleCase = (u32, Vec<[u8; 32]>, [u8; 32], GenesisError);
 
-/// [`OperatorSet::new`] refuses each set the `decode_rejects_*` tests above
+/// [`OperatorSet::new`] refuses each set the `decode_*` rule tests above
 /// refuse after reading the operators, with the same variant.
 #[test]
 fn new_rejects_each_operator_set_rule() {
