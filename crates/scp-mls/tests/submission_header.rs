@@ -3,10 +3,10 @@
 //! `05-contexts.md` §5.16.5 "Submission" has a running context read a
 //! submission's `content_type` and `authenticated_data` before it decrypts.
 //! scp-protocol reads that clear header by hand (RFC 9420 §6, §2.1.2). These
-//! tests build a Commit and an application message through scp-mls, parse
-//! each with openmls, and check that the hand reader returns the
-//! `content_type`, `group_id`, `epoch` and `authenticated_data` openmls
-//! reads.
+//! tests build a Commit through scp-mls's `add_member` builder and an
+//! application message after it, parse each with openmls, and check that
+//! the hand reader returns the framing, `content_type`, `group_id`, `epoch`
+//! and `authenticated_data` openmls reads.
 
 use openmls::prelude::{ContentType, KeyPackageIn, MlsMessageBodyIn};
 use scp_clock::SystemClock;
@@ -16,10 +16,11 @@ use scp_mls::encrypt::{encrypt, serialize_ciphertext};
 use scp_mls::ratchet::serialize_mls_message;
 use scp_mls::wire::parse_mls_message_in;
 use scp_mls::{
-    ScpCredential, add_member_with_convergent_timestamp, create_group,
-    encode_convergent_timestamp_aad, generate_key_package,
+    GovernanceLeafBlockInput, ScpCredential, add_member, create_group, generate_key_package,
 };
-use scp_protocol::context::{MlsContentType, MlsFraming, MlsMessageHeader};
+use scp_protocol::context::{
+    ContextLeafCommitAad, GOVERNANCE_LEAF_BLOCK_LEN, MlsContentType, MlsFraming, MlsMessageHeader,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -56,19 +57,24 @@ const fn content_type(read: MlsContentType) -> ContentType {
     }
 }
 
-/// A Commit whose `authenticated_data` the committer set, and an
-/// application message after it, each read by hand and by openmls: the
-/// two readings agree field by field, the Commit's `authenticated_data` is
-/// the bytes the committer set, and the message's epoch is the Commit's
-/// epoch plus one.
+/// A Commit from the `add_member` builder, and an application message
+/// after it, each read by hand and by openmls: the two readings agree field
+/// by field, the Commit's `authenticated_data` is the 32,805-byte
+/// governance leaf block the builder emits alone (until RCTX-043 gives the
+/// member builders `ad`), which the block-alone form's reader accepts, and
+/// the message's epoch is the Commit's epoch plus one.
 #[test]
 fn mls_header_reads_openmls_bytes() -> TestResult {
     let mut a = create_group(&credential(A)?, &uncompressed_point_for(A), &SystemClock)?;
     let (bundle, _, _) =
         generate_key_package(&credential(B)?, &uncompressed_point_for(B), &SystemClock)?;
     let key_package: KeyPackageIn = bundle.key_package().clone().into();
-    let timestamp = 1_700_000_123;
-    let added = add_member_with_convergent_timestamp(&mut a, key_package, &SystemClock, timestamp)?;
+    let added = add_member(
+        &mut a,
+        key_package,
+        &GovernanceLeafBlockInput::empty("submission-header-test"),
+        &SystemClock,
+    )?;
     let commit = serialize_mls_message(&added.commit)?;
     let message = serialize_ciphertext(&encrypt(&mut a, b"after the commit")?)?;
 
@@ -80,7 +86,9 @@ fn mls_header_reads_openmls_bytes() -> TestResult {
     assert_eq!(commit_header.group_id, group_id.as_slice());
     assert_eq!(commit_header.epoch, epoch);
     assert_eq!(commit_header.authenticated_data, aad.as_slice());
-    assert_eq!(aad, encode_convergent_timestamp_aad(timestamp));
+    assert_eq!(aad.len(), GOVERNANCE_LEAF_BLOCK_LEN);
+    let block = ContextLeafCommitAad::read(commit_header.authenticated_data)?;
+    assert_eq!(block.block.as_slice(), aad.as_slice());
 
     let message_header = MlsMessageHeader::decode(&message)?;
     let (ct, group_id, message_epoch, aad) = openmls_reads(&message)?;
