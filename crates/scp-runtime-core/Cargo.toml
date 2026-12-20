@@ -9,6 +9,13 @@ homepage.workspace = true
 keywords = ["protocol", "context", "governance", "encryption"]
 categories = ["cryptography", "network-programming"]
 
+# `polyval` is declared only to turn on its `zeroize` feature in the copy
+# aes-gcm 0.10 compiles (see its entry under [dependencies]); no code names it,
+# and no `ZeroizeOnDrop` bound states its wipe, so cargo-shear, which counts a
+# dependency as used only through an import, is told to skip this one entry.
+[package.metadata.cargo-shear]
+ignored = ["polyval"]
+
 [features]
 # Turns on the `testing`-gated helpers of this crate and of its scp
 # dependencies. Only test builds enable it: the assembly crate `scp-runtime`
