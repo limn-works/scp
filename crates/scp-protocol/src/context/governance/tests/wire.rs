@@ -2003,11 +2003,20 @@ fn action_identifier_of_56_valid_bytes_is_accepted() -> TestResult {
 /// cannot hold: the length of an identifier, and not one.
 const INVALID_56: &str = "scp:ykcz3x3dycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmjb";
 
+/// The currency of every fixture's cost.
+const USD: crate::economy::types::CurrencyCode =
+    match crate::economy::types::CurrencyCode::from_code("USD") {
+        Ok(code) => code,
+        Err(_) => unreachable!(),
+    };
+
 /// An outlet registration operated by `operator` whose cost pays `payee`.
-fn registration(operator: &str, payee: &str) -> crate::context::outlets::OutletRegistration {
-    crate::context::outlets::OutletRegistration {
+fn registration(operator: &str, payee: &str) -> crate::context::outlets::OutletRegistrationTerms {
+    crate::context::outlets::OutletRegistrationTerms {
         outlet_id: "outlet-1".into(),
         kind: crate::context::outlets::OutletKind::Query,
+        reads_context: crate::context::outlets::ContextReadAreas::NONE,
+        declared_capabilities: Vec::new(),
         name: "lookup".into(),
         description: "looks things up".into(),
         schema: crate::context::outlets::registry::OutletSchema::new(
@@ -2019,13 +2028,12 @@ fn registration(operator: &str, payee: &str) -> crate::context::outlets::OutletR
         operator_did: DID::from(operator),
         cost: Some(crate::context::outlets::registry::OutletCost {
             amount: crate::economy::types::Amount(10),
-            currency: "USD".into(),
+            currency: USD,
             payee: DID::from(payee),
             cost_formula: None,
         }),
         message_catalog: Vec::new(),
         registered_at: 0,
-        signature: Vec::new(),
     }
 }
 
@@ -2034,7 +2042,7 @@ fn economic_policy(payee: &str) -> crate::economy::types::EconomicPolicy {
     crate::economy::types::EconomicPolicy {
         locked: false,
         cost_schedule: crate::economy::types::CostSchedule {
-            currency: "USD".into(),
+            currency: USD,
             per_message: None,
             per_outlet_call: None,
             per_join: None,

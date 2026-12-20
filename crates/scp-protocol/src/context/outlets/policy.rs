@@ -539,7 +539,7 @@ fn identifier_form(identifier: &Identifier) -> Result<Vec<u8>, OutletPolicyError
 }
 
 fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, OutletPolicyError> {
-    crate::jcs::to_vec(value).map_err(OutletPolicyError::Canonical)
+    crate::jcs::to_vec(value, crate::jcs::IntegerBound::Exact).map_err(OutletPolicyError::Canonical)
 }
 
 #[cfg(test)]
@@ -1236,7 +1236,8 @@ mod tests {
                 ..open_rule()
             })
             .collect();
-        rules.sort_by_key(|rule| crate::jcs::to_vec(rule).unwrap());
+        rules
+            .sort_by_key(|rule| crate::jcs::to_vec(rule, crate::jcs::IntegerBound::Exact).unwrap());
         rules
     }
 
@@ -1285,7 +1286,7 @@ mod tests {
         let base = sized_base();
         let at_bound = sized_policy(4096 - base).unwrap();
         assert_eq!(
-            crate::jcs::to_vec(&at_bound).unwrap(),
+            crate::jcs::to_vec(&at_bound, crate::jcs::IntegerBound::Exact).unwrap(),
             sized_form(4096 - base).into_bytes()
         );
         assert_eq!(
@@ -1326,7 +1327,10 @@ mod tests {
             r#""operator_not_in":null,"payee_differs":false,"price_above":null,"reads_any":0,"#,
             r#""requires":"Vote","updated_fields":[]}]}"#,
         );
-        assert_eq!(crate::jcs::to_string(&p).unwrap(), want);
+        assert_eq!(
+            crate::jcs::to_string(&p, crate::jcs::IntegerBound::Exact).unwrap(),
+            want
+        );
         let decoded: OutletRegistrationPolicy = serde_json::from_str(want).unwrap();
         assert_eq!(decoded, p);
     }
@@ -1338,7 +1342,7 @@ mod tests {
             operator_not_in: Some(vec![op]),
             ..open_rule()
         }]);
-        let json = crate::jcs::to_string(&p).unwrap();
+        let json = crate::jcs::to_string(&p, crate::jcs::IntegerBound::Exact).unwrap();
         assert!(
             json.contains(&format!("\"operator_not_in\":[\"{op}\"]")),
             "{json}"
@@ -1454,7 +1458,7 @@ mod tests {
                 "{list}"
             );
             let sorted = OutletRegistrationPolicy::try_new(vec![rule]).unwrap();
-            let json = crate::jcs::to_string(&sorted).unwrap();
+            let json = crate::jcs::to_string(&sorted, crate::jcs::IntegerBound::Exact).unwrap();
             assert_eq!(
                 serde_json::from_str::<OutletRegistrationPolicy>(&json).unwrap(),
                 sorted,

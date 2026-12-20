@@ -27,7 +27,7 @@ use scp_did::{DID, Identifier, IdentifierError};
 use sha2::{Digest, Sha256};
 
 use super::{DeadlockJustification, GovernanceAction, GovernanceReconfigAction, ProposalId};
-use crate::context::outlets::OutletRegistration;
+use crate::context::outlets::OutletRegistrationTerms;
 use crate::context::outlets::interface::{OutboundPolicy, OutletInterface, PerCallerRateLimit};
 use crate::context::outlets::registry::OutletCost;
 use crate::context::params::{
@@ -878,10 +878,12 @@ fn action_identifiers<'a>(action: &'a GovernanceAction, out: &mut Found<'a>) {
 
 /// The identifier fields of an outlet registration: its `operator_did` and
 /// its cost's `payee`.
-fn registration_identifiers<'a>(registration: &'a OutletRegistration, out: &mut Found<'a>) {
-    let OutletRegistration {
+fn registration_identifiers<'a>(registration: &'a OutletRegistrationTerms, out: &mut Found<'a>) {
+    let OutletRegistrationTerms {
         outlet_id: _,
         kind: _,
+        reads_context: _,
+        declared_capabilities: _,
         name: _,
         description: _,
         schema: _,
@@ -891,7 +893,6 @@ fn registration_identifiers<'a>(registration: &'a OutletRegistration, out: &mut 
         cost,
         message_catalog: _,
         registered_at: _,
-        signature: _,
     } = registration;
     out.push(("operator_did", operator_did));
     if let Some(OutletCost {
