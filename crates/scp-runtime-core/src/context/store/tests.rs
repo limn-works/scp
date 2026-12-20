@@ -46,7 +46,7 @@ impl ContextSealedStorage {
     /// stores and rotations.
     fn storage_key_bytes_for_test(&self) -> Option<[u8; 32]> {
         self.body
-            .as_ref()
+            .as_deref()
             .map(super::sealed::SealedStore::storage_key_bytes_for_test)
     }
 }
@@ -295,7 +295,7 @@ async fn async_operations_reach_the_file() -> TestResult {
     }
     assert_eq!(store.write_count(), 7);
     assert_eq!(
-        store.list_names(ObjectKind::MlsState, "group/")?,
+        store.list_names(ObjectKind::MlsState, "group/").await?,
         ["group/a", "group/b"]
     );
     assert!(store.delete(ObjectKind::MlsState, "other").await?);
@@ -304,7 +304,7 @@ async fn async_operations_reach_the_file() -> TestResult {
         store.delete_prefix(ObjectKind::MlsState, "group/").await?,
         2
     );
-    assert!(store.list_names(ObjectKind::MlsState, "")?.is_empty());
+    assert!(store.list_names(ObjectKind::MlsState, "").await?.is_empty());
     rotate_context_store(&mut store, &host).await?;
     assert_eq!((store.state_key_seq(), store.write_count()), (1, 1));
     drop(store);
@@ -315,49 +315,79 @@ async fn async_operations_reach_the_file() -> TestResult {
     Ok(())
 }
 
-/// A put whose future is dropped after it handed its work to the blocking
-/// pool leaves that work to finish and commit, and the store refuses every
-/// later operation with `StoreClosed`; a reopen returns the value.
+/// An operation whose future is dropped while its work runs on the blocking
+/// pool leaves the store usable: its work finishes and commits, and the next
+/// operation on the same store takes the body back first, with no reopen,
+/// no sleep and no retry. A second operation dropped while it waits for that
+/// task leaves the task kept as well.
 #[tokio::test]
-async fn dropped_operation_closes_the_store() -> TestResult {
+async fn dropped_operation_leaves_store_usable() -> TestResult {
     let dir = tempfile::tempdir()?;
     let custody = Arc::new(DhCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
     let host = HostWrapping::new(&erased, &handle).await?;
-
     let mut store = create_context_store(&host, config_in(&dir)).await?;
-    // One poll hands the work to the blocking pool, which cannot have
-    // answered yet on this single-threaded runtime.
-    let mut put = Box::pin(store.put(ObjectKind::Chain, "entry/0", b"zero"));
+
+    // The work waits for `release`, so the first poll finds it running.
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let mut put = Box::pin(store.on_blocking_pool(move |body| {
+        wait.recv().map_err(|_| ContextStoreError::StoreClosed)?;
+        body.put(ObjectKind::Chain, "entry/0", b"zero")
+    }));
     assert!(futures::poll!(put.as_mut()).is_pending());
     drop(put);
-    assert!(matches!(
-        store.get(ObjectKind::Chain, "entry/0").await,
-        Err(ContextStoreError::StoreClosed)
-    ));
-    assert!(matches!(
-        rotate_context_store(&mut store, &host).await,
-        Err(ContextStoreError::StoreClosed)
-    ));
-    assert!(matches!(
-        store.list_names(ObjectKind::Chain, ""),
-        Err(ContextStoreError::StoreClosed)
-    ));
-    drop(store);
+    assert!(store.in_flight.is_some() && store.body.is_none());
 
-    // The dropped put's task closes the file when it finishes; the reopen
-    // retries, for at most two seconds, while the file is still held.
-    let mut attempts = 0;
-    let mut store = loop {
-        match open_context_store(&host, config_in(&dir)).await {
-            Err(ContextStoreError::StoreInUse) if attempts < 400 => {
-                attempts += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            other => break other?,
-        }
-    };
+    // A get dropped while it waits for that task keeps the task too.
+    let mut waiting = Box::pin(store.get(ObjectKind::Chain, "entry/0"));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    drop(waiting);
+    assert!(store.in_flight.is_some());
+
+    release.send(())?;
+    assert_eq!(
+        store
+            .get(ObjectKind::Chain, "entry/0")
+            .await?
+            .map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
+    assert!(store.in_flight.is_none());
+    assert_eq!(store.write_count(), 3);
+    store.put(ObjectKind::Chain, "entry/1", b"one").await?;
+    assert_eq!(
+        store.list_names(ObjectKind::Chain, "").await?,
+        ["entry/0", "entry/1"]
+    );
+    assert_eq!(
+        rotate_context_store(&mut store, &host)
+            .await?
+            .state_key_seq(),
+        1
+    );
+    Ok(())
+}
+
+/// A put dropped after one poll, through the public surface: whether or not
+/// its work had finished, the next operation on the same store runs, and
+/// sees the value the put committed.
+#[tokio::test]
+async fn dropped_public_put_leaves_store_usable() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let mut store = create_context_store(&host, config_in(&dir)).await?;
+
+    let mut put = Box::pin(store.put(ObjectKind::Chain, "entry/0", b"zero"));
+    let first = futures::poll!(put.as_mut());
+    drop(put);
+    if let std::task::Poll::Ready(result) = first {
+        result?;
+    }
+    assert_eq!(store.list_names(ObjectKind::Chain, "").await?, ["entry/0"]);
     assert_eq!(
         store
             .get(ObjectKind::Chain, "entry/0")

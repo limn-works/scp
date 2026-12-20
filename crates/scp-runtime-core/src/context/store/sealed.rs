@@ -115,6 +115,9 @@ const _: () = {
         >,
     >();
     wipes_on_drop::<hmac_zeroize::digest::CtOutput<HmacSha256>>();
+    // Each row's cipher holds its object key as AES round keys, which wipe on
+    // drop only under `aes/zeroize`.
+    wipes_on_drop::<aes::Aes256>();
 };
 
 /// A running context's 32-byte storage key.
@@ -294,10 +297,10 @@ pub enum ContextStoreError {
         source: Box<Self>,
     },
 
-    /// An earlier operation's future was dropped before its file work
-    /// finished, and that work closed the store's connection when it did.
-    /// The owner reopens the store.
-    #[error("context store is closed: an earlier operation was dropped mid-flight")]
+    /// The store has no body: an earlier operation's blocking task panicked
+    /// (reported once as [`Self::BlockingTaskFailed`]), and the body, with its
+    /// connection, dropped as the task unwound. The owner reopens the store.
+    #[error("context store is closed: an earlier operation's task panicked")]
     StoreClosed,
 
     /// A blocking task that ran the store's file work did not complete: it

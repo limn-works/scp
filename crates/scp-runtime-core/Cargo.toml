@@ -57,7 +57,7 @@ outlet-capability-test-grant = ["scp-protocol/testing"]
 # `scp-sqlite-pools`, per-object AES-256-GCM, and keys derived by HMAC-SHA-256.
 # Only a crate that hosts a running context enables it, so no other crate that
 # depends on this one compiles SQLCipher for it.
-context-store = ["dep:rusqlite", "dep:scp-sqlite-pools", "dep:aes-gcm", "dep:hmac-zeroize", "dep:sha2-zeroize"]
+context-store = ["dep:rusqlite", "dep:scp-sqlite-pools", "dep:aes-gcm", "dep:aes", "dep:hmac-zeroize", "dep:sha2-zeroize"]
 
 [dependencies]
 scp-runtime-types = { workspace = true }
@@ -101,9 +101,14 @@ futures = { workspace = true }
 # with SQLite's reusable pools off (spec 17 §17.6).
 rusqlite = { workspace = true, optional = true }
 scp-sqlite-pools = { path = "../scp-sqlite-pools", version = "=0.1.0-beta.2", optional = true }
-# `zeroize` wipes the AES key schedule when a cipher drops; aes-gcm leaves that
-# feature off by default.
+# aes-gcm 0.10's `zeroize` feature wipes only the GHASH key block it derives at
+# construction; the GHASH key `polyval` then holds is wiped by nothing.
+# `aes/zeroize` makes `aes::Aes256` wipe its round keys on drop, which is what
+# erases each row's object key from a dropped cipher; this feature enables it
+# itself rather than through another crate's, and `sealed.rs` asserts it at
+# compile time.
 aes-gcm = { workspace = true, features = ["zeroize"], optional = true }
+aes = { workspace = true, features = ["zeroize"], optional = true }
 # The store computes every HKDF-Expand of a storage key as one HMAC-SHA-256
 # (RFC 5869 §2.3 with L = 32) through `hmac` 0.13 and `sha2` 0.11, whose
 # `zeroize` features wipe the HMAC inner and outer hash states and the block
