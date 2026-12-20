@@ -14110,11 +14110,13 @@
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-testing/src/nodes.rs",
         "crates/scp-testing/src/lib.rs",
-        "crates/scp-testing/Cargo.toml"
+        "crates/scp-testing/Cargo.toml",
+        "crates/scp-testing/tests/integration/adversarial_node.rs",
+        "crates/scp-testing/tests/integration/test_double_gating.rs"
       ],
       "description": "No in-memory network and no always-accept publisher exists on any build. Identity tests run against `scp-testing::nodes::AdversarialNode`, a real `scp-node` public-record store (SCP-366) bound on loopback and wrapped in a policy that misbehaves the way a hostile or faulty node can. The fixture is compiled only under the `testing` feature, which no shipped artifact enables. Node backend execution plan code PR C5.",
       "acceptanceCriteria": [
