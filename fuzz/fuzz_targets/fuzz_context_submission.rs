@@ -32,7 +32,7 @@ use std::cell::Cell;
 use libfuzzer_sys::fuzz_target;
 use scp_kel::ResolvedState;
 use scp_protocol::context::{
-    CheckInput, CheckedKind, CommitSide, ContextCommitItem, ContextLeafCommitAad,
+    CheckInput, CheckedKind, CommitSide, ContextCommitItem, ContextLeafCommitAad, FirstSeen,
     GOVERNANCE_LEAF_BLOCK_LEN, HeldGenesis, MEMBER_COMMIT_AAD_LEN, MemberCommitAad, MessageAad,
     MlsMessageHeader, ReceiptSubject, ReseatRequest, SUBMIT_AD_LEN, SenderRole, Submission,
     SubmissionError, SubmitAd, SubscriberEnvelope,
@@ -91,7 +91,10 @@ fn check_submission(data: &[u8], submission: &Submission) {
         };
         let checked = submission.clone().check(CheckInput {
             genesis: &held,
-            sender_role: SenderRole::Subscriber { key_state },
+            sender_role: SenderRole::Subscriber {
+                key_state,
+                first_seen: FirstSeen::Unrecorded,
+            },
         });
         if matches!(checked, Ok(_) | Err(SubmissionError::SubscriberSignature(_))) {
             note(&SUBSCRIBER_PAST_HEADER, "passed the subscriber header comparison");

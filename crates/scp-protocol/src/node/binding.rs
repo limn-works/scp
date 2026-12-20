@@ -18,7 +18,7 @@ use scp_did::{Identifier, NodeId, NodeUrl};
 use scp_kel::{NodeKeyError, ResolvedState, derive_node_id, parse_node_key};
 use sha2::{Digest, Sha256};
 
-use crate::crypto::anchored_key::{AnchoredKeyError, KeyStateSource, active_at};
+use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, KeyStateSource, active_at};
 
 /// The §9.18.2 separator of the binding preimage.
 pub const NODE_BINDING_SEPARATOR: &str = "SCP-NODE-BIND-V1:";
@@ -56,6 +56,15 @@ pub enum NodeBindingError {
     /// the key-event log handed in.
     #[error("binding operator key: {0}")]
     OperatorKey(AnchoredKeyError),
+    /// The operator's chain lists its `#active` at `key_state_head`
+    /// `Compromised{from}`. A binding verifier holds no first-seen record,
+    /// so it accepts no binding under such a key (§9.6.3 "The binding",
+    /// §9.7.1 log-anchored row).
+    #[error("binding operator key is Compromised from {from}")]
+    OperatorKeyCompromised {
+        /// The position the `Compromised` entry names.
+        from: u64,
+    },
     /// `operator_sig` does not verify under the operator's `#active` key at
     /// `key_state_head`.
     #[error("binding operator signature: {0}")]
@@ -122,8 +131,14 @@ pub(crate) fn check_binding(
     operator: &impl KeyStateSource,
 ) -> Result<(P256PublicKey, NodeId), NodeBindingError> {
     let node_key = parse_node_key(&binding.node_key)?;
-    let operator_active = active_at(operator, &binding.operator, &binding.key_state_head)
-        .map_err(NodeBindingError::OperatorKey)?;
+    let operator_active = match active_at(operator, &binding.operator, &binding.key_state_head)
+        .map_err(NodeBindingError::OperatorKey)?
+    {
+        AnchoredKey::Uncompromised(key) => key,
+        AnchoredKey::Compromised { from, .. } => {
+            return Err(NodeBindingError::OperatorKeyCompromised { from });
+        }
+    };
     let digest = binding.digest();
     verify_prehash_strict(&operator_active, &digest, &binding.operator_sig)
         .map_err(NodeBindingError::OperatorSignature)?;
@@ -326,6 +341,22 @@ pub(crate) mod tests {
                 ))
             );
         }
+        Ok(())
+    }
+
+    /// The operator's chain later drops the signing `#active` key
+    /// `Compromised`: a binding verifier holds no first-seen record, so the
+    /// binding is refused (§9.7.1); a key dropped `Superseded` still
+    /// verifies, as `the_operator_key_is_the_one_at_key_state_head` shows.
+    #[test]
+    fn a_later_compromised_operator_key_is_refused() -> TestResult {
+        let op = operator()?;
+        let binding = signed_binding(&op, &key(1), &key(2), &url()?)?;
+        let compromised = op.rotate_dropping(4, scp_did::KeyCondition::Compromised)?;
+        assert_eq!(
+            check(&binding, &compromised.resolved()?),
+            Err(NodeBindingError::OperatorKeyCompromised { from: 1 })
+        );
         Ok(())
     }
 
