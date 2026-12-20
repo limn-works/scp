@@ -5611,6 +5611,7 @@ dependencies = [
  "sha2 0.10.9",
  "static_assertions",
  "subtle",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

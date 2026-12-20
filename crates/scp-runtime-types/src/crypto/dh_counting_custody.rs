@@ -4,8 +4,9 @@
 //! round-trip test can prove the access-key open path performs exactly one key
 //! agreement, and a restart test can prove a wrapping key is generated once.
 //! It records every handle it generates and can be told to refuse
-//! `public_key`, to report a substitute public key, or never to answer
-//! `public_key` or `dh_agree`.
+//! `public_key`, to report a substitute public key, never to answer
+//! `public_key` or `dh_agree`, or to flip one bit of the next `dh_agree`
+//! output.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -34,6 +35,7 @@ pub struct DhCountingCustody {
     generated: RwLock<Vec<KeyHandle>>,
     public_key_fault: RwLock<Option<PublicKeyFault>>,
     dh_hang: AtomicBool,
+    corrupt_next_dh: AtomicBool,
     hang_entered: Arc<Notify>,
 }
 
@@ -78,6 +80,7 @@ impl DhCountingCustody {
             generated: RwLock::new(Vec::new()),
             public_key_fault: RwLock::new(None),
             dh_hang: AtomicBool::new(false),
+            corrupt_next_dh: AtomicBool::new(false),
             hang_entered: Arc::new(Notify::new()),
         }
     }
@@ -130,6 +133,12 @@ impl DhCountingCustody {
     /// again (`false`).
     pub fn set_dh_hang(&self, hang: bool) {
         self.dh_hang.store(hang, Ordering::SeqCst);
+    }
+
+    /// Makes the next `dh_agree` call return its output with the low bit of
+    /// the first byte flipped; later calls answer correctly.
+    pub fn corrupt_next_dh(&self) {
+        self.corrupt_next_dh.store(true, Ordering::SeqCst);
     }
 
     /// Notified each time a hanging `public_key` or `dh_agree` call starts.
@@ -225,7 +234,13 @@ impl KeyCustody for DhCountingCustody {
             self.hang_entered.notify_one();
             return std::future::pending().await;
         }
-        self.inner.dh_agree(key, peer_public).await
+        let shared = self.inner.dh_agree(key, peer_public).await?;
+        if self.corrupt_next_dh.swap(false, Ordering::SeqCst) {
+            let mut bytes = *shared.as_bytes();
+            bytes[0] ^= 1;
+            return Ok(SharedSecret::new(bytes));
+        }
+        Ok(shared)
     }
 
     async fn derive_pseudonym(

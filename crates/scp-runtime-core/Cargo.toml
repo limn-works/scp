@@ -71,7 +71,10 @@ scp-protocol = { workspace = true }
 # The push registrar maps relay `ERR` codes through `scp_relay_client::code`.
 scp-relay-client = { workspace = true }
 scp-mls = { workspace = true }
-scp-platform = { workspace = true }
+# `sqlite` compiles `scp_platform::context_store`, the sealed store that
+# `context::store` opens, creates and rotates through host custody
+# (`05-contexts.md` §5.16.2 items 8 and 9).
+scp-platform = { workspace = true, features = ["sqlite"] }
 scp-event-log = { workspace = true }
 async-trait = { workspace = true }
 rand = { workspace = true }
@@ -103,6 +106,7 @@ scp-platform = { workspace = true, features = ["testing", "encrypting", "filesys
 scp-event-log = { workspace = true, features = ["testing"] }
 openmls_basic_credential = { workspace = true, features = ["test-utils"] }
 proptest = "1"
+tempfile = "3"
 static_assertions = { workspace = true }
 
 [lints]
