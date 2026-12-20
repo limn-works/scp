@@ -4,8 +4,8 @@
 
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole,
 };
 use std::time::SystemTime;
 
@@ -42,7 +42,7 @@ pub struct Identity {
     snapshot: KeyStateSnapshot,
 }
 
-const fn entry(key: [u8; 33], role: KeyRole, condition: KeyCondition) -> KeyEntry {
+const fn entry(key: [u8; 33], role: EntryRole, condition: KeyCondition) -> KeyEntry {
     KeyEntry {
         key,
         role,
@@ -77,8 +77,12 @@ pub fn incept(root_seed: u8, active_seed: u8, next_seed: u8) -> TestResult<Ident
     let snapshot = KeyStateSnapshot {
         root_threshold: 1,
         keys: vec![
-            entry(point(root_seed), KeyRole::RootMember, KeyCondition::Current),
-            entry(point(active_seed), KeyRole::Active, KeyCondition::Current),
+            entry(
+                point(root_seed),
+                EntryRole::RootMember,
+                KeyCondition::Current,
+            ),
+            entry(point(active_seed), EntryRole::Active, KeyCondition::Current),
         ],
         witnesses: vec![Identifier::from_bytes([0x77; 32])],
         witnessing_interval: 3600,
@@ -113,18 +117,18 @@ impl Identity {
     /// The log extended by a `KeyState` that installs `active_seed`'s key and
     /// drops every earlier `#active` key `Superseded`, in R3's snapshot
     /// order: kept entries, the installed key, the dropped entries.
-    pub fn rotate(mut self, active_seed: u8) -> TestResult<Self> {
+    pub fn rotate(self, active_seed: u8) -> TestResult<Self> {
         let (dropped, kept): (Vec<KeyEntry>, Vec<KeyEntry>) = self
             .snapshot
             .keys
             .iter()
             .copied()
-            .partition(|entry| entry.role == KeyRole::Active);
+            .partition(|entry| entry.role == EntryRole::Active);
         let mut snapshot = self.snapshot.clone();
         snapshot.keys = kept;
         snapshot.keys.push(entry(
             point(active_seed),
-            KeyRole::Active,
+            EntryRole::Active,
             KeyCondition::Current,
         ));
         snapshot
@@ -133,6 +137,30 @@ impl Identity {
                 condition: KeyCondition::Superseded,
                 ..entry
             }));
+        self.append(snapshot)
+    }
+
+    /// The log extended by a `KeyState` that keeps every `Current` entry and
+    /// installs one `Host` key per `(key_seed, wrap_seed)` pair, each `Current`
+    /// with `point(wrap_seed)` as its host wrapping key.
+    pub fn install_hosts(self, hosts: &[(u8, u8)]) -> TestResult<Self> {
+        let mut snapshot = self.snapshot.clone();
+        snapshot
+            .keys
+            .extend(hosts.iter().map(|&(key_seed, wrap_seed)| {
+                entry(
+                    point(key_seed),
+                    EntryRole::Host {
+                        wrap_key: point(wrap_seed),
+                    },
+                    KeyCondition::Current,
+                )
+            }));
+        self.append(snapshot)
+    }
+
+    /// The log extended by a root-signed `KeyState` carrying `snapshot`.
+    fn append(mut self, snapshot: KeyStateSnapshot) -> TestResult<Self> {
         let encoded = encode_preimage(&EventPreimage::key_state(KeyStateFields {
             identifier: self.identifier,
             sequence: u64::try_from(self.units.len())?,

@@ -9,7 +9,7 @@
 //! holds both components at every position, because R3's check order reads
 //! them; replay composes them and never re-reads an event.
 
-use scp_did::{Identifier, KeyCondition, KeyRole, KeyState, StandingCommitment};
+use scp_did::{EntryRole, Identifier, KeyCondition, KeyState, StandingCommitment};
 
 use super::chain::{StandingState, ValidatedChain};
 
@@ -104,8 +104,8 @@ impl ReplayedState {
     }
 
     /// The key state's one `Current` `#active` key. R3 accepts no snapshot
-    /// with none or with two (§9.7.4.2, "more than one key `Current` in any
-    /// operational role"), so every replayed state has exactly one.
+    /// with none or with two (§9.7.4.2, "more than one key `Current` in the
+    /// `Active` role"), so every replayed state has exactly one.
     #[must_use]
     pub const fn active_key(&self) -> &[u8; 33] {
         &self.active_key
@@ -118,7 +118,7 @@ impl ReplayedState {
             .keys
             .iter()
             .filter(|entry| {
-                entry.role == KeyRole::RootMember && entry.condition == KeyCondition::Current
+                entry.role == EntryRole::RootMember && entry.condition == KeyCondition::Current
             })
             .map(|entry| &entry.key)
     }

@@ -4,7 +4,7 @@
 //! the same candidate with the same defect. A unit that fails before it
 //! binds is discarded and leaves position zero open.
 
-use scp_did::{CustodyType, Identifier, KeyCondition, KeyRole};
+use scp_did::{CustodyType, EntryRole, Identifier, KeyCondition, KeyRole};
 use scp_kel::{
     BodyError, BodyList, CheckStep, ContentDefect, Continuation, DidDiscriminatorField,
     DistinctList, EntryValidation, EntryVerdict, EventPreimage, FailureClass, HeaderDiscriminator,
@@ -16,7 +16,7 @@ use scp_kel::{
 use super::chain_support::{
     ENTRY_ALGORITHM, ENTRY_CONDITION, ENTRY_CUSTODY, ENTRY_ROLE, Error, KIND_AT, NOT_A_POINT, Ring,
     SEPARATOR, STANDING_ROOT_AT, SentinelCase, UNKNOWN_BYTE, Wire, current, entry, entry_at,
-    f3_inception, fixes, flip, group, identifier_of, inception, point, root_member,
+    f3_inception, fixes, flip, group, host, identifier_of, inception, point, root_member,
     service_role_at, sign_inception, sign_inception_wire, signature_field_at, signed_of, v41,
     v41_digest, v41_next, vector,
 };
@@ -262,8 +262,8 @@ fn threshold_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
             signed_v41(ring, |p| {
                 p.continuation = array(V41_ACTIVE).ok().map(|active| fixes(&[active], 1));
             })?,
-            Expect::Content(ContentDefect::InstalledKeyCommitted {
-                key: array(V41_ACTIVE)?,
+            Expect::Content(ContentDefect::ListedPointCommitted {
+                point: array(V41_ACTIVE)?,
             }),
         ),
         row(
@@ -330,7 +330,7 @@ fn snapshot_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         ),
         row(
             "A15",
-            v41_snapshot_edit(ring, |s| s.keys.push(current(active, KeyRole::Active)))?,
+            v41_snapshot_edit(ring, |s| s.keys.push(current(active, EntryRole::Active)))?,
             content(ContentDefect::KeyListedTwice { key: active }),
         ),
         row(
@@ -384,14 +384,25 @@ fn snapshot_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
 fn snapshot_key_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let reference = array(V41_ROOT)?;
     let new_active = point("pr3-active-2");
+    let next = v41_next()?;
     let content = Expect::Content;
     Ok(vec![
         row(
             "A26",
-            v41_snapshot_edit(ring, |s| s.keys.push(current(new_active, KeyRole::Active)))?,
-            content(ContentDefect::TwoCurrentInRole {
-                role: KeyRole::Active,
-            }),
+            v41_snapshot_edit(ring, |s| {
+                s.keys.push(current(new_active, EntryRole::Active));
+            })?,
+            content(ContentDefect::TwoCurrentActive),
+        ),
+        // Commitment freshness reads a `Host` entry's wrapping key: Vector
+        // 41 commits to the next-set member its host entry wraps under.
+        row(
+            "inception-host-wrap-key-is-own-next-set-member",
+            v41_snapshot_edit(ring, |s| {
+                s.keys
+                    .push(host(point("scp-382-host-1"), next, KeyCondition::Current));
+            })?,
+            content(ContentDefect::ListedPointCommitted { point: next }),
         ),
         row(
             "A29",
@@ -403,7 +414,7 @@ fn snapshot_key_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
             v41_snapshot_edit(ring, |s| {
                 s.keys = vec![
                     root_member(reference),
-                    current(NOT_A_POINT, KeyRole::Active),
+                    current(NOT_A_POINT, EntryRole::Active),
                 ];
             })?,
             content(ContentDefect::InvalidPoint { key: NOT_A_POINT }),
@@ -411,8 +422,11 @@ fn snapshot_key_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         row(
             "A46",
             v41_snapshot_edit(ring, |s| {
-                s.keys
-                    .push(entry(new_active, KeyRole::Active, KeyCondition::Superseded));
+                s.keys.push(entry(
+                    new_active,
+                    EntryRole::Active,
+                    KeyCondition::Superseded,
+                ));
             })?,
             content(ContentDefect::KeyNotCurrentNorDropped { key: new_active }),
         ),

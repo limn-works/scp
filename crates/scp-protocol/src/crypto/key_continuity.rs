@@ -130,8 +130,8 @@ pub fn compute_key_continuity_fingerprint(
 mod tests {
     use scp_crypto::p256::{P256SecretKey, SeedLabel};
     use scp_did::{
-        CustodyType, FixedCommitment, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole, KeyState,
-        StandingCommitment,
+        CustodyType, EntryRole, FixedCommitment, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole,
+        KeyState, StandingCommitment,
     };
 
     use super::*;
@@ -169,7 +169,7 @@ mod tests {
             .keys
             .iter()
             .filter(|entry| {
-                entry.role == KeyRole::RootMember && entry.condition == KeyCondition::Current
+                entry.role == EntryRole::RootMember && entry.condition == KeyCondition::Current
             })
             .map(|entry| &entry.key)
             .collect();
@@ -177,7 +177,7 @@ mod tests {
             .keys
             .iter()
             .filter(|entry| {
-                entry.role == KeyRole::Active && entry.condition == KeyCondition::Current
+                entry.role == EntryRole::Active && entry.condition == KeyCondition::Current
             })
             .map(|entry| &entry.key)
             .collect();
@@ -231,7 +231,7 @@ mod tests {
         key
     }
 
-    fn entry(key: [u8; 33], role: KeyRole, condition: KeyCondition) -> KeyEntry {
+    fn entry(key: [u8; 33], role: EntryRole, condition: KeyCondition) -> KeyEntry {
         KeyEntry {
             key,
             role,
@@ -262,9 +262,9 @@ mod tests {
     fn current(root: &[[u8; 33]], active: [u8; 33]) -> KeyState {
         let mut keys: Vec<KeyEntry> = root
             .iter()
-            .map(|&key| entry(key, KeyRole::RootMember, KeyCondition::Current))
+            .map(|&key| entry(key, EntryRole::RootMember, KeyCondition::Current))
             .collect();
-        keys.push(entry(active, KeyRole::Active, KeyCondition::Current));
+        keys.push(entry(active, EntryRole::Active, KeyCondition::Current));
         key_state(keys)
     }
 
@@ -304,14 +304,16 @@ mod tests {
         let mut with_history = plain.clone();
         with_history.keys.insert(
             0,
-            entry(point(7), KeyRole::Active, KeyCondition::Superseded),
+            entry(point(7), EntryRole::Active, KeyCondition::Superseded),
         );
-        with_history
-            .keys
-            .push(entry(point(8), KeyRole::RootMember, KeyCondition::Retired));
+        with_history.keys.push(entry(
+            point(8),
+            EntryRole::RootMember,
+            KeyCondition::Retired,
+        ));
         with_history.keys.push(KeyEntry {
             compromised_from: 4,
-            ..entry(point(9), KeyRole::Active, KeyCondition::Compromised)
+            ..entry(point(9), EntryRole::Active, KeyCondition::Compromised)
         });
         let other = current(&[point(4)], point(5));
         assert_eq!(
@@ -359,8 +361,8 @@ mod tests {
     fn fingerprint_rejects_key_state_without_current_active_key() {
         let other = current(&[point(4)], point(5));
         let no_active = key_state(vec![
-            entry(point(1), KeyRole::RootMember, KeyCondition::Current),
-            entry(point(3), KeyRole::Active, KeyCondition::Superseded),
+            entry(point(1), EntryRole::RootMember, KeyCondition::Current),
+            entry(point(3), EntryRole::Active, KeyCondition::Superseded),
         ]);
         assert_eq!(
             fingerprint_of((&ID_HIGH, &other), (&ID_LOW, &no_active)),
@@ -374,7 +376,7 @@ mod tests {
         let mut two_active = current(&[point(1)], point(3));
         two_active
             .keys
-            .push(entry(point(6), KeyRole::Active, KeyCondition::Current));
+            .push(entry(point(6), EntryRole::Active, KeyCondition::Current));
         assert_eq!(
             fingerprint_of((&ID_LOW, &other), (&ID_HIGH, &two_active)),
             Err(KeyStateFault::MultipleActiveKeys {
@@ -388,8 +390,8 @@ mod tests {
     fn fingerprint_rejects_key_state_without_current_root_member() {
         let other = current(&[point(4)], point(5));
         let no_root = key_state(vec![
-            entry(point(1), KeyRole::RootMember, KeyCondition::Retired),
-            entry(point(3), KeyRole::Active, KeyCondition::Current),
+            entry(point(1), EntryRole::RootMember, KeyCondition::Retired),
+            entry(point(3), EntryRole::Active, KeyCondition::Current),
         ]);
         assert_eq!(
             fingerprint_of((&ID_LOW, &no_root), (&ID_HIGH, &other)),
@@ -458,7 +460,7 @@ mod tests {
     /// the tests sign with spec 25's seed-to-scalar rule, one of them
     /// rotating its `#active` key by a `KeyState` its root signs.
     mod replayed {
-        use scp_did::{KeyCondition, KeyRole};
+        use scp_did::{EntryRole, KeyCondition};
 
         use super::super::{SameIdentifier, compute_key_continuity_fingerprint};
         use super::fingerprint_of;
@@ -501,7 +503,7 @@ mod tests {
                 .ok_or("the old #active key is listed after the rotation")?;
             assert_eq!(
                 (old.role, old.condition),
-                (KeyRole::Active, KeyCondition::Superseded)
+                (EntryRole::Active, KeyCondition::Superseded)
             );
             assert_eq!(before.active_key(), &point(0x52));
             assert_eq!(after.active_key(), &point(0x54));

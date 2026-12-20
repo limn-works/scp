@@ -108,6 +108,55 @@ name_bound_enum! {
         RootMember = 0x01,
         /// The Active Signing Key `#active`, the identity's one operational role.
         Active = 0x02,
+        /// A host key: attests only a context leaf and signs only the records
+        /// `05-contexts.md` §5.16.5 names. An identity may list several keys
+        /// `Current` in this role at once, and each entry carries a host
+        /// wrapping key ([`EntryRole::Host`]).
+        Host = 0x03,
+    }
+}
+
+/// A key entry's role with what the role carries (`09-security-model.md`
+/// §9.7.4.2, "Definitions").
+///
+/// A `Host` entry carries its host wrapping key and no other role carries
+/// one, so no entry holds a role and a wrapping key that disagree.
+/// [`kind`](Self::kind) is the one-byte [`KeyRole`] the wire, the
+/// service-key role and every role comparison read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EntryRole {
+    /// A member of the standing root set.
+    RootMember,
+    /// The Active Signing Key `#active`.
+    Active,
+    /// A host key.
+    Host {
+        /// The host wrapping key, a 33-byte SEC1 compressed DHKEM(P-256)
+        /// point held in the same host custody as the entry's key
+        /// (`05-contexts.md` §5.16.5, "Host key").
+        wrap_key: [u8; 33],
+    },
+}
+
+impl EntryRole {
+    /// The role's one-byte discriminator.
+    #[must_use]
+    pub const fn kind(&self) -> KeyRole {
+        match self {
+            Self::RootMember => KeyRole::RootMember,
+            Self::Active => KeyRole::Active,
+            Self::Host { .. } => KeyRole::Host,
+        }
+    }
+
+    /// The host wrapping key a `Host` entry carries, and `None` for every
+    /// other role.
+    #[must_use]
+    pub const fn wrap_key(&self) -> Option<[u8; 33]> {
+        match self {
+            Self::Host { wrap_key } => Some(*wrap_key),
+            Self::RootMember | Self::Active => None,
+        }
     }
 }
 
@@ -166,8 +215,9 @@ name_bound_enum! {
 pub struct KeyEntry {
     /// The 33-byte SEC1 compressed public key.
     pub key: [u8; 33],
-    /// What the key may do.
-    pub role: KeyRole,
+    /// What the key may do, with the host wrapping key a `Host` entry
+    /// carries.
+    pub role: EntryRole,
     /// The key's condition at this position.
     pub condition: KeyCondition,
     /// The position a `Compromised` entry is compromised from, and zero for
@@ -229,8 +279,8 @@ pub enum StandingCommitment {
 pub struct KeyState {
     /// The signing threshold t of the standing root.
     pub root_threshold: u32,
-    /// One entry per key the state names: every root member and every
-    /// operational key.
+    /// One entry per key the state names: every root member, the `#active`
+    /// key, and every host key.
     pub keys: Vec<KeyEntry>,
     /// The designated witnesses, each a community-relay-list operator
     /// identifier.
@@ -282,7 +332,11 @@ mod tests {
     fn name_bound_enums_map_every_registered_byte_and_reject_the_rest() {
         assert_byte_table(
             DiscriminatorKind::KeyRole,
-            &[(KeyRole::RootMember, 0x01), (KeyRole::Active, 0x02)],
+            &[
+                (KeyRole::RootMember, 0x01),
+                (KeyRole::Active, 0x02),
+                (KeyRole::Host, 0x03),
+            ],
             KeyRole::to_byte,
         );
         assert_byte_table(
@@ -320,6 +374,7 @@ mod tests {
     #[test]
     fn display_spells_each_variant_as_the_spec_names_it() {
         assert_eq!(KeyRole::RootMember.to_string(), "RootMember");
+        assert_eq!(KeyRole::Host.to_string(), "Host");
         assert_eq!(KeyCondition::Compromised.to_string(), "Compromised");
         assert_eq!(CustodyType::Fido2Token.to_string(), "Fido2Token");
         assert_eq!(KeyAlgorithm::EcdsaP256Sha256.to_string(), "EcdsaP256Sha256");

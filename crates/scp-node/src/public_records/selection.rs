@@ -425,7 +425,9 @@ pub(super) fn designated_service_keys(chains: &[RetainedChain]) -> BTreeSet<[u8;
             state
                 .keys
                 .iter()
-                .filter(|entry| entry.role == role && entry.condition == KeyCondition::Current)
+                .filter(|entry| {
+                    entry.role.kind() == role && entry.condition == KeyCondition::Current
+                })
                 .map(|entry| entry.key)
                 .collect::<Vec<_>>()
         })

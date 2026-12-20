@@ -12,7 +12,8 @@
 //! sentinel the kind carries.
 
 use scp_did::{
-    FixedCommitment, Identifier, KeyCondition, KeyEntry, KeyRole, KeyState, StandingCommitment,
+    EntryRole, FixedCommitment, Identifier, KeyCondition, KeyEntry, KeyRole, KeyState,
+    StandingCommitment,
 };
 
 /// A key event's kind, the preimage's first field (§9.7.4.2 field 1).
@@ -174,7 +175,7 @@ impl KeyStateSnapshot {
                 .keys
                 .iter()
                 .filter(|entry| {
-                    entry.role == KeyRole::RootMember && entry.condition == KeyCondition::Current
+                    entry.role == EntryRole::RootMember && entry.condition == KeyCondition::Current
                 })
                 .map(|entry| entry.key)
                 .collect(),

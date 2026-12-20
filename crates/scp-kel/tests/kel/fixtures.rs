@@ -7,8 +7,8 @@
 
 use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole,
 };
 use scp_kel::{
     CommitmentRolloverFields, Continuation, EventPreimage, EventUnit, InceptionFields,
@@ -189,6 +189,47 @@ pub const V50_SIGNATURE: &str = concat!(
     "0a596e82f96824f07c0189c11f6967d158eb5dadb71752ba57f79c7649392fad",
     "0dfd431fbbda2e184f741318e5d4bc17b52648159d0f3c4e56a0d9f22aaa4b7a",
 );
+
+/// Spec 25 Vector 114's preimage (476 bytes, separator included): Vector
+/// 50's event with Vector 109's two host keys listed `Current` in the `Host`
+/// role, each beside Vector 111's host wrapping key.
+pub const V114_PREIMAGE: &str = concat!(
+    "5343502d4b454c2d4556454e542d56313a02d5adb473c01283dc9a7e7e998c1d",
+    "312b3a353acf4863c13fe77efe304ad38bb30000000000000001fcd42118a686",
+    "64c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763000000000100",
+    "000000010100000000000000000000000100000004033b1cac23f45cf1cdfdf0",
+    "b32f8f777b99166c1b69649c2295b1517883d47f302701010000000000000000",
+    "01010223702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412",
+    "b20aea02010000000000000000010103c68778428c14523e6b1ee0a0e46dfb30",
+    "97cbcb385e485ce12908de822877d25e03010000000000000000010103fdeba7",
+    "9445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d603ccb2",
+    "36e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c90301",
+    "00000000000000000101026a67d189fe170b3b647b4102d77cddcafeacd1a3f5",
+    "6b8a24f6a3297c8966e55b00000001575d27a9d81af87b505b07f00c00031382",
+    "c4ca1f3b9bf03e874f25179e21bcae00001c2002000000000000000000000000",
+    "000000000000000000000000000000000000000000000001caf80a0c2332b8a2",
+    "e1454c355f84142f34d24e92b45db3c0948d90adbd76248800000000",
+);
+/// Spec 25 Vector 114's preimage digest.
+pub const V114_DIGEST: &str = "badd07369c7ba60481cfe022655fc8cb7d61918372e305c3ab2e282855f6e394";
+/// Spec 25 Vector 114's raw-form indexed signature, by Vector 41's root
+/// member 0.
+pub const V114_SIGNATURE: &str = concat!(
+    "a4019804cb0447f3bcdce281022550e04e7b887905077047c6b8bac68e0e5849",
+    "0db7e507646047f78a02a0e746e9a1dc121683a0a3ee549bfd727b6d9417f9e4",
+);
+/// Spec 25 Vector 114's admin host key (Vector 109's).
+pub const V114_HOST_ADMIN: &str =
+    "03c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e";
+/// Spec 25 Vector 114's admin host wrapping key (Vector 111's).
+pub const V114_HOST_WRAP_ADMIN: &str =
+    "03fdeba79445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d6";
+/// Spec 25 Vector 114's member host key (Vector 109's).
+pub const V114_HOST_MEMBER: &str =
+    "03ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c9";
+/// Spec 25 Vector 114's member host wrapping key (Vector 111's).
+pub const V114_HOST_WRAP_MEMBER: &str =
+    "026a67d189fe170b3b647b4102d77cddcafeacd1a3f56b8a24f6a3297c8966e55b";
 
 /// Spec 25 Vector 51's nine keys in table order: root members 0 to 7, then
 /// `#active`. Entry `i` carries custody byte `i + 1`.
@@ -547,7 +588,7 @@ pub fn assert_signature(key_hex: &str, digest_hex: &str, signature_hex: &str) ->
     Ok(())
 }
 
-const fn current(key: [u8; 33], role: KeyRole, custody_type: CustodyType) -> KeyEntry {
+const fn current(key: [u8; 33], role: EntryRole, custody_type: CustodyType) -> KeyEntry {
     KeyEntry {
         key,
         role,
@@ -573,8 +614,12 @@ pub fn v41_snapshot(
     Ok(KeyStateSnapshot {
         root_threshold: 1,
         keys: vec![
-            current(array(V41_ROOT)?, KeyRole::RootMember, CustodyType::Passkey),
-            current(array(V41_ACTIVE)?, KeyRole::Active, CustodyType::Passkey),
+            current(
+                array(V41_ROOT)?,
+                EntryRole::RootMember,
+                CustodyType::Passkey,
+            ),
+            current(array(V41_ACTIVE)?, EntryRole::Active, CustodyType::Passkey),
         ],
         witnesses: vec![identifier(V41_WITNESS)?],
         witnessing_interval,
@@ -614,6 +659,29 @@ pub fn v50_key_state() -> Result<EventPreimage, Box<dyn std::error::Error>> {
     }))
 }
 
+/// Vector 114: Vector 50 with the admin and the member host keys installed
+/// `Current` after Vector 41's root member and `#active`.
+pub fn v114_key_state() -> Result<EventPreimage, Box<dyn std::error::Error>> {
+    let mut preimage = v50_key_state()?;
+    let snapshot = preimage
+        .key_state
+        .as_mut()
+        .ok_or("Vector 50 carries a snapshot")?;
+    for (key, wrap) in [
+        (V114_HOST_ADMIN, V114_HOST_WRAP_ADMIN),
+        (V114_HOST_MEMBER, V114_HOST_WRAP_MEMBER),
+    ] {
+        snapshot.keys.push(current(
+            array(key)?,
+            EntryRole::Host {
+                wrap_key: array(wrap)?,
+            },
+            CustodyType::Passkey,
+        ));
+    }
+    Ok(preimage)
+}
+
 const V51_CUSTODY: [CustodyType; 9] = [
     CustodyType::Passkey,
     CustodyType::Fido2Token,
@@ -634,9 +702,9 @@ pub fn v51_snapshot(
     let mut keys = Vec::new();
     for (index, (key, custody_type)) in V51_KEYS.iter().zip(V51_CUSTODY).enumerate() {
         let role = if index < 8 {
-            KeyRole::RootMember
+            EntryRole::RootMember
         } else {
-            KeyRole::Active
+            EntryRole::Active
         };
         keys.push(current(array(key)?, role, custody_type));
     }
@@ -708,12 +776,16 @@ pub fn v69_key_state() -> Result<EventPreimage, Box<dyn std::error::Error>> {
         key_state: KeyStateSnapshot {
             root_threshold: 1,
             keys: vec![
-                current(array(V41_ROOT)?, KeyRole::RootMember, CustodyType::Passkey),
-                current(array(V69_ACTIVE)?, KeyRole::Active, CustodyType::Passkey),
+                current(
+                    array(V41_ROOT)?,
+                    EntryRole::RootMember,
+                    CustodyType::Passkey,
+                ),
+                current(array(V69_ACTIVE)?, EntryRole::Active, CustodyType::Passkey),
                 KeyEntry {
                     condition: KeyCondition::Compromised,
                     compromised_from: 1,
-                    ..current(array(V41_ACTIVE)?, KeyRole::Active, CustodyType::Passkey)
+                    ..current(array(V41_ACTIVE)?, EntryRole::Active, CustodyType::Passkey)
                 },
             ],
             witnesses: vec![identifier(V41_WITNESS)?],

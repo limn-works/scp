@@ -6,13 +6,15 @@
 //! and the chain at the predecessor, so every failure is an illegality
 //! failure (§9.7.4.2, the illegality criterion).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use scp_crypto::p256::P256PublicKey;
-use scp_did::{FixedCommitment, Identifier, KeyCondition, KeyEntry, KeyRole, StandingCommitment};
+use scp_did::{
+    EntryRole, FixedCommitment, Identifier, KeyCondition, KeyEntry, KeyRole, StandingCommitment,
+};
 
-use super::chain::{ChainEvent, ResolvedKeys, ValidatedChain};
+use super::chain::{ChainEvent, ListedPoint, ResolvedKeys, ValidatedChain};
 use super::change::{ChangeEffect, NamedKey, SignerGroupSpec};
 use super::defect::{ContentDefect, DistinctList, ThresholdField};
 use super::verdicts::KeySet;
@@ -45,8 +47,8 @@ pub(super) struct Applied {
     pub(super) commitment: Arc<StandingCommitment>,
     pub(super) snapshot: Arc<KeyStateSnapshot>,
     pub(super) resolved: ResolvedKeys,
-    /// The keys the event installs, with their roles.
-    pub(super) installed: Vec<([u8; 33], KeyRole)>,
+    /// The keys the event installs, with the role each is installed in.
+    pub(super) installed: Vec<([u8; 33], EntryRole)>,
     /// The commitments the event fixes.
     pub(super) fixed: Vec<[u8; 32]>,
     /// The keys the event reveals.
@@ -284,27 +286,32 @@ fn check_sentinels(preimage: &EventPreimage) -> Result<(), ContentDefect> {
     Ok(())
 }
 
-/// Every 33-byte key the preimage carries, the revealed keys (field 8), the
-/// installed root set (field 9) and the snapshot's keys (field 10), is a
-/// valid compressed P-256 point (§9.5, point validation). Field 9 repeats
-/// the snapshot's root members, and the check order reads each anyway, so
-/// no key reaches a verification or a key set unvalidated.
+/// Every 33-byte point the preimage carries, the revealed keys (field 8),
+/// the installed root set (field 9), and the snapshot's keys and host
+/// wrapping keys (field 10), is a valid compressed P-256 point (§9.5, point
+/// validation: "a verifier validates every P-256 point it reads from any
+/// wire"). Field 9 repeats the snapshot's root members, and the check order
+/// reads each anyway, so no key reaches a verification, a key set or a key
+/// agreement unvalidated.
 fn check_points(preimage: &EventPreimage) -> Result<(), ContentDefect> {
     let installed = preimage
         .installed_root_set
         .iter()
         .flat_map(|root| root.members.iter());
-    let listed = preimage
-        .key_state
-        .iter()
-        .flat_map(|snapshot| snapshot.keys.iter().map(|entry| &entry.key));
+    let listed = preimage.key_state.iter().flat_map(|snapshot| {
+        snapshot
+            .keys
+            .iter()
+            .flat_map(|entry| std::iter::once(entry.key).chain(entry.role.wrap_key()))
+    });
     preimage
         .revealed_keys
         .iter()
         .chain(installed)
+        .copied()
         .chain(listed)
         .find(|key| P256PublicKey::from_sec1(key.as_slice()).is_err())
-        .map_or(Ok(()), |key| Err(ContentDefect::InvalidPoint { key: *key }))
+        .map_or(Ok(()), |key| Err(ContentDefect::InvalidPoint { key }))
 }
 
 /// Field 12 by kind: R2's commitment at the inception, R1's sentinel on a
@@ -468,14 +475,14 @@ fn check_reveal(
 /// what the checks resolved in it.
 struct AppliedSnapshot {
     snapshot: KeyStateSnapshot,
-    installed: Vec<([u8; 33], KeyRole)>,
+    installed: Vec<([u8; 33], EntryRole)>,
     dropped: Vec<KeyEntry>,
     resolved: ResolvedKeys,
 }
 
 /// What a snapshot's key list installs and drops against the predecessor's.
 struct KeyList {
-    installed: Vec<([u8; 33], KeyRole)>,
+    installed: Vec<([u8; 33], EntryRole)>,
     dropped: Vec<KeyEntry>,
 }
 
@@ -525,14 +532,26 @@ fn check_snapshot(
             return Err(ContentDefect::KeyListedTwice { key: entry.key });
         }
     }
-    let mut operational = HashSet::new();
-    for entry in &snapshot.keys {
-        if entry.condition == KeyCondition::Current
-            && entry.role != KeyRole::RootMember
-            && !operational.insert(entry.role)
-        {
-            return Err(ContentDefect::TwoCurrentInRole { role: entry.role });
+    // "A `Host` entry whose `host_wrap_key` equals any `key` or any other
+    // entry's `host_wrap_key` in the snapshot" (R3 indicators).
+    let mut wraps = BTreeSet::new();
+    for wrap in snapshot
+        .keys
+        .iter()
+        .filter_map(|entry| entry.role.wrap_key())
+    {
+        if listed.contains(&wrap) || !wraps.insert(wrap) {
+            return Err(ContentDefect::HostWrapKeyNotDistinct { wrap_key: wrap });
         }
+    }
+    // "More than one key `Current` in the `Active` role" (R3 indicators):
+    // the `Host` role holds any number of `Current` keys (§9.7.4.2, "Key
+    // role"), and the root's count is the root set's own.
+    let mut active = snapshot.keys.iter().filter(|entry| {
+        entry.condition == KeyCondition::Current && entry.role == EntryRole::Active
+    });
+    if active.nth(1).is_some() {
+        return Err(ContentDefect::TwoCurrentActive);
     }
     if snapshot.service_key_role != KeyRole::Active {
         return Err(ContentDefect::ServiceRoleNotActive {
@@ -571,17 +590,19 @@ fn check_snapshot(
         Position::Inception { .. } => inception_key_list(snapshot)?,
         Position::Next(chain) => successor_key_list(chain, preimage.kind, snapshot)?,
     };
-    // The service role resolves after the key list: the only drop that
-    // leaves no successor in its role is the `#active` key's, so run first
-    // this check would report every `Superseded` drop without a successor
-    // and `SupersededWithoutSuccessor` could never be found. The role is
-    // `#active` (checked above) and at most one key is `Current` in it
-    // (`TwoCurrentInRole`), so the key found is the one `#active` key.
+    // The service role resolves after the key list: a `#active` key dropped
+    // with no successor leaves the service role unresolved, so run first
+    // this check would report every `Superseded` `#active` drop without a
+    // successor as `ServiceRoleUnresolved`, and `SupersededWithoutSuccessor`
+    // could never be found for that role. The role is `#active` (checked
+    // above) and at most one key is `Current` in it (`TwoCurrentActive`), so
+    // the key found is the one `#active` key.
     let active = snapshot
         .keys
         .iter()
         .find(|entry| {
-            entry.condition == KeyCondition::Current && entry.role == snapshot.service_key_role
+            entry.condition == KeyCondition::Current
+                && entry.role.kind() == snapshot.service_key_role
         })
         .map(|entry| entry.key)
         .ok_or(ContentDefect::ServiceRoleUnresolved)?;
@@ -632,14 +653,20 @@ fn successor_key_list(
     let mut installed = Vec::new();
     let mut dropped = Vec::new();
     for entry in &snapshot.keys {
-        if let Some(role) = chain.installed_role(&entry.key)
-            && role != entry.role
-        {
-            return Err(ContentDefect::RoleChanged {
-                key: entry.key,
-                installed: role,
-                listed: entry.role,
-            });
+        // The chain's one lookup for this entry's key: what an earlier event
+        // listed it as, in any field.
+        let earlier = chain.listed(&entry.key);
+        if let Some(ListedPoint::Key(installed_as)) = earlier {
+            if installed_as.kind() != entry.role.kind() {
+                return Err(ContentDefect::RoleChanged {
+                    key: entry.key,
+                    installed: installed_as.kind(),
+                    listed: entry.role.kind(),
+                });
+            }
+            if installed_as != entry.role {
+                return Err(ContentDefect::HostWrapKeyChanged { key: entry.key });
+            }
         }
         let at_predecessor = previous_current.get(&entry.key).copied();
         let segment = match (entry.condition, at_predecessor) {
@@ -648,26 +675,49 @@ fn successor_key_list(
             (_, Some(position)) => Segment::Dropped(position),
             (_, None) => return Err(ContentDefect::KeyNotCurrentNorDropped { key: entry.key }),
         };
-        // A key `Current` here and not `Current` at the predecessor is an
-        // installation, so a dropped key listed `Current` again fails below
-        // as installed twice: a dropped key "signs nothing new" (§9.7.4.2
-        // key conditions) and a key "is installed by at most one event".
-        // A kept key is listed, not installed, whatever the kind: "listing
-        // an already-installed key in a later snapshot is not an
-        // installation". A `RootRecovery` may re-list an uncompromised
-        // operational key (§9.12, "the controller's own key re-listed
-        // otherwise"). Whether it may keep a root member, which would sit in
-        // field 9 that installs K′, is open (`00-open-questions.md`), so
-        // that case alone fails closed with its own defect.
+        // "An event installs a key when its snapshot lists the key `Current`
+        // and the key state at its predecessor (R8) does not list that key
+        // `Current`" (§9.7.4.2 **Installation**), which is `Segment::Added`:
+        // `chain.head().snapshot` is that key state, carried past a
+        // `CommitmentRollover`. A kept key
+        // installs nothing, whatever the kind: a `RootRecovery` may re-list
+        // an uncompromised operational key (§9.12, "the controller's own key
+        // re-listed otherwise"). Whether it may keep a root member, which
+        // would sit in field 9 that installs K′, is open
+        // (`00-open-questions.md`), so that case alone fails closed with its
+        // own defect.
         if kind == EventKind::RootRecovery
-            && entry.role == KeyRole::RootMember
+            && entry.role == EntryRole::RootMember
             && matches!(segment, Segment::Kept(_))
         {
             return Err(ContentDefect::KeptRootMember { key: entry.key });
         }
         if segment == Segment::Added {
-            if chain.installed_role(&entry.key).is_some() {
-                return Err(ContentDefect::KeyInstalledTwice { key: entry.key });
+            // "A public key is installed by at most one event on a chain ...
+            // so a key's drop is final in every role", and keys and host
+            // wrapping keys are one space of points (§9.7.4.2
+            // **Installation**; the R3 indicator "an entry, in any role, that
+            // the event installs, whose key, or whose `host_wrap_key` where it
+            // is a `Host` entry, equals a key in any role or a
+            // `host_wrap_key` that an earlier event on the chain listed, or a
+            // next-set key that an earlier event or this event revealed").
+            // The event's own reveals are `check_freshness`'s.
+            match earlier {
+                Some(ListedPoint::Key(_)) => {
+                    return Err(ContentDefect::KeyInstalledTwice { key: entry.key });
+                }
+                Some(ListedPoint::Revealed) => {
+                    return Err(ContentDefect::InstalledKeyRevealed { key: entry.key });
+                }
+                Some(ListedPoint::HostWrapKey) => {
+                    return Err(ContentDefect::PointReused { point: entry.key });
+                }
+                None => {}
+            }
+            if let Some(wrap) = entry.role.wrap_key()
+                && chain.listed(&wrap).is_some()
+            {
+                return Err(ContentDefect::PointReused { point: wrap });
             }
             installed.push((entry.key, entry.role));
         }
@@ -682,7 +732,9 @@ fn successor_key_list(
         }
     }
     for entry in &dropped {
-        let successor = installed.iter().any(|(_, role)| *role == entry.role);
+        let successor = installed
+            .iter()
+            .any(|(_, role)| role.kind() == entry.role.kind());
         match entry.condition {
             KeyCondition::Superseded if !successor => {
                 return Err(ContentDefect::SupersededWithoutSuccessor { key: entry.key });
@@ -759,16 +811,19 @@ fn check_next_commitment(
     }
 }
 
-/// The reveals, installations and fixed commitments at or before an event:
-/// the event's own over the chain's through its predecessor. Every
-/// freshness rule reads "at or before the event" through this one view, so
-/// no rule can read the chain's half without the event's.
+/// The event's own reveals and fixed commitments, and the chain's points
+/// and fixed commitments through its predecessor. Every freshness rule
+/// reads "at or before the event" through this one view, so no rule can
+/// read the chain's half without the event's.
 ///
 /// The event's own installations carry no set here: a commitment the event
-/// fixes that equals the commitment of a key the event installs is that
-/// key's `InstalledKeyCommitted`, which [`check_freshness`] tests first, so
-/// [`commits_to_installed`](Self::commits_to_installed) reads the chain's
-/// installations alone.
+/// fixes that equals the commitment of a key or host wrapping key the event
+/// installs is that point's `ListedPointCommitted`, which
+/// [`check_freshness`] tests first, so
+/// [`commits_to`](Self::commits_to) reads the chain's points and the
+/// event's reveals alone. The chain's points against an installed key and
+/// its wrapping key are the key list's check (`successor_key_list`), which
+/// reads the same chain structure.
 struct AtOrBefore<'c> {
     chain: Option<&'c ValidatedChain>,
     revealed: BTreeSet<[u8; 33]>,
@@ -777,39 +832,36 @@ struct AtOrBefore<'c> {
 }
 
 impl AtOrBefore<'_> {
-    fn was_revealed(&self, key: &[u8; 33]) -> bool {
-        self.revealed.contains(key) || self.chain.is_some_and(|chain| chain.was_revealed(key))
-    }
-
     fn was_fixed(&self, commitment: &[u8; 32]) -> bool {
         self.fixed.contains(commitment)
             || self.chain.is_some_and(|chain| chain.was_fixed(commitment))
     }
 
-    fn commits_to_installed(&self, commitment: &[u8; 32]) -> bool {
+    /// What the point whose commitment is `commitment` was listed as at or
+    /// before the event, outside the event's own installations.
+    fn commits_to(&self, commitment: &[u8; 32]) -> Option<ListedPoint> {
         self.chain
-            .is_some_and(|chain| chain.installed_commitment(commitment))
-    }
-
-    fn commits_to_revealed(&self, commitment: &[u8; 32]) -> bool {
-        self.revealed_commitments.contains(commitment)
-            || self
-                .chain
-                .is_some_and(|chain| chain.revealed_commitment(commitment))
+            .and_then(|chain| chain.listed_commitment(commitment))
+            .or_else(|| {
+                self.revealed_commitments
+                    .contains(commitment)
+                    .then_some(ListedPoint::Revealed)
+            })
     }
 }
 
-/// Commitment freshness and the installed-key rules (R4, R3): no installed
-/// key was revealed, installed keys and fixed commitments are disjoint in
-/// both directions at or before the event, and no fixed commitment commits
-/// to a revealed key.
+/// Commitment freshness and the event's own reveals against what it
+/// installs (§9.7.4.2 **Installation**, **Commitment freshness**, R3): no
+/// key or host wrapping key the event installs is a key the event reveals,
+/// installed points and fixed commitments are disjoint in both directions at
+/// or before the event, and no fixed commitment commits to a revealed key.
 fn check_freshness(
     position: Position<'_>,
     preimage: &EventPreimage,
     snapshot: Option<&AppliedSnapshot>,
     continuation: Option<&StandingCommitment>,
 ) -> Result<(), ContentDefect> {
-    let installed: &[([u8; 33], KeyRole)] =
+    let installed: &[([u8; 33], EntryRole)] =
         snapshot.map_or(&[], |applied| applied.installed.as_slice());
     let fixed = fixed_commitments(continuation);
     let seen = AtOrBefore {
@@ -825,24 +877,35 @@ fn check_freshness(
             .collect(),
         fixed: fixed.iter().copied().collect(),
     };
-    for (key, _) in installed {
-        if seen.was_revealed(key) {
+    for (key, role) in installed {
+        if seen.revealed.contains(key) {
             return Err(ContentDefect::InstalledKeyRevealed { key: *key });
         }
         if seen.was_fixed(&prerotation_commitment(key)) {
-            return Err(ContentDefect::InstalledKeyCommitted { key: *key });
+            return Err(ContentDefect::ListedPointCommitted { point: *key });
+        }
+        if let Some(wrap) = role.wrap_key() {
+            if seen.revealed.contains(&wrap) {
+                return Err(ContentDefect::PointReused { point: wrap });
+            }
+            if seen.was_fixed(&prerotation_commitment(&wrap)) {
+                return Err(ContentDefect::ListedPointCommitted { point: wrap });
+            }
         }
     }
     for commitment in &fixed {
-        if seen.commits_to_installed(commitment) {
-            return Err(ContentDefect::CommitmentToInstalledKey {
-                commitment: *commitment,
-            });
-        }
-        if seen.commits_to_revealed(commitment) {
-            return Err(ContentDefect::CommitmentToRevealedKey {
-                commitment: *commitment,
-            });
+        match seen.commits_to(commitment) {
+            Some(ListedPoint::Key(_) | ListedPoint::HostWrapKey) => {
+                return Err(ContentDefect::CommitmentToListedPoint {
+                    commitment: *commitment,
+                });
+            }
+            Some(ListedPoint::Revealed) => {
+                return Err(ContentDefect::CommitmentToRevealedKey {
+                    commitment: *commitment,
+                });
+            }
+            None => {}
         }
     }
     Ok(())

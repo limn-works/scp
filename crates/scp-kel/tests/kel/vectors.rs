@@ -4,21 +4,22 @@
 
 use scp_did::KeyCondition;
 use scp_kel::{
-    DeriveIdentifierError, EventKind, InstalledRootSet, RoutingKind, SignatureForm,
+    DeriveIdentifierError, EntryVerdict, EventKind, InstalledRootSet, RoutingKind, SignatureForm,
     decode_preimage, derive_identifier, encode_preimage, key_event_seal, prerotation_commitment,
-    routing_id,
+    replay, routing_id, validate_entry,
 };
 
 use crate::fixtures::{
     TestResult, V41_ACTIVE, V41_DIGEST, V41_IDENTIFIER, V41_PREIMAGE, V41_ROOT, V41_ROUTING_DID,
-    V41_ROUTING_SVC, V41_ROUTING_WCF, V41_ROUTING_WIT, V42_DIGEST, V42_IDENTIFIER, V42_PREIMAGE,
-    V47A_COMMITMENT, V47A_POINT, V47B_COMMITMENT, V47B_POINT, V48_ADDRESS, V48_IDENTIFIER,
-    V50_DIGEST, V50_PREIMAGE, V50_SEAL, V50_SEALED_DIGEST, V51_DIGEST, V51_IDENTIFIER,
-    V51_INCEPTION_DIGEST, V51_INCEPTION_PREIMAGE, V51_INCEPTION_SIGNATURE, V51_KEYS, V51_PREIMAGE,
-    V51_ROUTING_DID, V68_DIGEST, V68_PREIMAGE, V68_REVEAL_SIGNATURE, V68_ROOT_SIGNATURE,
-    V69_DIGEST, V69_PREIMAGE, V69_ROOT_SIGNATURE, array, assert_signature, assert_vector, bytes,
-    fields, identifier, v41_inception, v50_key_state, v51_inception, v51_key_state, v68_rollover,
-    v69_key_state,
+    V41_ROUTING_SVC, V41_ROUTING_WCF, V41_ROUTING_WIT, V41_SIGNATURE, V42_DIGEST, V42_IDENTIFIER,
+    V42_PREIMAGE, V47A_COMMITMENT, V47A_POINT, V47B_COMMITMENT, V47B_POINT, V48_ADDRESS,
+    V48_IDENTIFIER, V50_DIGEST, V50_PREIMAGE, V50_SEAL, V50_SEALED_DIGEST, V51_DIGEST,
+    V51_IDENTIFIER, V51_INCEPTION_DIGEST, V51_INCEPTION_PREIMAGE, V51_INCEPTION_SIGNATURE,
+    V51_KEYS, V51_PREIMAGE, V51_ROUTING_DID, V68_DIGEST, V68_PREIMAGE, V68_REVEAL_SIGNATURE,
+    V68_ROOT_SIGNATURE, V69_DIGEST, V69_PREIMAGE, V69_ROOT_SIGNATURE, V114_DIGEST, V114_HOST_ADMIN,
+    V114_HOST_MEMBER, V114_HOST_WRAP_ADMIN, V114_HOST_WRAP_MEMBER, V114_PREIMAGE, V114_SIGNATURE,
+    array, assert_signature, assert_vector, bytes, event_unit, fields, identifier, v41_inception,
+    v50_key_state, v51_inception, v51_key_state, v68_rollover, v69_key_state, v114_key_state,
 };
 
 #[test]
@@ -65,6 +66,53 @@ fn vector_50_key_event_seal() -> TestResult {
         key_event_seal(&array(V50_SEALED_DIGEST)?),
         array::<32>(V50_SEAL)?
     );
+    Ok(())
+}
+
+/// Vector 114: two 78-byte `Host` entries, each with its host wrapping key
+/// after `key_algorithm`. The encoder writes the printed bytes, the decoder
+/// reads the role byte `0x03` and each wrapping key back, and the event is a
+/// valid sequence-1 event of Vector 41's identity whose replay lists both
+/// host keys `Current` beside `#active`.
+#[test]
+fn vector_114_key_state_lists_two_host_entries() -> TestResult {
+    let preimage = v114_key_state()?;
+    assert_eq!(bytes(V114_PREIMAGE)?.len(), 476);
+    assert_vector(&preimage, V114_PREIMAGE, V114_DIGEST)?;
+    let snapshot = decode_preimage(&fields(V114_PREIMAGE)?)?
+        .into_preimage()
+        .key_state
+        .ok_or("Vector 114 carries a snapshot")?;
+    let hosts: Vec<_> = snapshot
+        .keys
+        .iter()
+        .filter_map(|entry| entry.role.wrap_key().map(|wrap| (entry.key, wrap)))
+        .collect();
+    assert_eq!(
+        hosts,
+        vec![
+            (array(V114_HOST_ADMIN)?, array(V114_HOST_WRAP_ADMIN)?),
+            (array(V114_HOST_MEMBER)?, array(V114_HOST_WRAP_MEMBER)?),
+        ]
+    );
+    assert_signature(V41_ROOT, V114_DIGEST, V114_SIGNATURE)?;
+
+    let inception = event_unit(V41_PREIMAGE, V41_SIGNATURE)?;
+    let key_state = event_unit(V114_PREIMAGE, V114_SIGNATURE)?;
+    let validation = validate_entry(
+        &identifier(V41_IDENTIFIER)?,
+        &[inception.as_slice(), key_state.as_slice()],
+    );
+    assert!(
+        validation.discarded.is_empty(),
+        "{:?}",
+        validation.discarded
+    );
+    let EntryVerdict::Valid { chains } = validation.verdict else {
+        return Err(format!("expected a valid chain, got {:?}", validation.verdict).into());
+    };
+    let chain = chains.single().ok_or("one chain")?;
+    assert_eq!(replay(chain).key_state().keys, snapshot.keys);
     Ok(())
 }
 

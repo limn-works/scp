@@ -1597,6 +1597,7 @@ KIND_INCEPTION = 0x01
 KIND_KEY_STATE = 0x02
 ROLE_ROOT = 0x01
 ROLE_ACTIVE = 0x02
+ROLE_HOST = 0x03
 CONDITION_CURRENT = 0x01
 CUSTODY_PASSKEY = 0x01
 KEY_ALGORITHM_ECDSA_P256_SHA256 = 0x01
@@ -1638,6 +1639,13 @@ def key_state_entry(point: bytes, role: int, condition: int) -> bytes:
         + u8(KEY_ALGORITHM_ECDSA_P256_SHA256)
     )
     assert len(entry) == 45, len(entry)
+    return entry
+
+
+def host_key_state_entry(point: bytes, wrap: bytes, condition: int) -> bytes:
+    """One 78-byte `Host` entry: the 45-byte entry, then the host wrapping key."""
+    entry = key_state_entry(point, ROLE_HOST, condition) + fixed_field(wrap)
+    assert len(entry) == 78, len(entry)
     return entry
 
 
@@ -1706,8 +1714,15 @@ KEY_STATE_WITNESSING_INTERVAL = 7200
 SEALED_EVENT_DIGEST = sha256(b"scp-25-sealed-delegate-event")
 
 
-def key_state_preimage(identifier: bytes, predecessor_digest: bytes) -> bytes:
-    """The `KeyState` event's signed preimage, in §9.7.4.2's field order."""
+def key_state_preimage(
+    identifier: bytes, predecessor_digest: bytes, snapshot: bytes | None = None
+) -> bytes:
+    """The `KeyState` event's signed preimage, in §9.7.4.2's field order.
+
+    `snapshot` defaults to Vector 50's: Vector 41's keys at interval 7200.
+    """
+    if snapshot is None:
+        snapshot = vector_key_state(KEY_STATE_WITNESSING_INTERVAL)
     return (
         KEL_EVENT_SEPARATOR
         + u8(KIND_KEY_STATE)  # 1. event_type
@@ -1721,7 +1736,7 @@ def key_state_preimage(identifier: bytes, predecessor_digest: bytes) -> bytes:
         + u8(0x01)  # 7. signature-form list of that group: the raw form
         + u32(0)  # 8. revealed keys: sentinel, a reveal carries them
         + u32(0)  # 9. installed root set + threshold: composite sentinel, 4 bytes
-        + vector_key_state(KEY_STATE_WITNESSING_INTERVAL)  # 10. key-state snapshot
+        + snapshot  # 10. key-state snapshot
         + u32(1)  # 11. key-event seals, carried in substance
         + fixed_field(sha256(KEL_SEAL_SEPARATOR + SEALED_EVENT_DIGEST))
         + u32(0)  # 12. continuation: composite sentinel, 4 bytes, never 0x00
@@ -1888,9 +1903,73 @@ def emit_key_event_signatures() -> None:
     emit("vector_50.indexed_signature_len", len(sig_50))
     emit_hex("vector_50.indexed_signature", sig_50)
 
+    emit_host_key_state(identifier_41, digest_41, preimage_50)
+
     global INCEPTION_DIGEST, INCEPTION_IDENTIFIER
     INCEPTION_DIGEST = digest_41
     INCEPTION_IDENTIFIER = identifier_41
+
+
+# --- §25.26 Vector 114: a `KeyState` whose snapshot lists two `Host` entries ---
+#
+# Vector 50's event with two host keys installed `Current` after Vector 41's
+# root member and `#active`, each followed by its host wrapping key. The host
+# keys and wrapping keys are Vectors 109 and 111's, derived by the same rule,
+# so the vector needs no new seed.
+def host_vector_keys() -> list[tuple[KeyPair, KeyPair]]:
+    """(host key, host wrapping key) for the admin, then the member operator."""
+    return [
+        (
+            keypair_from_seed(
+                REF_SEED_3, f"SCP test vector host key {name}".encode(), "host"
+            ),
+            keypair_from_seed(
+                REF_SEED_3, f"SCP test vector host wrap key {name}".encode(), "wrap"
+            ),
+        )
+        for name in ("admin", "member")
+    ]
+
+
+def emit_host_key_state(
+    identifier: bytes, predecessor_digest: bytes, preimage_50: bytes
+) -> None:
+    hosts = host_vector_keys()
+    snapshot = (
+        u32(1)  # root threshold
+        + u32(2 + len(hosts))  # key count
+        + key_state_entry(REF_KEY_1.compressed, ROLE_ROOT, CONDITION_CURRENT)
+        + key_state_entry(REF_KEY_2.compressed, ROLE_ACTIVE, CONDITION_CURRENT)
+        + b"".join(
+            host_key_state_entry(key.compressed, wrap.compressed, CONDITION_CURRENT)
+            for key, wrap in hosts
+        )
+        + u32(1)  # witness-set count
+        + fixed_field(VECTOR_WITNESS)
+        + u32(KEY_STATE_WITNESSING_INTERVAL)
+        + u8(ROLE_ACTIVE)  # service-key role discriminator
+        + fixed_field(ZERO32)  # delegator: non-delegated
+    )
+    assert len(snapshot) == len(vector_key_state(KEY_STATE_WITNESSING_INTERVAL)) + 2 * 78
+    preimage = key_state_preimage(identifier, predecessor_digest, snapshot)
+    assert len(preimage) == len(preimage_50) + 2 * 78
+    digest = sha256(preimage)
+    for (key, wrap), name in zip(hosts, ("admin", "member")):
+        emit_hex(f"vector_114.host_key_{name}", key.compressed)
+        emit_hex(f"vector_114.host_wrap_key_{name}", wrap.compressed)
+        entry = host_key_state_entry(key.compressed, wrap.compressed, CONDITION_CURRENT)
+        emit_hex(f"vector_114.host_entry_{name}", entry)
+    emit("vector_114.key_state_bytes", len(snapshot))
+    emit("vector_114.preimage_len", len(preimage))
+    emit_hex("vector_114.preimage", preimage)
+    emit_hex("vector_114.preimage_digest", digest)
+    sig = ecdsa_sign(REF_KEY_1.d, digest)
+    assert ecdsa_verify(REF_KEY_1.point, digest, sig)
+    if _HAVE_CRYPTOGRAPHY:
+        _verify_with_cryptography(REF_KEY_1, digest, sig, "vector_114")
+    assert int.from_bytes(sig[32:], "big") * 2 <= N, "vector_114: high-s"
+    emit("vector_114.indexed_signature_len", len(sig))
+    emit_hex("vector_114.indexed_signature", sig)
 
 
 # --- §25.26 Vector 51: one key-state entry per registered `CustodyType` value ---

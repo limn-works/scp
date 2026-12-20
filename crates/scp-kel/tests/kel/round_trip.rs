@@ -11,8 +11,8 @@
 use proptest::collection::vec;
 use proptest::prelude::*;
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole,
 };
 use scp_kel::{
     CommitmentRolloverFields, Continuation, EventKind, EventPreimage, InceptionFields,
@@ -22,7 +22,8 @@ use scp_kel::{
 };
 
 use crate::fixtures::{
-    V41_PREIMAGE, V42_PREIMAGE, V50_PREIMAGE, V51_INCEPTION_PREIMAGE, V51_PREIMAGE, fields,
+    V41_PREIMAGE, V42_PREIMAGE, V50_PREIMAGE, V51_INCEPTION_PREIMAGE, V51_PREIMAGE, V114_PREIMAGE,
+    fields,
 };
 
 /// §9.7.4.2 R13's event separator, written out: the crate keeps its own
@@ -58,7 +59,20 @@ fn custody() -> impl Strategy<Value = CustodyType> {
 }
 
 fn role() -> impl Strategy<Value = KeyRole> {
-    prop_oneof![Just(KeyRole::RootMember), Just(KeyRole::Active)]
+    prop_oneof![
+        Just(KeyRole::RootMember),
+        Just(KeyRole::Active),
+        Just(KeyRole::Host)
+    ]
+}
+
+/// An entry role of every kind, a `Host` role with a wrapping key.
+fn entry_role() -> impl Strategy<Value = EntryRole> {
+    prop_oneof![
+        Just(EntryRole::RootMember),
+        Just(EntryRole::Active),
+        point().prop_map(|wrap_key| EntryRole::Host { wrap_key })
+    ]
 }
 
 fn form() -> impl Strategy<Value = SignatureForm> {
@@ -91,7 +105,7 @@ fn key_entry() -> impl Strategy<Value = KeyEntry> {
         Just((KeyCondition::Retired, 0u64)),
         any::<u64>().prop_map(|position| (KeyCondition::Compromised, position)),
     ];
-    (point(), role(), condition, custody()).prop_map(
+    (point(), entry_role(), condition, custody()).prop_map(
         |(key, role, (condition, compromised_from), custody_type)| KeyEntry {
             key,
             role,
@@ -104,7 +118,8 @@ fn key_entry() -> impl Strategy<Value = KeyEntry> {
 }
 
 /// A key entry with any condition and any `compromised_from`, so the codec's
-/// "zero otherwise" rule is reached from both sides.
+/// "zero otherwise" rule is reached from both sides, and any role, so its
+/// host-entry width is.
 fn any_key_entry() -> impl Strategy<Value = KeyEntry> {
     let condition = prop_oneof![
         Just(KeyCondition::Current),
@@ -113,16 +128,23 @@ fn any_key_entry() -> impl Strategy<Value = KeyEntry> {
         Just(KeyCondition::Compromised),
     ];
     let compromised_from = prop_oneof![3 => Just(0u64), 1 => any::<u64>()];
-    (point(), role(), condition, compromised_from, custody()).prop_map(
-        |(key, role, condition, compromised_from, custody_type)| KeyEntry {
-            key,
-            role,
-            condition,
-            compromised_from,
-            custody_type,
-            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-        },
+    (
+        point(),
+        entry_role(),
+        condition,
+        compromised_from,
+        custody(),
     )
+        .prop_map(
+            |(key, role, condition, compromised_from, custody_type)| KeyEntry {
+                key,
+                role,
+                condition,
+                compromised_from,
+                custody_type,
+                key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+            },
+        )
 }
 
 /// A snapshot whose first key is a `Current` root member, so the root set
@@ -139,7 +161,7 @@ fn snapshot() -> impl Strategy<Value = KeyStateSnapshot> {
             )| {
                 let mut keys = vec![KeyEntry {
                     key: root_key,
-                    role: KeyRole::RootMember,
+                    role: EntryRole::RootMember,
                     condition: KeyCondition::Current,
                     compromised_from: 0,
                     custody_type: root_custody,
@@ -402,12 +424,13 @@ fn arbitrary_preimage() -> impl Strategy<Value = EventPreimage> {
 // Spec 25 vectors, mutated.
 // ---------------------------------------------------------------------------
 
-const VECTORS: [&str; 5] = [
+const VECTORS: [&str; 6] = [
     V41_PREIMAGE,
     V42_PREIMAGE,
     V50_PREIMAGE,
     V51_PREIMAGE,
     V51_INCEPTION_PREIMAGE,
+    V114_PREIMAGE,
 ];
 
 #[derive(Debug, Clone)]

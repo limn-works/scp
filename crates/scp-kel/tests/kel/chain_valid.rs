@@ -4,8 +4,8 @@
 //! equivalence of `extend`, and `prefix`.
 
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry,
 };
 use scp_kel::{
     ChangeEffect, CheckStep, Continuation, Discarded, EntryValidation, EntryVerdict, EventKind,
@@ -25,6 +25,7 @@ use super::fixtures::{
     V53_DIGEST, V54_DIGEST, V55_DIGEST, V68_DIGEST, V69_ACTIVE, V69_DIGEST, array, bytes,
     event_unit, identifier,
 };
+use super::host::hosts_rotated;
 
 /// The one chain and the discards of a `Valid` verdict holding exactly one
 /// path, or the validation as an error.
@@ -72,8 +73,8 @@ fn v54_then_key_state(ring: &Ring) -> Result<(Base, Vec<u8>), Error> {
     let active = point("scp-25-recovery-cosigns-active");
     let mut snapshot = super::chain_support::snapshot(
         vec![
-            current(k_prime, KeyRole::RootMember),
-            current(active, KeyRole::Active),
+            current(k_prime, EntryRole::RootMember),
+            current(active, EntryRole::Active),
         ],
         1,
     )?;
@@ -138,7 +139,8 @@ fn recovery_root_anchors_the_next_event() -> TestResult {
 
 /// `extend` unit by unit reaches the chain `validate_entry` returns, and
 /// `prefix(p)` is the whole chain the first `p + 1` units validate to, for
-/// every `p`.
+/// every `p`. `hosts_rotated` lists host keys and host wrapping keys at
+/// three positions, so the comparison covers the points `prefix` truncates.
 #[test]
 fn extend_and_prefix_agree_with_validate_entry() -> TestResult {
     let ring = Ring::new()?;
@@ -155,6 +157,7 @@ fn extend_and_prefix_agree_with_validate_entry() -> TestResult {
         v41_v69()?,
         v51_chain()?,
         three,
+        hosts_rotated(&ring)?,
     ] {
         let whole = chain_of(&base)?;
         let first = base.units.first().ok_or("no inception")?;
@@ -331,12 +334,12 @@ fn recovery_change(label: &str) -> Result<Expected, Error> {
         effect: on_v41(
             EventKind::RootRecovery,
             vec![
-                current(k_prime, KeyRole::RootMember),
-                current(active, KeyRole::Active),
+                current(k_prime, EntryRole::RootMember),
+                current(active, EntryRole::Active),
             ],
             vec![
-                entry(v41_root, KeyRole::RootMember, KeyCondition::Superseded),
-                entry(v41_active, KeyRole::Active, KeyCondition::Superseded),
+                entry(v41_root, EntryRole::RootMember, KeyCondition::Superseded),
+                entry(v41_active, EntryRole::Active, KeyCondition::Superseded),
             ],
             Some(fixes_one(&point(&format!("scp-25-recovery-{label}-next")))),
             root_of(&[k_prime]),
@@ -407,10 +410,10 @@ fn spec_25_changes() -> Result<Vec<(Base, Expected)>, Error> {
                 signers: vec![root],
                 effect: on_v41(
                     EventKind::KeyState,
-                    vec![current(array(V69_ACTIVE)?, KeyRole::Active)],
+                    vec![current(array(V69_ACTIVE)?, EntryRole::Active)],
                     vec![KeyEntry {
                         compromised_from: 1,
-                        ..entry(v41_active, KeyRole::Active, KeyCondition::Compromised)
+                        ..entry(v41_active, EntryRole::Active, KeyCondition::Compromised)
                     }],
                     None,
                     root_of(&[v41_root]),
@@ -464,9 +467,9 @@ fn every_spec_25_inception_reports_what_the_vector_states() -> TestResult {
         .enumerate()
         .map(|(index, (key, custody_type))| {
             let role = if index < 8 {
-                KeyRole::RootMember
+                EntryRole::RootMember
             } else {
-                KeyRole::Active
+                EntryRole::Active
             };
             Ok(KeyEntry {
                 custody_type,
@@ -485,8 +488,8 @@ fn every_spec_25_inception_reports_what_the_vector_states() -> TestResult {
                     kind: EventKind::Inception,
                     sequence: 0,
                     installed_keys: vec![
-                        current(v41_root, KeyRole::RootMember),
-                        current(v41_active, KeyRole::Active),
+                        current(v41_root, EntryRole::RootMember),
+                        current(v41_active, EntryRole::Active),
                     ],
                     dropped_keys: vec![],
                     continuation: Some(fixes_one(&tertiary)),

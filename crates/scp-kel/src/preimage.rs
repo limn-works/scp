@@ -9,8 +9,8 @@
 //! integer or float reaches the bytes.
 
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole, UnknownDiscriminator,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole, UnknownDiscriminator,
 };
 use sha2::{Digest, Sha256};
 
@@ -34,8 +34,11 @@ use crate::event_codec::{EventHeader, HeaderGroup, HeaderPrefix, NamedSigner};
 const POINT_BYTES: usize = 33;
 /// A 32-byte digest or identifier.
 const DIGEST_BYTES: usize = 32;
-/// One snapshot key entry: key 33, role 1, condition 1, `compromised_from`
-/// 8, custody 1, algorithm 1 (§9.7.4.2, the key-state snapshot's order).
+/// One snapshot key entry of every role but `Host`: key 33, role 1,
+/// condition 1, `compromised_from` 8, custody 1, algorithm 1 (§9.7.4.2, the
+/// key-state snapshot's order). A `Host` entry carries its 33-byte
+/// `host_wrap_key` after these, so this is also the smallest entry, which
+/// the key-list count check reads.
 const KEY_ENTRY_BYTES: usize = 45;
 /// One continuation commitment entry: commitment 32, custody 1, algorithm 1
 /// (§9.7.4.2 field 12).
@@ -284,7 +287,7 @@ impl EncodedPreimage {
 /// or too long for its count, a form list whose length differs from its
 /// index list, an encoded event length over `MAX_EVENT_BYTES`, a signer
 /// group count its kind does not name, a field
-/// whose value would encode as that field's absent sentinel, or a nonzero
+/// whose value would encode as that field's absent sentinel, a nonzero
 /// `compromised_from` on an entry that is not `Compromised`.
 pub fn encode_preimage(preimage: &EventPreimage) -> Result<EncodedPreimage, EncodeError> {
     let mut fields = Vec::new();
@@ -488,11 +491,14 @@ fn write_snapshot(snapshot: &KeyStateSnapshot, out: &mut Vec<u8>) -> Result<(), 
             });
         }
         out.extend_from_slice(&entry.key);
-        out.push(entry.role.to_byte());
+        out.push(entry.role.kind().to_byte());
         out.push(entry.condition.to_byte());
         out.extend_from_slice(&entry.compromised_from.to_be_bytes());
         out.push(entry.custody_type.to_byte());
         out.push(entry.key_algorithm.to_byte());
+        if let EntryRole::Host { wrap_key } = &entry.role {
+            out.extend_from_slice(wrap_key);
+        }
     }
     put_count(out, BodyList::Witnesses.into(), snapshot.witnesses.len())?;
     for witness in &snapshot.witnesses {
@@ -839,6 +845,15 @@ fn read_key_entry(reader: &mut Reader<'_>, entry_index: usize) -> Result<KeyEntr
         discriminator::<CustodyType>(reader, field, DidDiscriminatorField::CustodyType)?;
     let key_algorithm =
         discriminator::<KeyAlgorithm>(reader, field, DidDiscriminatorField::KeyAlgorithm)?;
+    // A `Host` entry carries its wrap key after the 45 bytes every entry
+    // carries, and no other role carries one.
+    let role = match role {
+        KeyRole::RootMember => EntryRole::RootMember,
+        KeyRole::Active => EntryRole::Active,
+        KeyRole::Host => EntryRole::Host {
+            wrap_key: reader.array(field)?,
+        },
+    };
     Ok(KeyEntry {
         key,
         role,

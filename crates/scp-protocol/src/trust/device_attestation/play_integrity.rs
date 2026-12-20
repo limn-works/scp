@@ -28,7 +28,7 @@
 use std::time::{Duration, SystemTime};
 
 use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
-use scp_did::{Identifier, KeyCondition, KeyRole};
+use scp_did::{EntryRole, Identifier, KeyCondition};
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
@@ -368,10 +368,9 @@ pub(super) fn verify_under_current_active(
     digest: &[u8; 32],
     signature: &[u8; 64],
 ) -> bool {
-    let mut current_active =
-        resolved.key_state().keys.iter().filter(|entry| {
-            entry.role == KeyRole::Active && entry.condition == KeyCondition::Current
-        });
+    let mut current_active = resolved.key_state().keys.iter().filter(|entry| {
+        entry.role == EntryRole::Active && entry.condition == KeyCondition::Current
+    });
     let (Some(entry), None) = (current_active.next(), current_active.next()) else {
         return false;
     };

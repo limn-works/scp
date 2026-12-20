@@ -201,9 +201,10 @@ pub enum ContentDefect {
     /// predecessor.
     #[error("a KeyState changes the standing root")]
     KeyStateRootChanged,
-    /// A 33-byte key in field 8, 9 or 10 that is not a valid compressed
-    /// P-256 point: a leading byte other than `0x02` or `0x03`, or no point
-    /// on the curve (§9.5, point validation).
+    /// A 33-byte key in field 8, 9 or 10, or a host wrapping key in field
+    /// 10, that is not a valid compressed P-256 point: a leading byte other
+    /// than `0x02` or `0x03`, or no point on the curve (§9.5, point
+    /// validation).
     #[error("a key is not a valid compressed P-256 point")]
     InvalidPoint {
         /// The key.
@@ -215,11 +216,18 @@ pub enum ContentDefect {
         /// The key.
         key: [u8; 33],
     },
-    /// More than one key `Current` in an operational role.
-    #[error("more than one key is Current in the {role:?} role")]
-    TwoCurrentInRole {
-        /// The role.
-        role: KeyRole,
+    /// More than one key `Current` in the `Active` role (§9.7.4.2 R3
+    /// indicators). The `Host` role holds any number of `Current` keys, and
+    /// the root's count is the root set's own, so `Active` is the one role
+    /// this bounds.
+    #[error("more than one key is Current in the Active role")]
+    TwoCurrentActive,
+    /// A `Host` entry whose `host_wrap_key` equals a key the snapshot lists
+    /// or another entry's `host_wrap_key` (§9.7.4.2 R3 indicators).
+    #[error("a host wrapping key repeats a key or another host wrapping key")]
+    HostWrapKeyNotDistinct {
+        /// The repeated wrapping key.
+        wrap_key: [u8; 33],
     },
     /// A service-key role other than `Active`, the one registered value.
     #[error("the service-key role is {role:?}")]
@@ -279,8 +287,34 @@ pub enum ContentDefect {
         /// The role the snapshot lists.
         listed: KeyRole,
     },
-    /// A key installed by a second event.
-    #[error("a key an earlier event installed is installed again")]
+    /// A `Host` entry whose `host_wrap_key` differs from the one listed when
+    /// its key was installed (§9.7.4.2 R3 indicators). A new wrapping key
+    /// takes a new host key, which is a rotation.
+    #[error("a host key is listed with a wrapping key other than its installed one")]
+    HostWrapKeyChanged {
+        /// The host key.
+        key: [u8; 33],
+    },
+    /// An entry the event installs where a host wrapping key is on either
+    /// side of a repeated point: its key equals a `host_wrap_key` an earlier
+    /// event listed, or its `host_wrap_key` equals a key in any role, a
+    /// `host_wrap_key` or a revealed next-set key an earlier event listed, or
+    /// a key this event reveals (§9.7.4.2 **Installation**, R3 indicators).
+    /// Keys and host wrapping keys are one space of points, so a private
+    /// half one custody held never comes back in another field.
+    #[error(
+        "an installed entry reuses a point: its key equals an earlier host wrapping key, or its host wrapping key equals an earlier key in any role, an earlier host wrapping key, a revealed next-set key, or a key this event reveals"
+    )]
+    PointReused {
+        /// The repeated point.
+        point: [u8; 33],
+    },
+    /// A key the event installs, in any role, that an earlier event listed
+    /// as a key. "An event installs a key when its snapshot lists the key
+    /// `Current` and the key state at its predecessor (R8) does not list that
+    /// key `Current`", and a key is installed by at most one event, so a key's
+    /// drop is final in every role (§9.7.4.2 **Installation**).
+    #[error("a key an earlier event listed is installed again")]
     KeyInstalledTwice {
         /// The key.
         key: [u8; 33],
@@ -296,22 +330,30 @@ pub enum ContentDefect {
         /// The kept key.
         key: [u8; 33],
     },
-    /// An installed key that a reveal on the chain revealed.
+    /// An installed key that a reveal on the chain, the event's own
+    /// included, revealed.
     #[error("an installed key was revealed as a next-set key")]
     InstalledKeyRevealed {
         /// The key.
         key: [u8; 33],
     },
-    /// An installed key whose commitment was fixed at or before the event.
-    #[error("an installed key's commitment was fixed on the chain")]
-    InstalledKeyCommitted {
-        /// The key.
-        key: [u8; 33],
+    /// A point the event lists whose commitment was fixed at or before the
+    /// event (§9.7.4.2 **Commitment freshness**): a key the event installs,
+    /// in any role, or the `host_wrap_key` of a `Host` entry it installs.
+    #[error(
+        "a point the event lists, an installed key in any role or a host wrapping key, has a commitment fixed on the chain"
+    )]
+    ListedPointCommitted {
+        /// The installed key or the host wrapping key.
+        point: [u8; 33],
     },
-    /// A fixed commitment equal to the commitment of a key installed at or
-    /// before the event.
-    #[error("a fixed commitment commits to an installed key")]
-    CommitmentToInstalledKey {
+    /// A fixed commitment equal to the commitment of a point listed at or
+    /// before the event (§9.7.4.2 **Commitment freshness**): a key installed
+    /// in any role, or a `host_wrap_key` listed.
+    #[error(
+        "a fixed commitment commits to a listed point, an installed key in any role or a host wrapping key"
+    )]
+    CommitmentToListedPoint {
         /// The commitment.
         commitment: [u8; 32],
     },

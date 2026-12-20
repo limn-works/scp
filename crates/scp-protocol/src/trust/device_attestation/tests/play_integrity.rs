@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime};
 
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole,
 };
 use scp_kel::{
     Continuation, EventPreimage, InceptionFields, KeyStateSnapshot, OperatorProof, ResolutionInput,
@@ -249,7 +249,7 @@ fn verifier_b() -> BoxResult<Identity> {
 /// `root_seed`'s key and whose `#active` key is `active_seed`'s, resolved at
 /// `NOW`.
 fn reference_active_state(root_seed: [u8; 32], active_seed: [u8; 32]) -> BoxResult<ResolvedState> {
-    let entry = |seed: [u8; 32], role: KeyRole| KeyEntry {
+    let entry = |seed: [u8; 32], role: EntryRole| KeyEntry {
         key: key(seed).public_key().to_compressed(),
         role,
         condition: KeyCondition::Current,
@@ -265,8 +265,8 @@ fn reference_active_state(root_seed: [u8; 32], active_seed: [u8; 32]) -> BoxResu
         key_state: KeyStateSnapshot {
             root_threshold: 1,
             keys: vec![
-                entry(root_seed, KeyRole::RootMember),
-                entry(active_seed, KeyRole::Active),
+                entry(root_seed, EntryRole::RootMember),
+                entry(active_seed, EntryRole::Active),
             ],
             witnesses: vec![Identifier::from_bytes([0x77; 32])],
             witnessing_interval: 3600,

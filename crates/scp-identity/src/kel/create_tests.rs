@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use scp_did::{CustodyProfile, CustodyType, FixedCommitment, Identifier, KeyCondition, KeyRole};
+use scp_did::{
+    CustodyProfile, CustodyType, EntryRole, FixedCommitment, Identifier, KeyCondition, KeyRole,
+};
 use scp_kel::{
     CheckStep, Continuation, CustodyProbe, EventKind, IndexedSignature, KeyEventSignError,
     KeyEventSigner, ProbeSignature, SignatureForm, SigningChange, decode_preimage,
@@ -592,8 +594,8 @@ async fn the_inception_carries_the_snapshot() -> TestResult {
     assert_eq!(
         state.keys,
         [
-            current_entry(root_point, KeyRole::RootMember, software),
-            current_entry(active_point, KeyRole::Active, software),
+            current_entry(root_point, EntryRole::RootMember, software),
+            current_entry(active_point, EntryRole::Active, software),
         ]
     );
     assert!(
@@ -612,8 +614,8 @@ fn an_interval_of_299_is_refused_at_content() -> TestResult {
         .public_key()
         .to_compressed();
     let encoded = inception_preimage(&InceptionDraft {
-        root: current_entry(point, KeyRole::RootMember, CustodyType::Software),
-        active: current_entry(point, KeyRole::Active, CustodyType::Software),
+        root: current_entry(point, EntryRole::RootMember, CustodyType::Software),
+        active: current_entry(point, EntryRole::Active, CustodyType::Software),
         root_form: SignatureForm::Raw,
         commitment: FixedCommitment {
             commitments: vec![scp_did::CommitmentEntry {

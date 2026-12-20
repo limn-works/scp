@@ -86,13 +86,13 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-did/src/key_state.rs",
         "struct KeyState",
-        "743e334d26e0beee3f4270e5d58de29275372989ba76e9691630755250d31fdb",
+        "42c9916ac584ec70f6f1afe85b124dec873d35f691cd7532f8bebbbe6bdc7524",
         "the defining item",
     ),
     allow(
         "crates/scp-did/src/lib.rs",
         "use",
-        "9b8936562f990fc43692603c503829233d671b00163ceeea069e2699c720665d",
+        "19aeb61b37684782982162d2e0c025430db63ff6c9eaceb36e0e681da155d9b5",
         "re-exports the type from its defining crate; takes no input",
     ),
     allow(
@@ -110,7 +110,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/event.rs",
         "use",
-        "16b57a840e48c572d0e10f7a60af23f8beab1dd2d9502b3c6eb44631fd5c8fb5",
+        "748fad9882d4c41f8f7e3de1ad1b5622a61b27106442e73e6a235311faaa4a18",
         "imports the type for `KeyStateSnapshot::into_key_state`; takes no input",
     ),
     allow(
@@ -134,7 +134,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/event.rs",
         "impl KeyStateSnapshot",
-        "0b68a33a6261f26cf41b483e3c71aaf3c10b7895ad00a920f1add752f4d4087b",
+        "ad8fbcf70ae1aee640589b2ca52a01a86a50ff3545595f01c0df89c93272ea8e",
         "`into_key_state` is `pub(crate)` and returns a `KeyState`; only `replay` and `key_state_at` call it, each on a `ValidatedChain`",
     ),
     allow(
@@ -176,7 +176,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/preimage.rs",
         "fn read_key_entry",
-        "c8fd2f49f7ac9a6387d4cd6f8bdb24f9784b367ae3f1aa0fb76118c3d97db356",
+        "9e66a156b2232347520147491330938e1b1b27055713dfc6a590b35b355cdde4",
         "enum variant `EventKind::KeyState` / `BodyField::KeyState`, not the type",
     ),
     allow(
@@ -206,7 +206,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-protocol/src/crypto/anchored_key.rs",
         "use",
-        "fe91a6af4b1b3afd7d1307dd039af60e2fd80cb19ee42d849416bd26899e5aa6",
+        "1836c35c894f243c6f592bbabc910924af0e3d20d9defdfef57ce90981c2f319",
         "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
     ),
     allow(
@@ -242,7 +242,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/validate/replay.rs",
         "use",
-        "256a1c84308c59bd8b5a080c07a8bfda5cb0d1341b6802c47da0d0d42e31332d",
+        "b57ebafb1fabe8078b0babc1a0aee3cbb0e12e0c2bf34b15b49ea1777285fb8f",
         "imports the type `ReplayedState` holds; takes no input",
     ),
     allow(
@@ -254,7 +254,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/validate/replay.rs",
         "impl ReplayedState",
-        "b4f80586750c314d92a1d6c414c7122d18a93b01b06554afd9d77f0d175912be",
+        "7172f285595a491ec2b27646f162c834767c14583f8fca94431c14d9e14e3e7a",
         "the defining impl; its accessors return state a `ValidatedChain` derived and take none in",
     ),
     allow(

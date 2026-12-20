@@ -9,8 +9,8 @@
 
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole,
 };
 use scp_kel::{
     Continuation, EventKind, EventPreimage, InstalledRootSet, KeyStateFields, KeyStateSnapshot,
@@ -248,8 +248,12 @@ pub struct Wire {
 pub const KIND_AT: usize = 0;
 /// Field 5's offset in [`Wire::head`].
 pub const STANDING_ROOT_AT: usize = 73;
-/// One snapshot entry's length, and the offsets of its discriminators.
+/// One snapshot entry's length for every role but `Host`, and the offsets
+/// of its discriminators (§9.7.4.2, the key-state snapshot's order).
 pub const ENTRY_LEN: usize = 45;
+/// A `Host` entry's length: the 45 bytes every entry carries, then its
+/// 33-byte `host_wrap_key`.
+pub const HOST_ENTRY_LEN: usize = 78;
 pub const ENTRY_ROLE: usize = 33;
 pub const ENTRY_CONDITION: usize = 34;
 pub const ENTRY_CUSTODY: usize = 43;
@@ -374,11 +378,14 @@ fn snapshot_bytes(snapshot: &KeyStateSnapshot) -> Vec<u8> {
     out.extend_from_slice(&be32(snapshot.keys.len()));
     for entry in &snapshot.keys {
         out.extend_from_slice(&entry.key);
-        out.push(entry.role.to_byte());
+        out.push(entry.role.kind().to_byte());
         out.push(entry.condition.to_byte());
         out.extend_from_slice(&entry.compromised_from.to_be_bytes());
         out.push(entry.custody_type.to_byte());
         out.push(entry.key_algorithm.to_byte());
+        if let Some(wrap) = entry.role.wrap_key() {
+            out.extend_from_slice(&wrap);
+        }
     }
     out.extend_from_slice(&be32(snapshot.witnesses.len()));
     for witness in &snapshot.witnesses {
@@ -390,17 +397,28 @@ fn snapshot_bytes(snapshot: &KeyStateSnapshot) -> Vec<u8> {
     out
 }
 
-/// The offset of entry `entry`'s byte `at` in a snapshot segment.
+/// The bytes entry `entry` takes in a snapshot segment: 78 where it holds a
+/// wrap key and 45 otherwise, as [`Wire::of`] writes it.
+const fn entry_len(entry: &KeyEntry) -> usize {
+    if entry.role.wrap_key().is_some() {
+        HOST_ENTRY_LEN
+    } else {
+        ENTRY_LEN
+    }
+}
+
+/// The offset of entry `entry`'s byte `at` in a snapshot segment whose
+/// entries before it are 45 bytes each, none a `Host` entry.
 pub const fn entry_at(entry: usize, at: usize) -> usize {
     8 + entry * ENTRY_LEN + at
 }
 
 /// The offset of the service-key role in a snapshot segment.
-pub const fn service_role_at(snapshot: &KeyStateSnapshot) -> usize {
-    8 + snapshot.keys.len() * ENTRY_LEN + 4 + snapshot.witnesses.len() * 32 + 4
+pub fn service_role_at(snapshot: &KeyStateSnapshot) -> usize {
+    8 + snapshot.keys.iter().map(entry_len).sum::<usize>() + 4 + snapshot.witnesses.len() * 32 + 4
 }
 
-pub const fn entry(key: [u8; 33], role: KeyRole, condition: KeyCondition) -> KeyEntry {
+pub const fn entry(key: [u8; 33], role: EntryRole, condition: KeyCondition) -> KeyEntry {
     KeyEntry {
         key,
         role,
@@ -411,8 +429,13 @@ pub const fn entry(key: [u8; 33], role: KeyRole, condition: KeyCondition) -> Key
     }
 }
 
-pub const fn current(key: [u8; 33], role: KeyRole) -> KeyEntry {
+pub const fn current(key: [u8; 33], role: EntryRole) -> KeyEntry {
     entry(key, role, KeyCondition::Current)
+}
+
+/// A `Host` entry listing `key` with its wrapping key `wrap`.
+pub const fn host(key: [u8; 33], wrap: [u8; 33], condition: KeyCondition) -> KeyEntry {
+    entry(key, EntryRole::Host { wrap_key: wrap }, condition)
 }
 
 /// A snapshot over `keys` with Vector 41's witness set, an interval of
@@ -619,9 +642,9 @@ pub fn inception(
 ) -> Result<EventPreimage, Error> {
     let mut keys: Vec<KeyEntry> = roots
         .iter()
-        .map(|root| current(*root, KeyRole::RootMember))
+        .map(|root| current(*root, EntryRole::RootMember))
         .collect();
-    keys.push(current(active, KeyRole::Active));
+    keys.push(current(active, EntryRole::Active));
     Ok(EventPreimage::inception(scp_kel::InceptionFields {
         root_group: group(signers),
         key_state: snapshot(keys, root_threshold)?,
@@ -717,8 +740,8 @@ pub fn key_state_on(base: &Base, snapshot: KeyStateSnapshot) -> EventPreimage {
 pub fn v41_changed() -> Result<KeyStateSnapshot, Error> {
     let mut changed = snapshot(
         vec![
-            current(array(V41_ROOT)?, KeyRole::RootMember),
-            current(array(V41_ACTIVE)?, KeyRole::Active),
+            current(array(V41_ROOT)?, EntryRole::RootMember),
+            current(array(V41_ACTIVE)?, EntryRole::Active),
         ],
         1,
     )?;
@@ -782,7 +805,7 @@ pub fn signature_field_at(unit: &[u8]) -> Result<usize, Error> {
 
 /// The keys every test fixture signs with.
 pub const fn root_member(key: [u8; 33]) -> KeyEntry {
-    current(key, KeyRole::RootMember)
+    current(key, EntryRole::RootMember)
 }
 
 /// A `KeyRole` byte no registered role takes.
@@ -838,9 +861,9 @@ impl Recovery<'_> {
         let mut keys: Vec<KeyEntry> = self
             .k_prime
             .iter()
-            .map(|member| current(*member, KeyRole::RootMember))
+            .map(|member| current(*member, EntryRole::RootMember))
             .collect();
-        keys.push(current(self.active, KeyRole::Active));
+        keys.push(current(self.active, EntryRole::Active));
         keys.extend(
             self.previous
                 .keys

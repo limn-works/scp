@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use scp_did::{Identifier, KeyRole};
+use scp_did::{EntryRole, Identifier};
 
 use super::chain::{ChainEvent, ValidatedChain};
 use super::change::{ChangeEffect, SignerGroupSpec};
@@ -36,7 +36,7 @@ pub(super) enum Signing {
 /// A unit that passed every step it runs, with what it adds to the chain.
 pub(super) struct Accepted {
     pub(super) event: ChainEvent,
-    pub(super) installed: Vec<([u8; 33], KeyRole)>,
+    pub(super) installed: Vec<([u8; 33], EntryRole)>,
     pub(super) fixed: Vec<[u8; 32]>,
     pub(super) revealed: Vec<[u8; 33]>,
     /// The signed preimage, separator included, as received.
@@ -353,6 +353,7 @@ mod tests {
     use scp_crypto::p256::{P256SecretKey, SeedLabel};
     use scp_did::{
         CommitmentEntry, CustodyType, FixedCommitment, KeyAlgorithm, KeyCondition, KeyEntry,
+        KeyRole,
     };
 
     use super::*;
@@ -387,7 +388,7 @@ mod tests {
             .to_compressed()
     }
 
-    const fn current(key: [u8; 33], role: KeyRole) -> KeyEntry {
+    const fn current(key: [u8; 33], role: EntryRole) -> KeyEntry {
         KeyEntry {
             key,
             role,
@@ -402,8 +403,8 @@ mod tests {
         KeyStateSnapshot {
             root_threshold: 1,
             keys: vec![
-                current(point(1), KeyRole::RootMember),
-                current(point(2), KeyRole::Active),
+                current(point(1), EntryRole::RootMember),
+                current(point(2), EntryRole::Active),
             ],
             witnesses: vec![Identifier::from_bytes([9; 32])],
             witnessing_interval,

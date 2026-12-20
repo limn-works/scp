@@ -161,11 +161,23 @@ fi
 # the commit changes a `.rs` file or the script prints clippy arguments. The script's
 # messages and the skip notice go to `rust.log`, and the hook prints those lines after a
 # passing run too.
+#
+# `SCOPED_FEATURES` adds the features a member's own test targets need when the script
+# selects that member alone. scp-node's integration tests call `Node::start_for_testing`,
+# which compiles only with `allow_unencrypted_storage`, and `scp-node/testing` turns that
+# on. A `--workspace` lint takes `CLIPPY_FEATURES` alone: there scp-testing's dev-dependency
+# on scp-node already turns that feature on, as in CI's workspace clippy.
 CLIPPY_FEATURES=scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime-types/testing,scp-runtime-core/testing,scp-runtime-core/saga-witness-test-mint,scp-runtime-broadcast/testing,scp-runtime-economy/testing,scp-runtime-governance/testing,scp-runtime-lifecycle/testing,scp-runtime-lifecycle-control/testing,scp-runtime-messaging/testing,scp-runtime-outlets/testing,scp-runtime-push/testing,scp-runtime-queries/testing,scp-runtime-saga/testing,scp-runtime-standing/testing,scp-runtime-trust-recovery/testing,scp-runtime-ttl-close/testing
+SCOPED_FEATURES=scp-node/testing
 
 (
   SCOPE=$(changed_paths | python3.12 scripts/pre-commit-clippy-scope.py --features "$CLIPPY_FEATURES") \
     || { echo "▸ Rust: clippy scope"; echo "  ✗ clippy scope failed"; exit 1; }
+  if [ -n "$SCOPE" ] && ! grep -qx -- '--workspace' <<< "$SCOPE"; then
+    SCOPE=$(changed_paths | python3.12 scripts/pre-commit-clippy-scope.py \
+        --features "$CLIPPY_FEATURES,$SCOPED_FEATURES") \
+      || { echo "▸ Rust: clippy scope"; echo "  ✗ clippy scope failed"; exit 1; }
+  fi
   CLIPPY_ARGS=()
   while IFS= read -r arg; do
     if [ -n "$arg" ]; then CLIPPY_ARGS+=("$arg"); fi
