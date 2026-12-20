@@ -745,7 +745,7 @@
         "Write unit tests for verify_did with valid and invalid inception events",
         "Write unit tests for key-state serialization and deserialization",
         "Write unit tests asserting that creation fails closed with NoIndependentSubstrate where no substrate satisfies §9.7.4.1 item 3a",
-        "Refuse with SCP-IDENT-1102 before any key when no list is held or no publication-set entry passes both R10 probes (AC23), and delete `IdentityConfig.persistence` and the `ThisSdk` stub (AC24)."
+        "Refuse with SCP-IDENT-1102 before any key when no list is held or no publication-set entry passes both R10 probes (AC23), and delete the `ThisSdk` stub (AC8)."
       ],
       "blockedBy": [
         "SCP-001",
@@ -11311,7 +11311,7 @@
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-did/src/custody_offer.rs",
         "crates/scp-did/src/lib.rs",
@@ -11329,7 +11329,7 @@
         "The SDK offers each method only on the profiles the method-by-profile table marks as conforming: a test per table row (`09-security-model.md` §9.7.4.1 item 4)",
         "On `Headless`, a next-set custody declaring `PreRotationCustodyKind::IndependentPrincipalBackend` is admitted as the floor, and the commitment entry `create` writes carries custody byte `0x03`: a test decodes the inception's continuation and asserts the byte.",
         "On `Headless`, identity creation fails closed where no independent-principal substrate is available, with no fallback to co-located storage: a test (`09-security-model.md` §9.7.4.1 items 3a and 4)",
-        "`check_headless_next_set` accepts `[Hsm]` at 1, `[Hsm, Hsm, EncryptedOfflineBackup]` at 2 and `[Hsm, EncryptedOfflineBackup, ShamirShares]` at 3, and refuses `[Hsm, EncryptedOfflineBackup, ShamirShares]` at 2, `[EncryptedOfflineBackup]` at 1, `[Fido2Token, Fido2Token, Hsm]` at 2, and `[Hsm, Passkey]` at 2 with the not-offered refusal: a test per case, run for every set size from 1 to 16 at every threshold quorum overlap admits, asserting acceptance exactly when the set holds an `Hsm` member and its non-`Hsm` members number fewer than the threshold.",
+        "`check_headless_next_set` accepts `[Hsm]` at 1, `[Hsm, Hsm, EncryptedOfflineBackup]` at 2 and `[Hsm, EncryptedOfflineBackup, ShamirShares]` at 3, and refuses `[Hsm, EncryptedOfflineBackup, ShamirShares]` at 2, `[EncryptedOfflineBackup]` at 1, `[Fido2Token, Fido2Token, Hsm]` at 2, `[Hsm, Passkey]` at 2 with the not-offered refusal, and `[Hsm, Hsm]` at 1 with the quorum-overlap refusal, which `create` maps to `IdentityError::ThresholdAdmitsDisjointQuorums`: a test per case, run for every set size from 1 to 16 at every threshold from 0 to one above the size, asserting acceptance exactly when the threshold is above half the set size and at most the size, every member is a method the methods table offers on `Headless`, the set holds an `Hsm` member, and its non-`Hsm` members number fewer than the threshold.",
         "No unwrap() or expect() in library code"
       ],
       "actionItems": [
@@ -11533,7 +11533,7 @@
       ],
       "blockedBy": [
         "SCP-313",
-        "SCP-311"
+        "SCP-392"
       ],
       "sources": [
         {
@@ -12343,7 +12343,7 @@
         "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "Every key-event member, a root member, a K′ member or a next-set member, signs through one contract, `KeyEventSigner`, declared with `CustodyProbe` and `KeyEventSignError` in scp-kel at `crates/scp-kel/src/key_event_signer.rs`, so the ADR-057 browser client, which depends on no scp-platform, implements it directly. The contract hands a substrate only a checked change's digest (the raw arm), its `key_event_challenge()` (the assertion arm), or a custody probe's fixed bytes, and its one change input is a `SigningChange`, which only SCP-309's `HeldHead::check_next` and `SigningChange::inception` construct (`09-security-model.md` §9.7.4.2 R10, *A device signs only a legal event at the head it holds* and *What the signing rule cannot reach*). A key-event key is `KeyType::P256KeyEvent`, minted only by `KeyCustody::generate_key_event_keypair`; raw `sign` refuses it. `KeyCustody` and `NextSetCustody` take `KeyEventSigner` as a supertrait, so a missing implementation does not compile. This story owns the contract, the mint, the `NextSetCustody` trait, the Rust-side custody record that fixes a callback key's type, and every raw-arm implementor. SCP-311 owns the assertion arm (passkey and FIDO2), every production `NextSetCustody` implementor, the headless backup methods and the ADR-054 callbacks. `generate_identity_keypair` and the pseudonym derivations are unchanged until SCP-315.",
+      "description": "Every key-event member, a root member, a K′ member or a next-set member, signs through one contract, `KeyEventSigner`, declared with `CustodyProbe` and `KeyEventSignError` in scp-kel at `crates/scp-kel/src/key_event_signer.rs`, so the ADR-057 browser client, which depends on no scp-platform, implements it directly. The contract hands a substrate only a checked change's digest (the raw arm), its `key_event_challenge()` (the assertion arm), or a custody probe's fixed bytes, and its one change input is a `SigningChange`, which only SCP-309's `HeldHead::check_next` and `SigningChange::inception` construct (`09-security-model.md` §9.7.4.2 R10, *A device signs only a legal event at the head it holds* and *What the signing rule cannot reach*). A key-event key is `KeyType::P256KeyEvent`, minted only by `KeyCustody::generate_key_event_keypair`; raw `sign` refuses it. `KeyCustody` and `NextSetCustody` take `KeyEventSigner` as a supertrait, so a missing implementation does not compile. This story owns the contract, the mint, the `NextSetCustody` trait, the Rust-side custody record that fixes a callback key's type, and every raw-arm implementor. SCP-392 owns the passkey assertion arm and the ADR-054 callbacks, SCP-393 the FIDO2 custody, and SCP-390 the headless backup methods; SCP-311 holds the headless floor rule. `generate_identity_keypair` and the pseudonym derivations are unchanged until SCP-315.",
       "acceptanceCriteria": [
         "`KeyType` gains `P256KeyEvent`, host string `p256-key-event`, and `KeyCustody::generate_key_event_keypair` is its one mint: it generates a P-256 key in `KeyRole::Operational` recorded as `P256KeyEvent`; `generate_keypair(KeyType::P256KeyEvent)` returns `PlatformError::WrongKeyType`; and `generate_identity_keypair`, `derive_pseudonym`, `derive_rotatable_pseudonym` and `require_derive_source` keep their behavior on main (ADR-006, ADR-021)",
         "`KeyEventSigner` in `crates/scp-kel/src/key_event_signer.rs` declares `type Member`, `sign_change(&self, member, change: &SigningChange)` returning `Result<IndexedSignature, KeyEventSignError>` and `sign_probe(&self, member, probe: &CustodyProbe)` returning `Result<ProbeSignature, KeyEventSignError>`, where `ProbeSignature` has no conversion to or from `IndexedSignature` and its `verify(&probe, &key)` checks the raw form over the probe's raw digest and the assertion form against its 53-byte challenge; its futures are `Send` on every target but `wasm32`, where a wasm-bindgen `JsFuture` is not `Send`; and `cargo build -p scp-kel --target wasm32-unknown-unknown` passes (`09-security-model.md` §9.7.4.2 R10)",
@@ -14870,7 +14870,8 @@
         "`seal_backup` is offered only on the `Headless` profile and only at generation, and every implementor that is not `Headless` returns `NextSetCustodyError::MethodNotOffered`; the codecs in `crates/scp-platform/src/headless_backup.rs` are `pub(crate)` to scp-platform: a test per implementor (`09-security-model.md` §9.7.4.1)",
         "`restore` refuses an artifact whose key does not match the expected commitment, and no public function outside scp-platform returns a reconstructed scalar: a test per method (`09-security-model.md` §9.7.4.1 item 4, restore)",
         "No unwrap() or expect() in library code",
-        "On `Headless`, `CustodyDisclosure::at_selection` for each copyable method states both columns of the four-cell table, the one where the copy holder holds the root and the one where it does not: a test per method (`09-security-model.md` §9.7.4.1 item 4, \"One disclosure rule\")"
+        "On `Headless`, `CustodyDisclosure::at_selection` for each copyable method states both columns of the four-cell table, the one where the copy holder holds the root and the one where it does not: a test per method (`09-security-model.md` §9.7.4.1 item 4, \"One disclosure rule\")",
+        "`next_set_custody_conformance!()` runs `probe_restore_refuses_sign_change` against every headless implementor: a handle restored under `RestorePurpose::Probe` refuses `sign_change` with `KeyEventSignError::NotRestored` from the moment `restore` returns, answers one `sign_probe`, and then refuses both signatures (`09-security-model.md` §9.7.4.1 item 4, \"Restore\")"
       ],
       "actionItems": [
         "Implement the three codecs `pub(crate)` in scp-platform.",
@@ -14928,16 +14929,18 @@
         "`IdentityConfig` has the fields `custody`, `next_set`, `next_threshold`, `profile` and `witnesses`, no `persistence` field and no type parameter: a test destructures it exhaustively, and a `compile_fail` doctest shows that an `IdentityConfig` without `next_set` does not compile (`03-identity.md` §3.10.10)",
         "`create` runs the next-set check of `03-identity.md` §3.10.10 before it reads the signer plan and before it generates any key, refusing an empty or oversized `next_set` and an out-of-range `next_threshold` with `IdentityError::IllegalKeyEvent{stage: Content}`, a member its profile does not admit with `IdentityError::NoIndependentSubstrate` (SCP-IDENT-1100) or `IdentityError::MethodNotOfferedOnProfile` (SCP-IDENT-1121), and a `next_threshold` at or below half the member count with `IdentityError::ThresholdAdmitsDisjointQuorums` (SCP-IDENT-1115): a test for each refusal asserts zero `generate` calls on every custody and zero store writes",
         "On `Headless`, `create` applies `scp_did::check_headless_next_set` to the members' methods: `[IndependentPrincipalBackend]` at threshold 1 and `[IndependentPrincipalBackend, IndependentPrincipalBackend, EncryptedOfflineBackup]` at threshold 2 pass the check, `[EncryptedOfflineBackup]` returns `NoIndependentSubstrate`, `[IndependentPrincipalBackend, EncryptedOfflineBackup, ShamirSecretSharing]` at threshold 2 returns `NoIndependentSubstrate`, and `[IndependentPrincipalBackend, PlatformCloudKeyStore]` at threshold 2 returns `MethodNotOfferedOnProfile`: a test for each (`09-security-model.md` §9.7.4.1 item 4)",
-        "A copyable member in a `Custom` slot, and a non-copyable member in a `Copyable` slot, each return `IdentityError::BackupCeremonyMismatch` (SCP-IDENT-1129) with zero keys generated: a test for each",
-        "For a `Copyable` member, `create` calls, in this order, `generate`, `seal_backup` with the ceremony's `request()`, the ceremony's `hand_over`, `restore` under `RestorePurpose::Probe` against the sealed key's commitment, `sign_probe` on the restored handle, and `destroy` on the restored handle, and names each handle in the creation record before its next call; a test custody records the order. A ceremony that returns `BackupCeremonyError::Declined`, and one that returns the material of another key, each fail `create` with `IdentityError::BackupNotConfirmed` (SCP-IDENT-1130) and leave zero live keys: a test for each (`09-security-model.md` §9.7.4.1 item 5)",
+        "A copyable member in a `Custom` slot, and a non-copyable member in a `Copyable` slot, each return `IdentityError::BackupCeremonyMismatch` (SCP-IDENT-1133) with zero keys generated: a test for each",
+        "For a `Copyable` member, `create` calls, in this order, `generate`, `seal_backup` with the ceremony's `request()`, the ceremony's `hand_over`, `restore` under `RestorePurpose::Probe` against the sealed key's commitment, `sign_probe` on the restored handle, and `destroy` on the restored handle, and names each handle in the creation record before its next call; a test custody records the order. A ceremony that returns `BackupCeremonyError::Declined`, and one that returns the material of another key, each fail `create` with `IdentityError::BackupNotConfirmed` (SCP-IDENT-1134) and leave zero live keys: a test for each (`09-security-model.md` §9.7.4.1 item 5)",
         "Every next-set member's key confirms reachability before the next member is generated: a `Custom` member whose `sign_probe` signs with another key fails `create` with `IdentityError::CustodySigningFailed` (SCP-IDENT-1111), every member minted so far is destroyed, and zero operational keys are minted: a test with the failing member second of two",
         "The inception's commitment list holds one entry per `next_set` member in list order, each with the custody type its kind declares, under `next_threshold`: a test decodes the composed preimage",
         "The device record and the creation record carry the layouts `17-persistence-and-storage.md` §17.3 states, and each decoder refuses a `member` at or above `MAX_NEXT_SET_SIZE`, a repeated `member`, and a count outside its range: a test per refusal",
-        "`abandon_pending` and `abandon_unfinished` destroy each next-set member through the slot at its `member` index; an `abandon_pending` whose config's slot at an index reveals a key with another commitment destroys nothing for that member and returns `IdentityError::NextSetConfigMismatch` (SCP-IDENT-1131): a test swaps two slots",
+        "`abandon_pending` and `abandon_unfinished` destroy each next-set member through the slot at its `member` index; an `abandon_pending` whose config's slot at an index reveals a key with another commitment destroys nothing for that member and returns `IdentityError::NextSetConfigMismatch` (SCP-IDENT-1135): a test swaps two slots",
         "`create` future cancellation and cleanup failure leave every minted next-set key, probe handles included, listed by `Identity::unfinished`: the SCP-006 AC20 and AC21 tests run with a two-member next set, one member copyable",
+        "The `next_threshold` that `create` passes to the next-set check and to `scp_did::check_headless_next_set` is the value it writes into the inception's commitment list, read once from `IdentityConfig.next_threshold`: a test with a next set of three at threshold 2 decodes the composed preimage and asserts threshold 2, and no literal threshold remains in `create` (`03-identity.md` §3.10.10)",
         "No unwrap() or expect() in library code"
       ],
       "actionItems": [
+        "Delete `IdentityConfig.persistence` and the type parameter it carries (criterion 1).",
         "Replace `next_set_custody` with `next_set` and `next_threshold` in `IdentityConfig`, and add the `Copyable` slot arm.",
         "Run the next-set check, the floor rule on `Headless`, and each member's ceremony in `create`.",
         "Widen the creation and device records and the abandonment paths.",
@@ -15000,7 +15003,8 @@
         "No unwrap() or expect() in library code",
         "At custody selection, the SDK states the residual row of the four-cell table and the root/recovery co-residence: a test per SDK (`09-security-model.md` §9.7.4.1 item 4)",
         "The SDK re-shows the copyable-custody disclosure whenever it opens an identity whose standing pre-rotation custody is copyable: a test per SDK (`09-security-model.md` §9.7.4.1 item 4)",
-        "The SDK offers the pre-rotation credential on a FIDO2 token or under a second platform account: a test per SDK (`09-security-model.md` §9.7.4.1 item 4)"
+        "The SDK offers the pre-rotation credential on a FIDO2 token or under a second platform account: a test per SDK (`09-security-model.md` §9.7.4.1 item 4)",
+        "Each bridge derives the `CustodyProfile` it passes to `Identity::create` itself, so no caller-declared profile skips the headless floor rule, and on `Headless` a host's callback custody can declare `PreRotationCustodyKind::IndependentPrincipalBackend` and supply the host side of `BackupCeremony`: a test per bridge that a `Headless` create through the bridge succeeds with such a custody and refuses without one (`09-security-model.md` §9.7.4.1 item 4, \"The headless floor in a set\"; `03-identity.md` §3.10.10)"
       ],
       "actionItems": [
         "Declare `RecoveryHandleStore` in `scp-kel` (wasm-safe), with `SdkLocalMember` in `scp-platform`, and implement the passkey `KeyEventSigner`.",
@@ -15010,7 +15014,7 @@
       ],
       "blockedBy": [
         "SCP-390",
-        "SCP-314"
+        "SCP-372"
       ],
       "sources": [
         {
@@ -15047,7 +15051,7 @@
         "crates/scp-platform/src/next_set/",
         "crates/scp-platform/Cargo.toml"
       ],
-      "description": "A FIDO2 security token over CTAP as a `KeyEventSigner` and a `NextSetCustody` for `PreRotationCustodyKind::HardwareSecurityKey` (`09-security-model.md` §9.7.4.1 item 4). Held: Alec decides whether hardware next-set custody ships in the same release as the software and callback custodies (`00-open-questions.md` §Identity and Custody, \"Whether hardware next-set custody ships with SCP-311's software and callback custodies\"), and no work starts before he rules. On `Headless` a FIDO2 token sits only beside the floor that SCP-311's `check_headless_next_set` requires.",
+      "description": "A FIDO2 security token over CTAP as a `KeyEventSigner` and a `NextSetCustody` for `PreRotationCustodyKind::HardwareSecurityKey` (`09-security-model.md` §9.7.4.1 item 4). Held: Alec decides whether SCP ships a custody for either hardware method (`00-open-questions.md` §Identity and Custody, \"Whether SCP ships a FIDO2 or HSM next-set custody\"), and no work starts before he rules. On `Headless` a FIDO2 token sits only beside the floor that SCP-311's `check_headless_next_set` requires.",
       "acceptanceCriteria": [
         "A FIDO2 token over CTAP is a `KeyEventSigner` and a `NextSetCustody` for `PreRotationCustodyKind::HardwareSecurityKey`, returning `IndexedSignature::WebAuthnAssertion` over `change.key_event_challenge()`: a test against a CTAP fake (`09-security-model.md` §9.7.4.1)",
         "No unwrap() or expect() in library code"
