@@ -3528,464 +3528,6 @@ async fn stale_ttl_arm_does_not_fire_on_closed_or_tombstoned() {
     );
 }
 
-/// B7 (bilateral reset uses convergent deadline, REGRESSION GATE): a
-/// unanimous TTL extension re-records `old_deadline + additional` — the
-/// convergent absolute instant every member computes — NOT the local
-/// arm-time `now + additional`.
-///
-/// Pre-fix this FAILED: `reset_ttl_timer` armed `now + new_duration` off the
-/// dispatcher's local clock, which diverges across members under clock skew.
-/// Choosing `old_deadline != now` makes the two formulas disagree, so
-/// asserting the recorded deadline equals `old_deadline + additional`
-/// (and not `now + additional`) catches the local-clock regression.
-#[tokio::test]
-async fn bilateral_reset_uses_convergent_deadline() {
-    const T0: u64 = 1_700_000_000;
-    // Finite create TTL whose prune-immune snapshot base (`creation_timestamp_secs
-    // (= T0) + this ttl`) is the current convergent deadline the reset extends.
-    // The reset derives `old` through `convergent_ttl_deadline` (snapshot base +
-    // fail-safe log extensions), not the scalar cache.
-    const CREATE_TTL: u64 = 500;
-    const OLD_DEADLINE: u64 = T0 + CREATE_TTL;
-    const ADDITIONAL: u64 = 100;
-
-    let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(T0));
-    // Seed the genesis `ContextCreated` leaf so `convergent_ttl_deadline`
-    // derives `T0 + CREATE_TTL = OLD_DEADLINE`.
-    let event_log = SeededEventLog::new(vec![seeded_context_created(0)]);
-    let sup = supervisor_with_clock_persistence_and_event_log(
-        clock_dyn,
-        Box::new(MapPersistence::default()),
-        Box::new(event_log),
-    );
-    let deps = test_actor_deps(&sup).await;
-    assert_eq!(
-        deps.clock.now_secs(),
-        T0,
-        "deps clock is the injected TestClock"
-    );
-
-    let ctx_id_bytes = [0x57u8; 32];
-    let ctx_key = hex::encode(ctx_id_bytes);
-    let admin = DID("did:example:bilateral-reset-admin".to_owned());
-
-    let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin);
-    // Finite params.ttl so the log-derived base is `T0 + CREATE_TTL`; the
-    // scalar cache is seeded to the same value (consistent state).
-    state.handle = scp_runtime_core::context::ContextHandle::new(
-        ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ttl: Some(std::time::Duration::from_secs(CREATE_TTL)),
-            ..Default::default()
-        },
-    );
-    align_role_state_with_genesis(&mut state);
-    state.ttl_mut().timer.deadline_unix_secs = Some(OLD_DEADLINE);
-    let mut cell = ClassSCell::new_for_test(state);
-
-    scp_runtime_ttl_close::testing_access::reset_ttl_timer(
-        &mut cell,
-        &deps,
-        &ctx_key,
-        std::time::Duration::from_secs(ADDITIONAL),
-    )
-    .await
-    .expect("the reset appends its TtlExtended leaf");
-
-    assert_eq!(
-        cell.ttl().timer.deadline_unix_secs,
-        Some(OLD_DEADLINE + ADDITIONAL),
-        "bilateral reset must record old_deadline + additional (convergent)"
-    );
-    assert_ne!(
-        cell.ttl().timer.deadline_unix_secs,
-        Some(T0 + ADDITIONAL),
-        "bilateral reset must NOT record now + additional (local-clock, divergent)"
-    );
-}
-
-/// An event log whose reads succeed and whose appends all fail.
-struct AppendFailingEventLog(SeededEventLog);
-#[async_trait::async_trait]
-impl scp_runtime_core::context::builder::ContextEventLogProvider for AppendFailingEventLog {
-    async fn init_event_log(
-        &self,
-        _id: &[u8; 32],
-    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
-        Ok(())
-    }
-    async fn append_event(
-        &self,
-        _id: &[u8; 32],
-        _event_type: scp_event_log::EventType,
-        _actor: &str,
-        _payload: scp_event_log::EventPayload,
-        _timestamp_secs: u64,
-    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
-        Err(
-            scp_protocol::context::builder::ContextCreationError::EventLogFailed(
-                "append refused".to_owned(),
-            ),
-        )
-    }
-    async fn destroy_event_log(
-        &self,
-        _id: &[u8; 32],
-    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
-        Ok(())
-    }
-    fn event_log_entries(
-        &self,
-        id: &[u8; 32],
-    ) -> Result<Option<Vec<scp_event_log::Event>>, ContextError> {
-        self.0.event_log_entries(id)
-    }
-}
-
-/// A reset whose `TtlExtended` append fails returns the error, keeps the
-/// consent tally, and leaves the deadline where it was: the tally clears
-/// only after the leaf is in the log (spec section 17.3, "Event log write
-/// failures").
-#[tokio::test]
-async fn a_reset_whose_append_fails_keeps_the_tally_and_the_deadline() {
-    const T0: u64 = 1_700_000_000;
-    const CREATE_TTL: u64 = 500;
-    const OLD_DEADLINE: u64 = T0 + CREATE_TTL;
-    const ADDITIONAL: u64 = 100;
-
-    let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(T0));
-    let event_log = AppendFailingEventLog(SeededEventLog::new(vec![seeded_context_created(0)]));
-    let sup = supervisor_with_clock_persistence_and_event_log(
-        clock_dyn,
-        Box::new(MapPersistence::default()),
-        Box::new(event_log),
-    );
-    let deps = test_actor_deps(&sup).await;
-
-    let ctx_id_bytes = [0x5Au8; 32];
-    let ctx_key = hex::encode(ctx_id_bytes);
-    let mut state = PerContextState::new_for_test_encrypted(
-        ctx_id_bytes,
-        T0,
-        DID("did:example:failed-reset-admin".to_owned()),
-    );
-    state.handle = scp_runtime_core::context::ContextHandle::new(
-        ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ttl: Some(std::time::Duration::from_secs(CREATE_TTL)),
-            ..Default::default()
-        },
-    );
-    align_role_state_with_genesis(&mut state);
-    state.ttl_mut().timer.deadline_unix_secs = Some(OLD_DEADLINE);
-    let mut ext = scp_runtime_core::context::ttl::TtlExtension::new(
-        std::time::Duration::from_secs(ADDITIONAL),
-        2,
-    );
-    ext.add_consent(DID("did:example:m-alpha".to_owned()));
-    ext.add_consent(DID("did:example:m-bravo".to_owned()));
-    state.ttl_mut().extension = Some(ext);
-    let mut cell = ClassSCell::new_for_test(state);
-
-    let reset = scp_runtime_ttl_close::testing_access::reset_ttl_timer(
-        &mut cell,
-        &deps,
-        &ctx_key,
-        std::time::Duration::from_secs(ADDITIONAL),
-    )
-    .await;
-
-    assert!(
-        matches!(reset, Err(ContextError::EventLogFailed(_))),
-        "a failed TtlExtended append fails the reset, got {reset:?}"
-    );
-    assert!(
-        cell.ttl().extension.is_some(),
-        "the consent tally survives a reset whose leaf was not logged"
-    );
-    assert_eq!(cell.ttl().timer.deadline_unix_secs, Some(OLD_DEADLINE));
-}
-
-/// H2 (reset on a no-TTL context, REGRESSION GATE): `reset_ttl_timer` on a
-/// context with NO recorded deadline (`deadline_unix_secs == None`) must be
-/// a no-op — it must NOT arm a deadline.
-///
-/// Pre-fix this FAILED: `reset_ttl_timer` computed
-/// `old_dl = deadline.unwrap_or(0); new_dl = old_dl + duration`, so a
-/// no-TTL context (`None` deadline) armed `0 + duration ≈ 1970` — a
-/// long-past instant → immediate `sleep(0)` expiry / key destruction,
-/// reachable via the FFI `context_reset_ttl_timer` op. The fix only re-arms
-/// when a deadline is actually recorded (mirrors `execute_extend_ttl`).
-#[tokio::test]
-async fn reset_ttl_on_no_ttl_context_does_not_expire() {
-    const T0: u64 = 1_700_000_000;
-    const ADDITIONAL: u64 = 100;
-
-    let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(T0));
-    // Recording event log so we can assert NO leaf was appended for a no-op.
-    let event_log = SeededEventLog::new(Vec::new());
-    let entries_handle = event_log.entries.clone();
-    let sup = supervisor_with_clock_persistence_and_event_log(
-        clock_dyn,
-        Box::new(MapPersistence::default()),
-        Box::new(event_log),
-    );
-    let deps = test_actor_deps(&sup).await;
-
-    let ctx_id_bytes = [0x5Bu8; 32];
-    let ctx_key = hex::encode(ctx_id_bytes);
-    let admin = DID("did:example:reset-no-ttl-admin".to_owned());
-
-    let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin);
-    // No recorded deadline: a context with no live TTL arm.
-    state.ttl_mut().timer.deadline_unix_secs = None;
-    let mut cell = ClassSCell::new_for_test(state);
-
-    scp_runtime_ttl_close::testing_access::reset_ttl_timer(
-        &mut cell,
-        &deps,
-        &ctx_key,
-        std::time::Duration::from_secs(ADDITIONAL),
-    )
-    .await
-    .expect("the reset appends its TtlExtended leaf");
-
-    assert_eq!(
-        cell.ttl().timer.deadline_unix_secs,
-        None,
-        "reset on a no-TTL context must NOT arm a deadline (H2); pre-fix it \
-             armed `0 + additional ≈ 1970`, an immediate-expiry sleep(0)"
-    );
-    // A no-op reset mutates no deadline, so it emits NO `TtlExtended` leaf.
-    let leaf_count = entries_handle
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .filter(|e| e.event_type == scp_event_log::EventType::TtlExtended)
-        .count();
-    assert_eq!(
-        leaf_count, 0,
-        "a no-op reset (no deadline to extend) must NOT append a TtlExtended leaf"
-    );
-}
-
-/// Single-source invariant (reset emits a leaf): `reset_ttl_timer` on a
-/// context WITH a recorded deadline both extends the deadline
-/// (`old + additional`) AND appends a `TtlExtended` leaf recording the
-/// `(old, new)` transition (§5.10.1 step 5). Without the leaf a
-/// reset-extension would live only in the runtime scalar and be LOST on the
-/// next restore/import — the deadline-source-of-truth bug this redesign
-/// closes. Parity with the governance `execute_extend_ttl` path.
-#[tokio::test]
-async fn reset_ttl_timer_emits_ttl_extended_leaf() {
-    const T0: u64 = 1_700_000_000;
-    // Finite create TTL whose prune-immune snapshot base (`creation_timestamp_secs
-    // (= T0) + ttl`) is the current convergent deadline the reset extends (the
-    // reset derives `old` through `convergent_ttl_deadline`, not the scalar cache).
-    const CREATE_TTL: u64 = 500;
-    const OLD_DEADLINE: u64 = T0 + CREATE_TTL;
-    const ADDITIONAL: u64 = 100;
-    const NEW_DEADLINE: u64 = OLD_DEADLINE + ADDITIONAL;
-
-    let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(T0));
-    let event_log = SeededEventLog::new(vec![seeded_context_created(0)]);
-    let entries_handle = event_log.entries.clone();
-    let sup = supervisor_with_clock_persistence_and_event_log(
-        clock_dyn,
-        Box::new(MapPersistence::default()),
-        Box::new(event_log),
-    );
-    let deps = test_actor_deps(&sup).await;
-
-    let ctx_id_bytes = [0x58u8; 32];
-    let ctx_key = hex::encode(ctx_id_bytes);
-    let admin = DID("did:example:reset-leaf-admin".to_owned());
-
-    let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin);
-    // Finite params.ttl so the log-derived base is `OLD_DEADLINE`; the scalar
-    // cache is seeded to the same value (consistent state).
-    state.handle = scp_runtime_core::context::ContextHandle::new(
-        ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ttl: Some(std::time::Duration::from_secs(CREATE_TTL)),
-            ..Default::default()
-        },
-    );
-    align_role_state_with_genesis(&mut state);
-    state.ttl_mut().timer.deadline_unix_secs = Some(OLD_DEADLINE);
-    // Record a member's consent so the leaf's `consenting_members` is
-    // populated (the propose→reset activation flow).
-    state.ttl_mut().extension = Some(scp_runtime_core::context::ttl::TtlExtension::new(
-        std::time::Duration::from_secs(ADDITIONAL),
-        1,
-    ));
-    state
-        .ttl_mut()
-        .extension
-        .as_mut()
-        .unwrap()
-        .add_consent(DID("did:example:reset-consenter".to_owned()));
-    let mut cell = ClassSCell::new_for_test(state);
-
-    scp_runtime_ttl_close::testing_access::reset_ttl_timer(
-        &mut cell,
-        &deps,
-        &ctx_key,
-        std::time::Duration::from_secs(ADDITIONAL),
-    )
-    .await
-    .expect("the reset appends its TtlExtended leaf");
-
-    assert_eq!(
-        cell.ttl().timer.deadline_unix_secs,
-        Some(NEW_DEADLINE),
-        "reset extends the recorded convergent deadline by the duration"
-    );
-
-    let extended: Vec<(u64, u64, Vec<String>)> = entries_handle
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .filter(|e| e.event_type == scp_event_log::EventType::TtlExtended)
-        .filter_map(|e| {
-            scp_event_log::payload::decode_payload::<scp_event_log::payload::TtlExtendedPayload>(
-                &e.payload,
-            )
-            .ok()
-        })
-        .map(|p| {
-            (
-                p.old_deadline_unix,
-                p.new_deadline_unix,
-                p.consenting_members,
-            )
-        })
-        .collect();
-    assert_eq!(
-        extended,
-        vec![(
-            OLD_DEADLINE,
-            NEW_DEADLINE,
-            vec!["did:example:reset-consenter".to_owned()]
-        )],
-        "reset must append exactly one TtlExtended leaf recording (old, new) and \
-             the consenting members (§5.10.1 step 5)"
-    );
-}
-
-/// A2 + `consented_dids` sort gate: two honest members with WILDLY different
-/// local clocks but IDENTICAL convergent state (same genesis leaf, same
-/// params.ttl, same 2-member consent tally) must append BYTE-IDENTICAL
-/// `TtlExtended` leaves on a bilateral reset — required for their Merkle
-/// roots to converge. This gates BOTH the A2 fix (the leaf `timestamp` is the
-/// convergent PRE-extension deadline `old`, NOT local `now()`) AND the
-/// `TtlExtension::consented_dids` sort (the leaf's `consenting_members` is a
-/// lexicographically-sorted, per-process-`RandomState`-independent list).
-#[tokio::test]
-async fn two_members_reset_leaves_are_byte_identical() {
-    const T0: u64 = 1_700_000_000;
-    const CREATE_TTL: u64 = 500;
-    const OLD_DEADLINE: u64 = T0 + CREATE_TTL;
-    const ADDITIONAL: u64 = 100;
-
-    // Run one member's reset under local clock `now`, returning the appended
-    // `TtlExtended` leaf. The two consenters are inserted in OPPOSITE orders on
-    // the two members to exercise the sort (a per-`HashSet` `RandomState` can
-    // otherwise iterate them differently).
-    async fn member_reset_leaf(now: u64, insert_alpha_first: bool) -> scp_event_log::Event {
-        let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(now));
-        let event_log = SeededEventLog::new(vec![seeded_context_created(0)]);
-        let entries_handle = event_log.entries.clone();
-        let sup = supervisor_with_clock_persistence_and_event_log(
-            clock_dyn,
-            Box::new(MapPersistence::default()),
-            Box::new(event_log),
-        );
-        let deps = test_actor_deps(&sup).await;
-
-        let ctx_id_bytes = [0x60u8; 32];
-        let ctx_key = hex::encode(ctx_id_bytes);
-        // Same creator DID on both members ⇒ the leaf `actor_did` converges.
-        let admin = DID("did:example:reset-converge-admin".to_owned());
-        let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin);
-        state.handle = scp_runtime_core::context::ContextHandle::new(
-            ctx_key.clone(),
-            scp_protocol::context::params::ContextParams {
-                ttl: Some(std::time::Duration::from_secs(CREATE_TTL)),
-                ..Default::default()
-            },
-        );
-        align_role_state_with_genesis(&mut state);
-        state.ttl_mut().timer.deadline_unix_secs = Some(OLD_DEADLINE);
-        let mut ext = scp_runtime_core::context::ttl::TtlExtension::new(
-            std::time::Duration::from_secs(ADDITIONAL),
-            2,
-        );
-        let alpha = DID("did:example:m-alpha".to_owned());
-        let bravo = DID("did:example:m-bravo".to_owned());
-        if insert_alpha_first {
-            ext.add_consent(alpha);
-            ext.add_consent(bravo);
-        } else {
-            ext.add_consent(bravo);
-            ext.add_consent(alpha);
-        }
-        state.ttl_mut().extension = Some(ext);
-        let mut cell = ClassSCell::new_for_test(state);
-
-        scp_runtime_ttl_close::testing_access::reset_ttl_timer(
-            &mut cell,
-            &deps,
-            &ctx_key,
-            std::time::Duration::from_secs(ADDITIONAL),
-        )
-        .await
-        .expect("the reset appends its TtlExtended leaf");
-
-        entries_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .find(|e| e.event_type == scp_event_log::EventType::TtlExtended)
-            .cloned()
-            .expect("reset appended a TtlExtended leaf")
-    }
-
-    let leaf_a = member_reset_leaf(T0, true).await;
-    let leaf_b = member_reset_leaf(T0 + 9_999_999, false).await;
-
-    assert_eq!(
-        leaf_a.timestamp, OLD_DEADLINE,
-        "the reset leaf timestamp is the convergent PRE-extension deadline (A2), not local now()"
-    );
-    assert_eq!(
-        leaf_a.timestamp, leaf_b.timestamp,
-        "clock-skewed members must stamp the SAME leaf timestamp (A2)"
-    );
-    assert_eq!(
-        leaf_a.actor_did, leaf_b.actor_did,
-        "same creator ⇒ same actor"
-    );
-    assert_eq!(leaf_a.sequence, leaf_b.sequence, "same log position");
-    assert_eq!(
-        leaf_a.payload, leaf_b.payload,
-        "identical (old, new, proposal_id, SORTED consenting_members) ⇒ byte-identical payload"
-    );
-    // Prove the sorted, canonical consent list explicitly (the sort gate).
-    let decoded = scp_event_log::payload::decode_payload::<
-        scp_event_log::payload::TtlExtendedPayload,
-    >(&leaf_a.payload)
-    .expect("decode TtlExtendedPayload");
-    assert_eq!(
-        decoded.consenting_members,
-        vec![
-            "did:example:m-alpha".to_owned(),
-            "did:example:m-bravo".to_owned(),
-        ],
-        "consenting_members must be lexicographically SORTED (convergent across members)"
-    );
-}
-
 /// A3/E2 (expiry aborts on `None`): if a TTL timer fires against a context
 /// whose partitioned single-source deadline is `None` (here a PROMOTED context
 /// — `params.ttl == None` per §5.10 — whose STALE scalar still holds a live
@@ -4516,23 +4058,21 @@ async fn retry_stamps_convergent_leaf_timestamp() {
     );
 }
 
-/// M1 companion (retry stamps a RESET-EXTENDED convergent deadline): when the
-/// live deadline was pushed out by a `reset_ttl_timer` extension (now recorded
-/// as a `TtlExtended` leaf), a failed-then-retried `ContextExpired` append
-/// must stamp the EXTENDED deadline — re-derived from the log's `TtlExtended`
-/// leaf, not the create base and not the skewed retry-time clock. This proves
-/// the single-source terminal-leaf derivation reads reset extensions too (the
-/// whole point of making reset emit a leaf).
+/// M1 companion (retry stamps an EXTENDED convergent deadline): when the live
+/// deadline was pushed out by an executed `ExtendTtl` governance action
+/// (recorded as a `TtlExtended` leaf), a failed-then-retried `ContextExpired`
+/// append must stamp the EXTENDED deadline — re-derived from the log's
+/// `TtlExtended` leaf, not the create base and not the skewed retry-time clock.
 #[tokio::test]
-async fn retry_stamps_reset_extended_convergent_deadline() {
+async fn retry_stamps_extended_convergent_deadline() {
     const T0: u64 = 1_700_000_000;
     const TTL_SECS: u64 = 3_600;
     const BASE_DEADLINE: u64 = T0 + TTL_SECS;
-    // A reset extension pushed the deadline out beyond the create base.
+    // An extension pushed the deadline out beyond the create base.
     const EXTENDED_DEADLINE: u64 = BASE_DEADLINE + 1_000;
     const NOW_SKEWED: u64 = T0 + 5_000_000;
 
-    // Pre-seed the log with the create + reset-extension leaves so the
+    // Pre-seed the log with the create + extension leaves so the
     // derivation reconstructs the EXTENDED deadline.
     let event_log = FailFirstThenRecordEventLog {
         entries: Arc::new(std::sync::Mutex::new(vec![
@@ -4545,7 +4085,7 @@ async fn retry_stamps_reset_extended_convergent_deadline() {
     let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(NOW_SKEWED));
 
     let crypto = Arc::new(NodeMlsFactory::new(
-        "did:dht:z6MktestM1Reset".to_owned(),
+        "did:dht:z6MktestM1Extend".to_owned(),
         std::sync::Arc::new(scp_clock::SystemClock),
     ));
     let transport: Box<dyn ContextTransportProvider> = Box::new(NotConfiguredTransportProvider);
@@ -4569,7 +4109,7 @@ async fn retry_stamps_reset_extended_convergent_deadline() {
 
     let ctx_id_bytes = [0x5Du8; 32];
     let ctx_key = hex::encode(ctx_id_bytes);
-    let admin = DID("did:example:m1-reset-admin".to_owned());
+    let admin = DID("did:example:m1-extend-admin".to_owned());
 
     let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin.clone());
     state.handle = scp_runtime_core::context::ContextHandle::new(
@@ -4623,7 +4163,7 @@ async fn retry_stamps_reset_extended_convergent_deadline() {
     assert_eq!(
         expired,
         vec![EXTENDED_DEADLINE],
-        "the retry must stamp the RESET-EXTENDED convergent deadline derived from \
+        "the retry must stamp the EXTENDED convergent deadline derived from \
              the TtlExtended leaf, not the create base ({BASE_DEADLINE}) or the skewed \
              clock ({NOW_SKEWED})"
     );

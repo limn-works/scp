@@ -2062,7 +2062,6 @@ pub enum StandingCommand {
 /// Payload for TTL-close variants that carry a
 /// [`ContextParams`](scp_protocol::context::params::ContextParams) —
 /// specifically [`TtlCloseCommand::StartTtlTimer`],
-/// [`TtlCloseCommand::ResetTtlTimer`],
 /// [`TtlCloseCommand::ExecuteTtlClose`], and
 /// [`TtlCloseCommand::FinalizeClose`]. Boxed inside each variant so
 /// the enum's variant sizes stay uniform under
@@ -2075,10 +2074,9 @@ pub struct TtlContextPayload {
     pub params: scp_protocol::context::params::ContextParams,
 }
 
-/// Payload for [`TtlCloseCommand::StartTtlTimer`] and
-/// [`TtlCloseCommand::ResetTtlTimer`] — adds a duration to the base
-/// [`TtlContextPayload`] shape. Boxed inside the variant for the same
-/// reason.
+/// Payload for [`TtlCloseCommand::StartTtlTimer`] — adds an optional absolute
+/// deadline to the base [`TtlContextPayload`] shape. Boxed inside the variant
+/// for the same reason.
 pub struct TtlTimerPayload {
     /// Context identifier string.
     pub context_id: String,
@@ -2086,11 +2084,6 @@ pub struct TtlTimerPayload {
     /// supplies the convergent `creation + ttl` expiry deadline the handler
     /// falls back to when no explicit `deadline_override` is given.
     pub params: scp_protocol::context::params::ContextParams,
-    /// The replacement/additional TTL duration for `ResetTtlTimer` — the agreed
-    /// extension added to the EXISTING recorded deadline (`old_deadline +
-    /// duration`, §7.3.1 convergent bilateral reset). Ignored by
-    /// `StartTtlTimer`, which records an absolute `deadline_override` instead.
-    pub duration: std::time::Duration,
     /// Absolute convergent expiry deadline to record for `StartTtlTimer`, as a
     /// `ConvergentDeadline`
     /// — the transient arming-seam newtype, carried in-process across this
@@ -2102,7 +2095,7 @@ pub struct TtlTimerPayload {
     /// initial-create / spawn-from-Welcome path) defers to the handler's
     /// create-base derivation. Every member computes the identical absolute
     /// deadline, so the `ContextExpired`/`ContextClosed` leaf timestamp is
-    /// convergent-by-construction (§7.3.1, §9.9.3). Ignored by `ResetTtlTimer`.
+    /// convergent-by-construction (§7.3.1, §9.9.3).
     pub deadline_override: Option<crate::context::supervisor::handle::ConvergentDeadline>,
 }
 
@@ -2116,8 +2109,8 @@ pub struct TtlTimerPayload {
 /// **TTL timer specifics (ADR-049 finding A3).** The TTL timer is an
 /// ACTOR-OWNED `select!` arm in
 /// [`ContextActor::run`](crate::context::actor::ContextActor): the arming
-/// variants here (`StartTtlTimer` / `ResetTtlTimer` / `ExtendTtl`) record the
-/// convergent `state.ttl.timer.deadline_unix_secs`, and the actor's
+/// variant here (`StartTtlTimer`) and an executed `ExtendTtl` governance action
+/// record the convergent `state.ttl.timer.deadline_unix_secs`, and the actor's
 /// `reconcile_timers` derives a one-shot `sleep` from it and runs the expiry
 /// pipeline on wake — no supervisor-spawned timer task.
 pub enum TtlCloseCommand {
@@ -2127,8 +2120,8 @@ pub enum TtlCloseCommand {
     // against `state.ttl.timer.deadline_unix_secs` and `on_ttl_tick` runs
     // `ttl_close_helpers::handle_ttl_expiry` directly, with no
     // supervisor-driven `task_set` spawn or mailbox tick. The arming
-    // variants below (`StartTtlTimer` / `ResetTtlTimer` / `ExtendTtl`)
-    // still record the deadline the actor arm reconciles against.
+    // variant below (`StartTtlTimer`) still records the deadline the actor
+    // arm reconciles against.
     /// Records the TTL expiry deadline for the given context on actor-owned
     /// state via `ttl_close_helpers::start_ttl_timer` at `create_context` /
     /// `restore_context` time. The actor's `reconcile_timers` re-derives the
@@ -2136,38 +2129,6 @@ pub enum TtlCloseCommand {
     ///
     /// `Ok(())` once the deadline has been recorded.
     StartTtlTimer {
-        /// Boxed owned payload — see [`TtlTimerPayload`].
-        payload: Box<TtlTimerPayload>,
-        /// Oneshot reply channel.
-        reply: oneshot::Sender<Result<(), ContextError>>,
-    },
-
-    /// Proposes a TTL extension on behalf of a specific member. Mirrors
-    /// `propose_ttl_extension`.
-    ///
-    /// Reply is `Ok(true)` iff the extension reaches unanimous consent
-    /// on this call; the caller then invokes
-    /// [`Self::ResetTtlTimer`] with the new duration to install it.
-    ///
-    /// This variant does NOT carry `ContextParams`, so it is
-    /// unboxed — the state mutation happens directly on the registered
-    /// context, not through an ephemeral handle.
-    ExtendTtl {
-        /// Context identifier string.
-        context_id: String,
-        /// Consenting member DID.
-        member_did: scp_did::DID,
-        /// Proposed TTL duration.
-        proposed_duration: std::time::Duration,
-        /// Oneshot reply channel. `Ok(true)` iff unanimous consent was
-        /// reached on this call.
-        reply: oneshot::Sender<Result<bool, ContextError>>,
-    },
-
-    /// Resets the TTL timer to a new duration after a successful
-    /// unanimous extension. Mirrors
-    /// `reset_ttl_timer`.
-    ResetTtlTimer {
         /// Boxed owned payload — see [`TtlTimerPayload`].
         payload: Box<TtlTimerPayload>,
         /// Oneshot reply channel.
