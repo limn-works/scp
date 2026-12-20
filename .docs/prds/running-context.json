@@ -972,7 +972,8 @@
         "The running context persists each entry before signing, and signs no position at or below a member head it read without matching entries.",
         "On `Resume` and `Import` it rebuilds from members' verified chain copies before signing, and `pipeline_wiring.rs` asserts the actor's ordering step.",
         "A Commit whose `welcome` is empty while it adds a leaf, or non-empty while it adds none, is refused with reason 11, one test each (`commit_adding_leaf_with_empty_welcome_refused_malformed`, `commit_adding_no_leaf_with_welcome_refused_malformed`).",
-        "A class-2 Commit into a successor that is not a re-seat carries one `rejoin_proofs` entry per Add in Add order, each an RFC 6962 inclusion proof of that Add's joiner's identifier under the successor's `predecessor_root`, and every other Commit carries empty `rejoin_proofs`; a Commit that breaks either rule is refused with reason 11, one test per rule (`rejoin_proof_failing_predecessor_root_refused_malformed`)."
+        "A class-2 Commit into a successor that is not a re-seat carries one `rejoin_proofs` entry per Add in Add order, each an RFC 6962 inclusion proof of that Add's joiner's identifier under the successor's `predecessor_root`, and every other Commit carries empty `rejoin_proofs`; a Commit that breaks either rule is refused with reason 11, one test per rule (`rejoin_proof_failing_predecessor_root_refused_malformed`).",
+        "The running context refuses with reason 11 a member Commit whose `ad` differs from its submission's header, one test per mismatched field."
       ],
       "actionItems": [
         "Add the actor's ordering step: class order over queued submissions, one Commit per epoch, the refusals.",
@@ -1439,7 +1440,8 @@
         "Every submission kind a member sends goes in its §5.16.5 form.",
         "Offline, submissions queue; on reconnect the member client catches up first, re-encrypts queued messages at the current epoch with a fresh head, and rebuilds queued Commits from intent (`offline_queue_rebuilds_commit_after_reconnect`).",
         "A refused Commit is discarded and rebuilt.",
-        "`context_connect` is exported on every bridge, wrapped in every SDK and listed in the capability matrix."
+        "`context_connect` is exported on every bridge, wrapped in every SDK and listed in the capability matrix.",
+        "The member client builds each member Commit through `scp-mls` builders that take the submission's `SubmitAd` and emit `ad ‖ block` as `authenticated_data`, one test per builder (`add_member`, `remove_member`, `reset_member`, `propose_update`, `propose_update_with_wrapping_key`, `seal_commit_block`); the context-leaf builder emits the block alone; the shipped block-alone member form stays until RCTX-043 deletes it."
       ],
       "actionItems": [
         "Add the member side of the link handshake and the submission encoders.",
@@ -1474,7 +1476,8 @@
         "Checks 1 to 4 run on every entry, with one rejection test each.",
         "An invalid item is recorded as the member's own misconduct observation.",
         "A reason-1 refusal inside the retained count is an invalid-item observation only for epochs at or after the member's Welcome's epoch.",
-        "A head of a removed member after its removal is ignored (`head_of_removed_member_after_removal_ignored`)."
+        "A head of a removed member after its removal is ignored (`head_of_removed_member_after_removal_ignored`).",
+        "The member client rejects a member Commit whose `ad`, as `receive_commit` returns it, differs from its chain entry's header, one test per mismatched field."
       ],
       "actionItems": [
         "Add chain-entry checks 1 to 4 and the misconduct observation to the member client.",
@@ -1950,7 +1953,7 @@
       "description": "ADR-071 \"What not to build\": \"No member that merges its own Commit before it verifies that Commit's chain entry\", and `05-contexts.md` §5.16.7 \"What it never finalizes\". This story gives each new member operation a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row, deletes `admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core`, and removes `wire_supervisor_to_node` from `crates/scp-ffi/common`. RCTX-054 deletes member export and import in PR 7.3, and RCTX-051 gives the member client its restart in PR 8.3b, so criterion 2 deletes the member-side restore path with the rest of the member-side actor, and criterion 5 deletes the bridge operation `restore_context`. Module and file locations named here are indicators. Deleting `admit_and_merge_own_commit` deletes the merge of `add_member`, through which `add_member_with_convergent_timestamp` builds the browser client's add Commit (`crates/scp-client/src/client.rs`), so this story also removes the ADR-057 `SCPT` timestamp blob that `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Timestamps\" retires; SCP-328 moved that removal here.",
       "acceptanceCriteria": [
         "Each new member operation has a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row.",
-        "`admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core` are gone.",
+        "`admit_and_merge_own_commit`, every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core`, and the `scp-mls` member Commit builders that emit the block alone are gone, so every member Commit carries `ad ‖ block`.",
         "`wire_supervisor_to_node` has zero occurrences in `crates/scp-ffi/common`.",
         "`python3.12 scripts/check-sdk-coverage.py` passes.",
         "`restore_context` has zero occurrences in the PyO3, napi and UniFFI bridges and the Python, TypeScript, Swift and Kotlin SDKs, and the capability-matrix rows `restore_context` and `restore_context_includes_consequence_state` are deleted, because a member client restarts by loading what it keeps (RCTX-051).",
