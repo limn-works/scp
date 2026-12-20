@@ -315,9 +315,16 @@ pub enum GovernanceStateError {
     /// this state does not apply yet.
     #[error("{0:?} leaves are not applied to the governance state yet")]
     Unapplied(EventType),
-    /// A per-action leaf of ADR-011 that the leaf derivation of
-    /// `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 never
-    /// computes, so no verified log holds it.
+    /// A leaf of ADR-011 that records one governance action's execution and
+    /// that no step of `07-trust-validation-and-capabilities.md` §7.3.1.1
+    /// derives: a Commit carries exactly the leaves step 1.6 computes, and the
+    /// `GovernanceActionExecuted` leaf records every action, so no verified
+    /// log holds it ("Which leaves are governance leaves"). Step 1.6 derives a
+    /// `ConsequenceEnforced` leaf only for a consequence rule, and context
+    /// creation rejects every consequence rule while the open-questions
+    /// entries "Consequence triggers over governance state" and
+    /// "Rate-triggered consequences" stand (§7.3.7, "Where consequences
+    /// run"), so no verified log holds that leaf either.
     #[error("{0:?} leaves are never derived by a Commit")]
     NotDerived(EventType),
     /// A role, ceiling or signer rule refused the change.
@@ -654,6 +661,9 @@ impl LeafStep {
             | EventType::CeilingModificationPending => {
                 return Err(GovernanceStateError::Unapplied(event_type));
             }
+            // Each records one governance action's execution, which the
+            // `GovernanceActionExecuted` leaf records, and no step of §7.3.1.1
+            // derives it ("Which leaves are governance leaves").
             EventType::RoleAssigned
             | EventType::AdminTransferred
             | EventType::CeilingModified
@@ -672,6 +682,10 @@ impl LeafStep {
             | EventType::EconomicPolicyApplied
             | EventType::PseudonymRotationPolicyModified
             | EventType::MemberBlocked
+            // Step 1.6 derives it only for a consequence rule, and creation
+            // rejects every consequence rule while the open-questions entries
+            // "Consequence triggers over governance state" and "Rate-triggered
+            // consequences" stand (§7.3.7, "Where consequences run").
             | EventType::ConsequenceEnforced
             | EventType::ConsequenceEscalatedToSuspendAll => {
                 return Err(GovernanceStateError::NotDerived(event_type));

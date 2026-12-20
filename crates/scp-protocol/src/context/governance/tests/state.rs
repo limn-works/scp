@@ -2404,6 +2404,10 @@ leaf_outcomes! {
     SpendApproved => Unchanged,
     PaymentCaptureFailed => Unchanged,
     ConsequenceTriggered => Unchanged,
+    // Step 1.6 derives it only for a consequence rule, and creation rejects
+    // every consequence rule while the open-questions entries "Consequence
+    // triggers over governance state" and "Rate-triggered consequences" stand
+    // (spec 07 §7.3.7, "Where consequences run").
     ConsequenceEnforced => NotDerived,
     ConsequenceEnforcementFailed => Unchanged,
     ConsequenceEscalatedToSuspendAll => NotDerived,
