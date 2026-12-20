@@ -610,7 +610,7 @@ pub(super) fn check_capabilities(capabilities: &[String]) -> Result<(), Registra
 /// ([`Capability::covers`], §5.3.1). An entry that names no capability matches nothing; every constructor of a
 /// policy and of the terms refuses such an entry before it reaches here.
 #[must_use]
-pub fn capability_lists_overlap(listed: &[String], declared: &[String]) -> bool {
+pub(crate) fn capability_lists_overlap(listed: &[String], declared: &[String]) -> bool {
     let declared: Vec<Capability> = declared.iter().filter_map(Capability::new).collect();
     listed.iter().filter_map(Capability::new).any(|listed| {
         declared

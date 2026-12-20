@@ -91,7 +91,7 @@ pub use policy::{
 pub use registration::{
     ContextReadAreas, OutletRegistration, OutletRegistrationTerms, OutletSchemaPart,
     OutletSignatureError, OutletTestVectorPart, RegistrationError, UnsignedOutletRegistration,
-    capability_lists_overlap, verify_outlet_registration_signature,
+    verify_outlet_registration_signature,
 };
 pub use registry::{
     OutletCost, OutletRegistry, OutletSchema, OutletTestVector, OutletVerificationResult,
