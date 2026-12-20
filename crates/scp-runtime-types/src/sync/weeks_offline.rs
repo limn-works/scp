@@ -78,7 +78,7 @@ pub const MAX_EPOCH_DRIFT: u64 = 1_000;
 pub const MAX_OFFLINE_DURATION_SECS: u64 = scp_protocol::sync::TIER_2_THRESHOLD_SECS;
 
 /// Timeout for waiting for a Welcome message after publishing a
-/// [`ResetRequest`], in seconds.
+/// [`ResetRequestRecord`], in seconds.
 ///
 /// See ADR-029 section 4, acceptance criterion 4.
 pub const RESET_WELCOME_TIMEOUT_SECS: u64 = 60;
@@ -89,7 +89,9 @@ pub const RESET_WELCOME_TIMEOUT_SECS: u64 = 60;
 /// Prevents unbounded memory growth if the transition stalls.
 pub const MAX_INFLIGHT_QUEUE_SIZE: usize = 500;
 
-/// Maximum age of a `ResetRequest` before it is rejected as stale (seconds).
+/// Largest distance between a reset request's `timestamp` and the
+/// receiver's clock before [`validate_reset_request`] rejects it as stale
+/// (seconds).
 ///
 /// A 30-second freshness window prevents replaying captured reset requests
 /// after the original processing window. Matches the multi-device
@@ -98,7 +100,7 @@ pub const MAX_INFLIGHT_QUEUE_SIZE: usize = 500;
 /// See §23.5.2, ADR-029 section 4.
 pub const RESET_REQUEST_FRESHNESS_SECS: u64 = 30;
 
-/// TTL for tracking seen `ResetRequest` nonces (seconds).
+/// TTL for tracking the nonces of seen reset requests (seconds).
 ///
 /// Nonces older than this are evicted from the in-memory tracker.
 /// Set to 60 seconds — 2x the freshness window — to ensure that replays
@@ -119,7 +121,9 @@ pub const MAX_NONCE_CACHE_ENTRIES: usize = 10_000;
 // ResetRequestNonceTracker
 // ---------------------------------------------------------------------------
 
-/// In-memory nonce deduplication tracker for `ResetRequest` anti-replay.
+/// In-memory nonce deduplication tracker for reset-request anti-replay: it
+/// records the nonce of each [`ResetRequestRecord`] that
+/// [`validate_reset_request`] accepts.
 ///
 /// Tracks seen `(member_did, nonce)` pairs with a configurable TTL. When a
 /// nonce is checked, expired entries are lazily evicted. Thread-safe via
@@ -305,7 +309,7 @@ impl Default for ResetRequestNonceTracker {
 // validate_reset_request
 // ---------------------------------------------------------------------------
 
-/// Validation result for a `ResetRequest`.
+/// Validation result for a [`ResetRequestRecord`].
 ///
 /// Returned by [`validate_reset_request`] when anti-replay checks pass.
 /// Contains both the canonical hash for signature verification and a
@@ -768,12 +772,12 @@ pub enum WeeksOfflineError {
     },
 
     /// No shipped path can complete a Tier 3 re-join: none publishes the
-    /// member's `ResetRequest`, none has an admin process one, and none
+    /// member's reset request, none has an admin process one, and none
     /// applies a re-add Welcome to a context the member already holds
     /// (ADR-029 reconnection-driver addendum).
     #[error(
         "Tier 3 re-join of context {context_id} is unavailable: no shipped path \
-         publishes a ResetRequest, has an admin process it, or applies a re-add \
+         publishes a reset request, has an admin process it, or applies a re-add \
          Welcome to an existing context"
     )]
     ReJoinUnavailable {
@@ -817,7 +821,7 @@ pub enum WeeksOfflineError {
         reason: String,
     },
 
-    /// The `ResetRequest` is too old (exceeds freshness window).
+    /// The reset request's `timestamp` is outside the freshness window.
     ///
     /// See §23.5.2, ADR-029 section 4.
     #[error(
@@ -833,7 +837,7 @@ pub enum WeeksOfflineError {
         max_age_secs: u64,
     },
 
-    /// The `ResetRequest` nonce was already seen (replay attempt).
+    /// The reset request's nonce was already seen (replay attempt).
     ///
     /// See §23.5.2, ADR-029 section 4.
     #[error("replayed reset request for context {context_id}: nonce already seen")]
