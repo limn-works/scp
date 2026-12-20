@@ -32,7 +32,7 @@ mod subscriber;
 
 pub use kind::{AdKind, CommitClass, ItemKind, SubmissionKind};
 use kind::{ItemPairing, SubmissionPairing};
-pub use mls_header::{MlsContentType, MlsHeaderError, MlsMessageHeader, MlsWireFormat};
+pub use mls_header::{MlsContentType, MlsFraming, MlsHeaderError, MlsMessageHeader, MlsSender};
 pub use side::{CommitSide, RejoinProof, ReseatRequest, SideError, SideField};
 pub use subscriber::{SUBSCRIBER_SUBMIT_TAG, SubscriberEnvelope, SubscriberSignatureError};
 
@@ -256,6 +256,15 @@ pub enum SubmissionError {
         /// The content type the `MLSMessage` carries.
         content_type: MlsContentType,
     },
+    /// A kind a member sends (0x01, 0x02, 0x03) or the context leaf sends
+    /// (0x10) arrives in a `PublicMessage` whose sender is not a member.
+    #[error("kind {kind_byte:#04x} arrives from a non-member sender {sender:?}")]
+    NonMemberSender {
+        /// The kind byte.
+        kind_byte: u8,
+        /// The public message's sender.
+        sender: MlsSender,
+    },
     /// A header field differs from the field it must equal: an `ad` field
     /// from the submission's, or a re-seat request's field from the
     /// submission's.
@@ -331,14 +340,21 @@ pub enum CheckedHeader {
     },
 }
 
-/// Reads `mls`'s clear header, checks that its `content_type` is
-/// `expected`, and returns its `authenticated_data`.
+/// Reads `mls`'s clear header, checks that a public message's sender is a
+/// member and that its `content_type` is `expected`, and returns its
+/// `authenticated_data`. Every kind that carries an `MLSMessage` (0x01,
+/// 0x02, 0x03, 0x10) is sent by a member leaf.
 fn read_paired_mls(
     kind_byte: u8,
     mls: &[u8],
     expected: MlsContentType,
 ) -> Result<&[u8], SubmissionError> {
     let header = MlsMessageHeader::decode(mls)?;
+    if let MlsFraming::Public(sender) = header.framing
+        && !matches!(sender, MlsSender::Member(_))
+    {
+        return Err(SubmissionError::NonMemberSender { kind_byte, sender });
+    }
     if header.content_type != expected {
         return Err(SubmissionError::ContentType {
             kind_byte,

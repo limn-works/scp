@@ -438,16 +438,26 @@ pub(super) fn private_message(
     out
 }
 
+/// RFC 9420 §6 `Sender` bytes: `member` (1) at `leaf`.
+pub(super) fn member_sender(leaf: u32) -> Vec<u8> {
+    [&[1][..], &leaf.to_be_bytes()].concat()
+}
+
 /// A `PublicMessage` header (RFC 9420 §6.2): version 1, wire format 1,
-/// `group_id`, epoch, a member sender at `leaf`, `authenticated_data`,
+/// `group_id`, epoch, the `Sender` bytes `sender`, `authenticated_data`,
 /// `content_type`, then a body.
-fn public_message(group_id: &[u8], epoch: u64, leaf: u32, aad: &[u8], content_type: u8) -> Vec<u8> {
+pub(super) fn public_message(
+    group_id: &[u8],
+    epoch: u64,
+    sender: &[u8],
+    aad: &[u8],
+    content_type: u8,
+) -> Vec<u8> {
     let mut out = vec![0, 1, 0, 1];
     out.extend(mls_size(group_id.len()));
     out.extend_from_slice(group_id);
     out.extend_from_slice(&epoch.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&leaf.to_be_bytes());
+    out.extend_from_slice(sender);
     out.extend(mls_size(aad.len()));
     out.extend_from_slice(aad);
     out.push(content_type);
@@ -465,7 +475,7 @@ fn mls_header_reads_both_framings() -> Result<(), MlsHeaderError> {
         assert_eq!(
             MlsMessageHeader::decode(&bytes)?,
             MlsMessageHeader {
-                wire_format: MlsWireFormat::PrivateMessage,
+                framing: MlsFraming::Private,
                 group_id: b"group-1",
                 epoch: 9,
                 content_type: MlsContentType::Commit,
@@ -473,14 +483,14 @@ fn mls_header_reads_both_framings() -> Result<(), MlsHeaderError> {
             },
             "private, aad of {aad_len}"
         );
-        let bytes = public_message(b"g", 0x0102_0304_0506_0708, 5, &aad, 1);
+        let bytes = public_message(b"g", 0x0102_0304_0506_0708, &member_sender(5), &aad, 3);
         assert_eq!(
             MlsMessageHeader::decode(&bytes)?,
             MlsMessageHeader {
-                wire_format: MlsWireFormat::PublicMessage,
+                framing: MlsFraming::Public(MlsSender::Member(5)),
                 group_id: b"g",
                 epoch: 0x0102_0304_0506_0708,
-                content_type: MlsContentType::Application,
+                content_type: MlsContentType::Commit,
                 authenticated_data: &aad,
             },
             "public, aad of {aad_len}"
@@ -489,30 +499,103 @@ fn mls_header_reads_both_framings() -> Result<(), MlsHeaderError> {
     Ok(())
 }
 
-/// Each sender type RFC 9420 §6 assigns is read with its index or without
-/// one, and every other sender type is rejected.
+/// A `PublicMessage` with `sender` and `content_type` over the
+/// `authenticated_data` `[0xaa, 0xbb]`.
+fn with_sender(sender: &[u8], content_type: u8) -> Vec<u8> {
+    public_message(b"g", 3, sender, &[0xaa, 0xbb], content_type)
+}
+
+/// Each sender type RFC 9420 §6 assigns is read, with its index or without
+/// one, paired with each content type §6.1 allows it, and every other
+/// sender type is rejected.
 #[test]
 fn mls_header_reads_each_sender_type() -> Result<(), MlsHeaderError> {
-    let with_sender = |sender: &[u8]| {
-        let mut out = vec![0, 1, 0, 1, 1, b'g'];
-        out.extend_from_slice(&3u64.to_be_bytes());
-        out.extend_from_slice(sender);
-        out.extend_from_slice(&[2, 0xaa, 0xbb, 2]);
-        out
-    };
-    for sender in [&[1, 0, 0, 0, 4][..], &[2, 0, 0, 0, 1], &[3], &[4]] {
-        let bytes = with_sender(sender);
+    for (sender, content_type, framed, read) in [
+        (
+            &[1, 0, 0, 0, 4][..],
+            2,
+            MlsSender::Member(4),
+            MlsContentType::Proposal,
+        ),
+        (
+            &[1, 0, 0, 0, 4],
+            3,
+            MlsSender::Member(4),
+            MlsContentType::Commit,
+        ),
+        (
+            &[2, 0, 0, 0, 1],
+            2,
+            MlsSender::External(1),
+            MlsContentType::Proposal,
+        ),
+        (
+            &[3],
+            2,
+            MlsSender::NewMemberProposal,
+            MlsContentType::Proposal,
+        ),
+        (&[4], 3, MlsSender::NewMemberCommit, MlsContentType::Commit),
+    ] {
+        let bytes = with_sender(sender, content_type);
         let header = MlsMessageHeader::decode(&bytes)?;
+        assert_eq!(header.framing, MlsFraming::Public(framed));
         assert_eq!(header.authenticated_data, &[0xaa, 0xbb]);
-        assert_eq!(header.content_type, MlsContentType::Proposal);
+        assert_eq!(header.content_type, read);
     }
     for bad in [0, 5] {
         assert_eq!(
-            MlsMessageHeader::decode(&with_sender(&[bad])),
+            MlsMessageHeader::decode(&with_sender(&[bad], 2)),
             Err(MlsHeaderError::UnknownSenderType(bad))
         );
     }
     Ok(())
+}
+
+/// A `PublicMessage` carrying `application` content is refused (RFC 9420
+/// §6), whatever its sender.
+#[test]
+fn mls_header_refuses_public_application() {
+    for sender in [&[1, 0, 0, 0, 4][..], &[2, 0, 0, 0, 1], &[3], &[4]] {
+        assert_eq!(
+            MlsMessageHeader::decode(&with_sender(sender, 1)),
+            Err(MlsHeaderError::PublicApplication),
+            "{sender:?}"
+        );
+    }
+}
+
+/// An `external` sender sends only proposals (RFC 9420 §6.1).
+#[test]
+fn mls_header_refuses_external_sender_commit() {
+    assert_eq!(
+        MlsMessageHeader::decode(&with_sender(&[2, 0, 0, 0, 1], 3)),
+        Err(MlsHeaderError::ExternalSenderContent(
+            MlsContentType::Commit
+        ))
+    );
+}
+
+/// A `new_member_proposal` sender sends only proposals (RFC 9420 §6.1).
+#[test]
+fn mls_header_refuses_new_member_proposal_commit() {
+    assert_eq!(
+        MlsMessageHeader::decode(&with_sender(&[3], 3)),
+        Err(MlsHeaderError::NewMemberProposalContent(
+            MlsContentType::Commit
+        ))
+    );
+}
+
+/// A `new_member_commit` sender sends only commits (RFC 9420 §6.1).
+#[test]
+fn mls_header_refuses_new_member_commit_proposal() {
+    assert_eq!(
+        MlsMessageHeader::decode(&with_sender(&[4], 2)),
+        Err(MlsHeaderError::NewMemberCommitContent(
+            MlsContentType::Proposal
+        ))
+    );
 }
 
 /// A version other than `mls10`, a wire format without framed content, and
