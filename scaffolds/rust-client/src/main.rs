@@ -299,8 +299,11 @@ async fn converse(
         ],
         ..ContextParams::default()
     };
-    // A context identifier is 32 random bytes in lowercase hex (§18.4.1), and
-    // an encrypted context routes by the creator's pseudonym for it (§9.10.4).
+    // The context identifier is 32 random bytes in lowercase hex, the form
+    // every FFI bridge mints and the runtime decodes to its 32-byte digest
+    // (ADR-056). ADR-071 derives the identifier from the genesis record
+    // instead (`05-contexts.md` §5.16.6), which no code does yet. An encrypted
+    // context routes by the creator's pseudonym for it (§9.10.4).
     let context_id = hex::encode(rand::random::<[u8; 32]>());
     let pseudonym = custody
         .derive_pseudonym(&identity.identity_key, context_id.as_bytes())
