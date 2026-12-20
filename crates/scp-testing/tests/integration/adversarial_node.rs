@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use futures::{SinkExt, StreamExt};
 use scp_crypto::p256::{P256SecretKey, SeedLabel};
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole,
 };
 use scp_kel::{
     Continuation, EventPreimage, InceptionFields, KeyStateFields, KeyStateSnapshot, RoutingKind,
@@ -329,7 +329,7 @@ impl Chain {
         P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[seed; 32])
     }
 
-    fn entry(seed: u8, role: KeyRole) -> KeyEntry {
+    fn entry(seed: u8, role: EntryRole) -> KeyEntry {
         KeyEntry {
             key: Self::key(seed).public_key().to_compressed(),
             role,
@@ -367,8 +367,8 @@ impl Chain {
         let snapshot = KeyStateSnapshot {
             root_threshold: 1,
             keys: vec![
-                Self::entry(seed, KeyRole::RootMember),
-                Self::entry(seed.wrapping_add(1), KeyRole::Active),
+                Self::entry(seed, EntryRole::RootMember),
+                Self::entry(seed.wrapping_add(1), EntryRole::Active),
             ],
             witnesses: vec![Identifier::from_bytes([0x77; 32])],
             witnessing_interval: 3600,
