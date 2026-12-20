@@ -956,3 +956,6 @@ mod check_tests;
 
 #[cfg(test)]
 mod subscriber_tests;
+
+#[cfg(test)]
+mod vector_tests;
