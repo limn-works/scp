@@ -8,21 +8,21 @@ use super::join_key::JoinKey;
 use crate::test_kel::TestResult;
 
 /// Spec 25 §25.2's fixture `label`: `SHA-256("SCP test vector " ‖ label)`.
-pub fn fixture(label: &str) -> [u8; 32] {
+pub(crate) fn fixture(label: &str) -> [u8; 32] {
     Sha256::digest(format!("SCP test vector {label}").as_bytes()).into()
 }
 
 /// Spec 25 §25.37's fixture "join key", as a join-time key.
-pub fn fixture_key() -> JoinKey {
+pub(crate) fn fixture_key() -> JoinKey {
     JoinKey::from_secret(Zeroizing::new(fixture("join key")))
 }
 
 /// Spec 25 Vector 101's `genesis_hash`.
-pub const VECTOR_101_GENESIS_HASH: &str =
+pub(crate) const VECTOR_101_GENESIS_HASH: &str =
     "1d1418a48827d15640185b4ad5abd61bb686e7ecb4c3b369a4c116bf4c593bb7";
 
 /// [`VECTOR_101_GENESIS_HASH`] as bytes.
-pub fn vector_101_genesis_hash() -> TestResult<[u8; 32]> {
+pub(crate) fn vector_101_genesis_hash() -> TestResult<[u8; 32]> {
     Ok(hex::decode(VECTOR_101_GENESIS_HASH)?
         .try_into()
         .map_err(|_| "genesis hash is not 32 bytes")?)
