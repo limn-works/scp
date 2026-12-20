@@ -315,7 +315,6 @@
         "SCP-366",
         "SCP-367",
         "SCP-368",
-        "SCP-369",
         "SCP-370",
         "SCP-371",
         "SCP-372",
@@ -325,14 +324,15 @@
         "SCP-377",
         "SCP-378",
         "SCP-379",
-        "SCP-380",
         "SCP-382",
         "SCP-383",
         "SCP-384",
         "SCP-385",
         "SCP-386",
         "SCP-387",
-        "SCP-388"
+        "SCP-388",
+        "SCP-394",
+        "SCP-395"
       ]
     },
     {
@@ -702,17 +702,17 @@
         "crates/scp-identity/src/kel/*.rs",
         "crates/scp-identity/src/lib.rs"
       ],
-      "description": "Implement identity creation in the scp-identity crate, over the wasm-safe identity data model in scp-did. The module handles creation, verification, and key-state management. An identity's first key event is its inception event, and the identifier is SHA-256(\"SCP-KEL-ID-V1:\" || inception_signed_preimage) — 32 raw digest bytes that encode no key, which is what makes the identifier self-certifying (security spec §9.7.4.2 R13). The module publishes through the sealed `IdentityBackend` that `NodeNetwork` implements (`03-identity.md` §3.10.10), and the instance's Supervisor reaches it through `dispatch_identity_create` (SCP-371). The read-side criterion this story carried as W2 moved to SCP-378, the node resolution story. The shipped crate carries `generate_ephemeral_ed25519_seed`, which names the superseded curve; the code workstream that moves the key material to P-256 renames it, and this story names it as it ships today rather than inventing a name no author chose (ADR-054). Creation takes two custody providers: key_custody holds the root members and the operational keys, and a `NextSetCustody` (SCP-345) holds each next-set key, because §9.7.4.1 item 3 forbids the operational provider from holding the recovery key. Where no substrate satisfies §9.7.4.1 item 3a's independent-residence requirement, every creation path fails closed with IdentityError::NoIndependentSubstrate (SCP-IDENT-1100, `03-identity.md` §3.10.10). `create` writes the inception's `KeptComposition` into the device record before it returns (`09-security-model.md` §9.7.4.2 R10, `17-persistence-and-storage.md` §17.3), and `abandon_pending` destroys the keys that composition minted. Publication and resolution are SCP-007; rotation is SCP-008. Criteria labelled W wait on the publish-backend question in `00-open-questions.md` §Identity and Custody (the entry that opens \"Which error identity creation returns when an independent substrate exists and no publish backend does\"), which asks which error a caller gets when a §9.7.4.1 item 3a substrate exists and no publish backend does. AC numbers are kept stable, so no AC8 entry exists: it is W1.",
+      "description": "Implement identity creation in the scp-identity crate, over the wasm-safe identity data model in scp-did. The module handles creation, verification, and key-state management. An identity's first key event is its inception event, and the identifier is SHA-256(\"SCP-KEL-ID-V1:\" || inception_signed_preimage) — 32 raw digest bytes that encode no key, which is what makes the identifier self-certifying (security spec §9.7.4.2 R13). The module publishes through the sealed `IdentityBackend` that `NodeNetwork` implements (`03-identity.md` §3.10.10), and the bridge instance's identity registry reaches it through its `create` (SCP-371). The read-side criterion this story carried as W2 moved to SCP-378, the node resolution story. The shipped crate carries `generate_ephemeral_ed25519_seed`, which names the superseded curve; the code workstream that moves the key material to P-256 renames it, and this story names it as it ships today rather than inventing a name no author chose (ADR-054). Creation takes two custody providers: key_custody holds the root members and the operational keys, and a `NextSetCustody` (SCP-345) holds each next-set key, because §9.7.4.1 item 3 forbids the operational provider from holding the recovery key. Where no substrate satisfies §9.7.4.1 item 3a's independent-residence requirement, every creation path fails closed with IdentityError::NoIndependentSubstrate (SCP-IDENT-1100, `03-identity.md` §3.10.10). `create` writes the inception's `KeptComposition` into the device record before it returns (`09-security-model.md` §9.7.4.2 R10, `17-persistence-and-storage.md` §17.3), and `abandon_pending` destroys the keys that composition minted. Publication and resolution are SCP-007; rotation is SCP-008. Criteria labelled W wait on the publish-backend question in `00-open-questions.md` §Identity and Custody (the entry that opens \"Which error identity creation returns when an independent substrate exists and no publish backend does\"), which asks which error a caller gets when a §9.7.4.1 item 3a substrate exists and no publish backend does. AC numbers are kept stable, so no AC8 entry exists: it is W1.",
       "acceptanceCriteria": [
-        "AC1: `scp.identity_create(config, signers)` reaches `dispatch_identity_create`, and the registry's create helper in `crates/scp-runtime/src/context/supervisor/identity_helpers.rs` calls `scp-identity`'s create function, which returns `Result<Created, CreateError>` under the collection flow `03-identity.md` §3.10.10 states and generates the root member (#0) and the Active Signing Key (#active) as ECDSA P-256 keypairs, with each root member minted by `generate_key_event_keypair` as `KeyType::P256KeyEvent`, in the custody the config names; `pipeline_wiring.rs` asserts the step (`03-identity.md` §3.10.10, §9.5, §9.7.4.2 definitions)",
+        "AC1: `scp.identity_create(config, signers)` reaches the registry's `create`, which calls `scp-identity`'s create function, which returns `Result<Created, CreateError>` under the collection flow `03-identity.md` §3.10.10 states and generates the root member (#0) and the Active Signing Key (#active) as ECDSA P-256 keypairs, with each root member minted by `generate_key_event_keypair` as `KeyType::P256KeyEvent`, in the custody the config names; `pipeline_wiring.rs` asserts the step (`03-identity.md` §3.10.10, §9.5, §9.7.4.2 definitions)",
         "AC2: The identity-creation path generates each next-set key inside `NextSetCustody::generate`, reads its 33-byte SEC1 public key through `reveal_public_key`, and moves no next-set private key byte across any trait; key_custody never holds it — §9.7.4.1 item 3 (storage isolation)",
         "AC3: The identity-creation path computes the pre-rotation commitment as SHA-256(\"SCP-PREROTATION-COMMITMENT-V1:\" || pre_rotation_public_key) over the 33-byte SEC1 compressed point (§9.7.4.2 definitions)",
         "AC4: The identity-creation path derives the identifier as SHA-256(\"SCP-KEL-ID-V1:\" || inception_signed_preimage), with the preimage's identifier and predecessor-digest fields all-zero, and stores those 32 raw digest bytes on the ScpIdentity (§9.7.4.2 R13)",
-        "AC5: The identity-creation path builds the key state the inception event carries: the standing root with its threshold and each member's custody type, the Active Signing Key in the #active role, the standing commitment list with its next threshold, the witness set with its interval, the service-key designation, and the all-zero delegator (§9.7.4.2 definitions)",
-        "AC6: `Created {identity, outcome, witness_warning}` carries an `IdentityHandle` for the new identity, whose actor the registry spawned, and the identity's key handles (never raw private keys) and pre-rotation commitment; `outcome` is the `PublishOutcome` of the inception's publication, naming every entry of the publication set once and carrying `fallback_reached`; a `compile_fail` doctest shows that no accessor returns secret bytes (`03-identity.md` §3.10.10)",
+        "AC5: The identity-creation path builds the key state the inception event carries: the standing root with its threshold and each member's custody type, the Active Signing Key in the #active role, the standing commitment list with its next threshold, the service-key designation, and the all-zero delegator (§9.7.4.2 definitions)",
+        "AC6: `Created {identity, outcome}` carries an `IdentityHandle` for the new identity, whose actor the registry spawned, and the identity's key handles (never raw private keys) and pre-rotation commitment; `outcome` is the `PublishOutcome` of the inception's publication, naming every entry of the publication set once and carrying `fallback_reached`; a `compile_fail` doctest shows that no accessor returns secret bytes (`03-identity.md` §3.10.10)",
         "AC7: verify_did(identifier, inception_event) -> bool recomputes SHA-256(\"SCP-KEL-ID-V1:\" || inception_signed_preimage) and compares it to the identifier (§9.7.4.2 R2 — local, no network call)",
         "AC9: ScpIdentity declares exactly four public fields: identity_key (KeyHandle), active_signing_key (KeyHandle), pre_rotation_commitment (FixedCommitment, the standing commitment the inception event fixes: its commitment list and next threshold, `09-security-model.md` §9.7.4.2 definitions), identifier (Identifier); a test destructures ScpIdentity exhaustively",
-        "AC10: Every identity-creation entry point — Identity::create, the scp-node identity resolvers, and the identity_create paths of the PyO3, napi-rs, and UniFFI bridges — returns IdentityError::NoIndependentSubstrate where no substrate satisfying §9.7.4.1 item 3a is available, and the three bridges surface it as error code SCP-IDENT-1100; a test drives each entry point with no such substrate and asserts that code (`03-identity.md` §3.10.10)",
+        "AC10: Every identity-creation entry point — Identity::create and the identity_create paths of the PyO3, napi-rs, and UniFFI bridges — returns IdentityError::NoIndependentSubstrate where no substrate satisfying §9.7.4.1 item 3a is available, and the three bridges surface it as error code SCP-IDENT-1100; a test drives each entry point with no such substrate and asserts that code (`03-identity.md` §3.10.10)",
         "AC11: An identity publishes no W3C DID Core document: key material and each key's condition live in the key-event log, and every transport and service field is a service-record entry. AC9's exhaustive destructure shows ScpIdentity carries no document field, and `IdentityBackend::publish(&self, identifier: &Identifier, chain: &[Vec<u8>])` (`03-identity.md` §3.10.10, AC8) takes key-event units and no document type",
         "AC12: The identity API maps `IdentifierError::NonCanonicalIdentifier` to `IdentityError::NonCanonicalIdentifier`, SCP-IDENT-1106 (`03-identity.md` §3.1, §3.10.10)",
         "AC13: All public items have /// doc comments",
@@ -724,10 +724,9 @@
         "AC19: `Identity::abandon_pending(config, pending)` on an inception composition destroys the next-set member, #0 and #active, then writes the device record without the `KeptComposition`; where the device holds a `PendingSignatureRecord` for the inception, it removes both entries and destroys no key (`17-persistence-and-storage.md` §17.3): a test; a second call with the same `PendingEvent` returns `IdentityError::NoPendingSignature` (SCP-IDENT-1120): a test (`03-identity.md` §3.10.10, `09-security-model.md` §9.7.4.2 R10)",
         "AC20: A `create` future dropped before it returns leaves zero live keys and no `KeptComposition`: one test drops it after the next-set `generate` returns, and one drops it after `create`'s task has sent its `CreateResult` and before `create` takes the `PendingEvent` out of it, where the dropped `CreateResult` spawns `abandon_pending` and every key is destroyed",
         "AC21: Once the creation record rewrite that names a key has completed, no failure, failed cleanup, panic, runtime shutdown or crash of `create` leaves that key unlisted by `Identity::unfinished`; a crash after a custody generates a key and before the rewrite that names it leaves that one key named by no record, which `17-persistence-and-storage.md` §17.3 states. `create` names each minted key in the creation record `identity/creation/{creation_id}` before it generates the next, a failed cleanup returns `CreateError` with the original error and `CleanupFailure::Incomplete` naming every live key, a runtime-cancelled `create` returns `CleanupFailure::NotAttempted` naming every key minted and the records that name them, and `abandon_unfinished` destroys every key a listed creation names. A test injects a failure and a failing destroy at each step, then lists, abandons, and asserts zero live keys and no record; a test shuts the runtime down mid-create and asserts `NotAttempted` names every minted key (`17-persistence-and-storage.md` §17.3, `03-identity.md` §3.10.10)",
-        "AC22: `IdentityConfig.witnesses` is a required `WitnessChoice` (`CommunityDefault`, `Designated { witnesses: Vec<NodeId> }` or `NoWitness`); under `CommunityDefault` the witness set is the `Vec<NodeId>` that `default_witness_set(&AcceptedNodeList)` returns; `create` with `NoWitness` or an empty default returns a `WitnessWarning::NoWitness`, and with a designated `NodeId` the accepted list does not carry returns `WitnessWarning::UnlistedNodes`; a designated set naming one `NodeId` twice is refused with `IllegalKeyEvent { stage: Content }`; the inception carries the installed set: a test per case (`03-identity.md` §3.10.10, `09-security-model.md` §9.7.4.3)",
         "AC8: Under `SignerPlan::ThisSdk`, `create` publishes the inception in the same call through the sealed `IdentityBackend` that `NodeNetwork` implements, and the trait carries the ten methods `03-identity.md` §3.10.10 names and no others: `resolve`, `publish`, `read_service_record`, `publish_service_record`, `read_policy`, `node_list`, `observe`, `publish_private`, `read_private` and `publish_key_packages`; a test against `AdversarialNode` reads the inception back from every publication-set entry that answered `OK`",
-        "AC23: With no accepted node list, or with no publication-set entry that passes both the read probe and the publish probe of `09-security-model.md` §9.7.4.2 R10, `create` returns `IdentityError::NoFallbackSourceReachable` (SCP-IDENT-1102) under every `WitnessChoice` and generates no key: one `AdversarialNode` test per probe failure (QUERY unanswered, `node_proof` invalid, PUBLISH refused), one with no list, and each asserts zero keys in every custody",
-        "AC24: `IdentityConfig` has the fields `custody`, `next_set_custody`, `profile` and `witnesses`, no `persistence` field and no type parameter: a test destructures it exhaustively, and `git grep -w persistence -- crates/scp-identity/src/kel` prints nothing"
+        "AC23: With no accepted node list, or with no publication-set entry that passes both the read probe and the publish probe of `09-security-model.md` §9.7.4.2 R10, `create` returns `IdentityError::NoFallbackSourceReachable` (SCP-IDENT-1102) and generates no key: one `AdversarialNode` test per probe failure (QUERY unanswered, record bytes differ, PUBLISH refused), one with no list, and each asserts zero keys in every custody",
+        "AC24: `IdentityConfig` has the fields `custody`, `next_set_custody` and `profile`, no `persistence` field and no type parameter: a test destructures it exhaustively, and `git grep -w persistence -- crates/scp-identity/src/kel` prints nothing"
       ],
       "actionItems": [
         "Define ScpIdentity, IdentityError, IdentityConfig and Identity in crates/scp-identity/src/kel/, re-exported from the crate root in crates/scp-identity/src/lib.rs",
@@ -779,7 +778,7 @@
         },
         {
           "file": ".docs/specs/09-security-model.md",
-          "section": "### 9.7.4.3 Witness and Watcher Layer (Layer B)"
+          "section": "### 9.7.4.3 Fork Reports"
         },
         {
           "file": ".docs/adrs/phase-2.md",
@@ -823,6 +822,8 @@
         "A frame holding an own event the retained log's check discards, answered `4044`, yields one `DiscardedOwnEvent` and no re-send: a test (`09-security-model.md` §9.7.4.2 R10)",
         "Confirmed publication is durable self-retention plus an `OK` from at least one publication-set entry; every cycle sends to every fallback-set entry, and `PublishOutcome.fallback_reached` is false when no fallback-set entry accepted, which the SDK reports as degraded and which gates no key destruction: a test where only the identity's own node accepts, and one where only a fallback node accepts (`03-identity.md` §3.10.5, §3.10.6, `09-security-model.md` §9.7.4.2 R10)",
         "`publish_service_record` publishes the signed service record at the identity's `scp:svc:` routing id with `retain: true` to every publication-set entry and returns a `PublishOutcome`: a test reads it back from an `AdversarialNode` (`03-identity.md` §3.10.13)",
+        "`observe_self` runs one pass: it reads the identity's log from every publication-set entry through `IdentityBackend::observe`, relates each copy with `scp-kel`, and returns one `EntryObservation` per entry, each exactly once: a test against `AdversarialNode` with one entry behind, one ahead and one forked (`09-security-model.md` §9.7.4.2 R10)",
+        "The publication logic compiles for `wasm32-unknown-unknown`, takes its node queries through a port, and pulls in no `tokio` \"full\" feature: CI's wasm job checks it",
         "Publish tests run against `AdversarialNode` (SCP-367) and no in-memory or always-accept publisher exists on any build",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
@@ -7969,7 +7970,7 @@
       "acceptanceCriteria": [
         "TransportConfig struct with fields: relay_urls (Vec<Url>), bootstrap_domain (Option<String>), dedup_cache_size (usize, default 10_000), dedup_cache_ttl (Duration, default 1 hour)",
         "ResolveRelays trait with async method resolve() -> Result<Vec<Url>, TransportError>",
-        "DefaultRelayResolver implements ResolveRelays with the priority chain: (1) explicit relay_urls from TransportConfig, (2) service record SCPRelay entries, (3) .well-known/scp relay URL from bootstrap_domain, (4) peer relay discovery from shared contexts, (5) the community relay list (§18.5.1); SCP-RELAYRES-013 replaces the hardcoded `FALLBACK_RELAYS` this story shipped with the list the SDK accepts from the relay-list context",
+        "DefaultRelayResolver implements ResolveRelays with the priority chain: (1) explicit relay_urls from TransportConfig, (2) service record SCPRelay entries, (3) .well-known/scp relay URL from bootstrap_domain, (4) peer relay discovery from shared contexts, (5) the community relay list (§18.5.1); SCP-368 deletes the hardcoded `FALLBACK_RELAYS` this story shipped, and the SDK reads the node list it accepts from the node-list record (`09-security-model.md` §9.6.3)",
         "Each priority level is tried in order — first level yielding at least one reachable relay is used",
         "TransportManager::new accepts TransportConfig parameter",
         "TransportManager uses resolved relays for its adapter pool",
@@ -8949,21 +8950,21 @@
         "Parsing: .well-known/scp JSON without economic field treated as free relay (no error)",
         "TransportManager relay selection adds cost as third criterion alongside reliability and latency",
         "TransportManager prefers cheaper relays when reliability and latency are comparable",
-        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-RELAYRES-013 deletes the check this criterion added. (was: Free relay MUST exist check: SDK's fallback bootstrap relay list validated to include at least one free relay)",
-        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-RELAYRES-013 deletes the check this criterion added. (was: Free relay invariant: startup validation warns or errors if no free relay in bootstrap list)",
+        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-368, which deletes `FALLBACK_RELAYS`, deletes the check this criterion added. (was: Free relay MUST exist check: SDK's fallback bootstrap relay list validated to include at least one free relay)",
+        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-368, which deletes `FALLBACK_RELAYS`, deletes the check this criterion added. (was: Free relay invariant: startup validation warns or errors if no free relay in bootstrap list)",
         "Relay economic terms visible before connecting — agent inspects .well-known/scp before selecting relay",
         "Unit test: RelayEconomicConfig serialize/deserialize roundtrip",
         "Unit test: .well-known/scp parsing with economic field produces correct RelayEconomicConfig",
         "Unit test: .well-known/scp parsing without economic field produces None for economic config",
         "Unit test: TransportManager selects cheaper relay when reliability/latency are equal",
-        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-RELAYRES-013 deletes the check this criterion added. (was: Unit test: bootstrap relay list validation detects missing free relay)"
+        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-368, which deletes `FALLBACK_RELAYS`, deletes the check this criterion added. (was: Unit test: bootstrap relay list validation detects missing free relay)"
       ],
       "actionItems": [
         "Define RelayEconomicConfig struct in crates/scp-transport/src/relay/config.rs",
         "Extend existing relay_config parsing in wellknown.rs to handle optional economic field",
         "Implement JSON deserialization for the economic object (per_publish, per_byte_stored as amount+currency pairs)",
         "Add cost as third criterion in TransportManager relay selection logic in manager.rs",
-        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-RELAYRES-013 deletes the check this criterion added. (was: Implement free relay MUST exist validation in bootstrap relay list initialization)",
+        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-368, which deletes `FALLBACK_RELAYS`, deletes the check this criterion added. (was: Implement free relay MUST exist validation in bootstrap relay list initialization)",
         "Implement relay economic terms inspection (available before connecting)",
         "Write unit tests for config parsing (with and without economic field), relay selection, and bootstrap validation",
         "Re-export RelayEconomicConfig from appropriate module"
@@ -9080,7 +9081,7 @@
         "Invariant 6 test: Create context with locked: false, update economic policy via governance — succeeds",
         "Invariant 6 test: Create context with locked: true, attempt economic policy update — rejected",
         "Invariant 7 test: Complete paid action, inspect relay-visible data — no payment metadata leaked outside encrypted envelope",
-        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-RELAYRES-013 deletes the check this criterion added. (was: Invariant 8 test: Validate SDK's bootstrap relay list includes at least one free relay (no economic config))",
+        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-368, which deletes `FALLBACK_RELAYS`, deletes the check this criterion added. (was: Invariant 8 test: Validate SDK's bootstrap relay list includes at least one free relay (no economic config))",
         "Invariant 9 test: Create paid context, configure auto-accept policy, receive invitation — invitation NOT auto-accepted",
         "Integration flow: create context with EconomicPolicy including per_message cost and PricingFormula",
         "Integration flow: register outlet with per-invocation cost in the context",
@@ -9089,7 +9090,7 @@
         "Integration flow: invoke paid outlet — cost includes context + outlet cost, receipt recorded",
         "Integration flow: dynamic pricing — increase SenderVelocity, verify cost increases at threshold boundaries",
         "Integration flow: anti-spam escalation — send messages at escalating rate, verify cost steps up per SenderVelocity thresholds",
-        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-RELAYRES-013 deletes the check this criterion added. (was: Integration flow: verify free relay exists in bootstrap list)",
+        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-368, which deletes `FALLBACK_RELAYS`, deletes the check this criterion added. (was: Integration flow: verify free relay exists in bootstrap list)",
         "All tests use TestAdapter — no real payment rails"
       ],
       "actionItems": [
@@ -9101,7 +9102,7 @@
         "Write integration flow test: full lifecycle from context creation through paid message and outlet invocation",
         "Write integration flow test: dynamic pricing with SenderVelocity escalation",
         "Write integration flow test: anti-spam cost escalation at threshold boundaries",
-        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-RELAYRES-013 deletes the check this criterion added. (was: Write integration flow test: free relay bootstrap list validation)",
+        "Withdrawn 2026-09-27: `19-economic-governance.md` §19.14 invariant 8 now states that no protocol rule requires a free relay, and whether the community relay list carries one is Limn's list policy (`18-addressability-and-deployment.md` §18.5.1); SCP-368, which deletes `FALLBACK_RELAYS`, deletes the check this criterion added. (was: Write integration flow test: free relay bootstrap list validation)",
         "Ensure all tests are #[tokio::test] async tests",
         "Ensure all tests use TestAdapter, not real payment rails"
       ],
@@ -10625,7 +10626,8 @@
         "`Recovery::begin` with a `RootRecovery` whose `kept_host_keys` names a key that is not `Current` in the `Host` role at the held head refuses with `IdentityError::HostKeyNotCurrent` (SCP-IDENT-1128), and one whose `kept_host_keys` names a `Current` host key for which the device holds no `OwnHostKeyRecord` naming that key and its installing event's digest refuses with `IdentityError::HostKeyForeign` (SCP-IDENT-1129), each before the `Composed` handle write and with zero sign calls: a test per case over a recording `KeyEventSigner`, and a test restores a device record that predates an `add_host_key` and asserts `HostKeyForeign` for the key that event installed (`09-security-model.md` §9.7.4.2 R10, §9.12)",
         "The display confirmation of a `RootRecovery` shows each kept `Host` entry with its `host_wrap_key` and the sequence of the event that installed it: a test asserts the displayed fields for a recovery keeping two host keys (`09-security-model.md` §9.7.4.2 R10)",
         "`IdentityError::HostKeyForeign` maps to code `SCP-IDENT-1129`: a test asserts the code (`03-identity.md` §3.10.10)",
-        "No unwrap() or expect() in library code"
+        "No unwrap() or expect() in library code",
+        "A composer whose retained log sits only on the custody the asserted compromise reached composes a `RootRecovery` from the chain it resolves under R11 and R12 from the fallback set, re-declares the service-key designation itself, takes no value from that chain, and keeps no operational key that custody held: a test composes on a device holding no retained log against a served chain whose service-key designation differs from the controller's and asserts the composed snapshot carries the controller's designation and a fresh `#active` (`09-security-model.md` §9.7.4.2 R10, §9.12 step 1)"
       ],
       "actionItems": [
         "Implement `begin` over a `SignerPlan`, and the handle re-read before signing and publishing.",
@@ -10667,7 +10669,7 @@
       "files": [
         "crates/scp-identity/src/continuity.rs"
       ],
-      "description": "Implement the third trigger `09-security-model.md` §9.11 states: a `Contested` verdict on an identifier the SDK already holds a standing for sets `PendingReverify`. §9.6.4 assigns the standing where the first resolution of an identifier returns `Contested`, and §9.11's gate list states what `PendingReverify` withholds. Resolution is SCP-241.",
+      "description": "Implement the third trigger `09-security-model.md` §9.11 states: a `Contested` verdict on an identifier the SDK already holds a standing for sets `PendingReverify`. §9.6.4 assigns the standing where the first resolution of an identifier returns `Contested`, and §9.11's gate list states what `PendingReverify` withholds. Resolution is SCP-378.",
       "acceptanceCriteria": [
         "A resolution returning `Contested` for an identifier whose standing is `Verified` sets `PendingReverify`: a test asserts it (`09-security-model.md` §9.11)",
         "A resolution returning `Contested` for an identifier whose standing is `Unresolved` sets `PendingReverify`: a test asserts it (`09-security-model.md` §9.11)",
@@ -10681,7 +10683,7 @@
         "Write the tests the acceptance criteria name."
       ],
       "blockedBy": [
-        "SCP-241"
+        "SCP-378"
       ],
       "sources": [
         {
@@ -11121,7 +11123,11 @@
           "section": "## 25.28 Pre-Rotation Commitment and Service Record Vectors (§9.7.4.2 definitions, `03-identity.md` §3.10.13)"
         }
       ],
-      "details": {}
+      "details": {
+        "superseded_by": [
+          "SCP-394"
+        ]
+      }
     },
     {
       "id": "SCP-309",
@@ -11412,20 +11418,19 @@
         "crates/scp-identity/src/lib.rs",
         "crates/scp-identity/src/error.rs"
       ],
-      "description": "The write API `03-identity.md` §3.10.10 declares. Every event that needs a root threshold is composed as a `PendingEvent`: `Identity::create` composes the inception event, `rotate_active` and `set_witnesses` each compose a `KeyState`, and `Recovery::begin` (SCP-305) composes the reveal-authorized events. Each holder of a named member calls `Identity::cosign`, and `Identity::attach` checks the signatures and publishes. SCP-008 implements the event composition these operations call. Every signing path signs only a `SigningChange`, which SCP-309's `HeldHead::check_next` builds against the head the signing device holds, through SCP-345's `KeyEventSigner` (`09-security-model.md` §9.7.4.2 R10).",
+      "description": "The write API `03-identity.md` §3.10.10 declares. Every event that needs a root threshold is composed as a `PendingEvent`: `Identity::create` composes the inception event, `rotate_active` composes a `KeyState`, and `Recovery::begin` (SCP-305) composes the reveal-authorized events. Each holder of a named member calls `Identity::cosign`, and `Identity::attach` checks the signatures and publishes. SCP-008 implements the event composition these operations call. Every signing path signs only a `SigningChange`, which SCP-309's `HeldHead::check_next` builds against the head the signing device holds, through SCP-345's `KeyEventSigner` (`09-security-model.md` §9.7.4.2 R10).",
       "acceptanceCriteria": [
-        "`Identity<S>` declares `create`, `rotate_active`, `set_witnesses`, `cosign`, `attach` and `abandon_pending` with the signatures `03-identity.md` §3.10.10 declares: a compile test calls each",
-        "A root threshold of 1 held by this SDK completes in one call: `Identity::create(config, SignerPlan::ThisSdk)`, `rotate_active(reason, SignerPlan::ThisSdk)` and `set_witnesses(.., SignerPlan::ThisSdk)` each return `EventOutcome::Published`, and `SignerPlan::ThisSdk` on an identity whose threshold this SDK's members do not meet returns `IdentityError::SignatureSetIncomplete`: a test per method and one for the shortfall (`03-identity.md` §3.10.10)",
+        "`Identity<S>` declares `create`, `rotate_active`, `cosign`, `attach` and `abandon_pending` with the signatures `03-identity.md` §3.10.10 declares: a compile test calls each",
+        "A root threshold of 1 held by this SDK completes in one call: `Identity::create(config, SignerPlan::ThisSdk)` and `rotate_active(reason, SignerPlan::ThisSdk)` each return `EventOutcome::Published`, and `SignerPlan::ThisSdk` on an identity whose threshold this SDK's members do not meet returns `IdentityError::SignatureSetIncomplete`: a test per method and one for the shortfall (`03-identity.md` §3.10.10)",
         "An organization identity with a 2-of-3 root held on three officers' devices is created: one officer calls `create` with `SignerPlan::Groups`, receives `EventOutcome::AwaitingSignatures`, two call `cosign` with their own custody, and `attach` publishes an inception event whose root group carries both signatures; a second test passes one signature and asserts `IdentityError::SignatureSetIncomplete` (SCP-IDENT-1112) and no publish (`03-identity.md` §3.10.10)",
         "`rotate_active(RotationReason::Routine, ..)` composes a `KeyState` that installs a fresh `#active` key and drops the replaced key as `Superseded`, and `RotationReason::Compromised` drops it as `Compromised{from: N}` with N equal to that event's own sequence: a test per reason asserts the replaced key's entry after `attach` (`03-identity.md` §3.10.10, `09-security-model.md` §9.7.4.2 R8)",
         "A `KeyState` the write API composes lists the entries it keeps `Current` in their existing order and then the entries it drops in their existing order: a test decodes the rotated snapshot and asserts that order (`09-security-model.md` §9.7.4.2 definitions)",
-        "`set_witnesses` composes a `KeyState` naming the given witness set and witnessing interval and changes no commitment: a test asserts the snapshot fields and the unchanged commitment (`09-security-model.md` §9.7.4.2 R1)",
         "`cosign` returns the `IndexedSignature` of the one named member its custody holds; a cancelled or failed passkey gesture returns `IdentityError::UserVerificationDeclined` (SCP-IDENT-1109), and a custody backend error returns `IdentityError::CustodySigningFailed` (SCP-IDENT-1111): a test per case (`03-identity.md` §3.10.10)",
         "`attach` publishes through `IdentityBackend::publish` and returns its `PublishOutcome`: a test asserts the per-entry list (`03-identity.md` §3.10.10)",
         "`cosign` and `attach` each refuse a `PendingEvent` whose `event_digest` differs from SHA-256 of its `preimage` with `IdentityError::PendingDigestMismatch` (SCP-IDENT-1114): a test per operation (`03-identity.md` §3.10.10)",
-        "`cosign`'s confirmation shows every field the event's kind carries: a test composes a `set_witnesses` event and asserts that the display lists the identifier, the sequence, the predecessor digest, each `Current` key with its role, each dropped key with its condition, the witness set and the seals (`09-security-model.md` §9.7.4.2 R10)",
+        "`cosign`'s confirmation shows every field the event's kind carries: a test composes a `rotate_active` `KeyState` and asserts that the display lists the identifier, the sequence, the predecessor digest, each `Current` key with its role, each dropped key with its condition, and the seals (`09-security-model.md` §9.7.4.2 R10)",
         "`create` and every composing method refuse a root set or next set of more than one member whose threshold is at or below half its size with `IdentityError::ThresholdAdmitsDisjointQuorums` (SCP-IDENT-1115), and accept a 3-of-4 set: a test per case (`09-security-model.md` §9.7.4.1)",
-        "One signing path: `Identity::cosign`, `Identity::attach`, and the `SignerPlan::ThisSdk` path of `create`, `rotate_active`, `set_witnesses` and recovery `begin` (SCP-305) each obtain a `SigningChange` first, `create` through `SigningChange::inception` and every other operation through `HeldHead::check_next`, and sign only through `KeyEventSigner::sign_change`; no public function in scp-identity, scp-ffi or any binding accepts key-event preimage bytes and returns a signature; `abandon_pending` makes no sign call: a test over a recording `KeyEventSigner` asserts zero `sign_change` calls across `abandon_pending` (`09-security-model.md` §9.7.4.2 R10)",
+        "One signing path: `Identity::cosign`, `Identity::attach`, and the `SignerPlan::ThisSdk` path of `create`, `rotate_active` and recovery `begin` (SCP-305) each obtain a `SigningChange` first, `create` through `SigningChange::inception` and every other operation through `HeldHead::check_next`, and sign only through `KeyEventSigner::sign_change`; no public function in scp-identity, scp-ffi or any binding accepts key-event preimage bytes and returns a signature; `abandon_pending` makes no sign call: a test over a recording `KeyEventSigner` asserts zero `sign_change` calls across `abandon_pending` (`09-security-model.md` §9.7.4.2 R10)",
         "`PendingEvent` carries `chain`, the encoded event units from the inception through the predecessor; `cosign` runs `validate_entry` over `chain` against `pending.identifier` and requires the outcome `Valid` with exactly one chain and no discard, then `HeldHead::check_next` on `pending.preimage`, checks `digest() == pending.event_digest` (SCP-IDENT-1114), checks that its custody key is a member of the group whose index it signs, and displays the event's effect before it signs: a test per check (`03-identity.md` §3.10.10)",
         "`attach` runs `validate_entry` over `chain` followed by the signed unit before it publishes, and publishes nothing on a discard: a test (`09-security-model.md` §9.7.4.2 R10)",
         "`IdentityError::IllegalKeyEvent { stage: CheckStep }`, SCP-IDENT-1117, is returned by `cosign` and `attach` and by the composers of SCP-006, SCP-008 and SCP-305: `cosign` with a `chain` carrying one flipped byte of Vector 41 returns 1117 or the resolve error and makes zero sign calls, and `cosign` on an A26 preimage returns 1117 and makes zero sign calls (`03-identity.md` §3.10.10)",
@@ -11444,11 +11449,13 @@
         "A composer's abandonment discards its `KeptComposition`: after `abandon_pending` on the composing device, `attach` on that `PendingEvent` with a full signature set refuses with `IdentityError::NoPendingSignature` (SCP-IDENT-1120) and publishes nothing, and a cosigner's record on another device still stands; a composer that holds no named member writes a `KeptComposition` of `KEPT_COMPOSITION_BYTES` before the composing method returns, and after a restart of the composing device `attach` publishes the composition; a test injects a crash after the write and before the return and asserts the record is present: a test per case (`09-security-model.md` §9.7.4.2 R10)",
         "The third exit moves the marker on `Confirmed` or `Adopted`, and under `Contested` for a reveal-authorized event only (crypto N9, N12): a test raises the check order so that the marked own event E fails and has the resolution with E's predecessor H as baseline return `Contested`, and asserts that the marker names H with mode `RevealOnly`, that `cosign` refuses a `KeyState` at H with `SigningBaseStale` (SCP-IDENT-1118) and zero sign calls, that after a restart of the device `cosign` still refuses a `KeyState` at H with `SigningBaseStale` and zero sign calls, and that a single-device identity then signs a `RootRecovery` at H; a second test has the resolution return `Inconclusive` and asserts the marker still names E and every sign call is refused with `SigningBaseStale`, and that a later resolution returning `Confirmed` at H moves the marker to H, the last accepted event, with mode `Any`, after which `cosign` signs a `KeyState` at H; a third test has the resolution return `Adopted` at a head above H that the raised check order accepts and asserts the marker moves to that head (`09-security-model.md` §9.7.4.2 R10)",
         "A device whose `cosign` released an `IndexedSignature` over an event that installs a `Host` entry writes an `OwnHostKeyRecord` for it when it adopts that event, and none when it adopts an event it did not sign: a test per case.",
-        "No unwrap() or expect() in library code"
+        "No unwrap() or expect() in library code",
+        "`Identity::signing_anchor(role) -> Result<SigningAnchor, IdentityError>` returns the identifier, the preimage digest of the latest state-carrying event at or before the `HeldHeadMarker`'s head, and the key that event's key state lists `Current` in `role`. Three tests: one per position of the marked head (on a `KeyState`, and on a `CommitmentRollover` above a `KeyState`, where the anchor is the `KeyState`); one showing that a signed but unadopted event moves no anchor; one showing that a device with no marker returns `IdentityError::NoAdoptedHead` (SCP-IDENT-1132) (`09-security-model.md` §9.7.4.2 R10, §9.7.1 log-anchored row)"
       ],
       "actionItems": [
-        "Implement `create`, `rotate_active` and `set_witnesses` as composers over SCP-008's event composition.",
+        "Implement `create` and `rotate_active` as composers over SCP-008's event composition.",
         "Implement `cosign` over a holder's own custody and `attach` with group verification.",
+        "Implement `signing_anchor` over the `HeldHeadMarker`.",
         "Write one test per acceptance criterion."
       ],
       "blockedBy": [
@@ -11468,40 +11475,44 @@
         {
           "file": ".docs/specs/17-persistence-and-storage.md",
           "section": "## 17.3 Key Convention"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.1 MLS-to-SCP Concept Mapping"
         }
       ],
       "details": {}
     },
     {
       "id": "SCP-313",
-      "title": "Wire the identity and recovery operations through Supervisor dispatch methods and pipeline assertions",
+      "title": "Wire the identity and recovery operations through the bridge instance's identity registry",
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "critical",
       "status": "pending",
       "files": [
-        "crates/scp-runtime/src/context/supervisor/supervisor.rs",
-        "crates/scp-runtime/src/context/supervisor/identity_actor.rs",
-        "crates/scp-runtime/src/context/supervisor/identity_actor/handlers.rs",
-        "crates/scp-runtime/src/context/supervisor/identity_helpers.rs",
+        "crates/scp-identity/src/registry.rs",
+        "crates/scp-identity/src/actor.rs",
+        "crates/scp-identity/src/actor/handlers.rs",
+        "crates/scp-ffi/common/src/bridge_instance.rs",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs",
         ".docs/standards/sdk-capability-matrix.json",
         "scripts/call-invariants-baseline.json"
       ],
-      "description": "Architecture slice S10. Each identity operation runs `dispatch_identity_*` on the instance's Supervisor, then the identity's actor mailbox in `crates/scp-runtime/src/context/supervisor/identity_actor.rs`, then its handler in `identity_actor/handlers.rs`, then the helper in `identity_helpers.rs`, which is generic over `B: IdentityBackend`; a dispatch with no subject actor goes to the `IdentityRegistry` (`03-identity.md` §3.10.10). SCP-371 owns create and load. A change to the local `#active` key fans out as an MLS Update to every context actor, and the self-observation cadence SCP-370 builds runs as a task of the identity actor. This satisfies the integration checklist's first and fourth checks for every operation `03-identity.md` §3.10.10 lists. Node backend execution plan code PR C16.",
+      "description": "Architecture slice S10. Each identity operation runs from the bridge export through `check_ready` to the bridge instance's `IdentityRegistry` method of the same operation, then to the identity's actor in the bridge instance and the `scp-identity` helper, which is generic over `B: IdentityBackend`; an operation with no subject actor runs in the registry (`03-identity.md` §3.10.10). SCP-371 owns create and load. A change to the local `#active` key fans out as an MLS Update to every context actor, and the self-observation cadence SCP-370 builds runs as a task of the identity actor. This satisfies the integration checklist's first and fourth checks for every operation `03-identity.md` §3.10.10 lists. Node backend execution plan code PR C16.",
       "acceptanceCriteria": [
-        "The Supervisor exposes `dispatch_identity_cosign`, `dispatch_identity_attach`, `dispatch_identity_rotate_active`, `dispatch_identity_set_witnesses`, `dispatch_identity_add_host_key`, `dispatch_identity_rotate_host_key`, `dispatch_identity_retire_host_key`, `dispatch_identity_abandon_pending`, `dispatch_identity_unfinished`, `dispatch_identity_abandon_unfinished`, `dispatch_identity_observe_self`, `dispatch_identity_witness_status`, `dispatch_identity_recovery_begin`, `dispatch_identity_recovery_resume`, `dispatch_identity_recovery_load_pending`, `dispatch_identity_recovery_abort`, `dispatch_identity_publish_service_record`, `dispatch_identity_private_append`, `dispatch_identity_private_sync`, `dispatch_identity_resolve`, `dispatch_identity_node_list`, `dispatch_identity_fallback_set`, `dispatch_identity_read_policy` and `dispatch_scpid_verify`, each calling `SupervisorHandle::live()` first and reaching, through the target `03-identity.md` §3.10.10's dispatch table names (the identity's actor or the registry), the helper in `identity_helpers.rs`; each returns `ContextError::Identity(IdentityError)` on an identity failure; `pipeline_wiring.rs` carries one assertion per method",
+        "The bridge instance's `IdentityRegistry` exposes `cosign`, `attach`, `rotate_active`, `add_host_key`, `rotate_host_key`, `retire_host_key`, `abandon_pending`, `unfinished`, `abandon_unfinished`, `observe_self`, `recovery_begin`, `recovery_resume`, `recovery_load_pending`, `recovery_abort`, `publish_service_record`, `private_append`, `private_sync`, `resolve`, `node_list`, `fallback_set`, `read_policy` and `scpid_verify`, each refusing with `IdentityError::InstanceShutDown` (SCP-IDENT-1131) once the bridge instance's shutdown begins and reaching, through the target `03-identity.md` §3.10.10's table names (the identity's actor or the registry), the `scp-identity` function that table names; each returns `IdentityError` on an identity failure; `pipeline_wiring.rs` carries `identity_export_calls_check_ready_then_registry` and `identity_registry_reaches_scp_identity` for every method (root `AGENTS.md` integration checklist item 1)",
         "A change to the local `#active` key sends an MLS Update to every context actor: a pipeline assertion covers the fan-out (`09-security-model.md` §9.7.4.2 R8)",
-        "The self-observation cadence SCP-370 builds runs once at actor spawn and then at least once per witnessing interval on the injected clock: `pipeline_wiring.rs` asserts that the tick reaches `dispatch_identity_observe_self` (`09-security-model.md` §9.7.4.2 R10)",
-        "Verifiers resolve identities through the registry's `dispatch_identity_resolve`, and `git grep -e DispatchDidResolver -e BridgeDidResolver -e IdentityBackedDidResolver -e ensure_did_resolver_initialized_on -- crates bindings` prints nothing; the call invariant on `ensure_did_resolver_initialized_on` in `sdk-capability-matrix.json` and its `call-invariants-baseline.json` entry are deleted with the function",
+        "The self-observation cadence SCP-370 builds runs once at actor spawn and then at least once per `SELF_OBSERVATION_INTERVAL` on the injected clock: `pipeline_wiring.rs` carries `identity_cadence_tick_reaches_observe_self` (`09-security-model.md` §9.7.4.2 R10)",
+        "Verifiers resolve identities through the registry's `resolve`, and `git grep -e DispatchDidResolver -e BridgeDidResolver -e IdentityBackedDidResolver -e ensure_did_resolver_initialized_on -- crates bindings` prints nothing; the call invariant on `ensure_did_resolver_initialized_on` in `sdk-capability-matrix.json` and its `call-invariants-baseline.json` entry are deleted with the function",
         "No `unwrap()` or `expect()` in library code",
         "Join admission reads the joiner's service record through `read_service_record` and runs the `09-security-model.md` §9.3.1 device-attestation reader (SCP-316) on it for the context being joined, and adds the reader's signal to the joiner's assessment; a test shows a context whose `require_device_attestation` is true admits a joiner whose entry reads `Verified` and refuses one whose entry reads `Absent`",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
-        "Add the dispatch methods, actor handlers and helpers for every operation in the list.",
+        "Add the registry methods, actor handlers and `scp-identity` helpers for every operation in the list.",
         "Add the key-change fan-out.",
-        "Add one pipeline assertion per dispatch method, plus the tick and the fan-out.",
+        "Add the pipeline assertions for every registry method, plus the tick and the fan-out.",
         "Delete the three string resolvers, `ensure_did_resolver_initialized_on`, their tests, and the call invariant with its baseline entry."
       ],
       "blockedBy": [
@@ -11510,7 +11521,6 @@
         "SCP-316",
         "SCP-371",
         "SCP-373",
-        "SCP-380",
         "SCP-388"
       ],
       "sources": [
@@ -11554,11 +11564,11 @@
         "scripts/ffi-export-allowlist.json",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "Architecture slice S11. PyO3, UniFFI and napi export identical identity and recovery functions, each calling `check_ready` before its Supervisor dispatch (`03-identity.md` §3.10.10). Every name-bound enumeration keeps the spec's PascalCase in every language. `identity_create` and `identity_load` belong to SCP-372, and the SDK wrappers, the conformance fixture and the capability-matrix rows moved to SCP-379. This satisfies the integration checklist's second check. Node backend execution plan code PR C17.",
+      "description": "Architecture slice S11. PyO3, UniFFI and napi export identical identity and recovery functions, each calling `check_ready` and then the bridge instance's registry method of the same operation (`03-identity.md` §3.10.10). Every name-bound enumeration keeps the spec's PascalCase in every language. `identity_create` and `identity_load` belong to SCP-372, and the SDK wrappers, the conformance fixture and the capability-matrix rows moved to SCP-379. This satisfies the integration checklist's second check. Node backend execution plan code PR C17.",
       "acceptanceCriteria": [
-        "PyO3, UniFFI and napi each export `identity_cosign`, `identity_attach`, `identity_rotate_active`, `identity_set_witnesses`, `identity_add_host_key`, `identity_rotate_host_key`, `identity_retire_host_key`, `identity_abandon_pending`, `identity_unfinished`, `identity_abandon_unfinished`, `identity_observe_self`, `identity_witness_status`, `identity_publish_service_record`, `identity_private_append`, `identity_private_sync`, `identity_resolve`, `identity_node_list`, `identity_fallback_set`, `identity_read_policy`, the `recovery_*` functions (`recovery_begin`, `recovery_resume`, `recovery_load_pending` and `recovery_abort`) and `scpid_verify`, each calling `check_ready` and then the Supervisor dispatch of the same operation, where `identity_cosign` takes a `PendingEvent` including `chain` and no bridge exports a key-event signer over raw bytes: `ffi_conformance.rs` asserts each export on each bridge, and `check_ready_coverage.rs` carries one assertion per bridge that every `identity_*` export and `scpid_verify` calls `check_ready`",
+        "PyO3, UniFFI and napi each export `identity_cosign`, `identity_attach`, `identity_rotate_active`, `identity_add_host_key`, `identity_rotate_host_key`, `identity_retire_host_key`, `identity_abandon_pending`, `identity_unfinished`, `identity_abandon_unfinished`, `identity_observe_self`, `identity_publish_service_record`, `identity_private_append`, `identity_private_sync`, `identity_resolve`, `identity_node_list`, `identity_fallback_set`, `identity_read_policy`, the `recovery_*` functions (`recovery_begin`, `recovery_resume`, `recovery_load_pending` and `recovery_abort`) and `scpid_verify`, each calling `check_ready` and then the registry method of the same operation, where `identity_cosign` takes a `PendingEvent` including `chain` and no bridge exports a key-event signer over raw bytes: `ffi_conformance.rs` asserts each export on each bridge, and `check_ready_coverage.rs` carries one assertion per bridge that every `identity_*` export and `scpid_verify` calls `check_ready`",
         "Withdrawn 2026-11-02: moved to SCP-379, the SDK wrapper story. (was: Each SDK wraps each export under the name the shared scaffold's naming table gives: a test per SDK calls each wrapper)",
-        "`EntryReach`, `ChainRelation`, `ExtendingAct`, `EntryResult`, `NotSentReason`, `RecoveryPhase`, `RecoveryKind`, `ComposingDevice`, `SignatureGroup`, `SignerPlan`, `EventOutcome`, `RotationReason`, `ResolutionVerdict`, `CheckStep`, `OwnDiscardClass`, `StandingCommitment`, `KeyStateView`, `WitnessChoice` and `WitnessAnswerKind`, with `RecoveryPhase` including `Discarded` and `Lost`, carry their spec variant names verbatim in every SDK, and `NodeUrl` crosses every bridge as a string validated at the bridge by `NodeUrl`'s constructor: a conformance test compares the variant names across the five languages (`03-identity.md` §3.10.10)",
+        "`EntryReach`, `ChainRelation`, `ExtendingAct`, `EntryResult`, `NotSentReason`, `RecoveryPhase`, `RecoveryKind`, `ComposingDevice`, `SignatureGroup`, `SignerPlan`, `EventOutcome`, `RotationReason`, `ResolutionVerdict`, `CheckStep`, `OwnDiscardClass`, `StandingCommitment`, `KeyStateView` and `HeadProvenance`, and the fields of `IdentityForkObserved`, with `RecoveryPhase` including `Discarded` and `Lost`, carry their spec variant names verbatim in every SDK, and `NodeUrl` crosses every bridge as a string validated at the bridge by `NodeUrl`'s constructor: a conformance test compares the variant names and `IdentityForkObserved`'s fields across the five languages (`03-identity.md` §3.10.10)",
         "Withdrawn 2026-11-02: moved to SCP-379, the SDK wrapper story. (was: One conformance fixture of identity operations replays in Rust, Python, TypeScript, Swift and Kotlin with identical results)",
         "Withdrawn 2026-11-02: moved to SCP-379, the SDK wrapper story. (was: The SDK capability matrix lists every operation above for every SDK)",
         "UniFFI's `recovery_*` path takes a host's `SyncedStoreProvider` and `CredentialBlobProvider` and builds the store set's members from them: `PlatformAccountSlot::Present` over a `SyncedStoreMember` only on a host whose row of the `09-security-model.md` §9.7.4.2 R10 platform-account host table is Present, the row's absence reason otherwise, and the `largeBlob` member as a `CredentialBlobMember` where the host reaches the credential's `largeBlob` store, each member holding no credential, so that it reads and writes only the credential the store set passes from its own lease on each call; `pipeline_wiring.rs` asserts that path (`09-security-model.md` §9.7.4.2 R10)",
@@ -11571,7 +11581,7 @@
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
-        "Add the bridge exports, each calling `check_ready` before its dispatch.",
+        "Add the bridge exports, each calling `check_ready` and then the registry method.",
         "Update `ffi_conformance.rs`, `check_ready_coverage.rs` and `bridge-aliases.json` with the new operations.",
         "Delete the DHT exports with their conformance cases, aliases, allowlist entries and the `dht_backend` matrix row."
       ],
@@ -11635,28 +11645,28 @@
         "`grep -rn -i 'ed25519' crates/scp-platform/src` prints nothing",
         "A UCAN carries an ES256 signature: a round-trip test signs a UCAN with a P-256 key and verifies it (`09-security-model.md` §9.5)",
         "`PushRegistration::registrant` and `PushDeregistration::registrant` hold the `Identifier` SCP-308 defines, encoded as the 56-byte `scp:` text form, and the push store and the push golden vectors carry that form; the `SCP-PUSH-REGISTER-V1:` and `SCP-PUSH-DEREGISTER-V1:` separators are unchanged (`22-human-readable-addressing.md` §22.11.4, `09-security-model.md` §9.5.2)",
-        "`KelPushVerifier::verify(&self, message: PushMessage<'_>, node: &NodeAddress)` replaces the refuse-all stub PUSH-005 left: it resolves the registrant through SCP-378's `resolve` and verifies the message's signature, over the SHA-256 of `PushMessage::signing_bytes(node)`, against the `#active` key `Current` in the `ResolvedState` the `ResolutionOutcome` carries. `node` is the `NodeAddress` of the context's current `ContextNodeAddress`, verified under the context's `ContextOperatorBinding`, from which the node derived the push routing ID the PUBLISH arrived at, and never a value the message carries (`10-infrastructure-and-self-hosting.md` §10.7.1 step 3, `09-security-model.md` §9.5.2). A test accepts a registration and a deregistration signed by the `#active` key of a valid chain, and returns the registrant. A test accepts one signed by the `#active` key of a chain whose later event was discarded (a served chain [Vector 41, C16-on-V41], verified under Vector 41's `#active`). It refuses, each with the named `PushVerifyError` variant: a signature by a key the resolved state holds `Superseded`, `Retired` or `Compromised` → `NotCurrentActive`; a resolution whose verdict is `Invalid` (a defective inception) → `IdentifierUnresolvable`; a resolution that carries no key state on any other verdict (`Inconclusive` of any cause, including every source answering empty, and `Contested`, `Discarded`), or a `ResolvedState` that is no longer fresh → `KeyStateUnavailable`, which the push gate answers with its retryable code `5004`; a signature that does not verify under the `#active` key → `SignatureInvalid`; a registration signed for node A and verified with node B's `NodeAddress` → `SignatureInvalid`; a message that does not decode → `Malformed`; and a verifier constructed with no resolver → `VerifierUnavailable`. One test per case (`22-human-readable-addressing.md` §22.11.4, `09-security-model.md` §9.5.2, §9.7.4.2 R8, R14)",
+        "`KelPushVerifier::verify(&self, message: PushMessage<'_>, node: &NodeAddress)` replaces the refuse-all stub PUSH-005 left: it resolves the registrant through SCP-378's `resolve` and verifies the message's signature, over the SHA-256 of `PushMessage::signing_bytes(node)`, against the `#active` key `Current` in the `ResolvedState` the `ResolutionOutcome` carries. `node` is the `NodeAddress` that the context's latest accepted address record names (`05-contexts.md` §5.16.5, \"Address record\"), from which the node derived the push routing ID the PUBLISH arrived at, and never a value the message carries (`10-infrastructure-and-self-hosting.md` §10.7.1 step 3, `09-security-model.md` §9.5.2). A test accepts a registration and a deregistration signed by the `#active` key of a valid chain, and returns the registrant. A test accepts one signed by the `#active` key of a chain whose later event was discarded (a served chain [Vector 41, C16-on-V41], verified under Vector 41's `#active`). It refuses, each with the named `PushVerifyError` variant: a signature by a key the resolved state holds `Superseded`, `Retired` or `Compromised` → `NotCurrentActive`; a resolution whose verdict is `Invalid` (a defective inception) → `IdentifierUnresolvable`; a resolution that carries no key state on any other verdict (`Inconclusive` of any cause, including every source answering empty, and `Contested`, `Discarded`), or a `ResolvedState` that is no longer fresh → `KeyStateUnavailable`, which the push gate answers with its retryable code `5004`; a signature that does not verify under the `#active` key → `SignatureInvalid`; a registration signed for node A and verified with node B's `NodeAddress` → `SignatureInvalid`; a message that does not decode → `Malformed`; and a verifier constructed with no resolver → `VerifierUnavailable`. One test per case (`22-human-readable-addressing.md` §22.11.4, `09-security-model.md` §9.5.2, §9.7.4.2 R8, R14)",
         "`PreRotationCustody`, `store_committed_pre_rotation_key`, `destroy_after_migration` and `PreRotationKeyHandle` are absent: `git grep -n` for each name under `crates/` prints nothing",
         "Body (`09-security-model.md` §9.5.2, ADR-066 decision 40): `KeyPackageAttestation` carries `active_key: [u8; 33]` and `active_key_algorithm` at preimage positions 7 and 8, under `\"SCP-KEYPACKAGE-ATTESTATION-V1:\"`. Tests: a round trip; rejection of algorithm `0x02`, of a body truncated inside `active_key`, and of trailing bytes; a one-byte flip of `active_key` fails verification; `spec_vector37_matches` (411/445, `25-test-vectors.md` Vector 37). Mutant: the decoder accepts any algorithm",
         "Minters and capabilities (`05-contexts.md` §5.13.3, `09-security-model.md` §9.7.1 checks 4a and 4b): at each minter (`create_group`, KeyPackage store and replenish, the Update leaf, and the PyO3, napi and UniFFI self-join), a test asserts `active_key == custody.public_key(handle)` for the handle that signed, that `capabilities.proposals` lists `0xF000`, and that `capabilities.extensions` lists `0xFF01` and `0xFF02`. `create_group_inner` (`crates/scp-mls/src/group.rs`) lists `0xFF01` and `0xFF02` as extension types and `0xF000` as a proposal type in `RequiredCapabilities`, and the module comment in `crates/scp-mls/src/context_extension.rs` that calls a `0xFF02` entry redundant is rewritten to cite RFC 9420 §7.3 and §11.1, quoted from the RFC text. A Commit receiver rejects an Add whose KeyPackage lacks `0xF000` (check 4b) and one whose leaf lacks `0xFF02`; an Update whose new leaf drops `0xFF02` from its capabilities is rejected; a GroupContextExtensions proposal that changes `RequiredCapabilities`, or that adds a second context extension type of a known rule set, is rejected; a Welcome whose GroupContext carries two context extension types of known rule sets is refused. Mutants: write a fixed key; omit `0xF000`; omit `0xFF02` from `RequiredCapabilities`",
-        "`KeyHistoryAdvance` (`09-security-model.md` §9.7.1 'Key positions are group state', §9.7.4.2 R6): each test runs at two receivers, and both reach the same verdict. An Inception where no position exists is accepted, and one where a position exists is rejected; an Extend of the head is accepted; a frame that attaches to no held chain is rejected; an event with a bad signature, or with a copy-level defect, is rejected (no skip inside a proposal); X's position is Linear at 9, a frame holding X's honest event 10 is an Extend, the position becomes Linear at 10, and no frame can make that event contest X; a frame whose first event equals the held event at its sequence is rejected; ranking trace: X's chain at 5 commits C5, branch T is a rank-3 event at 6, branch H is an interaction event at 6 then a C5-revealing rotation at 7 with a root signature, presenting H against held T records H Linear, presenting T against held H is rejected as beaten, and both receivers reach the result R6 gives, never a tie; a rank-3 tie records Contested with `contested_since` equal to the sending epoch; a third branch on a Contested position that R6 ranks above both heads makes the position Linear; a ninth tied head is rejected, and a dominating branch at eight heads is accepted; two advances for one identifier in one Commit apply in proposal order, and one `KeyPositionRecorded` leaf records the result; `MAX_KEY_ADVANCES_PER_COMMIT` + 1 advances are rejected, and so are bodies totalling `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` + 1 bytes; an advance for an identity with no leaf is rejected from a committer without `member:invite`, and accepted from one with it; a 2,000-event history is staged over successive Commits, and the Add follows. Unadopted tie: member M holds X's rank-3 tie and has adopted neither suffix, M commits the divergence, and both receivers record X Contested. Two-head leaf: the two-head `KeyPositionRecorded` leaf matches `25-test-vectors.md` Vector 80 byte for byte, and a Commit whose leaf lists the same heads in descending order is rejected. `EventType::KeyPositionRecorded` is tag 80 in `scp-event-log`, matching row 80 of the `25-test-vectors.md` Vector 32 tag table, which the same change adds. Held set: a `MemberLeft` for X makes X's position unheld at that Commit, both receivers delete X's bytes and keep X's head digests; a staged position stays held until `pending_since` + `MAX_STAGED_EPOCHS`, and then both receivers delete its bytes at the same Commit; a fourteenth position pending with one `staged_by` is rejected. Re-presentation: on an unheld Contested position with two heads, a re-presentation from inception over three Commits re-attaches at the Commit whose `presented` chains hold both heads; a frame with `s` = 0 on a held position is rejected. Leaf-key rule and current: on a fixture position, a leaf whose attested key is `Current` at the head in `#active` is current, one whose key is `Superseded` is stale, and with the position Contested, or with `presented` non-empty, no leaf is current. Cut off by a recovery: X holds leaves L1 under key K (installed at `seq` 4) and L2 under K′ (installed at `seq` 9); X's `RootRecovery` at `seq` 11 re-lists K `Current`; a member other than X commits the recovery with no confirmation; both receivers make L1 and L2 stale; an UpdatePath or Update that replaces either by a leaf attested under K or K′ is rejected; an Add, a reset re-add, an own-device Add and an external re-seat of a leaf under K after the recovery are each rejected; L2's device then commits a key-position Commit carrying X's advance through K″ (installed at `seq` 12), a confirmation at `seq` 12, and L2's replacement attested under K″, both receivers accept it, and the new leaf is current. Recovery rule: with `confirmed` at 11, a leaf whose key was installed at `seq` 12 is current at both receivers, and with `confirmed` absent, or below 11, it is not. Per leaf: two leaves of X under different keys, one `Current` and one `Superseded` at the head, get different verdicts at both receivers, and placing one leaf changes no other leaf's verdict. Winning branch: a winning branch with no `RootRecovery` that still lists the attested key `Current` keeps the leaf current, and a leaf whose key was installed only on the losing branch is stale. Displaced: X's position is Linear with head H6 at `seq` 6 and L1's key K is `Current` there; a Divergence at `seq` 4, whose branch rotates K away, wins under R6 and removes H6; both receivers set `displaced_at` and `displaced_top` to 3, and L1 is displaced; while the range is recorded, a Remove of L1 is rejected, whether a `member:remove` holder or an own-device Commit sends it; a confirmation above `seq` 3 clears both fields, L1 is then stale, and its Remove is accepted after `LEAF_REPLACEMENT_GRACE`; a leaf whose key the winning branch still lists `Current` stays current. The range survives a second displacement: the winning branch is then forked at `seq` 8 and the new branch outranks it; both receivers record `displaced_at` 3 and `displaced_top` 7; L1 is still displaced and its Remove is rejected; a leaf whose key was installed at `seq` 5 on the first winner's branch, and which the second ranking took away, is displaced too; a confirmation at `seq` 5 leaves the range in place, and one at `seq` 9 clears it; an Add of X while the range is recorded is rejected. No capability: a structural test pins that the advance verifier and the standing function take no resolver, `IdentityBackend`, clock or relay parameter. Mutants: rank by the first event after the shared prefix; rank by head sequence; accept a frame whose first event equals the held one; sort `heads` by `seq`; read the key's first `Current` event in place of its installing event; accept `confirmed` below the recovery; accept a cut-off leaf's replacement by a leaf that is not current; compute standing per identity rather than per leaf; keep bytes for an unheld position; rank `presented` tips before they re-attach; skip the per-stager cap; overwrite `displaced_at` with a later fork point; clear the range on a confirmation below `displaced_top`; leave a displaced leaf ungated",
-        "Leaf entry against the position (`09-security-model.md` §9.7.1 'Verification (MUST)'): (a) a leaf whose `active_key` is `Current` at the position is accepted; (b) one that is `Superseded` at the position is rejected; (c) an Update whose `active_key` is current only after the same Commit's Extend is accepted, and is rejected without that Extend; (d) a contested identity's key-keeping Update is accepted, its key-changing Update is rejected, and its Add is rejected; (e) a replacement that reuses `signature_key` is rejected, by UpdatePath and by Update proposal (check 4a), a leaf replaced in epoch e and a re-added leaf that reuses an old `signature_key` while e is retained resolve to the right `(epoch, leaf_index)` entries, and every Update site in `crates/scp-mls/src/ratchet.rs` generates a new signer, a test that fails on the current `propose_update`; (f) the seven binding refusals (signature by another key, mismatched `signature_key`, `encryption_key`, `0xFF01`, `did`, `signing_key_id`, `expires_at <= issued_at`), each at a Commit receiver for an Add and for an Update; (g) an Add of an identity whose head chain carries an abandoning `CommitmentRollover` is rejected, and that identity's leaves are stale from the recording Commit; (h) re-attach: after X leaves, an Add of X whose re-presented chain holds X's recorded head re-attaches and is accepted without a confirmation; (i) re-seat below the head: X's recorded head is on a branch that X's later chain diverges below, an Add of X whose `presented` tip is that later chain's tip is rejected while the position has no `confirmed`, and it is accepted when a `member:invite` holder's earlier advance recorded a `FallbackConfirmation` of that tip; after the Add both receivers hold `heads` equal to the confirmed tip, `presented` empty, `pending_since` and `staged_by` cleared, and the new leaf current; the same Add from a committer without `member:invite` is rejected; (j) every leaf-placing path (Add, reset re-add, own-device Add, UpdatePath, Update, external re-seat) runs the same current check, and a test per path places a leaf that fails each condition of 'Current' in turn and is rejected at both receivers. A structural test pins that the leaf-entry function takes no resolver and no clock. Mutants: replace the position read with `Ok`; key the map by `signature_key`; accept a below-head re-seat with no `confirmed`; leave the old heads after the re-seat; let a confirmation advance on an unheld position pass without `member:invite`; skip the current check on one path",
+        "`KeyHistoryAdvance` (`09-security-model.md` §9.7.1 'Key positions are group state', §9.7.4.2 R6): each test runs at two receivers, and both reach the same verdict. An Inception where no position exists is accepted, and one where a position exists is rejected; an Extend of the head is accepted; a frame that attaches to no held chain is rejected; an event with a bad signature, or with a copy-level defect, is rejected (no skip inside a proposal); X's position is Linear at 9, a frame holding X's honest event 10 is an Extend, the position becomes Linear at 10, and no frame can make that event contest X; a frame whose first event equals the held event at its sequence is rejected; ranking trace: X's chain at 5 commits C5, branch T is a rank-3 event at 6, branch H is an interaction event at 6 then a C5-revealing rotation at 7 with a root signature, presenting H against held T records H Linear, presenting T against held H is rejected as beaten, and both receivers reach the result R6 gives, never a tie; a rank-3 tie records Contested with `contested_since` equal to the sending epoch; a third branch on a Contested position that R6 ranks above both heads makes the position Linear; a ninth tied head is rejected, and a dominating branch at eight heads is accepted; two advances for one identifier in one Commit apply in proposal order, and one `KeyPositionRecorded` leaf records the result; `MAX_KEY_ADVANCES_PER_COMMIT` + 1 advances are rejected, and so are bodies totalling `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` + 1 bytes; an advance for an identity with no leaf is rejected from a committer without `member:invite`, and accepted from one with it; a 2,000-event history is staged over successive Commits, and the Add follows. Unadopted tie: member M holds X's rank-3 tie and has adopted neither suffix, M commits the divergence, and both receivers record X Contested. Two-head leaf: the two-head `KeyPositionRecorded` leaf matches `25-test-vectors.md` Vector 80 byte for byte, and a Commit whose leaf lists the same heads in descending order is rejected. `EventType::KeyPositionRecorded` is tag 80 in `scp-event-log`, matching row 80 of the `25-test-vectors.md` Vector 32 tag table, which the same change adds. Held set: a `MemberLeft` for X makes X's position unheld at that Commit, both receivers delete X's bytes and keep X's head digests; a staged position stays held until `pending_since` + `MAX_STAGED_EPOCHS`, and then both receivers delete its bytes at the same Commit; a fourteenth position pending with one `staged_by` is rejected. Re-presentation: on an unheld Contested position with two heads, a re-presentation from inception over three Commits re-attaches at the Commit whose `presented` chains hold both heads; a frame with `s` = 0 on a held position is rejected. Leaf-key rule and current: on a fixture position, a leaf whose attested key is `Current` at the head in `#active` is current, one whose key is `Superseded` is stale, and with the position Contested, or with `presented` non-empty, no leaf is current. Cut off by a recovery: X holds leaves L1 under key K (installed at `seq` 4) and L2 under K′ (installed at `seq` 9); X's `RootRecovery` at `seq` 11 re-lists K `Current`; a member other than X commits the recovery; both receivers make L1 and L2 stale; an UpdatePath or Update that replaces either by a leaf attested under K or K′ is rejected; an Add, a reset re-add, an own-device Add and an external re-seat of a leaf under K after the recovery are each rejected; L2's device then commits a key-position Commit carrying X's advance through K″ (installed at `seq` 12) and L2's replacement attested under K″, both receivers accept it, and the new leaf is current. Recovery rule: with X's `RootRecovery` at `seq` 11 on the head chain, a leaf whose key was installed at `seq` 12 is current at both receivers, and one whose key was installed at `seq` 9 is not. Per leaf: two leaves of X under different keys, one `Current` and one `Superseded` at the head, get different verdicts at both receivers, and placing one leaf changes no other leaf's verdict. Winning branch: a winning branch with no `RootRecovery` that still lists the attested key `Current` keeps the leaf current, and a leaf whose key was installed only on the losing branch is stale. Lost branch: X's position is Linear with head H6 at `seq` 6 and L1's key K is `Current` there; a Divergence at `seq` 4, whose branch rotates K away, wins under R6 and removes H6; both receivers make L1 stale at that Commit, and a leaf whose key the winning branch still lists `Current` stays current. No capability: a structural test pins that the advance verifier and the standing function take no resolver, `IdentityBackend`, clock or relay parameter. Mutants: rank by the first event after the shared prefix; rank by head sequence; accept a frame whose first event equals the held one; sort `heads` by `seq`; read the key's first `Current` event in place of its installing event; accept a leaf whose key was installed below the latest `RootRecovery`; accept a cut-off leaf's replacement by a leaf that is not current; compute standing per identity rather than per leaf; keep bytes for an unheld position; rank `presented` tips before they re-attach; skip the per-stager cap",
+        "Leaf entry against the position (`09-security-model.md` §9.7.1 'Verification (MUST)'): (a) a leaf whose `active_key` is `Current` at the position is accepted; (b) one that is `Superseded` at the position is rejected; (c) an Update whose `active_key` is current only after the same Commit's Extend is accepted, and is rejected without that Extend; (d) a contested identity's key-keeping Update is accepted, its key-changing Update is rejected, and its Add is rejected; (e) a replacement that reuses `signature_key` is rejected, by UpdatePath and by Update proposal (check 4a), a leaf replaced in epoch e and a re-added leaf that reuses an old `signature_key` while e is retained resolve to the right `(epoch, leaf_index)` entries, and every Update site in `crates/scp-mls/src/ratchet.rs` generates a new signer, a test that fails on the current `propose_update`; (f) the seven binding refusals (signature by another key, mismatched `signature_key`, `encryption_key`, `0xFF01`, `did`, `signing_key_id`, `expires_at <= issued_at`), each at a Commit receiver for an Add and for an Update; (g) an Add of an identity whose head chain carries an abandoning `CommitmentRollover` is rejected, and that identity's leaves are stale from the recording Commit; (h) re-attach: after X leaves, an Add of X whose re-presented chain holds X's recorded head re-attaches and is accepted; (i) re-seat below the head: X's recorded head is on a branch that X's later chain diverges below, an Add of X whose `presented` tip is that later chain's tip is accepted from a committer holding `member:invite`; after the Add both receivers hold `heads` equal to that tip, `presented` empty, `pending_since` and `staged_by` cleared, and the new leaf current; the same Add from a committer without `member:invite` is rejected; (j) every leaf-placing path (Add, reset re-add, own-device Add, UpdatePath, Update, external re-seat) runs the same current check, and a test per path places a leaf that fails each condition of 'Current' in turn and is rejected at both receivers. A structural test pins that the leaf-entry function takes no resolver and no clock. Mutants: replace the position read with `Ok`; key the map by `signature_key`; accept a below-head re-attach from a committer without `member:invite`; leave the old heads after the re-attach; skip the current check on one path",
         "No split (`09-security-model.md` §9.7.1 'The attested key is group state'): members A, B, C and D; B and D privately adopt X's rotation, and A and C do not; X's old-key Update is accepted by all four; B commits the Extend; X's old leaf becomes stale at all four in the same epoch, and a later old-key Update is rejected by all four. A test gives one member a resolver that returns a newer head, and asserts that its Commit verdicts equal the others' on 100 random Commits. Mutant: let the leaf check consult the member's resolver",
         "Tree installer (`09-security-model.md` §9.7.1 'Verification (MUST): a member that installs a tree it did not build'): every test runs with the chains served by fixture nodes. Joins that must succeed: a valid tree whose chains the joiner fetches by recorded digest, including pending positions of identities that hold no leaf, and unheld positions that need no bytes; a node that serves events beyond a recorded `seq`, where the joiner installs the recorded position only and commits nothing from those events; a node that serves a forged event under a recorded digest, where the joiner ignores it, fetches from a second node, and joins; a real Contested position, whose branch frames arrive with the group state and verify, then a later advance that resolves it, after which the losing branch's frames are gone from every member's state; a Contested position whose branches no node serves, where the joiner verifies them from the group-state frames, installs, holds that identity's leaves unverified, and reaches every existing member's position; a stale leaf held as stale, a contested leaf as unverified, a leaf cut off by a recovery as stale, and a leaf current under the recovery rule as current, matching the existing members. Joins that must be refused, each with the typed error naming the identifier: a GroupInfo whose `key_positions_hash` mismatches; a held Linear chain that no node serves by the Welcome's TTL end, refused at the TTL end and not before; a forged genesis Linear position, whose head digest names no fetchable chain (an attacker-created context with an invented key for X); a Contested position with a fabricated branch, whose events carry no valid signature under the identity's keys at the fork point, recorded by a sole creator at epoch 1 with Y joining later; a Contested position whose group-state frames are missing; a Contested position whose two branches name different fork points; a Contested position whose branch ends at no recorded head; a Contested position whose fetched heads do not tie under R6, or whose `contested_since` is absent. Recording: an advance that makes a position Contested with a fabricated branch is rejected at two receivers, including when the committer is the only other identity's creator; one carrying a real branch by value is accepted; a branch longer than one Commit's advance bytes is recorded across two Commits, and both receivers hold the same frames. Restart: a restarted member client whose kept state lacks the chain bytes of one held position fetches that chain by recorded digest before it verifies a chain entry, one that holds every chain fetches nothing, and one that cannot fetch a held Linear chain submits nothing and shows no group state. Refusal paths: the first-time joiner's refusal sends exactly one self-Remove proposal; the re-add and fast-forward joiners and the re-seated member discard the Welcome, and a running context in `Import` mode installs nothing and starts nothing. Mutants: skip the hash check; keep an event beyond a recorded `seq`; accept a fetched event whose digest does not match; fetch a Contested branch from nodes; require bytes for an unheld position; refuse on the first node that fails; accept a Contested position whose branch frames are not verified",
         "In-group signatures (`09-security-model.md` §9.7.1 'The attested key is group state', §9.7.4.2 R8 tree-key arm): (a) for each separator the R8 class table assigns to the tree-key arm, three tests: a payload signed under K′ before X's rotation Commit is rejected; one signed under K after that Commit is rejected; one from X's old leaf decrypted under the epoch before the Commit is accepted when the receiver processes it before merging the Commit, and rejected when the receiver processes it after. (b) A structural test pins that no tree-key verifier takes a resolver or `IdentityBackend`. (c) Sender binding: Y's MLS message carrying a payload whose signer is X is rejected for every direct separator, and a forwarded UCAN and a forwarded receipt take their class arm. (d) The leaf map: a late message; after a restart, a map exists exactly for the epochs whose secrets openmls's `MessageSecretsStore` kept, and a message under an evicted epoch fails to decrypt before any map lookup; the map and the secrets are written in one transaction, so an injected failure between them leaves neither; with a crash injected after F's merge transaction commits, the restarted member holds every closing mark F caused, and with one injected before, it holds F unmerged and no mark; a message decrypted before F and verified after F's merge is rejected, because the held message reads the live entry by `(epoch, leaf_index)`; pruning with the epoch's secrets; a lookup with no entry rejects; a closed entry rejects. (e) A stale leaf's direct sends are rejected from the recording Commit, and accepted before it. Mutants: skip closing; write the marks outside F's transaction; store a copy of the entry with a held message; persist the map past its epoch's secrets",
         "Contested content (`09-security-model.md` §9.7.1): two members, A and B; A holds X's tie privately, without having adopted it, before any Commit records it; both accept X's in-group envelope; A commits the divergence as a learner at its slot; after that Commit, both report `Invalid{NoPreforkBasis}` for X's envelopes under later epochs, and both accept the envelope they accepted earlier from the epoch before; a joiner installed after the Commit reads the same anchor from `contested_since`. Mutants: anchor on the member's own observation; restore the adoption gate on sending",
         "Stale leaf and step 1a (`09-security-model.md` §9.12 '1a. Removal of a stale leaf'): (a) after the Extend, the stale leaf's governance-leaf signatures fail, and its only accepted Commit is its replacement with a current leaf; (b) a key-keeping Update of a stale leaf is rejected; (c) X has two devices whose leaves are attested under X's shared `#active`, D1's rotation Commit replaces D1's leaf, D2's leaf goes stale, D2's leaf gets a Remove proposal when its grace ends, and D1's leaf gets none; (d) a member without `member:remove` proposes and never commits the Remove; (e) after that Remove, D1 re-adds D2's new leaf by an own-device Commit, both receivers derive nothing, and X keeps its role; (f) with per-device keys simulated by a fixture leaf-key rule that names a per-device role, revoking D2's key makes only D2's leaf stale, and D1 removes it by an own-device Commit at once. Mutant: count a key-keeping replacement as replacing",
         "Sender hold (`09-security-model.md` §9.7.1 'A rotated device commits at once'): after a local rotation, the device's first in-group act in each context is its own key-position Commit carrying its advance and its leaf's replacement; it sends no `#active`-signed message before that Commit merges, and afterwards it sends the queue under K′. With every node unreachable, the device does not publish, adopts nothing, and commits nothing, and the hold persists; once publication succeeds, it commits. A receiver with no node access accepts that Commit, which shows that no verdict reads publication. The queue persists across a restart; overflow raises `QueueOverflow`",
-        "Learner commits (`09-security-model.md` §9.7.1, learner slots and `KEY_ADVANCE_WINDOW`): idle context: after an Add of X whose position predates X's rotation, no other Commit follows, and the lowest-slotted online member that resolves the rotation commits it within `KEY_ADVANCE_WINDOW` plus one Commit, with no capability. Anchor and window: each learner's slot is `t₀ + ⌊r × 295 / n⌋` modulo the window, from the merge of its current epoch's Commit; a test with n = 96 and r = 95 commits within 295 s, and a test with n = 10,000 commits within 295 s. Three learners, in-order delivery: exactly one key-position Commit lands, and the other two re-test at their slots and send nothing. Collision: two learners whose slots coincide each submit a key-position Commit naming E; both receivers merge the one earlier in the chain and skip the other (ADR-069 decision 3); when both advances carry the same event, the skipped learner re-tests against the recorded position and sends nothing; when they carry different events, the skipped learner commits its event at its next slot, and both receivers then record the same position. Re-test: a learner whose head another Commit already recorded, or which a recorded head beats under R6, sends nothing; a learner whose head ties a recorded head under R6 commits it, and both receivers record the position Contested. Joiner: a joiner that holds a newer event commits it as its first act, with no slot. Authorization: a key-position Commit (advances plus the rule-11 GroupContextExtensions proposal) is authorized in `SingleAdmin` from a non-admin when every advanced identity holds a leaf. No precondition on recoveries: a learner commits a `RootRecovery` frame with no fallback-set lookup. After a recovery: a member that merges a Commit recording X's `RootRecovery` with no confirmation at or above it obtains a `FallbackConfirmation` and commits it at its slot; once X's post-recovery key is also recorded, the re-seat trigger holds while every leaf X holds was cut off by that recovery. After a displacement: a member that merges a Commit setting or widening the range, with no `confirmed` above `displaced_top`, obtains a `FallbackConfirmation` and commits it at its slot. Mutants: drop the slot (every learner commits at once); anchor to the learner's own learning time; scale the wait by rank without dividing by n; wait for another member's Commit; drop the post-Add resolution; learner re-test requires rank above",
-        "Wiring and ship order (AGENTS.md integration checklist): `pipeline_wiring.rs` asserts the advance verify step on the Commit dispatch path; the leaf-entry position check; the installer on the join dispatch path, on a running context's `Import`-mode start path, and on a member client's restart path; the tree-key verify step for the inner envelope, EpochAdvance and block notification; the key-position Commit class check on the Commit dispatch path; the leaf-map closing step on merge; the installer fetching held chains by recorded digest on the Welcome, reset re-add, re-seat, fast-forward, `Import`-mode and restart paths, reading no chain bytes from any message a member sends; the learner slot driver; the merge step deleting bytes for positions that stop being held; the `FallbackConfirmation` verifier on every advance that carries one; the merge step evaluating the re-seat trigger; the own-device Commit path reachable from the SDK's device add and device revoke operations; the SDK's recovery flow replacing a leaf it still controls by a key-position Commit; the authority check reading each proposal's sender leaf standing on every Commit path. Until criteria 3, 4 and 6 land, every tree-key verifier returns `NoActiveKey` (`// Stub — see SCP-315`), and a test covers each verifier. The typed install refusal maps to one error code in every binding. `key_positions` round-trips through the checkpoint snapshot, through a move export into a running context in `Import` mode, and through a member client's kept state across a restart",
-        "Commit classes and size (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6, `09-security-model.md` §9.10.3): classes: for each class of step 1.6 other than key-position (an empty block, a recording or executing Commit 'With a proposal', 'With a checkpoint', 'With a revocation', 'With an outlet change', 'With own-device changes' and 'Without a proposal'), a Commit that also carries a `KeyHistoryAdvance` is rejected at two receivers; a key-position Commit that carries an Add, a Remove, a block `proposal` or any leaf other than `KeyPositionRecorded` is rejected. Worst case: the worst-case key-position Commit has 13 advances totalling `MAX_KEY_ADVANCE_BYTES_PER_COMMIT`, including one maximal confirmation-only advance, and thirteen 8-head leaves of 1,179 bytes, a leaves array of 15,369 bytes; its UpdatePath is for a 96-leaf tree, the TTL-context member cap (`05-contexts.md` 'Member cap'), laid out with the blank nodes that maximize the UpdatePath's ciphertexts; the test measures the published relay blob, not the Commit, asserts it is at most 262,144 bytes, and prints the margin. Packer: with a relay advertising `max_blob_size` 131,072, the packer emits fewer advances and the published blob is at most 131,072 bytes; for a tree large enough that the full cap no longer fits 262,144, the packer stops early and the next Commit carries the rest; with no advertised `max_blob_size`, the packer uses 262,144. Mutants: allow advances beside a checkpoint; pack to `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` ignoring the blob size",
+        "Learner commits (`09-security-model.md` §9.7.1, learner slots and `KEY_ADVANCE_WINDOW`): idle context: after an Add of X whose position predates X's rotation, no other Commit follows, and the lowest-slotted online member that resolves the rotation commits it within `KEY_ADVANCE_WINDOW` plus one Commit, with no capability. Anchor and window: each learner's slot is `t₀ + ⌊r × 295 / n⌋` modulo the window, from the merge of its current epoch's Commit; a test with n = 96 and r = 95 commits within 295 s, and a test with n = 10,000 commits within 295 s. Three learners, in-order delivery: exactly one key-position Commit lands, and the other two re-test at their slots and send nothing. Collision: two learners whose slots coincide each submit a key-position Commit naming E; both receivers merge the one earlier in the chain and skip the other (ADR-069 decision 3); when both advances carry the same event, the skipped learner re-tests against the recorded position and sends nothing; when they carry different events, the skipped learner commits its event at its next slot, and both receivers then record the same position. Re-test: a learner whose head another Commit already recorded, or which a recorded head beats under R6, sends nothing; a learner whose head ties a recorded head under R6 commits it, and both receivers record the position Contested. Joiner: a joiner that holds a newer event commits it as its first act, with no slot. Authorization: a key-position Commit (advances plus the rule-11 GroupContextExtensions proposal) is authorized in `SingleAdmin` from a non-admin when every advanced identity holds a leaf. No precondition on recoveries: a learner commits a `RootRecovery` frame with no fallback-set lookup. After a recovery: once a Commit records X's `RootRecovery` and X's post-recovery key, the re-seat trigger holds while every leaf X holds was cut off by that recovery. Mutants: drop the slot (every learner commits at once); anchor to the learner's own learning time; scale the wait by rank without dividing by n; wait for another member's Commit; drop the post-Add resolution; learner re-test requires rank above",
+        "Wiring and ship order (AGENTS.md integration checklist): `pipeline_wiring.rs` asserts the advance verify step on the Commit dispatch path; the leaf-entry position check; the installer on the join dispatch path, on a running context's `Import`-mode start path, and on a member client's restart path; the tree-key verify step for the inner envelope, EpochAdvance and block notification; the key-position Commit class check on the Commit dispatch path; the leaf-map closing step on merge; the installer fetching held chains by recorded digest on the Welcome, reset re-add, re-seat, fast-forward, `Import`-mode and restart paths, reading no chain bytes from any message a member sends; the learner slot driver; the merge step deleting bytes for positions that stop being held; the merge step evaluating the re-seat trigger; the own-device Commit path reachable from the SDK's device add and device revoke operations; the SDK's recovery flow replacing a leaf it still controls by a key-position Commit; the authority check reading each proposal's sender leaf standing on every Commit path. Until criteria 3, 4 and 6 land, every tree-key verifier returns `NoActiveKey` (`// Stub — see SCP-315`), and a test covers each verifier. The typed install refusal maps to one error code in every binding. `key_positions` round-trips through the checkpoint snapshot, through a move export into a running context in `Import` mode, and through a member client's kept state across a restart",
+        "Commit classes and size (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6, `09-security-model.md` §9.10.3): classes: for each class of step 1.6 other than key-position (an empty block, a recording or executing Commit 'With a proposal', 'With a checkpoint', 'With a revocation', 'With an outlet change', 'With own-device changes' and 'Without a proposal'), a Commit that also carries a `KeyHistoryAdvance` is rejected at two receivers; a key-position Commit that carries an Add, a Remove, a block `proposal` or any leaf other than `KeyPositionRecorded` is rejected. Worst case: the worst-case key-position Commit has 13 advances totalling `MAX_KEY_ADVANCE_BYTES_PER_COMMIT`, and thirteen 8-head leaves of 1,179 bytes, a leaves array of 15,369 bytes; its UpdatePath is for a 96-leaf tree, the TTL-context member cap (`05-contexts.md` 'Member cap'), laid out with the blank nodes that maximize the UpdatePath's ciphertexts; the test measures the published relay blob, not the Commit, asserts it is at most 262,144 bytes, and prints the margin. Packer: with a relay advertising `max_blob_size` 131,072, the packer emits fewer advances and the published blob is at most 131,072 bytes; for a tree large enough that the full cap no longer fits 262,144, the packer stops early and the next Commit carries the rest; with no advertised `max_blob_size`, the packer uses 262,144. Mutants: allow advances beside a checkpoint; pack to `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` ignoring the blob size",
         "Rule-set binding (`13-versioning-and-protocol-evolution.md` §13.7.4, `05-contexts.md` §5.13.3): a Welcome whose GroupContext carries a context extension type the build does not implement (a test-only type ID) is refused with a typed error before any install; an Add of a KeyPackage whose leaf lacks the group's context extension type is rejected by openmls at every receiver; a structural test pins that no Commit, proposal or leaf verdict function takes a protocol-version parameter. Mutant: select rules from the `InnerEnvelope` `version` field",
         "Fetch and import (`09-security-model.md` §9.7.1 installer, `05-contexts.md` §5.12.3.1, §5.16.2 \"Move\"): Add: an `InvitationBundle` round-trips with no key-history bytes beside it, the joiner installs by fetching, and its signature verifies under the `active_key` of `creator_did`'s delivered leaf, which the installer found current. Reset re-add and fast-forward: X installs by fetching each held chain by recorded digest, with no member sending any chain. Import: a running context in `Import` mode fetches each held chain by recorded digest and stops at the recorded `seq`, and one that cannot fetch a held Linear chain refuses to start with the installer's typed error. Held set: after X leaves, a new joiner fetches no bytes for X. Mutants: omit unheld positions from the hash; fetch past a recorded `seq`; read chain bytes from any message a member sends",
-        "Fallback-set confirmation (`09-security-model.md` §9.7.1, `FallbackConfirmation`): accepted: an advance carrying a fixture `FallbackConfirmation` (`25-test-vectors.md` Vector 80) is accepted at two receivers, and both record `confirmed` and `node_list_sequence`. Rejected, one test each: a record whose governor is not the pinned identifier; a record signature that fails under the governor's recorded `#active`; a governor position that is not held; a record `sequence` below `node_list_sequence`; an operator named by the carried service record while another entry remains; a proof over a different `routing_id`; a `value_digest` that does not match `response`; a proof signature that fails under the entry's `key`; a response whose last event is not a tip. Removal: with X's leaf stale after a recovery, a `member:remove` holder's Remove is rejected at both receivers until a confirmation on the head chain at or above the `RootRecovery` is recorded, and accepted after; the same holds for an abandonment. Re-admission: an Add of an identity whose head chain holds a `RootRecovery` is rejected unless the added leaf is current under the recovery rule. Governor staging: a non-admin member stages the governor's chain with no capability, and it does not count toward `MAX_PENDING_POSITIONS`. A structural test pins that the confirmation verifier takes no resolver, node client or clock. Mutants: skip the exclusion; skip the sequence floor; read `observed_at`; accept a removal with a confirmation below the recovery",
+        "A member holding a higher-ranked branch for X presents it in a Divergence advance, and both receivers rank it under R6: a test (`09-security-model.md` §9.7.1, §9.7.4.2 R6)",
         "Own-device Commit (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 'With own-device changes', `09-security-model.md` §9.7.1 'Own devices'): every test runs at two receivers. Accepted: a current leaf of X adds a current leaf of X, removes a stale leaf of X, or does both in one Commit; each derives nothing, carries an empty block, and leaves X's role and join point unchanged. Rejected, one test each: a committer leaf that is not current; an Add of a leaf binding another identity; an Add of a leaf of X that is not current; a Remove of a current leaf of X other than the committer's; a Remove of another identity's leaf; a Commit after which X holds 11 leaves; an own-device Commit that also carries a governance proposal or an advance. Key-state authority: under a fixture per-device leaf-key rule, a stolen browser's current leaf cannot remove another device's current leaf, and can remove it once the key event revoking that device is recorded. The cap counts every leaf: with three leaves cut off by a recovery and seven current leaves, an own-device Add of an eleventh leaf is rejected at both receivers, and one that removes the three cut-off leaves and adds one is accepted; with ten cut-off leaves, an external re-seat that brings X to 11 is accepted, an Add for X at 11 is rejected, and X's own-device Commit that leaves X at 11 is rejected. The rotate-and-add cycle: D1 adds 9 leaves, rotates `#active`, and tries to add 9 more, and the second Add is rejected at both receivers. Mutants: skip the committer-current check; let the Remove take a current leaf; count only current leaves; let an Add take X to 11",
         "Leaf-entry check-set (`09-security-model.md` §9.7.1 'Verification (MUST)'): for each leaf-entry site (creation, Add, Update or UpdatePath), a table-driven test runs §9.7.1's check-set at two receivers, and each check's failure rejects at both; checks 7 and 8 run at Add and Welcome only.",
         "Per-stager pending (`09-security-model.md` §9.7.1 'Pending cap'): member A, holding `member:invite`, stages 13 positions, and a fourteenth staged by A is rejected; member B, also holding `member:invite`, stages 13 more, and both receivers accept; an Add of a position A staged, by a committer other than A, is accepted and clears `pending_since` and `staged_by`. Mutants: count pending positions across stagers; let an Add read `staged_by`",
-        "Authority from current leaves (`09-security-model.md` §9.7.1, `07-trust-validation-and-capabilities.md` §7.3.1.1): every test runs at two receivers, with a thief holding X's leaf L, which X's recorded `RootRecovery` cut off. A Commit that includes by reference a proposal L sent is rejected, one test per type: Remove of L, Remove of another leaf, Add, Update whose replacement is not current, PreSharedKey, GroupContextExtensions, `KeyHistoryAdvance`. In a `SingleAdmin` context whose admin is X, a member commits L's self-Remove after the confirmation is recorded, and both receivers reject it, derive no `MemberLeft`, and keep X as admin. A governance proposal record, a vote and a checkpoint cosignature signed under L's attested key are each rejected. A Commit whose committer is L is rejected, whatever it carries, because its replacement leaf is not current. A stale (rotated) leaf's Commit that carries only its own current replacement is accepted; a cut-off leaf's key-position Commit that carries X's post-recovery advance, a confirmation and only its own current replacement is accepted, and so is an Update proposal from that leaf whose replacement is current. A proposal with sender type `external` or `new_member_proposal` is rejected. Mutants: check only `InnerEnvelope` senders; exempt Remove proposals; read the sender's standing at the position after the Commit's advances; accept a cut-off leaf's replacement that is not current",
+        "Authority from current leaves (`09-security-model.md` §9.7.1, `07-trust-validation-and-capabilities.md` §7.3.1.1): every test runs at two receivers, with a thief holding X's leaf L, which X's recorded `RootRecovery` cut off. A Commit that includes by reference a proposal L sent is rejected, one test per type: Remove of L, Remove of another leaf, Add, Update whose replacement is not current, PreSharedKey, GroupContextExtensions, `KeyHistoryAdvance`. In a `SingleAdmin` context whose admin is X, a member commits L's self-Remove after X's `RootRecovery` is recorded, and both receivers reject it, derive no `MemberLeft`, and keep X as admin. A governance proposal record, a vote and a checkpoint cosignature signed under L's attested key are each rejected. A Commit whose committer is L is rejected, whatever it carries, because its replacement leaf is not current. A stale (rotated) leaf's Commit that carries only its own current replacement is accepted; a cut-off leaf's key-position Commit that carries X's post-recovery advance and only its own current replacement is accepted, and so is an Update proposal from that leaf whose replacement is current. A proposal with sender type `external` or `new_member_proposal` is rejected. Mutants: check only `InnerEnvelope` senders; exempt Remove proposals; read the sender's standing at the position after the Commit's advances; accept a cut-off leaf's replacement that is not current",
         "Once `IdentityDepthAssessment.subject_did` is an `Identifier`, the evaluator adds the device-attestation signal only when the assessment's subject equals the identifier the `09-security-model.md` §9.3.1 reader read; a test shows a `Verified` read for another identifier adds no `DeviceAttestation` signal"
       ],
       "actionItems": [
@@ -11670,7 +11680,8 @@
         "SCP-314",
         "SCP-309",
         "SCP-007",
-        "SCP-351"
+        "SCP-351",
+        "SCP-395"
       ],
       "sources": [
         {
@@ -12013,7 +12024,10 @@
         "plan": "Track C of the nullifier-seal and crate-split plan (`~/.claude/plans/nullifier-seal-and-crate-split-plan.md`, section \"Track C execution plan (revised 2026-10-13, after plan review)\") defines this story as PR C4.",
         "capabilityRow": "§17.17 of the persistence spec, which requires every provider capability to be selected and classified, needs no new capability row for node start: the node inherits the storage of its `SCP` instance, the blob storage arms already carry a classification, the identity lowers to `IdentitySource::Explicit`, and `dht` is `Disabled`.",
         "integrationChecklistItem1": "Item 1 of the integration checklist in AGENTS.md, which asks for a Supervisor `dispatch_*` method, does not apply, because node start is a bridge constructor and not a Supervisor operation.",
-        "kotlin": "Kotlin is out of scope. Alec ruled on 2026-08-17: \"let's keep kotlin false but not forever. we can add impls later\"."
+        "kotlin": "Kotlin is out of scope. Alec ruled on 2026-08-17: \"let's keep kotlin false but not forever. we can add impls later\".",
+        "superseded_by": [
+          "SCP-395"
+        ]
       }
     },
     {
@@ -12124,7 +12138,10 @@
         "plan": "Track C of the nullifier-seal and crate-split plan (`~/.claude/plans/nullifier-seal-and-crate-split-plan.md`, section \"Track C execution plan (revised 2026-10-13, after plan review)\") defines this story as PR C6.",
         "capabilityRow": "§17.17 of the persistence spec, which requires every provider capability to be selected and classified, needs no new capability row for node start: the node inherits the storage of its `SCP` instance, the blob storage arms already carry a classification, the identity lowers to `IdentitySource::Explicit`, and `dht` is `Disabled`.",
         "integrationChecklistItem1": "Item 1 of the integration checklist in AGENTS.md, which asks for a Supervisor `dispatch_*` method, does not apply, because node start is a bridge constructor and not a Supervisor operation.",
-        "kotlin": "Kotlin is out of scope. Alec ruled on 2026-08-17: \"let's keep kotlin false but not forever. we can add impls later\"."
+        "kotlin": "Kotlin is out of scope. Alec ruled on 2026-08-17: \"let's keep kotlin false but not forever. we can add impls later\".",
+        "superseded_by": [
+          "SCP-395"
+        ]
       }
     },
     {
@@ -12180,7 +12197,10 @@
         "plan": "Track C of the nullifier-seal and crate-split plan (`~/.claude/plans/nullifier-seal-and-crate-split-plan.md`, section \"Track C execution plan (revised 2026-10-13, after plan review)\") defines this story as PR C7.",
         "capabilityRow": "§17.17 of the persistence spec, which requires every provider capability to be selected and classified, needs no new capability row for node start: the node inherits the storage of its `SCP` instance, the blob storage arms already carry a classification, the identity lowers to `IdentitySource::Explicit`, and `dht` is `Disabled`.",
         "integrationChecklistItem1": "Item 1 of the integration checklist in AGENTS.md, which asks for a Supervisor `dispatch_*` method, does not apply, because node start is a bridge constructor and not a Supervisor operation.",
-        "kotlin": "Kotlin is out of scope. Alec ruled on 2026-08-17: \"let's keep kotlin false but not forever. we can add impls later\"."
+        "kotlin": "Kotlin is out of scope. Alec ruled on 2026-08-17: \"let's keep kotlin false but not forever. we can add impls later\".",
+        "superseded_by": [
+          "SCP-395"
+        ]
       }
     },
     {
@@ -12230,7 +12250,10 @@
         "capabilityRow": "§17.17 of the persistence spec, which requires every provider capability to be selected and classified, needs no new capability row for node start: the node inherits the storage of its `SCP` instance, the blob storage arms already carry a classification, the identity lowers to `IdentitySource::Explicit`, and `dht` is `Disabled`.",
         "integrationChecklistItem1": "Item 1 of the integration checklist in AGENTS.md, which asks for a Supervisor `dispatch_*` method, does not apply, because node start is a bridge constructor and not a Supervisor operation.",
         "generatedLayer": "GitHub issue 2945: on iOS the generated `Scp` node and relay start functions are public and run, because the iOS slices build with `server`; the fix builds the iOS slices without `server` and makes the generated bindings compile on iOS without those symbols. Not an acceptance criterion of this story.",
-        "kotlin": "Kotlin is out of scope. Alec ruled on 2026-08-17: \"let's keep kotlin false but not forever. we can add impls later\"."
+        "kotlin": "Kotlin is out of scope. Alec ruled on 2026-08-17: \"let's keep kotlin false but not forever. we can add impls later\".",
+        "superseded_by": [
+          "SCP-395"
+        ]
       }
     },
     {
@@ -13755,7 +13778,11 @@
           "section": "### 9.7.4.2 Root-Authority Recovery and Fork Precedence"
         }
       ],
-      "details": {}
+      "details": {
+        "superseded_by": [
+          "SCP-394"
+        ]
+      }
     },
     {
       "id": "SCP-365",
@@ -13841,7 +13868,7 @@
         "crates/scp-relay-client/src/protocol.rs",
         "crates/scp-transport/src/native/public_records.rs"
       ],
-      "description": "Every conforming node validates the public records it stores, as defense in depth and never as a trust dependency (ADR-065 decisions 1 and 2, `09-security-model.md` §9.10.12). A node admits and selects each retained kind by the per-kind table of §9.10.12, keeps a retained record with no TTL, and charges four quota classes keyed on routing id: retained public records, KeyPackage sets, identity private state, and TTL-bearing blobs (ADR-065 decision 3, `09-security-model.md` §9.18.B). The non-validating storage class goes. A QUERY pages by the (`stored_at`, `blob_id`) cursor, the criteria SCP-RELAYRES-009 carried before its withdrawal. `scp:wit:` admission is SCP-369's, private state SCP-373's, and KeyPackage sets SCP-374's. Node backend execution plan code PR C4.",
+      "description": "Every conforming node validates the public records it stores, as defense in depth and never as a trust dependency (ADR-065 decisions 1 and 2, `09-security-model.md` §9.10.12). A node admits and selects each retained kind by the per-kind table of §9.10.12, keeps a retained record with no TTL, and charges four quota classes keyed on routing id: retained public records, KeyPackage sets, identity private state, and TTL-bearing blobs (ADR-065 decision 3, `09-security-model.md` §9.18.B). The non-validating storage class goes. A QUERY pages by the (`stored_at`, `blob_id`) cursor, the criteria SCP-RELAYRES-009 carried before its withdrawal. Private state is SCP-373's, and KeyPackage sets SCP-374's; SCP-394 deletes the witness kinds this story admitted. Node backend execution plan code PR C4.",
       "acceptanceCriteria": [
         "One `scp-node` integration test per kind (`scp:did:`, `scp:svc:`, `scp:wcf:`, `scp:nls:`) shows admission and selection as the `09-security-model.md` §9.10.12 per-kind table states: a record the table admits is stored and served, and a record it refuses is answered with the code the table names",
         "Codes 4040 and 4044 keep their meaning and their numbers: a test per code",
@@ -13892,7 +13919,11 @@
           "section": "## ADR-004: SCP Native Relay Protocol"
         }
       ],
-      "details": {}
+      "details": {
+        "superseded_by": [
+          "SCP-394"
+        ]
+      }
     },
     {
       "id": "SCP-367",
@@ -13909,7 +13940,7 @@
       "description": "No in-memory network and no always-accept publisher exists on any build. Identity tests run against `scp-testing::nodes::AdversarialNode`, a real `scp-node` public-record store (SCP-366) bound on loopback and wrapped in a policy that misbehaves the way a hostile or faulty node can. The fixture is compiled only under the `testing` feature, which no shipped artifact enables. Node backend execution plan code PR C5.",
       "acceptanceCriteria": [
         "`scp_testing::nodes::AdversarialNode` exists only under `#[cfg(feature = \"testing\")]` and runs the SCP-366 store on a loopback port",
-        "One test per policy shows the misbehavior on the wire: truncate a page, pad a page, serve a same-second burst, serve one proven source, skew the clock, serve a fork, and refuse under a quota class",
+        "One test per policy shows the misbehavior on the wire: truncate a page, pad a page, serve a same-second burst, serve a fork, withhold a branch, answer `OK` to a PUBLISH it discards, and refuse under a quota class",
         "`scripts/check-shipped-feature-graph.sh` passes, so no shipped artifact reaches the fixture",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
@@ -13953,23 +13984,25 @@
         "crates/scp-transport/src/native/relay_publisher.rs",
         "crates/scp-transport/src/config.rs"
       ],
-      "description": "`IdentityBackend` is sealed, and `NodeNetwork` is its one implementation (`03-identity.md` §3.10.10). The network starts from `NODE_LIST_POINTER {governor, context_id, bootstrap, min_list_sequence}` (`09-security-model.md` §9.6.4), fetches the governor's node list, and accepts it in the four steps of §9.6.3: governor, record, entries and adoption. `NodeClient` speaks the frames spec 10 §10.4.1 lists. The relay-era resolution types this replaces, which the withdrawn SCP-RELAYRES stories shipped, are deleted with their tests. Renaming the `scp-relay-client` crate and its wire types belongs to the relay crate deletion (context-operation plan D8); this story extends the wire types in place. Node backend execution plan code PR C6.",
+      "description": "`IdentityBackend` is sealed, and `NodeNetwork` is its one implementation (`03-identity.md` §3.10.10). The network starts from `NODE_LIST_POINTER {genesis_hash, bootstrap, min_list_sequence}` (`09-security-model.md` §9.6.4), fetches the node-list record, and accepts it in the three steps of §9.6.3: commitment, operators and signatures, order and adoption. `NodeClient` speaks the frames spec 10 §10.4.1 lists. The relay-era resolution types this replaces, which the withdrawn SCP-RELAYRES stories shipped, are deleted with their tests. Renaming the `scp-relay-client` crate and its wire types belongs to the relay crate deletion (context-operation plan D8); this story extends the wire types in place. Node backend execution plan code PR C6.",
       "acceptanceCriteria": [
         "`IdentityBackend: sealed::Sealed`, and `NodeNetwork` is the only type that implements it: a `compile_fail` doctest implements it outside the crate",
         "`NodeNetwork::new(storage, client)` is `pub` and takes no URL and no list; `NodeNetwork::with_pointer` exists only under `#[cfg(any(test, feature = \"testing\"))]` (`03-identity.md` §3.10.10)",
-        "`NODE_LIST_POINTER` carries `governor`, `context_id`, `bootstrap: [NodeUrl]` and `min_list_sequence` (`09-security-model.md` §9.6.4)",
-        "One test per acceptance step of `09-security-model.md` §9.6.3, each against `AdversarialNode`: a record whose `context_id` or `governor` mismatches is refused; a record below the persisted sequence floor is refused; a record below the pointer's `min_list_sequence` is refused; each entry's operator is resolved under R2 and R3 alone with no floor, and an entry whose binding fails verification is void while the rest of the list is adopted; adoption persists the record and each operator's head as floors, and a restart reads them back",
-        "Attribution evidence is stored as the triple (binding, list record, entry index), and standing holds only while a non-void entry carries the binding: a test removes the entry in a later list and sees standing end while the triple stays (`09-security-model.md` §9.6.3)",
-        "Two entries carrying one node key void both, and the first binding stays that key's attribution: a test (`09-security-model.md` §9.6.3)",
-        "`NodeClient` sends PUBLISH (`retain`, `delete_token_hash`, `write_key`), QUERY (`since`, `after_blob`, `limit`, `proof_nonce`), SUBSCRIBE, UNSUBSCRIBE, DELETE (`delete_token` or `write_key`), ACK, PING and the bridge frames, and reads OK, ERR (with `last_cosigned_head`), BLOB, the `query_complete` EVENT (`count`, `node_proof`), the `backfill_complete` EVENT and PONG; `crates/scp-relay-client/src/protocol.rs` gains every field it lacks, and one round-trip test per message checks its fields against `10-infrastructure-and-self-hosting.md` §10.4.1",
+        "`NODE_LIST_POINTER` carries `genesis_hash`, `bootstrap: [NodeUrl]` and `min_list_sequence`, and no operator list (`09-security-model.md` §9.6.4)",
+        "One test per acceptance step of `09-security-model.md` §9.6.3, each against `AdversarialNode`: a record whose `operator_set` and `rest_digest` do not recompute the pointer's `genesis_hash` is refused, and so is one whose own `genesis_hash` differs from the pointer's; an `operator_set` with `n` 0 or 17, a repeated or unsorted operator, a threshold outside 1 to `n`, or a `leaf_operator` outside the set is refused; a record carrying an assignment whose operator the set does not list, or two assignments of one operator, is refused; a record with fewer than `operator_threshold` valid `record_sig`s by distinct operators under host keys its assignments name is refused; a record whose URLs are not canonical or not strictly ascending is refused; a record below the persisted sequence or below `min_list_sequence` is refused; adoption persists the record and each operator's head, and a restart reads them back",
+        "A record signed by a threshold of operators outside the genesis operator set is refused even when every signature verifies, because no succession record exists (`09-security-model.md` §9.6.3, \"Operator changes\"): a test",
+        "A node admits a `0x06` frame only when its operator set and `rest_digest` recompute its `genesis_hash` and every assignment names an operator of that set, and keeps one record per `(genesis_hash, host_key)` at the highest sequence; one host key's record evicts no other's: one test per refusal and one for the per-key selection",
+        "`NodeClient` sends PUBLISH (`retain`, `delete_token_hash`, `write_key`), QUERY (`since`, `after_blob`, `limit`), SUBSCRIBE, UNSUBSCRIBE, DELETE (`delete_token` or `write_key`), ACK, PING and the bridge frames, and reads OK, ERR, BLOB, the `query_complete` EVENT (`count` only), the `backfill_complete` EVENT and PONG; `crates/scp-relay-client/src/protocol.rs` gains every field it lacks, and one round-trip test per message checks its fields against `10-infrastructure-and-self-hosting.md` §10.4.1",
+        "`NodeListRecord` decoding refuses a record carrying a node binding or any byte past its last `record_sig`: a test (indicator name `node_list_record_rejects_node_binding`)",
         "`node_list()`, the pure `fallback_set(&AcceptedNodeList, Option<&ServiceRecord>)` and `read_policy(&NodeUrl)` exist on the trait, each with a test (`03-identity.md` §3.10.10)",
+        "The node-list acceptance logic compiles for `wasm32-unknown-unknown`, takes its node queries through a port, and pulls in no `tokio` \"full\" feature: CI's wasm job checks it",
         "`git grep -e TransportRelayQuerier -e RealMultiRelayQuerier -e TransportRelayPublisher -e DefaultRelayResolver -e FALLBACK_RELAYS -e SCP-RELAYRES -- crates bindings` prints nothing, and the tests of those types are deleted with them",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
         "Seal `IdentityBackend` in `crates/scp-identity/src/backend.rs` and add `NodeNetwork` under `crates/scp-identity/src/network/`.",
-        "Add `NODE_LIST_POINTER` and the four-step list acceptance.",
+        "Add `NODE_LIST_POINTER` and the three-step list acceptance.",
         "Add `NodeClient` and extend the wire types with the missing fields.",
         "Delete the RELAYRES types, `FALLBACK_RELAYS`, their tests and the code comments that cite SCP-RELAYRES."
       ],
@@ -14001,61 +14034,6 @@
       "details": {}
     },
     {
-      "id": "SCP-369",
-      "title": "A witness is a listed node: `NodeId` witness sets, the default set and `scp:wit:` admission",
-      "gate": "gate-kel",
-      "priority": "P0",
-      "severity": "critical",
-      "status": "pending",
-      "files": [
-        "crates/scp-did/src/key_state.rs",
-        "crates/scp-identity/src/kel/witness.rs",
-        "crates/scp-identity/src/kel/config.rs",
-        "crates/scp-node/src/public_records/witness.rs",
-        "crates/scp-identity/src/network/witness.rs"
-      ],
-      "description": "A witness is a node the accepted node list carries, named by its `NodeId`, and it cosigns a head under its node key (`09-security-model.md` §9.7.4.3). The default witness set walks the governor's list order. A node admits a witness head at `scp:wit:` only from a node key the list attributes, and standing gates only the opening of a new (subject, witness) slot; conflicting heads and conflict statements are always admitted. Node backend execution plan code PR C7.",
-      "acceptanceCriteria": [
-        "`KeyState.witnesses` is `Vec<NodeId>` and `WitnessChoice::Designated { witnesses: Vec<NodeId> }`; a designated set naming one `NodeId` twice, or more than `MAX_WITNESS_SET_SIZE`, is refused with `IllegalKeyEvent { stage: Content }`: a test per case (`03-identity.md` §3.10.10)",
-        "`default_witness_set(&AcceptedNodeList) -> Vec<NodeId>` walks the governor's list order, skips void entries, takes the first entry per `binding.operator`, and stops at `MAX_WITNESS_SET_SIZE`: a test per rule (`09-security-model.md` §9.7.4.3)",
-        "A witness node cosigns under its node key, and a cosigned head verifies under the node key the list attributes to that `NodeId`: a test, and one that refuses a head signed by another key",
-        "`scp:wit:` admission requires a node key the accepted list attributes and requires standing only to open a new (subject, witness) slot; a conflicting head and a `scp:wcf:` conflict statement are admitted without standing: a test per case (`09-security-model.md` §9.7.4.3)",
-        "`SelfObservation` reports `WitnessWithoutStanding { node_id }` for a designated witness whose node key has no standing in the accepted list: a test",
-        "Codes 4050, 4051, 4052 and 4053 keep their meaning and their numbers: a test per code at the node",
-        "A fault proof against a stolen node key ends that `NodeId`'s standing and leaves the operator's other `NodeId`s standing: a test",
-        "No `unwrap()` or `expect()` in library code",
-        "CI-feature `cargo clippy` over the touched crates and their tests passes"
-      ],
-      "actionItems": [
-        "Re-key witness sets on `NodeId`.",
-        "Move `default_witness_set` to list order.",
-        "Add `scp:wit:` admission in `scp-node`.",
-        "Delete the `ListedOperator` witness keying and its tests."
-      ],
-      "blockedBy": [
-        "SCP-368"
-      ],
-      "sources": [
-        {
-          "file": ".docs/specs/09-security-model.md",
-          "section": "### 9.7.4.3 Witness and Watcher Layer (Layer B)"
-        },
-        {
-          "file": ".docs/specs/03-identity.md",
-          "section": "### 3.10.10 IdentityBackend, the Resolution Trait"
-        },
-        {
-          "file": ".docs/specs/09-security-model.md",
-          "section": "### 9.6.3 Node List Authentication"
-        },
-        {
-          "file": ".docs/adrs/ADR-063-inception-derived-identity-key-event-log.md",
-          "section": "### Freshness and the witness layer"
-        }
-      ],
-      "details": {}
-    },
-    {
       "id": "SCP-378",
       "title": "Resolve an identity over nodes",
       "gate": "gate-kel",
@@ -14069,7 +14047,7 @@
         "crates/scp-identity/src/dht.rs",
         "crates/scp-identity/src/resolver.rs"
       ],
-      "description": "`IdentityBackend::resolve` queries the publication set, walks each node's pages to exhaustion, verifies each node proof, and returns a `ResolutionOutcome` whose `ResolutionSources` separates the nodes reached, the operators declared by the list, and the operators proven (`03-identity.md` §3.10.4, §3.10.10). The resolution criteria SCP-007 carried move here, reworded for nodes, together with SCP-006's W2 and the page-walk criteria SCP-RELAYRES-009 carried before its withdrawal. The DHT resolution path in `scp-identity` is deleted with its tests. Node backend execution plan code PR C8.",
+      "description": "`IdentityBackend::resolve` queries the publication set, walks each node's pages to exhaustion, and returns a `ResolutionOutcome` whose `ResolutionSources` separates the nodes reached, the listed URLs read to exhaustion, and the sources left unexhausted (`03-identity.md` §3.10.4, §3.10.10). The resolution criteria SCP-007 carried move here, reworded for nodes, together with SCP-006's W2 and the page-walk criteria SCP-RELAYRES-009 carried before its withdrawal. The DHT resolution path in `scp-identity` is deleted with its tests. Node backend execution plan code PR C8.",
       "acceptanceCriteria": [
         "`resolve(identifier)` returns a `ResolutionOutcome` from the node network, the one resolution layer (`03-identity.md` §3.10.4)",
         "`resolve` recomputes the identifier from the inception event and discards a differing response (`09-security-model.md` §9.7.4.2 R2)",
@@ -14078,10 +14056,13 @@
         "Content signed under a key the resolved log's replay marks `Superseded` or `Retired` is judged by the class the classification table of `09-security-model.md` §9.7.1 assigns its separator: an attestation-class signature fails, a content-class signature verifies only for content that reached the party under an epoch before that context's boundary for the key, and a log-anchored signature verifies only where the key was `Current` at the position its `key_state_head` names: a test per class, each signed under the `Superseded` key of a chain whose `KeyState` installs a new `#active` key (`09-security-model.md` §9.7.1, §9.7.4.2 R8)",
         "The log-anchored arm reads the key that held the named role, and its condition, from `scp_kel::key_state_at` at the digest the artifact's `key_state_head` names on the adopted chain, and rejects an artifact whose `key_state_head` is no event of that chain (`NotOnChain`): a test anchors a signature at the event before a rotation and sees it verify, anchors it at the rotation and sees it fail, and anchors it off the chain and sees it fail (`09-security-model.md` §9.7.1, §9.7.4.2 R8)",
         "`resolve` caches results with a 24-hour refresh for active contacts and a 7-day refresh for inactive ones: a test per interval (`09-security-model.md` §9.10.7)",
-        "`ResolutionOutcome` carries no staleness field: where every node fails and a cached key state under seven days old exists, `resolve` returns `Confirmed` carrying the cached head, with an empty `nodes_reached`, an empty `proven`, and the `head_provenance` an earlier resolution recorded; a test asserts all four (`03-identity.md` §3.10.4)",
+        "`ResolutionOutcome` carries no staleness field: where every node fails and a cached key state under seven days old exists, `resolve` returns `Confirmed` carrying the cached head, with an empty `nodes_reached`, an empty `exhausted`, and the `head_provenance` an earlier resolution recorded; a test asserts all four (`03-identity.md` §3.10.4)",
         "A stale result writes an SDK warning log: a test captures it",
-        "`ResolutionSources` fills `nodes_reached`, `unexhausted`, `declared` and `proven` as `03-identity.md` §3.10.10 defines them; R11's first-contact floor counts distinct `binding.operator` values among proven sources the walk read to exhaustion, and never counts an unexhausted source or the identity's own unlisted node; below two operators `resolve` returns `Inconclusive { SingleSource }`; `head_provenance` is `WitnessRead`, `TwoOperatorRead` or `SingleNode` per `09-security-model.md` §9.7.4.2: a test per case against `AdversarialNode`",
-        "With 250 blobs stored at one `stored_at` and `limit` 100, the page walk issues QUERYs until a page returns no blob and reads each of the 250 exactly once; the walk verifies the `node_proof` the `query_complete` EVENT carries on the page that returned no blob, and treats a source whose proof fails as unexhausted: tests against `AdversarialNode` (`09-security-model.md` §9.7.4.2 R9, `10-infrastructure-and-self-hosting.md` §10.4.1)",
+        "`ResolutionSources` fills `nodes_reached`, `exhausted` and `unexhausted` as `03-identity.md` §3.10.10 defines them; R11's floor counts distinct listed URLs in `exhausted` and never counts an unexhausted source or the identity's own unlisted node; below `FIRST_CONTACT_FLOOR` `resolve` returns `Inconclusive { BelowFloor }`; `head_provenance` is `FloorRead` or `SingleNode`: a test per case against `AdversarialNode`",
+        "With 250 blobs stored at one `stored_at` and `limit` 100, the page walk issues QUERYs until a page returns no blob and reads each of the 250 exactly once: tests against `AdversarialNode` (`09-security-model.md` §9.7.4.2 R9, `10-infrastructure-and-self-hosting.md` §10.4.1)",
+        "Two nodes serve two valid branches; `resolve` adopts R6's first and returns the other's head in `unadopted_heads`; the SDK raises one `IdentityForkObserved` and none on a second resolution: a test (indicator name `kel_read_reports_fork_from_two_nodes`, `09-security-model.md` §9.7.4.3)",
+        "A node keeps every valid branch within R9's bounds: a test (indicator name `node_keeps_every_valid_branch`, `09-security-model.md` §9.7.4.2 R9)",
+        "The resolution logic compiles for `wasm32-unknown-unknown`, takes its node queries through a port, and pulls in no `tokio` \"full\" feature: CI's wasm job checks it",
         "`resolve` returns key state only as a `ResolvedState`, self-observation holds the controller's own key state only as `scp_kel::ReplayedState`, and the retained log is persisted as raw units and re-validated with `validate_entry` on load, never deserialized into a `ValidatedChain`: a test reloads a retained log carrying one illegal own event and sees it discarded on load (`09-security-model.md` §9.7.4.2 R3, R10)",
         "`IdentityBackend::observe` over a retained log holding an own `KeyState` carrying A26, placed through the test-only signer, while an `AdversarialNode` serves a separator-flipped junk unit at the same position, returns one `DiscardedOwnEvent { class: Change, stage: Content }` naming the own event's digest, and the pass makes no republish call for it and alerts; a foreign threshold-signed A26 at that position, absent from the retained log, yields an alert and no `DiscardedOwnEvent` (`09-security-model.md` §9.7.4.2 R10)",
         "`resolve` skips an illegal event a node served: an `AdversarialNode` that stores every frame without the §9.10.12 admission check serves [Vector 41, C16-on-V41, the legal `KeyState` at sequence 1], and `resolve` returns the key state of [Vector 41, the legal `KeyState`]; serving [Vector 41, C16-on-V41] alone returns Vector 41's key state; neither returns `Invalid` (`09-security-model.md` §9.7.4.2 R3, R14)",
@@ -14095,12 +14076,12 @@
       ],
       "actionItems": [
         "Add `resolve` and `read_service_record` to `NodeNetwork` in `crates/scp-identity/src/network/resolve.rs`.",
-        "Fill `ResolutionSources` and `head_provenance` from node proofs and the accepted list.",
+        "Fill `ResolutionSources` and `head_provenance` from the page walks and the accepted list.",
         "Move the cache to `crates/scp-identity/src/cache.rs`.",
         "Delete the DHT resolution path and its tests."
       ],
       "blockedBy": [
-        "SCP-369"
+        "SCP-368"
       ],
       "sources": [
         {
@@ -14134,29 +14115,28 @@
       "severity": "critical",
       "status": "pending",
       "files": [
-        "crates/scp-runtime/src/context/supervisor/identity_actor/cadence.rs",
-        "crates/scp-runtime/src/context/supervisor/identity_actor.rs"
+        "crates/scp-identity/src/actor/cadence.rs",
+        "crates/scp-identity/src/actor.rs"
       ],
-      "description": "The self-observation cadence of `09-security-model.md` §9.7.4.2 R10 runs as one task per loaded identity under that identity's actor, which the instance-owned Supervisor spawns (SCP-371, ADR-049 decision 17, ADR-048 §6, `03-identity.md` §3.10.10). The cadence criteria SCP-007 carried move here, reworded for nodes. Node backend execution plan code PR C14.",
+      "description": "The self-observation cadence of `09-security-model.md` §9.7.4.2 R10 runs as one task per loaded identity under that identity's actor, which the bridge instance's identity registry spawns (SCP-371, ADR-049 decision 17, ADR-048 §6, `03-identity.md` §3.10.10). The cadence criteria SCP-007 carried move here, reworded for nodes. The pass itself is SCP-007's `observe_self`; this story runs it on the cadence. Node backend execution plan code PR C14.",
       "acceptanceCriteria": [
-        "The cadence starts when an identity's actor spawns, through `dispatch_identity_create` or `dispatch_identity_load`, and stops when the actor stops; exactly one cadence task runs per loaded identity: a test loads one identity, counts the cadence tasks the actor spawned, and sees one (`09-security-model.md` §9.7.4.2 R10)",
-        "The task captures a `SupervisorHandle` and exits when a dispatch returns `ContextError::SupervisorShutDown`; it stops on suspend and restarts on resume: a test per transition",
-        "Each pass fetches from every entry of the publication set on every launch and at least once per witnessing interval on the injected clock, and `dispatch_identity_observe_self` returns a `SelfObservation` whose `entries` carry one `EntryObservation` per entry, each exactly once: a test advances a paused clock and counts passes (`03-identity.md` §3.10.10)",
+        "The cadence starts when an identity's actor spawns, through the registry's `create` or `load`, and stops when the actor stops; exactly one cadence task runs per loaded identity: a test loads one identity, counts the cadence tasks the actor spawned, and sees one (`09-security-model.md` §9.7.4.2 R10)",
+        "The task captures the registry handle and exits when a call returns `IdentityError::InstanceShutDown`; it stops on suspend and restarts on resume: a test per transition",
+        "Each pass fetches from every entry of the publication set on every launch and at least once per `SELF_OBSERVATION_INTERVAL` on the injected clock, and runs SCP-007's single pass each time; the registry's `observe_self` returns a `SelfObservation` whose `entries` carry one `EntryObservation` per entry, each exactly once: a test advances a paused clock and counts passes (`03-identity.md` §3.10.10)",
         "A node that answers nothing yields `EntryReach::Unreachable`, an alert, and no PUBLISH to that node: a test against `AdversarialNode` (`09-security-model.md` §9.7.4.2 R10)",
         "A node the page walk did not read to exhaustion yields `EntryReach::Unexhausted`, an alert naming the node, and no PUBLISH to it: a test stops the walk at the fetch bound (`09-security-model.md` §9.7.4.2 R10)",
         "An empty node yields one `ChainObservation` whose `relation` is `Absent`, whose `alerted` is false and whose `republished` is present, after the pass re-published the chain from the inception event and the service record; a node whose frames chain to nothing yields the same observation with `alerted` true: a test per case (`09-security-model.md` §9.7.4.2 R10)",
         "Two chains at one node yield two observations: an `AdversarialNode` serves the controller's own head and a fork from it, and `EntryReach::Answered` carries two `ChainObservation` values, the first `Identical` and the second `Diverged` with `alerted` true (`09-security-model.md` §9.7.4.2 R10)",
         "The superseded arm re-publishes and the identical arm does not: one node serves a head the controller's own log supersedes and a second serves the controller's own head, and the pass sends one PUBLISH to the first, starting at the first event it lacks, and none to the second (`09-security-model.md` §9.7.4.2 R10)",
-        "No second republication task exists: `git grep` finds one spawn site for the cadence in `crates/scp-runtime` and none in `crates/scp-identity` (`09-security-model.md` §9.7.4.2 R10)",
+        "No second republication task exists: `git grep` finds one spawn site for the cadence in `crates/scp-identity` and none in `crates/scp-runtime` (`09-security-model.md` §9.7.4.2 R10)",
         "At instance start the cadence runs one pass immediately for every persisted identity the registry loads, over every entry of its publication set, and publishes under the relations R10 names and under no unconditional startup republish: a test (`09-security-model.md` §9.7.4.2 R10)",
-        "The pass reports `WitnessWithoutStanding { node_id }` for each designated witness whose node key has no standing in the accepted list: a test (`09-security-model.md` §9.7.4.3)",
-        "`pipeline_wiring.rs` asserts that the cadence tick reaches `dispatch_identity_observe_self`",
+        "`pipeline_wiring.rs` asserts that the cadence tick reaches the registry's `observe_self` (`identity_cadence_tick_reaches_observe_self`, root `AGENTS.md` integration checklist item 1)",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
         "Add `identity_actor/cadence.rs` and spawn it from the actor.",
-        "Run one pass at actor spawn and one per witnessing interval on the injected clock."
+        "Run one pass at actor spawn and one per `SELF_OBSERVATION_INTERVAL` on the injected clock."
       ],
       "blockedBy": [
         "SCP-371"
@@ -14172,7 +14152,7 @@
         },
         {
           "file": ".docs/specs/09-security-model.md",
-          "section": "### 9.7.4.3 Witness and Watcher Layer (Layer B)"
+          "section": "### 9.7.4.3 Fork Reports"
         },
         {
           "file": ".docs/adrs/ADR-049-actor-per-context.md",
@@ -14191,45 +14171,46 @@
     },
     {
       "id": "SCP-371",
-      "title": "Instance-owned Supervisor, identity registry and identity actors",
+      "title": "Bridge-instance identity registry and identity actors",
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "critical",
       "status": "pending",
       "files": [
         "crates/scp-ffi/common/src/bridge_instance.rs",
-        "crates/scp-runtime/src/context/supervisor/supervisor.rs",
-        "crates/scp-runtime/src/context/supervisor/handle.rs",
-        "crates/scp-runtime/src/context/supervisor/mod.rs",
-        "crates/scp-runtime/src/context/supervisor/identity_actor.rs",
-        "crates/scp-runtime/src/context/supervisor/identity_actor/handlers.rs",
-        "crates/scp-runtime/src/context/supervisor/identity_helpers.rs",
+        "crates/scp-identity/src/registry.rs",
+        "crates/scp-identity/src/actor.rs",
+        "crates/scp-identity/src/actor/handlers.rs",
+        "crates/scp-identity/src/lib.rs",
         "crates/scp-core/src/lib.rs",
-        "crates/scp-runtime/src/context/error.rs",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs"
       ],
-      "description": "Each SCP instance builds its Supervisor when it is constructed, and the Supervisor owns an `IdentityRegistry` and one `NodeNetwork` (ADR-049 decision 17, ADR-048 §5, ADR-052, `03-identity.md` §3.10.10). Each loaded identity runs in its own `IdentityActor`, reached through an `IdentityHandle {identifier, supervisor}`, and every `dispatch_identity_*` calls `SupervisorHandle::live()` first. `IdentityConfig` carries no persistence field: the identity lives in the instance's encrypted store. This story builds the owner and the create and load paths; SCP-313 wires the rest of the dispatch table. Node backend execution plan code PR C12, which carries SCP-372 in the same PR.",
+      "description": "Each SCP instance builds its identity registry when it is constructed: `CoreFields::new` builds an `IdentityRegistry`, one `NodeNetwork` and the `RecordLock` in the bridge instance, on `scp-identity` alone, because ADR-071, a running context is its context's authority, keeps the runtime crates out of phone and browser builds, and phones hold identities (ADR-049 decision 17 as amended 2026-12-20, ADR-048 §5, ADR-052, `03-identity.md` §3.10.10). Each loaded identity runs in its own `IdentityActor`, reached through an `IdentityHandle {identifier, registry}`, and the registry handle refuses every call once the bridge instance has begun shutdown. `IdentityConfig` carries no persistence field: the identity lives in the instance's encrypted store. This story builds the owner and the create and load paths; SCP-313 wires the rest of the registry methods. The registry also supplies the member client's signing anchor (RCTX-030). Node backend execution plan code PR C12, which carries SCP-372 in the same PR.",
       "acceptanceCriteria": [
-        "`CoreFields::new<S: EncryptedStorage + Clone + 'static>(storage, client)` builds the Supervisor before it returns, and the `OnceLock` Supervisor slot and `with_supervisor` have zero occurrences under `crates/`",
-        "The Supervisor holds `IdentityRegistry` and one `Arc<NodeNetwork>`, and at build loads every persisted identity from the instance store and spawns its `IdentityActor` through `SpawnPermit::spawn_through`: a test persists two identities, rebuilds the instance, and sees two actors",
-        "`IdentityHandle {identifier, supervisor}` lives in `identity_actor.rs` and its constructor is `pub(in crate::context)`, called only by the registry: a `compile_fail` doctest constructs one outside the module",
-        "`SupervisorHandle::live()` refuses a dropped Supervisor and one whose shutdown began, and every `dispatch_identity_*` calls it first: a test per refusal, and a test that a dispatch after shutdown returns `ContextError::SupervisorShutDown`",
-        "`ContextError::Identity(IdentityError)` carries the identity error code unchanged across the dispatch: a test per code the create path returns",
-        "Shutdown drains every identity actor before the store closes: a test holds an in-flight dispatch across shutdown and sees it complete or return `SupervisorShutDown`, never a store error",
-        "`dispatch_identity_create` reaches the create helper in `identity_helpers.rs`, and `dispatch_identity_load` returns the registry's `IdentityHandle` or `IdentityError::IdentityUnknown` (SCP-IDENT-1127) for an identifier the store does not hold; `pipeline_wiring.rs` asserts both steps (`03-identity.md` §3.10.10)",
-        "`IdentityConfig` has the fields `custody`, `next_set_custody`, `profile` and `witnesses`, no `persistence` field and no type parameter: a test destructures it exhaustively",
+        "`CoreFields::new` builds the `IdentityRegistry`, one `Arc<NodeNetwork>` and the `RecordLock` in the bridge instance, and no runtime crate is in `scp-identity`'s dependency graph: `cargo tree -p scp-identity` prints no `scp-runtime`",
+        "The bridge instance holds the registry, and at build the registry loads every persisted identity from the instance store and spawns its `IdentityActor`: a test persists two identities, rebuilds the instance, and sees two actors",
+        "`IdentityHandle {identifier, registry}` lives in `scp-identity` and its constructor is private to the registry's module, called only by the registry: a `compile_fail` doctest constructs one outside the module",
+        "The registry handle refuses every call once the bridge instance's shutdown begins, with `IdentityError::InstanceShutDown` (SCP-IDENT-1131): a test that a call after shutdown begins returns it, and one that a call after the instance is dropped returns it",
+        "The registry returns each `IdentityError` with its code unchanged to the bridge: a test per code the create path returns",
+        "Bridge-instance shutdown drains every identity actor before the store closes: a test holds an in-flight call across shutdown and sees it complete or return `InstanceShutDown`, never a store error",
+        "The registry's `create` reaches `scp-identity`'s create function, and its `load` returns the registry's `IdentityHandle` or `IdentityError::IdentityUnknown` (SCP-IDENT-1127) for an identifier the store does not hold; `pipeline_wiring.rs` carries `identity_registry_reaches_scp_identity` and `identity_registry_holds_no_supervisor` for both (root `AGENTS.md` integration checklist item 1, `03-identity.md` §3.10.10)",
+        "`IdentityConfig` has the fields `custody`, `next_set_custody` and `profile`, no `persistence` field, no `witnesses` field and no type parameter: a test destructures it exhaustively",
         "The per-identity MLS binding (`NodeMlsFactory`) is created at actor spawn and not at instance construction: a test",
+        "The identity registry implements `SigningAnchorSource` (RCTX-030) for each identity it holds, by calling that identity actor's `signing_anchor`. A member client built in the same bridge instance takes it as `MemberClientConfig`'s anchor field. A test builds a member client over the registry, rotates `#active`, and asserts that the next leaf's `key_state_head` names the rotating `KeyState` and its signature verifies under the new key (`09-security-model.md` §9.7.4.2 R10)",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
-        "Build the Supervisor in `CoreFields::new` and delete the `OnceLock` slot and `with_supervisor`.",
-        "Add `IdentityRegistry`, `IdentityActor`, `IdentityHandle` and `SupervisorHandle::live()`.",
+        "Build the `IdentityRegistry`, the `NodeNetwork` and the `RecordLock` in `CoreFields::new`.",
+        "Add `IdentityRegistry`, `IdentityActor`, `IdentityHandle` and the registry handle in `scp-identity`.",
         "Route create and load through the registry; delete `IdentityConfig.persistence`.",
-        "Assert both steps in `pipeline_wiring.rs`."
+        "Implement `SigningAnchorSource` over the registry.",
+        "Assert the registry steps in `pipeline_wiring.rs`."
       ],
       "blockedBy": [
-        "SCP-006"
+        "SCP-006",
+        "SCP-312",
+        "RCTX-030"
       ],
       "sources": [
         {
@@ -14259,6 +14240,10 @@
         {
           "file": ".docs/standards/construction.md",
           "section": "### Identity — `IdentityConfig`"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.4.2 Root-Authority Recovery and Fork Precedence"
         }
       ],
       "details": {}
@@ -14285,9 +14270,9 @@
         "scripts/bridge-aliases.json",
         "scripts/ffi-export-allowlist.json"
       ],
-      "description": "Each bridge exports one `identity_create` and one `identity_load`, each calling `check_ready` and then the Supervisor dispatch SCP-371 adds, and the older create and load variants fold into them (`03-identity.md` §3.10.10). Every SDK's `SCP` constructor takes the instance's encrypted storage as a required argument (ADR-048 §1, ADR-052 as amended for `CoreFields::new`). Deleting the Supervisor slot in SCP-371 breaks every bridge's current create, so node backend execution plan code PR C12 carries both stories.",
+      "description": "Each bridge exports one `identity_create` and one `identity_load`, each calling `check_ready` and then the registry method SCP-371 adds, and the older create and load variants fold into them (`03-identity.md` §3.10.10). Every SDK's `SCP` constructor takes the instance's encrypted storage as a required argument (ADR-048 §1, ADR-052 as amended for `CoreFields::new`). Moving create and load into the bridge instance's registry in SCP-371 breaks every bridge's current create, so node backend execution plan code PR C12 carries both stories.",
       "acceptanceCriteria": [
-        "PyO3, napi-rs and UniFFI each export `identity_create`, which calls `check_ready` and then `dispatch_identity_create`, and `identity_load`, which calls `check_ready` and then `dispatch_identity_load`: `ffi_conformance.rs` asserts each export on each bridge, and `check_ready_coverage.rs` asserts the `check_ready` call once per bridge",
+        "PyO3, napi-rs and UniFFI each export `identity_create`, which calls `check_ready` and then the registry's `create`, and `identity_load`, which calls `check_ready` and then the registry's `load`, with no `dispatch_identity_*` call: `ffi_conformance.rs` asserts each export on each bridge, `check_ready_coverage.rs` asserts the `check_ready` call once per bridge, and `pipeline_wiring.rs` carries `identity_export_calls_check_ready_then_registry` for both (root `AGENTS.md` integration checklist item 1)",
         "`identity_create_with_custody`, `identity_create_with_agent_key`, every `identity_load*` variant and `identity_migrate` have zero occurrences in `crates/scp-ffi`, and their `bridge-aliases.json` and `ffi-export-allowlist.json` entries are deleted with them",
         "Each SDK exposes `load` beside create, and `sdk-capability-matrix.json` carries one `identity_load` row per binding",
         "Every SDK constructor requires encrypted storage: `SCP(storage)` in Python and TypeScript, `SCP.create(storage:)` in Swift and `SCP.create(storage)` in Kotlin; a test per SDK constructs one, and the matrix's `SCP(storage)` row states the required arguments",
@@ -14346,13 +14331,13 @@
         "scripts/gen-test-vectors-p256.py",
         "crates/scp-runtime/tests/test_vectors.rs"
       ],
-      "description": "An identity's private state is stored as encrypted blobs on its private-state nodes, one copy per node, at a routing id each node cannot compute for any other node (`03-identity.md` §3.7). Each target's 32-byte derivation id feeds three per-node derivations: the routing id, the write key and, independent of the node, the encryption key. The first write to a routing id stores `SHA-256(write_key)` at the node, and every later append or delete presents `write_key` (`10-infrastructure-and-self-hosting.md` §10.4, ADR-065 decision 4). Node backend execution plan code PR C11.",
+      "description": "An identity's private state is stored as encrypted blobs on its private-state nodes, one copy per node, at a routing id each node cannot compute for any other node (`03-identity.md` §3.7). Each target's 32-byte derivation id, its node identifier `SHA-256(\"SCP-NODE-URL-ID-V1:\" ‖ canonical URL)`, feeds three per-node derivations: the routing id, the write key and, independent of the node, the encryption key. The first write to a routing id stores `SHA-256(write_key)` at the node, and every later append or delete presents `write_key` (`10-infrastructure-and-self-hosting.md` §10.4, ADR-065 decision 4). Node backend execution plan code PR C11.",
       "acceptanceCriteria": [
         "`derive_private_state_routing_id(psk, identifier, node_id)` replaces the `(identity_key_material, did_string)` form, and `derive_private_state_write_key` and `derive_private_state_enc_key` exist with the salts and info strings `03-identity.md` §3.7 states: a known-answer test per derivation",
         "AES-256-GCM seals and opens under `enc_key` and never under the PSK, with the AAD `identifier_bytes || \"scp-private-state-v1\" || sequence_number`: a test, and one that opens under the PSK and fails",
         "A node admits a first write at a private-state routing id and stores `SHA-256(write_key)`; it refuses a later append or delete whose `write_key` does not hash to the stored value with `4043`: a node test per case (`10-infrastructure-and-self-hosting.md` §10.4)",
         "PUBLISH and DELETE carry `write_key` as `10-infrastructure-and-self-hosting.md` §10.4.1 lists, and `NodeClient` sends it: a round-trip test",
-        "Target choice follows `03-identity.md` §3.7, and the service record carries one `IdentityPrivateState` entry per target with that target's 32-byte derivation id after its URL; a test moves a target's entry in the node list and sees the routing id and write key unchanged, and a test for a node the list does not name derives its id as `SHA-256(\"SCP-NODE-URL-ID-V1:\" || canonical URL)`",
+        "Target choice follows `03-identity.md` §3.7, and the service record carries one `IdentityPrivateState` entry per target with that target's URL and nothing after it; a test moves a target in the node list and sees the routing id and write key unchanged, and a test derives every target's id as `SHA-256(\"SCP-NODE-URL-ID-V1:\" || canonical URL)`",
         "After a PSK rotation each device keeps the derived old (`routing_id`, `write_key`) pair per target until the delete at that routing id succeeds, and holds no old PSK: a test with one target offline at rotation and online later (`03-identity.md` §3.7)",
         "`25-test-vectors.md` pins the three derivations, `python3.12 scripts/check-test-vectors-p256.py` passes, and `test_vectors.rs` asserts each",
         "The old `derive_private_state_routing_id` form and its tests are deleted",
@@ -14446,56 +14431,6 @@
       "details": {}
     },
     {
-      "id": "SCP-380",
-      "title": "Witness answers, the witness refusal codes and `witness_status`",
-      "gate": "gate-kel",
-      "priority": "P0",
-      "severity": "critical",
-      "status": "pending",
-      "files": [
-        "crates/scp-identity/src/kel/error.rs",
-        "crates/scp-identity/src/network/witness.rs",
-        "crates/scp-runtime/src/context/supervisor/identity_actor.rs",
-        "crates/scp-runtime/src/context/supervisor/identity_actor/cadence.rs",
-        "crates/scp-runtime/src/context/supervisor/identity_actor/handlers.rs",
-        "crates/scp-runtime/src/context/supervisor/identity_helpers.rs"
-      ],
-      "description": "A witness answers a submitted head with `OK` or with one of four refusals, `4050` through `4053`, which the SDK maps to SCP-IDENT-1123 through SCP-IDENT-1126 (`09-security-model.md` §9.7.4.3). The identity actor keeps each designated witness's latest answer, and `witness_status` reports them, with `all_at_capacity` set when every designated witness refused for capacity (`03-identity.md` §3.10.10). Node backend execution plan code PR C21, which runs after C14 and before C16.",
-      "acceptanceCriteria": [
-        "`IdentityError` carries SCP-IDENT-1123 `WitnessStale` (with `last_cosigned_head`), 1124 for capacity, 1125 for a node that is not a designated witness, and 1126 for clock skew, with the meanings `09-security-model.md` §9.7.4.3 states, and `code()` returns each: a test per code",
-        "The publish path turns each designated witness's `OK` or `ERR` `4050`–`4053` into one `WitnessAnswer { node_id, answer }` whose `WitnessAnswerKind` is `Cosigned { head_digest, sequence }`, `Refused(IdentityError)` or `Unreached`, keeping `last_cosigned_head` on 1123: one `AdversarialNode` test per answer",
-        "The cadence records the latest answer per `NodeId` in the identity actor: a test runs two passes with different answers and sees the second kept",
-        "`witness_status()` returns one answer per designated `NodeId` and sets `all_at_capacity` exactly when every designated witness's latest answer is 1124: a test with all at capacity and one with a mixed set (`09-security-model.md` §9.7.4.3)",
-        "The `witness_status` handler exists in `identity_actor/handlers.rs`; SCP-313 adds its `pipeline_wiring.rs` assertion, SCP-314 its exports, and SCP-379 its SDK methods and matrix row",
-        "No `unwrap()` or `expect()` in library code",
-        "CI-feature `cargo clippy` over the touched crates and their tests passes"
-      ],
-      "actionItems": [
-        "Add SCP-IDENT-1123 through 1126.",
-        "Build `WitnessAnswer` values on the publish path and record them in the actor.",
-        "Add the `witness_status` handler."
-      ],
-      "blockedBy": [
-        "SCP-369",
-        "SCP-370"
-      ],
-      "sources": [
-        {
-          "file": ".docs/specs/09-security-model.md",
-          "section": "### 9.7.4.3 Witness and Watcher Layer (Layer B)"
-        },
-        {
-          "file": ".docs/specs/03-identity.md",
-          "section": "### 3.10.10 IdentityBackend, the Resolution Trait"
-        },
-        {
-          "file": ".docs/specs/09-security-model.md",
-          "section": "### 9.10.12 Node Record Frames"
-        }
-      ],
-      "details": {}
-    },
-    {
       "id": "SCP-379",
       "title": "SDK wrappers and capability-matrix rows for the identity operations",
       "gate": "gate-kel",
@@ -14511,7 +14446,7 @@
       ],
       "description": "Each export SCP-314 adds gets a method on `SCP` or on `Identity` in every SDK, under the name the shared scaffold's naming table gives, and one capability-matrix row (`03-identity.md` §3.10.10). These criteria moved here from SCP-314. Node backend execution plan code PR C18.",
       "acceptanceCriteria": [
-        "Each SCP-314 export, `recovery_load_pending`, `recovery_abort` and `witness_status` included, has a method on `SCP` or `Identity` in Python, TypeScript, Swift and Kotlin under the name the shared scaffold's naming table gives: a test per SDK calls each method",
+        "Each SCP-314 export, `recovery_load_pending` and `recovery_abort` included, has a method on `SCP` or `Identity` in Python, TypeScript, Swift and Kotlin under the name the shared scaffold's naming table gives: a test per SDK calls each method",
         "`sdk-capability-matrix.json` carries one row per operation for every SDK, and `python3.12 scripts/check-sdk-coverage.py` passes",
         "One conformance fixture of identity operations replays in Rust, Python, TypeScript, Swift and Kotlin with identical results",
         "The SDK methods of exports SCP-314 deletes have zero occurrences under `bindings/`",
@@ -14988,10 +14923,10 @@
         "crates/scp-identity/src/lib.rs",
         "crates/scp-identity/src/error.rs"
       ],
-      "description": "`03-identity.md` §3.10.10 declares `add_host_key`, `rotate_host_key` and `retire_host_key` on `IdentityHandle`: each composes one `KeyState` that the standing root signs under the collection flow SCP-312, the key-event write API story, builds (`09-security-model.md` §9.7.4.2 R3, R10), and SCP-382, the host-role story, carries the `Host` role and `host_wrap_key` the event lists. `add_host_key` and `rotate_host_key` take the `host_key_fingerprint` the caller read from the generating host computer and refuse a pair whose fingerprint differs (`05-contexts.md` §5.16.5, \"Host key\"). A fingerprint that reached the caller over the same route as the `NewHostKey` bytes authenticates nothing against a party that controls that route. A running context's start check reads a leaf host key `Current` in a host role (`05-contexts.md` §5.16.2 \"Start\"), and these methods are the production path by which an operator lists one, so RCTX-015, which starts a running context, waits on this story. This story is the Rust core. SCP-313 adds the three `dispatch_identity_*` methods and their `pipeline_wiring.rs` assertions, SCP-314 the bridge exports, and SCP-379 the SDK methods and capability-matrix rows; the three methods are identity operations on every SDK, phones included, because a phone may hold the root that signs a host-key change, and RCTX-045's computer-only host surface (`context_start`, `context_stop`, `host_key_generate`) does not include them. Module and file locations named here are indicators.",
+      "description": "`03-identity.md` §3.10.10 declares `add_host_key`, `rotate_host_key` and `retire_host_key` on `IdentityHandle`: each composes one `KeyState` that the standing root signs under the collection flow SCP-312, the key-event write API story, builds (`09-security-model.md` §9.7.4.2 R3, R10), and SCP-382, the host-role story, carries the `Host` role and `host_wrap_key` the event lists. `add_host_key` and `rotate_host_key` take the `host_key_fingerprint` the caller read from the generating host computer and refuse a pair whose fingerprint differs (`05-contexts.md` §5.16.5, \"Host key\"). A fingerprint that reached the caller over the same route as the `NewHostKey` bytes authenticates nothing against a party that controls that route. A running context's start check reads a leaf host key `Current` in a host role (`05-contexts.md` §5.16.2 \"Start\"), and these methods are the production path by which an operator lists one, so RCTX-015, which starts a running context, waits on this story. This story is the Rust core. SCP-313 adds the three registry methods and their `pipeline_wiring.rs` assertions, SCP-314 the bridge exports, and SCP-379 the SDK methods and capability-matrix rows; the three methods are identity operations on every SDK, phones included, because a phone may hold the root that signs a host-key change, and RCTX-045's computer-only host surface (`context_start`, `context_stop`, `host_key_generate`) does not include them. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "`IdentityHandle` declares `add_host_key(NewHostKey, HostKeyFingerprint, SignerPlan)`, `rotate_host_key(HostKeyRotation, HostKeyFingerprint, SignerPlan)` and `retire_host_key(HostKeyRetirement, SignerPlan)`, each returning `EventOutcome`, and `NewHostKey`, `HostKeyRotation`, `HostKeyRetirement` and `HostKeyFingerprint` carry the fields `03-identity.md` §3.10.10 declares and no others: a compile test calls each method and builds each type with named fields",
-        "On an identity with a 1-of-1 root this SDK holds, `add_host_key(key, fingerprint, SignerPlan::ThisSdk)` with `fingerprint` the pair's `host_key_fingerprint` for that identity returns `EventOutcome::Published`, and the published `KeyState`'s snapshot lists every entry `Current` before the event unchanged, then one `Host` entry `Current` with `key.host_key`, `key.host_wrap_key`, `key.custody_type`, `KeyAlgorithm::EcdsaP256Sha256` and `compromised_from` 0, and leaves the root threshold, witness set, witnessing interval, service-key role, delegator and standing commitment unchanged: a test decodes the snapshot and asserts each field (`03-identity.md` §3.10.10)",
+        "On an identity with a 1-of-1 root this SDK holds, `add_host_key(key, fingerprint, SignerPlan::ThisSdk)` with `fingerprint` the pair's `host_key_fingerprint` for that identity returns `EventOutcome::Published`, and the published `KeyState`'s snapshot lists every entry `Current` before the event unchanged, then one `Host` entry `Current` with `key.host_key`, `key.host_wrap_key`, `key.custody_type`, `KeyAlgorithm::EcdsaP256Sha256` and `compromised_from` 0, and leaves the root threshold, service-key role, delegator and standing commitment unchanged: a test decodes the snapshot and asserts each field (`03-identity.md` §3.10.10)",
         "Under `SignerPlan::Groups` on a 2-of-3 root, each of the three methods returns `EventOutcome::AwaitingSignatures`; two holders' `cosign` and the composer's `attach` publish it; `attach` with one signature returns `IdentityError::SignatureSetIncomplete` (SCP-IDENT-1112) and publishes nothing: a test per method",
         "`rotate_host_key` with `RotationReason::Routine` lists the successor `Current` in the `Host` role and drops `replaced` as `Superseded`, and with `RotationReason::Compromised` drops it as `Compromised{from: N}` with N the event's own sequence: a test per reason (`09-security-model.md` §9.7.4.2 R8)",
         "`retire_host_key` installs no key and drops `key` as `Retired` under `RotationReason::Routine` and as `Compromised{from: N}`, N the event's own sequence, under `RotationReason::Compromised`: a test per reason (`09-security-model.md` §9.7.4.2 R8)",
@@ -15038,6 +14973,210 @@
         {
           "file": ".docs/specs/17-persistence-and-storage.md",
           "section": "## 17.3 Key Convention"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-394",
+      "title": "Delete node keys, `NodeBinding`, node proofs and the witness layer, and re-derive the key-event vectors",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client-wasm/tests/kel_cross_target_kat.rs",
+        "crates/scp-did/src/key_state.rs",
+        "crates/scp-did/src/node_id.rs",
+        "crates/scp-identity/src/kel.rs",
+        "crates/scp-identity/src/lib.rs",
+        "crates/scp-identity/src/kel/config.rs",
+        "crates/scp-identity/src/kel/create.rs",
+        "crates/scp-identity/src/kel/create_tests.rs",
+        "crates/scp-identity/src/kel/verify.rs",
+        "crates/scp-identity/src/kel/witness.rs",
+        "crates/scp-kel/src/constants.rs",
+        "crates/scp-kel/src/event.rs",
+        "crates/scp-kel/src/lib.rs",
+        "crates/scp-kel/src/node_id.rs",
+        "crates/scp-kel/src/preimage.rs",
+        "crates/scp-kel/src/routing.rs",
+        "crates/scp-kel/src/rank/tests.rs",
+        "crates/scp-kel/src/rank/tests/retention.rs",
+        "crates/scp-kel/src/validate/check.rs",
+        "crates/scp-kel/src/validate/content.rs",
+        "crates/scp-kel/tests/kel/chain_entry.rs",
+        "crates/scp-kel/tests/kel/chain_inception.rs",
+        "crates/scp-kel/tests/kel/chain_rows.rs",
+        "crates/scp-kel/tests/kel/chain_support.rs",
+        "crates/scp-kel/tests/kel/chain_valid.rs",
+        "crates/scp-kel/tests/kel/decode.rs",
+        "crates/scp-kel/tests/kel/fixtures.rs",
+        "crates/scp-kel/tests/kel/relation.rs",
+        "crates/scp-kel/tests/kel/replay.rs",
+        "crates/scp-kel/tests/kel/round_trip.rs",
+        "crates/scp-node/src/public_records/admission.rs",
+        "crates/scp-node/src/public_records/mod.rs",
+        "crates/scp-node/src/public_records/quota.rs",
+        "crates/scp-node/src/public_records/selection.rs",
+        "crates/scp-node/tests/public_records.rs",
+        "crates/scp-protocol/src/crypto/key_continuity.rs",
+        "crates/scp-protocol/src/node/binding.rs",
+        "crates/scp-protocol/src/node/conflict.rs",
+        "crates/scp-protocol/src/node/kind.rs",
+        "crates/scp-protocol/src/node/list.rs",
+        "crates/scp-protocol/src/node/mod.rs",
+        "crates/scp-protocol/src/node/proof.rs",
+        "crates/scp-protocol/src/test_kel.rs",
+        "crates/scp-protocol/src/trust/device_attestation/tests/play_integrity.rs",
+        "crates/scp-protocol/src/context/node_address.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-relay-client/src/protocol.rs",
+        "crates/scp-runtime/tests/test_vectors.rs",
+        "crates/scp-transport/src/native/storage.rs",
+        "scripts/gen-test-vectors-p256.py",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "A node holds no key, has no identity and signs nothing, and no witness signs (`09-security-model.md` §9.7.4.2 definitions, §9.7.4.3; ADR-063, \"Nodes sign nothing: the amendment of 2026-12-20\"). This story deletes the code that still encodes node keys, the keri `NodeBinding`, node proofs, cosigned heads, conflict statements, fault proofs, the witness API, the witness routing kinds and the witness fields of the key state. It rewrites the node-list record to the §9.6.3 layout under its existing `SCP-NODE-LIST-V1:` separator and `0x06` frame, removes `via` from `NodeAddress`, and re-derives every `25-test-vectors.md` vector those changes touch, with the generator and the Rust tests in the same change, because a vector pin needs the generator's output. The `NodeBinding` in `crates/scp-ffi/common/src/bridge_instance.rs`, which records the node an instance's transport is bound to, is not keri's and stays. This story supersedes the done stories SCP-308, SCP-364 and SCP-366 where their criteria encode deleted constructs. File locations and function names are indicators.",
+      "acceptanceCriteria": [
+        "The keri `NodeBinding` is deleted: `git grep -n NodeBinding -- crates/scp-protocol crates/scp-node crates/scp-runtime` prints nothing (`09-security-model.md` §9.7.4.2 definitions)",
+        "Node proofs are deleted: `git grep -n -e NodeProof -e node_proof -e proof_nonce -- crates bindings scripts fuzz` prints nothing (`10-infrastructure-and-self-hosting.md` §10.4.1)",
+        "`derive_node_id` and `crates/scp-kel/src/node_id.rs` are deleted, and `NodeId` is derived only as `SHA-256(\"SCP-NODE-URL-ID-V1:\" || canonical URL)`: a known-answer test, and `git grep -n -e derive_node_id -e SCP-NODE-ID-V1 -- crates bindings scripts fuzz` prints nothing (`09-security-model.md` §9.7.4.2 definitions, §9.18.2)",
+        "The deleted separators are gone: `git grep -n -e SCP-NODE-BIND-V1 -e SCP-NODE-PROOF-V1 -e SCP-COSIGNED-HEAD -e SCP-WITNESS-CONFLICT -- crates bindings scripts fuzz` prints nothing, and the `SCP-NODE-LIST-V1` sites stay (`09-security-model.md` §9.18.2)",
+        "The witness routing kinds are gone: `git grep -n -e 'scp:wit:' -e 'scp:wcf:' -- crates bindings scripts fuzz` prints nothing; a node refuses a `retain` PUBLISH at either prefix as the flag on a kind that is not retained: a node test per prefix (`09-security-model.md` §9.10.12, \"PUBLISH gains one field\")",
+        "The witness record types are deleted: `git grep -n -e CosignedHead -e cosigned_head -e ConflictStatement -e conflict_statement -e FaultProof -e fault_proof -- crates bindings scripts fuzz` prints nothing",
+        "The witness API is deleted: `git grep -n -e WitnessChoice -e set_witnesses -e witness_status -e WitnessAnswer -e WitnessWarning -e default_witness_set -- crates bindings` prints nothing (`03-identity.md` §3.10.10)",
+        "The witness constants are deleted: `git grep -n -e witnessing_interval -e WITNESSING_INTERVAL -e MAX_WITNESS_SET_SIZE -e MAX_SUBJECTS_PER_WITNESS -- crates bindings scripts fuzz` prints nothing (`09-security-model.md` §9.18.17)",
+        "The key-state snapshot carries no witness set and no witnessing interval: a round-trip test of the `09-security-model.md` §9.7.4.2 snapshot layout, and a decode test that refuses a snapshot carrying the old witness-set count, witness entries and interval",
+        "The fallback-set confirmation is deleted: `git grep -n -e FallbackConfirmation -e node_list_sequence -- crates scripts` prints nothing (`09-security-model.md` §9.7.1)",
+        "`NodeListRecord` takes the `09-security-model.md` §9.6.3 layout under its existing `SCP-NODE-LIST-V1:` separator and `0x06` frame, with no `NodeListEntry` binding; Vector 49 is re-derived for it; and a node admits a `0x06` frame only as §9.10.12's `scp:nls:` row states: one node test per refusal that row names",
+        "`NodeAddress` carries no `via`, and the present `bridge` body is 65 bytes (`bridge_target` then `wrapping_key`): `NODE_BRIDGE_LEN` is 65 in `crates/scp-protocol/src/context/node_address.rs`, and a decode test refuses a 97-byte bridge body (`09-security-model.md` §9.5.2, \"NodeAddress\")",
+        "A node retains exactly three kinds, `scp:did:`, `scp:svc:` and `scp:nls:`: a node test per kind stores a `retain` PUBLISH with no TTL, and a test refuses the flag on a KeyPackage routing id (`09-security-model.md` §9.10.12)",
+        "An `IdentityPrivateState` service-record entry carries no derivation id, and every device derives the target's id from its URL; Vector 48 is re-derived without it (`03-identity.md` §3.7, §3.10.13)",
+        "Vectors 41, 42, 50 and 51 (`25-test-vectors.md` §25.26) are re-derived over the snapshot without the witness-set count, the witness entries and the interval, and the generator emits no `vector_41.witness`, `vector_41.witnessing_interval`, `vector_41.routing_id_wit` or `vector_41.routing_id_wcf`",
+        "Vectors 53 to 57, 68 and 69 (§25.29), and Vectors 48 and 70 (§25.28), are re-derived from the new Vector 41 identifier, and check 4 of `scripts/check-test-vectors-p256.py` reads the re-derived `bridgeTarget`",
+        "Vectors 43 to 46, 90 and 91 are withdrawn: §25.27 is headed \"Node-List Vectors (§9.6.3)\" and holds Vector 49, a paragraph there names the six withdrawn vectors and why, and the generator's `emit_witness_and_node_objects`, `emit_node_id` and `emit_node_binding` are deleted",
+        "Vector 80 (§25.23) is re-derived without the `FallbackConfirmation` bytes and without `node_list_sequence`",
+        "`python3.12 scripts/check-test-vectors-p256.py` and its `--self-test` pass, and every Rust test that cites `25-test-vectors.md` (`crates/scp-runtime/tests/test_vectors.rs`, the `scp-kel` test tree, `kel_cross_target_kat.rs`, and the `scp-testing` custody conformance tests) passes against the re-derived vectors",
+        "No `unwrap()` or `expect()` in library code",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Delete the node-key, node-binding, node-proof and witness-layer code and tests listed in `files`.",
+        "Rewrite `NodeListRecord` and the node's `0x06` admission to §9.6.3 and §9.10.12.",
+        "Remove `via` from `NodeAddress`.",
+        "Re-derive the vectors with the generator, re-pin spec 25, and update the Rust tests that cite them."
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.3 Node List Authentication"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.4.2 Root-Authority Recovery and Fork Precedence"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.4.3 Fork Reports"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.10.12 Node Record Frames"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.5.2 Signed Structure Definitions"
+        },
+        {
+          "file": ".docs/specs/03-identity.md",
+          "section": "### 3.10.13 The Service Record"
+        },
+        {
+          "file": ".docs/adrs/ADR-063-inception-derived-identity-key-event-log.md",
+          "section": "### Nodes sign nothing: the amendment of 2026-12-20"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-395",
+      "title": "A node starts with no identity",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-node/src/config.rs",
+        "crates/scp-node/src/lib.rs",
+        "crates/scp-node/src/main.rs",
+        "crates/scp-node/src/self_host.rs",
+        "crates/scp-node/src/republish.rs",
+        "crates/scp-node/src/published_state.rs",
+        "crates/scp-node/src/dns_provider.rs",
+        "crates/scp-node/examples/website.rs",
+        "crates/scp-node/README.md",
+        "crates/scp-node/tests/integration.rs",
+        "crates/scp-node/tests/public_records.rs",
+        "crates/scp-node/tests/self_host.rs",
+        "crates/scp-node/tests/quic_support/mod.rs",
+        "crates/scp-ffi/common/src/server.rs",
+        "crates/scp-ffi/common/src/error_codes.rs",
+        "crates/scp-ffi/common/tests/node_start_shipped.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs",
+        "crates/scp-ffi/napi/src/server.rs",
+        "crates/scp-ffi/src/server.rs",
+        "crates/scp-ffi/uniffi/src/server.rs",
+        "bindings/python/scp_sdk/server.py",
+        "bindings/swift/Sources/SCP/Server.swift",
+        "bindings/typescript/src/internal/native.ts",
+        "templates/personal-relay/src/main.rs",
+        "crates/scp-testing/src/helpers.rs",
+        "crates/scp-testing/tests/integration/node.rs",
+        "docs/guides/relay-operations.md",
+        "scripts/check-construction-pattern.py"
+      ],
+      "description": "A node is not a participant: it holds no key, has no identity and signs nothing (ADR-071, running-context authority, quoting the human on 2026-08-17: \"nodes don't get identities and don't act\"). This story deletes every path that gives a started node a DID, a key or a DID method, and moves what the node published under its own DID into its operator's service record.",
+      "acceptanceCriteria": [
+        "`NodeConfig` has no `identity` field, and `IdentitySource` (all three variants), `ExplicitIdentity`, `NodeIdentity`, `PersistedIdentity` and `IDENTITY_STORAGE_KEY` are deleted. ADR-052's `NodeConfig` entry and `construction.md`'s node-start entry say a node starts with no identity, holds no key and signs nothing.",
+        "`NodeStartConfig` has no `identity` field, and each bridge's `node_start` and each SDK wrapper (Python, Swift, TypeScript) takes none. `ServerError::OperatorIdentityUnavailable` and `SCP-IDENT-1063` are deleted from `error_codes.rs` and `sdk-common.md`, and the code stays retired, per `sdk-common.md`'s band rule.",
+        "A node handle has no `did` accessor, `Node` has no `did()` or `identity()`, and the instance's member `Supervisor` registers no DID on node start.",
+        "The relay service entry and the bridge target a node published in its own DID document are published by the operator in its service record (`03-identity.md` §3.10.13). `node_bridge_target` is deleted with SCP-315's stub in it. `republish.rs` and `published_state.rs` publish no document of the node.",
+        "`deploy_site` takes the author's identity from the `SCP` instance's identity registry (SCP-371) and its signing key from that identity's custody. `DeploySiteParams` has no `node_did`. A test deploys a site and asserts that the broadcast author is the operator's identifier.",
+        "The `scp-node` binary and `templates/personal-relay` start with no identity and load none from storage. `dns_provider` binds no subdomain to a DID. A node binary that is given a stored `scp/identity` value from an earlier build ignores it. `docs/guides/relay-operations.md`, `scp-node/examples/website.rs` and its README say so.",
+        "`git grep -n -E 'NodeIdentity|IdentitySource|ExplicitIdentity|PersistedIdentity|node_did' -- crates bindings templates scripts docs` prints nothing."
+      ],
+      "actionItems": [
+        "Delete `IdentitySource` and every node-identity type, field, accessor and storage key.",
+        "Move the relay service entry and the bridge target into the operator's service record.",
+        "Take the site author from the identity registry.",
+        "Update the node binary, the template, the guide, the example and the tests."
+      ],
+      "blockedBy": [
+        "SCP-007",
+        "SCP-371"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-071-running-context-authority.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/adrs/phase-2.md",
+          "section": "## ADR-052: Unified Construction Pattern"
+        },
+        {
+          "file": ".docs/standards/construction.md",
+          "section": "### Node start — `NodeStartConfig`"
+        },
+        {
+          "file": ".docs/standards/sdk-common.md",
+          "section": "### Node start error codes"
+        },
+        {
+          "file": ".docs/specs/03-identity.md",
+          "section": "### 3.10.13 The Service Record"
         }
       ],
       "details": {}
