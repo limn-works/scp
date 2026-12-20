@@ -165,8 +165,7 @@ pub struct TtlExtendedPayload {
     pub consenting_members: Vec<String>,
 }
 
-/// Payload for [`EventType::ContextExpired`](crate::EventType::ContextExpired)
-/// (§5.10 TTL close).
+/// Payload for [`EventType::ContextExpired`] (§5.10 TTL close).
 ///
 /// The positional array `[deadline_unix]` that
 /// `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 fixes, whose
