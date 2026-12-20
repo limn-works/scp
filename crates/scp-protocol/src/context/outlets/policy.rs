@@ -958,7 +958,15 @@ mod tests {
 
     #[test]
     fn a_capabilities_any_entry_that_is_not_canonical_is_refused() {
-        for name in ["outlet_call:*", "outlet:call:Treasury", "custom"] {
+        for name in [
+            "outlet_call:*",
+            "outlet:call:Treasury",
+            "custom",
+            "custom:outlet_call:*",
+            "custom:messages:read",
+            "custom:a\nb",
+            "custom:<b>",
+        ] {
             assert_eq!(
                 OutletRegistrationPolicy::try_new(vec![OutletRegistrationRule {
                     capabilities_any: vec![name.to_owned()],
@@ -1223,7 +1231,7 @@ mod tests {
     fn rules(n: u8) -> Vec<OutletRegistrationRule> {
         let mut rules: Vec<OutletRegistrationRule> = (0..n)
             .map(|i| OutletRegistrationRule {
-                capabilities_any: vec![format!("custom:r{i:02}")],
+                capabilities_any: vec![format!("custom:r{i:02}:x")],
                 ..open_rule()
             })
             .collect();
@@ -1231,28 +1239,49 @@ mod tests {
         rules
     }
 
-    /// The RFC 8785 form of a policy holding [`open_rule`] with one
-    /// `capabilities_any` entry, `custom:` and `len` bytes of `a`, written out
-    /// from §5.13.3's rule object.
+    /// How many `capabilities_any` entries a sized policy holds: a ceiling
+    /// entry is at most 256 bytes (§5.3.1.1), so a policy near
+    /// [`MAX_OUTLET_POLICY_BYTES`] needs several.
+    const SIZED_ENTRIES: usize = 20;
+
+    /// The `capabilities_any` entries of a sized policy, ascending:
+    /// `custom:pNN:` and, over all of them, `len` bytes of `a`, at least one
+    /// each.
+    fn sized_entries(len: usize) -> Vec<String> {
+        (0..SIZED_ENTRIES)
+            .map(|i| {
+                let fill = len / SIZED_ENTRIES + usize::from(i < len % SIZED_ENTRIES);
+                format!("custom:p{i:02}:{}", "a".repeat(fill))
+            })
+            .collect()
+    }
+
+    /// The RFC 8785 form of a policy holding [`open_rule`] with the
+    /// [`sized_entries`] of `len`, written out from §5.13.3's rule object.
     fn sized_form(len: usize) -> String {
         format!(
-            "{{\"rules\":[{{\"capabilities_any\":[\"custom:{}\"],\"changes\":[],\"dynamic_price\":false,\
+            "{{\"rules\":[{{\"capabilities_any\":[\"{}\"],\"changes\":[],\"dynamic_price\":false,\
              \"kinds\":[],\"operator_not_in\":null,\"payee_differs\":false,\"price_above\":null,\
              \"reads_any\":0,\"requires\":\"Vote\",\"updated_fields\":[]}}]}}",
-            "a".repeat(len)
+            sized_entries(len).join("\",\"")
         )
+    }
+
+    /// The length of [`sized_form`] less its `len` filler bytes.
+    fn sized_base() -> usize {
+        sized_form(SIZED_ENTRIES).len() - SIZED_ENTRIES
     }
 
     fn sized_policy(len: usize) -> Result<OutletRegistrationPolicy, OutletPolicyError> {
         OutletRegistrationPolicy::try_new(vec![OutletRegistrationRule {
-            capabilities_any: vec![format!("custom:{}", "a".repeat(len))],
+            capabilities_any: sized_entries(len),
             ..open_rule()
         }])
     }
 
     #[test]
     fn a_4096_byte_form_is_accepted_and_4097_refused() {
-        let base = sized_form(0).len();
+        let base = sized_base();
         let at_bound = sized_policy(4096 - base).unwrap();
         assert_eq!(
             crate::jcs::to_vec(&at_bound).unwrap(),
@@ -1331,7 +1360,7 @@ mod tests {
 
     #[test]
     fn the_decoder_runs_every_bound() {
-        let base = sized_form(0).len();
+        let base = sized_base();
         assert!(
             decode_error(&sized_form(4097 - base))
                 .contains(&OutletPolicyError::TooLarge { actual: 4097 }.to_string())
@@ -1358,9 +1387,11 @@ mod tests {
 
     #[test]
     fn the_decoder_refuses_an_unknown_field() {
-        let json = sized_form(1).replacen("\"changes\"", "\"extra\":0,\"changes\"", 1);
+        let json = sized_form(SIZED_ENTRIES).replacen("\"changes\"", "\"extra\":0,\"changes\"", 1);
         assert!(serde_json::from_str::<OutletRegistrationPolicy>(&json).is_err());
-        assert!(serde_json::from_str::<OutletRegistrationPolicy>(&sized_form(1)).is_ok());
+        assert!(
+            serde_json::from_str::<OutletRegistrationPolicy>(&sized_form(SIZED_ENTRIES)).is_ok()
+        );
         let floor = r#"{"amount":"1","currency":"USD","extra":0}"#;
         assert!(serde_json::from_str::<OutletPriceFloor>(floor).is_err());
         let wire = r#"{"rules":[],"extra":0}"#;
