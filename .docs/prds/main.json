@@ -331,7 +331,8 @@
         "SCP-384",
         "SCP-385",
         "SCP-386",
-        "SCP-387"
+        "SCP-387",
+        "SCP-388"
       ]
     },
     {
@@ -11475,7 +11476,7 @@
       ],
       "description": "Architecture slice S10. Each identity operation runs `dispatch_identity_*` on the instance's Supervisor, then the identity's actor mailbox in `crates/scp-runtime/src/context/supervisor/identity_actor.rs`, then its handler in `identity_actor/handlers.rs`, then the helper in `identity_helpers.rs`, which is generic over `B: IdentityBackend`; a dispatch with no subject actor goes to the `IdentityRegistry` (`03-identity.md` §3.10.10). SCP-371 owns create and load. A change to the local `#active` key fans out as an MLS Update to every context actor, and the self-observation cadence SCP-370 builds runs as a task of the identity actor. This satisfies the integration checklist's first and fourth checks for every operation `03-identity.md` §3.10.10 lists. Node backend execution plan code PR C16.",
       "acceptanceCriteria": [
-        "The Supervisor exposes `dispatch_identity_cosign`, `dispatch_identity_attach`, `dispatch_identity_rotate_active`, `dispatch_identity_set_witnesses`, `dispatch_identity_abandon_pending`, `dispatch_identity_unfinished`, `dispatch_identity_abandon_unfinished`, `dispatch_identity_observe_self`, `dispatch_identity_witness_status`, `dispatch_identity_recovery_begin`, `dispatch_identity_recovery_resume`, `dispatch_identity_recovery_load_pending`, `dispatch_identity_recovery_abort`, `dispatch_identity_publish_service_record`, `dispatch_identity_private_append`, `dispatch_identity_private_sync`, `dispatch_identity_resolve`, `dispatch_identity_node_list`, `dispatch_identity_fallback_set`, `dispatch_identity_read_policy` and `dispatch_scpid_verify`, each calling `SupervisorHandle::live()` first and reaching, through the target `03-identity.md` §3.10.10's dispatch table names (the identity's actor or the registry), the helper in `identity_helpers.rs`; each returns `ContextError::Identity(IdentityError)` on an identity failure; `pipeline_wiring.rs` carries one assertion per method",
+        "The Supervisor exposes `dispatch_identity_cosign`, `dispatch_identity_attach`, `dispatch_identity_rotate_active`, `dispatch_identity_set_witnesses`, `dispatch_identity_add_host_key`, `dispatch_identity_rotate_host_key`, `dispatch_identity_retire_host_key`, `dispatch_identity_abandon_pending`, `dispatch_identity_unfinished`, `dispatch_identity_abandon_unfinished`, `dispatch_identity_observe_self`, `dispatch_identity_witness_status`, `dispatch_identity_recovery_begin`, `dispatch_identity_recovery_resume`, `dispatch_identity_recovery_load_pending`, `dispatch_identity_recovery_abort`, `dispatch_identity_publish_service_record`, `dispatch_identity_private_append`, `dispatch_identity_private_sync`, `dispatch_identity_resolve`, `dispatch_identity_node_list`, `dispatch_identity_fallback_set`, `dispatch_identity_read_policy` and `dispatch_scpid_verify`, each calling `SupervisorHandle::live()` first and reaching, through the target `03-identity.md` §3.10.10's dispatch table names (the identity's actor or the registry), the helper in `identity_helpers.rs`; each returns `ContextError::Identity(IdentityError)` on an identity failure; `pipeline_wiring.rs` carries one assertion per method",
         "A change to the local `#active` key sends an MLS Update to every context actor: a pipeline assertion covers the fan-out (`09-security-model.md` §9.7.4.2 R8)",
         "The self-observation cadence SCP-370 builds runs once at actor spawn and then at least once per witnessing interval on the injected clock: `pipeline_wiring.rs` asserts that the tick reaches `dispatch_identity_observe_self` (`09-security-model.md` §9.7.4.2 R10)",
         "Verifiers resolve identities through the registry's `dispatch_identity_resolve`, and `git grep -e DispatchDidResolver -e BridgeDidResolver -e IdentityBackedDidResolver -e ensure_did_resolver_initialized_on -- crates bindings` prints nothing; the call invariant on `ensure_did_resolver_initialized_on` in `sdk-capability-matrix.json` and its `call-invariants-baseline.json` entry are deleted with the function",
@@ -11495,7 +11496,8 @@
         "SCP-316",
         "SCP-371",
         "SCP-373",
-        "SCP-380"
+        "SCP-380",
+        "SCP-388"
       ],
       "sources": [
         {
@@ -11540,7 +11542,7 @@
       ],
       "description": "Architecture slice S11. PyO3, UniFFI and napi export identical identity and recovery functions, each calling `check_ready` before its Supervisor dispatch (`03-identity.md` §3.10.10). Every name-bound enumeration keeps the spec's PascalCase in every language. `identity_create` and `identity_load` belong to SCP-372, and the SDK wrappers, the conformance fixture and the capability-matrix rows moved to SCP-379. This satisfies the integration checklist's second check. Node backend execution plan code PR C17.",
       "acceptanceCriteria": [
-        "PyO3, UniFFI and napi each export `identity_cosign`, `identity_attach`, `identity_rotate_active`, `identity_set_witnesses`, `identity_abandon_pending`, `identity_unfinished`, `identity_abandon_unfinished`, `identity_observe_self`, `identity_witness_status`, `identity_publish_service_record`, `identity_private_append`, `identity_private_sync`, `identity_resolve`, `identity_node_list`, `identity_fallback_set`, `identity_read_policy`, the `recovery_*` functions (`recovery_begin`, `recovery_resume`, `recovery_load_pending` and `recovery_abort`) and `scpid_verify`, each calling `check_ready` and then the Supervisor dispatch of the same operation, where `identity_cosign` takes a `PendingEvent` including `chain` and no bridge exports a key-event signer over raw bytes: `ffi_conformance.rs` asserts each export on each bridge, and `check_ready_coverage.rs` carries one assertion per bridge that every `identity_*` export and `scpid_verify` calls `check_ready`",
+        "PyO3, UniFFI and napi each export `identity_cosign`, `identity_attach`, `identity_rotate_active`, `identity_set_witnesses`, `identity_add_host_key`, `identity_rotate_host_key`, `identity_retire_host_key`, `identity_abandon_pending`, `identity_unfinished`, `identity_abandon_unfinished`, `identity_observe_self`, `identity_witness_status`, `identity_publish_service_record`, `identity_private_append`, `identity_private_sync`, `identity_resolve`, `identity_node_list`, `identity_fallback_set`, `identity_read_policy`, the `recovery_*` functions (`recovery_begin`, `recovery_resume`, `recovery_load_pending` and `recovery_abort`) and `scpid_verify`, each calling `check_ready` and then the Supervisor dispatch of the same operation, where `identity_cosign` takes a `PendingEvent` including `chain` and no bridge exports a key-event signer over raw bytes: `ffi_conformance.rs` asserts each export on each bridge, and `check_ready_coverage.rs` carries one assertion per bridge that every `identity_*` export and `scpid_verify` calls `check_ready`",
         "Withdrawn 2026-11-02: moved to SCP-379, the SDK wrapper story. (was: Each SDK wraps each export under the name the shared scaffold's naming table gives: a test per SDK calls each wrapper)",
         "`EntryReach`, `ChainRelation`, `ExtendingAct`, `EntryResult`, `NotSentReason`, `RecoveryPhase`, `RecoveryKind`, `ComposingDevice`, `SignatureGroup`, `SignerPlan`, `EventOutcome`, `RotationReason`, `ResolutionVerdict`, `CheckStep`, `OwnDiscardClass`, `StandingCommitment`, `KeyStateView`, `WitnessChoice` and `WitnessAnswerKind`, with `RecoveryPhase` including `Discarded` and `Lost`, carry their spec variant names verbatim in every SDK, and `NodeUrl` crosses every bridge as a string validated at the bridge by `NodeUrl`'s constructor: a conformance test compares the variant names across the five languages (`03-identity.md` §3.10.10)",
         "Withdrawn 2026-11-02: moved to SCP-379, the SDK wrapper story. (was: One conformance fixture of identity operations replays in Rust, Python, TypeScript, Swift and Kotlin with identical results)",
@@ -11549,7 +11551,7 @@
         "The agent-key exports, `identity_migrate`, the DID-document classes and the FFI DHT client are absent from all three bridges, with their `ffi_conformance.rs` cases, `bridge-aliases.json` and `ffi-export-allowlist.json` entries and the `dht_backend` matrix row: a grep per name prints nothing",
         "In each bridge, a test passes `identity_cosign` a `PendingEvent` whose preimage carries A26 (two `Current` `#active` keys) and asserts code SCP-IDENT-1117 and zero calls on the custody provider's sign callback (`09-security-model.md` §9.7.4.2 R10)",
         "Each bridge returns `ResolutionOutcome.key_state` as a `KeyStateView` built from the `ResolvedState` through `From<&ResolvedState>`, and no bridge export or SDK function takes a `KeyStateView` parameter: a test per bridge resolves [Vector 41, Vector 50] and asserts every field (`03-identity.md` §3.10.10)",
-        "Each bridge maps SCP-IDENT-1116 through SCP-IDENT-1122 to the host error type and exposes `SelfObservation.discarded_own` with `DiscardedOwnEvent` and `OwnDiscardClass`: a test per bridge per code, and one per bridge for the observation (`03-identity.md` §3.10.10)",
+        "Each bridge maps SCP-IDENT-1116 through SCP-IDENT-1122 and SCP-IDENT-1128 to the host error type and exposes `SelfObservation.discarded_own` with `DiscardedOwnEvent` and `OwnDiscardClass`: a test per bridge per code, and one per bridge for the observation (`03-identity.md` §3.10.10)",
         "The change that creates `KeyStateView` in `crates/scp-ffi/common` adds to `crates/scp-testing/tests/integration/key_state_params.rs` the allowlist entries `(path, item, digest, reason)` for the defining struct and inherent impls of `KeyStateView`, and the gate asserts each entry matches at least once (SCP-310's `key_state_params.rs` criterion, `03-identity.md` §3.10.10)",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
@@ -14954,6 +14956,63 @@
         {
           "file": ".docs/adrs/phase-6.md",
           "section": "## ADR-027: Android Platform Adapter"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-388",
+      "title": "List, rotate and retire host keys through the identity write API",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-identity/src/write.rs",
+        "crates/scp-identity/src/lib.rs",
+        "crates/scp-identity/src/error.rs"
+      ],
+      "description": "`03-identity.md` §3.10.10 declares `add_host_key`, `rotate_host_key` and `retire_host_key` on `IdentityHandle`: each composes one `KeyState` that the standing root signs under the collection flow SCP-312, the key-event write API story, builds (`09-security-model.md` §9.7.4.2 R3, R10), and SCP-382, the host-role story, carries the `Host` role and `host_wrap_key` the event lists. A running context's start check reads a leaf host key `Current` in a host role (`05-contexts.md` §5.16.2 \"Start\"), and these methods are the production path by which an operator lists one, so RCTX-045, which ships the host surface on the computer SDKs, waits on this story. This story is the Rust core. SCP-313 adds the three `dispatch_identity_*` methods and their `pipeline_wiring.rs` assertions, SCP-314 the bridge exports, and SCP-379 the SDK methods and capability-matrix rows; the three methods are identity operations on every SDK, phones included, because a phone may hold the root that signs a host-key change, and RCTX-045's computer-only host surface (`context_start`, `context_stop`, `host_key_generate`) does not include them. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`IdentityHandle` declares `add_host_key(NewHostKey, SignerPlan)`, `rotate_host_key(HostKeyRotation, SignerPlan)` and `retire_host_key(HostKeyRetirement, SignerPlan)`, each returning `EventOutcome`, and `NewHostKey`, `HostKeyRotation` and `HostKeyRetirement` carry the fields `03-identity.md` §3.10.10 declares and no others: a compile test calls each method and builds each type with named fields",
+        "On an identity with a 1-of-1 root this SDK holds, `add_host_key(key, SignerPlan::ThisSdk)` returns `EventOutcome::Published`, and the published `KeyState`'s snapshot lists every entry `Current` before the event unchanged, then one `Host` entry `Current` with `key.host_key`, `key.host_wrap_key`, `key.custody_type`, `KeyAlgorithm::EcdsaP256Sha256` and `compromised_from` 0, and leaves the root threshold, witness set, witnessing interval, service-key role, delegator and standing commitment unchanged: a test decodes the snapshot and asserts each field (`03-identity.md` §3.10.10)",
+        "Under `SignerPlan::Groups` on a 2-of-3 root, each of the three methods returns `EventOutcome::AwaitingSignatures`; two holders' `cosign` and the composer's `attach` publish it; `attach` with one signature returns `IdentityError::SignatureSetIncomplete` (SCP-IDENT-1112) and publishes nothing: a test per method",
+        "`rotate_host_key` with `RotationReason::Routine` lists the successor `Current` in the `Host` role and drops `replaced` as `Superseded`, and with `RotationReason::Compromised` drops it as `Compromised{from: N}` with N the event's own sequence: a test per reason (`09-security-model.md` §9.7.4.2 R8)",
+        "`retire_host_key` installs no key and drops `key` as `Retired` under `RotationReason::Routine` and as `Compromised{from: N}`, N the event's own sequence, under `RotationReason::Compromised`: a test per reason (`09-security-model.md` §9.7.4.2 R8)",
+        "Several host keys: two `add_host_key` calls leave two `Current` `Host` entries, and a `rotate_host_key` or `retire_host_key` of one leaves the other entry byte-for-byte unchanged, `host_wrap_key` included: a test (`09-security-model.md` §9.7.4.2 definitions and R3)",
+        "`rotate_host_key` and `retire_host_key` refuse with `IdentityError::HostKeyNotCurrent { key }` (SCP-IDENT-1128), with zero custody reads and zero sign calls, when the named key is the `#active` key, a root member, a host key already dropped, or a key the key state never listed: a test per case over a recording custody and a recording `KeyEventSigner` (`03-identity.md` §3.10.10)",
+        "Each method refuses with `IdentityError::IllegalKeyEvent { stage }` (SCP-IDENT-1117), `stage` being the step of `09-security-model.md` §9.7.4.2 R3's check order that rejects the candidate, with zero sign calls, when the new host key or host wrapping key is not a P-256 point, when the new host key equals a key an earlier event on the chain listed in any role (a dropped host key or the `#active` key), when the new host wrapping key equals a `host_wrap_key` an earlier event on the chain listed, when the new host wrapping key equals any key or another entry's `host_wrap_key` in the snapshot, and when the new host key's pre-rotation commitment equals a commitment fixed on the chain: a test per case (`09-security-model.md` §9.7.4.2 R3)",
+        "A `KeyState` that one of the three methods composes passes `validate_entry` as the next event of the identity's chain: a test validates each method's published chain and asserts `EntryVerdict::Valid` with no discard (`09-security-model.md` §9.7.4.2 R3)",
+        "`cosign`'s display confirmation of an `add_host_key` or `rotate_host_key` event shows the installed host key with its role and its `host_wrap_key`: a test asserts the displayed fields (`09-security-model.md` §9.7.4.2 R10)",
+        "`IdentityError::HostKeyNotCurrent` maps to code `SCP-IDENT-1128`: a test asserts the code (`03-identity.md` §3.10.10)",
+        "No `unwrap()` or `expect()` in library code",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Implement the three composers over SCP-008's event composition and SCP-312's collection flow.",
+        "Add `IdentityError::HostKeyNotCurrent` with code SCP-IDENT-1128.",
+        "Write one test per acceptance criterion."
+      ],
+      "blockedBy": [
+        "SCP-312",
+        "SCP-382"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/03-identity.md",
+          "section": "### 3.10.10 IdentityBackend, the Resolution Trait"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.4 Key Lifecycle"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.4.2 Root-Authority Recovery and Fork Precedence"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
         }
       ],
       "details": {}
