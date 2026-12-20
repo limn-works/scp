@@ -146,6 +146,10 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
         "the P-256 field prime p",
         frozenset({"8cd3046264c9ea41"}),
     ),
+    "crates/scp-protocol/src/context/governance/tests/state.rs": (
+        "economic_policy_hash of hand-written 05-contexts.md §5.12.3.5 forms, hashed by python3.12 hashlib",
+        frozenset({"1802d0986b20229d", "32a893d13a195610"}),
+    ),
     "crates/scp-protocol/src/context/pseudonym.rs": (
         "Vector 58's pseudonym preimages, which spec 25 states no script generates",
         frozenset({"4d61919cc6c61257", "66d11a29cd90b328"}),
