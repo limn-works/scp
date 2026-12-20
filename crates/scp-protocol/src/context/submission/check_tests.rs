@@ -9,7 +9,10 @@
 use scp_did::Identifier;
 use sha2::{Digest, Sha256};
 
-use super::tests::{member_sender, patterned, prefixed, private_message, public_message};
+use super::tests::{
+    decode_commit_item, decode_submission, member_sender, patterned, prefixed, private_message,
+    public_message,
+};
 use super::*;
 
 const SENDER: [u8; 32] = [0x33; 32];
@@ -154,7 +157,10 @@ fn context_commit() -> ContextCommitItem {
 }
 
 fn encoded(submission: &Submission) -> Vec<u8> {
-    submission.encode().unwrap_or_default()
+    submission
+        .encode()
+        .map(ItemBuf::into_vec)
+        .unwrap_or_default()
 }
 
 /// The context's held `genesis_hash`, which every fixture names.
@@ -298,7 +304,7 @@ fn with_class(submission: &Submission, class: u8) -> Vec<u8> {
 fn class_outside_its_kinds_range_refused_at_decode() {
     for class in [0, 4, 255] {
         assert_eq!(
-            Submission::decode(&with_class(&commit(), class)),
+            decode_submission(&with_class(&commit(), class)),
             Err(SubmissionError::KindClass { kind: 0x01, class })
         );
         let mut ad = ad_for(REJOIN, 9, b"");
@@ -307,10 +313,13 @@ fn class_outside_its_kinds_range_refused_at_decode() {
             SubmitAd::decode(&ad),
             Err(SubmissionError::KindClass { kind: 0x01, class })
         );
-        let mut item = context_commit().encode().unwrap_or_default();
+        let mut item = context_commit()
+            .encode()
+            .map(ItemBuf::into_vec)
+            .unwrap_or_default();
         item[0] = class;
         assert_eq!(
-            ContextCommitItem::decode(&item),
+            decode_commit_item(&item),
             Err(SubmissionError::KindClass { kind: 0x10, class })
         );
     }
@@ -322,7 +331,7 @@ fn class_outside_its_kinds_range_refused_at_decode() {
     ] {
         let kind = submission.kind.byte();
         assert_eq!(
-            Submission::decode(&with_class(&submission, 1)),
+            decode_submission(&with_class(&submission, 1)),
             Err(SubmissionError::KindClass { kind, class: 1 })
         );
     }
@@ -881,15 +890,15 @@ fn context_commit_item_round_trips_and_rejects_bad_framing() -> Result<(), Submi
     let mut bytes = vec![item.class.code()];
     bytes.extend(prefixed(&item.side));
     bytes.extend(prefixed(&item.mls));
-    assert_eq!(item.encode()?, bytes);
-    assert_eq!(ContextCommitItem::decode(&bytes)?, item);
+    assert_eq!(item.encode()?.into_vec(), bytes);
+    assert_eq!(ContextCommitItem::decode(ItemBytes::new(&bytes)?)?, item);
     assert_eq!(
-        ContextCommitItem::decode(&bytes[..3]),
+        ContextCommitItem::decode(ItemBytes::new(&bytes[..3])?),
         Err(SubmissionError::Truncated(SubmissionField::SideLength))
     );
     bytes.push(0);
     assert_eq!(
-        ContextCommitItem::decode(&bytes),
+        ContextCommitItem::decode(ItemBytes::new(&bytes)?),
         Err(SubmissionError::TrailingBytes(1))
     );
     Ok(())
