@@ -31,12 +31,14 @@ enforces two inclusions:
    generator emits under a `§25` section must cite spec 25, so that the scan
    follows it; `WELL_KNOWN` hashes are exempt.
 
-4. Vector 48's bridge entry signs the identity routing ID of
+4. Vector 70's bridge target is the identity routing ID of
    `10-infrastructure-and-self-hosting.md` §10.12.4.1 over Vector 41's
    identifier: this check recomputes `SHA-256("scp:did:" || identifier)` from
-   the `vector_41.identifier` the generator emits and compares it with every
-   `vector_48.entry_N.bridgeTarget` that is not the absent value
-   `SHA-256(0x00)`. Inclusions 1 and 2 compare the generator with the spec and
+   the `vector_41.identifier` the generator emits and compares it with
+   `push.bridge_target`. It also fails when the generator emits any Vector 48
+   entry field other than `id`, `type` and `serviceEndpoint`, because
+   `03-identity.md` §3.10.13 gives every entry those three strings and nothing
+   after them. Inclusions 1 and 2 compare the generator with the spec and
    so pass a value the generator itself computed wrongly, as it did when it
    hashed the identifier before Vector 41 had set it.
 
@@ -231,10 +233,14 @@ SPEC_HEADING_RE = re.compile(r"^#{2,} ")
 NOT_GENERATED = ("### Vector 58:",)
 WHITESPACE_RE = re.compile(r"\s")
 EMITTED_HEX_RE = re.compile(
-    r"^(vector_(?:41|48)\.[\w.]+) = 0x([0-9a-fA-F]+)$", re.MULTILINE
+    r"^(vector_(?:41|48)\.[\w.]+|push\.bridge_target) = 0x([0-9a-fA-F]+)$",
+    re.MULTILINE,
 )
-BRIDGE_TARGET_RE = re.compile(r"^vector_48\.entry_\d+\.bridgeTarget$")
-ABSENT_BRIDGE_TARGET = hashlib.sha256(b"\x00").hexdigest()
+# Every name the generator emits for a field of a Vector 48 entry, hex or text.
+ENTRY_FIELD_RE = re.compile(r"^(vector_48\.entry_\d+\.(\S+)) = ", re.MULTILINE)
+# The three strings `03-identity.md` §3.10.13 gives every entry.
+ENTRY_FIELDS = frozenset({"id", "type", "serviceEndpoint"})
+PUSH_BRIDGE_TARGET = "push.bridge_target"
 
 
 def run_generator() -> str:
@@ -389,7 +395,8 @@ def foreign_key(literal: str) -> str:
 
 
 def bridge_target_problems(generated: str) -> list[str]:
-    """Recomputes Vector 48's present bridgeTarget from Vector 41's identifier."""
+    """Recomputes Vector 70's bridge target from Vector 41's identifier, and
+    refuses every Vector 48 entry field other than the three strings."""
     emitted = {name: value.lower() for name, value in EMITTED_HEX_RE.findall(generated)}
     identifier = emitted.get("vector_41.identifier")
     if identifier is None or len(identifier) != 64:
@@ -398,17 +405,24 @@ def bridge_target_problems(generated: str) -> list[str]:
     if emitted.get("vector_48.identifier") != identifier:
         found.append("vector_48.identifier differs from vector_41.identifier")
     want = hashlib.sha256(b"scp:did:" + bytes.fromhex(identifier)).hexdigest()
-    present = [
-        (name, value)
-        for name, value in emitted.items()
-        if BRIDGE_TARGET_RE.match(name) and value != ABSENT_BRIDGE_TARGET
+    target = emitted.get(PUSH_BRIDGE_TARGET)
+    if target is None:
+        found.append(f"the generator emits no {PUSH_BRIDGE_TARGET}")
+    elif target != want:
+        found.append(
+            f'{PUSH_BRIDGE_TARGET} = 0x{target}, but SHA-256("scp:did:" || '
+            f"vector_41.identifier) = 0x{want}"
+        )
+    fields = [
+        match.group(1)
+        for match in ENTRY_FIELD_RE.finditer(generated)
+        if match.group(2) not in ENTRY_FIELDS
     ]
-    if not present:
-        found.append("vector_48 emits no entry with a present bridgeTarget")
+    if not ENTRY_FIELD_RE.search(generated):
+        found.append("the generator emits no vector_48 entry field")
     found.extend(
-        f'{name} = 0x{value}, but SHA-256("scp:did:" || vector_41.identifier) = 0x{want}'
-        for name, value in present
-        if value != want
+        f"{name}: a Vector 48 entry carries id, type and serviceEndpoint and nothing after them"
+        for name in fields
     )
     return found
 
@@ -446,20 +460,29 @@ def plant_in_spec_line(spec: str, number: int, from_end: bool) -> str:
 
 
 def plant_import_time_bridge_target(generated: str) -> str:
-    """Replaces each present Vector 48 bridgeTarget with SHA-256("scp:did:"),
-    the value the generator emitted while it hashed INCEPTION_IDENTIFIER at
-    import, before Vector 41 set it."""
+    """Replaces Vector 70's bridge target with SHA-256("scp:did:"), the value
+    the generator emitted while it hashed INCEPTION_IDENTIFIER at import,
+    before Vector 41 set it."""
     wrong = hashlib.sha256(b"scp:did:").hexdigest()
     lines = []
     for line in generated.splitlines():
-        name, sep, value = line.partition(" = 0x")
-        if (
-            sep
-            and BRIDGE_TARGET_RE.match(name)
-            and value.lower() != ABSENT_BRIDGE_TARGET
-        ):
+        name, sep, _value = line.partition(" = 0x")
+        if sep and name == PUSH_BRIDGE_TARGET:
             line = f"{name} = 0x{wrong}"
         lines.append(line)
+    return "\n".join(lines)
+
+
+def plant_relay_era_entry_field(generated: str) -> str:
+    """Adds the relay-era `bridgeTarget` field to Vector 48's entry 0, after
+    that entry's `serviceEndpoint`."""
+    absent = hashlib.sha256(b"\x00").hexdigest()
+    marker = "vector_48.entry_0.serviceEndpoint = "
+    lines = []
+    for line in generated.splitlines():
+        lines.append(line)
+        if line.startswith(marker):
+            lines.append(f"vector_48.entry_0.bridgeTarget = 0x{absent}")
     return "\n".join(lines)
 
 
@@ -578,9 +601,13 @@ def self_test(generated: str) -> int:
             problems("", spec, rust_tests),
             "no hex value under a §25 section",
         ),
-        "a Vector 48 bridgeTarget hashed over an empty identifier": (
+        "a Vector 70 bridge target hashed over an empty identifier": (
             bridge_target_problems(plant_import_time_bridge_target(generated)),
-            "vector_48.entry_",
+            f"{PUSH_BRIDGE_TARGET} = 0x",
+        ),
+        "a relay-era bridgeTarget field on a Vector 48 entry": (
+            bridge_target_problems(plant_relay_era_entry_field(generated)),
+            "vector_48.entry_0.bridgeTarget",
         ),
     }
     missed = [
