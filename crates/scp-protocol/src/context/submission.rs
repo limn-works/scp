@@ -25,7 +25,7 @@ use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
 use super::refusal_reason::RefusalReason;
-use crate::bytes::{Reader, put_var};
+use crate::bytes::{Reader, be32_len, put_var};
 
 mod kind;
 mod mls_header;
@@ -58,7 +58,7 @@ impl From<ItemTooLong> for SubmissionError {
 }
 
 /// The one comparison of a length with [`MAX_ITEM_BYTES`]; only
-/// [`ItemBytes::new`] and `ItemBuf::new` call it.
+/// [`ItemBytes::new`], `ItemBuf::new` and `ItemBuf::output` call it.
 const fn check_item_len(len: usize) -> Result<(), ItemTooLong> {
     if len > MAX_ITEM_BYTES {
         return Err(ItemTooLong(len));
@@ -100,6 +100,19 @@ impl<'a> ItemBytes<'a> {
 pub struct ItemBuf(Vec<u8>);
 
 impl ItemBuf {
+    /// The empty output buffer of an encoder whose item is `parts` long in
+    /// total, allocated only after that length passes [`check_item_len`],
+    /// so an over-length item is refused before its bytes are copied. A
+    /// sum past `usize::MAX` is refused as `usize::MAX` bytes.
+    fn output(parts: &[usize]) -> Result<Vec<u8>, ItemTooLong> {
+        let len = parts
+            .iter()
+            .try_fold(0usize, |sum, &part| sum.checked_add(part))
+            .unwrap_or(usize::MAX);
+        check_item_len(len)?;
+        Ok(Vec::with_capacity(len))
+    }
+
     /// Takes `bytes` as an encoded item.
     fn new(bytes: Vec<u8>) -> Result<Self, ItemTooLong> {
         check_item_len(bytes.len())?;
@@ -823,7 +836,8 @@ impl Submission {
     /// a `BE32` length holds, and [`SubmissionError::TooLong`] for a
     /// submission longer than [`MAX_ITEM_BYTES`].
     pub fn encode(&self) -> Result<ItemBuf, SubmissionError> {
-        let mut out = Vec::with_capacity(SUBMISSION_FIXED_LEN + self.side.len() + self.mls.len());
+        check_field_lens(&self.side, &self.mls)?;
+        let mut out = ItemBuf::output(&[SUBMISSION_FIXED_LEN, self.side.len(), self.mls.len()])?;
         out.push(SUBMISSION_VERSION);
         out.push(self.kind.byte());
         out.push(self.kind.class_byte());
@@ -1072,6 +1086,19 @@ pub struct ContextCommitItem {
     pub mls: Vec<u8>,
 }
 
+/// A context Commit item's bytes besides `side` and `mls`: the class byte
+/// and two `BE32` lengths.
+const CONTEXT_COMMIT_FIXED_LEN: usize = 1 + 4 + 4;
+
+/// Refuses a `side` or `mls` longer than a `BE32` length holds, before an
+/// encoder sizes its output, so that refusal keeps its precedence over
+/// [`SubmissionError::TooLong`].
+fn check_field_lens(side: &[u8], mls: &[u8]) -> Result<(), SubmissionError> {
+    be32_len(side.len()).ok_or(SubmissionError::FieldTooLong(SubmissionField::Side))?;
+    be32_len(mls.len()).ok_or(SubmissionError::FieldTooLong(SubmissionField::Mls))?;
+    Ok(())
+}
+
 impl ContextCommitItem {
     /// The item's bytes.
     ///
@@ -1081,7 +1108,9 @@ impl ContextCommitItem {
     /// a `BE32` length holds, and [`SubmissionError::TooLong`] for an item
     /// longer than [`MAX_ITEM_BYTES`].
     pub fn encode(&self) -> Result<ItemBuf, SubmissionError> {
-        let mut out = Vec::with_capacity(9 + self.side.len() + self.mls.len());
+        check_field_lens(&self.side, &self.mls)?;
+        let mut out =
+            ItemBuf::output(&[CONTEXT_COMMIT_FIXED_LEN, self.side.len(), self.mls.len()])?;
         out.push(self.class.code());
         put_var(&mut out, &self.side)
             .ok_or(SubmissionError::FieldTooLong(SubmissionField::Side))?;

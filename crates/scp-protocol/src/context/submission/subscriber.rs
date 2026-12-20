@@ -229,14 +229,21 @@ pub struct UnsignedSubscriberEnvelope {
 
 impl UnsignedSubscriberEnvelope {
     /// An unsigned kind-0x02 subscriber submission from `fields`, its `ad`
-    /// naming SHA-256(`side`), its `sender` the key state's identifier and
-    /// its `key_state_head` the key state's head.
+    /// naming SHA-256(`side`), its `sender` the key state's identifier, its
+    /// `key_state_head` the key state's head, and its verifying key the
+    /// `#active` key `Current` at that head.
     ///
     /// # Errors
     ///
     /// [`SubmissionError::SubscriberSignature`] with
-    /// [`AnchoredKeyError::ActiveKey`] when the key state's head lists no
-    /// single `#active` key on P-256.
+    /// [`AnchoredKeyError::ActiveKey`] when the head lists no single
+    /// `Current` `#active` key on P-256. No `ResolvedState` produces it:
+    /// resolution refuses a snapshot without exactly one `Current`
+    /// `#active` key (`09-security-model.md` §9.7.4.2 R3) and a key that is
+    /// no P-256 point (`scp-kel`'s `InvalidPoint` defect). The `Result`
+    /// stays because reading the key as a point is fallible inside this
+    /// crate; a reader that returns it without an error belongs to
+    /// `scp-kel`.
     pub fn new(fields: SubscriberEnvelopeFields<'_>) -> Result<Self, SubmissionError> {
         let sender = *fields.key_state.identifier();
         let key =
