@@ -3179,6 +3179,8 @@ genesis_record: 469 bytes, SHA-256
 
 ### Vector 102: the founding key positions
 
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+
 Each genesis operator's position at position 2 has its genesis `key_state_head` as its one head: the member operator's at `seq` 0 and the admin operator's at `seq` 3. Neither chain holds a `RootRecovery`, so `recovered_at` and `reseat` are `null`. `node_list_sequence` is 0.
 
 ```
@@ -3337,6 +3339,8 @@ K5, K5:              K5 accepted run=1; K5 rejected run=1
 
 ### Vector 111: the founding region
 
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+
 Vector 101's context, founded with one genesis outlet. Its genesis `ContextParams` are the RFC 8785 form `c` below (2253 bytes), whose 38 members `05-contexts.md` §5.12.3.5 fixes, and `params_hash` is SHA-256(`c`), so this vector exercises `05-contexts.md` §5.16.6 check 1. The values the founding region reads from `c` are: `ttl` 3600, so `ttl_deadline` is 1700003600; `promotion_policy` 0, `context_mode` 0, `ceiling_policy` 0; no economic policy and no parent; the ceiling `governance:propose`, `governance:vote`, `member:invite`, `member:remove`, `messages:read`, `messages:write`, `metadata:edit`, `outlet:call:*`, `outlet:query:*`, `role:assign`; `roles` `[]`, so the context has the four built-in roles of §5.5.1 and no custom role; voters the admin operator, whose `admin` role holds `governance:vote`; `outlet_registration_policy` `{"rules":[]}`; `memory_scope` `"Full"`; `pseudonym_rotation` `null`; and one outlet, whose header `outlets` lists. `context_metadata_key` is the fixture "context metadata key", and every other field holds its §9.18.B default or its empty value.
 
 The outlet's `OutletRegistrationHeader` (§5.4.1) has `outlet_id` `kat-outlet`, kind Query (0), `reads_context` 0x01, no declared capabilities, `name` `KAT outlet`, `description_hash` SHA-256(`KAT outlet description`), `operator_did` the admin operator, `schema_hash` and `implementation_hash` the fixtures "outlet schema" and "outlet implementation", `test_vectors_hash` and `catalog_hash` SHA-256(0x90), no `cost`, `registered_at` 1700000000, and `key_state_head` the admin operator's genesis head. The §25.2 reference key signs its V3 digest.
@@ -3476,6 +3480,8 @@ Baseline frame body: 3101 bytes, SHA-256
 
 ### Vector 112: a close notice
 
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+
 Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key the first 16 bytes of SHA-256(`SCP test vector governance leaf key`) in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The seal's salt is the fixture "close notice seal salt".
 
 A vector built from the Rust implementation must cover what this one cannot: a TTL-close Commit of a group its context leaf founded, processed by a second member, with the governance-leaf key taken from that group's MLS exporter before the merge and the notice built from that member's state; and the founding Commit's item at position 2, whose `entry_digest_2` replaces Vector 103's fixture.
@@ -3509,6 +3515,8 @@ sealed notice: 33889 bytes, SHA-256
 ```
 
 ### Vector 113: founding evidence over an off-shape baseline
+
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
 
 Founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) against Vector 111's context. `g` is Vector 101's genesis record and `c` Vector 111's. `si` is the start record item `0x01 ‖ BE32(2) ‖` both of Vector 111's host assignments, and `se` its chain entry at position 1: `genesis_hash`, position 1, the item hash of `si` under kind 0x11, the `entry_digest` of position 0, whose item hash is `genesis_hash` and whose previous-entry digest is SHA-256(0x00) (`05-contexts.md` §5.16.5), and both operators' record signatures. The off-shape baseline differs from Vector 111's only in `capability_ceiling`, which adds `media:voice`, and both operators sign it. `bh` is its hash form: `p_add` 2, `entry_digest_2`, `BE32(9)`, the nine field hashes, and both record signatures; `v` is `BE32(0)`, because the first condition compares hashes and reads no field. The evidence proves misconduct: `bh`'s `p_add` is 2, and its hash at index 3, `capability_ceiling`, differs from SHA-256 of `c`'s `ceiling` in the form `05-contexts.md` §5.13.3 rule 4 gives. It names both operators, because `bh` carries both record signatures. The honest negative takes Vector 111's baseline in the same hash form; every hash it holds equals the one "Founding region" gives, so it proves no misconduct. Both evidences have one length, because the hash form holds only fixed-width hashes.
 
