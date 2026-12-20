@@ -1753,8 +1753,11 @@ def identifier_of(preimage: bytes) -> bytes:
     return sha256(KEL_ID_SEPARATOR + preimage)
 
 
-# Set by emit_key_event_signatures(); §25.28's and §25.29's emitters name Vector 41's
-# event and identifier.
+# Set by emit_key_event_signatures(). Every reader of Vector 41's event and identifier:
+# §25.23's emit_key_positions (Vector 80, both globals); §25.28's
+# emit_commitment_and_service_record (Vectors 47 and 48) and emit_push_signing_bytes
+# (Vector 70), which read the identifier; and §25.29's emit_reveal_ranking_and_text_form
+# (Vectors 53 to 57, 68 and 69, both globals).
 INCEPTION_DIGEST = b""
 INCEPTION_IDENTIFIER = b""
 
