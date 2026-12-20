@@ -30,8 +30,9 @@ pub mod state_machine;
 pub mod state_wrap;
 pub mod submission;
 pub mod templates;
-// Running-context codecs (05-contexts.md §5.16.7).
+// Running-context codecs (05-contexts.md §5.16.5, §5.16.7).
 pub mod evidence;
+pub mod host_assignment;
 pub mod join_key;
 pub mod record_carrier;
 #[cfg(test)]
@@ -68,6 +69,10 @@ pub use governance::{GovernanceEngineRawKey, sign_vote};
 pub use group_context_extension::{
     CREATION_TIMESTAMP_FUTURE_BOUND_SECS, MAX_CREATION_TIMESTAMP_SECS,
     SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextBindingError, ScpContextExtension, ScpContextGenesis,
+};
+pub use host_assignment::{
+    AssignmentKeyField, HOST_ASSIGN_TAG, HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError,
+    VoidCause,
 };
 pub use invitation_bundle::{
     InvitationBundle, InvitationBundleError, InvitationKeyMaterial, JoinResponse,
