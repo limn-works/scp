@@ -34,7 +34,7 @@ use scp_did::{DID, Identifier};
 use scp_kel::ResolvedState;
 
 use super::hash::{outlet_registration_v3_digest, outlet_registration_v3_preimage};
-use crate::crypto::anchored_key::{AnchoredKeyError, active_at};
+use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
 
 use super::message_catalog::{
     CATALOG_MAX_ENTRIES, MessageTemplate, MessageTemplateError, validate_key, validate_template,
@@ -633,6 +633,12 @@ pub enum OutletSignatureError {
     /// `key_state_head`, or is another identity's (§9.7.1).
     #[error("the operator's key at key_state_head: {0}")]
     OperatorKey(#[from] AnchoredKeyError),
+    /// The operator's key state lists the key `Compromised{from}` (§9.7.1).
+    #[error("the operator's key is listed Compromised from position {from}")]
+    Compromised {
+        /// The position the `Compromised` entry names.
+        from: u64,
+    },
     /// `signature` does not verify over the V3 digest under that key.
     #[error("the operator signature does not verify over the V3 digest: {0}")]
     Signature(#[from] P256Error),
@@ -803,7 +809,12 @@ pub fn verify_outlet_registration_signature(
             .map_err(|_| OutletSignatureError::OperatorIdentifier {
                 operator: operator_did.to_owned(),
             })?;
-    let key = active_at(operator, &identifier, &registration.key_state_head)?;
+    let key = match active_at(operator, &identifier, &registration.key_state_head)? {
+        AnchoredKey::Uncompromised(key) => key,
+        AnchoredKey::Compromised { from, .. } => {
+            return Err(OutletSignatureError::Compromised { from });
+        }
+    };
     verify_prehash_strict(&key, &registration.digest(), &registration.signature)?;
     Ok(())
 }
@@ -1582,10 +1593,13 @@ mod signed_tests {
                 .is_some_and(|cost| cost.cost_formula.is_some())
         );
         let registration = sign(full, &op);
-        let jcs = crate::jcs::to_vec(&registration)?;
+        let jcs = crate::jcs::to_vec(&registration, crate::jcs::IntegerBound::Exact)?;
         let decoded: OutletRegistration = serde_json::from_slice(&jcs)?;
         assert_eq!(decoded, registration);
-        assert_eq!(crate::jcs::to_vec(&decoded)?, jcs);
+        assert_eq!(
+            crate::jcs::to_vec(&decoded, crate::jcs::IntegerBound::Exact)?,
+            jcs
+        );
         assert_eq!(
             decoded.digest(),
             sha(&outlet_registration_v3_preimage(
