@@ -223,7 +223,7 @@ pub const EXIT_GRACE: Duration = Duration::from_secs(1);
 /// (spec §17.6, Connections at Process Exit).
 pub const EXIT_LIMIT: Duration = Duration::from_secs(10);
 
-/// The status [`ConnectionFence::fence_or_terminate`] and the exit handler end
+/// The status [`run_executable`] and the exit handler end
 /// the process with when a connection lock is still held at [`EXIT_LIMIT`]
 /// (`EX_SOFTWARE` in `sysexits.h`).
 pub const EXIT_STATUS_STILL_HELD: c_int = 70;
@@ -593,11 +593,21 @@ impl ConnectionFence {
 /// process with [`EXIT_STATUS_STILL_HELD`]. When the runtime or the fence
 /// cannot be built, the function writes the reason to standard error and
 /// returns `ExitCode::FAILURE` without running `body`.
+///
+/// Called from inside a tokio runtime, the function writes the reason to
+/// standard error and returns `ExitCode::FAILURE` without building anything or
+/// running `body`. It blocks its thread on `body`, which only the top of
+/// `main` may do: on a runtime worker, the block would stall every task
+/// queued on that worker.
 pub fn run_executable<F, Fut>(body: F) -> ExitCode
 where
     F: FnOnce(ConnectionFence) -> Fut,
     Fut: Future<Output = ExitCode>,
 {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        eprintln!("error: run_executable was called inside a tokio runtime; only main may call it");
+        return ExitCode::FAILURE;
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -616,7 +626,9 @@ where
         }
     };
     let shared = Arc::clone(&fence.shared);
-    let outcome = catch_unwind(AssertUnwindSafe(|| runtime.block_on(body(fence))));
+    // The check at the top of this function keeps every async caller out of
+    // this block.
+    let outcome = catch_unwind(AssertUnwindSafe(|| runtime.block_on(body(fence)))); // ci-allow: block-on: run_executable owns this runtime at the top of main and refuses to run inside one
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
     fence_or_terminate(&shared);
     outcome.unwrap_or_else(|_| ExitCode::from(EXIT_STATUS_PANICKED))
@@ -1642,6 +1654,19 @@ mod tests {
             location: Location::File(path),
             at_rest: AtRest::Unkeyed,
         })
+    }
+
+    /// A call from inside a runtime would block a worker thread on `body`, so
+    /// `run_executable` refuses it before it builds a runtime or a fence.
+    #[tokio::test]
+    async fn run_executable_refuses_to_run_inside_a_runtime() {
+        let ran = Cell::new(false);
+        let code = run_executable(|_fence| {
+            ran.set(true);
+            async { ExitCode::SUCCESS }
+        });
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(!ran.get(), "run_executable ran its body inside a runtime");
     }
 
     /// Every test in this binary opens through the crate, or configures the
