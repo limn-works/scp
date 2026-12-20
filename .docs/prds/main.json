@@ -15577,7 +15577,8 @@
         "Write the tests the acceptance criteria name."
       ],
       "blockedBy": [
-        "SCP-311"
+        "SCP-311",
+        "SCP-394"
       ],
       "sources": [
         {
