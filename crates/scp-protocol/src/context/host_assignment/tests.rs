@@ -145,12 +145,11 @@ fn assignment_digest_writes_assign_seq_big_endian() -> TestResult {
 }
 
 /// RCTX-006 criterion 2: the assignment the `#active` key signed at the head
-/// is accepted with its order, and after that key's rotation the current
-/// `#active` key no longer verifies its signature.
+/// is accepted with its order, and after that key's rotation it is void,
+/// reported as void and not as a failed signature.
 ///
-/// Mutants (each run, then restored): `active_at` at `key_state_head` in
-/// place of `current_active`; identity check deleted from `current_active`'s
-/// caller.
+/// Mutant (run, then restored): the signature check moved before
+/// `void_cause`.
 #[test]
 fn assignment_rejected_after_active_rotation() -> TestResult {
     let id = operator()?;
@@ -162,9 +161,9 @@ fn assignment_rejected_after_active_rotation() -> TestResult {
     let rotated = id.rotate(ROTATED)?;
     assert_eq!(
         assignment.accept_current(&genesis(), &rotated.resolved()?),
-        Err(HostAssignmentError::Signature(
-            P256Error::VerificationFailed
-        ))
+        Err(HostAssignmentError::Void(VoidCause::ActiveKeyDropped {
+            at: 2
+        }))
     );
     Ok(())
 }
@@ -182,13 +181,14 @@ fn assignment_rejected_for_other_operator() -> TestResult {
     Ok(())
 }
 
-/// A `key_state_head` that is no event of the operator's chain is refused.
+/// A `key_state_head` that is no event of the operator's chain makes the
+/// assignment void.
 #[test]
 fn assignment_rejected_with_head_off_chain() -> TestResult {
     let id = operator()?;
     assert_eq!(
         signed(&id, ACTIVE, [0x22; 32], 0, HOST_A)?.accept_current(&genesis(), &id.resolved()?),
-        Err(HostAssignmentError::Key(AnchoredKeyError::HeadNotOnChain))
+        Err(HostAssignmentError::Void(VoidCause::HeadNotOnChain))
     );
     Ok(())
 }
@@ -287,7 +287,7 @@ fn current(
     held: &[VerifiedAssignment],
     id: &Identity,
 ) -> TestResult<Result<CurrentAssignment, NoCurrentAssignment>> {
-    Ok(current_assignment(held, &id.resolved()?))
+    Ok(current_assignment(&genesis(), held, &id.resolved()?))
 }
 
 /// Accepts `assignment` at `id`'s state.
@@ -473,11 +473,11 @@ fn void_cause_rejects_other_operators_state() -> TestResult {
     let assignment = at_head(&id, 0, HOST_A)?;
     assert_eq!(
         void_cause(&assignment, &other.resolved()?),
-        Err(HostAssignmentError::Key(AnchoredKeyError::IdentityMismatch))
+        Err(AnchoredKeyError::IdentityMismatch)
     );
     let held = accept(&at_head(&id, 0, HOST_A)?, &id)?;
     assert_eq!(
-        current_assignment(&[held], &other.resolved()?),
+        current_assignment(&genesis(), &[held], &other.resolved()?),
         Err(NoCurrentAssignment::OperatorMismatch)
     );
     Ok(())
@@ -549,7 +549,7 @@ fn same_assignment_refused_as_current_after_rotation() -> TestResult {
 fn current_assignment_takes_verified_assignments() -> TestResult {
     let id = operator()?;
     let verified: VerifiedAssignment = accept(&at_head(&id, 0, HOST_A)?, &id)?;
-    assert!(current_assignment(&[verified], &id.resolved()?).is_ok());
+    assert!(current_assignment(&genesis(), &[verified], &id.resolved()?).is_ok());
     Ok(())
 }
 
@@ -574,5 +574,47 @@ fn current_assignment_refuses_mixed_contexts() -> TestResult {
         Err(NoCurrentAssignment::ContextMismatch)
     );
     assert_eq!(current(&[here], &id)??.genesis_hash(), &GENESIS);
+    Ok(())
+}
+
+/// `id`'s assignment at its head, signed for and accepted in the context
+/// `other_genesis`.
+fn accepted_elsewhere(
+    id: &Identity,
+    assign_seq: u64,
+    other_genesis: [u8; 32],
+) -> TestResult<VerifiedAssignment> {
+    let mut elsewhere = at_head(id, assign_seq, HOST_A)?;
+    elsewhere.signature =
+        sign_prehash_rfc6979(&key(ACTIVE), &elsewhere.assignment_digest(&other_genesis))?;
+    Ok(elsewhere.accept_current(&HeldGenesis::for_testing(other_genesis), &id.resolved()?)?)
+}
+
+/// A held set made only of another context's assignments gives no current
+/// assignment in the context asked about.
+///
+/// Mutant (run, then restored): the comparison made with the first held
+/// assignment's context in place of `genesis`'s.
+#[test]
+fn current_assignment_refuses_other_context() -> TestResult {
+    let id = operator()?;
+    let there = accepted_elsewhere(&id, 0, [0x6b; 32])?;
+    let again = accepted_elsewhere(&id, 1, [0x6b; 32])?;
+    assert_eq!(
+        current(&[there, again], &id)?,
+        Err(NoCurrentAssignment::ContextMismatch)
+    );
+    Ok(())
+}
+
+/// An assignment verified as log-anchored evidence names the context whose
+/// `assignment_digest` its signature verified under.
+///
+/// Mutant (run, then restored): `AnchoredAssignment.genesis_hash` all zero.
+#[test]
+fn anchored_assignment_names_its_context() -> TestResult {
+    let id = operator()?;
+    let anchored = at_head(&id, 0, HOST_A)?.verify_anchored(&genesis(), &id.resolved()?)?;
+    assert_eq!(anchored.genesis_hash(), &GENESIS);
     Ok(())
 }

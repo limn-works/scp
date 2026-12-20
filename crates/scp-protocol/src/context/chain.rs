@@ -24,8 +24,8 @@ use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
-use super::host_assignment::{CurrentAssignment, HostAssignmentError, void_cause};
-use super::submission::{CheckedSubmission, HeldGenesis, ItemBytes, ItemKind, ReceiptSubject};
+use super::host_assignment::{AssignmentInForce, VoidCause, void_cause};
+use super::submission::{CheckedSubmission, ItemBytes, ItemKind, ReceiptSubject};
 use crate::bytes::Reader;
 use crate::crypto::anchored_key::{AnchoredHost, AnchoredKeyError, current_host, host_entry_at};
 
@@ -105,6 +105,12 @@ pub enum ChainError {
     /// A record signature's `host_key` is no P-256 point.
     #[error("record signature: {0}")]
     RecordSig(RecordSigError),
+    /// A record signature covers another record than this entry.
+    #[error("the record signature covers another record")]
+    SignatureForOtherRecord,
+    /// A member item was checked for another context than this chain's.
+    #[error("the member item was checked for another context")]
+    ItemForOtherContext,
 }
 
 /// The item a chain entry orders.
@@ -130,10 +136,15 @@ pub enum ChainItem<'a> {
 ///
 /// # Errors
 ///
+/// [`ChainError::ItemForOtherContext`] for a member item whose
+/// `genesis_hash` is not `genesis_hash`, and
 /// [`ChainError::ReseatRequestIsNoItem`] for a re-seat request.
 pub fn item_hash(genesis_hash: &[u8; 32], item: ChainItem<'_>) -> Result<[u8; 32], ChainError> {
     match item {
         ChainItem::Genesis => Ok(*genesis_hash),
+        ChainItem::Member(checked) if checked.submission().genesis_hash != *genesis_hash => {
+            Err(ChainError::ItemForOtherContext)
+        }
         ChainItem::Member(checked) => match checked.receipt_subject() {
             ReceiptSubject::Hash(hash) => Ok(hash),
             ReceiptSubject::ReseatCommit => Err(ChainError::ReseatRequestIsNoItem),
@@ -149,9 +160,10 @@ pub fn item_hash(genesis_hash: &[u8; 32], item: ChainItem<'_>) -> Result<[u8; 32
 }
 
 /// `entry_digest`, which excludes the record signatures, so adding a
-/// signature changes no chain.
+/// signature changes no chain. Outside this crate a caller reads it from
+/// [`ChainEntryFields::entry_digest`].
 #[must_use]
-pub fn entry_digest(
+pub(crate) fn entry_digest(
     genesis_hash: &[u8; 32],
     position: u64,
     item_hash: &[u8; 32],
@@ -210,13 +222,51 @@ impl ChainEntryFields {
     }
 }
 
+mod sealed {
+    /// Seals [`super::SignedRecord`]: only this crate's record types
+    /// implement it.
+    pub trait Sealed {}
+}
+
+/// A record a running context signs with record signatures
+/// (`05-contexts.md` §5.16.5 "Record signature"): its context, its chain
+/// position, and the `record_digest` a record signature covers.
+///
+/// A record-signature request and a verification read all three from the
+/// record, so no caller hands in a digest that names another record or
+/// context. Chain entries implement it; each later record type implements
+/// it when its story lands.
+pub trait SignedRecord: sealed::Sealed {
+    /// The `genesis_hash` of the record's context.
+    fn genesis_hash(&self) -> &[u8; 32];
+    /// The record's chain position.
+    fn position(&self) -> u64;
+    /// The `record_digest` a record signature covers.
+    fn record_digest(&self) -> [u8; 32];
+}
+
 /// A chain entry a running context builds: its header and the record
 /// signatures its operators' host keys made over its `entry_digest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainEntry {
     fields: ChainEntryFields,
     signatures: Vec<RecordSig>,
-    count: u32,
+}
+
+impl sealed::Sealed for ChainEntry {}
+
+impl SignedRecord for ChainEntry {
+    fn genesis_hash(&self) -> &[u8; 32] {
+        &self.fields.genesis_hash
+    }
+
+    fn position(&self) -> u64 {
+        self.fields.position
+    }
+
+    fn record_digest(&self) -> [u8; 32] {
+        self.entry_digest()
+    }
 }
 
 impl ChainEntry {
@@ -232,7 +282,6 @@ impl ChainEntry {
         Ok(Self {
             fields,
             signatures: Vec::new(),
-            count: 0,
         })
     }
 
@@ -274,22 +323,33 @@ impl ChainEntry {
     ///
     /// # Errors
     ///
+    /// [`ChainError::SignatureForOtherRecord`] when `sig` covers another
+    /// `record_digest` than this entry's `entry_digest`;
     /// [`ChainError::DuplicateOperator`] when the entry holds a signature of
-    /// `sig`'s operator, and [`ChainError::TooManySignatures`] when it holds
+    /// `sig`'s operator; and [`ChainError::TooManySignatures`] when it holds
     /// [`MAX_OPERATORS`].
     pub fn push_signature(&mut self, sig: RecordSig) -> Result<(), ChainError> {
+        if sig.record_digest != self.entry_digest() {
+            return Err(ChainError::SignatureForOtherRecord);
+        }
         let Err(at) = self
             .signatures
             .binary_search_by(|held| held.operator.as_bytes().cmp(sig.operator.as_bytes()))
         else {
             return Err(ChainError::DuplicateOperator);
         };
-        if self.count >= MAX_OPERATORS {
-            return Err(ChainError::TooManySignatures(self.count + 1));
+        let count = self.count();
+        if count >= MAX_OPERATORS {
+            return Err(ChainError::TooManySignatures(count + 1));
         }
         self.signatures.insert(at, sig);
-        self.count += 1;
         Ok(())
+    }
+
+    /// The number of record signatures, which [`Self::push_signature`] holds
+    /// at or below [`MAX_OPERATORS`].
+    fn count(&self) -> u32 {
+        u32::try_from(self.signatures.len()).unwrap_or(u32::MAX)
     }
 
     /// The entry's bytes: header, `BE32(k)` and the `k` record signatures.
@@ -298,7 +358,7 @@ impl ChainEntry {
         let mut out =
             Vec::with_capacity(CHAIN_ENTRY_HEADER_LEN + 4 + self.signatures.len() * RECORD_SIG_LEN);
         self.fields.write(&mut out);
-        out.extend_from_slice(&self.count.to_be_bytes());
+        out.extend_from_slice(&self.count().to_be_bytes());
         for sig in &self.signatures {
             out.extend_from_slice(&sig.encode());
         }
@@ -399,10 +459,27 @@ impl ReceivedChainEntry {
     }
 }
 
+impl sealed::Sealed for ReceivedChainEntry {}
+
+impl SignedRecord for ReceivedChainEntry {
+    fn genesis_hash(&self) -> &[u8; 32] {
+        &self.fields.genesis_hash
+    }
+
+    fn position(&self) -> u64 {
+        self.fields.position
+    }
+
+    fn record_digest(&self) -> [u8; 32] {
+        self.entry_digest()
+    }
+}
+
 /// `signer_digest`, which an operator's host key signs over a
-/// `record_digest`.
+/// `record_digest`. Outside this crate a caller reads it from
+/// [`RecordSigRequest::digest`].
 #[must_use]
-pub fn signer_digest(
+pub(crate) fn signer_digest(
     record_digest: &[u8; 32],
     operator: &Identifier,
     host_key: &[u8; 33],
@@ -436,7 +513,7 @@ const fn record_sig_bytes(
 }
 
 /// A record signature a running context made under one of its operators'
-/// host keys.
+/// host keys, naming the `record_digest` it covers.
 ///
 /// [`RecordSigRequest::signed`] is its only constructor, and it refuses a
 /// signature that does not verify, so no caller wraps bytes the host key
@@ -445,7 +522,13 @@ const fn record_sig_bytes(
 /// ```compile_fail,E0451
 /// use scp_protocol::context::RecordSig;
 /// fn forge(operator: scp_did::Identifier) -> RecordSig {
-///     RecordSig { operator, host_key: [2; 33], key_state_head: [0; 32], signature: [0; 64] }
+///     RecordSig {
+///         operator,
+///         host_key: [2; 33],
+///         key_state_head: [0; 32],
+///         record_digest: [0; 32],
+///         signature: [0; 64],
+///     }
 /// }
 /// ```
 ///
@@ -460,10 +543,17 @@ pub struct RecordSig {
     operator: Identifier,
     host_key: [u8; 33],
     key_state_head: [u8; 32],
+    record_digest: [u8; 32],
     signature: [u8; SIGNATURE_LEN],
 }
 
 impl RecordSig {
+    /// The `record_digest` the signature covers.
+    #[must_use]
+    pub const fn record_digest(&self) -> &[u8; 32] {
+        &self.record_digest
+    }
+
     /// The operator whose host key signed.
     #[must_use]
     pub const fn operator(&self) -> &Identifier {
@@ -501,17 +591,30 @@ impl RecordSig {
 }
 
 /// The inputs of [`RecordSigRequest::new`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct RecordSigRequestConfig<'a> {
-    /// The context's held `genesis_hash`.
-    pub genesis: &'a HeldGenesis,
-    /// The operator's current host assignment for that context.
-    pub assignment: &'a CurrentAssignment,
+    /// The record the signature covers; its context, position and
+    /// `record_digest` are read from it.
+    pub record: &'a dyn SignedRecord,
+    /// The signing operator's assignment in force at the record's position.
+    pub assignment: &'a AssignmentInForce,
     /// The adopted key-event log of the assigning operator; the request is
     /// made at its head.
     pub operator_state: &'a ResolvedState,
-    /// The `record_digest` the signature covers.
-    pub record_digest: [u8; 32],
+}
+
+/// Why the operator's key state at its head no longer supports an
+/// assignment in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StaleCause {
+    /// The assignment is void at the head (`05-contexts.md` §5.16.5 "Host
+    /// assignment": a live record needs an assignment that is not void).
+    #[error("the assignment is void: {0:?}")]
+    Void(VoidCause),
+    /// The host key is not `Current` in a host role at the head
+    /// (§5.16.5 "Acceptance" condition 2).
+    #[error("the host key is not Current in a host role")]
+    HostKeyNotCurrent,
 }
 
 /// Why no record signature can be requested under an assignment.
@@ -521,20 +624,21 @@ pub enum RecordSigRequestError {
     /// assignment's operator.
     #[error("the key-event log is another operator's than the assignment's")]
     OperatorMismatch,
-    /// The current assignment was accepted for another context, so it
-    /// assigns no host key in this one.
-    #[error("the current assignment is for another context")]
-    KeyNotAssigned,
-    /// The operator's key state no longer supports the assignment: the
-    /// assignment is void at its head, or the host key is not `Current` in
-    /// a host role there.
+    /// The assignment is in force in another context than the record's.
+    #[error("the assignment is in force in another context than the record's")]
+    ContextMismatch,
+    /// The assignment is in force at another position than the record's.
+    #[error("the assignment is in force at another position than the record's")]
+    PositionMismatch,
+    /// The operator's key state at its head no longer supports the
+    /// assignment.
     #[error("the assignment is stale: {0}")]
-    Stale(HostAssignmentError),
+    Stale(StaleCause),
 }
 
-/// A request for one operator's record signature over one `record_digest`,
-/// under the host key the operator's current assignment names
-/// (`05-contexts.md` §5.16.5 "Record signature").
+/// A request for one operator's record signature over one record, under the
+/// host key that operator's assignment in force at the record's position
+/// names (`05-contexts.md` §5.16.5 "Record signature").
 ///
 /// The host runtime that holds the host key signs [`Self::digest`] and
 /// hands the signature to [`Self::signed`]. The request is neither `Clone`
@@ -552,43 +656,47 @@ pub struct RecordSigRequest {
 impl RecordSigRequest {
     /// A request at `operator_state`'s head.
     ///
+    /// The checks run in this order: `operator_state` is the assignment's
+    /// operator's; the record's context and position are the assignment's;
+    /// the assignment is not void at the head; and the host key is `Current`
+    /// in a host role there.
+    ///
     /// # Errors
     ///
-    /// [`RecordSigRequestError::OperatorMismatch`] when `operator_state` is
-    /// another identity's, checked first;
-    /// [`RecordSigRequestError::KeyNotAssigned`] when the assignment was
-    /// accepted under another `genesis_hash`; and
-    /// [`RecordSigRequestError::Stale`] when the assignment is void at the
-    /// head ([`HostAssignmentError::Void`]) or the host key is not `Current`
-    /// in a host role there ([`HostAssignmentError::Key`]).
+    /// [`RecordSigRequestError::OperatorMismatch`],
+    /// [`RecordSigRequestError::ContextMismatch`],
+    /// [`RecordSigRequestError::PositionMismatch`], and
+    /// [`RecordSigRequestError::Stale`] with [`StaleCause::Void`] or
+    /// [`StaleCause::HostKeyNotCurrent`].
     pub fn new(config: RecordSigRequestConfig<'_>) -> Result<Self, RecordSigRequestError> {
         let RecordSigRequestConfig {
-            genesis,
+            record,
             assignment,
             operator_state,
-            record_digest,
         } = config;
-        if operator_state.identifier() != assignment.operator() {
-            return Err(RecordSigRequestError::OperatorMismatch);
+        // `void_cause` compares identities before any read, and that is its
+        // only error: check 1.
+        let void = void_cause(assignment.assignment(), operator_state)
+            .map_err(|_| RecordSigRequestError::OperatorMismatch)?;
+        if record.genesis_hash() != assignment.genesis_hash() {
+            return Err(RecordSigRequestError::ContextMismatch);
         }
-        if assignment.genesis_hash() != genesis.genesis_hash() {
-            return Err(RecordSigRequestError::KeyNotAssigned);
+        if record.position() != assignment.position() {
+            return Err(RecordSigRequestError::PositionMismatch);
         }
-        if let Some(cause) = void_cause(assignment.assignment(), operator_state)
-            .map_err(RecordSigRequestError::Stale)?
-        {
-            return Err(RecordSigRequestError::Stale(HostAssignmentError::Void(
-                cause,
-            )));
+        if let Some(cause) = void {
+            return Err(RecordSigRequestError::Stale(StaleCause::Void(cause)));
         }
+        // `current_host` fails on another identity, which check 1 excluded,
+        // and on a host key not `Current` in a host role.
         let entry = current_host(operator_state, assignment.operator(), assignment.host_key())
-            .map_err(|error| RecordSigRequestError::Stale(error.into()))?;
+            .map_err(|_| RecordSigRequestError::Stale(StaleCause::HostKeyNotCurrent))?;
         Ok(Self {
             operator: *assignment.operator(),
             host_key: entry.host_key,
             host_wrap_key: *assignment.host_wrap_key(),
             key_state_head: operator_state.head_digest(),
-            record_digest,
+            record_digest: record.record_digest(),
             key: entry.key,
         })
     }
@@ -643,6 +751,7 @@ impl RecordSigRequest {
             operator: self.operator,
             host_key: self.host_key,
             key_state_head: self.key_state_head,
+            record_digest: self.record_digest,
             signature,
         })
     }
@@ -698,15 +807,29 @@ pub enum HostKeyStanding {
     },
 }
 
-/// A record signature that verified as log-anchored evidence, with its host
-/// key's standing, which every caller matches.
+/// A record signature that verified as log-anchored evidence over one
+/// record, with its host key's standing, which every caller matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CountedRecordSig {
     sig: ReceivedRecordSig,
     standing: HostKeyStanding,
+    record_digest: [u8; 32],
+    genesis_hash: [u8; 32],
 }
 
 impl CountedRecordSig {
+    /// The `record_digest` the signature verified over.
+    #[must_use]
+    pub const fn record_digest(&self) -> &[u8; 32] {
+        &self.record_digest
+    }
+
+    /// The `genesis_hash` of the record's context.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> &[u8; 32] {
+        &self.genesis_hash
+    }
+
     /// The verified signature.
     #[must_use]
     pub const fn sig(&self) -> &ReceivedRecordSig {
@@ -756,7 +879,8 @@ impl ReceivedRecordSig {
         )
     }
 
-    /// Verifies the signature over `record_digest` as log-anchored evidence
+    /// Verifies the signature over `record`'s `record_digest` as log-anchored
+    /// evidence
     /// (`09-security-model.md` §9.7.1): the host key is `Current` in a host
     /// role of the operator's key state at `key_state_head`, and the
     /// signature verifies over `signer_digest` in low-S form. A later
@@ -771,9 +895,10 @@ impl ReceivedRecordSig {
     /// [`RecordSigError::Signature`].
     pub fn verify_log_anchored(
         &self,
-        record_digest: &[u8; 32],
+        record: &dyn SignedRecord,
         operator_state: &ResolvedState,
     ) -> Result<CountedRecordSig, RecordSigError> {
+        let record_digest = record.record_digest();
         if operator_state.identifier() != &self.operator {
             return Err(RecordSigError::OperatorMismatch);
         }
@@ -793,7 +918,7 @@ impl ReceivedRecordSig {
         verify_prehash_strict(
             &entry.key,
             &signer_digest(
-                record_digest,
+                &record_digest,
                 &self.operator,
                 &self.host_key,
                 &self.key_state_head,
@@ -804,6 +929,8 @@ impl ReceivedRecordSig {
         Ok(CountedRecordSig {
             sig: *self,
             standing,
+            record_digest,
+            genesis_hash: *record.genesis_hash(),
         })
     }
 }

@@ -10,7 +10,7 @@
 //! ```
 
 use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
-use scp_did::Identifier;
+use scp_did::{EntryRole, Identifier, KeyCondition};
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
@@ -171,39 +171,43 @@ impl HostAssignment {
     }
 
     /// Accepts this assignment as its operator's current assignment in the
-    /// context `genesis`: its signing `#active` key is `Current` at
-    /// `operator_state`'s head, its signature verifies in low-S form,
-    /// `host_key` and `host_wrap_key` are one `Current` host-role entry of the
-    /// operator's key state at `key_state_head`, and the assignment is not
-    /// void (`05-contexts.md` §5.16.5 "Host assignment").
+    /// context `genesis`: the assignment is not void, its signing `#active`
+    /// key is the one `Current` at `operator_state`'s head and its signature
+    /// verifies in low-S form, and `host_key` and `host_wrap_key` are one
+    /// `Current` host-role entry of the operator's key state at
+    /// `key_state_head` (`05-contexts.md` §5.16.5 "Host assignment").
+    ///
+    /// The void test runs before the signature, so an assignment whose head
+    /// is off the reader's log, or whose signing `#active` key a later event
+    /// dropped, reports why it is void and not a failed signature.
     ///
     /// # Errors
     ///
     /// [`HostAssignmentError::Key`] when `operator_state` is another
-    /// identity's, when `key_state_head` is not on its chain, or when the
-    /// host key is not `Current` in a host role there;
+    /// identity's or lists no single `#active` key on P-256 at its head, or
+    /// when the host key is not `Current` in a host role at `key_state_head`;
+    /// [`HostAssignmentError::Void`] naming why the assignment is void;
     /// [`HostAssignmentError::Signature`] when the signature fails under the
-    /// current `#active` key; [`HostAssignmentError::HostPairNotListed`] when
-    /// the host entry lists another host wrapping key; and
-    /// [`HostAssignmentError::Void`] naming why the assignment is void.
+    /// current `#active` key; and [`HostAssignmentError::HostPairNotListed`]
+    /// when the host entry lists another host wrapping key.
     pub fn accept_current(
         &self,
         genesis: &HeldGenesis,
         operator_state: &ResolvedState,
     ) -> Result<VerifiedAssignment, HostAssignmentError> {
         let key = current_active(operator_state, &self.operator)?;
+        let sequence = operator_state
+            .sequence_of(&self.key_state_head)
+            .map_err(|_| HostAssignmentError::Void(VoidCause::HeadNotOnChain))?;
+        if let Some(cause) = void_cause(self, operator_state)? {
+            return Err(HostAssignmentError::Void(cause));
+        }
         verify_prehash_strict(
             &key,
             &self.assignment_digest(genesis.genesis_hash()),
             &self.signature,
         )?;
         self.listed_pair(operator_state)?;
-        if let Some(cause) = void_cause(self, operator_state)? {
-            return Err(HostAssignmentError::Void(cause));
-        }
-        let sequence = operator_state
-            .sequence_of(&self.key_state_head)
-            .map_err(|_| HostAssignmentError::Void(VoidCause::HeadNotOnChain))?;
         Ok(VerifiedAssignment {
             assignment: *self,
             order: (sequence, self.assign_seq),
@@ -239,7 +243,10 @@ impl HostAssignment {
             &self.signature,
         )?;
         self.listed_pair(operator_state)?;
-        Ok(AnchoredAssignment { assignment: *self })
+        Ok(AnchoredAssignment {
+            assignment: *self,
+            genesis_hash: *genesis.genesis_hash(),
+        })
     }
 
     /// The host-role entry of `host_key` at `key_state_head`, when it lists
@@ -269,9 +276,11 @@ impl HostAssignment {
 /// `operator_state` is the reader's adopted key-event log for the operator
 /// (`05-contexts.md` §5.16.5 "Host assignment"). The assignment is void when
 /// its `key_state_head` is not on the log, when an event after
-/// `key_state_head` lists the signing `#active` key in a condition other than
-/// `Current`, or when a `RootRecovery` follows `key_state_head`. A key's drop is final (`09-security-model.md` §9.7.4.2
-/// "Installation"), so a void assignment stays void.
+/// `key_state_head` lists the signing `#active` key (the one the key state
+/// at `key_state_head` lists `Current`) in a condition other than `Current`,
+/// or when a `RootRecovery` follows `key_state_head`. A key's drop is final
+/// (`09-security-model.md` §9.7.4.2 R3), so an assignment void because a
+/// later event dropped its signing `#active` key stays void.
 ///
 /// This function is the one reader of the two key-event-log lookups the
 /// void rule needs; `crates/scp-testing/tests/void_reader_callers.rs`
@@ -279,29 +288,31 @@ impl HostAssignment {
 ///
 /// # Errors
 ///
-/// [`HostAssignmentError::Key`] with
 /// [`AnchoredKeyError::IdentityMismatch`] when `operator_state` is another
-/// identity's, checked before any read, and with
-/// [`AnchoredKeyError::ActiveKey`] when the state at `key_state_head` lists
-/// no single `#active` key on P-256.
+/// identity's, checked before any read; it is the only error.
 pub fn void_cause(
     assignment: &HostAssignment,
     operator_state: &ResolvedState,
-) -> Result<Option<VoidCause>, HostAssignmentError> {
+) -> Result<Option<VoidCause>, AnchoredKeyError> {
     if operator_state.identifier() != &assignment.operator {
-        return Err(AnchoredKeyError::IdentityMismatch.into());
+        return Err(AnchoredKeyError::IdentityMismatch);
     }
-    let Ok(sequence) = operator_state.sequence_of(&assignment.key_state_head) else {
+    let head = &assignment.key_state_head;
+    let (Ok(sequence), Ok(state)) = (
+        operator_state.sequence_of(head),
+        operator_state.key_state_at(head),
+    ) else {
         return Ok(Some(VoidCause::HeadNotOnChain));
     };
-    let active = match active_at(
-        operator_state,
-        &assignment.operator,
-        &assignment.key_state_head,
-    )? {
-        AnchoredKey::Uncompromised(key) | AnchoredKey::Compromised { key, .. } => key,
-    };
-    if let Some(at) = operator_state.first_non_current_after(&active.to_compressed(), sequence) {
+    // R3 lets a resolved snapshot list one `Current` `#active` key; the
+    // earliest drop of any such key voids the assignment.
+    let dropped = state
+        .keys
+        .iter()
+        .filter(|entry| entry.role == EntryRole::Active && entry.condition == KeyCondition::Current)
+        .filter_map(|entry| operator_state.first_non_current_after(&entry.key, sequence))
+        .min();
+    if let Some(at) = dropped {
         return Ok(Some(VoidCause::ActiveKeyDropped { at }));
     }
     if let Some(at) = operator_state
@@ -357,16 +368,25 @@ impl VerifiedAssignment {
     }
 }
 
-/// An assignment verified as log-anchored evidence at its `key_state_head`.
+/// An assignment verified as log-anchored evidence at its `key_state_head`
+/// for one context.
 ///
 /// [`HostAssignment::verify_anchored`] builds it. It is not a current
 /// assignment, and no function that decides a current assignment takes one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AnchoredAssignment {
     assignment: HostAssignment,
+    genesis_hash: [u8; 32],
 }
 
 impl AnchoredAssignment {
+    /// The `genesis_hash` of the context whose `assignment_digest` the
+    /// signature verified under.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> &[u8; 32] {
+        &self.genesis_hash
+    }
+
     /// The verified assignment.
     #[must_use]
     pub const fn assignment(&self) -> &HostAssignment {
@@ -383,6 +403,76 @@ impl AnchoredAssignment {
     #[must_use]
     pub const fn host_wrap_key(&self) -> &[u8; 33] {
         &self.assignment.host_wrap_key
+    }
+}
+
+/// One operator's assignment in force at a chain position.
+///
+/// It is the one that the last start, host-change or move record at or
+/// before that position carries for the operator, and at position 0 the one
+/// that the start record at position 1 carries (`05-contexts.md` §5.16.3;
+/// §5.16.5 "Acceptance").
+///
+/// A record signature at a position is made under, and checked against, the
+/// signing operator's assignment in force there (§5.16.5 "Record
+/// signature"), so a request for one takes this type and not the operator's
+/// current assignment. Its production constructor reads the chain's start,
+/// host-change and move records (RCTX-011).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssignmentInForce {
+    assignment: AnchoredAssignment,
+    position: u64,
+}
+
+impl AssignmentInForce {
+    /// The assignment in force.
+    #[must_use]
+    pub const fn assignment(&self) -> &HostAssignment {
+        &self.assignment.assignment
+    }
+
+    /// The operator the assignment is for.
+    #[must_use]
+    pub const fn operator(&self) -> &Identifier {
+        &self.assignment.assignment.operator
+    }
+
+    /// The host key the assignment names.
+    #[must_use]
+    pub const fn host_key(&self) -> &[u8; 33] {
+        &self.assignment.assignment.host_key
+    }
+
+    /// The host wrapping key the assignment names.
+    #[must_use]
+    pub const fn host_wrap_key(&self) -> &[u8; 33] {
+        &self.assignment.assignment.host_wrap_key
+    }
+
+    /// The `genesis_hash` of the context the assignment verified for.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> &[u8; 32] {
+        &self.assignment.genesis_hash
+    }
+
+    /// The position the value was computed for: the record position a
+    /// caller asked about, not the position of the record that carries the
+    /// assignment.
+    #[must_use]
+    pub const fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// The value for `assignment` in force at `position`, for tests that
+    /// need a record-signature request before the production constructor
+    /// lands. `position` is the position the value is computed for.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub const fn for_testing(assignment: AnchoredAssignment, position: u64) -> Self {
+        Self {
+            assignment,
+            position,
+        }
     }
 }
 
@@ -432,9 +522,10 @@ pub enum NoCurrentAssignment {
     /// A held assignment is for another operator than `operator_state`'s.
     #[error("a held assignment names another operator")]
     OperatorMismatch,
-    /// Two held assignments were accepted under different contexts'
-    /// `genesis_hash`; an operator's current assignment is per context.
-    #[error("held assignments belong to different contexts")]
+    /// A held assignment was accepted under another context's
+    /// `genesis_hash` than the one asked about; an operator's current
+    /// assignment is per context.
+    #[error("a held assignment belongs to another context")]
     ContextMismatch,
     /// The two assignments hold the highest order among the operator's
     /// non-void assignments and name different host keys: they void each
@@ -445,12 +536,10 @@ pub enum NoCurrentAssignment {
     /// Every held assignment is void, or none is held.
     #[error("no held assignment is valid")]
     NoneValid,
-    /// The void test could not read a held assignment's signing key.
-    #[error("void test: {0}")]
-    Assignment(HostAssignmentError),
 }
 
-/// The operator's current host assignment among `held`.
+/// The operator's current host assignment for the context `genesis` among
+/// `held`.
 ///
 /// `operator_state` is the reader's adopted key-event log for the operator
 /// (`05-contexts.md` §5.16.5 "Host assignment"). The void test runs again on every held assignment, and the
@@ -463,28 +552,28 @@ pub enum NoCurrentAssignment {
 /// element; an [`AnchoredAssignment`] does not type-check:
 ///
 /// ```compile_fail,E0308
-/// use scp_protocol::context::{AnchoredAssignment, current_assignment};
-/// fn misuse(anchored: AnchoredAssignment, state: &scp_kel::ResolvedState) {
-///     let _ = current_assignment(&[anchored], state);
+/// use scp_protocol::context::{AnchoredAssignment, HeldGenesis, current_assignment};
+/// fn misuse(genesis: &HeldGenesis, anchored: AnchoredAssignment, state: &scp_kel::ResolvedState) {
+///     let _ = current_assignment(genesis, &[anchored], state);
 /// }
 /// ```
 ///
 /// ```
-/// use scp_protocol::context::{VerifiedAssignment, current_assignment};
-/// fn intended(verified: VerifiedAssignment, state: &scp_kel::ResolvedState) {
-///     let _ = current_assignment(&[verified], state);
+/// use scp_protocol::context::{HeldGenesis, VerifiedAssignment, current_assignment};
+/// fn intended(genesis: &HeldGenesis, verified: VerifiedAssignment, state: &scp_kel::ResolvedState) {
+///     let _ = current_assignment(genesis, &[verified], state);
 /// }
 /// ```
 ///
 /// # Errors
 ///
 /// [`NoCurrentAssignment::OperatorMismatch`] when any element is another
-/// operator's; [`NoCurrentAssignment::ContextMismatch`] when two elements
-/// were accepted for different contexts;
-/// [`NoCurrentAssignment::Equivocation`] naming the pair;
-/// [`NoCurrentAssignment::NoneValid`]; and
-/// [`NoCurrentAssignment::Assignment`] when the void test fails to read.
+/// operator's; [`NoCurrentAssignment::ContextMismatch`] when any element
+/// was accepted under another `genesis_hash` than `genesis`'s;
+/// [`NoCurrentAssignment::Equivocation`] naming the pair; and
+/// [`NoCurrentAssignment::NoneValid`].
 pub fn current_assignment(
+    genesis: &HeldGenesis,
     held: &[VerifiedAssignment],
     operator_state: &ResolvedState,
 ) -> Result<CurrentAssignment, NoCurrentAssignment> {
@@ -494,18 +583,19 @@ pub fn current_assignment(
     {
         return Err(NoCurrentAssignment::OperatorMismatch);
     }
-    if let Some(first) = held.first()
-        && held
-            .iter()
-            .any(|verified| verified.genesis_hash != first.genesis_hash)
+    if held
+        .iter()
+        .any(|verified| verified.genesis_hash != *genesis.genesis_hash())
     {
         return Err(NoCurrentAssignment::ContextMismatch);
     }
     let mut top: Option<VerifiedAssignment> = None;
     let mut rival: Option<VerifiedAssignment> = None;
     for verified in held {
+        // Every element names `operator_state`'s identity (checked above),
+        // so the void test's one error cannot occur here.
         if void_cause(&verified.assignment, operator_state)
-            .map_err(NoCurrentAssignment::Assignment)?
+            .map_err(|_| NoCurrentAssignment::OperatorMismatch)?
             .is_some()
         {
             continue;
