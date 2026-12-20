@@ -758,7 +758,7 @@ Every subsystem in the table below is injected through a trait. Callers never co
 | Device attestation | `DeviceAttestation` | `scp-platform/src/traits.rs` | Full | Nothing — App Attest, Play Integrity, synthetic for testing. |
 | Push notifications | `Push` | `scp-platform/src/traits.rs` | Full | Nothing — APNs, FCM, synthetic. |
 | Transport | `TransportAdapter` | `scp-transport/src/traits.rs` | Full | Nothing — native relay, Nostr, Matrix, Hyperswarm, libp2p, WebSocket, WebRTC, custom. |
-| Identity backend | `IdentityBackend` | `scp-identity/src/lib.rs` | None — sealed | Not replaceable by a caller: `NodeNetwork` is its one implementor, and each instance's Supervisor builds it (`03-identity.md` §3.10.10). The seam ADR-063 names stays inside `scp-identity`. |
+| Identity backend | `IdentityBackend` | `scp-identity/src/lib.rs` | None — sealed | Not replaceable by a caller: `NodeNetwork` is its one implementor, and the bridge instance's identity registry builds it (`03-identity.md` §3.10.10). The seam ADR-063 names stays inside `scp-identity`. |
 | MLS primitives | `MlsBackend` | `scp-runtime-types/src/crypto/mls/` | Partial | MLS is protocol-fundamental; the OpenMLS implementation is swappable but any replacement must implement RFC 9420 with the SCP ciphersuite. |
 | OpenMLS storage | `OpenMlsStorageAdapter` | `scp-runtime-types/src/crypto/mls/storage_adapter.rs` | None — internal to the OpenMLS `MlsBackend` | Not intended for replacement; swapping this only makes sense if the OpenMLS-based `MlsBackend` itself is replaced. |
 | Context transport | `ContextTransportProvider` | `scp-runtime-core/src/context/builder.rs` | Full | Nothing — wraps transport for context-scoped operations. |
@@ -1364,7 +1364,7 @@ This is a hard requirement, not an aspiration. Every protocol mechanism must be 
 | Third binding | Swift (UniFFI) | iOS/macOS apps. |
 | Core language | Rust | Crypto libraries, performance, cross-platform via FFI. |
 | Identity substrate | Inception-derived identifier over a key-event log (ADR-063) | Self-certifying, decentralized, rotation without rename, no server dependency. Modelled on KERI. |
-| Identity seam | `IdentityBackend`, sealed, implemented by `NodeNetwork` | A `did:scp` facade stays optional and unbuilt behind it, foreclosed by nothing (ADR-063). Each instance's Supervisor owns the one `NodeNetwork` (`03-identity.md` §3.10.10). |
+| Identity seam | `IdentityBackend`, sealed, implemented by `NodeNetwork` | A `did:scp` facade stays optional and unbuilt behind it, foreclosed by nothing (ADR-063). The bridge instance's identity registry owns the one `NodeNetwork` (`03-identity.md` §3.10.10). |
 | Group encryption | MLS (OpenMLS) | O(log n) removal, forward secrecy, clean key destruction. |
 | Transport | SCP native relay (canonical) + adapters | No dependency on any single transport. SCP native relay is simplest reference. Adapters: Nostr, Matrix, Holepunch/Hyperswarm, libp2p, WebSocket, WebRTC, QUIC, BLE, Tor, I2P, SSB, MQTT, NATS, ZeroMQ, Yggdrasil, cjdns. |
 | Capability tokens | UCAN (native impl) | Per-agent, per-context, per-capability, revocable. Native implementation using the `p256` crate + serde_json. |
