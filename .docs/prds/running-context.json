@@ -696,7 +696,8 @@
         "After start, the running context publishes an address record and accepts connections.",
         "A host key that stops being `Current` or assigned stops submissions with a typed error to the host.",
         "`scp_node::host::start_context` reaches the lifecycle domain helper, and `pipeline_wiring.rs` asserts that step.",
-        "`context_start`, `context_stop` and `host_key_generate` are exported on PyO3, napi and UniFFI (macOS), wrapped in Python, TypeScript-on-Node, Swift macOS and Kotlin JVM, and listed as three host rows in the capability matrix."
+        "`context_start`, `context_stop` and `host_key_generate` are exported on PyO3, napi and UniFFI (macOS), wrapped in Python, TypeScript-on-Node, Swift macOS and Kotlin JVM, and listed as three host rows in the capability matrix.",
+        "A running context persists every object it stores through the sealed store of RCTX-016: `start_context` creates its store only through `create_context_store` and opens it only through `open_context_store`, and keeps no running-context state in any other `Storage`; `pipeline_wiring.rs` asserts both calls (`start_context_persists_through_sealed_store`)."
       ],
       "actionItems": [
         "Add `scp_node::host::start_context` with the three start modes and the start checks.",
@@ -731,19 +732,32 @@
       "severity": "critical",
       "status": "pending",
       "files": [
-        "crates/scp-runtime-core/src/context/store.rs",
-        "crates/scp-sqlite-pools",
         "crates/scp-protocol/src/crypto/hpke.rs",
         "crates/scp-protocol/src/crypto/hpke/p256.rs",
+        "crates/scp-protocol/src/context/mod.rs",
         "crates/scp-protocol/src/context/state_wrap.rs",
-        "crates/scp-platform/src/context_store.rs",
-        "crates/scp-platform/Cargo.toml",
-        "crates/scp-platform/tests/key_custody_contract.rs",
-        "crates/scp-ffi/common/tests/conformance_callback_custody.rs"
+        "crates/scp-runtime-core/Cargo.toml",
+        "crates/scp-runtime-core/src/context/mod.rs",
+        "crates/scp-runtime-core/src/context/store.rs",
+        "crates/scp-runtime-core/src/context/store/sealed.rs",
+        "crates/scp-runtime-core/src/context/store/sealed_tests.rs",
+        "crates/scp-runtime-core/src/context/store/tests.rs",
+        "crates/scp-runtime-core/src/crypto/wrapping.rs",
+        "crates/scp-runtime-core/tests/context_store_types.rs",
+        "crates/scp-runtime-types/src/crypto/dh_counting_custody.rs",
+        "crates/scp-testing/src/conformance/key_custody.rs",
+        "crates/scp-testing/src/lib.rs",
+        "crates/scp-testing/tests/conformance_key_custody.rs",
+        "crates/scp-platform/tests/conformance_key_custody_file.rs",
+        "crates/scp-platform/tests/conformance_key_custody_sqlite.rs",
+        "crates/scp-ffi/common/tests/conformance_callback_custody.rs",
+        "bindings/swift/Tests/SCPTests/Platform/AppleKeyCustodyP256Tests.swift",
+        ".github/workflows/ci.yml",
+        "Cargo.lock"
       ],
-      "description": "`05-contexts.md` §5.16.2 items 8 and 9: a running context seals every stored object under a key derived from a random 32-byte storage key, which it wraps with HPKE Auth to its leaf operator's host wrapping key, so a node stores no plaintext. On an operator change, a host-key rotation, a retirement or compromise mark, and a move it draws a new storage key, re-seals, then deletes old wraps and old ciphertext. Done story SCP-PERSIST-022 in `persistence.json` wired the earlier persistence and records RCTX-016 in `details.superseded_by`. This story is internal to `context_start` (RCTX-015), so no FFI, SDK, pipeline or matrix item applies. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.2 items 8 and 9: a running context seals every stored object under a key derived from a random 32-byte storage key, which it wraps with HPKE Auth to its leaf operator's host wrapping key, so a node stores no plaintext. On an operator change, a host-key rotation, a retirement or compromise mark, and a move it draws a new storage key, re-seals, then deletes old wraps and old ciphertext. Done story SCP-PERSIST-022 in `persistence.json` wired the earlier persistence and records RCTX-016 in `details.superseded_by`. The store compiles in `scp-runtime-core` behind its `context-store` feature. This story is internal to `context_start` (RCTX-015), so no FFI, SDK or matrix item applies; RCTX-015's criterion 7 owns the `pipeline_wiring.rs` assertion that a running context persists through this store. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "`storage_key_wrap` is HPKE Auth with sender and recipient the leaf operator's host wrapping key and `info` `\"SCP-CONTEXT-STATE-WRAP-V1:\"` ‖ `genesis_hash` ‖ BE64(`state_key_seq`), and open refuses Base mode and any other `pk_s`. `wrap_storage_key` refuses a custody handle whose public key is not the wrap target's `host_wrap_key`, and returns a wrap only after opening it through custody yields the same storage key (`wrap_refuses_handle_not_target`, `wrap_is_opened_before_it_is_returned`).",
+        "`storage_key_wrap` is HPKE Auth with sender and recipient the leaf operator's host wrapping key and `info` `\"SCP-CONTEXT-STATE-WRAP-V1:\"` ‖ `genesis_hash` ‖ BE64(`state_key_seq`), and open refuses Base mode and any other `pk_s`. `HostWrapping` reads its host wrapping key from custody for its handle, so a wrap is always sealed to and opened with that handle's own key, and the store keeps a new wrap only after opening it through custody (`host_wrapping_reads_its_key_from_custody`, `wrap_is_opened_before_it_is_returned`).",
         "`object_key` = HKDF-Expand(storage_key, `\"SCP-CONTEXT-STORE-V1:\"` ‖ kind ‖ id, 32), Expand only, under AES-256-GCM with a random nonce and the §5.16.2 `aad`, and `object_id` = HMAC-SHA-256(HKDF-Expand(storage_key, `\"SCP-CONTEXT-STORE-ID-V1\"`, 32), name) (`object_key_matches_hkdf_expand` and `object_id_matches_keyed_hmac` against values computed outside the crate; `object_id_is_keyed`).",
         "Node storage holds no plaintext (`node_sees_only_ciphertext` scans the store).",
         "An operator change, a host-key rotation, a retirement or compromise mark, and a move each draw a new key, re-seal, then delete old wraps and ciphertext (`state_key_rotates_on_host_key_rotation`, `former_wrap_key_opens_no_later_epoch`).",
@@ -752,8 +766,10 @@
         "When the leaf operator's assigned host key is rotated, retired or marked compromised, the running context draws the new storage key only once a host-change or move record names a host key `Current` in that operator's host role, and wraps it to that record's `host_wrap_key`; it never wraps a storage key to a host wrapping key whose host key the leaf operator's key state, at its latest adopted state, does not list `Current` in a host role: a test marks the leaf operator's host key compromised and asserts no new wrap before the host-change record and a wrap to the new `host_wrap_key` after it.",
         "A new leaf is never written under an old storage key.",
         "The store counts every AES-256-GCM seal under one storage key in a sealed meta object and refuses a write that would make the count reach 2^32, including a write to a name deleted earlier under that key (`write_bound_counts_rewrites_after_delete`).",
-        "Rotation commits the wrap of `seq + 1` no earlier than the last re-sealed row of `seq + 1`, and deletes `seq` only after that wrap commits; `rotate` refuses a `new_seq` other than the current seq + 1 (`rotate_refuses_seq_not_next`, `crash_after_wrap_resumes_at_new_seq`, `crash_before_wrap_resumes_at_old_seq`).",
-        "The store deletes with `secure_delete` and truncates its WAL after each rotation, and no old wrap's `enc` stays in the database, WAL or shared-memory file (`rotation_leaves_no_old_wrap_bytes`)."
+        "Rotation commits the wrap of `seq + 1` in the transaction that commits the last re-sealed row of `seq + 1`, and the store moves to `seq + 1` at that commit; it then deletes `seq`. A failed deletion returns `ContextStoreError::OldSeqNotDeleted` with the store writing at `seq + 1`, and the next rotation or open deletes `seq`. A re-seal that fails commits no row and no wrap of `seq + 1`, and a wrap already stored at `seq + 1` makes the rotation refuse (`rotate_cleanup_failure_keeps_new_seq`, `reseal_failure_commits_nothing`, `planted_next_wrap_refuses_rotation`, `crash_after_wrap_resumes_at_new_seq`, `rows_without_wrap_are_deleted_on_open`).",
+        "The store deletes with `secure_delete` and truncates its WAL after each rotation, after each delete of an `OpenMLS` state object and on every open, and refuses with `ContextStoreError::WalNotTruncated` when a checkpoint does not truncate; no old wrap's `enc` and no deleted `OpenMLS` state ciphertext stays in the database, WAL or shared-memory file (`rotation_leaves_no_old_wrap_bytes`, `crash_between_delete_and_truncate_leaves_no_old_wrap_bytes`, `mls_delete_leaves_no_ciphertext`, `mls_delete_prefix_leaves_no_ciphertext`).",
+        "The store draws every storage key from the operating system's random source and wraps it through custody itself: `create_context_store`, `open_context_store` and `rotate_context_store` are the only ways to create, open and rotate a store, no public item takes a storage key or a wrap, and a rotation and a second store each draw a new key (`rotation_and_second_store_draw_new_keys`; `compile_fail` doctests in `context::store`).",
+        "One store file has one connection: a second open of a file in use refuses with `ContextStoreError::StoreInUse` (`second_open_of_store_file_is_refused`). `ContextSealedStorage` exposes only async operations, which run their `SQLite` and AES-GCM work on tokio's blocking pool, and its synchronous bodies are private (a `compile_fail` doctest)."
       ],
       "actionItems": [
         "Add the sealed store, the storage key wrap and the object keys.",
