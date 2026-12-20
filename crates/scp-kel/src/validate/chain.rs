@@ -97,18 +97,9 @@ impl ListedPoints {
 
     /// The points events through `position` listed, for the chain's prefix.
     fn through(&self, position: u64) -> Self {
-        fn keep<K: Ord + Copy>(
-            map: &BTreeMap<K, (ListedPoint, u64)>,
-            position: u64,
-        ) -> BTreeMap<K, (ListedPoint, u64)> {
-            map.iter()
-                .filter(|(_, (_, at))| *at <= position)
-                .map(|(key, value)| (*key, *value))
-                .collect()
-        }
         Self {
-            by_point: keep(&self.by_point, position),
-            by_commitment: keep(&self.by_commitment, position),
+            by_point: filter_positions(&self.by_point, position, |(_, at)| *at),
+            by_commitment: filter_positions(&self.by_commitment, position, |(_, at)| *at),
         }
     }
 }
@@ -491,7 +482,7 @@ impl ValidatedChain {
                     .cloned()
                     .collect(),
                 points: self.state.points.through(position),
-                fixed: filter_positions(&self.state.fixed, position),
+                fixed: filter_positions(&self.state.fixed, position, |at| *at),
             }),
         })
     }
@@ -512,10 +503,16 @@ impl ValidatedChain {
     }
 }
 
-fn filter_positions<K: Ord + Copy>(map: &BTreeMap<K, u64>, position: u64) -> BTreeMap<K, u64> {
+/// The entries of `map` whose position, which `at` reads from the value,
+/// is at or before `position`: the state a prefix through `position` holds.
+fn filter_positions<K: Ord + Copy, V: Copy>(
+    map: &BTreeMap<K, V>,
+    position: u64,
+    at: impl Fn(&V) -> u64,
+) -> BTreeMap<K, V> {
     map.iter()
-        .filter(|(_, at)| **at <= position)
-        .map(|(key, at)| (*key, *at))
+        .filter(|(_, value)| at(value) <= position)
+        .map(|(key, value)| (*key, *value))
         .collect()
 }
 

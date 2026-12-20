@@ -1125,7 +1125,7 @@ fn rollover_reveal_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
             ring,
             &v53_with(|p| p.continuation = Some(fixes(&[root], 1)))?,
         )?,
-        content(ContentDefect::CommitmentToInstalledKey {
+        content(ContentDefect::CommitmentToListedPoint {
             commitment: prerotation_commitment(&root),
         }),
     )?);
@@ -1307,7 +1307,7 @@ fn recovery_continuation_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
                 ring,
                 &v54_with(|p| p.continuation = Some(fixes(&[k_prime], 1)))?,
             )?,
-            content(ContentDefect::InstalledKeyCommitted { key: k_prime }),
+            content(ContentDefect::ListedPointCommitted { point: k_prime }),
         )?,
         v41_row(
             "A33",
@@ -1561,7 +1561,7 @@ fn chained_reinstall_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         "rollover-commits-to-installed-active",
         swapped.clone(),
         sign_on(ring, &swapped, &rollover)?,
-        content(ContentDefect::CommitmentToInstalledKey {
+        content(ContentDefect::CommitmentToListedPoint {
             commitment: prerotation_commitment(&new_active),
         }),
     ));
@@ -1578,7 +1578,7 @@ fn chained_reinstall_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         "key-state-installs-unrevealed-next",
         v41.clone(),
         key_state(ring, &v41, installs_next, |_| {})?,
-        content(ContentDefect::InstalledKeyCommitted { key: ter }),
+        content(ContentDefect::ListedPointCommitted { point: ter }),
     ));
 
     Ok(rows)
@@ -1612,7 +1612,7 @@ fn chained_f1_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         "recovery-installs-unrevealed-next",
         f1.clone(),
         sign_on(ring, &f1, &recovery)?,
-        content(ContentDefect::InstalledKeyCommitted { key: next_1 }),
+        content(ContentDefect::ListedPointCommitted { point: next_1 }),
     ));
     // A `KeyState` installing as `#active` a key whose commitment a list
     // an earlier rollover superseded.
@@ -1642,7 +1642,7 @@ fn chained_f1_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         "key-state-installs-superseded-commitment",
         rolled.clone(),
         key_state(ring, &rolled, superseded, |_| {})?,
-        content(ContentDefect::InstalledKeyCommitted { key: next_1 }),
+        content(ContentDefect::ListedPointCommitted { point: next_1 }),
     ));
     // The base chains are valid.
     chain_of(&rolled)?;
@@ -1772,8 +1772,8 @@ fn recovery_kept_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
 }
 
 /// A `RootRecovery` that re-lists the controller's own `#active` key keeps
-/// it: "A key an event lists `Current` that its predecessor also lists
-/// `Current` is kept, and keeping installs nothing" (§9.7.4.2
+/// it: "A key an event lists `Current` that is `Current` at its
+/// predecessor is kept, and keeping installs nothing" (§9.7.4.2
 /// **Installation**), and §9.12 re-lists an uncompromised key.
 #[test]
 fn a_recovery_that_keeps_active_is_valid() -> TestResult {

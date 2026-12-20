@@ -470,6 +470,22 @@ fn a_host_key_kept_with_its_wrap_key_across_an_unrelated_event_is_accepted() -> 
     Ok(())
 }
 
+/// A `KeyState` after a `CommitmentRollover` that lists every key Vector 41
+/// listed is accepted: the rollover carries the key state as a sentinel, so
+/// "the key state at its predecessor (R8)" is Vector 41's, every key is
+/// kept, and keeping installs nothing (§9.7.4.2 **Installation**).
+#[test]
+fn a_key_state_keeping_every_key_after_a_rollover_is_accepted() -> TestResult {
+    let ring = Ring::new()?;
+    let rolled = v41_v53()?;
+    let (root, active) = v41_entries()?;
+    let keys = vec![root, active];
+    let next = extended(&ring, &rolled, keys.clone())?;
+    assert_eq!(replayed_keys(&next)?, keys);
+    assert_eq!(chain_of(&next)?.head_sequence(), 2);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // SCP-382 criterion 4: "Rotation, retirement and compromise of a host key
 // follow the device-key lifecycle" (§9.7.4.2 R8's successor rule), on H1 of
@@ -702,7 +718,7 @@ fn the_active_key_listed_in_both_roles_at_once_is_rejected() -> TestResult {
 // ---------------------------------------------------------------------------
 // A key's drop is final in every role (§9.7.4.2 **Installation**): "an event
 // that lists `Current` a key an earlier event on the chain listed, and that
-// its predecessor does not list `Current`, is discarded".
+// is not `Current` at its predecessor, is discarded".
 // ---------------------------------------------------------------------------
 
 /// H1 is dropped, once `Retired` and once `Compromised`, and a later event
@@ -789,27 +805,37 @@ fn a_wrap_key_an_earlier_event_listed_is_rejected_on_a_new_host_key() -> TestRes
     )
 }
 
-/// A host key marked `Compromised` comes back as a new host's wrapping key:
-/// the thief's H1 scalar would open every storage key wrapped to H3.
+/// A dropped host key comes back as a new host's wrapping key, once after
+/// it was retired and once after it was marked `Compromised`: a thief of
+/// H1's scalar would open every storage key wrapped to H3.
 #[test]
-fn a_compromised_host_key_as_a_later_wrap_key_is_rejected() -> TestResult {
+fn a_dropped_host_key_as_a_later_wrap_key_is_rejected() -> TestResult {
     let ring = Ring::new()?;
     let (root, active) = v41_entries()?;
     let (h1, _) = host_pair(1);
     let (h2, w2) = host_pair(2);
     let (h3, _) = host_pair(3);
-    rejects(
-        &ring,
-        "compromised-host-key-as-wrap-key",
-        &h1_dropped(&ring, KeyCondition::Compromised)?,
-        vec![
-            root,
-            active,
-            host(h2, w2, KeyCondition::Current),
-            host(h3, h1, KeyCondition::Current),
-        ],
-        ContentDefect::PointReused { point: h1 },
-    )
+    for (name, dropped) in [
+        ("retired-host-key-as-wrap-key", KeyCondition::Retired),
+        (
+            "compromised-host-key-as-wrap-key",
+            KeyCondition::Compromised,
+        ),
+    ] {
+        rejects(
+            &ring,
+            name,
+            &h1_dropped(&ring, dropped)?,
+            vec![
+                root,
+                active,
+                host(h2, w2, KeyCondition::Current),
+                host(h3, h1, KeyCondition::Current),
+            ],
+            ContentDefect::PointReused { point: h1 },
+        )?;
+    }
+    Ok(())
 }
 
 /// A compromised host's wrapping key comes back as a new host key: the
@@ -909,7 +935,7 @@ fn an_unrevealed_next_set_member_as_a_wrap_key_is_rejected() -> TestResult {
         "unrevealed-next-set-member-as-wrap-key",
         &v41()?,
         vec![root, active, host(h1, next, KeyCondition::Current)],
-        ContentDefect::InstalledKeyCommitted { key: next },
+        ContentDefect::ListedPointCommitted { point: next },
     )
 }
 
@@ -949,7 +975,7 @@ fn a_commitment_to_an_earlier_wrap_key_is_rejected() -> TestResult {
         "commitment-to-earlier-wrap-key",
         &base,
         sign_on(&ring, &base, &rollover)?,
-        ContentDefect::CommitmentToInstalledKey {
+        ContentDefect::CommitmentToListedPoint {
             commitment: prerotation_commitment(&w1),
         },
     )

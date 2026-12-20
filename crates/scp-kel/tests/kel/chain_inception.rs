@@ -262,8 +262,8 @@ fn threshold_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
             signed_v41(ring, |p| {
                 p.continuation = array(V41_ACTIVE).ok().map(|active| fixes(&[active], 1));
             })?,
-            Expect::Content(ContentDefect::InstalledKeyCommitted {
-                key: array(V41_ACTIVE)?,
+            Expect::Content(ContentDefect::ListedPointCommitted {
+                point: array(V41_ACTIVE)?,
             }),
         ),
         row(
@@ -402,7 +402,7 @@ fn snapshot_key_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
                 s.keys
                     .push(host(point("scp-382-host-1"), next, KeyCondition::Current));
             })?,
-            content(ContentDefect::InstalledKeyCommitted { key: next }),
+            content(ContentDefect::ListedPointCommitted { point: next }),
         ),
         row(
             "A29",

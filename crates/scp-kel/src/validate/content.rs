@@ -676,8 +676,10 @@ fn successor_key_list(
             (_, None) => return Err(ContentDefect::KeyNotCurrentNorDropped { key: entry.key }),
         };
         // "An event installs a key when its snapshot lists the key `Current`
-        // and its predecessor's snapshot does not list that key `Current`"
-        // (§9.7.4.2 **Installation**), which is `Segment::Added`. A kept key
+        // and the key state at its predecessor (R8) does not list that key
+        // `Current`" (§9.7.4.2 **Installation**), which is `Segment::Added`:
+        // `chain.head().snapshot` is that key state, carried past a
+        // `CommitmentRollover`. A kept key
         // installs nothing, whatever the kind: a `RootRecovery` may re-list
         // an uncompromised operational key (§9.12, "the controller's own key
         // re-listed otherwise"). Whether it may keep a root member, which
@@ -816,7 +818,7 @@ fn check_next_commitment(
 ///
 /// The event's own installations carry no set here: a commitment the event
 /// fixes that equals the commitment of a key or host wrapping key the event
-/// installs is that point's `InstalledKeyCommitted`, which
+/// installs is that point's `ListedPointCommitted`, which
 /// [`check_freshness`] tests first, so
 /// [`commits_to`](Self::commits_to) reads the chain's points and the
 /// event's reveals alone. The chain's points against an installed key and
@@ -880,21 +882,21 @@ fn check_freshness(
             return Err(ContentDefect::InstalledKeyRevealed { key: *key });
         }
         if seen.was_fixed(&prerotation_commitment(key)) {
-            return Err(ContentDefect::InstalledKeyCommitted { key: *key });
+            return Err(ContentDefect::ListedPointCommitted { point: *key });
         }
         if let Some(wrap) = role.wrap_key() {
             if seen.revealed.contains(&wrap) {
                 return Err(ContentDefect::PointReused { point: wrap });
             }
             if seen.was_fixed(&prerotation_commitment(&wrap)) {
-                return Err(ContentDefect::InstalledKeyCommitted { key: wrap });
+                return Err(ContentDefect::ListedPointCommitted { point: wrap });
             }
         }
     }
     for commitment in &fixed {
         match seen.commits_to(commitment) {
             Some(ListedPoint::Key(_) | ListedPoint::HostWrapKey) => {
-                return Err(ContentDefect::CommitmentToInstalledKey {
+                return Err(ContentDefect::CommitmentToListedPoint {
                     commitment: *commitment,
                 });
             }
