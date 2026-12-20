@@ -9,7 +9,7 @@
 //! fails at the same check where that check reads no signature, and passes
 //! or fails later where it does.
 
-use scp_did::{CustodyType, Identifier, KeyCondition, KeyEntry, KeyRole};
+use scp_did::{CustodyType, EntryRole, Identifier, KeyCondition, KeyEntry, KeyRole};
 use scp_kel::{
     BodyError, BodyList, CheckStep, ContentDefect, Continuation, DidDiscriminatorField,
     DistinctList, EventDefect, EventKind, EventPreimage, FailureClass, HeaderDiscriminator,
@@ -212,8 +212,8 @@ pub fn check(row: &Row) -> TestResult {
 /// The V41 snapshot every `KeyState` on Vector 41 edits.
 fn v41_keys() -> Result<(KeyEntry, KeyEntry), Error> {
     Ok((
-        current(array(V41_ROOT)?, KeyRole::RootMember),
-        current(array(V41_ACTIVE)?, KeyRole::Active),
+        current(array(V41_ROOT)?, EntryRole::RootMember),
+        current(array(V41_ACTIVE)?, EntryRole::Active),
     ))
 }
 
@@ -396,7 +396,10 @@ fn key_state_change_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
             for member in 0..16 {
                 s.keys.insert(
                     1,
-                    current(point(&format!("pr3-root-{member:02}")), KeyRole::RootMember),
+                    current(
+                        point(&format!("pr3-root-{member:02}")),
+                        EntryRole::RootMember,
+                    ),
                 );
             }
             Ok(())
@@ -431,7 +434,7 @@ fn key_state_change_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         "A16",
         v41_key_state(ring, |s| {
             s.keys
-                .push(entry(new_active, KeyRole::Active, KeyCondition::Retired));
+                .push(entry(new_active, EntryRole::Active, KeyCondition::Retired));
             Ok(())
         })?,
         content(ContentDefect::KeyNotCurrentNorDropped { key: new_active }),
@@ -688,7 +691,7 @@ fn key_state_snapshot_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         v41_key_state(ring, |s| {
             s.keys = vec![
                 root,
-                entry(active.key, KeyRole::Active, KeyCondition::Retired),
+                entry(active.key, EntryRole::Active, KeyCondition::Retired),
             ];
             Ok(())
         })?,
@@ -750,9 +753,7 @@ fn key_state_snapshot_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     rows.push(v41_row(
         "A26/C16-on-V41",
         a26_on_v41(ring)?,
-        content(ContentDefect::TwoCurrentInRole {
-            role: KeyRole::Active,
-        }),
+        content(ContentDefect::TwoCurrentActive),
     )?);
     Ok(rows)
 }
@@ -774,7 +775,7 @@ fn key_state_compromise_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         v41_key_state(ring, |s| {
             s.keys = vec![
                 root,
-                current(new_active, KeyRole::Active),
+                current(new_active, EntryRole::Active),
                 KeyEntry {
                     condition: KeyCondition::Compromised,
                     compromised_from: 2,
@@ -802,8 +803,8 @@ fn key_state_drop_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         v41_key_state(ring, |s| {
             s.keys = vec![
                 root,
-                current(NOT_A_POINT, KeyRole::Active),
-                entry(active.key, KeyRole::Active, KeyCondition::Superseded),
+                current(NOT_A_POINT, EntryRole::Active),
+                entry(active.key, EntryRole::Active, KeyCondition::Superseded),
             ];
             Ok(())
         })?,
@@ -812,7 +813,7 @@ fn key_state_drop_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     rows.push(v41_row(
         "A42",
         v41_key_state(ring, |s| {
-            s.keys = vec![root, current(new_active, KeyRole::Active)];
+            s.keys = vec![root, current(new_active, EntryRole::Active)];
             Ok(())
         })?,
         content(ContentDefect::SilentDrop { key: active.key }),
@@ -822,7 +823,7 @@ fn key_state_drop_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         v41_key_state(ring, |s| {
             s.keys = vec![
                 root,
-                entry(active.key, KeyRole::Active, KeyCondition::Superseded),
+                entry(active.key, EntryRole::Active, KeyCondition::Superseded),
             ];
             Ok(())
         })?,
@@ -833,8 +834,8 @@ fn key_state_drop_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         v41_key_state(ring, |s| {
             s.keys = vec![
                 root,
-                current(new_active, KeyRole::Active),
-                entry(active.key, KeyRole::Active, KeyCondition::Retired),
+                current(new_active, EntryRole::Active),
+                entry(active.key, EntryRole::Active, KeyCondition::Retired),
             ];
             Ok(())
         })?,
@@ -845,8 +846,8 @@ fn key_state_drop_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         v41_key_state(ring, |s| {
             s.keys = vec![
                 root,
-                current(new_active, KeyRole::Active),
-                entry(active.key, KeyRole::RootMember, KeyCondition::Superseded),
+                current(new_active, EntryRole::Active),
+                entry(active.key, EntryRole::RootMember, KeyCondition::Superseded),
             ];
             Ok(())
         })?,
@@ -867,9 +868,9 @@ fn key_state_drop_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         "A46",
         v41_key_state(ring, |s| {
             s.keys = vec![
-                current(new_active, KeyRole::Active),
+                current(new_active, EntryRole::Active),
                 root,
-                entry(active.key, KeyRole::Active, KeyCondition::Superseded),
+                entry(active.key, EntryRole::Active, KeyCondition::Superseded),
             ];
             Ok(())
         })?,
@@ -950,7 +951,8 @@ fn key_state_sentinel_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
 /// keys (A26), signed by Vector 41's root.
 pub fn a26_on_v41(ring: &Ring) -> Result<Vec<u8>, Error> {
     v41_key_state(ring, |s| {
-        s.keys.push(current(point("pr3-active-2"), KeyRole::Active));
+        s.keys
+            .push(current(point("pr3-active-2"), EntryRole::Active));
         Ok(())
     })
 }
@@ -1216,7 +1218,7 @@ fn recovery_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let mut two_of_two = snapshot54;
     two_of_two
         .keys
-        .insert(1, current(k_two, KeyRole::RootMember));
+        .insert(1, current(k_two, EntryRole::RootMember));
     two_of_two.root_threshold = 2;
     let preimage = v54_with(|p| set_snapshot(p, two_of_two.clone()))?;
     rows.push(v41_row(
@@ -1332,7 +1334,7 @@ fn recovery_root_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let mut two_members = snapshot54.clone();
     two_members
         .keys
-        .insert(1, current(k_two, KeyRole::RootMember));
+        .insert(1, current(k_two, EntryRole::RootMember));
     let root_set = |members: Vec<[u8; 33]>, threshold| InstalledRootSet { members, threshold };
     let differences: [(&'static str, InstalledRootSet, &KeyStateSnapshot); 3] = [
         ("A38-members", root_set(vec![k_two], 1), &snapshot54),
@@ -1456,8 +1458,8 @@ fn chained_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let mut installs_revealed = v41_snapshot(3600)?;
     installs_revealed.keys = vec![
         root,
-        current(ter, KeyRole::Active),
-        entry(active.key, KeyRole::Active, KeyCondition::Superseded),
+        current(ter, EntryRole::Active),
+        entry(active.key, EntryRole::Active, KeyCondition::Superseded),
     ];
     let unit = key_state(ring, &base, installs_revealed, |_| {})?;
     rows.push(row(
@@ -1521,8 +1523,8 @@ fn chained_reinstall_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let mut swap = v41_snapshot(3600)?;
     swap.keys = vec![
         root,
-        current(new_active, KeyRole::Active),
-        entry(active.key, KeyRole::Active, KeyCondition::Superseded),
+        current(new_active, EntryRole::Active),
+        entry(active.key, EntryRole::Active, KeyCondition::Superseded),
     ];
     let first = key_state_on(&v41, swap.clone());
     let first_fields = Wire::of(&first).fields();
@@ -1534,8 +1536,8 @@ fn chained_reinstall_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let mut back = swap;
     back.keys = vec![
         root,
-        current(active.key, KeyRole::Active),
-        entry(new_active, KeyRole::Active, KeyCondition::Superseded),
+        current(active.key, EntryRole::Active),
+        entry(new_active, EntryRole::Active, KeyCondition::Superseded),
     ];
     rows.push(row(
         "A35",
@@ -1569,8 +1571,8 @@ fn chained_reinstall_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let mut installs_next = v41_snapshot(3600)?;
     installs_next.keys = vec![
         root,
-        current(ter, KeyRole::Active),
-        entry(active.key, KeyRole::Active, KeyCondition::Superseded),
+        current(ter, EntryRole::Active),
+        entry(active.key, EntryRole::Active, KeyCondition::Superseded),
     ];
     rows.push(row(
         "key-state-installs-unrevealed-next",
@@ -1632,9 +1634,9 @@ fn chained_f1_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let f1_active = point("pr3-f1-active");
     let mut superseded = f1_snapshot;
     superseded.keys = vec![
-        current(f1_root, KeyRole::RootMember),
-        current(next_1, KeyRole::Active),
-        entry(f1_active, KeyRole::Active, KeyCondition::Superseded),
+        current(f1_root, EntryRole::RootMember),
+        current(next_1, EntryRole::Active),
+        entry(f1_active, EntryRole::Active, KeyCondition::Superseded),
     ];
     rows.push(row(
         "key-state-installs-superseded-commitment",
@@ -1678,7 +1680,7 @@ fn chained_f2_fx_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     let mut two_active = f2_snapshot;
     two_active
         .keys
-        .push(current(point("pr3-active-3"), KeyRole::Active));
+        .push(current(point("pr3-active-3"), EntryRole::Active));
     let preimage = {
         let mut p = key_state_on(&f2, two_active);
         p.signer_groups = vec![group(&[0, 1])];
@@ -1690,9 +1692,7 @@ fn chained_f2_fx_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         "C16",
         f2,
         super::chain_support::flip(&signed_unit, at)?,
-        content(ContentDefect::TwoCurrentInRole {
-            role: KeyRole::Active,
-        }),
+        content(ContentDefect::TwoCurrentActive),
     ));
 
     // A39 on FX: a reveal of a string no point encodes, which matches FX's
@@ -1759,9 +1759,9 @@ fn recovery_kept_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         ring,
         vec![
             root,
-            current(k_prime, KeyRole::RootMember),
-            current(point("scp-25-recovery-cosigns-active"), KeyRole::Active),
-            entry(active.key, KeyRole::Active, KeyCondition::Superseded),
+            current(k_prime, EntryRole::RootMember),
+            current(point("scp-25-recovery-cosigns-active"), EntryRole::Active),
+            entry(active.key, EntryRole::Active, KeyCondition::Superseded),
         ],
     )?;
     Ok(vec![v41_row(
@@ -1772,14 +1772,15 @@ fn recovery_kept_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
 }
 
 /// A `RootRecovery` that re-lists the controller's own `#active` key keeps
-/// it: "listing an already-installed key in a later snapshot is not an
-/// installation" (§9.7.4.2), and §9.12 re-lists an uncompromised key.
+/// it: "A key an event lists `Current` that its predecessor also lists
+/// `Current` is kept, and keeping installs nothing" (§9.7.4.2
+/// **Installation**), and §9.12 re-lists an uncompromised key.
 #[test]
 fn a_recovery_that_keeps_active_is_valid() -> TestResult {
     let ring = Ring::new()?;
     let (root, active) = v41_keys()?;
-    let k_prime = current(point("scp-25-recovery-cosigns-root"), KeyRole::RootMember);
-    let superseded_root = entry(root.key, KeyRole::RootMember, KeyCondition::Superseded);
+    let k_prime = current(point("scp-25-recovery-cosigns-root"), EntryRole::RootMember);
+    let superseded_root = entry(root.key, EntryRole::RootMember, KeyCondition::Superseded);
     let unit = v54_keeping(&ring, vec![active, k_prime, superseded_root])?;
     let base = v41()?;
     let (chain, discarded) = valid(&base.identifier, &base.with(&unit))?;

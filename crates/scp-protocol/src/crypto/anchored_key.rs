@@ -19,7 +19,7 @@
 //! refusal are the same for both.
 
 use scp_crypto::p256::P256PublicKey;
-use scp_did::{Identifier, KeyCondition, KeyEntry, KeyRole, KeyState};
+use scp_did::{EntryRole, Identifier, KeyCondition, KeyEntry, KeyState};
 use scp_kel::{NotOnChain, ResolvedState, RetainedChain};
 
 /// The key state a log-anchored or current-key read takes the signer's key
@@ -123,9 +123,9 @@ pub(crate) fn current_active(
 /// with none or with two, so a resolved state always has one; a second or a
 /// missing one fails closed all the same.
 fn active_of(keys: &[KeyEntry]) -> Result<P256PublicKey, AnchoredKeyError> {
-    let mut current = keys
-        .iter()
-        .filter(|entry| entry.role == KeyRole::Active && entry.condition == KeyCondition::Current);
+    let mut current = keys.iter().filter(|entry| {
+        entry.role == EntryRole::Active && entry.condition == KeyCondition::Current
+    });
     let (Some(entry), None) = (current.next(), current.next()) else {
         return Err(AnchoredKeyError::ActiveKey);
     };

@@ -1,7 +1,7 @@
 //! Cross-target known-answer tests for the key-event preimage, digest,
 //! identifier, seal, commitment and routing ids, the two indexed-signature
 //! forms (`09-security-model.md` §9.7.4.2, R13), the raw-form signatures spec
-//! 25 prints for Vectors 51, 68 and 69, the event-unit decode
+//! 25 prints for Vectors 51, 68, 69 and 114, the event-unit decode
 //! (`decode_event`, §9.10.12) of every spec 25 event, chain validation and
 //! the key state each spec 25 chain replays to (§9.7.4.2 R3, R8), the raw
 //! identifier, and the identifier's text form (`03-identity.md` §3.1).
@@ -28,10 +28,11 @@ use fixtures::{
     V51_INCEPTION_PREIMAGE, V51_INCEPTION_SIGNATURE, V51_KEYS, V51_PREIMAGE, V51_ROUTING_DID,
     V51_SIGNATURE, V53_DIGEST, V53_PREIMAGE, V53_SIGNATURE_FIELD, V54_DIGEST, V54_PREIMAGE,
     V54_SIGNATURE_FIELD, V55_DIGEST, V55_PREIMAGE, V55_SIGNATURE_FIELD, V68_DIGEST, V68_PREIMAGE,
-    V68_REVEAL_SIGNATURE, V68_ROOT_SIGNATURE, V69_DIGEST, V69_PREIMAGE, V69_ROOT_SIGNATURE, array,
-    assert_event_round_trip, assert_signature, assert_vector, bytes, event_unit, fields,
-    identifier, read_unit, v41_inception, v50_key_state, v51_inception, v51_key_state,
-    v68_rollover, v69_key_state,
+    V68_REVEAL_SIGNATURE, V68_ROOT_SIGNATURE, V69_DIGEST, V69_PREIMAGE, V69_ROOT_SIGNATURE,
+    V114_DIGEST, V114_HOST_ADMIN, V114_HOST_MEMBER, V114_HOST_WRAP_ADMIN, V114_HOST_WRAP_MEMBER,
+    V114_PREIMAGE, V114_SIGNATURE, array, assert_event_round_trip, assert_signature, assert_vector,
+    bytes, event_unit, fields, identifier, read_unit, v41_inception, v50_key_state, v51_inception,
+    v51_key_state, v68_rollover, v69_key_state, v114_key_state,
 };
 use scp_did::{
     Identifier, IdentifierError, KeyCondition, KeyState, NonCanonicalReason, StandingCommitment,
@@ -134,6 +135,42 @@ fn vector_69_compromised_key_state() -> TestResult {
     assert_signature(V41_ROOT, V69_DIGEST, V69_ROOT_SIGNATURE)
 }
 
+/// Vector 114: Vector 50 with two `Host` entries, each 78 bytes with its
+/// wrapping key after the algorithm byte (§9.7.4.2, the key-state
+/// snapshot's order). The preimage and digest, the two host entries the
+/// printed bytes decode to, the signature under Vector 41's root member,
+/// and the chain Vector 41 then Vector 114 validates and replays to, on
+/// each target.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn vector_114_key_state_with_host_entries() -> TestResult {
+    assert_vector(&v114_key_state()?, V114_PREIMAGE, V114_DIGEST)?;
+    let snapshot = decode_preimage(&fields(V114_PREIMAGE)?)?
+        .into_preimage()
+        .key_state
+        .ok_or("Vector 114 carries a snapshot")?;
+    let hosts: Vec<_> = snapshot
+        .keys
+        .iter()
+        .filter_map(|entry| entry.role.wrap_key().map(|wrap| (entry.key, wrap)))
+        .collect();
+    assert_eq!(
+        hosts,
+        [
+            (array(V114_HOST_ADMIN)?, array(V114_HOST_WRAP_ADMIN)?),
+            (array(V114_HOST_MEMBER)?, array(V114_HOST_WRAP_MEMBER)?),
+        ]
+    );
+    assert_signature(V41_ROOT, V114_DIGEST, V114_SIGNATURE)?;
+    let v41 = event_unit(V41_PREIMAGE, V41_SIGNATURE)?;
+    let v114 = event_unit(V114_PREIMAGE, V114_SIGNATURE)?;
+    let (chain, discarded) = chain_verdict(V41_IDENTIFIER, &[&v41, &v114])?;
+    assert!(discarded.is_empty(), "{discarded:?}");
+    assert_eq!(chain.head_digest(), array::<32>(V114_DIGEST)?);
+    assert_eq!(scp_kel::replay(&chain).key_state().keys, snapshot.keys);
+    Ok(())
+}
+
 /// Every spec 25 event's unit decodes with each stage succeeding: the
 /// header, the walked signature field, the body, the digest and `consumed`
 /// match the printed bytes, on each target.
@@ -141,7 +178,7 @@ fn vector_69_compromised_key_state() -> TestResult {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn every_event_unit_round_trips() -> TestResult {
     let reveal_then_root = format!("{V68_REVEAL_SIGNATURE}{V68_ROOT_SIGNATURE}");
-    let events: [(&str, &str, &str); 10] = [
+    let events: [(&str, &str, &str); 11] = [
         (V41_PREIMAGE, V41_DIGEST, V41_SIGNATURE),
         (V42_PREIMAGE, V42_DIGEST, V42_INDEXED_SIGNATURE),
         (V50_PREIMAGE, V50_DIGEST, V50_SIGNATURE),
@@ -156,6 +193,7 @@ fn every_event_unit_round_trips() -> TestResult {
         (V55_PREIMAGE, V55_DIGEST, V55_SIGNATURE_FIELD),
         (V68_PREIMAGE, V68_DIGEST, &reveal_then_root),
         (V69_PREIMAGE, V69_DIGEST, V69_ROOT_SIGNATURE),
+        (V114_PREIMAGE, V114_DIGEST, V114_SIGNATURE),
     ];
     for (preimage, digest, signature_field) in events {
         assert_event_round_trip(preimage, digest, signature_field)?;
@@ -339,6 +377,7 @@ fn spec_25_chains_validate() -> TestResult {
         (event_unit(V55_PREIMAGE, V55_SIGNATURE_FIELD)?, V55_DIGEST),
         (event_unit(V68_PREIMAGE, &v68_signatures)?, V68_DIGEST),
         (event_unit(V69_PREIMAGE, V69_ROOT_SIGNATURE)?, V69_DIGEST),
+        (event_unit(V114_PREIMAGE, V114_SIGNATURE)?, V114_DIGEST),
     ];
     for (unit, digest) in &successors {
         let (chain, discarded) = chain_verdict(V41_IDENTIFIER, &[&v41, unit])?;
@@ -423,6 +462,7 @@ fn spec_25_chains() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
             ),
         ),
         (V41_IDENTIFIER, on_v41(V69_PREIMAGE, V69_ROOT_SIGNATURE)),
+        (V41_IDENTIFIER, on_v41(V114_PREIMAGE, V114_SIGNATURE)),
         (
             V42_IDENTIFIER,
             vec![(V42_PREIMAGE, V42_INDEXED_SIGNATURE.to_owned())],

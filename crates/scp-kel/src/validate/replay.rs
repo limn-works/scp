@@ -9,7 +9,7 @@
 //! holds both components at every position, because R3's check order reads
 //! them; replay composes them and never re-reads an event.
 
-use scp_did::{Identifier, KeyCondition, KeyRole, KeyState, StandingCommitment};
+use scp_did::{EntryRole, Identifier, KeyCondition, KeyState, StandingCommitment};
 
 use super::chain::{StandingState, ValidatedChain};
 
@@ -118,7 +118,7 @@ impl ReplayedState {
             .keys
             .iter()
             .filter(|entry| {
-                entry.role == KeyRole::RootMember && entry.condition == KeyCondition::Current
+                entry.role == EntryRole::RootMember && entry.condition == KeyCondition::Current
             })
             .map(|entry| &entry.key)
     }

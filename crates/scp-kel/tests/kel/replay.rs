@@ -8,8 +8,8 @@
 //! composed.
 
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole, KeyState, StandingCommitment,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole, KeyState, StandingCommitment,
 };
 use scp_kel::{
     CheckStep, ContentDefect, Continuation, EventDefect, KeyStateSnapshot, NotOnChain,
@@ -60,14 +60,13 @@ fn v41_key_state() -> Result<KeyState, Error> {
             compromised_from: 0,
             custody_type: CustodyType::Passkey,
             key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-            host_wrap_key: None,
         })
     };
     Ok(KeyState {
         root_threshold: 1,
         keys: vec![
-            entry(V41_ROOT, KeyRole::RootMember)?,
-            entry(V41_ACTIVE, KeyRole::Active)?,
+            entry(V41_ROOT, EntryRole::RootMember)?,
+            entry(V41_ACTIVE, EntryRole::Active)?,
         ],
         witnesses: vec![identifier(V41_WITNESS)?],
         witnessing_interval: 3600,
@@ -182,15 +181,15 @@ fn root_recovery_replaces_the_whole_key_state() -> TestResult {
     };
     assert_eq!(
         condition(point("scp-25-recovery-cosigns-root")),
-        Some((KeyRole::RootMember, KeyCondition::Current))
+        Some((EntryRole::RootMember, KeyCondition::Current))
     );
     assert_eq!(
         condition(array(V41_ROOT)?),
-        Some((KeyRole::RootMember, KeyCondition::Superseded))
+        Some((EntryRole::RootMember, KeyCondition::Superseded))
     );
     assert_eq!(
         condition(array(V41_ACTIVE)?),
-        Some((KeyRole::Active, KeyCondition::Superseded))
+        Some((EntryRole::Active, KeyCondition::Superseded))
     );
     assert_eq!(
         state.key_state().root_threshold,
@@ -275,7 +274,7 @@ fn compromised_entry_survives_replay() -> TestResult {
         .iter()
         .find(|entry| entry.key == old_key)
         .ok_or("Vector 41's #active key is in the replayed state")?;
-    assert_eq!(old.role, KeyRole::Active);
+    assert_eq!(old.role, EntryRole::Active);
     assert_eq!(old.condition, KeyCondition::Compromised);
     assert_eq!(old.compromised_from, 1);
     let new = keys
@@ -319,9 +318,9 @@ fn conf_003_rotation_replays_the_old_active_key_superseded() -> TestResult {
     let new_active = point("pr4-conf-003-active");
     let rotation = snapshot(
         vec![
-            current(array(V41_ROOT)?, KeyRole::RootMember),
-            current(new_active, KeyRole::Active),
-            entry(old_active, KeyRole::Active, KeyCondition::Superseded),
+            current(array(V41_ROOT)?, EntryRole::RootMember),
+            current(new_active, EntryRole::Active),
+            entry(old_active, EntryRole::Active, KeyCondition::Superseded),
         ],
         1,
     )?;
@@ -391,17 +390,17 @@ fn key_state_at_reads_every_position_of_a_three_event_chain() -> TestResult {
     );
     let to_x = snapshot(
         vec![
-            current(root, KeyRole::RootMember),
-            current(x, KeyRole::Active),
-            entry(a, KeyRole::Active, KeyCondition::Superseded),
+            current(root, EntryRole::RootMember),
+            current(x, EntryRole::Active),
+            entry(a, EntryRole::Active, KeyCondition::Superseded),
         ],
         1,
     )?;
     let to_y = snapshot(
         vec![
-            current(root, KeyRole::RootMember),
-            current(y, KeyRole::Active),
-            entry(x, KeyRole::Active, KeyCondition::Superseded),
+            current(root, EntryRole::RootMember),
+            current(y, EntryRole::Active),
+            entry(x, EntryRole::Active, KeyCondition::Superseded),
         ],
         1,
     )?;

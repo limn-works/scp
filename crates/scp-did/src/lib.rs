@@ -44,8 +44,8 @@ pub use identifier::{
     Identifier, IdentifierError, NonCanonicalReason, is_canonical_identifier_text,
 };
 pub use key_state::{
-    CommitmentEntry, CustodyType, DiscriminatorKind, FixedCommitment, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole, KeyState, StandingCommitment, UnknownDiscriminator,
+    CommitmentEntry, CustodyType, DiscriminatorKind, EntryRole, FixedCommitment, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole, KeyState, StandingCommitment, UnknownDiscriminator,
 };
 pub use node_id::NodeId;
 pub use node_url::{BridgeEndpoint, NodeEntryUrlError, NodeUrl, NodeUrlError, canonical_node_url};

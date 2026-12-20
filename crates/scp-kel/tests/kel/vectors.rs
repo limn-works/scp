@@ -2,7 +2,7 @@
 //! expected value is a spec 25 constant from `fixtures`, and each test names
 //! its vector.
 
-use scp_did::{KeyCondition, KeyRole};
+use scp_did::KeyCondition;
 use scp_kel::{
     DeriveIdentifierError, EntryVerdict, EventKind, InstalledRootSet, RoutingKind, SignatureForm,
     decode_preimage, derive_identifier, encode_preimage, key_event_seal, prerotation_commitment,
@@ -86,17 +86,13 @@ fn vector_114_key_state_lists_two_host_entries() -> TestResult {
     let hosts: Vec<_> = snapshot
         .keys
         .iter()
-        .filter(|entry| entry.role == KeyRole::Host)
-        .map(|entry| (entry.key, entry.host_wrap_key))
+        .filter_map(|entry| entry.role.wrap_key().map(|wrap| (entry.key, wrap)))
         .collect();
     assert_eq!(
         hosts,
         vec![
-            (array(V114_HOST_ADMIN)?, Some(array(V114_HOST_WRAP_ADMIN)?)),
-            (
-                array(V114_HOST_MEMBER)?,
-                Some(array(V114_HOST_WRAP_MEMBER)?)
-            ),
+            (array(V114_HOST_ADMIN)?, array(V114_HOST_WRAP_ADMIN)?),
+            (array(V114_HOST_MEMBER)?, array(V114_HOST_WRAP_MEMBER)?),
         ]
     );
     assert_signature(V41_ROOT, V114_DIGEST, V114_SIGNATURE)?;

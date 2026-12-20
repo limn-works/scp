@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use scp_did::{Identifier, KeyEntry, KeyRole, StandingCommitment};
+use scp_did::{EntryRole, Identifier, StandingCommitment};
 
 use super::change::ValidatedChange;
 use super::check::{Accepted, Signing, check_successor};
@@ -57,25 +57,58 @@ pub(super) struct ResolvedKeys {
     pub(super) root_count: u32,
 }
 
-/// What an event installed a key as (§9.7.4.2 R3): the role the key holds
-/// for the life of the chain and, for a `Host` key, the `host_wrap_key`
-/// listed beside it at installation. R3 discards a later snapshot that
-/// lists the key in another role ("a key listed in a role other than the
-/// one it was installed in") or with another wrap key ("a `Host` entry whose
-/// `host_wrap_key` differs from the one listed when its key was
-/// installed").
+/// What an earlier event listed a P-256 point as. Keys and host wrapping
+/// keys are one space of points on a chain (§9.7.4.2 **Installation**), so
+/// a chain answers "listed earlier" for a point whatever field it sat in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Installation {
-    pub(super) role: KeyRole,
-    pub(super) host_wrap_key: Option<[u8; 33]>,
+pub(super) enum ListedPoint {
+    /// A key, installed in this role, a `Host` role with the `host_wrap_key`
+    /// listed beside it at installation. R3 discards a later snapshot that
+    /// lists the key in another role ("a key listed in a role other than the
+    /// one it was installed in") or with another wrap key ("a `Host` entry
+    /// whose `host_wrap_key` differs from the one listed when its key was
+    /// installed").
+    Key(EntryRole),
+    /// A `Host` entry's `host_wrap_key`.
+    HostWrapKey,
+    /// A next-set key a reveal revealed.
+    Revealed,
 }
 
-impl Installation {
-    /// What `entry` installs its key as.
-    pub(super) const fn of(entry: &KeyEntry) -> Self {
+/// Every point an event of the chain listed, as a key in any role, as a
+/// `host_wrap_key`, or as a revealed next-set key, each at the first
+/// listing position, and the same points by their pre-rotation commitment,
+/// which commitment freshness reads (§9.7.4.2 **Installation**,
+/// **Commitment freshness**). R3 discards any second listing of a point
+/// in another field, so each point carries one [`ListedPoint`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ListedPoints {
+    by_point: BTreeMap<[u8; 33], (ListedPoint, u64)>,
+    by_commitment: BTreeMap<[u8; 32], (ListedPoint, u64)>,
+}
+
+impl ListedPoints {
+    fn record(&mut self, point: [u8; 33], listed: ListedPoint, position: u64) {
+        self.by_point.entry(point).or_insert((listed, position));
+        self.by_commitment
+            .entry(prerotation_commitment(&point))
+            .or_insert((listed, position));
+    }
+
+    /// The points events through `position` listed, for the chain's prefix.
+    fn through(&self, position: u64) -> Self {
+        fn keep<K: Ord + Copy>(
+            map: &BTreeMap<K, (ListedPoint, u64)>,
+            position: u64,
+        ) -> BTreeMap<K, (ListedPoint, u64)> {
+            map.iter()
+                .filter(|(_, (_, at))| *at <= position)
+                .map(|(key, value)| (*key, *value))
+                .collect()
+        }
         Self {
-            role: entry.role,
-            host_wrap_key: entry.host_wrap_key,
+            by_point: keep(&self.by_point, position),
+            by_commitment: keep(&self.by_commitment, position),
         }
     }
 }
@@ -182,21 +215,13 @@ struct State {
     identifier: Identifier,
     inception: ChainEvent,
     later: Vec<ChainEvent>,
-    /// Every key an event installed, with what it was installed as and the
-    /// installing position.
-    installed: BTreeMap<[u8; 33], (Installation, u64)>,
-    /// The commitment of every installed key, at the installing position.
-    installed_commitments: BTreeMap<[u8; 32], u64>,
-    /// Every `host_wrap_key` a `Host` entry was installed with, at the
-    /// installing position. A host key keeps its installed wrapping key
-    /// (R3), so these are every wrapping key the chain has listed.
-    host_wrap_keys: BTreeMap<[u8; 33], u64>,
+    /// Every point an event listed: each installed key, each installed
+    /// `Host` entry's `host_wrap_key`, and each revealed key. A host key
+    /// keeps its installed wrapping key (R3), so these are every wrapping
+    /// key the chain has listed.
+    points: ListedPoints,
     /// Every commitment an event fixed, at the first fixing position.
     fixed: BTreeMap<[u8; 32], u64>,
-    /// Every revealed key, at the revealing position.
-    revealed: BTreeMap<[u8; 33], u64>,
-    /// The commitment of every revealed key, at the revealing position.
-    revealed_commitments: BTreeMap<[u8; 32], u64>,
 }
 
 impl ValidatedChain {
@@ -207,12 +232,8 @@ impl ValidatedChain {
                 identifier,
                 inception: accepted.event.clone(),
                 later: Vec::new(),
-                installed: BTreeMap::new(),
-                installed_commitments: BTreeMap::new(),
-                host_wrap_keys: BTreeMap::new(),
+                points: ListedPoints::default(),
                 fixed: BTreeMap::new(),
-                revealed: BTreeMap::new(),
-                revealed_commitments: BTreeMap::new(),
             }),
         };
         chain.record(accepted);
@@ -227,28 +248,18 @@ impl ValidatedChain {
 
     fn record(&mut self, accepted: &Accepted) {
         let position = accepted.event.sequence;
-        for (key, installation) in &accepted.installed {
-            self.state
-                .installed
-                .entry(*key)
-                .or_insert((*installation, position));
-            self.state
-                .installed_commitments
-                .entry(prerotation_commitment(key))
-                .or_insert(position);
-            if let Some(wrap) = installation.host_wrap_key {
-                self.state.host_wrap_keys.entry(wrap).or_insert(position);
+        let points = &mut self.state.points;
+        for (key, role) in &accepted.installed {
+            points.record(*key, ListedPoint::Key(*role), position);
+            if let Some(wrap) = role.wrap_key() {
+                points.record(wrap, ListedPoint::HostWrapKey, position);
             }
+        }
+        for key in &accepted.revealed {
+            points.record(*key, ListedPoint::Revealed, position);
         }
         for commitment in &accepted.fixed {
             self.state.fixed.entry(*commitment).or_insert(position);
-        }
-        for key in &accepted.revealed {
-            self.state.revealed.entry(*key).or_insert(position);
-            self.state
-                .revealed_commitments
-                .entry(prerotation_commitment(key))
-                .or_insert(position);
         }
     }
 
@@ -412,35 +423,27 @@ impl ValidatedChain {
         self.head().sequence.saturating_add(1)
     }
 
-    /// What a key was installed as, where an event of the chain installed
-    /// it.
-    pub(super) fn installation(&self, key: &[u8; 33]) -> Option<Installation> {
+    /// What an event of the chain listed `point` as, in any field.
+    pub(super) fn listed(&self, point: &[u8; 33]) -> Option<ListedPoint> {
         self.state
-            .installed
-            .get(key)
-            .map(|(installation, _)| *installation)
+            .points
+            .by_point
+            .get(point)
+            .map(|(listed, _)| *listed)
     }
 
-    /// Whether an earlier event listed `wrap` as a `Host` entry's
-    /// `host_wrap_key`.
-    pub(super) fn listed_host_wrap_key(&self, wrap: &[u8; 33]) -> bool {
-        self.state.host_wrap_keys.contains_key(wrap)
-    }
-
-    pub(super) fn was_revealed(&self, key: &[u8; 33]) -> bool {
-        self.state.revealed.contains_key(key)
+    /// What an event of the chain listed the point whose pre-rotation
+    /// commitment is `commitment` as, in any field.
+    pub(super) fn listed_commitment(&self, commitment: &[u8; 32]) -> Option<ListedPoint> {
+        self.state
+            .points
+            .by_commitment
+            .get(commitment)
+            .map(|(listed, _)| *listed)
     }
 
     pub(super) fn was_fixed(&self, commitment: &[u8; 32]) -> bool {
         self.state.fixed.contains_key(commitment)
-    }
-
-    pub(super) fn installed_commitment(&self, commitment: &[u8; 32]) -> bool {
-        self.state.installed_commitments.contains_key(commitment)
-    }
-
-    pub(super) fn revealed_commitment(&self, commitment: &[u8; 32]) -> bool {
-        self.state.revealed_commitments.contains_key(commitment)
     }
 
     /// Runs steps 1 through 9 of R3's check order on one event unit as the
@@ -476,7 +479,6 @@ impl ValidatedChain {
         if position > self.head_sequence() {
             return None;
         }
-        let keep = |at: &u64| *at <= position;
         Some(Self {
             state: Box::new(State {
                 identifier: self.state.identifier,
@@ -488,21 +490,8 @@ impl ValidatedChain {
                     .filter(|event| event.sequence <= position)
                     .cloned()
                     .collect(),
-                installed: self
-                    .state
-                    .installed
-                    .iter()
-                    .filter(|(_, (_, at))| keep(at))
-                    .map(|(key, value)| (*key, *value))
-                    .collect(),
-                installed_commitments: filter_positions(
-                    &self.state.installed_commitments,
-                    position,
-                ),
-                host_wrap_keys: filter_positions(&self.state.host_wrap_keys, position),
+                points: self.state.points.through(position),
                 fixed: filter_positions(&self.state.fixed, position),
-                revealed: filter_positions(&self.state.revealed, position),
-                revealed_commitments: filter_positions(&self.state.revealed_commitments, position),
             }),
         })
     }

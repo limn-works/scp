@@ -35,8 +35,8 @@ pub fn parse_identifier(text: &str) -> Result<Identifier, IdentityError> {
 mod tests {
     use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
     use scp_did::{
-        CommitmentEntry, CustodyType, FixedCommitment, KeyAlgorithm, KeyCondition, KeyEntry,
-        KeyRole,
+        CommitmentEntry, CustodyType, EntryRole, FixedCommitment, KeyAlgorithm, KeyCondition,
+        KeyEntry, KeyRole,
     };
     use scp_kel::{
         Continuation, EventPreimage, InceptionFields, KeyStateSnapshot, SignatureForm, SignerGroup,
@@ -79,14 +79,13 @@ mod tests {
     ) -> Result<(Identifier, Vec<u8>), Box<dyn std::error::Error>> {
         let root = P256SecretKey::from_scalar_bytes(&[7; 32])?;
         let active = P256SecretKey::from_scalar_bytes(&[9; 32])?;
-        let entry = |key: &P256SecretKey, role| KeyEntry {
+        let entry = |key: &P256SecretKey, role: EntryRole| KeyEntry {
             key: key.public_key().to_compressed(),
             role,
             condition: KeyCondition::Current,
             compromised_from: 0,
             custody_type: CustodyType::Software,
             key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-            host_wrap_key: None,
         };
         let encoded = encode_preimage(&EventPreimage::inception(InceptionFields {
             root_group: SignerGroup {
@@ -96,8 +95,8 @@ mod tests {
             key_state: KeyStateSnapshot {
                 root_threshold: 1,
                 keys: vec![
-                    entry(&root, KeyRole::RootMember),
-                    entry(&active, KeyRole::Active),
+                    entry(&root, EntryRole::RootMember),
+                    entry(&active, EntryRole::Active),
                 ],
                 witnesses: vec![],
                 witnessing_interval: scp_kel::constants::DEFAULT_WITNESSING_INTERVAL,

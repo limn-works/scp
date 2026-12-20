@@ -7,8 +7,8 @@
 
 use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole,
 };
 use scp_kel::{
     CommitmentRolloverFields, Continuation, EventPreimage, EventUnit, InceptionFields,
@@ -588,7 +588,7 @@ pub fn assert_signature(key_hex: &str, digest_hex: &str, signature_hex: &str) ->
     Ok(())
 }
 
-const fn current(key: [u8; 33], role: KeyRole, custody_type: CustodyType) -> KeyEntry {
+const fn current(key: [u8; 33], role: EntryRole, custody_type: CustodyType) -> KeyEntry {
     KeyEntry {
         key,
         role,
@@ -596,7 +596,6 @@ const fn current(key: [u8; 33], role: KeyRole, custody_type: CustodyType) -> Key
         compromised_from: 0,
         custody_type,
         key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-        host_wrap_key: None,
     }
 }
 
@@ -615,8 +614,12 @@ pub fn v41_snapshot(
     Ok(KeyStateSnapshot {
         root_threshold: 1,
         keys: vec![
-            current(array(V41_ROOT)?, KeyRole::RootMember, CustodyType::Passkey),
-            current(array(V41_ACTIVE)?, KeyRole::Active, CustodyType::Passkey),
+            current(
+                array(V41_ROOT)?,
+                EntryRole::RootMember,
+                CustodyType::Passkey,
+            ),
+            current(array(V41_ACTIVE)?, EntryRole::Active, CustodyType::Passkey),
         ],
         witnesses: vec![identifier(V41_WITNESS)?],
         witnessing_interval,
@@ -668,10 +671,13 @@ pub fn v114_key_state() -> Result<EventPreimage, Box<dyn std::error::Error>> {
         (V114_HOST_ADMIN, V114_HOST_WRAP_ADMIN),
         (V114_HOST_MEMBER, V114_HOST_WRAP_MEMBER),
     ] {
-        snapshot.keys.push(KeyEntry {
-            host_wrap_key: Some(array(wrap)?),
-            ..current(array(key)?, KeyRole::Host, CustodyType::Passkey)
-        });
+        snapshot.keys.push(current(
+            array(key)?,
+            EntryRole::Host {
+                wrap_key: array(wrap)?,
+            },
+            CustodyType::Passkey,
+        ));
     }
     Ok(preimage)
 }
@@ -696,9 +702,9 @@ pub fn v51_snapshot(
     let mut keys = Vec::new();
     for (index, (key, custody_type)) in V51_KEYS.iter().zip(V51_CUSTODY).enumerate() {
         let role = if index < 8 {
-            KeyRole::RootMember
+            EntryRole::RootMember
         } else {
-            KeyRole::Active
+            EntryRole::Active
         };
         keys.push(current(array(key)?, role, custody_type));
     }
@@ -770,12 +776,16 @@ pub fn v69_key_state() -> Result<EventPreimage, Box<dyn std::error::Error>> {
         key_state: KeyStateSnapshot {
             root_threshold: 1,
             keys: vec![
-                current(array(V41_ROOT)?, KeyRole::RootMember, CustodyType::Passkey),
-                current(array(V69_ACTIVE)?, KeyRole::Active, CustodyType::Passkey),
+                current(
+                    array(V41_ROOT)?,
+                    EntryRole::RootMember,
+                    CustodyType::Passkey,
+                ),
+                current(array(V69_ACTIVE)?, EntryRole::Active, CustodyType::Passkey),
                 KeyEntry {
                     condition: KeyCondition::Compromised,
                     compromised_from: 1,
-                    ..current(array(V41_ACTIVE)?, KeyRole::Active, CustodyType::Passkey)
+                    ..current(array(V41_ACTIVE)?, EntryRole::Active, CustodyType::Passkey)
                 },
             ],
             witnesses: vec![identifier(V41_WITNESS)?],

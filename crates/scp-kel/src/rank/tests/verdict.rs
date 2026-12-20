@@ -26,7 +26,7 @@ use crate::{
     ResolutionVerdict, ResolvedState, SequenceRange, SourceExhaustion, SourceRead, classify,
     replay,
 };
-use scp_did::{KeyCondition, KeyEntry, KeyRole};
+use scp_did::{EntryRole, KeyCondition, KeyEntry};
 
 /// The resolution instant every test reads.
 fn now() -> Result<SystemTime, Error> {
@@ -420,12 +420,12 @@ fn resolved_state_reads_the_earlier_active_after_a_rotation() -> TestResult {
     rotated.keys = vec![
         current(
             fixtures::array::<33>(fixtures::V41_ROOT)?,
-            KeyRole::RootMember,
+            EntryRole::RootMember,
         ),
-        current(later, KeyRole::Active),
+        current(later, EntryRole::Active),
         KeyEntry {
             condition: KeyCondition::Superseded,
-            ..current(earlier, KeyRole::Active)
+            ..current(earlier, EntryRole::Active)
         },
     ];
     let unit = sign_on(&Ring::new()?, &base, &key_state_on(&base, rotated))?;
@@ -443,7 +443,7 @@ fn resolved_state_reads_the_earlier_active_after_a_rotation() -> TestResult {
     assert_eq!(state.head_digest(), head);
     let current_active = |keys: &[KeyEntry]| -> Vec<[u8; 33]> {
         keys.iter()
-            .filter(|e| e.role == KeyRole::Active && e.condition == KeyCondition::Current)
+            .filter(|e| e.role == EntryRole::Active && e.condition == KeyCondition::Current)
             .map(|e| e.key)
             .collect()
     };

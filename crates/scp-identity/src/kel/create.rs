@@ -17,8 +17,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use scp_did::{
-    CommitmentEntry, CustodyOffer, CustodyProfile, CustodyType, FixedCommitment, Identifier,
-    KeyAlgorithm, KeyCondition, KeyEntry, KeyRole,
+    CommitmentEntry, CustodyOffer, CustodyProfile, CustodyType, EntryRole, FixedCommitment,
+    Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole,
 };
 use scp_kel::constants::DEFAULT_WITNESSING_INTERVAL;
 use scp_kel::{
@@ -493,12 +493,12 @@ async fn compose_preimage(
     let encoded = inception_preimage(&InceptionDraft {
         root: current_entry(
             root_point,
-            KeyRole::RootMember,
+            EntryRole::RootMember,
             custody.custody_type(root).key_entry_custody_type(),
         ),
         active: current_entry(
             active_point,
-            KeyRole::Active,
+            EntryRole::Active,
             custody.custody_type(active).key_entry_custody_type(),
         ),
         root_form: plan.root_form,
@@ -632,9 +632,8 @@ pub(super) struct InceptionDraft {
 }
 
 /// A `Current` key entry, which carries no compromise position. Inception
-/// lists only the root member and `#active`, neither in the `Host` role, so
-/// no entry carries a host wrapping key (§9.7.4.2, "Key role").
-const fn current_entry(key: [u8; 33], role: KeyRole, custody_type: CustodyType) -> KeyEntry {
+/// lists only the root member and `#active` (§9.7.4.2, "Key role").
+const fn current_entry(key: [u8; 33], role: EntryRole, custody_type: CustodyType) -> KeyEntry {
     KeyEntry {
         key,
         role,
@@ -642,7 +641,6 @@ const fn current_entry(key: [u8; 33], role: KeyRole, custody_type: CustodyType) 
         compromised_from: 0,
         custody_type,
         key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-        host_wrap_key: None,
     }
 }
 

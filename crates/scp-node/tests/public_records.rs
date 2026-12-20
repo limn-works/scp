@@ -17,8 +17,8 @@ use futures::{SinkExt, StreamExt};
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_dht::InMemoryDhtClient;
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole, NodeUrl,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole, NodeUrl,
 };
 use scp_identity::DidCache;
 use scp_identity::dht::DidDht;
@@ -66,7 +66,7 @@ fn sign(key: &P256SecretKey, digest: &[u8; 32]) -> [u8; 64] {
     sign_prehash_rfc6979(key, digest).unwrap()
 }
 
-const fn entry(key: [u8; 33], role: KeyRole) -> KeyEntry {
+const fn entry(key: [u8; 33], role: EntryRole) -> KeyEntry {
     KeyEntry {
         key,
         role,
@@ -74,7 +74,6 @@ const fn entry(key: [u8; 33], role: KeyRole) -> KeyEntry {
         compromised_from: 0,
         custody_type: CustodyType::Passkey,
         key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-        host_wrap_key: None,
     }
 }
 
@@ -131,8 +130,8 @@ impl Identity {
         let snapshot = KeyStateSnapshot {
             root_threshold: 1,
             keys: vec![
-                entry(point(&root), KeyRole::RootMember),
-                entry(point(&active), KeyRole::Active),
+                entry(point(&root), EntryRole::RootMember),
+                entry(point(&active), EntryRole::Active),
             ],
             witnesses,
             witnessing_interval: 3600,
@@ -193,11 +192,11 @@ impl Identity {
     fn replace_active(&self, successor: &P256SecretKey, dropped: KeyCondition) -> Event {
         let mut snapshot = self.snapshot.clone();
         snapshot.keys = vec![
-            entry(point(&self.root), KeyRole::RootMember),
-            entry(point(successor), KeyRole::Active),
+            entry(point(&self.root), EntryRole::RootMember),
+            entry(point(successor), EntryRole::Active),
             KeyEntry {
                 condition: dropped,
-                ..entry(point(&self.active), KeyRole::Active)
+                ..entry(point(&self.active), EntryRole::Active)
             },
         ];
         let preimage = EventPreimage::key_state(KeyStateFields {

@@ -9,8 +9,8 @@
 //! integer or float reaches the bytes.
 
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole, UnknownDiscriminator,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole, UnknownDiscriminator,
 };
 use sha2::{Digest, Sha256};
 
@@ -288,9 +288,7 @@ impl EncodedPreimage {
 /// index list, an encoded event length over `MAX_EVENT_BYTES`, a signer
 /// group count its kind does not name, a field
 /// whose value would encode as that field's absent sentinel, a nonzero
-/// `compromised_from` on an entry that is not `Compromised`, or a key entry
-/// whose `host_wrap_key` is absent on a `Host` entry or present on another
-/// role's entry.
+/// `compromised_from` on an entry that is not `Compromised`.
 pub fn encode_preimage(preimage: &EventPreimage) -> Result<EncodedPreimage, EncodeError> {
     let mut fields = Vec::new();
     let groups = write_fields(preimage, &mut fields)?;
@@ -493,21 +491,13 @@ fn write_snapshot(snapshot: &KeyStateSnapshot, out: &mut Vec<u8>) -> Result<(), 
             });
         }
         out.extend_from_slice(&entry.key);
-        out.push(entry.role.to_byte());
+        out.push(entry.role.kind().to_byte());
         out.push(entry.condition.to_byte());
         out.extend_from_slice(&entry.compromised_from.to_be_bytes());
         out.push(entry.custody_type.to_byte());
         out.push(entry.key_algorithm.to_byte());
-        match (entry.role, entry.host_wrap_key) {
-            (KeyRole::Host, Some(host_wrap_key)) => out.extend_from_slice(&host_wrap_key),
-            (KeyRole::RootMember | KeyRole::Active, None) => {}
-            (role @ KeyRole::Host, None)
-            | (role @ (KeyRole::RootMember | KeyRole::Active), Some(_)) => {
-                return Err(EncodeError::HostWrapKeyMismatch {
-                    entry: entry_index,
-                    role,
-                });
-            }
+        if let EntryRole::Host { wrap_key } = &entry.role {
+            out.extend_from_slice(wrap_key);
         }
     }
     put_count(out, BodyList::Witnesses.into(), snapshot.witnesses.len())?;
@@ -856,11 +846,13 @@ fn read_key_entry(reader: &mut Reader<'_>, entry_index: usize) -> Result<KeyEntr
     let key_algorithm =
         discriminator::<KeyAlgorithm>(reader, field, DidDiscriminatorField::KeyAlgorithm)?;
     // A `Host` entry carries its wrap key after the 45 bytes every entry
-    // carries, and no other role carries one, so no byte string decodes to
-    // an entry whose `host_wrap_key` presence disagrees with its role.
-    let host_wrap_key = match role {
-        KeyRole::Host => Some(reader.array(field)?),
-        KeyRole::RootMember | KeyRole::Active => None,
+    // carries, and no other role carries one.
+    let role = match role {
+        KeyRole::RootMember => EntryRole::RootMember,
+        KeyRole::Active => EntryRole::Active,
+        KeyRole::Host => EntryRole::Host {
+            wrap_key: reader.array(field)?,
+        },
     };
     Ok(KeyEntry {
         key,
@@ -869,7 +861,6 @@ fn read_key_entry(reader: &mut Reader<'_>, entry_index: usize) -> Result<KeyEntr
         compromised_from,
         custody_type,
         key_algorithm,
-        host_wrap_key,
     })
 }
 

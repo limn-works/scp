@@ -515,7 +515,7 @@ mod tests {
             P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[seed; 32])
         }
 
-        fn entry(seed: u8, role: scp_did::KeyRole) -> scp_did::KeyEntry {
+        fn entry(seed: u8, role: scp_did::EntryRole) -> scp_did::KeyEntry {
             scp_did::KeyEntry {
                 key: Self::key(seed).public_key().to_compressed(),
                 role,
@@ -523,7 +523,6 @@ mod tests {
                 compromised_from: 0,
                 custody_type: scp_did::CustodyType::Passkey,
                 key_algorithm: scp_did::KeyAlgorithm::EcdsaP256Sha256,
-                host_wrap_key: None,
             }
         }
 
@@ -559,8 +558,8 @@ mod tests {
             let snapshot = KeyStateSnapshot {
                 root_threshold: 1,
                 keys: vec![
-                    Self::entry(0x30, KeyRole::RootMember),
-                    Self::entry(0x31, KeyRole::Active),
+                    Self::entry(0x30, scp_did::EntryRole::RootMember),
+                    Self::entry(0x31, scp_did::EntryRole::Active),
                 ],
                 witnesses: vec![Identifier::from_bytes([0x77; 32])],
                 witnessing_interval: 3600,

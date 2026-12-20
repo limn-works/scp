@@ -4,8 +4,8 @@
 
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_did::{
-    CommitmentEntry, CustodyType, FixedCommitment, Identifier, KeyAlgorithm, KeyCondition,
-    KeyEntry, KeyRole,
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyEntry, KeyRole,
 };
 use std::time::SystemTime;
 
@@ -42,7 +42,7 @@ pub struct Identity {
     snapshot: KeyStateSnapshot,
 }
 
-const fn entry(key: [u8; 33], role: KeyRole, condition: KeyCondition) -> KeyEntry {
+const fn entry(key: [u8; 33], role: EntryRole, condition: KeyCondition) -> KeyEntry {
     KeyEntry {
         key,
         role,
@@ -50,7 +50,6 @@ const fn entry(key: [u8; 33], role: KeyRole, condition: KeyCondition) -> KeyEntr
         compromised_from: 0,
         custody_type: CustodyType::Software,
         key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-        host_wrap_key: None,
     }
 }
 
@@ -78,8 +77,12 @@ pub fn incept(root_seed: u8, active_seed: u8, next_seed: u8) -> TestResult<Ident
     let snapshot = KeyStateSnapshot {
         root_threshold: 1,
         keys: vec![
-            entry(point(root_seed), KeyRole::RootMember, KeyCondition::Current),
-            entry(point(active_seed), KeyRole::Active, KeyCondition::Current),
+            entry(
+                point(root_seed),
+                EntryRole::RootMember,
+                KeyCondition::Current,
+            ),
+            entry(point(active_seed), EntryRole::Active, KeyCondition::Current),
         ],
         witnesses: vec![Identifier::from_bytes([0x77; 32])],
         witnessing_interval: 3600,
@@ -120,12 +123,12 @@ impl Identity {
             .keys
             .iter()
             .copied()
-            .partition(|entry| entry.role == KeyRole::Active);
+            .partition(|entry| entry.role == EntryRole::Active);
         let mut snapshot = self.snapshot.clone();
         snapshot.keys = kept;
         snapshot.keys.push(entry(
             point(active_seed),
-            KeyRole::Active,
+            EntryRole::Active,
             KeyCondition::Current,
         ));
         snapshot
@@ -144,9 +147,14 @@ impl Identity {
         let mut snapshot = self.snapshot.clone();
         snapshot
             .keys
-            .extend(hosts.iter().map(|&(key_seed, wrap_seed)| KeyEntry {
-                host_wrap_key: Some(point(wrap_seed)),
-                ..entry(point(key_seed), KeyRole::Host, KeyCondition::Current)
+            .extend(hosts.iter().map(|&(key_seed, wrap_seed)| {
+                entry(
+                    point(key_seed),
+                    EntryRole::Host {
+                        wrap_key: point(wrap_seed),
+                    },
+                    KeyCondition::Current,
+                )
             }));
         self.append(snapshot)
     }
