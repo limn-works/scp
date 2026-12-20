@@ -1146,26 +1146,39 @@ mod tests {
     }
 
     /// An operator handle another `SCP` minted fails the ADR-048 handle check
-    /// with `SCP-PERM-3030` before the config is read, so even a config that
-    /// cannot parse returns `SCP-PERM-3030`.
+    /// with `SCP-PERM-3030`. `nodeStart`'s entry point runs this check before
+    /// it calls [`crate::scp::Scp::node_start`], which reads the config;
+    /// `scripts/check-handle-affinity.sh` fails when that entry point does not
+    /// invoke the macro. A Rust test has no `Env` to call the entry point, so
+    /// this test runs the check the entry point runs, on the same handles.
     #[test]
     fn node_start_refuses_another_instances_identity_with_perm_3030() {
         let minting = crate::scp::Scp::new_in_memory_for_test();
         let other = crate::scp::Scp::new_in_memory_for_test();
-        let did = "did:dht:z6MkNodeStartForeignProbe";
-        let foreign = external_identity(&minting, did);
-        for json in [start_json(did, |_| {}), "{not json".to_owned()] {
-            let reason = start_error(
-                rt().block_on(other.node_start(json, &foreign)),
-                "foreign operator handle",
-            );
-            assert_coded(
-                &reason,
-                "permission",
-                codes::PERM_3030,
-                "foreign operator handle",
-            );
-        }
+        let foreign = external_identity(&minting, "did:dht:z6MkNodeStartForeignProbe");
+        let check = || -> napi::Result<()> {
+            crate::napi_check_handle!(&other.inner.core, &foreign);
+            Ok(())
+        };
+        let reason = match check() {
+            Ok(()) => panic!("foreign operator handle: the handle check must refuse"),
+            Err(e) => e.reason.clone(),
+        };
+        assert_coded(
+            &reason,
+            "permission",
+            codes::PERM_3030,
+            "foreign operator handle",
+        );
+        let own = external_identity(&other, "did:dht:z6MkNodeStartOwnProbe");
+        let check_own = || -> napi::Result<()> {
+            crate::napi_check_handle!(&other.inner.core, &own);
+            Ok(())
+        };
+        assert!(
+            check_own().is_ok(),
+            "a handle the same SCP minted passes the handle check"
+        );
     }
 
     /// A config naming a DID other than the operator handle's returns
