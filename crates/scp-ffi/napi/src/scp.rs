@@ -1774,7 +1774,15 @@ impl Scp {
         env.spawn_future(async move { this.run_push_disable().await })
     }
 
-    /// The JS entry point of [`Self::run_push_handle_wake`].
+    /// Handles a silent push: `payload` is what the enabled platform
+    /// delivered (story PUSH-015, ADR-029 §2 push-wake pull). A shut-down
+    /// instance resolves to the `failed` outcome `SCP-TRANS-5085`.
+    ///
+    /// # Errors
+    ///
+    /// `SCP-TRANS-5105` when push is not enabled, `SCP-TRANS-5080` for a
+    /// payload that is not the enabled platform's wake signal (no connection
+    /// opens). Every later failure is a `failed` outcome.
     #[napi(js_name = "pushHandleWake")]
     pub fn push_handle_wake<'env>(
         &self,
@@ -1782,7 +1790,9 @@ impl Scp {
         payload: Vec<u8>,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::push::NapiWakeOutcome>> {
         let this = self.clone();
-        env.spawn_future(async move { this.run_push_handle_wake(payload).await })
+        env.spawn_future(
+            async move { crate::push::push_handle_wake_on(&this.inner, &payload).await },
+        )
     }
 
     /// The JS entry point of [`Self::run_context_is_member`].
@@ -2137,7 +2147,10 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::run_context_governance_modify_capability_requirements`].
+    /// Proposes `ModifyCapabilityRequirements` (spec 07 §7.3.4.4):
+    /// `requirements_json` is the complete new list as a JSON array, and `[]`
+    /// clears it. A malformed list throws `SCP-VALID-7000`, a requirement
+    /// that breaks a §7.3.4.4 rule throws its own code (7147, 7148, 7150).
     #[napi(js_name = "contextGovernanceModifyCapabilityRequirements")]
     pub fn context_governance_modify_capability_requirements<'env>(
         &self,
@@ -2151,7 +2164,8 @@ impl Scp {
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.run_context_governance_modify_capability_requirements(
+            crate::context::context_governance_modify_capability_requirements_on(
+                &this.inner,
                 &handle,
                 requirements_json,
                 proposer_did,
@@ -3520,7 +3534,13 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::run_trust_create_challenge`].
+    /// Creates a challenge for `subject` from the challenger-written test cases
+    /// (`testCasesJson`, a JSON array of `TestCase` with their answers),
+    /// records it in `verifier`'s ledger, and returns the request signed with
+    /// `verifier`'s `#active` key (spec 07 §7.3.4 step 1). `policy` picks
+    /// fewer retries or a longer cooldown than the capability definition's;
+    /// `evaluatorContextId` names the context of the `CustomEval` evaluator
+    /// outlets.
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "trustCreateChallenge")]
     pub fn trust_create_challenge<'env>(
@@ -3537,7 +3557,8 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiChallengeRequest>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.run_trust_create_challenge(
+            crate::trust::trust_create_challenge_on(
+                &this.inner,
                 verifier,
                 subject,
                 capability_uri,
@@ -3551,7 +3572,10 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::run_trust_respond_to_challenge`].
+    /// Answers a challenge: checks the challenger's signature on
+    /// `requestJson`, and returns the `ChallengeResponse` JSON of
+    /// `outputsJson` for `attempt`, signed with `subject`'s `#active` key
+    /// (spec 07 §7.3.4 step 2).
     #[napi(js_name = "trustRespondToChallenge")]
     pub fn trust_respond_to_challenge<'env>(
         &self,
@@ -3563,12 +3587,20 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.run_trust_respond_to_challenge(subject, request_json, outputs_json, attempt)
-                .await
+            crate::trust::trust_respond_to_challenge_on(
+                &this.inner,
+                subject,
+                request_json,
+                outputs_json,
+                attempt,
+            )
+            .await
         })
     }
 
-    /// The JS entry point of [`Self::run_trust_grade_response`].
+    /// Grades a subject's response in `verifier`'s ledger and returns the
+    /// record signed with `verifier`'s `#active` key, with the per-case
+    /// results (spec 07 §7.3.4 steps 3 and 4).
     #[napi(js_name = "trustGradeResponse")]
     pub fn trust_grade_response<'env>(
         &self,
@@ -3579,8 +3611,13 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::trust::NapiGradeResult>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.run_trust_grade_response(verifier, request_json, response_json)
-                .await
+            crate::trust::trust_grade_response_on(
+                &this.inner,
+                verifier,
+                request_json,
+                response_json,
+            )
+            .await
         })
     }
 
@@ -3600,7 +3637,13 @@ impl Scp {
         )
     }
 
-    /// The JS entry point of [`Self::run_check_capability_requirements`].
+    /// Verifies that an agent meets the capability requirements in the
+    /// context's governance state (spec §7.3.4.4). `subjectDid`/`contextId`
+    /// bind challenge verifications to the agent and context being admitted,
+    /// and each record's signature is checked against the verifier's
+    /// `#active` key through this instance's DID resolver. Returns normally
+    /// when all requirements are satisfied; throws on any unmet requirement or
+    /// malformed JSON.
     #[napi(js_name = "checkCapabilityRequirements")]
     pub fn check_capability_requirements<'env>(
         &self,
@@ -3612,7 +3655,8 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
         let this = self.clone();
         env.spawn_future(async move {
-            this.run_check_capability_requirements(
+            crate::trust::check_capability_requirements_on(
+                &this.inner,
                 context_id,
                 subject_did,
                 agent_capabilities_json,
@@ -4926,22 +4970,6 @@ impl Scp {
         crate::push::push_disable_on(&self.inner).await
     }
 
-    /// Handles a silent push: `payload` is what the enabled platform
-    /// delivered (story PUSH-015, ADR-029 §2 push-wake pull). A shut-down
-    /// instance resolves to the `failed` outcome `SCP-TRANS-5085`.
-    ///
-    /// # Errors
-    ///
-    /// `SCP-TRANS-5105` when push is not enabled, `SCP-TRANS-5080` for a
-    /// payload that is not the enabled platform's wake signal (no connection
-    /// opens). Every later failure is a `failed` outcome.
-    pub async fn run_push_handle_wake(
-        &self,
-        payload: Vec<u8>,
-    ) -> napi::Result<crate::push::NapiWakeOutcome> {
-        crate::push::push_handle_wake_on(&self.inner, &payload).await
-    }
-
     /// Per-instance equivalent of the free-function `context_is_member`.
     pub async fn run_context_is_member(
         &self,
@@ -5190,25 +5218,6 @@ impl Scp {
             &self.inner,
             handle,
             action_json,
-            proposer_did,
-        )
-        .await
-    }
-
-    /// Proposes `ModifyCapabilityRequirements` (spec 07 §7.3.4.4):
-    /// `requirements_json` is the complete new list as a JSON array, and `[]`
-    /// clears it. A malformed list throws `SCP-VALID-7000`, a requirement
-    /// that breaks a §7.3.4.4 rule throws its own code (7147, 7148, 7150).
-    pub async fn run_context_governance_modify_capability_requirements(
-        &self,
-        handle: &NapiContextHandle,
-        requirements_json: String,
-        proposer_did: String,
-    ) -> napi::Result<String> {
-        crate::context::context_governance_modify_capability_requirements_on(
-            &self.inner,
-            handle,
-            requirements_json,
             proposer_did,
         )
         .await
@@ -6088,97 +6097,6 @@ impl Scp {
         .await
     }
 
-    /// Creates a challenge for `subject` from the challenger-written test cases
-    /// (`testCasesJson`, a JSON array of `TestCase` with their answers),
-    /// records it in `verifier`'s ledger, and returns the request signed with
-    /// `verifier`'s `#active` key (spec 07 §7.3.4 step 1). `policy` picks
-    /// fewer retries or a longer cooldown than the capability definition's;
-    /// `evaluatorContextId` names the context of the `CustomEval` evaluator
-    /// outlets.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn run_trust_create_challenge(
-        &self,
-        verifier: String,
-        subject: String,
-        capability_uri: String,
-        test_cases_json: String,
-        context_id: String,
-        window_secs: u32,
-        evaluator_context_id: Option<String>,
-        policy: Option<crate::trust::NapiPolicyPick>,
-    ) -> napi::Result<NapiChallengeRequest> {
-        crate::trust::trust_create_challenge_on(
-            &self.inner,
-            verifier,
-            subject,
-            capability_uri,
-            test_cases_json,
-            context_id,
-            window_secs,
-            evaluator_context_id,
-            policy,
-        )
-        .await
-    }
-
-    /// Answers a challenge: checks the challenger's signature on
-    /// `requestJson`, and returns the `ChallengeResponse` JSON of
-    /// `outputsJson` for `attempt`, signed with `subject`'s `#active` key
-    /// (spec 07 §7.3.4 step 2).
-    pub async fn run_trust_respond_to_challenge(
-        &self,
-        subject: String,
-        request_json: String,
-        outputs_json: String,
-        attempt: u32,
-    ) -> napi::Result<String> {
-        crate::trust::trust_respond_to_challenge_on(
-            &self.inner,
-            subject,
-            request_json,
-            outputs_json,
-            attempt,
-        )
-        .await
-    }
-
-    /// Grades a subject's response in `verifier`'s ledger and returns the
-    /// record signed with `verifier`'s `#active` key, with the per-case
-    /// results (spec 07 §7.3.4 steps 3 and 4).
-    pub async fn run_trust_grade_response(
-        &self,
-        verifier: String,
-        request_json: String,
-        response_json: String,
-    ) -> napi::Result<crate::trust::NapiGradeResult> {
-        crate::trust::trust_grade_response_on(&self.inner, verifier, request_json, response_json)
-            .await
-    }
-
-    /// Verifies that an agent meets the capability requirements in the
-    /// context's governance state (spec §7.3.4.4). `subjectDid`/`contextId`
-    /// bind challenge verifications to the agent and context being admitted,
-    /// and each record's signature is checked against the verifier's
-    /// `#active` key through this instance's DID resolver. Returns normally
-    /// when all requirements are satisfied; throws on any unmet requirement or
-    /// malformed JSON.
-    pub async fn run_check_capability_requirements(
-        &self,
-        context_id: String,
-        subject_did: String,
-        agent_capabilities_json: String,
-        challenge_verifications_json: String,
-    ) -> napi::Result<()> {
-        crate::trust::check_capability_requirements_on(
-            &self.inner,
-            context_id,
-            subject_did,
-            agent_capabilities_json,
-            challenge_verifications_json,
-        )
-        .await
-    }
-
     /// Per-instance equivalent of the free-function `aggregate_trust_input`.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_aggregate_trust_input(
@@ -6432,7 +6350,17 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::run_node_start`].
+    /// Starts a production node from this `SCP` instance.
+    ///
+    /// `config_json` is a `NodeStartConfig` (construction.md §"Node start —
+    /// `NodeStartConfig`"): its `identity` names an operator identity
+    /// registered on this instance, and the node runs on this instance's own
+    /// storage. `identity` is the operator handle whose DID the config names.
+    /// Each failure rejects with the code sdk-common.md §"Node start error
+    /// codes" gives it: `SCP-PERM-3030` when another `SCP` minted `identity`
+    /// (ADR-048), checked before the config is read, and `SCP-IDENT-1063` for
+    /// an unregistered operator DID or a config that names a DID other than
+    /// `identity`'s.
     #[napi(js_name = "nodeStart")]
     pub fn node_start<'env>(
         &self,
@@ -6444,7 +6372,7 @@ impl Scp {
         let identity = identity.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &identity);
-            this.run_node_start(config_json, &identity).await
+            crate::server::node_start_on(&this.inner, config_json, &identity.did()).await
         })
     }
 }
@@ -6487,25 +6415,6 @@ impl Scp {
         passphrase: Option<String>,
     ) -> napi::Result<NapiNodeHandle> {
         crate::server::node_start_local_on(&self.inner, data_dir, identity_did, passphrase).await
-    }
-
-    /// Starts a production node from this `SCP` instance.
-    ///
-    /// `config_json` is a `NodeStartConfig` (construction.md §"Node start —
-    /// `NodeStartConfig`"): its `identity` names an operator identity
-    /// registered on this instance, and the node runs on this instance's own
-    /// storage. `identity` is the operator handle whose DID the config names.
-    /// Each failure rejects with the code sdk-common.md §"Node start error
-    /// codes" gives it: `SCP-PERM-3030` when another `SCP` minted `identity`
-    /// (ADR-048), checked before the config is read, and `SCP-IDENT-1063` for
-    /// an unregistered operator DID or a config that names a DID other than
-    /// `identity`'s.
-    pub async fn run_node_start(
-        &self,
-        config_json: String,
-        identity: &NapiIdentity,
-    ) -> napi::Result<NapiNodeHandle> {
-        crate::server::node_start_on(&self.inner, config_json, &identity.did()).await
     }
 }
 

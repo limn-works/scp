@@ -1661,7 +1661,8 @@ mod tests {
                 .await
                 .unwrap();
             let modify = |requirements: serde_json::Value| {
-                scp.run_context_governance_modify_capability_requirements(
+                crate::context::context_governance_modify_capability_requirements_on(
+                    &scp.inner,
                     &handle,
                     requirements.to_string(),
                     creator.inner.did.clone(),

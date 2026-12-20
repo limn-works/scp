@@ -176,15 +176,6 @@ impl std::ops::Deref for NapiNodeHandle {
     }
 }
 
-impl NapiNodeHandle {
-    /// Wraps freshly built handle state.
-    fn from_shared(shared: NapiNodeHandleShared) -> Self {
-        Self {
-            shared: Arc::new(shared),
-        }
-    }
-}
-
 /// The state of a [`NapiNodeHandle`].
 pub struct NapiNodeHandleShared {
     /// Shared with this instance's borrower registry, which holds a `Weak` to
@@ -661,11 +652,13 @@ pub(crate) async fn node_start_on(
     let inner = server::register_node(&bi.core, node);
     auto_wire_context_manager(bi, &inner, &inner.internal_relay_url()).await?;
     increment_handle_count();
-    Ok(NapiNodeHandle::from_shared(NapiNodeHandleShared {
-        inner,
-        bi: Arc::clone(bi),
-        instance_id: bi.instance_id(),
-    }))
+    Ok(NapiNodeHandle {
+        shared: Arc::new(NapiNodeHandleShared {
+            inner,
+            bi: Arc::clone(bi),
+            instance_id: bi.instance_id(),
+        }),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -760,11 +753,13 @@ pub(crate) async fn node_start_in_memory_on(
     auto_wire_context_manager(bi, &inner, &inner.internal_relay_url()).await?;
 
     increment_handle_count();
-    Ok(NapiNodeHandle::from_shared(NapiNodeHandleShared {
-        inner,
-        bi: Arc::clone(bi),
-        instance_id: bi.instance_id(),
-    }))
+    Ok(NapiNodeHandle {
+        shared: Arc::new(NapiNodeHandleShared {
+            inner,
+            bi: Arc::clone(bi),
+            instance_id: bi.instance_id(),
+        }),
+    })
 }
 
 /// Per-bridge-instance implementation of `node_start_local` on a `testing`
@@ -829,11 +824,13 @@ pub(crate) async fn node_start_local_on(
     auto_wire_context_manager(bi, &inner, &inner.internal_relay_url()).await?;
 
     increment_handle_count();
-    Ok(NapiNodeHandle::from_shared(NapiNodeHandleShared {
-        inner,
-        bi: Arc::clone(bi),
-        instance_id: bi.instance_id(),
-    }))
+    Ok(NapiNodeHandle {
+        shared: Arc::new(NapiNodeHandleShared {
+            inner,
+            bi: Arc::clone(bi),
+            instance_id: bi.instance_id(),
+        }),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1106,7 +1103,7 @@ mod tests {
         let handle = external_identity(&scp, probe);
         let json = start_json(probe, |_| {});
         let reason = start_error(
-            rt().block_on(scp.run_node_start(json, &handle)),
+            rt().block_on(node_start_on(&scp.inner, json, &handle.did())),
             "unregistered operator",
         );
         assert_coded(
@@ -1208,7 +1205,11 @@ mod tests {
             .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .unwrap();
         let reason = start_error(
-            rt().block_on(scp.run_node_start(start_json(&named.did(), |_| {}), &passed)),
+            rt().block_on(node_start_on(
+                &scp.inner,
+                start_json(&named.did(), |_| {}),
+                &passed.did(),
+            )),
             "config names another operator",
         );
         assert_coded(
@@ -1294,7 +1295,11 @@ mod tests {
             .unwrap();
         let did = identity.did();
         let node = rt()
-            .block_on(scp.run_node_start(start_json(&did, |_| {}), &identity))
+            .block_on(node_start_on(
+                &scp.inner,
+                start_json(&did, |_| {}),
+                &identity.did(),
+            ))
             .unwrap();
 
         assert_eq!(node.did(), did);
@@ -1391,17 +1396,29 @@ mod tests {
         );
 
         let node = rt()
-            .block_on(scp.run_node_start(start_json(&did, |_| {}), &identity))
+            .block_on(node_start_on(
+                &scp.inner,
+                start_json(&did, |_| {}),
+                &identity.did(),
+            ))
             .unwrap();
         assert!(server::supervisor_wired_to(&scp.inner.core, &node.inner));
         let reason = start_error(
-            rt().block_on(scp.run_node_start(start_json(&did, |_| {}), &identity)),
+            rt().block_on(node_start_on(
+                &scp.inner,
+                start_json(&did, |_| {}),
+                &identity.did(),
+            )),
             "second node start",
         );
         assert_coded(&reason, "transport", codes::TRANS_5056, "second node start");
         node.shutdown();
         let restarted = rt()
-            .block_on(scp.run_node_start(start_json(&did, |_| {}), &identity))
+            .block_on(node_start_on(
+                &scp.inner,
+                start_json(&did, |_| {}),
+                &identity.did(),
+            ))
             .expect("a start after the bound node stops binds again");
         assert!(server::supervisor_wired_to(
             &scp.inner.core,
@@ -1503,7 +1520,10 @@ mod tests {
             ),
         ];
         for (label, json, class, code) in cases {
-            let reason = start_error(rt().block_on(scp.run_node_start(json, &identity)), label);
+            let reason = start_error(
+                rt().block_on(node_start_on(&scp.inner, json, &identity.did())),
+                label,
+            );
             assert_coded(&reason, class, code, label);
         }
         drop(taken);
