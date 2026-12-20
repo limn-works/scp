@@ -115,7 +115,7 @@ fn commit() -> Submission {
 }
 
 /// A kind-0x02 or 0x03 message that passes every header check.
-fn message(kind: SubmissionKind) -> Submission {
+pub(super) fn message(kind: SubmissionKind) -> Submission {
     let side = b"message side".to_vec();
     Submission {
         kind,
@@ -167,34 +167,47 @@ fn encoded(submission: &Submission) -> Vec<u8> {
     submission.encode().unwrap_or_default()
 }
 
+/// The context's held `genesis_hash`, which every fixture names.
+const GENESIS: [u8; 32] = [0x22; 32];
+
+/// `submission` checked as a member's, against [`GENESIS`].
+pub(super) fn member(submission: Submission) -> Result<CheckedSubmission, SubmissionError> {
+    submission.check(CheckInput {
+        genesis: &HeldGenesis::for_testing(GENESIS),
+        sender_role: SenderRole::Member,
+    })
+}
+
 #[test]
 fn well_formed_submission_of_each_kind_passes() -> Result<(), SubmissionError> {
-    let checked = commit().check_header()?;
+    let checked = member(commit())?;
+    assert_eq!(checked.submission(), &commit());
     assert!(matches!(
-        checked,
-        CheckedHeader::Commit { ad, ref side }
-            if ad.kind.kind() == REJOIN && side.welcome == b"welcome" && side.reseat_request.is_none()
+        checked.kind(),
+        CheckedKind::Commit { ad, side }
+            if ad.kind().kind() == REJOIN && side.welcome == b"welcome" && side.reseat_request.is_none()
     ));
     for kind in [
         SubmissionKind::ApplicationMessage,
         SubmissionKind::Governance,
     ] {
         assert!(matches!(
-            message(kind).check_header()?,
-            CheckedHeader::Message { ad } if ad.kind.kind() == kind
+            member(message(kind))?.kind(),
+            CheckedKind::Message { ad } if ad.kind().kind() == kind
         ));
     }
     assert!(matches!(
-        reseat().check_header()?,
-        CheckedHeader::Reseat { request } if request.lost_leaf_index == 4
+        member(reseat())?.kind(),
+        CheckedKind::Reseat { request } if request.lost_leaf_index == 4
     ));
-    let inner = commit();
-    let checked = resubmission(encoded(&inner)).check_header()?;
-    assert!(matches!(
-        checked,
-        CheckedHeader::Resubmission { inner: ref got, .. } if **got == inner
-    ));
-    assert!(context_commit().check_header().is_ok());
+    let checked = member(resubmission(encoded(&commit())))?;
+    let CheckedKind::Resubmission { inner } = checked.kind() else {
+        return Err(SubmissionError::InnerKind(checked.submission().kind));
+    };
+    assert_eq!(**inner, member(commit())?);
+    let item = context_commit().check()?;
+    assert_eq!(item.item(), &context_commit());
+    assert_eq!(item.side().welcome, b"welcome");
     Ok(())
 }
 
@@ -205,7 +218,7 @@ fn commit_carrying_application_content_refused() {
     let mut submission = commit();
     submission.mls[CONTENT_TYPE_AT] = 1;
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::ContentType {
             kind_byte: 0x01,
             content_type: MlsContentType::Application
@@ -218,7 +231,7 @@ fn application_message_carrying_commit_content_refused() {
     let mut submission = message(SubmissionKind::ApplicationMessage);
     submission.mls[CONTENT_TYPE_AT] = 3;
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::ContentType {
             kind_byte: 0x02,
             content_type: MlsContentType::Commit
@@ -231,7 +244,7 @@ fn governance_carrying_proposal_content_refused() {
     let mut submission = message(SubmissionKind::Governance);
     submission.mls[CONTENT_TYPE_AT] = 2;
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::ContentType {
             kind_byte: 0x03,
             content_type: MlsContentType::Proposal
@@ -244,7 +257,7 @@ fn reseat_request_carrying_mls_refused() {
     let mut submission = reseat();
     submission.mls = message(SubmissionKind::ApplicationMessage).mls;
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::MlsNotEmpty(SubmissionKind::ReseatRequest))
     );
 }
@@ -254,7 +267,7 @@ fn context_commit_carrying_application_content_refused() {
     let mut item = context_commit();
     item.mls[CONTENT_TYPE_AT] = 1;
     assert_eq!(
-        item.check_header(),
+        item.check(),
         Err(SubmissionError::ContentType {
             kind_byte: 0x10,
             content_type: MlsContentType::Application
@@ -268,7 +281,7 @@ fn commit_whose_mls_is_not_an_mls_message_refused() {
     let mut submission = commit();
     submission.mls = vec![0, 2, 0, 2];
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::Mls(MlsHeaderError::UnsupportedVersion(2)))
     );
 }
@@ -346,7 +359,7 @@ fn authenticated_data_of_the_wrong_form_refused() {
     let mut submission = commit();
     submission.mls = mls(3, &ad_for(REJOIN, 9, &submission.side));
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::AadLength {
             form: AadForm::MemberCommit,
             len: 99
@@ -355,7 +368,7 @@ fn authenticated_data_of_the_wrong_form_refused() {
     let mut submission = message(SubmissionKind::ApplicationMessage);
     submission.mls = mls(1, &patterned(MEMBER_COMMIT_AAD_LEN));
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::AadLength {
             form: AadForm::Message,
             len: 32_904
@@ -364,7 +377,7 @@ fn authenticated_data_of_the_wrong_form_refused() {
     let mut item = context_commit();
     item.mls = mls(3, &patterned(MEMBER_COMMIT_AAD_LEN));
     assert_eq!(
-        item.check_header(),
+        item.check(),
         Err(SubmissionError::AadLength {
             form: AadForm::ContextLeafCommit,
             len: 32_904
@@ -379,7 +392,7 @@ fn ad_kind_differing_from_submission_refused() {
     let mut submission = message(SubmissionKind::ApplicationMessage);
     submission.mls = mls(1, &ad_for(SubmissionKind::Governance, 10, &submission.side));
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::HeaderMismatch(HeaderField::Kind))
     );
 }
@@ -390,7 +403,7 @@ fn ad_class_differing_from_submission_refused() {
     let mut submission = commit();
     submission.kind = SubmissionKind::Commit(CommitClass::Remove);
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::HeaderMismatch(HeaderField::Kind))
     );
 }
@@ -400,7 +413,7 @@ fn ad_sender_seq_differing_from_submission_refused() {
     let mut submission = commit();
     submission.sender_seq = 10;
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::HeaderMismatch(HeaderField::SenderSeq))
     );
 }
@@ -410,7 +423,7 @@ fn side_hash_differing_from_side_refused() {
     let mut submission = message(SubmissionKind::Governance);
     submission.side.push(0);
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::HeaderMismatch(HeaderField::SideHash))
     );
 }
@@ -421,7 +434,7 @@ fn ad_with_other_separator_in_mls_refused() {
     let mut ad = ad_for(submission.kind, 10, &submission.side);
     ad[0] = b's';
     submission.mls = mls(1, &ad);
-    assert_eq!(submission.check_header(), Err(SubmissionError::AdTag));
+    assert_eq!(member(submission), Err(SubmissionError::AdTag));
 }
 
 /// Criterion 5: kind 0x04's comparisons, one field broken at a time.
@@ -430,7 +443,7 @@ fn reseat_sender_differing_from_identifier_refused() {
     let mut submission = reseat();
     submission.sender = Identifier::from_bytes([0x34; 32]);
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::HeaderMismatch(HeaderField::Sender))
     );
 }
@@ -440,7 +453,7 @@ fn reseat_leaf_index_differing_from_lost_leaf_index_refused() {
     let mut submission = reseat();
     submission.leaf_index = 5;
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::HeaderMismatch(HeaderField::LeafIndex))
     );
 }
@@ -450,7 +463,7 @@ fn reseat_with_non_zero_sender_seq_refused() {
     let mut submission = reseat();
     submission.sender_seq = 1;
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::NotZero(HeaderField::SenderSeq))
     );
 }
@@ -494,7 +507,7 @@ fn reseat_request_truncated_or_trailing_rejected() {
     let mut submission = reseat();
     submission.side.push(0);
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::MalformedSide(SideError::TrailingBytes {
             after: SideField::ReseatRequest,
             count: 1
@@ -675,7 +688,7 @@ fn commit_with_malformed_side_refused() {
         &[ad.to_vec(), patterned(GOVERNANCE_LEAF_BLOCK_LEN)].concat(),
     );
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::MalformedSide(SideError::TrailingBytes {
             after: SideField::Side,
             count: 1
@@ -713,10 +726,10 @@ fn reframed(mls: &[u8], sender: &[u8]) -> Vec<u8> {
 fn commit_kinds_refuse_a_non_member_sender() -> Result<(), SubmissionError> {
     let mut submission = commit();
     submission.mls = reframed(&submission.mls, &member_sender(4));
-    submission.check_header()?;
+    member(submission.clone())?;
     submission.mls = reframed(&submission.mls, &[4]);
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::NonMemberSender {
             kind_byte: 0x01,
             sender: MlsSender::NewMemberCommit
@@ -724,10 +737,10 @@ fn commit_kinds_refuse_a_non_member_sender() -> Result<(), SubmissionError> {
     );
     let mut item = context_commit();
     item.mls = reframed(&item.mls, &member_sender(0));
-    item.check_header()?;
+    item.clone().check()?;
     item.mls = reframed(&item.mls, &[4]);
     assert_eq!(
-        item.check_header(),
+        item.check(),
         Err(SubmissionError::NonMemberSender {
             kind_byte: 0x10,
             sender: MlsSender::NewMemberCommit
@@ -749,7 +762,7 @@ fn message_kinds_refuse_public_framing() {
             let mut submission = message(kind);
             submission.mls = reframed(&submission.mls, &sender);
             assert_eq!(
-                submission.check_header(),
+                member(submission),
                 Err(SubmissionError::Mls(MlsHeaderError::PublicApplication)),
                 "{kind:?} from {sender:?}"
             );
@@ -764,7 +777,7 @@ fn context_commit_with_malformed_side_refused() {
     let mut item = context_commit();
     item.side.push(0);
     assert_eq!(
-        item.check_header(),
+        item.check(),
         Err(SubmissionError::MalformedSide(SideError::TrailingBytes {
             after: SideField::Side,
             count: 1
@@ -799,7 +812,7 @@ fn resubmission_with_non_zero_sender_seq_refused() {
     let mut submission = resubmission(encoded(&commit()));
     submission.sender_seq = 3;
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::NotZero(HeaderField::SenderSeq))
     );
 }
@@ -809,7 +822,7 @@ fn resubmission_with_non_empty_mls_refused() {
     let mut submission = resubmission(encoded(&commit()));
     submission.mls = vec![0];
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::MlsNotEmpty(SubmissionKind::Resubmission))
     );
 }
@@ -818,7 +831,7 @@ fn resubmission_with_non_empty_mls_refused() {
 fn resubmission_of_a_reseat_request_refused() {
     let submission = resubmission(encoded(&reseat()));
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::InnerKind(SubmissionKind::ReseatRequest))
     );
 }
@@ -827,7 +840,7 @@ fn resubmission_of_a_reseat_request_refused() {
 fn resubmission_of_a_resubmission_refused() {
     let submission = resubmission(encoded(&resubmission(encoded(&commit()))));
     assert_eq!(
-        submission.check_header(),
+        member(submission),
         Err(SubmissionError::InnerKind(SubmissionKind::Resubmission))
     );
 }
@@ -838,7 +851,7 @@ fn resubmission_of_an_item_kind_refused() {
         let mut inner = encoded(&commit());
         inner[1] = item_kind;
         assert_eq!(
-            resubmission(inner).check_header(),
+            member(resubmission(inner)),
             Err(SubmissionError::Inner(Box::new(
                 SubmissionError::UnknownKind(item_kind)
             )))
@@ -851,7 +864,7 @@ fn resubmission_with_bytes_after_inner_submission_refused() {
     let mut inner = encoded(&commit());
     inner.push(0);
     assert_eq!(
-        resubmission(inner).check_header(),
+        member(resubmission(inner)),
         Err(SubmissionError::Inner(Box::new(
             SubmissionError::TrailingBytes(1)
         )))
@@ -863,7 +876,7 @@ fn resubmission_of_an_inner_submission_failing_its_header_refused() {
     let mut inner = commit();
     inner.sender_seq = 10;
     assert_eq!(
-        resubmission(encoded(&inner)).check_header(),
+        member(resubmission(encoded(&inner))),
         Err(SubmissionError::Inner(Box::new(
             SubmissionError::HeaderMismatch(HeaderField::SenderSeq)
         )))
@@ -892,23 +905,79 @@ fn context_commit_item_round_trips_and_rejects_bad_framing() -> Result<(), Submi
     Ok(())
 }
 
-/// §5.16.5 "Receipt and refusal": a receipt for a resubmission names its
-/// inner `submission_hash`, and a refusal names the resubmission's own;
-/// every other kind's receipt and refusal name its own hash.
+/// The subject a receipt names, one test per kind (§5.16.5 "Receipt and
+/// refusal"): a Commit's, a message's and a governance message's own
+/// `submission_hash`; a resubmission's inner submission's, which is
+/// SHA-256(`side`) and differs from its own; and no hash for a re-seat
+/// request, whose re-seat Commit's receipt answers it.
 #[test]
-fn resubmission_receipt_names_inner_hash_refusal_names_outer() -> Result<(), SubmissionError> {
+fn receipt_subject_of_a_commit_is_its_own_hash() -> Result<(), SubmissionError> {
+    let own: [u8; 32] = Sha256::digest(encoded(&commit())).into();
+    let checked = member(commit())?;
+    assert_eq!(checked.submission_hash(), &own);
+    assert_eq!(checked.receipt_subject(), ReceiptSubject::Hash(own));
+    Ok(())
+}
+
+#[test]
+fn receipt_subject_of_a_message_is_its_own_hash() -> Result<(), SubmissionError> {
+    for kind in [
+        SubmissionKind::ApplicationMessage,
+        SubmissionKind::Governance,
+    ] {
+        let own: [u8; 32] = Sha256::digest(encoded(&message(kind))).into();
+        assert_eq!(
+            member(message(kind))?.receipt_subject(),
+            ReceiptSubject::Hash(own),
+            "{kind:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn receipt_subject_of_a_resubmission_is_its_inner_hash() -> Result<(), SubmissionError> {
     let inner = commit();
     let outer = resubmission(encoded(&inner));
     let inner_hash: [u8; 32] = Sha256::digest(encoded(&inner)).into();
     let outer_hash: [u8; 32] = Sha256::digest(encoded(&outer)).into();
     assert_ne!(inner_hash, outer_hash);
-    assert_eq!(outer.receipt_hash()?, inner_hash);
-    assert_eq!(outer.receipt_hash()?, inner.submission_hash()?);
-    assert_eq!(outer.refusal_hash()?, outer_hash);
-    for submission in [commit(), message(SubmissionKind::Governance), reseat()] {
-        let own: [u8; 32] = Sha256::digest(encoded(&submission)).into();
-        assert_eq!(submission.receipt_hash()?, own);
-        assert_eq!(submission.refusal_hash()?, own);
-    }
+    assert_eq!(outer.submission_hash()?, outer_hash);
+    let checked = member(outer)?;
+    assert_eq!(checked.submission_hash(), &outer_hash);
+    assert_eq!(checked.receipt_subject(), ReceiptSubject::Hash(inner_hash));
     Ok(())
+}
+
+#[test]
+fn receipt_subject_of_a_reseat_request_has_no_hash() -> Result<(), SubmissionError> {
+    assert_eq!(
+        member(reseat())?.receipt_subject(),
+        ReceiptSubject::ReseatCommit
+    );
+    Ok(())
+}
+
+/// A submission whose `genesis_hash` names another context is refused
+/// before its kind's checks, and so is a resubmission whose inner
+/// submission names another context (§5.16.5).
+#[test]
+fn submission_naming_another_context_refused() {
+    let mut submission = commit();
+    submission.genesis_hash = [0x23; 32];
+    let other = Err(SubmissionError::HeaderMismatch(HeaderField::GenesisHash));
+    assert_eq!(member(submission.clone()), other);
+    assert_eq!(
+        member(submission.clone()).map_err(|error| error.refusal_reason().code()),
+        Err(11)
+    );
+    assert_eq!(
+        member(resubmission(encoded(&submission))),
+        Err(SubmissionError::Inner(Box::new(
+            SubmissionError::HeaderMismatch(HeaderField::GenesisHash)
+        )))
+    );
+    let mut outer = resubmission(encoded(&commit()));
+    outer.genesis_hash = [0x23; 32];
+    assert_eq!(member(outer), other);
 }

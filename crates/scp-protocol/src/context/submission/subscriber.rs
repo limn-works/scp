@@ -11,9 +11,10 @@
 //! A subscriber's `#active` key signs `subscriber_digest`. A member verifies
 //! a subscriber item in its chain as log-anchored evidence at
 //! `key_state_head` (`09-security-model.md` §9.7.1), which
-//! [`SubscriberEnvelope::verify_log_anchored`] does. A running context's
-//! live acceptance, which also needs the key `Current` at that context's
-//! latest adopted state for the subscriber, is RCTX-009's.
+//! [`Submission::check`] does for the subscriber role, with the header
+//! comparison in the same call. A running context's live acceptance, which
+//! also needs the key `Current` at that context's latest adopted state for
+//! the subscriber, is RCTX-023's.
 
 use scp_crypto::p256::{P256Error, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::Identifier;
@@ -21,8 +22,8 @@ use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Reader, SUBMIT_AD_LEN, Submission, SubmissionError, SubmissionField, SubmissionKind, SubmitAd,
-    put_prefixed,
+    HeldGenesis, Reader, SUBMIT_AD_LEN, Submission, SubmissionError, SubmissionField,
+    SubmissionKind, SubmitAd, put_prefixed,
 };
 use crate::crypto::anchored_key::{AnchoredKeyError, active_at};
 
@@ -111,7 +112,7 @@ impl SubscriberEnvelope {
     /// `subscriber_digest` for the context `genesis_hash` and the subscriber
     /// `sender`.
     #[must_use]
-    pub fn digest(&self, genesis_hash: &[u8; 32], sender: &Identifier) -> [u8; 32] {
+    pub(super) fn digest(&self, genesis_hash: &[u8; 32], sender: &Identifier) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(SUBSCRIBER_SUBMIT_TAG);
         hasher.update(genesis_hash);
@@ -121,42 +122,32 @@ impl SubscriberEnvelope {
         hasher.update(Sha256::digest(&self.payload));
         hasher.finalize().into()
     }
-
-    /// Verifies the signature as log-anchored evidence: under the `#active`
-    /// key `Current` at `key_state_head` on `sender`'s chain in `resolved`.
-    ///
-    /// # Errors
-    ///
-    /// [`SubscriberSignatureError::Key`] when `resolved` is another
-    /// identity's, `key_state_head` is not on its chain, or no single
-    /// `#active` key is `Current` there; [`SubscriberSignatureError::Signature`]
-    /// when the signature does not verify strictly under that key.
-    pub fn verify_log_anchored(
-        &self,
-        genesis_hash: &[u8; 32],
-        sender: &Identifier,
-        resolved: &ResolvedState,
-    ) -> Result<(), SubscriberSignatureError> {
-        let key = active_at(resolved, sender, &self.key_state_head)?;
-        verify_prehash_strict(&key, &self.digest(genesis_hash, sender), &self.signature)?;
-        Ok(())
-    }
 }
 
 impl Submission {
-    /// Checks a subscriber submission's header (§5.16.5): kind 0x02, whose
-    /// `class` is 0 by decoding, `leaf_index` 0 (a subscriber holds no leaf), `mls` one
-    /// subscriber envelope, and that envelope's `ad` fields equal the
-    /// submission's `kind`, `class`, `sender_seq` and SHA-256(`side`).
+    /// The subscriber checks of [`Submission::check`], after its
+    /// `genesis_hash` comparison (§5.16.5): kind 0x02, whose `class` is 0 by
+    /// decoding, `leaf_index` 0 (a subscriber holds no leaf), `mls` one
+    /// subscriber envelope whose `ad` fields equal the submission's `kind`,
+    /// `class`, `sender_seq` and SHA-256(`side`), and whose signature over
+    /// `subscriber_digest` for `genesis` and `sender` verifies strictly
+    /// under the `#active` key `Current` at `key_state_head` on `sender`'s
+    /// chain in `key_state`.
     ///
     /// # Errors
     ///
     /// [`SubmissionError::SubscriberKind`],
     /// [`SubmissionError::SubscriberLeafIndex`], an envelope error from
-    /// [`SubscriberEnvelope::decode`], or
-    /// [`SubmissionError::HeaderMismatch`]; a running context refuses each
-    /// with reason 11.
-    pub fn check_subscriber(&self) -> Result<SubscriberEnvelope, SubmissionError> {
+    /// [`SubscriberEnvelope::decode`], [`SubmissionError::HeaderMismatch`],
+    /// or [`SubmissionError::SubscriberSignature`]: its `Key` arm when
+    /// `key_state` is another identity's, `key_state_head` is not on its
+    /// chain, or no single `#active` key is `Current` there, and its
+    /// `Signature` arm when the signature does not verify.
+    pub(super) fn verify_subscriber(
+        &self,
+        genesis: &HeldGenesis,
+        key_state: &ResolvedState,
+    ) -> Result<SubscriberEnvelope, SubmissionError> {
         if self.kind != SubmissionKind::ApplicationMessage {
             return Err(SubmissionError::SubscriberKind(self.kind));
         }
@@ -165,6 +156,14 @@ impl Submission {
         }
         let envelope = SubscriberEnvelope::decode(&self.mls)?;
         self.compare_ad(&envelope.ad)?;
+        let key = active_at(key_state, &self.sender, &envelope.key_state_head)
+            .map_err(SubscriberSignatureError::from)?;
+        verify_prehash_strict(
+            &key,
+            &envelope.digest(genesis.genesis_hash(), &self.sender),
+            &envelope.signature,
+        )
+        .map_err(SubscriberSignatureError::from)?;
         Ok(envelope)
     }
 }
