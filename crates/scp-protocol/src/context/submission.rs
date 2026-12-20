@@ -36,7 +36,10 @@ use kind::SubmissionPairing;
 pub use kind::{AdKind, CommitClass, ItemKind, SubmissionKind};
 pub use mls_header::{MlsContentType, MlsFraming, MlsHeaderError, MlsMessageHeader, MlsSender};
 pub use side::{CommitSide, RejoinProof, ReseatRequest, SideError, SideField};
-pub use subscriber::{SUBSCRIBER_SUBMIT_TAG, SubscriberEnvelope, SubscriberSignatureError};
+pub use subscriber::{
+    SUBSCRIBER_SUBMIT_TAG, SubscriberEnvelope, SubscriberEnvelopeFields, SubscriberSignatureError,
+    UnsignedSubscriberEnvelope,
+};
 
 /// The longest submission or context-leaf item a running context accepts
 /// and a member keeps (`09-security-model.md` §9.18.11; `05-contexts.md`
