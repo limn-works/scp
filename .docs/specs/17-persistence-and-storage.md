@@ -212,7 +212,7 @@ The `MerkleEventLogProvider` serializes the writes to one context with a per-con
 
 - Context creation (§5.2.1) appends its creation leaves this way, and rolls the event log back by destroy when any step fails. A destroy whose storage delete fails returns the error, and creation then fails with `RollbackFailed`, which carries both the creation error and the rollback error.
 - A governance checkpoint fails when its prune fails.
-- A TTL timer reset appends its `TtlExtended` reset leaf this way, and clears the extension tally only after that append succeeds.
+- An executed `ExtendTtl` appends its `TtlExtended` leaf this way, and moves the TTL timer only after that append succeeds.
 
 An append that comes after an irreversible step of its operation, such as a sent message, an advanced MLS epoch, or a committed governance decision, keeps the opposite order: it applies the entry to the in-memory log first, persists best-effort, and returns success when the persist fails, because failing the operation cannot undo the step.
 
