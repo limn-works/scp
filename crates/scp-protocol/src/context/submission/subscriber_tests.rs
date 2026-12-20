@@ -18,13 +18,13 @@ type Result<T = ()> = std::result::Result<T, SubmissionError>;
 type BreakAd = fn(&mut SubmitAd, AdKind);
 
 fn ad(side: &[u8], sender_seq: u64) -> Result<SubmitAd> {
-    Ok(SubmitAd {
+    Ok(SubmitAd::new(SubmitAdFields {
         kind: AdKind::try_from(SubmissionKind::ApplicationMessage)?,
         head_position: 3,
         head_entry_digest: [0x44; 32],
         sender_seq,
-        side_hash: Sha256::digest(side).into(),
-    })
+        side,
+    }))
 }
 
 fn envelope(side: &[u8]) -> Result<SubscriberEnvelope> {

@@ -87,7 +87,7 @@ impl SubscriberEnvelope {
         use SubmissionError::Truncated as Cut;
         use SubmissionField as F;
         let mut reader = Reader::new(bytes);
-        let ad = SubmitAd::decode(reader.take(SUBMIT_AD_LEN).ok_or(Cut(F::Ad))?)?;
+        let ad = SubmitAd::decode(&reader.array().ok_or(Cut(F::Ad))?)?;
         let key_state_head = reader.array().ok_or(Cut(F::KeyStateHead))?;
         let signature = reader.array().ok_or(Cut(F::Signature))?;
         let payload = reader.prefixed().map_err(|in_prefix| {

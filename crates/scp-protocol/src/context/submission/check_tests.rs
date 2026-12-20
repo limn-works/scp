@@ -77,7 +77,7 @@ fn reseat_wire(identifier: [u8; 32], lost_leaf_index: u32) -> Vec<u8> {
 
 /// The 99 bytes of the `ad` a submission of `kind` and `sender_seq` over
 /// `side` carries, written out from §5.16.5.
-fn ad_for(kind: SubmissionKind, sender_seq: u64, side: &[u8]) -> Vec<u8> {
+fn ad_for(kind: SubmissionKind, sender_seq: u64, side: &[u8]) -> [u8; SUBMIT_AD_LEN] {
     let mut out = SUBMIT_AD_TAG.to_vec();
     out.push(kind.byte());
     out.push(kind.class_byte());
@@ -85,7 +85,7 @@ fn ad_for(kind: SubmissionKind, sender_seq: u64, side: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&[0x11; 32]);
     out.extend_from_slice(&sender_seq.to_be_bytes());
     out.extend_from_slice(&Sha256::digest(side));
-    out
+    out.try_into().unwrap_or([0; SUBMIT_AD_LEN])
 }
 
 /// A `PrivateMessage` of `content_type` whose `authenticated_data` is `aad`.
@@ -99,7 +99,7 @@ const REJOIN: SubmissionKind = SubmissionKind::Commit(CommitClass::Rejoin);
 fn commit() -> Submission {
     let side = side_wire(b"welcome", &[], &[]);
     let aad = [
-        ad_for(REJOIN, 9, &side),
+        ad_for(REJOIN, 9, &side).to_vec(),
         patterned(GOVERNANCE_LEAF_BLOCK_LEN),
     ]
     .concat();
@@ -357,7 +357,7 @@ fn authenticated_data_of_the_wrong_form_refused() {
     assert_eq!(
         submission.check_header(),
         Err(SubmissionError::AadLength {
-            form: AadForm::MemberApplication,
+            form: AadForm::Message,
             len: 32_904
         })
     );
@@ -670,7 +670,10 @@ fn commit_with_malformed_side_refused() {
     let mut submission = commit();
     submission.side.push(0);
     let ad = ad_for(REJOIN, 9, &submission.side);
-    submission.mls = mls(3, &[ad, patterned(GOVERNANCE_LEAF_BLOCK_LEN)].concat());
+    submission.mls = mls(
+        3,
+        &[ad.to_vec(), patterned(GOVERNANCE_LEAF_BLOCK_LEN)].concat(),
+    );
     assert_eq!(
         submission.check_header(),
         Err(SubmissionError::MalformedSide(SideError::TrailingBytes {
