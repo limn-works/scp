@@ -21,7 +21,9 @@
 //! `MAX_RECORD_CHUNK_BYTES`, and reads back whole through every carrier step.
 
 use libfuzzer_sys::fuzz_target;
-use scp_protocol::context::evidence::{Evidence, FoundingEvidence};
+use scp_protocol::context::evidence::{
+    Evidence, FoundingCondition, FoundingEvidence, FoundingEvidenceFields,
+};
 use scp_protocol::context::record_carrier::testing::{PassingCheck, PlainSeal};
 use scp_protocol::context::record_carrier::{
     CarrierKind, CarrierRead, CarrierRecord, ConsentCheck, HeadRefusal, MAX_RECORD_CHUNK_BYTES,
@@ -96,14 +98,14 @@ const EMPTY_EVIDENCE_LEN: usize = 29;
 fn round_trip(pick: [u8; 4]) {
     let span = 2 * MAX_RECORD_CHUNK_BYTES + 2 - EMPTY_EVIDENCE_LEN;
     let len = EMPTY_EVIDENCE_LEN + usize::try_from(u32::from_be_bytes(pick)).unwrap() % span;
-    let evidence = FoundingEvidence::new(
-        vec![0x67; len - EMPTY_EVIDENCE_LEN],
-        vec![],
-        vec![],
-        vec![],
-        vec![],
-        vec![],
-    )
+    let evidence = FoundingEvidence::new(FoundingEvidenceFields {
+        g: vec![0x67; len - EMPTY_EVIDENCE_LEN],
+        c: vec![],
+        si: vec![],
+        se: vec![],
+        bh: vec![],
+        condition: FoundingCondition::FoundingRegion,
+    })
     .unwrap();
     let posted = CarrierRecord::FoundingEvidence {
         evidence: &evidence,
