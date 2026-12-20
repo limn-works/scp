@@ -57,7 +57,7 @@ use crate::crypto::ucan::nonce::generate_nonce;
 
 /// Identifier for an outlet registered within a context.
 ///
-/// This is a simple string type alias. The full `OutletRegistration` type is
+/// This is a simple string type alias. The full `OutletRegistrationTerms` type is
 /// defined in `params.rs`; this type identifies a specific outlet for
 /// capability scoping (e.g., `OutletCall(outlet_id)`, `OutletQuery(outlet_id)`).
 pub type OutletId = String;
@@ -838,7 +838,7 @@ pub const MAX_CEILING_ENTRY_LENGTH: usize = 256;
 
 /// Maximum byte length of an `outlet_id` in a parameterized
 /// `outlet:query:{outlet_id}` / `outlet:call:{outlet_id}` built-in entry (spec
-/// §5.4.1 `OutletRegistration.outlet_id`, `max 128 chars`).
+/// §5.4.1 `OutletRegistrationTerms.outlet_id`, `max 128 chars`).
 const MAX_OUTLET_ID_LENGTH: usize = 128;
 
 /// The exhaustive set of non-parameterized built-in capability category strings

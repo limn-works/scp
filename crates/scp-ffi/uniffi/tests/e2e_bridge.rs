@@ -867,6 +867,10 @@ async fn outlet_register_and_verify() {
     let handle = scp.context_create(alice.clone(), params).await.unwrap();
 
     let definition = OutletDefinition {
+        reads_context: Vec::new(),
+        declared_capabilities: Vec::new(),
+        aggregate_schema_json: None,
+        message_catalog: Vec::new(),
         name: "calculator".to_owned(),
         description: "A simple calculator outlet".to_owned(),
         kind: OutletKind::Action,
@@ -877,7 +881,7 @@ async fn outlet_register_and_verify() {
             .to_owned(),
         operator_did: alice.did(),
         test_vectors_json: None,
-        implementation_hash: None,
+        implementation_hash: vec![0xAB; 32],
         cost: None,
     };
 

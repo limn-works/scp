@@ -22,11 +22,11 @@ use ed25519_dalek::SigningKey;
 use scp_platform::in_memory::InMemoryStorage;
 use scp_protocol::context::ContextState;
 use scp_protocol::context::outlets::cross_context_saga::CrossContextOutletStreamReceipt;
-use scp_protocol::context::outlets::registry::{
-    OutletCost, OutletRegistration, OutletRegistry, OutletSchema, register_outlet,
-};
 use scp_protocol::context::outlets::stream::{
     ChunkPayload, RequestId, compute_caveats_binding, compute_chunk_manifest_root,
+};
+use scp_protocol::context::outlets::{
+    OutletCost, OutletRegistrationTerms, OutletRegistry, OutletSchema, register_outlet,
 };
 use scp_protocol::context::outlets::{OutletId, OutletKind};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
@@ -351,9 +351,11 @@ fn ss_paid_target_state(ctx_id: [u8; 32]) -> PerContextState {
     ss_grant_outlet_caps(&mut st);
     st.governance_mut()
         .registered_outlets
-        .push(OutletRegistration {
+        .push(OutletRegistrationTerms {
             outlet_id: SS_OUTLET.to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Calculator".to_owned(),
             description: "adds".to_owned(),
             schema: OutletSchema {
@@ -372,13 +374,12 @@ fn ss_paid_target_state(ctx_id: [u8; 32]) -> PerContextState {
             operator_did: DID("did:dht:z6MkStreamSagaOperator".to_owned()),
             cost: Some(OutletCost {
                 amount: Amount::new(SS_COST),
-                currency: "USD".to_owned(),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 payee: DID::from("did:key:stream-saga-payee"),
                 cost_formula: None,
             }),
             message_catalog: Vec::new(),
             registered_at: 0,
-            signature: Vec::new(),
         });
     st.governance_mut()
         .budget_tracker
@@ -413,9 +414,11 @@ fn ss_registry() -> OutletRegistry {
     register_outlet(
         &mut registry,
         &role_state,
-        OutletRegistration {
+        OutletRegistrationTerms {
             outlet_id: SS_OUTLET.to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "Calculator".to_owned(),
             description: "adds".to_owned(),
             schema: OutletSchema {
@@ -435,7 +438,6 @@ fn ss_registry() -> OutletRegistry {
             cost: None,
             message_catalog: Vec::new(),
             registered_at: 0,
-            signature: Vec::new(),
         },
         &ss_invoker().0,
     )

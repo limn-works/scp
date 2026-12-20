@@ -4658,17 +4658,19 @@ mod restore_reconcile_tests {
         );
     }
 
-    /// Builds an `OutletRegistration` that
-    /// `OutletRegistration::validate_registrable` accepts: two properties on each
+    /// Builds an `OutletRegistrationTerms` that
+    /// `OutletRegistrationTerms::validate_registrable` accepts: two properties on each
     /// schema (the §6.2/§9.2.1 specificity floor is `MIN_SCHEMA_FIELDS == 2`), an
     /// `Action` kind with no cost, and an operator DID that parses.
     fn restorable_outlet_fixture(
         outlet_id: &str,
-    ) -> scp_protocol::context::outlets::OutletRegistration {
-        use scp_protocol::context::outlets::{OutletKind, OutletRegistration, OutletSchema};
-        OutletRegistration {
+    ) -> scp_protocol::context::outlets::OutletRegistrationTerms {
+        use scp_protocol::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
+        OutletRegistrationTerms {
             outlet_id: outlet_id.to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: outlet_id.to_owned(),
             description: "restored outlet fixture".to_owned(),
             schema: OutletSchema {
@@ -4688,7 +4690,6 @@ mod restore_reconcile_tests {
             operator_did: DID("did:dht:z6MkRestoredOutletOperator".to_owned()),
             cost: None,
             registered_at: 0,
-            signature: Vec::new(),
         }
     }
 
@@ -4733,7 +4734,7 @@ mod restore_reconcile_tests {
             .expect_err("an unregistrable restored outlet must fail closed");
         assert!(
             matches!(err, ContextError::PersistenceFailed(ref msg)
-                if msg.contains("is not a registrable OutletRegistration")),
+                if msg.contains("is not a registrable OutletRegistrationTerms")),
             "expected a PersistenceFailed citing the registration check, got {err:?}"
         );
     }

@@ -681,7 +681,7 @@ pub fn validate_payment_adapter_ref(adapter_ref: &str) -> Result<(), ValidationE
 /// deserialization and before passing the action to the `ContextManager`.
 ///
 /// Covers role names, reason/purpose text, payment adapter refs, and
-/// nested string fields inside `ContextParams` and `OutletRegistration`.
+/// nested string fields inside `ContextParams` and `OutletRegistrationTerms`.
 ///
 /// # Errors
 ///
@@ -877,6 +877,44 @@ pub fn validate_attestation_fields(
 // ---------------------------------------------------------------------------
 // Fixed-length byte narrowing
 // ---------------------------------------------------------------------------
+
+/// The wire names of the four `ContextReadAreas` bits (spec 05 §5.4.1), in
+/// bit order: messages `0x01`, event log `0x02`, membership `0x04`, outlet
+/// registry `0x08`.
+pub const OUTLET_READ_AREA_NAMES: [&str; 4] =
+    ["messages", "event_log", "membership", "outlet_registry"];
+
+/// The `ContextReadAreas` bit set an outlet definition's read-area names
+/// select: the union of each name's bit. An empty list selects no area.
+///
+/// The Python and TypeScript bridges carry read areas as these names; the
+/// `UniFFI` bridge carries its own enum and needs no parsing.
+///
+/// # Errors
+///
+/// Returns [`ValidationError`] naming the first entry that is not one of
+/// [`OUTLET_READ_AREA_NAMES`].
+pub fn parse_outlet_read_areas<S: AsRef<str>>(
+    names: &[S],
+) -> Result<scp_protocol::context::outlets::ContextReadAreas, ValidationError> {
+    use scp_protocol::context::outlets::ContextReadAreas;
+    names
+        .iter()
+        .try_fold(ContextReadAreas::NONE, |areas, name| {
+            let area = match name.as_ref() {
+                "messages" => ContextReadAreas::MESSAGES,
+                "event_log" => ContextReadAreas::EVENT_LOG,
+                "membership" => ContextReadAreas::MEMBERSHIP,
+                "outlet_registry" => ContextReadAreas::OUTLET_REGISTRY,
+                other => {
+                    return Err(ValidationError::new(format!(
+                        "reads_context entry {other:?} is not one of {OUTLET_READ_AREA_NAMES:?}"
+                    )));
+                }
+            };
+            Ok(areas.union(area))
+        })
+}
 
 /// Narrows a byte slice to a fixed-length `[u8; N]` array, returning a
 /// human-readable message on length mismatch.
@@ -1553,12 +1591,14 @@ mod tests {
     #[test]
     fn governance_action_register_outlet_braces_in_name_rejected() {
         use scp_protocol::context::governance::GovernanceAction;
-        use scp_protocol::context::outlets::registry::{OutletRegistration, OutletSchema};
+        use scp_protocol::context::outlets::{OutletRegistrationTerms, OutletSchema};
 
         let action = GovernanceAction::RegisterOutlet {
-            registration: Box::new(OutletRegistration {
+            registration: Box::new(OutletRegistrationTerms {
                 outlet_id: "test-outlet".to_owned(),
                 kind: scp_protocol::context::outlets::OutletKind::default(),
+                reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
                 name: "outlet-{inject}".to_owned(),
                 description: "an outlet".to_owned(),
                 schema: OutletSchema {
@@ -1572,7 +1612,6 @@ mod tests {
                 cost: None,
                 message_catalog: Vec::new(),
                 registered_at: 0,
-                signature: vec![],
             }),
         };
         let err = validate_governance_action_strings(&action).unwrap_err();
@@ -1582,12 +1621,14 @@ mod tests {
     #[test]
     fn governance_action_register_outlet_html_in_description_rejected() {
         use scp_protocol::context::governance::GovernanceAction;
-        use scp_protocol::context::outlets::registry::{OutletRegistration, OutletSchema};
+        use scp_protocol::context::outlets::{OutletRegistrationTerms, OutletSchema};
 
         let action = GovernanceAction::RegisterOutlet {
-            registration: Box::new(OutletRegistration {
+            registration: Box::new(OutletRegistrationTerms {
                 outlet_id: "test-outlet".to_owned(),
                 kind: scp_protocol::context::outlets::OutletKind::default(),
+                reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
                 name: "my-outlet".to_owned(),
                 description: "a <script>alert(1)</script> outlet".to_owned(),
                 schema: OutletSchema {
@@ -1601,7 +1642,6 @@ mod tests {
                 cost: None,
                 message_catalog: Vec::new(),
                 registered_at: 0,
-                signature: vec![],
             }),
         };
         let err = validate_governance_action_strings(&action).unwrap_err();

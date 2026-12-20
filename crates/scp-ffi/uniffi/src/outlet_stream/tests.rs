@@ -370,6 +370,10 @@ async fn live_poll_next_drains_to_terminal() {
     // Zero-cost Action outlet operated by the creator, registered into the
     // handle's per-context registry (the streaming open reads it from there).
     let definition = crate::bridge::OutletDefinition {
+        reads_context: Vec::new(),
+        declared_capabilities: Vec::new(),
+        aggregate_schema_json: None,
+        message_catalog: Vec::new(),
         name: "uniffi_streaming_live".to_owned(),
         description: "live streaming outlet".to_owned(),
         kind: crate::bridge::OutletKind::Action,
@@ -378,7 +382,7 @@ async fn live_poll_next_drains_to_terminal() {
                 .to_owned(),
         output_schema_json: r#"{"type":"object"}"#.to_owned(),
         test_vectors_json: None,
-        implementation_hash: None,
+        implementation_hash: vec![0xAB; 32],
         operator_did: creator.clone(),
         cost: None,
     };
@@ -622,6 +626,10 @@ mod streaming_vectors_live {
         let ctx = handle.context_id.clone();
 
         let definition = crate::bridge::OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: outlet_name.to_owned(),
             description: "SCP-OUT-039 live vector outlet".to_owned(),
             kind: crate::bridge::OutletKind::Action,
@@ -630,7 +638,7 @@ mod streaming_vectors_live {
                     .to_owned(),
             output_schema_json: r#"{"type":"object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: creator.clone(),
             cost: None,
         };

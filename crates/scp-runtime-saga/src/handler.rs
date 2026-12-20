@@ -3662,7 +3662,7 @@ mod tests {
     use scp_platform::traits::{KeyCustody, KeyType};
     use scp_protocol::context::ContextError;
     use scp_protocol::context::governance::KeyResolver;
-    use scp_protocol::context::outlets::registry::{OutletRegistration, OutletSchema};
+    use scp_protocol::context::outlets::{OutletRegistrationTerms, OutletSchema};
     use scp_protocol::context::roles::Capability;
     use scp_protocol::crypto::ucan::UcanToken;
     use tokio::sync::oneshot;
@@ -4271,9 +4271,11 @@ mod tests {
             .expect("both capabilities are in the ceiling");
         st.governance_mut()
             .registered_outlets
-            .push(OutletRegistration {
+            .push(OutletRegistrationTerms {
                 outlet_id: OUTLET.to_owned(),
                 kind: scp_protocol::context::outlets::OutletKind::default(),
+                reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
                 name: "Calculator".to_owned(),
                 description: "adds".to_owned(),
                 schema: OutletSchema {
@@ -4293,7 +4295,6 @@ mod tests {
                 cost: None,
                 message_catalog: Vec::new(),
                 registered_at: 0,
-                signature: Vec::new(),
             });
         st
     }
