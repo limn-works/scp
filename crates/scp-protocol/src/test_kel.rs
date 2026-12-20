@@ -13,7 +13,8 @@ use std::collections::HashSet;
 use std::time::SystemTime;
 
 use scp_kel::{
-    Continuation, EncodedPreimage, EventPreimage, InceptionFields, KeyStateFields,
+    CommitmentRolloverFields, Continuation, EncodedPreimage, EventPreimage, InceptionFields,
+    KeyStateFields,
     KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState, RootRecoveryFields,
     SignatureForm, SignerGroup, SignerGroupRole, SourceExhaustion, SourceRead, StandingRootSigning,
     classify, encode_preimage, prerotation_commitment,
@@ -35,9 +36,22 @@ pub fn point(seed: u8) -> [u8; 33] {
     key(seed).public_key().to_compressed()
 }
 
+/// A key for `index` from a space wider than [`key`]'s 256 seeds: spec 25's
+/// seed-to-scalar rule over the seed `0xA5` followed by `index` big-endian,
+/// for a log that installs more keys than [`key`] names.
+#[must_use]
+pub fn wide_key(index: u32) -> P256SecretKey {
+    let mut seed = [0xA5; 32];
+    seed[28..].copy_from_slice(&index.to_be_bytes());
+    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &seed)
+}
+
 /// One identity: its root key, the next key its standing commitment names
 /// when the builder knows it, its log, and the digest and snapshot of the
 /// log's last event.
+///
+/// A clone is the same log, which a test extends into a second branch.
+#[derive(Clone)]
 pub struct Identity {
     root: P256SecretKey,
     /// `None` after [`incept_from`], which receives only the commitment.
@@ -217,6 +231,16 @@ impl Identity {
     ///
     /// A signing, encoding or key-event-log error, boxed.
     pub fn rotate_dropping(self, active_seed: u8, condition: KeyCondition) -> TestResult<Self> {
+        self.rotate_to(point(active_seed), condition)
+    }
+
+    /// [`Self::rotate_dropping`] installing the `#active` key `active`, a
+    /// compressed point.
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed.
+    pub fn rotate_to(self, active: [u8; 33], condition: KeyCondition) -> TestResult<Self> {
         let sequence = u64::try_from(self.units.len())?;
         // A key list names the keys `Current` here and the keys this event
         // drops (§9.7.4.2 R8), so an entry an earlier event dropped is not
@@ -230,11 +254,9 @@ impl Identity {
             .partition(|entry| entry.role == EntryRole::Active);
         let mut snapshot = self.snapshot.clone();
         snapshot.keys = kept;
-        snapshot.keys.push(entry(
-            point(active_seed),
-            EntryRole::Active,
-            KeyCondition::Current,
-        ));
+        snapshot
+            .keys
+            .push(entry(active, EntryRole::Active, KeyCondition::Current));
         snapshot.keys.extend(
             dropped
                 .into_iter()
@@ -328,10 +350,37 @@ impl Identity {
     /// A signing, encoding or key-event-log error, boxed, and an error when
     /// the identity came from [`incept_from`], which knows no next key.
     pub fn recover(
+        self,
+        new_root_seed: u8,
+        active_seed: Option<u8>,
+        next_seed: u8,
+    ) -> TestResult<Self> {
+        self.recover_with(new_root_seed, active_seed, next_seed, true)
+    }
+
+    /// [`Self::recover`] as a `RootRecovery{Lost}`: the standing root signs
+    /// nothing, so the reveal R6 ranks 2 (§9.7.4.2).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::recover`].
+    pub fn recover_lost(
+        self,
+        new_root_seed: u8,
+        active_seed: Option<u8>,
+        next_seed: u8,
+    ) -> TestResult<Self> {
+        self.recover_with(new_root_seed, active_seed, next_seed, false)
+    }
+
+    /// The log extended by a `RootRecovery`, `co_signs` choosing `CoSigns`
+    /// or `Lost`.
+    fn recover_with(
         mut self,
         new_root_seed: u8,
         active_seed: Option<u8>,
         next_seed: u8,
+        co_signs: bool,
     ) -> TestResult<Self> {
         let new_root = key(new_root_seed);
         let (dropped, kept): (Vec<KeyEntry>, Vec<KeyEntry>) = self
@@ -369,8 +418,12 @@ impl Identity {
             identifier: self.identifier,
             sequence: u64::try_from(self.units.len())?,
             predecessor_digest: self.head,
-            standing_root_signing: StandingRootSigning::CoSigns {
-                standing_root_group: root_group(),
+            standing_root_signing: if co_signs {
+                StandingRootSigning::CoSigns {
+                    standing_root_group: root_group(),
+                }
+            } else {
+                StandingRootSigning::Lost
             },
             reveal_group: root_group(),
             replacement_root_group: root_group(),
@@ -395,6 +448,37 @@ impl Identity {
         self.head = encoded.event_digest();
         self.snapshot = snapshot;
         self.root = new_root;
+        self.next = Some(key(next_seed));
+        Ok(self)
+    }
+
+    /// The log extended by a `CommitmentRollover` that reveals the key the
+    /// standing commitment names, signed by it and by the standing root, and
+    /// commits to `next_seed`'s key: the reveal R6 ranks 1 (§9.7.4.2).
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed, and an error when
+    /// the identity came from [`incept_from`], which knows no next key.
+    pub fn rollover(mut self, next_seed: u8) -> TestResult<Self> {
+        let next = self
+            .next
+            .as_ref()
+            .ok_or("rollover reveals the next key, and incept_from received only its commitment")?;
+        let encoded = encode_preimage(&EventPreimage::commitment_rollover(
+            CommitmentRolloverFields {
+                identifier: self.identifier,
+                sequence: u64::try_from(self.units.len())?,
+                predecessor_digest: self.head,
+                reveal_group: root_group(),
+                standing_root_group: root_group(),
+                revealed_keys: vec![next.public_key().to_compressed()],
+                continuation: fixes(next_seed),
+            },
+        ))?;
+        let unit = unit(&encoded, &[next, &self.root])?;
+        self.units.push(unit);
+        self.head = encoded.event_digest();
         self.next = Some(key(next_seed));
         Ok(self)
     }

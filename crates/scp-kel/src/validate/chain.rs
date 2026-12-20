@@ -327,6 +327,19 @@ impl ValidatedChain {
             .map(|event| event.digest)
     }
 
+    /// The sequence and preimage digest of the latest `RootRecovery` on the
+    /// chain, or `None` when the chain holds none: what a key position's
+    /// `recovered_at` names on its sole head chain (`09-security-model.md`
+    /// §9.7.1, "`recovered_at`").
+    #[must_use]
+    pub fn latest_root_recovery(&self) -> Option<(u64, [u8; 32])> {
+        std::iter::once(&self.state.inception)
+            .chain(&self.state.later)
+            .rev()
+            .find(|event| event.kind == EventKind::RootRecovery)
+            .map(|event| (event.sequence, event.digest))
+    }
+
     /// The preimage digest of the chain's event at `position`, or `None`
     /// past the head. Positions run from zero without a gap, so it reads one
     /// event and walks none.
@@ -700,6 +713,16 @@ mod tests {
         assert_eq!(events[1].kind, EventKind::RootRecovery);
         assert!(!events[1].reveal_root_cosigned);
         assert_eq!(events[1].unit, v55.as_slice());
+    }
+
+    #[test]
+    fn latest_root_recovery_names_the_recovery_event() {
+        let v54 = unit(V54_PREIMAGE, V54_SIGNATURE_FIELD);
+        let (chain, _) = on_v41(&v54);
+        let digest = chain.head_digest();
+        assert_eq!(chain.latest_root_recovery(), Some((1, digest)));
+        let v41 = chain.prefix(0).unwrap();
+        assert_eq!(v41.latest_root_recovery(), None);
     }
 
     #[test]
