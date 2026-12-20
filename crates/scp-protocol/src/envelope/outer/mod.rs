@@ -93,7 +93,9 @@ impl BlobClass {
             MessageType::Content
             | MessageType::Signaling
             | MessageType::KeyDistribution
-            | MessageType::Recovery => Self::Message,
+            | MessageType::Recovery
+            | MessageType::GovernanceProposal
+            | MessageType::GovernanceVote => Self::Message,
         }
     }
 
@@ -1097,6 +1099,8 @@ mod tests {
             (MessageType::Signaling, 604_800),
             (MessageType::KeyDistribution, 604_800),
             (MessageType::Recovery, 604_800),
+            (MessageType::GovernanceProposal, 604_800),
+            (MessageType::GovernanceVote, 604_800),
         ];
         for (message_type, want) in cases {
             assert_eq!(

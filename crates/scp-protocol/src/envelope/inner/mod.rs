@@ -89,6 +89,19 @@ pub enum MessageType {
     /// surfaced to the application layer as content. The arriving heartbeat
     /// feeds the transport-layer `HeartbeatMonitor` gap-detection baseline.
     Heartbeat,
+
+    /// A governance proposal a member submits to its running context
+    /// (`05-contexts.md` §5.9.1, "Message types"; discriminator `0x06`).
+    ///
+    /// The payload is one proposal record.
+    GovernanceProposal,
+
+    /// A governance vote a member submits to its running context
+    /// (`05-contexts.md` §5.9.1, "Message types"; discriminator `0x07`).
+    ///
+    /// The payload is a two-item array of the 32-byte `proposal_id` and one
+    /// vote record.
+    GovernanceVote,
 }
 
 impl MessageType {
@@ -102,6 +115,34 @@ impl MessageType {
             Self::Recovery => 3,
             Self::ConsistencyCheckpoint => 4,
             Self::Heartbeat => 5,
+            Self::GovernanceProposal => 6,
+            Self::GovernanceVote => 7,
+        }
+    }
+}
+
+/// A discriminator byte that names no [`MessageType`]
+/// (`09-security-model.md` §9.5.2, `InnerEnvelope` field 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("no message type has discriminator byte {0:#04x}")]
+pub struct UnknownMessageType(pub u8);
+
+/// Decodes the discriminator byte [`MessageType::as_discriminator_byte`]
+/// writes.
+impl TryFrom<u8> for MessageType {
+    type Error = UnknownMessageType;
+
+    fn try_from(byte: u8) -> Result<Self, Self::Error> {
+        match byte {
+            0 => Ok(Self::Content),
+            1 => Ok(Self::Signaling),
+            2 => Ok(Self::KeyDistribution),
+            3 => Ok(Self::Recovery),
+            4 => Ok(Self::ConsistencyCheckpoint),
+            5 => Ok(Self::Heartbeat),
+            6 => Ok(Self::GovernanceProposal),
+            7 => Ok(Self::GovernanceVote),
+            other => Err(UnknownMessageType(other)),
         }
     }
 }
@@ -686,6 +727,8 @@ mod tests {
             4
         );
         assert_eq!(MessageType::Heartbeat.as_discriminator_byte(), 5);
+        assert_eq!(MessageType::GovernanceProposal.as_discriminator_byte(), 6);
+        assert_eq!(MessageType::GovernanceVote.as_discriminator_byte(), 7);
 
         let all = [
             MessageType::Content,
@@ -694,6 +737,8 @@ mod tests {
             MessageType::Recovery,
             MessageType::ConsistencyCheckpoint,
             MessageType::Heartbeat,
+            MessageType::GovernanceProposal,
+            MessageType::GovernanceVote,
         ];
         let mut bytes: Vec<u8> = all.iter().map(MessageType::as_discriminator_byte).collect();
         bytes.sort_unstable();
@@ -703,6 +748,29 @@ mod tests {
             all.len(),
             "every MessageType discriminator byte must be distinct"
         );
+    }
+
+    /// `05-contexts.md` §5.9.1 "Message types": `0x06` is `GovernanceProposal`
+    /// and `0x07` is `GovernanceVote`, and each decodes from its byte.
+    #[test]
+    fn message_type_governance_bytes_round_trip() {
+        assert_eq!(
+            MessageType::try_from(0x06),
+            Ok(MessageType::GovernanceProposal)
+        );
+        assert_eq!(MessageType::try_from(0x07), Ok(MessageType::GovernanceVote));
+        for message_type in [MessageType::GovernanceProposal, MessageType::GovernanceVote] {
+            assert_eq!(
+                MessageType::try_from(message_type.as_discriminator_byte()),
+                Ok(message_type)
+            );
+        }
+    }
+
+    /// A byte above `0x07` names no message type.
+    #[test]
+    fn message_type_rejects_unknown_byte() {
+        assert_eq!(MessageType::try_from(0x08), Err(UnknownMessageType(0x08)));
     }
 
     #[test]

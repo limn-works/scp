@@ -27,6 +27,8 @@ pub const fn message_type_name(message_type: MessageType) -> &'static str {
         MessageType::Recovery => "Recovery",
         MessageType::ConsistencyCheckpoint => "ConsistencyCheckpoint",
         MessageType::Heartbeat => "Heartbeat",
+        MessageType::GovernanceProposal => "GovernanceProposal",
+        MessageType::GovernanceVote => "GovernanceVote",
     }
 }
 
@@ -70,6 +72,8 @@ mod tests {
             (MessageType::Recovery, "Recovery"),
             (MessageType::ConsistencyCheckpoint, "ConsistencyCheckpoint"),
             (MessageType::Heartbeat, "Heartbeat"),
+            (MessageType::GovernanceProposal, "GovernanceProposal"),
+            (MessageType::GovernanceVote, "GovernanceVote"),
         ];
         for (value, name) in rows {
             assert_eq!(message_type_name(value), name);
