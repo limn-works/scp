@@ -77,10 +77,12 @@ pub use roles::{
 };
 pub use state_machine::transition;
 pub use submission::{
-    AadForm, AadParts, Committer, GOVERNANCE_LEAF_BLOCK_LEN, ItemKind, MEMBER_COMMIT_AAD_LEN,
-    MlsContentType, MlsHeaderError, MlsMessageHeader, MlsWireFormat, SUBMISSION_VERSION,
-    SUBMIT_AD_LEN, SUBMIT_AD_TAG, Submission, SubmissionError, SubmissionField, SubmissionKind,
-    SubmitAd, read_mls_message_header, split_authenticated_data,
+    AadForm, AadParts, CheckedHeader, CommitSide, Committer, ContextCommitItem,
+    GOVERNANCE_LEAF_BLOCK_LEN, HeaderField, ItemKind, MEMBER_COMMIT_AAD_LEN, MlsContentType,
+    MlsHeaderError, MlsMessageHeader, MlsWireFormat, RejoinProof, ReseatRequest,
+    SUBMISSION_VERSION, SUBMIT_AD_LEN, SUBMIT_AD_TAG, SideError, SideField, Submission,
+    SubmissionError, SubmissionField, SubmissionKind, SubmitAd, read_mls_message_header,
+    split_authenticated_data,
 };
 pub use templates::{TemplateError, template_params, validate_against_template};
 
