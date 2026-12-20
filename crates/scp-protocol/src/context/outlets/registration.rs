@@ -42,8 +42,8 @@ use super::message_catalog::{
 use super::registry::{OutletCost, OutletSchema, OutletTestVector};
 use super::{
     MAX_OUTLET_CAPABILITIES_BYTES, MAX_OUTLET_COST_BYTES, MAX_OUTLET_DESCRIPTION_BYTES,
-    MAX_OUTLET_NAME_BYTES, MAX_OUTLET_SCHEMA_BYTES, MAX_OUTLET_TEST_VECTORS, OutletError, OutletId,
-    OutletKind,
+    MAX_OUTLET_NAME_BYTES, MAX_OUTLET_SCHEMA_BYTES, MAX_OUTLET_TEST_VECTOR_VALUE_BYTES,
+    MAX_OUTLET_TEST_VECTORS, OutletError, OutletId, OutletKind,
 };
 use crate::context::roles::{Capability, is_outlet_id};
 
@@ -126,13 +126,24 @@ impl<'de> Deserialize<'de> for ContextReadAreas {
     }
 }
 
-/// One of the two schemas §5.4.1 bounds in size.
+/// One of the three schemas §5.4.1 bounds in size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutletSchemaPart {
     /// `schema.input`.
     Input,
     /// `schema.output`.
     Output,
+    /// A present `schema.aggregate`.
+    Aggregate,
+}
+
+/// One of the two values of a test vector §5.4.1 bounds in size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutletTestVectorPart {
+    /// `input`.
+    Input,
+    /// `expected_output`.
+    ExpectedOutput,
 }
 
 /// Why outlet registration terms break a bound of §5.4.1 or §5.4.2.
@@ -191,6 +202,19 @@ pub enum RegistrationError {
         index: usize,
         /// The description's length in bytes.
         actual: usize,
+    },
+
+    /// A test vector's `input` or `expected_output` has JSON text longer than
+    /// [`MAX_OUTLET_TEST_VECTOR_VALUE_BYTES`] (§5.4.1).
+    #[error(
+        "test vector {index}'s {part:?} serializes to more than {max} bytes",
+        max = MAX_OUTLET_TEST_VECTOR_VALUE_BYTES,
+    )]
+    TestVectorValueTooLarge {
+        /// The vector's position in `test_vectors`.
+        index: usize,
+        /// The value.
+        part: OutletTestVectorPart,
     },
 
     /// The `message_catalog` exceeds [`CATALOG_MAX_ENTRIES`] (256).
@@ -347,11 +371,13 @@ impl OutletRegistrationTerms {
     /// 2. `description` at most [`MAX_OUTLET_DESCRIPTION_BYTES`];
     /// 3. the input and output schemas each at most
     ///    [`MAX_OUTLET_SCHEMA_BYTES`] of JSON text, and a present aggregate
-    ///    schema a JSON object;
+    ///    schema a JSON object of at most as many;
     /// 4. at most [`MAX_OUTLET_TEST_VECTORS`] test vectors, each description
-    ///    at most [`MAX_OUTLET_DESCRIPTION_BYTES`];
-    /// 5. each catalog entry's key grammar and template length, at most
-    ///    [`CATALOG_MAX_ENTRIES`] entries, and unique keys.
+    ///    at most [`MAX_OUTLET_DESCRIPTION_BYTES`], and its `input` and its
+    ///    `expected_output` each at most
+    ///    [`MAX_OUTLET_TEST_VECTOR_VALUE_BYTES`] of JSON text;
+    /// 5. each catalog entry's key length and grammar and template length, at
+    ///    most [`CATALOG_MAX_ENTRIES`] entries, and unique keys.
     ///
     /// `reads_context` needs no check here: [`ContextReadAreas`] admits no
     /// other value. `operator_did` and a cost's `payee` are not checked as
@@ -375,13 +401,11 @@ impl OutletRegistrationTerms {
         }
         check_schema_size(OutletSchemaPart::Input, &self.schema.input_schema)?;
         check_schema_size(OutletSchemaPart::Output, &self.schema.output_schema)?;
-        if self
-            .schema
-            .aggregate_schema
-            .as_ref()
-            .is_some_and(|aggregate| !aggregate.is_object())
-        {
-            return Err(RegistrationError::AggregateSchema);
+        if let Some(aggregate) = &self.schema.aggregate_schema {
+            if !aggregate.is_object() {
+                return Err(RegistrationError::AggregateSchema);
+            }
+            check_schema_size(OutletSchemaPart::Aggregate, aggregate)?;
         }
         if self.test_vectors.len() > MAX_OUTLET_TEST_VECTORS {
             return Err(RegistrationError::TooManyTestVectors {
@@ -394,6 +418,17 @@ impl OutletRegistrationTerms {
                     index,
                     actual: vector.description.len(),
                 });
+            }
+            for (part, value) in [
+                (OutletTestVectorPart::Input, &vector.input),
+                (
+                    OutletTestVectorPart::ExpectedOutput,
+                    &vector.expected_output,
+                ),
+            ] {
+                if !json_text_within(value, MAX_OUTLET_TEST_VECTOR_VALUE_BYTES) {
+                    return Err(RegistrationError::TestVectorValueTooLarge { index, part });
+                }
             }
         }
         check_catalog(&self.message_catalog)
@@ -471,31 +506,38 @@ fn check_query_cost_floor(
     Ok(())
 }
 
-/// `schema`'s JSON text is at most [`MAX_OUTLET_SCHEMA_BYTES`]. The count
-/// stops at the first byte past the bound, so a large schema costs no more
-/// than the bound to refuse.
+/// `schema`'s JSON text is at most [`MAX_OUTLET_SCHEMA_BYTES`].
 fn check_schema_size(
     part: OutletSchemaPart,
     schema: &serde_json::Value,
 ) -> Result<(), RegistrationError> {
-    let mut counter = BoundedCount { count: 0 };
+    if json_text_within(schema, MAX_OUTLET_SCHEMA_BYTES) {
+        Ok(())
+    } else {
+        Err(RegistrationError::SchemaTooLarge { part })
+    }
+}
+
+/// Whether `value`'s JSON text is at most `limit` bytes. The count stops at
+/// the first byte past `limit`, so a large value costs no more than the
+/// bound to refuse.
+fn json_text_within(value: &serde_json::Value, limit: usize) -> bool {
     // Writing a `Value` fails only when the writer refuses a byte: `Value`
     // holds only string keys and finite numbers, so `serde_json` has no other
     // error to report, and the counter refuses only past the bound.
-    serde_json::to_writer(&mut counter, schema)
-        .map_err(|_| RegistrationError::SchemaTooLarge { part })
+    serde_json::to_writer(&mut BoundedCount { count: 0, limit }, value).is_ok()
 }
 
-/// A writer that counts bytes and refuses the first past
-/// [`MAX_OUTLET_SCHEMA_BYTES`].
+/// A writer that counts bytes and refuses the first past `limit`.
 struct BoundedCount {
     count: usize,
+    limit: usize,
 }
 
 impl io::Write for BoundedCount {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.count = self.count.saturating_add(bytes.len());
-        if self.count > MAX_OUTLET_SCHEMA_BYTES {
+        if self.count > self.limit {
             return Err(io::Error::from(io::ErrorKind::FileTooLarge));
         }
         Ok(bytes.len())
@@ -1743,6 +1785,30 @@ mod signed_tests {
             .collect()
     }
 
+    /// A test vector holding `input` and `expected_output`.
+    fn vector_of(input: serde_json::Value, expected_output: serde_json::Value) -> OutletTestVector {
+        OutletTestVector {
+            input,
+            expected_output,
+            description: "d".to_owned(),
+        }
+    }
+
+    /// A catalog key of `len` bytes, at least 196: three 64-byte segments
+    /// and a fourth of the rest, the grammar's longest segment being 64.
+    fn key_of(len: usize) -> String {
+        let segment = text(64);
+        format!("{segment}.{segment}.{segment}.{}", "b".repeat(len - 195))
+    }
+
+    /// A catalog entry keyed `key`.
+    fn entry_keyed(key: String) -> MessageTemplate {
+        MessageTemplate {
+            key,
+            template: "x".to_owned(),
+        }
+    }
+
     /// Every §5.4.1 bound the terms check holds, at the bound and one past
     /// it, through each caller: the constructor, the signed-registration
     /// decoder, and the header decoder. The header decoder refuses only the
@@ -1751,7 +1817,7 @@ mod signed_tests {
     fn each_bound_admits_its_limit_and_refuses_one_past_it_through_every_caller() -> TestResult {
         type Edit = fn(&mut OutletRegistrationTerms);
         let query: Edit = |t| t.kind = OutletKind::Query;
-        let rows: [(&str, Edit, Edit, RegistrationError, bool); 9] = [
+        let rows: [(&str, Edit, Edit, RegistrationError, bool); 13] = [
             (
                 "outlet_id length",
                 |t| t.outlet_id = text(128),
@@ -1800,6 +1866,44 @@ mod signed_tests {
                 RegistrationError::SchemaTooLarge {
                     part: OutletSchemaPart::Output,
                 },
+                false,
+            ),
+            (
+                "aggregate schema",
+                |t| t.schema.aggregate_schema = Some(schema_of(65_536)),
+                |t| t.schema.aggregate_schema = Some(schema_of(65_537)),
+                RegistrationError::SchemaTooLarge {
+                    part: OutletSchemaPart::Aggregate,
+                },
+                false,
+            ),
+            (
+                "test vector input",
+                |t| t.test_vectors = vec![vector_of(schema_of(65_536), serde_json::json!({}))],
+                |t| t.test_vectors = vec![vector_of(schema_of(65_537), serde_json::json!({}))],
+                RegistrationError::TestVectorValueTooLarge {
+                    index: 0,
+                    part: OutletTestVectorPart::Input,
+                },
+                false,
+            ),
+            (
+                "test vector expected_output",
+                |t| t.test_vectors = vec![vector_of(serde_json::json!({}), schema_of(65_536))],
+                |t| t.test_vectors = vec![vector_of(serde_json::json!({}), schema_of(65_537))],
+                RegistrationError::TestVectorValueTooLarge {
+                    index: 0,
+                    part: OutletTestVectorPart::ExpectedOutput,
+                },
+                false,
+            ),
+            (
+                "catalog key length",
+                |t| t.message_catalog = vec![entry_keyed(key_of(256))],
+                |t| t.message_catalog = vec![entry_keyed(key_of(257))],
+                RegistrationError::InvalidCatalogEntry(MessageTemplateError::KeyTooLong {
+                    actual: 257,
+                }),
                 false,
             ),
             (
