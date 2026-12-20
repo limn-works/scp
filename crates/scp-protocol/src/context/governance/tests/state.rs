@@ -1,4 +1,4 @@
-//! Tests of the governance state (SCP-335, SCP-361).
+//! Tests of the governance state (RCTX-062, SCP-361).
 //!
 //! Every expected value is written by hand from
 //! `07-trust-validation-and-capabilities.md` §7.3.1.1 ("Governance state
@@ -15,7 +15,6 @@ use scp_event_log::payload::{
     GovernanceActionExecutedPayload, MemberResetPayload, MembershipChangePayload,
     TtlExtendedPayload, encode_payload,
 };
-use scp_event_log::test_helpers::context_leaf_at;
 use scp_event_log::{EventPayload, EventType};
 
 use super::*;
@@ -191,18 +190,24 @@ fn reset(sequence: u64, member: &str) -> BoxResult<Event> {
     )
 }
 
-/// The payload of a requested reset's `MemberReset` leaf, which carries the
-/// request's `reset_counter`. A member who commits the request authors that
-/// leaf (spec 07 step 1.6 "Without a proposal"), and `leaf::Event` gains the
-/// member constructor in SCP-335's Commit check, so until then the tests run
-/// the transition `apply_leaf` delegates to on this payload.
-fn requested_reset(member: &str, reset_counter: u64) -> BoxResult<EventPayload> {
-    Ok(encode_payload(&MemberResetPayload {
-        subject_did: member.to_owned(),
-        last_known_epoch: Some(3),
-        reset_counter: Some(reset_counter),
-        reason: "Corrupted".to_owned(),
-    })?)
+/// The `MemberReset` leaf of a requested reset, which carries the request's
+/// `reset_counter`. A member who commits the request authors that leaf (spec
+/// 07 step 1.6 "Without a proposal"); `leaf::Event` gains the member
+/// constructor in SCP-335's Commit check, whose criterion 20 rebuilds this
+/// leaf with `leaf::Event::member`. Until then the leaf is built with
+/// `leaf::Event::context_leaf`, which gives it another author; the state
+/// reads no author.
+fn requested_reset(sequence: u64, member: &str, reset_counter: u64) -> BoxResult<Event> {
+    leaf(
+        EventType::MemberReset,
+        sequence,
+        encode_payload(&MemberResetPayload {
+            subject_did: member.to_owned(),
+            last_known_epoch: Some(3),
+            reset_counter: Some(reset_counter),
+            reason: "Corrupted".to_owned(),
+        })?,
+    )
 }
 
 fn ttl_extended(sequence: u64, old: u64, new: u64) -> BoxResult<Event> {
@@ -263,9 +268,10 @@ fn roster(model: GovernanceModelConfig) -> BoxResult<GovernanceState> {
     )?)
 }
 
-/// The roster under `Threshold` with signers A and C and threshold 1.
+/// The roster under `Threshold` with signers C and A, in ascending byte
+/// order, and threshold 1.
 fn threshold_roster() -> BoxResult<GovernanceState> {
-    roster(threshold(&[A, C], 1))
+    roster(threshold(&[C, A], 1))
 }
 
 /// Applies `leaf`, expects a refusal, and checks the state did not change.
@@ -286,12 +292,8 @@ fn role_key(member: &str) -> GovernanceConflictKey {
     GovernanceConflictKey::Role(member.to_owned())
 }
 
-fn read_key(member: &str) -> GovernanceConflictKey {
-    GovernanceConflictKey::Read(member.to_owned())
-}
-
-fn write_key(member: &str) -> GovernanceConflictKey {
-    GovernanceConflictKey::Write(member.to_owned())
+fn access_key(member: &str) -> GovernanceConflictKey {
+    GovernanceConflictKey::Access(member.to_owned())
 }
 
 fn caps(capabilities: &[Capability]) -> HashSet<Capability> {
@@ -327,8 +329,8 @@ fn genesis_holds_its_values_and_no_member() -> TestResult {
     assert_eq!(state.closed_at(), None);
     assert!(state.executed().is_empty());
     assert!(state.change_seqs().is_empty());
-    assert!(state.recorded_proposals().is_empty());
-    assert!(state.ucan_revocations().is_empty());
+    assert!(state.recorded_proposals.is_empty());
+    assert!(state.ucan_revocations.is_empty());
     let names: BTreeSet<&str> = state
         .role_definitions()
         .keys()
@@ -368,7 +370,7 @@ fn genesis_rejects_a_custom_role_outside_the_ceiling() {
 fn genesis_rejects_a_repeated_signer() {
     assert!(matches!(
         GovernanceState::genesis(genesis(threshold(&[A, A], 1))),
-        Err(GovernanceStateError::DuplicateSigner(signer)) if signer == A
+        Err(GovernanceStateError::SignerOrder(signer)) if signer == A
     ));
 }
 
@@ -397,7 +399,7 @@ fn genesis_rejects_a_malformed_admin() {
 #[test]
 fn genesis_rejects_a_threshold_above_the_signer_count() {
     assert!(matches!(
-        GovernanceState::genesis(genesis(threshold(&[A, C], 3))),
+        GovernanceState::genesis(genesis(threshold(&[C, A], 3))),
         Err(GovernanceStateError::SignerCounts(
             RoleStateError::ThresholdOutOfRange {
                 threshold: 3,
@@ -550,7 +552,7 @@ fn member_left_drops_every_entry_and_key_of_the_member_but_member_key() -> TestR
             },
         );
     }
-    assert_eq!(state.change_seq(&read_key(B)), Some(3));
+    assert_eq!(state.change_seq(&access_key(B)), Some(5));
     assert_eq!(state.change_seq(&role_key(B)), Some(4));
 
     state.apply_leaf(&left(7, B, "observer")?)?;
@@ -569,7 +571,7 @@ fn member_left_drops_every_entry_and_key_of_the_member_but_member_key() -> TestR
             (role_key(C), 6),
         ])
     );
-    let remaining: Vec<_> = state.recorded_proposals().keys().cloned().collect();
+    let remaining: Vec<_> = state.recorded_proposals.keys().cloned().collect();
     assert_eq!(
         remaining,
         vec![(C.to_owned(), RecordedActionKind::ModifyCeiling)]
@@ -581,7 +583,7 @@ fn member_left_drops_every_entry_and_key_of_the_member_but_member_key() -> TestR
 fn member_left_keeps_the_member_in_the_signer_set() -> TestResult {
     let mut state = threshold_roster()?;
     state.apply_leaf(&left(3, C, "voter")?)?;
-    assert_eq!(state.signers(), &[did(A), did(C)]);
+    assert_eq!(state.signers(), &[did(C), did(A)]);
     assert!(!state.holds(C, &Capability::GovernanceVote));
     Ok(())
 }
@@ -614,11 +616,7 @@ fn member_reset_raises_the_floor_and_changes_nothing_else() -> TestResult {
         },
     )?)?;
     let before = state.clone();
-    state.apply_transition(
-        EventType::MemberReset,
-        4,
-        &requested_reset(B, 1_700_000_000_000)?,
-    )?;
+    state.apply_leaf(&requested_reset(4, B, 1_700_000_000_000)?)?;
     assert_eq!(state.reset_counter_floor(B), Some(1_700_000_000_000));
     let mut expected = before;
     expected
@@ -631,7 +629,7 @@ fn member_reset_raises_the_floor_and_changes_nothing_else() -> TestResult {
 #[test]
 fn member_reset_without_a_counter_changes_nothing() -> TestResult {
     let mut state = threshold_roster()?;
-    state.apply_transition(EventType::MemberReset, 3, &requested_reset(B, 12)?)?;
+    state.apply_leaf(&requested_reset(3, B, 12)?)?;
     let before = state.clone();
     state.apply_leaf(&reset(4, B)?)?;
     assert_eq!(state, before);
@@ -685,24 +683,6 @@ fn context_expired_closes_at_its_sequence() -> TestResult {
         err,
         GovernanceStateError::AlreadyClosed { closed_at: 3 }
     ));
-    Ok(())
-}
-
-#[test]
-fn every_other_event_type_leaves_the_state_unchanged() -> TestResult {
-    let mut state = threshold_roster()?;
-    let before = state.clone();
-    for event_type in [
-        EventType::TokenRevoked,
-        EventType::OutletRegistered,
-        EventType::OutletRemoved,
-        EventType::CeilingModificationPending,
-    ] {
-        let garbage = leaf(event_type, 3, EventPayload { data: vec![0xc1] })?;
-        state.apply_leaf(&garbage)?;
-    }
-    state.apply_leaf(&context_leaf_at(3, [0; 32]))?;
-    assert_eq!(state, before);
     Ok(())
 }
 
@@ -779,6 +759,8 @@ enum Effect {
     Keys(Vec<GovernanceConflictKey>),
     /// The action changes a state field; its own test checks which.
     Changes,
+    /// The state refuses the action; its own test checks the error.
+    Refused,
 }
 
 /// The fixture state a table row starts from.
@@ -842,6 +824,11 @@ fn every_action() -> Vec<Row> {
             .into_iter()
             .map(|(action, fixture)| (action, fixture, Effect::Changes)),
     );
+    rows.push((
+        GovernanceAction::LockEconomicPolicy,
+        Fixture::Threshold,
+        Effect::Refused,
+    ));
     rows
 }
 
@@ -881,7 +868,6 @@ fn unkeyed_actions() -> Vec<GovernanceAction> {
             amount: Amount::new(5),
             purpose: "hosting".to_owned(),
         },
-        GovernanceAction::LockEconomicPolicy,
         GovernanceAction::ProposeContextMigration {
             new_context_params: Box::new(ContextParams::default()),
             reason: "move".to_owned(),
@@ -920,7 +906,7 @@ fn keyed_actions() -> Vec<(GovernanceAction, Vec<GovernanceConflictKey>)> {
                 did: did(B),
                 capabilities: vec![Capability::MessagesWrite],
             },
-            vec![write_key(B)],
+            vec![access_key(B)],
         ),
     ]
 }
@@ -1053,6 +1039,10 @@ fn every_action_variant_changes_what_the_table_says() -> TestResult {
             Fixture::Threshold => threshold_roster()?,
             Fixture::SingleAdmin => roster(single_admin(A))?,
         };
+        if matches!(effect, Effect::Refused) {
+            refuse(&mut state, &executed(3, 1, &action)?)?;
+            continue;
+        }
         let mut unchanged = state.clone();
         unchanged.executed.insert([1; 32]);
         state.apply_leaf(&executed(3, 1, &action)?)?;
@@ -1069,6 +1059,7 @@ fn every_action_variant_changes_what_the_table_says() -> TestResult {
                 assert_eq!(state, unchanged, "{}", action.variant_name());
             }
             Effect::Changes => assert_ne!(state, unchanged, "{}", action.variant_name()),
+            Effect::Refused => {}
         }
     }
     Ok(())
@@ -1079,7 +1070,7 @@ fn every_action_variant_changes_what_the_table_says() -> TestResult {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn change_role_assigns_the_role_sets_its_key_and_drops_ungranted_suspensions() -> TestResult {
+fn change_role_assigns_the_role_sets_its_key_and_keeps_every_suspension() -> TestResult {
     let mut state = threshold_roster()?;
     state.apply_leaf(&executed(
         3,
@@ -1099,7 +1090,13 @@ fn change_role_assigns_the_role_sets_its_key_and_drops_ungranted_suspensions() -
     )?)?;
     assert_eq!(state.members().get(B).map(String::as_str), Some("voter"));
     assert_eq!(state.change_seq(&role_key(B)), Some(4));
-    assert_eq!(state.suspended(B), Some(&caps(&[Capability::MessagesRead])));
+    assert_eq!(
+        state.suspended(B),
+        Some(&caps(&[
+            Capability::MessagesWrite,
+            Capability::MessagesRead
+        ]))
+    );
     assert_eq!(state.voters(), vec![C, A, B]);
     Ok(())
 }
@@ -1148,7 +1145,7 @@ fn add_signer_adds_a_member_to_the_signer_set() -> TestResult {
         1,
         &GovernanceAction::AddSigner { did: did(B) },
     )?)?;
-    assert_eq!(state.signers(), &[did(A), did(C), did(B)]);
+    assert_eq!(state.signers(), &[did(C), did(A), did(B)]);
     assert!(state.holds(B, &Capability::GovernanceVote));
     Ok(())
 }
@@ -1210,14 +1207,14 @@ fn remove_signer_removes_it_and_its_signer_capabilities() -> TestResult {
         2,
         &GovernanceAction::RemoveSigner { did: did(B) },
     )?)?;
-    assert_eq!(state.signers(), &[did(A), did(C)]);
+    assert_eq!(state.signers(), &[did(C), did(A)]);
     assert!(!state.holds(B, &Capability::GovernanceVote));
     Ok(())
 }
 
 #[test]
 fn remove_signer_below_the_threshold_is_refused() -> TestResult {
-    let mut state = roster(threshold(&[A, C], 2))?;
+    let mut state = roster(threshold(&[C, A], 2))?;
     let err = refuse(
         &mut state,
         &executed(3, 1, &GovernanceAction::RemoveSigner { did: did(C) })?,
@@ -1251,7 +1248,7 @@ fn modify_threshold_sets_the_threshold() -> TestResult {
         1,
         &GovernanceAction::ModifyThreshold { new_threshold: 2 },
     )?)?;
-    assert_eq!(state.model(), &threshold(&[A, C], 2));
+    assert_eq!(state.model(), &threshold(&[C, A], 2));
     Ok(())
 }
 
@@ -1303,7 +1300,7 @@ fn reconfigure(changes: Vec<GovernanceReconfigAction>) -> GovernanceAction {
 
 #[test]
 fn reconfigure_governance_applies_every_change_in_order() -> TestResult {
-    let mut state = roster(threshold(&[A, C], 2))?;
+    let mut state = roster(threshold(&[C, A], 2))?;
     state.apply_leaf(&executed(
         3,
         1,
@@ -1402,7 +1399,7 @@ fn modify_ceiling_replaces_the_ceiling_and_drops_every_recorded_ceiling_change()
     );
     assert_eq!(state.change_seq(&GovernanceConflictKey::Ceiling), Some(3));
     assert!(!state.holds(A, &Capability::MessagesWrite));
-    let remaining: Vec<_> = state.recorded_proposals().keys().cloned().collect();
+    let remaining: Vec<_> = state.recorded_proposals.keys().cloned().collect();
     assert_eq!(
         remaining,
         vec![(C.to_owned(), RecordedActionKind::SetEconomicPolicy)]
@@ -1446,12 +1443,7 @@ fn suspend_capability_suspends_the_capabilities() -> TestResult {
         Some(&caps(&[Capability::GovernanceVote]))
     );
     assert_eq!(state.voters(), vec![A]);
-    assert!(
-        state
-            .change_seqs()
-            .keys()
-            .all(|key| matches!(key, GovernanceConflictKey::Member(_)))
-    );
+    assert_eq!(state.change_seq(&access_key(C)), Some(3));
     Ok(())
 }
 
@@ -1506,22 +1498,13 @@ fn suspend_access_of_a_non_member_is_refused() -> TestResult {
 }
 
 #[test]
-fn revoke_access_suspends_each_scope_and_sets_its_keys() -> TestResult {
-    for (access, revoked, keys) in [
-        (
-            AccessScope::Read,
-            vec![Capability::MessagesRead],
-            vec![read_key(B)],
-        ),
-        (
-            AccessScope::Write,
-            vec![Capability::MessagesWrite],
-            vec![write_key(B)],
-        ),
+fn revoke_access_suspends_each_scope_and_sets_the_access_key() -> TestResult {
+    for (access, revoked) in [
+        (AccessScope::Read, vec![Capability::MessagesRead]),
+        (AccessScope::Write, vec![Capability::MessagesWrite]),
         (
             AccessScope::Both,
             vec![Capability::MessagesRead, Capability::MessagesWrite],
-            vec![read_key(B), write_key(B)],
         ),
     ] {
         let mut state = threshold_roster()?;
@@ -1534,9 +1517,7 @@ fn revoke_access_suspends_each_scope_and_sets_its_keys() -> TestResult {
             },
         )?)?;
         assert_eq!(state.suspended(B), Some(&caps(&revoked)));
-        for key in keys {
-            assert_eq!(state.change_seq(&key), Some(3));
-        }
+        assert_eq!(state.change_seq(&access_key(B)), Some(3));
     }
     Ok(())
 }
@@ -1571,8 +1552,7 @@ fn restore_access_lifts_a_suspension_and_a_block_for_its_capabilities() -> TestR
     );
     assert!(state.holds(B, &Capability::MessagesRead));
     assert!(!state.holds(B, &Capability::MessagesWrite));
-    assert_eq!(state.change_seq(&read_key(B)), Some(5));
-    assert_eq!(state.change_seq(&write_key(B)), Some(3));
+    assert_eq!(state.change_seq(&access_key(B)), Some(5));
     Ok(())
 }
 
@@ -1612,7 +1592,7 @@ fn set_economic_policy_sets_the_policy_and_drops_only_its_recorded_entry() -> Te
         &GovernanceAction::SetEconomicPolicy { policy: policy(3) },
     )?)?;
     assert_eq!(state.economic_policy(), Some(&policy(3)));
-    let remaining: Vec<_> = state.recorded_proposals().keys().cloned().collect();
+    let remaining: Vec<_> = state.recorded_proposals.keys().cloned().collect();
     assert_eq!(
         remaining,
         vec![(C.to_owned(), RecordedActionKind::SetEconomicPolicy)]
@@ -1750,11 +1730,11 @@ fn from_leaves_equals_applying_each_leaf_in_turn() -> TestResult {
         left(7, C, "voter")?,
         joined(8, C, "member")?,
     ];
-    let mut stepped = GovernanceState::genesis(genesis(threshold(&[A, C], 1)))?;
+    let mut stepped = GovernanceState::genesis(genesis(threshold(&[C, A], 1)))?;
     for leaf in &leaves {
         stepped.apply_leaf(leaf)?;
     }
-    let built = GovernanceState::from_leaves(genesis(threshold(&[A, C], 1)), &leaves)?;
+    let built = GovernanceState::from_leaves(genesis(threshold(&[C, A], 1)), &leaves)?;
     assert_eq!(built, stepped);
     assert_eq!(built.member_since(C), Some(8));
     assert_eq!(built.reset_counter_floor(B), Some(0));
@@ -1785,7 +1765,7 @@ fn from_leaves_stops_at_the_first_refused_leaf() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
-// Conflicts (SCP-335 criterion 4, SCP-361)
+// Conflicts (RCTX-062 criterion 4, SCP-361)
 // ---------------------------------------------------------------------------
 
 fn change_role(member: &str, role: &str) -> GovernanceAction {
@@ -1825,46 +1805,43 @@ fn conflict_keys_follow_the_conflict_table() {
             vec![GovernanceConflictKey::Ceiling],
         ),
         (
-            GovernanceAction::RevokeAccess {
+            GovernanceAction::SuspendCapability {
                 did: did(B),
-                access: AccessScope::Read,
+                capabilities: vec![Capability::GovernanceVote],
             },
-            vec![read_key(B)],
+            vec![access_key(B)],
+        ),
+        (
+            GovernanceAction::SuspendAccess { did: did(B) },
+            vec![access_key(B)],
         ),
         (
             GovernanceAction::RevokeAccess {
                 did: did(B),
-                access: AccessScope::Write,
+                access: AccessScope::Read,
             },
-            vec![write_key(B)],
+            vec![access_key(B)],
         ),
         (
             GovernanceAction::RevokeAccess {
                 did: did(B),
                 access: AccessScope::Both,
             },
-            vec![read_key(B), write_key(B)],
-        ),
-        (
-            GovernanceAction::RestoreAccess {
-                did: did(B),
-                capabilities: vec![Capability::MessagesRead],
-            },
-            vec![read_key(B)],
+            vec![access_key(B)],
         ),
         (
             GovernanceAction::RestoreAccess {
                 did: did(B),
                 capabilities: vec![Capability::MessagesWrite, Capability::MessagesRead],
             },
-            vec![read_key(B), write_key(B)],
+            vec![access_key(B)],
         ),
         (
             GovernanceAction::RestoreAccess {
                 did: did(B),
                 capabilities: vec![Capability::GovernanceVote],
             },
-            Vec::new(),
+            vec![access_key(B)],
         ),
     ] {
         assert_eq!(conflict_keys(&action), keys, "{}", action.variant_name());
@@ -1878,6 +1855,8 @@ fn every_action_outside_the_conflict_table_holds_no_key() {
         "RemoveMember",
         "AddMember",
         "ModifyCeiling",
+        "SuspendCapability",
+        "SuspendAccess",
         "RevokeAccess",
         "RestoreAccess",
     ];
@@ -1904,10 +1883,7 @@ fn after_change_role_of_b() -> BoxResult<GovernanceState> {
 fn a_change_role_anchored_at_an_executed_change_role_conflicts() -> TestResult {
     let state = after_change_role_of_b()?;
     let action = change_role(B, "observer");
-    assert_eq!(
-        state.conflicts(GovernanceChange::Action(&action), 3),
-        Some(changed(role_key(B), 3))
-    );
+    assert_eq!(state.conflicts(&action, 3), Some(changed(role_key(B), 3)));
     Ok(())
 }
 
@@ -1915,10 +1891,7 @@ fn a_change_role_anchored_at_an_executed_change_role_conflicts() -> TestResult {
 fn a_change_role_anchored_before_an_executed_change_role_conflicts() -> TestResult {
     let state = after_change_role_of_b()?;
     let action = change_role(B, "observer");
-    assert_eq!(
-        state.conflicts(GovernanceChange::Action(&action), 2),
-        Some(changed(role_key(B), 3))
-    );
+    assert_eq!(state.conflicts(&action, 2), Some(changed(role_key(B), 3)));
     Ok(())
 }
 
@@ -1926,7 +1899,7 @@ fn a_change_role_anchored_before_an_executed_change_role_conflicts() -> TestResu
 fn a_change_role_anchored_after_an_executed_change_role_does_not_conflict() -> TestResult {
     let state = after_change_role_of_b()?;
     let action = change_role(B, "observer");
-    assert_eq!(state.conflicts(GovernanceChange::Action(&action), 4), None);
+    assert_eq!(state.conflicts(&action, 4), None);
     Ok(())
 }
 
@@ -1937,13 +1910,13 @@ fn an_action_naming_a_member_that_rejoined_at_or_after_its_anchor_conflicts() ->
     state.apply_leaf(&joined(4, B, "member")?)?;
     let action = GovernanceAction::SuspendAccess { did: did(B) };
     assert_eq!(
-        state.conflicts(GovernanceChange::Action(&action), 4),
+        state.conflicts(&action, 4),
         Some(GovernanceConflict::Rejoined {
             member: B.to_owned(),
             member_since: 4
         })
     );
-    assert_eq!(state.conflicts(GovernanceChange::Action(&action), 5), None);
+    assert_eq!(state.conflicts(&action, 5), None);
     Ok(())
 }
 
@@ -1952,7 +1925,7 @@ fn an_action_naming_a_member_anchored_before_its_reset_does_not_conflict() -> Te
     let mut state = threshold_roster()?;
     state.apply_leaf(&reset(3, B)?)?;
     let action = change_role(B, "observer");
-    assert_eq!(state.conflicts(GovernanceChange::Action(&action), 2), None);
+    assert_eq!(state.conflicts(&action, 2), None);
     Ok(())
 }
 
@@ -1964,59 +1937,33 @@ fn a_modify_ceiling_conflicts_through_the_ceiling_key() -> TestResult {
     };
     state.apply_leaf(&executed(3, 1, &ceiling_change)?)?;
     assert_eq!(
-        state.conflicts(GovernanceChange::Action(&ceiling_change), 3),
+        state.conflicts(&ceiling_change, 3),
         Some(changed(GovernanceConflictKey::Ceiling, 3))
     );
     let unrelated = change_role(B, "voter");
-    assert_eq!(
-        state.conflicts(GovernanceChange::Action(&unrelated), 3),
-        None
-    );
+    assert_eq!(state.conflicts(&unrelated, 3), None);
     Ok(())
 }
 
 #[test]
-fn a_read_revocation_conflicts_through_the_read_key_only() -> TestResult {
+fn a_revocation_conflicts_through_the_access_key_whatever_its_scope() -> TestResult {
     let mut state = threshold_roster()?;
     let read = GovernanceAction::RevokeAccess {
         did: did(B),
         access: AccessScope::Read,
     };
     state.apply_leaf(&executed(3, 1, &read)?)?;
-    assert_eq!(
-        state.conflicts(GovernanceChange::Action(&read), 3),
-        Some(changed(read_key(B), 3))
-    );
     let write = GovernanceAction::RevokeAccess {
         did: did(B),
         access: AccessScope::Write,
     };
-    assert_eq!(state.conflicts(GovernanceChange::Action(&write), 3), None);
+    assert_eq!(state.conflicts(&write, 3), Some(changed(access_key(B), 3)));
+    assert_eq!(state.conflicts(&write, 4), None);
     Ok(())
 }
 
 #[test]
-fn a_write_revocation_conflicts_through_the_write_key_only() -> TestResult {
-    let mut state = threshold_roster()?;
-    let write = GovernanceAction::RevokeAccess {
-        did: did(B),
-        access: AccessScope::Write,
-    };
-    state.apply_leaf(&executed(3, 1, &write)?)?;
-    assert_eq!(
-        state.conflicts(GovernanceChange::Action(&write), 3),
-        Some(changed(write_key(B), 3))
-    );
-    let read = GovernanceAction::RevokeAccess {
-        did: did(B),
-        access: AccessScope::Read,
-    };
-    assert_eq!(state.conflicts(GovernanceChange::Action(&read), 3), None);
-    Ok(())
-}
-
-#[test]
-fn each_of_the_four_member_changes_sets_member_key_and_it_survives_departure() -> TestResult {
+fn each_member_change_sets_member_key_and_it_survives_departure() -> TestResult {
     let mut state = threshold_roster()?;
     state.apply_leaf(&joined(3, D, "member")?)?;
     assert_eq!(state.change_seq(&member_key(D)), Some(3));
@@ -2060,7 +2007,7 @@ fn an_add_member_anchored_at_or_below_an_executed_remove_conflicts() -> TestResu
     let action = add_member(D);
     for anchor in [4, 5] {
         assert_eq!(
-            state.conflicts(GovernanceChange::Action(&action), anchor),
+            state.conflicts(&action, anchor),
             Some(changed(member_key(D), 5))
         );
     }
@@ -2070,10 +2017,7 @@ fn an_add_member_anchored_at_or_below_an_executed_remove_conflicts() -> TestResu
 #[test]
 fn an_add_member_anchored_after_an_executed_remove_does_not_conflict() -> TestResult {
     let state = after_removal_of_d()?;
-    assert_eq!(
-        state.conflicts(GovernanceChange::Action(&add_member(D)), 6),
-        None
-    );
+    assert_eq!(state.conflicts(&add_member(D), 6), None);
     Ok(())
 }
 
@@ -2086,30 +2030,16 @@ fn after_departure_of_d() -> BoxResult<GovernanceState> {
 }
 
 #[test]
-fn a_device_add_loses_to_a_departure_at_or_after_its_anchor() -> TestResult {
-    let state = after_departure_of_d()?;
-    assert_eq!(
-        state.conflicts(GovernanceChange::DeviceAdd(D), 4),
-        Some(changed(member_key(D), 4))
-    );
-    assert_eq!(state.conflicts(GovernanceChange::DeviceAdd(D), 5), None);
-    Ok(())
-}
-
-#[test]
 fn an_add_member_loses_to_a_departure_at_or_after_its_anchor() -> TestResult {
     let state = after_departure_of_d()?;
     let action = add_member(D);
-    assert_eq!(
-        state.conflicts(GovernanceChange::Action(&action), 4),
-        Some(changed(member_key(D), 4))
-    );
-    assert_eq!(state.conflicts(GovernanceChange::Action(&action), 5), None);
+    assert_eq!(state.conflicts(&action, 4), Some(changed(member_key(D), 4)));
+    assert_eq!(state.conflicts(&action, 5), None);
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Economic policy hash (SCP-335 criteria 15 and 16)
+// Economic policy hash (RCTX-062 criteria 1 and 7)
 // ---------------------------------------------------------------------------
 
 /// `economic_policy_hash` of a context with no economic policy: SHA-256 of

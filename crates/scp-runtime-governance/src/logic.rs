@@ -589,9 +589,9 @@ fn dispatch_enforcement_action(
             // (the member temporarily lacks a capability they will regain, the
             // safe direction). We deliberately do NOT diff capability sets to
             // detect demotion-vs-promotion; unconditional `true` is sound and
-            // simpler. (The SHRINK-only suspension prune that
-            // `system_assign_role` also runs is incidental — it rolls back in
-            // lockstep with the same-persist assignment replacement.)
+            // simpler. `system_assign_role` writes only the assignment and
+            // leaves every suspension in place
+            // (`07-trust-validation-and-capabilities.md` §7.2.2).
             EnforcementOutcome {
                 success: enforce_assign_role(
                     role_state, member_did, to_role, clock, obligation, context_id,
