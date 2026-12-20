@@ -33,3 +33,18 @@ pub mod trust;
 
 // Re-export the MLS module's primary types at the crate level for convenience.
 pub use crypto::mls;
+
+/// The control for the exit ban this crate's `clippy.toml` copies from the
+/// root file (persistence spec §17.6, Connections at Process Exit): clippy
+/// reports the reference below, so the expectation is met, and a copy that
+/// loses the entry fails the lint run with `unfulfilled_lint_expectations`.
+#[cfg(test)]
+mod exit_ban_control {
+    #[test]
+    fn the_exit_ban_reports_process_exit() {
+        // Taken as a value, never called.
+        #[expect(clippy::disallowed_methods)]
+        let exit: fn(i32) -> ! = std::process::exit;
+        std::hint::black_box(exit);
+    }
+}

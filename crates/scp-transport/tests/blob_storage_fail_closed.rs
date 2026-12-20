@@ -45,7 +45,7 @@ async fn sqlite_blob_open_at_unusable_path_fails_closed_with_internal() {
     let (_tmp, path) = path_under_a_regular_file("blobs.db");
 
     let result = BlobStorageBackend::sqlite(
-        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct"),
         &path,
     )
     .await;
@@ -77,7 +77,7 @@ async fn sqlite_blob_open_on_corrupt_file_fails_closed_with_internal() {
     std::fs::write(&path, vec![0x5Au8; 8192]).expect("write non-database bytes");
 
     let result = BlobStorageBackend::sqlite(
-        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct"),
         &path,
     )
     .await;

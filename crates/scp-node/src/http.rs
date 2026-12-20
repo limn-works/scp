@@ -1658,10 +1658,11 @@ mod tests {
     async fn webpush_role(
         dir: &std::path::Path,
     ) -> (scp_transport::relay::push_gate::PushRole, String) {
+        use scp_sqlite_pools::AtRest;
         use scp_transport::relay::push::{VapidSubject, WebPushConfig, WebPushSender};
         use scp_transport::relay::push_endpoint::{Nat64Prefixes, OwnAddresses};
         use scp_transport::relay::push_gate::{PushProviders, PushRole, PushSenders};
-        use scp_transport::relay::push_store::{PushRegistrationStore, PushStoreAtRest};
+        use scp_transport::relay::push_store::PushRegistrationStore;
 
         let sender = WebPushSender::new(WebPushConfig {
             vapid_key: scp_crypto::p256::P256SecretKey::from_scalar_bytes(&[7; 32]).unwrap(),
@@ -1675,9 +1676,9 @@ mod tests {
             PushProviders {
                 store: PushRegistrationStore::open_sqlite(
                     &scp_sqlite_pools::ConnectionFence::new()
-                        .expect("the connection pool should construct"),
+                        .expect("the connection fence should construct"),
                     &dir.join("push.sqlite"),
-                    PushStoreAtRest::Unkeyed,
+                    AtRest::Unkeyed,
                 )
                 .await
                 .unwrap(),

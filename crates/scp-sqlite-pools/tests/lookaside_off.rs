@@ -8,7 +8,8 @@
 use std::ffi::c_int;
 
 use rusqlite::Connection;
-use scp_sqlite_pools::{ConnectionFence, LookasideUse, ffi, lookaside_use, open, open_in_memory};
+use rusqlite::ffi;
+use scp_sqlite_pools::{ConnectionFence, LookasideUse, lookaside_use, open};
 
 const NO_LOOKASIDE: LookasideUse = LookasideUse {
     slots_high_water: 0,
@@ -50,9 +51,14 @@ fn raw_lookaside_use(conn: &Connection) -> LookasideUse {
 
 #[test]
 fn file_connection_serves_nothing_from_lookaside() {
-    let pool = ConnectionFence::new().expect("the pool should construct");
+    let pool = ConnectionFence::new().expect("the fence should construct");
     let dir = tempfile::tempdir().expect("tempdir should succeed");
-    let guarded = open(&pool, &dir.path().join("pools.db")).expect("open should succeed");
+    let guarded = open(scp_sqlite_pools::OpenConfig {
+        fence: &pool,
+        location: scp_sqlite_pools::Location::File(&dir.path().join("pools.db")),
+        at_rest: scp_sqlite_pools::AtRest::Unkeyed,
+    })
+    .expect("open should succeed");
     let conn = guarded.lock().expect("the connection should lock");
     key_and_insert(&conn);
     let reported = lookaside_use(&conn).expect("status should read");
@@ -86,8 +92,13 @@ fn default_connection_serves_from_lookaside() {
 
 #[test]
 fn in_memory_connection_serves_nothing_from_lookaside() {
-    let pool = ConnectionFence::new().expect("the pool should construct");
-    let guarded = open_in_memory(&pool).expect("open_in_memory should succeed");
+    let pool = ConnectionFence::new().expect("the fence should construct");
+    let guarded = open(scp_sqlite_pools::OpenConfig {
+        fence: &pool,
+        location: scp_sqlite_pools::Location::Memory,
+        at_rest: scp_sqlite_pools::AtRest::Unkeyed,
+    })
+    .expect("an in-memory open should succeed");
     let conn = guarded.lock().expect("the connection should lock");
     key_and_insert(&conn);
     let reported = lookaside_use(&conn).expect("status should read");

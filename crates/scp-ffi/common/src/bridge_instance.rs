@@ -7534,7 +7534,7 @@ pub(crate) mod tests {
         let storage = Arc::new(
             scp_platform::sqlite::SqliteStorage::new(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 dir,
                 &SQLITE_TEST_KEY,
             )
@@ -7589,7 +7589,7 @@ pub(crate) mod tests {
         drop(
             scp_platform::sqlite::SqliteStorage::new(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 &dir,
                 &SQLITE_TEST_KEY,
             )
@@ -7632,7 +7632,7 @@ pub(crate) mod tests {
 
         let reopen = scp_platform::sqlite::SqliteStorage::new(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &dir,
             &SQLITE_TEST_KEY,
         );
@@ -7651,7 +7651,7 @@ pub(crate) mod tests {
         let reopen = loop {
             match scp_platform::sqlite::SqliteStorage::new(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 &dir,
                 &SQLITE_TEST_KEY,
             ) {
@@ -7689,7 +7689,7 @@ pub(crate) mod tests {
         );
         let reopened = scp_platform::sqlite::SqliteStorage::new(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &dir,
             &SQLITE_TEST_KEY,
         )

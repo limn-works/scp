@@ -2178,7 +2178,7 @@ mod monotonic_seq_crash_safety_tests {
         {
             let storage = SqliteStorage::new(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 dir.path(),
                 &key,
             )
@@ -2202,7 +2202,7 @@ mod monotonic_seq_crash_safety_tests {
         //     is reloaded purely from durable storage. ---
         let storage2 = SqliteStorage::new(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             dir.path(),
             &key,
         )

@@ -41,10 +41,11 @@ use scp_identity::dht::SequenceStore;
 use scp_node::{DhtMode, IdentitySource, Node, NodeConfig, PushSlot, Reach, TlsMode};
 use scp_platform::EncryptedStorage;
 use scp_platform::sqlite::{SqliteKeyCustody, SqliteStorage};
+use scp_sqlite_pools::AtRest;
 use scp_sqlite_pools::ConnectionFence;
 use scp_transport::native::server::RelayServer;
 use scp_transport::native::storage::BlobStorageBackend;
-use scp_transport::relay::push_store::{PushRegistrationStore, PushStoreAtRest};
+use scp_transport::relay::push_store::PushRegistrationStore;
 use scp_transport::{shutdown, startup};
 
 // ---------------------------------------------------------------------------
@@ -302,8 +303,9 @@ ENVIRONMENT VARIABLES:
 /// A run that stopped on a failure it already logged; [`main`] exits 1 on it.
 ///
 /// No function in this binary calls `std::process::exit`: every failure returns
-/// here, so [`main`] shuts the runtime down and fences the connection pool
-/// before the process exits (spec §17.6, Connections at Process Exit).
+/// here, so [`main`] returns through `scp_sqlite_pools::run_executable`, which
+/// shuts the runtime down and fences every connection before the process
+/// exits (spec §17.6, Connections at Process Exit).
 struct Failed;
 
 /// The result of a step of a run.
@@ -767,9 +769,7 @@ async fn push_slot_from(
     };
     let path = storage_dir.join(PUSH_STORE_FILE);
     let store =
-        match PushRegistrationStore::open_sqlite(pool, &path, PushStoreAtRest::Keyed(storage_key))
-            .await
-        {
+        match PushRegistrationStore::open_sqlite(pool, &path, AtRest::Keyed(storage_key)).await {
             Ok(store) => store,
             Err(error) => {
                 return Err(startup::PushStartupError::NodeStoreOpen { path, error }.into());
@@ -995,11 +995,7 @@ const EPHEMERAL_STORE: &str = "in memory";
 /// still reachable on the opened port, the address is just not DHT-discoverable
 /// (share it out-of-band). `disabled` is valid with NAT probing on or off. See the
 /// startup banner.
-async fn run_self_host(
-    pool: &ConnectionFence,
-    storage_path: Option<&PathBuf>,
-    site_dir: Option<&PathBuf>,
-) -> Run {
+async fn run_self_host(storage_path: Option<&PathBuf>, site_dir: Option<&PathBuf>) -> Run {
     refuse_ignored_cloud_backend("--self-host", SELF_HOST_STORE)?;
     let port: u16 = logged(startup::env_or("SCP_NODE_SELF_HOST_PORT", 8443u16))?;
     let plaintext = self_host_plaintext();
@@ -1031,7 +1027,7 @@ async fn run_self_host(
         "SCP_NODE_SELF_HOST_REFRESH_SECS",
         // The default refresh interval is reach-independent; read it off a
         // throwaway `defaults(...)` (there is no whole-struct `Default` — M4).
-        scp_node::HostSiteConfig::defaults(Reach::Local, pool.clone())
+        scp_node::HostSiteConfig::defaults(Reach::Local)
             .refresh_interval
             .as_secs(),
     ))?
@@ -1059,7 +1055,6 @@ async fn run_self_host(
 
     let config = scp_node::HostSiteConfig {
         reach,
-        pool: pool.clone(),
         tls,
         dht: dht_mode,
         site_dir: site_dir.cloned(),
@@ -1194,7 +1189,7 @@ async fn run_node_with<
     // (that would re-introduce the SCP-CAPSEL-8002 anti-pattern the story kills,
     // and would break ephemeral mode's all-in-memory contract). Ephemeral mode
     // passes `ephemeral_blob_backend()` (in-memory, no persistence, env-ignoring);
-    // persistent mode passes `startup::storage_from_env(backend)` (durable, honors
+    // persistent mode passes `startup::storage_from_env(fence, backend)` (durable, honors
     // env). `startup::backend_choice_from_env` chose `backend` from
     // `SCP_RELAY_STORAGE_BACKEND`, which has no default.
     blob_storage: BlobStorageBackend,
@@ -1362,22 +1357,14 @@ fn install_metrics_recorder() -> axum::Router {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Exit status after a run panicked, matching the status Rust's runtime gives an
-/// uncaught panic.
-const PANIC_EXIT_STATUS: u8 = 101;
-
-/// How long [`main`] waits for the runtime's tasks before it fences the pool.
-/// Dropping the runtime instead would wait without bound for blocking tasks.
-const RUNTIME_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Builds the runtime and the connection pool, runs the selected mode, then
-/// shuts the runtime down and fences the pool before the process exits (spec
-/// §17.6, Connections at Process Exit).
+/// Parses the arguments, then runs the selected mode through
+/// [`scp_sqlite_pools::run_executable`], which builds the runtime and the
+/// connection fence, catches a panic, shuts the runtime down, and fences
+/// before `main` returns (spec §17.6, Connections at Process Exit).
 ///
 /// No path in this binary calls `std::process::exit`: a failure returns
-/// [`Failed`], and a panic is caught here, so the fence runs on every exit
-/// path. A connection still held when the fence's limit passes ends the
-/// process with status 70.
+/// [`Failed`], so the fence runs on every exit path. A connection still held
+/// when the fence's limit passes ends the process with status 70.
 fn main() -> ExitCode {
     let config = parse_args();
 
@@ -1396,39 +1383,16 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(e) => {
-            eprintln!("error: failed to build the tokio runtime: {e}");
-            return ExitCode::FAILURE;
+    scp_sqlite_pools::run_executable(|fence| async move {
+        match run(&config, &fence).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(Failed) => ExitCode::FAILURE,
         }
-    };
-    let pool = match ConnectionFence::new() {
-        Ok(pool) => pool,
-        Err(e) => {
-            eprintln!("error: failed to construct the SQLCipher connection pool: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime.block_on(run(&config, &pool))
-    }));
-    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
-    pool.fence_or_terminate();
-
-    match outcome {
-        Ok(Ok(())) => ExitCode::SUCCESS,
-        Ok(Err(Failed)) => ExitCode::FAILURE,
-        Err(_) => ExitCode::from(PANIC_EXIT_STATUS),
-    }
+    })
 }
 
-/// Runs the mode `config` selects, opening every `SQLCipher` store under `pool`.
-async fn run(config: &CliConfig, pool: &ConnectionFence) -> Run {
+/// Runs the mode `config` selects, opening every `SQLCipher` store under `fence`.
+async fn run(config: &CliConfig, fence: &ConnectionFence) -> Run {
     // --health: probe the appropriate bind address and exit.
     if config.health {
         let addr: SocketAddr = if config.relay_only {
@@ -1458,9 +1422,11 @@ async fn run(config: &CliConfig, pool: &ConnectionFence) -> Run {
     logged(startup::init_tracing())?;
 
     if config.relay_only {
-        run_relay_only(pool).await
+        run_relay_only(fence).await
     } else if config.self_host {
-        run_self_host(pool, config.storage_path.as_ref(), config.site_dir.as_ref()).await
+        // `host_site` opens the site's stores under a fence of its own and
+        // fences it before it returns (spec §17.6, Connections at Process Exit).
+        run_self_host(config.storage_path.as_ref(), config.site_dir.as_ref()).await
     } else if config.ephemeral {
         // Ephemeral mode wires in-memory subsystems (incl. the §17.17.3 in-memory
         // DHT nullifier), so it is compiled only under the `testing` feature
@@ -1476,7 +1442,7 @@ async fn run(config: &CliConfig, pool: &ConnectionFence) -> Run {
         };
         ran
     } else {
-        run_full_node_persistent(pool, config.storage_path.as_ref()).await
+        run_full_node_persistent(fence, config.storage_path.as_ref()).await
     }
 }
 
@@ -1612,11 +1578,8 @@ mod tests {
 
         // The store is keyed with the instance key: it opens with that key
         // and with no other, and not unkeyed.
-        PushRegistrationStore::open_sqlite(&pool, &path, PushStoreAtRest::Keyed(&key)).await?;
-        for other in [
-            PushStoreAtRest::Unkeyed,
-            PushStoreAtRest::Keyed(&[0xa5; 32]),
-        ] {
+        PushRegistrationStore::open_sqlite(&pool, &path, AtRest::Keyed(&key)).await?;
+        for other in [AtRest::Unkeyed, AtRest::Keyed(&[0xa5; 32])] {
             let opened = PushRegistrationStore::open_sqlite(&pool, &path, other).await;
             assert!(opened.is_err(), "{other:?} opened the keyed store");
         }

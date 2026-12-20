@@ -732,7 +732,7 @@ persistence_tests!(sqlite, {
     ProtocolRepository::new(
         SqliteStorage::new(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &dir_path,
             &key,
         )

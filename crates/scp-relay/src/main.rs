@@ -58,57 +58,26 @@ use std::process::ExitCode;
 use scp_sqlite_pools::ConnectionFence;
 use scp_transport::{shutdown, startup};
 
-/// Exit status after the run panicked, matching the status Rust's runtime
-/// gives an uncaught panic.
-const PANIC_EXIT_STATUS: u8 = 101;
-
-/// How long [`main`] waits for the runtime's tasks before it fences the pool.
-/// Dropping the runtime instead would wait without bound for blocking tasks.
-const RUNTIME_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Builds the runtime and the connection pool, runs the relay, then shuts the
-/// runtime down and fences the pool before the process exits (spec §17.6,
-/// Connections at Process Exit).
+/// Runs the relay through [`scp_sqlite_pools::run_executable`], which builds
+/// the runtime and the connection fence, catches a panic, shuts the runtime
+/// down, and fences before `main` returns (spec §17.6, Connections at Process
+/// Exit).
 ///
 /// No path in this binary calls `std::process::exit`: a failure returns
-/// [`Failed`], and a panic is caught here, so the fence runs on every exit
-/// path. A connection still held when the fence's limit passes ends the
-/// process with status 70.
+/// [`Failed`], so the fence runs on every exit path. A connection still held
+/// when the fence's limit passes ends the process with status 70.
 fn main() -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(e) => {
-            eprintln!("error: failed to build the tokio runtime: {e}");
-            return ExitCode::FAILURE;
+    scp_sqlite_pools::run_executable(|fence| async move {
+        match run(&fence).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(Failed) => ExitCode::FAILURE,
         }
-    };
-    let pool = match ConnectionFence::new() {
-        Ok(pool) => pool,
-        Err(e) => {
-            eprintln!("error: failed to construct the SQLCipher connection pool: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime.block_on(run(&pool))
-    }));
-    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
-    pool.fence_or_terminate();
-
-    match outcome {
-        Ok(Ok(())) => ExitCode::SUCCESS,
-        Ok(Err(Failed)) => ExitCode::FAILURE,
-        Err(_) => ExitCode::from(PANIC_EXIT_STATUS),
-    }
+    })
 }
 
 /// Runs the relay until SIGINT or SIGTERM, opening every `SQLCipher` store
-/// under `pool`.
-async fn run(pool: &ConnectionFence) -> Result<(), Failed> {
+/// under `fence`.
+async fn run(fence: &ConnectionFence) -> Result<(), Failed> {
     // Check for --health before initializing tracing (keep probe quiet).
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--health") {
@@ -128,7 +97,7 @@ async fn run(pool: &ConnectionFence) -> Result<(), Failed> {
     let backend = logged(startup::backend_choice_from_env("cloud-blobs"))?;
     let shutdown = logged(shutdown::shutdown_signal().map_err(startup::StartupError::from))?;
     let (handle, _local_addr, _storage) =
-        logged(startup::start_relay_from_env(pool, backend).await)?;
+        logged(startup::start_relay_from_env(fence, backend).await)?;
 
     // Start Prometheus metrics HTTP server on a separate port (#1467).
     let metrics_port = logged(startup::env_or("SCP_RELAY_METRICS_PORT", 9001u16))?;

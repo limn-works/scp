@@ -47,12 +47,15 @@ fn sqlite_storage_frees_no_block_holding_the_key() {
     // Positive control: before anything turns memory security on, a
     // statement holding the hex text frees blocks that still hold it, so the
     // recorder can see the key when a wipe is missing.
-    let pool =
-        scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct");
-    let control = scp_sqlite_pools::open_in_memory(&pool).expect("control connection should open");
+    // Every fenced open turns memory security on, so the control opens its
+    // connection unfenced, after the fence's construction made the process's
+    // configuration call; it closes before the test ends.
+    let fence =
+        scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct");
+    #[expect(clippy::disallowed_methods)]
+    let control =
+        scp_sqlite_pools::Connection::open_in_memory().expect("control connection should open");
     control
-        .lock()
-        .expect("the control connection should lock")
         .execute_batch(&format!("SELECT '{hex_key}';"))
         .expect("control statement should run");
     drop(control);
@@ -62,7 +65,7 @@ fn sqlite_storage_frees_no_block_holding_the_key() {
     );
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
-    let opened = SqliteStorage::new(&pool, dir.path(), KEY);
+    let opened = SqliteStorage::new(&fence, dir.path(), KEY);
     let refusal = opened.as_ref().err().map(|e| format!("{e:?}"));
     drop(opened);
 

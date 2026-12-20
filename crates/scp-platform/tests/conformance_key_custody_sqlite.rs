@@ -28,7 +28,7 @@ async fn make_sqlite_key_custody() -> SqliteKeyCustody {
     let _ = Box::leak(Box::new(dir));
     let key = [0xCDu8; 32];
     let storage = SqliteStorage::new(
-        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct"),
         &dir_path,
         &key,
     )

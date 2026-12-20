@@ -61,7 +61,8 @@ use std::sync::Arc;
 
 use scp_protocol::discovery::push::PushPlatform;
 use scp_sqlite_pools::{
-    ConnectionFence, GuardedConnection, OptionalExtension, TransactionBehavior, params,
+    AtRest, Connection, ConnectionFence, GuardedConnection, Location, OpenConfig,
+    OptionalExtension, TransactionBehavior, params,
 };
 use zeroize::Zeroizing;
 
@@ -264,6 +265,23 @@ pub enum PushStoreError {
         /// The store's path.
         path: std::path::PathBuf,
     },
+    /// The store refuses every operation: its connection fence has fenced at
+    /// process exit, or its connection is closed (spec §17.6, Connections at
+    /// Process Exit).
+    #[error("push store closed: its connection is fenced or closed")]
+    Closed,
+}
+
+impl From<scp_sqlite_pools::PoolsError> for PushStoreError {
+    /// The fence and a closed connection are [`PushStoreError::Closed`];
+    /// every other error is [`PushStoreError::Storage`] carrying its text.
+    fn from(e: scp_sqlite_pools::PoolsError) -> Self {
+        use scp_sqlite_pools::PoolsError;
+        match e {
+            PoolsError::ProcessExiting | PoolsError::Closed => Self::Closed,
+            other => Self::Storage(other.to_string()),
+        }
+    }
 }
 
 impl PushStoreError {
@@ -274,9 +292,9 @@ impl PushStoreError {
     ///   the skew window, so it gets the same code.
     /// - [`Self::LimitReached`]: `4064` `PUSH_REGISTRATION_LIMIT`.
     /// - [`Self::EmptyRoutingIds`]: `4060` `PUSH_REGISTRATION_REJECTED`.
-    /// - [`Self::Storage`] and the three file refusals: `5000`
-    ///   `INTERNAL_ERROR`. A store with an unsafe file never opens, so a
-    ///   running relay never answers with these.
+    /// - [`Self::Storage`], [`Self::Closed`] and the three file refusals:
+    ///   `5000` `INTERNAL_ERROR`. A store with an unsafe file never opens, so a
+    ///   running relay never answers with the file refusals.
     #[must_use]
     pub const fn wire_code(&self) -> u16 {
         use scp_relay_client::code;
@@ -285,6 +303,7 @@ impl PushStoreError {
             Self::LimitReached { .. } => code::PUSH_REGISTRATION_LIMIT,
             Self::EmptyRoutingIds => code::PUSH_REGISTRATION_REJECTED,
             Self::Storage(_)
+            | Self::Closed
             | Self::FileExposed { .. }
             | Self::NotAFile { .. }
             | Self::OwnerOnlyUnsupported { .. } => code::INTERNAL_ERROR,
@@ -326,37 +345,17 @@ pub enum PushRegistrationStore {
     InMemory(InMemoryPushStore),
 }
 
-/// How the SQLite push store protects its file at rest.
-///
-/// Both arms create the file with mode 0600 and refuse a file or sidecar that
-/// grants access to its group or to others.
-#[derive(Clone, Copy)]
-pub enum PushStoreAtRest<'a> {
-    /// No `SQLCipher` key, as for the relay blob store: §10.7.1 accepts that
-    /// the relay operator sees registrations and their tokens. `scp-relay`
-    /// and `scp-node --relay-only` open their store this way.
-    Unkeyed,
-    /// Keyed with an `SQLCipher` key under the regime of the instance's other
-    /// databases (`PRAGMA key` with the raw 32-byte key, 4096-byte pages,
-    /// 256,000 PBKDF2-HMAC-SHA512 iterations, HMAC-SHA512). A full node passes
-    /// its instance storage key, so the push store is protected like the
-    /// instance's own storage.
-    Keyed(&'a [u8; 32]),
-}
-
-impl std::fmt::Debug for PushStoreAtRest<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the key bytes.
-        f.write_str(match self {
-            Self::Unkeyed => "Unkeyed",
-            Self::Keyed(_) => "Keyed(..)",
-        })
-    }
-}
-
 impl PushRegistrationStore {
     /// Opens (or creates) the SQLite arm at `path`, protected at rest as
     /// `at_rest` says.
+    ///
+    /// The file and its sidecars are created with mode 0600 and refused when
+    /// they grant access to the group or to others, keyed or not.
+    /// [`AtRest::Unkeyed`] is as for the relay blob store: §10.7.1 accepts
+    /// that the relay operator sees registrations and their tokens, and
+    /// `scp-relay` and `scp-node --relay-only` open their store this way.
+    /// [`AtRest::Keyed`] takes the instance storage key, so a full node's push
+    /// store is protected like the instance's own storage.
     ///
     /// # Errors
     ///
@@ -365,6 +364,7 @@ impl PushRegistrationStore {
     ///   is not an owner-only regular file.
     /// - [`PushStoreError::Storage`] when the database cannot be opened, the
     ///   key does not open it, or its schema cannot be applied.
+    /// - [`PushStoreError::Closed`] once `fence` has begun fencing.
     ///
     /// The caller sees the failure; nothing falls back to another arm
     /// (SCP-CAPSEL-8001).
@@ -375,21 +375,19 @@ impl PushRegistrationStore {
     /// task scheduled on it. A blocking-pool task that panics, or a runtime
     /// that shuts down under it, is [`PushStoreError::Storage`].
     pub async fn open_sqlite(
-        pool: &ConnectionFence,
+        fence: &ConnectionFence,
         path: &Path,
-        at_rest: PushStoreAtRest<'_>,
+        at_rest: AtRest<'_>,
     ) -> Result<Self, PushStoreError> {
         let path = path.to_owned();
-        let pool = pool.clone();
+        let fence = fence.clone();
         let key = match at_rest {
-            PushStoreAtRest::Unkeyed => None,
-            PushStoreAtRest::Keyed(key) => Some(Zeroizing::new(*key)),
+            AtRest::Unkeyed => None,
+            AtRest::Keyed(key) => Some(Zeroizing::new(*key)),
         };
         let store = tokio::task::spawn_blocking(move || {
-            let at_rest = key
-                .as_ref()
-                .map_or(PushStoreAtRest::Unkeyed, |key| PushStoreAtRest::Keyed(key));
-            SqlitePushStore::open(&pool, &path, at_rest)
+            let at_rest = key.as_deref().map_or(AtRest::Unkeyed, AtRest::Keyed);
+            SqlitePushStore::open(&fence, &path, at_rest)
         })
         .await
         .map_err(|e| {
@@ -699,16 +697,19 @@ fn normalize(mut record: PushRegistrationRecord) -> Result<PushRegistrationRecor
 /// Its file and sidecars are owner-only (0600). A full node keys it with the
 /// instance storage key; a relay leaves it unkeyed, as for the relay blob
 /// store, because §10.7.1 accepts that the relay operator sees registrations
-/// and their tokens ([`PushStoreAtRest`]).
+/// and their tokens ([`PushRegistrationStore::open_sqlite`]).
+///
+/// Every operation first takes the store's async gate, then moves the owned
+/// permit into its blocking-pool task, so concurrent operations queue as
+/// parked tasks instead of as blocking-pool threads waiting on the
+/// connection's lock.
 #[derive(Clone)]
 pub struct SqlitePushStore {
+    /// Serializes the operations of this store and its clones; a permit lives
+    /// until its blocking-pool task returns.
+    gate: Arc<tokio::sync::Mutex<()>>,
     conn: Arc<GuardedConnection>,
 }
-
-/// The connection a pool's [`ConnectionGuard`](scp_sqlite_pools::ConnectionGuard)
-/// dereferences to; owner code names it only through the guard (spec §17.6,
-/// Connections at Process Exit).
-type Connection = <scp_sqlite_pools::ConnectionGuard<'static> as std::ops::Deref>::Target;
 
 impl std::fmt::Debug for SqlitePushStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -716,13 +717,8 @@ impl std::fmt::Debug for SqlitePushStore {
     }
 }
 
-fn storage(context: &str, e: &scp_sqlite_pools::Error) -> PushStoreError {
+fn storage(context: &str, e: &scp_sqlite_pools::SqliteError) -> PushStoreError {
     PushStoreError::Storage(format!("{context}: {e}"))
-}
-
-/// Maps a pool error to the store's error, keeping its text.
-fn pools_error(e: &scp_sqlite_pools::PoolsError) -> PushStoreError {
-    PushStoreError::Storage(e.to_string())
 }
 
 fn platform_from_tag(tag: u8) -> Result<PushPlatform, PushStoreError> {
@@ -1010,31 +1006,9 @@ fn prepare_owner_only(path: &Path) -> Result<(), PushStoreError> {
     })
 }
 
-/// Keys `conn` under the regime of the instance's other `SQLCipher`
-/// databases (`scp_platform`'s `SqliteStorage` and `native::combined`). Runs
-/// after memory security is confirmed, so `SQLCipher` wipes the blocks that
-/// held the key's hex text; the hex string and the statement are zeroized.
-fn apply_key(conn: &Connection, key: &[u8; 32]) -> Result<(), PushStoreError> {
-    let hex_key = Zeroizing::new(hex::encode(key));
-    let pragma_sql = Zeroizing::new(format!(
-        "PRAGMA key = \"x'{}'\";\n\
-         PRAGMA cipher_page_size = 4096;\n\
-         PRAGMA kdf_iter = 256000;\n\
-         PRAGMA cipher_hmac_algorithm = HMAC_SHA512;\n\
-         PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;",
-        hex_key.as_str()
-    ));
-    conn.execute_batch(&pragma_sql)
-        .map_err(|e| storage("key", &e))?;
-    // `PRAGMA key` succeeds whatever the key; the first page read is what
-    // fails on a wrong key, so read one here and name the cause.
-    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
-        .map_err(|e| storage("the key does not open the push store", &e))
-}
-
 impl SqlitePushStore {
     /// Opens (or creates) the store at `path`, with its connection tracked
-    /// by `pool`, which fences it at process exit (spec §17.6, Connections at
+    /// by `fence`, which fences it at process exit (spec §17.6, Connections at
     /// Process Exit).
     ///
     /// # Errors
@@ -1043,26 +1017,23 @@ impl SqlitePushStore {
     /// - [`PushStoreError::Storage`] when the database cannot be opened,
     ///   memory security cannot be confirmed, the key does not open it, or
     ///   the schema cannot be applied.
+    /// - [`PushStoreError::Closed`] once `fence` has begun fencing.
     pub fn open(
-        pool: &ConnectionFence,
+        fence: &ConnectionFence,
         path: &Path,
-        at_rest: PushStoreAtRest<'_>,
+        at_rest: AtRest<'_>,
     ) -> Result<Self, PushStoreError> {
         prepare_owner_only(path)?;
-        let guarded = scp_sqlite_pools::open(pool, path).map_err(|e| pools_error(&e))?;
-        let conn = guarded.lock().map_err(|e| pools_error(&e))?;
-        // The connection is a SQLCipher connection (`bundled-sqlcipher`).
-        // `cipher_memory_security` wipes every block SQLCipher frees, under the
-        // conditions `scp_sqlite_pools` checked before returning it (spec
-        // §17.6); the pragma runs alone and is read back before the first
-        // statement that reads a page, as in `native::sqlite_blob`.
-        conn.execute_batch("PRAGMA cipher_memory_security = ON;")
-            .map_err(|e| storage("pragma", &e))?;
-        scp_sqlite_pools::require_memory_security(&conn)
-            .map_err(|e| PushStoreError::Storage(e.to_string()))?;
-        if let PushStoreAtRest::Keyed(key) = at_rest {
-            apply_key(&conn, key)?;
-        }
+        // The open refuses unless SQLite's reuse paths are off, turns memory
+        // security on and reads it back before the first statement that
+        // reads a page, and keys a keyed store under the instance's regime
+        // (spec §17.6, `SQLCipher` configuration).
+        let guarded = scp_sqlite_pools::open(OpenConfig {
+            fence,
+            location: Location::File(path),
+            at_rest,
+        })?;
+        let conn = guarded.lock()?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -1103,24 +1074,30 @@ impl SqlitePushStore {
         .map_err(|e| storage("schema", &e))?;
         drop(conn);
         Ok(Self {
+            gate: Arc::new(tokio::sync::Mutex::new(())),
             conn: Arc::new(guarded),
         })
     }
 
     /// Runs `f` on the connection on tokio's blocking pool, so no `SQLite`
-    /// call runs on an async worker thread. The blocking-pool thread takes the
-    /// connection lock and holds it until `f` returns, even when the caller
-    /// stops waiting, so a transaction always commits or rolls back whole.
-    /// Once the pool's exit fence has begun, the lock refuses and `f` does
-    /// not run (spec §17.6, Connections at Process Exit).
+    /// call runs on an async worker thread. The task first takes the store's
+    /// gate and moves the owned permit into the blocking-pool closure, so
+    /// waiting operations park instead of occupying blocking-pool threads.
+    /// The blocking-pool thread takes the connection lock and holds it until
+    /// `f` returns, even when the caller stops waiting, so a transaction
+    /// always commits or rolls back whole. Once the store's fence has begun,
+    /// the lock refuses with [`PushStoreError::Closed`] and `f` does not run
+    /// (spec §17.6, Connections at Process Exit).
     async fn with_conn<T, F>(&self, f: F) -> Result<T, PushStoreError>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, PushStoreError> + Send + 'static,
     {
+        let permit = Arc::clone(&self.gate).lock_owned().await;
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let mut guard = conn.lock().map_err(|e| pools_error(&e))?;
+            let _permit = permit;
+            let mut guard = conn.lock()?;
             f(&mut guard)
         })
         .await
@@ -1806,7 +1783,7 @@ mod tests {
         let store = PushRegistrationStore::open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()?,
             &dir.path().join("push.db"),
-            PushStoreAtRest::Unkeyed,
+            AtRest::Unkeyed,
         )
         .await?;
         assert_eq!(arm_name(&store), "sqlite");
@@ -1835,6 +1812,75 @@ mod tests {
         );
         assert_eq!(PushStoreError::EmptyRoutingIds.wire_code(), 4060);
         assert_eq!(PushStoreError::Storage(String::new()).wire_code(), 5000);
+        assert_eq!(PushStoreError::Closed.wire_code(), 5000);
+    }
+
+    /// Once the store's fence has fenced, every operation reports the typed
+    /// closed-store error without running `SQLCipher` code (spec §17.6,
+    /// Connections at Process Exit).
+    #[tokio::test]
+    async fn operations_after_the_exit_fence_report_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("push.db");
+        let store = scp_sqlite_pools::run_fenced(|fence| async move {
+            let store = PushRegistrationStore::open_sqlite(&fence, &path, AtRest::Unkeyed).await?;
+            store.upsert(record_with(b"t1")).await?;
+            Ok::<_, PushStoreError>(store)
+        })
+        .await??;
+        assert!(matches!(
+            store.upsert(record_with(b"t2")).await,
+            Err(PushStoreError::Closed)
+        ));
+        assert!(matches!(
+            store.get(&record_with(b"t1").key()).await,
+            Err(PushStoreError::Closed)
+        ));
+        Ok(())
+    }
+
+    /// While another operation of the store holds its gate and its
+    /// connection, a waiting operation parks on the gate and leaves the
+    /// blocking pool free: with one blocking thread, a probe task on that pool
+    /// finishes inside 100 ms while the holder keeps the connection for 300 ms.
+    #[test]
+    fn a_waiting_operation_leaves_the_blocking_pool_free() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()?;
+        let dir = tempfile::tempdir()?;
+        let fence = scp_sqlite_pools::ConnectionFence::new()?;
+        let store = SqlitePushStore::open(&fence, &dir.path().join("push.db"), AtRest::Unkeyed)?;
+        let (held, wait_held) = std::sync::mpsc::channel();
+        let probe_finished = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _gate = store.gate.blocking_lock();
+                let _conn = store.conn.lock();
+                let _ = held.send(());
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            });
+            wait_held.recv()?;
+            Ok::<_, Box<dyn std::error::Error>>(runtime.block_on(async {
+                let waiting = store.clone();
+                let operation =
+                    tokio::spawn(async move { waiting.get(&record_with(b"t1").key()).await });
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let probe = tokio::task::spawn_blocking(|| ());
+                let finished = tokio::time::timeout(std::time::Duration::from_millis(100), probe)
+                    .await
+                    .is_ok();
+                let _ = operation.await;
+                finished
+            }))
+        })?;
+        assert!(
+            probe_finished,
+            "the waiting operation held the only blocking thread"
+        );
+        Ok(())
     }
 
     /// A record carrying `token` on one routing ID.
@@ -1870,7 +1916,7 @@ mod tests {
         let store = PushRegistrationStore::open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()?,
             &path,
-            PushStoreAtRest::Unkeyed,
+            AtRest::Unkeyed,
         )
         .await?;
         store.upsert(record_with(b"device-token")).await?;
@@ -1900,7 +1946,7 @@ mod tests {
             PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()?,
                 &path,
-                PushStoreAtRest::Unkeyed
+                AtRest::Unkeyed
             )
             .await
             .err(),
@@ -1918,7 +1964,7 @@ mod tests {
             PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()?,
                 &path,
-                PushStoreAtRest::Unkeyed
+                AtRest::Unkeyed
             )
             .await
             .err(),
@@ -1934,7 +1980,7 @@ mod tests {
             PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()?,
                 &link,
-                PushStoreAtRest::Unkeyed
+                AtRest::Unkeyed
             )
             .await
             .err(),
@@ -1956,7 +2002,7 @@ mod tests {
         let store = PushRegistrationStore::open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()?,
             &keyed,
-            PushStoreAtRest::Keyed(&key),
+            AtRest::Keyed(&key),
         )
         .await?;
         store.upsert(record_with(TOKEN)).await?;
@@ -1964,7 +2010,7 @@ mod tests {
         let reopened = PushRegistrationStore::open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()?,
             &keyed,
-            PushStoreAtRest::Keyed(&key),
+            AtRest::Keyed(&key),
         )
         .await?;
         assert_eq!(
@@ -1972,10 +2018,7 @@ mod tests {
             Some(record_with(TOKEN))
         );
         drop(reopened);
-        for other in [
-            PushStoreAtRest::Unkeyed,
-            PushStoreAtRest::Keyed(&[0x43; 32]),
-        ] {
+        for other in [AtRest::Unkeyed, AtRest::Keyed(&[0x43; 32])] {
             assert!(
                 matches!(
                     PushRegistrationStore::open_sqlite(
@@ -2004,7 +2047,7 @@ mod tests {
         let store = PushRegistrationStore::open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()?,
             &plain,
-            PushStoreAtRest::Unkeyed,
+            AtRest::Unkeyed,
         )
         .await?;
         store.upsert(record_with(TOKEN)).await?;
@@ -2054,7 +2097,7 @@ mod tests {
             PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()?,
                 &path,
-                PushStoreAtRest::Keyed(&key),
+                AtRest::Keyed(&key),
             ),
             || path.exists(),
         ))?;

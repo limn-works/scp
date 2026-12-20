@@ -282,6 +282,25 @@ pub enum StorageError {
     /// An internal storage error occurred.
     #[error("internal error: {0}")]
     Internal(String),
+
+    /// The store refuses every operation: its connection fence has fenced at
+    /// process exit, or its connection is closed (spec §17.6, Connections at
+    /// Process Exit).
+    #[error("storage closed: the store's connection is fenced or closed")]
+    Closed,
+}
+
+#[cfg(any(feature = "sqlite-blob", feature = "combined"))]
+impl From<scp_sqlite_pools::PoolsError> for StorageError {
+    /// The fence and a closed connection are [`StorageError::Closed`]; every
+    /// other error is [`StorageError::Internal`] carrying its text.
+    fn from(e: scp_sqlite_pools::PoolsError) -> Self {
+        use scp_sqlite_pools::PoolsError;
+        match e {
+            PoolsError::ProcessExiting | PoolsError::Closed => Self::Closed,
+            other => Self::Internal(other.to_string()),
+        }
+    }
 }
 
 /// Blob metadata without the body. Returned by streaming operations
@@ -1500,7 +1519,7 @@ mod tests {
             "sqlite",
             BlobStorageBackend::sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 &path,
             ),
             &path,
@@ -1527,7 +1546,7 @@ mod tests {
             "combined",
             BlobStorageBackend::combined(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 &node_dir,
                 &[0x5A; 32],
             ),

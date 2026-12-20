@@ -4194,10 +4194,11 @@ mod tests {
     /// A push slot whose only sender is a `WebPush` sender with an unresolved
     /// own-address set, over a SQLite store at `dir/push.sqlite`.
     async fn webpush_slot(dir: &std::path::Path) -> crate::config::PushSlot {
+        use scp_sqlite_pools::AtRest;
         use scp_transport::relay::push::{VapidSubject, WebPushConfig, WebPushSender};
         use scp_transport::relay::push_endpoint::{Nat64Prefixes, OwnAddresses};
         use scp_transport::relay::push_gate::PushSenders;
-        use scp_transport::relay::push_store::{PushRegistrationStore, PushStoreAtRest};
+        use scp_transport::relay::push_store::PushRegistrationStore;
 
         let sender = WebPushSender::new(WebPushConfig {
             vapid_key: scp_crypto::p256::P256SecretKey::random(&mut rand::rngs::OsRng),
@@ -4209,9 +4210,9 @@ mod tests {
         crate::config::PushSlot::Enabled(Box::new(crate::NodePushProviders {
             store: PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 &dir.join("push.sqlite"),
-                PushStoreAtRest::Unkeyed,
+                AtRest::Unkeyed,
             )
             .await
             .unwrap(),

@@ -1,5 +1,5 @@
 //! A process whose main thread calls C `exit` from inside a tokio
-//! `block_on` while it holds a pool connection's guard exits 0: the fence
+//! `block_on` while it holds a fenced connection's guard exits 0: the fence
 //! skips the lock the exiting thread holds, and reads no Rust thread-local,
 //! which the main thread may already have destroyed when the handler runs
 //! (spec §17.6, Connections at Process Exit).
@@ -7,28 +7,31 @@
 //! libtest runs every test on a thread it spawns, so this target sets
 //! `harness = false` and runs the case on the real main thread. It answers
 //! the libtest listing that `cargo nextest` asks for, so nextest runs it as
-//! one test.
+//! one test. The fence registers no exit handler on Windows, so there the
+//! target compiles to an empty `main` that lists no test.
 
-#![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
+#![cfg_attr(unix, allow(clippy::unwrap_used, clippy::expect_used, unsafe_code))]
 
-use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
-use std::process::{Command, ExitCode};
-use std::time::Duration;
+#[cfg(unix)]
+#[path = "support/keyed.rs"]
+mod keyed;
 
-use scp_sqlite_pools::{ConnectionFence, ConnectionGuard, GuardedConnection, open, params};
+#[cfg(not(unix))]
+fn main() {}
 
+#[cfg(unix)]
 const NAME: &str = "exit_on_a_main_thread_holding_a_guard";
 /// The variable that carries the child's scratch directory; its presence
 /// makes this process the child.
+#[cfg(unix)]
 const DIR_VAR: &str = "SCP_EXIT_ON_MAIN_THREAD_DIR";
+#[cfg(unix)]
 const RUNS: usize = 50;
 
-const KEY: &str =
-    "PRAGMA key = \"x'000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'\";";
+#[cfg(unix)]
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
 
-fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--list") {
         // `--ignored` lists ignored tests, and this target has none.
@@ -38,7 +41,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if let Some(dir) = std::env::var_os(DIR_VAR) {
-        child(Path::new(&dir));
+        child(std::path::Path::new(&dir));
     }
     // A positional argument is a test-name filter; skip on a mismatch.
     let exact = args.iter().any(|a| a == "--exact");
@@ -58,9 +61,12 @@ fn main() -> ExitCode {
     parent()
 }
 
-/// Runs the child `RUNS` times and requires exit status 0, by no signal, from
-/// each.
-fn parent() -> ExitCode {
+/// Runs the child `RUNS` times and requires exit status 0 from each; a signal
+/// leaves no status code.
+#[cfg(unix)]
+fn parent() -> std::process::ExitCode {
+    use std::process::{Command, ExitCode};
+
     println!("running 1 test");
     let exe = std::env::current_exe().expect("current_exe");
     let mut failures = Vec::new();
@@ -70,11 +76,10 @@ fn parent() -> ExitCode {
             .env(DIR_VAR, dir.path())
             .output()
             .expect("spawn the test binary");
-        if output.status.code() != Some(0) || output.status.signal().is_some() {
+        if output.status.code() != Some(0) {
             failures.push(format!(
-                "status {:?} (signal {:?})\nstderr:\n{}",
-                output.status.code(),
-                output.status.signal(),
+                "status {:?}\nstderr:\n{}",
+                output.status,
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
@@ -95,44 +100,36 @@ fn parent() -> ExitCode {
 
 /// On the main thread: opens a keyed store, enters a runtime, takes a guard,
 /// writes, and calls `exit(0)` while holding it.
-fn child(dir: &Path) -> ! {
-    let pool = ConnectionFence::new().expect("the pool should construct");
-    let conn = open_keyed(&pool, &dir.join("scp.db"));
+#[cfg(unix)]
+fn child(dir: &std::path::Path) -> ! {
+    let fence = scp_sqlite_pools::ConnectionFence::new().expect("the fence should construct");
+    let conn = keyed::open_keyed(
+        &fence,
+        &dir.join("scp.db"),
+        std::time::Duration::from_secs(5),
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("the runtime should build");
     runtime.block_on(async { write_then_exit_holding(&conn.lock().expect("the guard")) })
 }
 
-fn open_keyed(pool: &ConnectionFence, path: &Path) -> GuardedConnection {
-    let conn = open(pool, path).expect("open should succeed");
-    {
-        let guard = conn.lock().expect("the new connection should lock");
-        guard
-            .execute_batch("PRAGMA cipher_memory_security = ON;")
-            .expect("the pragma should run");
-        scp_sqlite_pools::require_memory_security(&guard).expect("memory security should be on");
-        guard.execute_batch(KEY).expect("the key should apply");
-        guard
-            .busy_timeout(Duration::from_secs(5))
-            .expect("the busy timeout should set");
-        guard
-            .execute_batch(
-                "PRAGMA journal_mode = WAL;\n\
-                 CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB NOT NULL);",
-            )
-            .expect("the schema should apply");
-    }
-    conn
-}
-
 /// Writes one row through `guard`, then calls C `exit(0)` while the calling
 /// thread still holds it.
-fn write_then_exit_holding(guard: &ConnectionGuard<'_>) -> ! {
+#[cfg(unix)]
+fn write_then_exit_holding(guard: &scp_sqlite_pools::ConnectionGuard<'_>) -> ! {
     guard
-        .execute("INSERT INTO t (b) VALUES (?1)", params![vec![3_u8; 32]])
+        .execute(
+            "INSERT INTO t (b) VALUES (?1)",
+            scp_sqlite_pools::params![vec![3_u8; 32]],
+        )
         .expect("the insert should run");
+    // The test must reach the C exit handlers from a thread that holds a
+    // guard, which is what the ban on `libc::exit` exists to stop elsewhere.
     // SAFETY: `exit` runs the exit handlers and ends the process; the guard
     // this thread holds is never released.
-    unsafe { libc::exit(0) }
+    #[expect(clippy::disallowed_methods)]
+    unsafe {
+        libc::exit(0)
+    }
 }

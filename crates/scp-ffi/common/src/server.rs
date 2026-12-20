@@ -1056,13 +1056,13 @@ async fn create_blob_parent(path: &Path) -> Result<(), ServerError> {
 /// The directory creation and the database open both run on tokio's
 /// blocking pool.
 ///
-/// A `Sqlite` backend opens under `pool`, the instance store's pool, so the
+/// A `Sqlite` backend opens under `fence`, the instance store's fence, so the
 /// instance's connections share one exit fence (spec §17.6, Connections at
-/// Process Exit). An instance whose store is in memory has no pool, and this
-/// node constructs its own.
+/// Process Exit). An instance whose store is in memory has no fence, and this
+/// node constructs its own once the blob directory exists.
 async fn open_blob_backend(
     backend: &FfiBlobBackend,
-    pool: Option<scp_sqlite_pools::ConnectionFence>,
+    fence: Option<scp_sqlite_pools::ConnectionFence>,
 ) -> Result<BlobStorageBackend, ServerError> {
     Ok(match backend {
         FfiBlobBackend::InMemory {} => BlobStorageBackend::in_memory(),
@@ -1071,13 +1071,13 @@ async fn open_blob_backend(
             BlobStorageBackend::redb(path).await?
         }
         FfiBlobBackend::Sqlite { path } => {
-            let pool = match pool {
-                Some(pool) => pool,
-                None => scp_sqlite_pools::ConnectionFence::new()
-                    .map_err(|e| ServerError::Storage(StorageError::Internal(e.to_string())))?,
-            };
             create_blob_parent(path).await?;
-            BlobStorageBackend::sqlite(&pool, path).await?
+            let fence = match fence {
+                Some(fence) => fence,
+                None => scp_sqlite_pools::ConnectionFence::new()
+                    .map_err(|e| ServerError::Storage(StorageError::from(e)))?,
+            };
+            BlobStorageBackend::sqlite(&fence, path).await?
         }
     })
 }
@@ -1146,11 +1146,11 @@ pub async fn node_start(
     let validated = validate_node_start(cfg, &identity.identity.did)?;
     // Creating the blob directory and opening a redb or SQLite database are
     // synchronous file I/O with fsyncs, so they run off this worker thread.
-    let instance_pool = match &storage {
+    let instance_fence = match &storage {
         InstanceStorage::InMemoryEncrypted(_) => None,
-        InstanceStorage::Sqlite(storage) => Some(storage.pool()),
+        InstanceStorage::Sqlite(storage) => Some(storage.connection_fence()),
     };
-    let blob_storage = open_blob_backend(&validated.blob_storage, instance_pool).await?;
+    let blob_storage = open_blob_backend(&validated.blob_storage, instance_fence).await?;
     let node = match storage {
         InstanceStorage::InMemoryEncrypted(storage) => {
             tracing::warn!(
@@ -1751,7 +1751,7 @@ mod tests {
         Arc::new(
             SqliteStorage::new(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 dir,
                 &[0x11u8; 32],
             )
@@ -2228,7 +2228,7 @@ mod tests {
         // exists so a reopen succeeds while a caller still holds its handle.
         let reopened = SqliteStorage::new(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &db_dir,
             &[0x11u8; 32],
         )

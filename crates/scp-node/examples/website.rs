@@ -59,10 +59,28 @@
 //! (which publishes the host's address bound to its DID to the DHT — a location
 //! disclosure). See the guide: `.docs/guides/self-hosting-a-website-on-scp.md`.
 
+use std::process::ExitCode;
+
 use scp_node::{DhtMode, HostSiteConfig, Reach, TlsMode, host_site};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Runs the example through `scp_sqlite_pools::run_executable`, which builds
+/// the runtime, catches a panic, shuts the runtime down, and returns the exit
+/// code from `main`, so every exit runs the same order (spec §17.6,
+/// Connections at Process Exit). `host_site` opens the site's stores under a
+/// fence of its own and fences it before it returns.
+fn main() -> ExitCode {
+    scp_sqlite_pools::run_executable(|_fence| async {
+        match run().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Use 8080 (not the 8443 HostSiteConfig default) to avoid colliding with a real node.
     let port: u16 = std::env::var("PORT").map_or(8080, |raw| {
         raw.parse::<u16>().unwrap_or_else(|_| {
@@ -71,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     });
     // A new, owner-only, randomly named directory per run, removed when
-    // `storage` drops at the end of `main`. See the doc comment for why this
+    // `storage` drops at the end of `run`. See the doc comment for why this
     // example never uses the default storage directory the binary shares.
     // `tempfile` creates a directory with the process default mode (0755 under
     // umask 022) unless `permissions` is set, so the mode is set and then checked.
@@ -108,9 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let scheme = if ready.plaintext { "http" } else { "https" };
             println!("Site is live — open: {scheme}://localhost:{}/", ready.port);
         })),
-        // The pool every SQLCipher store of the site opens under; it fences
-        // their connections when the process exits (spec §17.6).
-        ..HostSiteConfig::defaults(Reach::Local, scp_sqlite_pools::ConnectionFence::new()?)
+        ..HostSiteConfig::defaults(Reach::Local)
     })
     .await?;
     Ok(())

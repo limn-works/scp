@@ -24,8 +24,12 @@ fn open_refuses_a_buffer_whose_slots_fit_only_small_pages() {
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
     let path = dir.path().join("pools.db");
-    let e = scp_sqlite_pools::open(&pool, &path)
-        .expect_err("open must refuse a process whose page-cache buffer can serve a 512-byte page");
+    let e = scp_sqlite_pools::open(scp_sqlite_pools::OpenConfig {
+        fence: &pool,
+        location: scp_sqlite_pools::Location::File(&path),
+        at_rest: scp_sqlite_pools::AtRest::Unkeyed,
+    })
+    .expect_err("open must refuse a process whose page-cache buffer can serve a 512-byte page");
     assert!(
         matches!(e, PoolsError::PageCacheBufferUsed { high_water } if high_water > 0),
         "open must refuse a page-cache buffer with a high-water mark above 0, got {e:?}"

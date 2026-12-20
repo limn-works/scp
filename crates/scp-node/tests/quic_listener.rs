@@ -123,9 +123,10 @@ async fn quic_publish_then_query_roundtrips() {
 /// An enabled push slot over an unkeyed SQLite store in `dir` with one APNs
 /// sender. Building the sender makes no request.
 async fn enabled_push(dir: &std::path::Path) -> scp_node::PushSlot {
+    use scp_sqlite_pools::AtRest;
     use scp_transport::relay::push::{ApnsConfig, ApnsEnvironment, ApnsSender};
     use scp_transport::relay::push_gate::PushSenders;
-    use scp_transport::relay::push_store::{PushRegistrationStore, PushStoreAtRest};
+    use scp_transport::relay::push_store::PushRegistrationStore;
 
     let apns = ApnsSender::new(ApnsConfig {
         signing_key: scp_crypto::p256::P256SecretKey::random(&mut rand::rngs::OsRng),
@@ -138,9 +139,9 @@ async fn enabled_push(dir: &std::path::Path) -> scp_node::PushSlot {
     scp_node::PushSlot::Enabled(Box::new(scp_node::NodePushProviders {
         store: PushRegistrationStore::open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &dir.join("push.sqlite"),
-            PushStoreAtRest::Unkeyed,
+            AtRest::Unkeyed,
         )
         .await
         .unwrap(),

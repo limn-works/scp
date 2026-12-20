@@ -429,7 +429,7 @@ async fn sqlite_blob_persistence_across_reopens() {
     {
         let backend = BlobStorageBackend::sqlite(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &db_path,
         )
         .await
@@ -469,7 +469,7 @@ async fn sqlite_blob_persistence_across_reopens() {
     {
         let backend = BlobStorageBackend::sqlite(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &db_path,
         )
         .await
@@ -677,9 +677,9 @@ async fn sqlite_push_store_starts_the_relay_with_push_enabled() {
         push_path.display()
     );
     scp_transport::relay::push_store::PushRegistrationStore::open_sqlite(
-        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct"),
         &push_path,
-        scp_transport::relay::push_store::PushStoreAtRest::Unkeyed,
+        scp_sqlite_pools::AtRest::Unkeyed,
     )
     .await
     .expect("the file the relay created opens as a push store");

@@ -14,7 +14,36 @@ use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use scp_sqlite_pools::ffi;
+/// The `SQLite` C declarations this file calls, written out so that a crate
+/// including it by path needs no `SQLite` dependency of its own: only
+/// `scp-sqlite-pools` depends on rusqlite (spec §17.6, Connections at Process
+/// Exit). The symbols resolve against the `SQLCipher` that `scp-sqlite-pools`
+/// links; the crate's `page_cache_rollback` test checks the values against
+/// `rusqlite::ffi` when it compiles.
+pub mod ffi {
+    use std::ffi::{c_int, c_void};
+
+    pub const SQLITE_OK: c_int = 0;
+    pub const SQLITE_CONFIG_MALLOC: c_int = 4;
+    pub const SQLITE_CONFIG_GETMALLOC: c_int = 5;
+
+    /// `sqlite3_mem_methods` from `sqlite3.h`, field for field.
+    #[repr(C)]
+    pub struct MemMethods {
+        pub x_malloc: Option<unsafe extern "C" fn(c_int) -> *mut c_void>,
+        pub x_free: Option<unsafe extern "C" fn(*mut c_void)>,
+        pub x_realloc: Option<unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void>,
+        pub x_size: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+        pub x_roundup: Option<unsafe extern "C" fn(c_int) -> c_int>,
+        pub x_init: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+        pub x_shutdown: Option<unsafe extern "C" fn(*mut c_void)>,
+        pub p_app_data: *mut c_void,
+    }
+
+    unsafe extern "C" {
+        pub fn sqlite3_config(op: c_int, ...) -> c_int;
+    }
+}
 
 type FreeFn = unsafe extern "C" fn(*mut c_void);
 type SizeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -58,19 +87,19 @@ pub fn install(needle: Vec<u8>, min_block: c_int) {
     assert!(!needle.is_empty(), "the needle must not be empty");
     // SAFETY: `sqlite3_mem_methods` is a plain C struct of nullable function
     // pointers and a data pointer, for which all-zero bytes are valid.
-    let mut methods: ffi::sqlite3_mem_methods = unsafe { std::mem::zeroed() };
+    let mut methods: ffi::MemMethods = unsafe { std::mem::zeroed() };
     // SAFETY: `SQLITE_CONFIG_GETMALLOC` takes one `sqlite3_mem_methods*` and
     // writes the current methods into it; nothing else runs `SQLite` yet.
     let code = unsafe { ffi::sqlite3_config(ffi::SQLITE_CONFIG_GETMALLOC, &raw mut methods) };
     assert_eq!(code, ffi::SQLITE_OK, "SQLite must not be initialized yet");
     let recorder = Recorder {
-        free: methods.xFree.expect("default xFree"),
-        size: methods.xSize.expect("default xSize"),
+        free: methods.x_free.expect("default xFree"),
+        size: methods.x_size.expect("default xSize"),
         needle,
         min_block,
     };
     assert!(RECORDER.set(recorder).is_ok(), "recorder installed once");
-    methods.xFree = Some(recording_free);
+    methods.x_free = Some(recording_free);
     // SAFETY: `SQLITE_CONFIG_MALLOC` takes one `sqlite3_mem_methods*` and
     // copies the struct; every method forwards to the default allocator.
     let code = unsafe { ffi::sqlite3_config(ffi::SQLITE_CONFIG_MALLOC, &raw const methods) };

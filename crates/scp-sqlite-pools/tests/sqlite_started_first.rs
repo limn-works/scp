@@ -17,7 +17,7 @@ fn every_pool_refuses_after_sqlite_started_first() {
     let code = unsafe { ffi::sqlite3_initialize() };
     assert_eq!(code, ffi::SQLITE_OK, "SQLite should start");
 
-    // The pool's own probe refuses first, before it registers anything.
+    // The fence's own probe refuses first, before it registers anything.
     let pool = scp_sqlite_pools::ConnectionFence::new();
     assert!(
         matches!(pool, Err(PoolsError::SqliteStartedFirst { code }) if code == ffi::SQLITE_MISUSE),

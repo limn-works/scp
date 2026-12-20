@@ -1,0 +1,22 @@
+# cargo-nextest configuration.
+
+[test-groups]
+# The exit tests of scp-sqlite-pools each run up to eight child processes of
+# their test binary at once, and several children wait out the fence's grace
+# or limit. One test of the group runs at a time, so their children do not
+# share the runner's cores with each other's (spec §17.6, Connections at
+# Process Exit).
+sqlite-exit = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(scp-sqlite-pools) & (binary(exit_fence) | binary(exit_on_main_thread) | binary(exit_windows))'
+test-group = 'sqlite-exit'
+
+# A test of scp-sqlite-pools that a broken fence leaves waiting, such as a read
+# nothing interrupts or a child whose exit never returns, fails after two minutes
+# instead of holding the job until its timeout. The bound asserts nothing about
+# how long a passing test takes: the slowest, a child that waits out the fence's
+# 10 s limit, finishes in about 11 s.
+[[profile.default.overrides]]
+filter = 'package(scp-sqlite-pools)'
+slow-timeout = { period = "30s", terminate-after = 4 }

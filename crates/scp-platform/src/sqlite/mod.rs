@@ -24,10 +24,9 @@ use std::sync::Mutex;
 
 use rand::RngCore;
 use scp_sqlite_pools::{
-    ConnectionFence, ConnectionGuard, GuardedConnection, OptionalExtension, ToSql,
+    AtRest, ConnectionFence, ConnectionGuard, GuardedConnection, Location, OpenConfig,
+    OptionalExtension, ToSql,
 };
-
-use zeroize::Zeroize;
 
 use crate::error::PlatformError;
 use crate::file_lock::ExclusiveFileLock;
@@ -75,7 +74,7 @@ pub fn configure_sqlite_page_cache() -> Result<(), PlatformError> {
 ///
 /// See spec section 17.6.
 pub struct SqliteStorage {
-    // The connection's lock is a `std::sync::Mutex` inside the pool's slot,
+    // The connection's lock is a `std::sync::Mutex` inside the fence's slot,
     // deliberately rather than `tokio::sync::Mutex`. All SQLite operations are sub-millisecond (single-row KV on WAL-mode
     // SQLite with no network I/O), so blocking the async runtime for that
     // duration is preferable to the overhead and complexity of
@@ -86,7 +85,7 @@ pub struct SqliteStorage {
     // Closed once [`close`](Self::close) has run: the connection is gone and
     // every operation returns [`PlatformError::StorageClosed`] (spec §17.6
     // "One Opener per Durable Directory": a closed store refuses operations
-    // and never reopens its database implicitly). The pool that opened it
+    // and never reopens its database implicitly). The fence that opened it
     // fences it at process exit, after which every operation also returns
     // [`PlatformError::StorageClosed`] (spec §17.6, Connections at Process
     // Exit). Field order matters for `Drop` as well: the connection drops
@@ -115,7 +114,7 @@ pub struct SqliteStorage {
 
 impl SqliteStorage {
     /// Opens or creates an encrypted `SQLite` database at `{dir}/scp.db`,
-    /// with its connection tracked by `pool`, which fences it at process exit
+    /// with its connection tracked by `fence`, which fences it at process exit
     /// (spec §17.6, Connections at Process Exit).
     ///
     /// An advisory exclusive file lock on `{dir}/scp.db.lock` is taken
@@ -128,12 +127,12 @@ impl SqliteStorage {
     /// or silent data loss (red-hat RED-1002; spec §17.6 "One Opener per
     /// Durable Directory").
     ///
-    /// The `key` parameter is the raw encryption key material. It is
-    /// hex-encoded and passed to `SQLCipher` via `PRAGMA key`. The
-    /// hex-encoded key string is zeroized after the PRAGMA is executed,
-    /// but `SQLCipher` retains the derived key internally for the lifetime
-    /// of the connection — this is inherent to how `SQLCipher` works and
-    /// cannot be avoided without closing the connection.
+    /// The `key` parameter is the raw 32-byte encryption key.
+    /// [`scp_sqlite_pools::open`] turns memory security on, reads it back, and
+    /// keys the connection, wiping the statement's hex text when it drops;
+    /// `SQLCipher` retains the derived key internally for the lifetime of the
+    /// connection — this is inherent to how `SQLCipher` works and cannot be
+    /// avoided without closing the connection.
     ///
     /// Callers that hold the raw key in a `Vec<u8>` or similar should
     /// zeroize it after passing it to this constructor.
@@ -143,10 +142,11 @@ impl SqliteStorage {
     /// Returns [`PlatformError::StorageLockHeld`] if another `SqliteStorage`
     /// (same process or other) holds the directory's advisory lock, and
     /// [`PlatformError::StorageError`] if the lock file or database cannot
-    /// be opened, the encryption key is rejected, or the schema cannot be
-    /// created, and [`PlatformError::StorageClosed`] once `pool`'s exit fence
-    /// has begun.
-    pub fn new(pool: &ConnectionFence, dir: &Path, key: &[u8]) -> Result<Self, PlatformError> {
+    /// be opened, the encryption key is not 32 bytes or is rejected, memory
+    /// security is not on, or the schema cannot be created, and
+    /// [`PlatformError::StorageClosed`] once `fence` has begun fencing.
+    pub fn new(fence: &ConnectionFence, dir: &Path, key: &[u8]) -> Result<Self, PlatformError> {
+        let key = Self::raw_key(key)?;
         std::fs::create_dir_all(dir)
             .map_err(|e| PlatformError::StorageError(format!("failed to create directory: {e}")))?;
 
@@ -174,55 +174,15 @@ impl SqliteStorage {
             .map_err(|(_, e)| lock_error(e, dir, &lock_path))?;
 
         let db_path = dir.join("scp.db");
-        // `scp_sqlite_pools::open` refuses, before it opens the file, unless
-        // SQLite's page-cache bulk block is absent and no page-cache buffer
-        // has held a page, and then unless this connection's lookaside pool is
-        // off. While no code in the process reconfigures SQLite, every block
-        // holding the key, a statement, a bound value, or a decrypted page is
-        // then freed through SQLCipher's allocator (spec section 17.6, which
-        // names that limit's forms).
-        let guarded = scp_sqlite_pools::open(pool, &db_path).map_err(PlatformError::from_pools)?;
-        let conn = lock_conn(&guarded)?;
-
-        // `cipher_memory_security` runs alone and is read back before the key
-        // statement: SQLCipher allocates with the C library's `malloc`, which
-        // the wiping global allocator never sees, and the pragma makes
-        // SQLCipher wipe each block its allocator frees from then on. A
-        // refusal after the key statement would come after SQLite had freed
-        // blocks holding the key's hex text unwiped. While no code in the
-        // process reconfigures SQLite, `1` shows memory security is on and that
-        // SQLCipher is the linked engine. The key statement's blocks and the
-        // decrypted pages reach SQLCipher's allocator only because SQLite's
-        // reuse paths are off (checked by the open above), so the connection
-        // keeps no freed block unwiped (§17.6, and §9.15 of the security-model
-        // spec, freed heap memory).
-        conn.execute_batch("PRAGMA cipher_memory_security = ON;")
-            .map_err(|e| {
-                PlatformError::StorageError(format!("failed to set cipher_memory_security: {e}"))
-            })?;
-        scp_sqlite_pools::require_memory_security(&conn)
-            .map_err(|e| PlatformError::StorageError(e.to_string()))?;
-
-        // Apply SQLCipher pragmas (spec section 17.6).
-        // The hex key format is `PRAGMA key = "x'<hex>'"` — a double-quoted
-        // string containing `x'...'`. This tells SQLCipher to interpret the
-        // value as raw hex key bytes rather than a passphrase.
-        let mut hex_key = hex::encode(key);
-        let mut pragma_sql = format!(
-            "PRAGMA key = \"x'{hex_key}'\";\n\
-             PRAGMA cipher_page_size = 4096;\n\
-             PRAGMA kdf_iter = 256000;\n\
-             PRAGMA cipher_hmac_algorithm = HMAC_SHA512;\n\
-             PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;"
-        );
-        // Zeroize the hex key immediately — it's now embedded in pragma_sql.
-        hex_key.zeroize();
-        let result = conn.execute_batch(&pragma_sql);
-        // Zeroize the SQL string containing the key material.
-        pragma_sql.zeroize();
-        result.map_err(|e| {
-            PlatformError::StorageError(format!("failed to set SQLCipher pragmas: {e}"))
+        // The open refuses unless SQLite's reuse paths are off, turns memory
+        // security on and reads it back before the key statement, and keys
+        // the connection (spec §17.6, `SQLCipher` configuration).
+        let guarded = scp_sqlite_pools::open(OpenConfig {
+            fence,
+            location: Location::File(&db_path),
+            at_rest: AtRest::Keyed(key),
         })?;
+        let conn = lock_conn(&guarded)?;
 
         // Enable WAL mode for concurrent readers.
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -280,7 +240,7 @@ impl SqliteStorage {
     /// passphrase). Returns [`PlatformError::CustodyError`] if Argon2id
     /// derivation itself fails.
     pub fn with_passphrase(
-        pool: &ConnectionFence,
+        fence: &ConnectionFence,
         dir: &Path,
         passphrase: &[u8],
     ) -> Result<Self, PlatformError> {
@@ -306,17 +266,35 @@ impl SqliteStorage {
         // different derived key; SQLCipher rejects it on the first query inside
         // `new`, and that error propagates here (fail closed) — `new` never
         // silently creates a fresh DB on key rejection.
-        Self::new(pool, dir, key.as_ref())
+        Self::new(fence, dir, key.as_ref())
         // `key` (Zeroizing) is dropped here; SQLCipher retains its own derived
         // key internally for the connection lifetime.
     }
 
-    /// The pool that tracks this store's connection (spec §17.6,
+    /// Checks that `key` is the raw 32-byte key [`Self::new`] takes, opening
+    /// nothing. A bridge calls it before it constructs the instance's
+    /// [`ConnectionFence`], so a malformed key registers no exit-handler entry
+    /// (spec §17.6, Connections at Process Exit).
+    ///
+    /// # Errors
+    ///
+    /// [`PlatformError::StorageError`] naming the length when `key` is not 32
+    /// bytes.
+    pub fn raw_key(key: &[u8]) -> Result<&[u8; 32], PlatformError> {
+        <&[u8; 32]>::try_from(key).map_err(|_| {
+            PlatformError::StorageError(format!(
+                "the SQLCipher key must be 32 bytes, got {}",
+                key.len()
+            ))
+        })
+    }
+
+    /// The fence that tracks this store's connection (spec §17.6,
     /// Connections at Process Exit). A bridge instance opens its SQLite blob
     /// backend under it, so the instance's connections share one fence.
     #[must_use]
-    pub fn pool(&self) -> scp_sqlite_pools::ConnectionFence {
-        self.conn.pool()
+    pub fn connection_fence(&self) -> scp_sqlite_pools::ConnectionFence {
+        self.conn.connection_fence()
     }
 
     /// Releases the database connection, then the advisory exclusive lock
@@ -339,7 +317,7 @@ impl SqliteStorage {
     ///
     /// A poisoned connection lock is recovered: a panic inside an operation
     /// leaves the connection's slot well formed, and skipping the release
-    /// would hold the lock until drop. Once the pool's exit fence has begun,
+    /// would hold the lock until drop. Once the store's fence has begun,
     /// the connection is leaked instead of closed, so no `SQLCipher` code runs
     /// (spec §17.6, Connections at Process Exit).
     ///
@@ -531,10 +509,10 @@ fn lock_error(e: std::fs::TryLockError, dir: &Path, lock_path: &Path) -> Platfor
 }
 
 /// Takes the connection's lock. [`PlatformError::StorageClosed`] once
-/// [`SqliteStorage::close`] has run or the pool's exit fence has begun, and
+/// [`SqliteStorage::close`] has run or the store's fence has begun, and
 /// [`PlatformError::StorageError`] after a thread panicked holding the lock.
 fn lock_conn(conn: &GuardedConnection) -> Result<ConnectionGuard<'_>, PlatformError> {
-    conn.lock().map_err(PlatformError::from_pools)
+    conn.lock().map_err(PlatformError::from)
 }
 
 #[cfg(test)]
@@ -717,9 +695,9 @@ mod tests {
     use scp_sqlite_pools::PoolsError;
     use tempfile::TempDir;
 
-    /// A pool for one store; each registers its own exit handler.
+    /// A fence for one store; each registers its own exit handler.
     fn test_pool() -> ConnectionFence {
-        ConnectionFence::new().expect("the connection pool should construct")
+        ConnectionFence::new().expect("the connection fence should construct")
     }
 
     /// Every test in this binary opens `SQLite` through `scp_sqlite_pools`,
@@ -1214,20 +1192,24 @@ mod tests {
         ));
     }
 
-    /// Once the store's pool has run its exit fence, every operation reports
-    /// the typed closed-store error without running `SQLCipher` code, and
-    /// `close` succeeds without closing the connection (spec §17.6,
-    /// Connections at Process Exit).
+    /// Once the store's fence has fenced, every operation reports the typed
+    /// closed-store error without running `SQLCipher` code, and `close`
+    /// succeeds without closing the connection (spec §17.6, Connections at
+    /// Process Exit).
     #[tokio::test]
     async fn operations_after_the_exit_fence_report_storage_closed() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let pool = test_pool();
-        let store = SqliteStorage::new(&pool, tmp.path(), &[4u8; 32]).expect("open must succeed");
-        store
-            .store("k", b"v")
-            .await
-            .expect("store before the fence");
-        pool.fence().expect("the fence finds no lock held");
+        let path = tmp.path().to_path_buf();
+        let store = scp_sqlite_pools::run_fenced(|fence| async move {
+            let store = SqliteStorage::new(&fence, &path, &[4u8; 32]).expect("open must succeed");
+            store
+                .store("k", b"v")
+                .await
+                .expect("store before the fence");
+            store
+        })
+        .await
+        .expect("the fence constructs");
         assert!(matches!(
             store.store("k", b"w").await,
             Err(PlatformError::StorageClosed)

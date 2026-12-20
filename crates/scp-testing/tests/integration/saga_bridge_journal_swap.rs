@@ -616,7 +616,7 @@ async fn journal_swap_sqlite_durable_crash_recovery_round_trips_on_disk() {
         let storage1 = Arc::new(
             SqliteStorage::new(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 &db_dir,
                 &db_key,
             )
@@ -659,7 +659,7 @@ async fn journal_swap_sqlite_durable_crash_recovery_round_trips_on_disk() {
     let storage2 = Arc::new(
         SqliteStorage::new(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &db_dir,
             &db_key,
         )

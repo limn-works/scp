@@ -16,11 +16,15 @@ rusqlite = { workspace = true }
 # `dladdr`, `dlopen`, `dl_iterate_phdr`, `_dyld_get_image_header`, `write`,
 # `_exit`); spec §17.6, Connections at Process Exit.
 libc = "0.2.191"
+# `run_executable` builds an executable's multi-thread runtime (spec §17.6,
+# Connections at Process Exit).
+tokio = { workspace = true }
+# Wipes the key statement's hex text when it drops (spec §17.6, SQLCipher
+# configuration).
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
-# `exit_on_main_thread.rs` exits from inside a runtime's `block_on` (spec §17.6).
-tokio = { workspace = true }
 
 # Runs its case on the process's main thread, which libtest never uses for a
 # test (spec §17.6, Connections at Process Exit).

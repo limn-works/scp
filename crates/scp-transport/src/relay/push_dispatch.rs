@@ -1545,7 +1545,7 @@ mod enabled {
             let store = PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()?,
                 &dir.path().join("push.db"),
-                crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                scp_sqlite_pools::AtRest::Unkeyed,
             )
             .await?;
             let config = PushServiceConfig {
@@ -1767,9 +1767,13 @@ mod enabled {
             // Drop the routing index from beside the store: its next lookup
             // fails.
             let pool = scp_sqlite_pools::ConnectionFence::new()?;
-            scp_sqlite_pools::open(&pool, &dir.path().join("push.db"))?
-                .lock()?
-                .execute_batch("DROP TABLE push_routing_index;")?;
+            scp_sqlite_pools::open(scp_sqlite_pools::OpenConfig {
+                fence: &pool,
+                location: scp_sqlite_pools::Location::File(&dir.path().join("push.db")),
+                at_rest: scp_sqlite_pools::AtRest::Unkeyed,
+            })?
+            .lock()?
+            .execute_batch("DROP TABLE push_routing_index;")?;
             notify(&push, &RID);
             wait_for_log(&service.inner.logs.lookup_failed, 1).await
         }
@@ -2727,7 +2731,7 @@ mod enabled {
                     store: PushRegistrationStore::open_sqlite(
                         &scp_sqlite_pools::ConnectionFence::new()?,
                         &dir.path().join("push.db"),
-                        crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                        scp_sqlite_pools::AtRest::Unkeyed,
                     )
                     .await?,
                     queued: Arc::clone(&queued),
@@ -2787,7 +2791,7 @@ mod enabled {
                     store: PushRegistrationStore::open_sqlite(
                         &scp_sqlite_pools::ConnectionFence::new()?,
                         &dir.path().join("push.db"),
-                        crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                        scp_sqlite_pools::AtRest::Unkeyed,
                     )
                     .await?,
                     queued: Arc::clone(&queued),
@@ -2963,7 +2967,11 @@ mod enabled {
                 // Move the count table aside: the reset after the delivery
                 // fails.
                 let pool = scp_sqlite_pools::ConnectionFence::new()?;
-                let beside = scp_sqlite_pools::open(&pool, &dir.path().join("push.db"))?;
+                let beside = scp_sqlite_pools::open(scp_sqlite_pools::OpenConfig {
+                    fence: &pool,
+                    location: scp_sqlite_pools::Location::File(&dir.path().join("push.db")),
+                    at_rest: scp_sqlite_pools::AtRest::Unkeyed,
+                })?;
                 beside
                     .lock()?
                     .execute_batch("ALTER TABLE push_token_failures RENAME TO held_aside;")?;
@@ -3014,7 +3022,11 @@ mod enabled {
                 // Move the count table aside: the reset after the delivery
                 // fails, and the drain carries it in memory.
                 let pool = scp_sqlite_pools::ConnectionFence::new()?;
-                let beside = scp_sqlite_pools::open(&pool, &dir.path().join("push.db"))?;
+                let beside = scp_sqlite_pools::open(scp_sqlite_pools::OpenConfig {
+                    fence: &pool,
+                    location: scp_sqlite_pools::Location::File(&dir.path().join("push.db")),
+                    at_rest: scp_sqlite_pools::AtRest::Unkeyed,
+                })?;
                 beside
                     .lock()?
                     .execute_batch("ALTER TABLE push_token_failures RENAME TO held_aside;")?;
@@ -3067,7 +3079,11 @@ mod enabled {
                 drop(registering);
 
                 let pool = scp_sqlite_pools::ConnectionFence::new()?;
-                let beside = scp_sqlite_pools::open(&pool, &dir.path().join("push.db"))?;
+                let beside = scp_sqlite_pools::open(scp_sqlite_pools::OpenConfig {
+                    fence: &pool,
+                    location: scp_sqlite_pools::Location::File(&dir.path().join("push.db")),
+                    at_rest: scp_sqlite_pools::AtRest::Unkeyed,
+                })?;
                 beside
                     .lock()?
                     .execute_batch("ALTER TABLE push_token_failures RENAME TO held_aside;")?;
@@ -3415,7 +3431,7 @@ pub(crate) mod wake_harness {
             store: PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()?,
                 &dir.path().join("push.db"),
-                crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                scp_sqlite_pools::AtRest::Unkeyed,
             )
             .await?,
             verifier: Arc::new(TestPushVerifier::new([(

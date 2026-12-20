@@ -506,23 +506,32 @@ impl NapiBridgeInstance {
                 // Open the database ONCE — the same `Arc<SqliteStorage>` is
                 // shared across persistence, event log, and `mls_storage` (a
                 // second open would hit `SQLITE_BUSY` on first write).
-                // The instance's pool tracks every SQLCipher connection the
+                // The instance's fence tracks every SQLCipher connection the
                 // instance opens and fences them at process exit (spec §17.6,
-                // Connections at Process Exit); the store keeps it.
-                let open_result = scp_sqlite_pools::ConnectionFence::new()
-                    .map_err(|e| scp_platform::PlatformError::StorageError(e.to_string()))
-                    .and_then(|pool| match &key {
-                        SqliteKeyMaterial::Raw(bytes) => {
-                            scp_platform::sqlite::SqliteStorage::new(&pool, &path, bytes)
-                        }
-                        SqliteKeyMaterial::Passphrase(pass) => {
-                            scp_platform::sqlite::SqliteStorage::with_passphrase(
-                                &pool,
-                                &path,
-                                pass.as_bytes(),
-                            )
-                        }
-                    });
+                // Connections at Process Exit); the store keeps it. A raw key
+                // is checked first, so a malformed key constructs no fence.
+                let open_result = match &key {
+                    SqliteKeyMaterial::Raw(bytes) => {
+                        scp_platform::sqlite::SqliteStorage::raw_key(bytes).map(drop)
+                    }
+                    SqliteKeyMaterial::Passphrase(_) => Ok(()),
+                }
+                .and_then(|()| {
+                    scp_sqlite_pools::ConnectionFence::new()
+                        .map_err(scp_platform::PlatformError::from)
+                })
+                .and_then(|fence| match &key {
+                    SqliteKeyMaterial::Raw(bytes) => {
+                        scp_platform::sqlite::SqliteStorage::new(&fence, &path, bytes)
+                    }
+                    SqliteKeyMaterial::Passphrase(pass) => {
+                        scp_platform::sqlite::SqliteStorage::with_passphrase(
+                            &fence,
+                            &path,
+                            pass.as_bytes(),
+                        )
+                    }
+                });
                 // Zero our copy of the raw key / passphrase regardless of
                 // outcome. The error message never carries key bytes.
                 drop(key);

@@ -996,7 +996,7 @@ pub(crate) async fn kel_service_for_tests(dir: &std::path::Path) -> PushService 
         store: PushRegistrationStore::open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new().unwrap(),
             &dir.join("push.db"),
-            crate::relay::push_store::PushStoreAtRest::Unkeyed,
+            scp_sqlite_pools::AtRest::Unkeyed,
         )
         .await
         .unwrap(),
@@ -1103,9 +1103,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = PushRegistrationStore::open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &dir.path().join("push.sqlite"),
-            crate::relay::push_store::PushStoreAtRest::Unkeyed,
+            scp_sqlite_pools::AtRest::Unkeyed,
         )
         .await
         .unwrap();
@@ -1161,9 +1161,9 @@ mod tests {
             PushProviders {
                 store: PushRegistrationStore::open_sqlite(
                     &scp_sqlite_pools::ConnectionFence::new()
-                        .expect("the connection pool should construct"),
+                        .expect("the connection fence should construct"),
                     &dir.path().join("push.sqlite"),
-                    crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                    scp_sqlite_pools::AtRest::Unkeyed,
                 )
                 .await
                 .unwrap(),
@@ -1198,9 +1198,9 @@ mod tests {
             .unwrap()
             .block_on(PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 &dir.path().join("push.sqlite"),
-                crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                scp_sqlite_pools::AtRest::Unkeyed,
             ))
             .unwrap();
         let result = PushRole::start(PushProviders {
@@ -1422,9 +1422,9 @@ mod tests {
         PushServiceConfig {
             store: PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 &dir.join("push.db"),
-                crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                scp_sqlite_pools::AtRest::Unkeyed,
             )
             .await
             .unwrap(),
@@ -1835,9 +1835,9 @@ mod tests {
             let config = PushServiceConfig {
                 store: PushRegistrationStore::open_sqlite(
                     &scp_sqlite_pools::ConnectionFence::new()
-                        .expect("the connection pool should construct"),
+                        .expect("the connection fence should construct"),
                     &dir.join("push.db"),
-                    crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                    scp_sqlite_pools::AtRest::Unkeyed,
                 )
                 .await?,
                 verifier: Arc::new(scp_identity::push_verify::TestPushVerifier::new([(
@@ -1996,9 +1996,9 @@ mod tests {
             let role = PushRole::start(PushProviders {
                 store: PushRegistrationStore::open_sqlite(
                     &scp_sqlite_pools::ConnectionFence::new()
-                        .expect("the connection pool should construct"),
+                        .expect("the connection fence should construct"),
                     &dir.path().join("push.db"),
-                    crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                    scp_sqlite_pools::AtRest::Unkeyed,
                 )
                 .await?,
                 senders: PushSenders {

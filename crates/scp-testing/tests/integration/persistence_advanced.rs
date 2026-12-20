@@ -759,7 +759,7 @@ async fn combined_node_storage_both_traits_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let key = [0xABu8; 32];
     let combined = CombinedNodeStorage::open(
-        &scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct"),
         dir.path(),
         &key,
     )

@@ -500,7 +500,7 @@ pub(crate) async fn resolve_own_addresses_for_start(
 ///         Reach::Domain { domain: "example.com".into() },
 ///         IdentitySource::Generate { custody, did_method },
 ///         storage,
-///         BlobStorageBackend::sqlite(&blob_db).await?, // durable backend for a public node
+///         BlobStorageBackend::sqlite(&fence, &blob_db).await?, // durable backend for a public node
 ///     )
 /// }).await?;
 /// ```
@@ -2058,9 +2058,9 @@ mod tests {
     ) -> PushSlot {
         let store = scp_transport::relay::push_store::PushRegistrationStore::open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &dir.join("push.sqlite"),
-            scp_transport::relay::push_store::PushStoreAtRest::Unkeyed,
+            scp_sqlite_pools::AtRest::Unkeyed,
         )
         .await
         .unwrap();
@@ -2560,7 +2560,7 @@ mod tests {
         let storage = Arc::new(
             SqliteStorage::new(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 dir.path(),
                 &key,
             )

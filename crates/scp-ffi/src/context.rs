@@ -9638,7 +9638,7 @@ mod tests {
     /// A test whose instance started context actors calls this before it
     /// returns. Dropping the instance only signals cancellation: the actors
     /// then run their final drains on runtime threads after the test has
-    /// reported `ok`, and the instance's connection pool fences them at
+    /// reported `ok`, and the instance's connection fence fences them at
     /// process exit (spec §17.6, Connections at Process Exit), so a write a
     /// drain had not committed is lost. This helper proves the drain
     /// finished first.
@@ -11736,13 +11736,16 @@ class SignOnlyCustody:
         });
     }
 
-    /// Process exit without a completed shutdown (spec §17.6, Connections at
-    /// Process Exit). Each test re-runs itself in child processes of this
-    /// test binary; a child builds an instance whose context actors write
-    /// through its `SQLCipher` store, leaves them running, and returns from its
-    /// test, so the process exits while they write. The instance's
-    /// connection pool must fence every connection before `SQLCipher`'s and
-    /// libcrypto's exit teardown, so every child exits 0.
+    /// Process exit after a shutdown that ran out of time (spec §17.6,
+    /// Connections at Process Exit). The test re-runs itself in child
+    /// processes of this test binary; a child builds an instance whose context
+    /// actors write through its `SQLCipher` store, gives `shutdown` 1 ms, and
+    /// returns from its test, so the process exits while they write. The
+    /// instance's connection fence must fence every connection before
+    /// `SQLCipher`'s and libcrypto's exit teardown, so every child exits 0.
+    /// This bridge has no case that drops the instance without `shutdown`:
+    /// that case exited 0 in 200 of 200 runs both before this fence existed and
+    /// with its exit handler removed, so no edit to the fence could fail it.
     #[cfg(feature = "testing")]
     mod exit_without_shutdown {
         use super::*;
@@ -11848,22 +11851,6 @@ class SignOnlyCustody:
                 "{} of {RUNS} children of case {case} failed; the first:\n{}",
                 failures.len(),
                 failures.first().map_or("", String::as_str)
-            );
-        }
-
-        /// A child that drops its instance without `shutdown` exits 0.
-        #[test]
-        fn exit_after_dropping_an_instance_without_shutdown_exits_cleanly() {
-            if std::env::var(CASE_VAR).is_ok() {
-                let parent = std::env::var_os(DIR_VAR).expect("the parent's directory");
-                drop(instance_with_restored_contexts(std::path::Path::new(
-                    &parent,
-                )));
-                return;
-            }
-            run_children(
-                "exit_after_dropping_an_instance_without_shutdown_exits_cleanly",
-                "drop",
             );
         }
 

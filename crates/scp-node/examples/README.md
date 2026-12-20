@@ -49,7 +49,7 @@ projection handler, with no traditional web server and no DNS.
 
 ### Local demo vs public hosting
 
-The example is a **LOCAL demo**: `HostSiteConfig::defaults(Reach::Local, ConnectionFence::new()?)` with
+The example is a **LOCAL demo**: `HostSiteConfig::defaults(Reach::Local)` with
 `tls: TlsMode::Plaintext` and `dht: DhtMode::Disabled` — no NAT probe, no router
 port opened, nothing published. (The source doc-comment explains each choice.)
 

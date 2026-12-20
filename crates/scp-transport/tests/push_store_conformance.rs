@@ -35,7 +35,7 @@ async fn sqlite_arm() -> Result<Arm, Box<dyn std::error::Error>> {
     let store = PushRegistrationStore::open_sqlite(
         &scp_sqlite_pools::ConnectionFence::new()?,
         &dir.path().join("push.db"),
-        scp_transport::relay::push_store::PushStoreAtRest::Unkeyed,
+        scp_sqlite_pools::AtRest::Unkeyed,
     )
     .await?;
     assert!(matches!(store, PushRegistrationStore::Sqlite(_)));
@@ -797,7 +797,7 @@ async fn sqlite_arm_keeps_registrations_across_reopen() -> Result<(), Box<dyn st
         let store = PushRegistrationStore::open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()?,
             &path,
-            scp_transport::relay::push_store::PushStoreAtRest::Unkeyed,
+            scp_sqlite_pools::AtRest::Unkeyed,
         )
         .await?;
         store.upsert(one.clone()).await?;
@@ -816,7 +816,7 @@ async fn sqlite_arm_keeps_registrations_across_reopen() -> Result<(), Box<dyn st
     let store = PushRegistrationStore::open_sqlite(
         &scp_sqlite_pools::ConnectionFence::new()?,
         &path,
-        scp_transport::relay::push_store::PushStoreAtRest::Unkeyed,
+        scp_sqlite_pools::AtRest::Unkeyed,
     )
     .await?;
     assert!(matches!(store, PushRegistrationStore::Sqlite(_)));

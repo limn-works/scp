@@ -30,8 +30,9 @@ use crate::native::storage::{BlobStorageBackend, StorageError};
 use crate::relay::push_gate::{
     LiveRelayUrl, PushProviders, PushReservation, PushRole, PushRoleError, PushSenders,
 };
-use crate::relay::push_store::{PushRegistrationStore, PushStoreAtRest, PushStoreError};
+use crate::relay::push_store::{PushRegistrationStore, PushStoreError};
 use crate::shutdown::ShutdownSignalError;
+use scp_sqlite_pools::AtRest;
 
 /// The variable that names the relay's blob storage backend.
 const BACKEND_VAR: &str = "SCP_RELAY_STORAGE_BACKEND";
@@ -1818,7 +1819,7 @@ fn check_owner_only(
 ///
 /// [`PushSelection::Disabled`] yields [`PushRole::Disabled`]. An enabled
 /// selection opens the SQLite push registration store at its path, unkeyed
-/// and owner-only (mode 0600, [`PushStoreAtRest::Unkeyed`]), and hands it,
+/// and owner-only (mode 0600, [`AtRest::Unkeyed`]), and hands it,
 /// with the senders the selection built, to [`PushRole::start`], which
 /// wires the production `KelPushVerifier` (spec §10.7.1 step 3, PUSH-005) and
 /// yields [`PushRole::Enabled`]. No other
@@ -1852,7 +1853,7 @@ pub async fn push_role_from(
     }
     let store = match store {
         PushStoreChoice::Sqlite { path } => {
-            match PushRegistrationStore::open_sqlite(pool, &path, PushStoreAtRest::Unkeyed).await {
+            match PushRegistrationStore::open_sqlite(pool, &path, AtRest::Unkeyed).await {
                 Ok(store) => store,
                 Err(error) => return Err(PushStartupError::StoreOpen { path, error }.into()),
             }
@@ -2612,7 +2613,7 @@ mod push_tests {
             assert!(matches!(
                 push_role_from(
                     &scp_sqlite_pools::ConnectionFence::new()
-                        .expect("the connection pool should construct"),
+                        .expect("the connection fence should construct"),
                     selection
                 )
                 .await
@@ -3093,8 +3094,9 @@ mod push_tests {
         use crate::native::storage::BlobStorageBackend;
         use crate::relay::push_gate::{LiveRelayUrl, PushReservation};
         use crate::relay::push_store::{
-            PushRegistrationKey, PushRegistrationRecord, PushRegistrationStore, PushStoreAtRest,
+            PushRegistrationKey, PushRegistrationRecord, PushRegistrationStore,
         };
+        use scp_sqlite_pools::AtRest;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("push.sqlite");
@@ -3182,7 +3184,7 @@ mod push_tests {
         drop(sink);
         drop(stream);
 
-        let reopened = PushRegistrationStore::open_sqlite(&pool, &path, PushStoreAtRest::Unkeyed)
+        let reopened = PushRegistrationStore::open_sqlite(&pool, &path, AtRest::Unkeyed)
             .await
             .unwrap();
         assert_eq!(reopened.get(&key).await.unwrap(), Some(record));
@@ -3200,7 +3202,7 @@ mod push_tests {
         env.set(PUSH_STORE_PATH_VAR, &path);
         let result = push_role_from(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             env.parse().unwrap(),
         )
         .await;
@@ -3628,7 +3630,7 @@ mod push_tests {
         let env = Env::full(dir.path());
         let error = futures::executor::block_on(push_role_from(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             env.parse().unwrap(),
         ))
         .unwrap_err();
@@ -3754,7 +3756,7 @@ mod push_tests {
         refusals.push(env.parse().unwrap_err());
         let role = push_role_from(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             selection,
         )
         .await

@@ -14,7 +14,10 @@ categories = ["network-programming", "asynchronous"]
 sqlite-blob = ["dep:scp-sqlite-pools"]
 redb-blob = ["dep:redb"]
 local-cache = []
-combined = ["dep:scp-sqlite-pools", "dep:scp-platform"]
+# `scp-platform?/sqlite` brings `From<PoolsError> for PlatformError`, which maps
+# the fence to the typed closed-store error (spec §17.6, Connections at Process
+# Exit).
+combined = ["dep:scp-sqlite-pools", "dep:scp-platform", "scp-platform?/sqlite"]
 relay-persistence = ["dep:scp-platform"]
 # The relay push registration store (spec §10.7.1, PUSH-006). Its one shipped
 # arm is SQLite through scp-sqlite-pools.

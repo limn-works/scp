@@ -11,10 +11,12 @@ use scp_clock::Clock;
 use std::path::Path;
 use std::sync::Arc;
 
-use scp_sqlite_pools::{ConnectionFence, ConnectionGuard, GuardedConnection, OptionalExtension};
+use scp_sqlite_pools::{
+    AtRest, ConnectionFence, ConnectionGuard, GuardedConnection, Location, OpenConfig,
+    OptionalExtension,
+};
 
 use scp_platform::{PlatformError, Storage};
-use zeroize::Zeroize;
 
 use super::sql_blob;
 use super::storage::{
@@ -75,7 +77,7 @@ fn prefix_successor(prefix: &str) -> Option<String> {
 /// - `kv` — key-value store implementing [`Storage`] (client `ProtocolRepository`)
 /// - `blobs` — blob store implementing [`BlobStorage`] (relay blob storage)
 ///
-/// The connection's lock is the `std::sync::Mutex` of its pool slot (not a
+/// The connection's lock is the `std::sync::Mutex` of its fence slot (not a
 /// `tokio::sync::Mutex`) because
 /// all `SQLite` operations are sub-millisecond and blocking briefly is cheaper
 /// than the overhead of an async mutex. The `Arc` wrapper enables cheap clones
@@ -85,7 +87,7 @@ fn prefix_successor(prefix: &str) -> Option<String> {
 /// # Construction
 ///
 /// ```ignore
-/// let storage = CombinedNodeStorage::open(&pool, dir, encryption_key)?;
+/// let storage = CombinedNodeStorage::open(&fence, dir, encryption_key)?;
 /// ```
 ///
 /// Creates `node.db` inside `dir` with WAL mode and `SQLCipher` encryption.
@@ -107,18 +109,20 @@ impl std::fmt::Debug for CombinedNodeStorage {
 
 impl CombinedNodeStorage {
     /// Opens (or creates) a combined node database at `dir/node.db`, with its
-    /// connection tracked by `pool`, which fences it at process exit (spec
+    /// connection tracked by `fence`, which fences it at process exit (spec
     /// §17.6, Connections at Process Exit).
     ///
-    /// The database is encrypted with `SQLCipher` using the provided `key`.
-    /// WAL mode is enabled for concurrent read performance.
+    /// The database is encrypted with `SQLCipher` using the provided 32-byte
+    /// `key`. WAL mode is enabled for concurrent read performance.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Internal`] if the database cannot be opened or
-    /// the schema cannot be initialized.
-    pub fn open(pool: &ConnectionFence, dir: &Path, key: &[u8]) -> Result<Self, StorageError> {
-        Self::open_impl(pool, dir, key, system_clock())
+    /// Returns [`StorageError::Internal`] if the key is not 32 bytes, the
+    /// database cannot be opened or keyed, or the schema cannot be
+    /// initialized, and [`StorageError::Closed`] once `fence` has begun
+    /// fencing.
+    pub fn open(fence: &ConnectionFence, dir: &Path, key: &[u8]) -> Result<Self, StorageError> {
+        Self::open_impl(fence, dir, key, system_clock())
     }
 
     /// Opens (or creates) a combined node database with an injectable clock.
@@ -127,19 +131,18 @@ impl CombinedNodeStorage {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Internal`] if the database cannot be opened or
-    /// the schema cannot be initialized.
+    /// The errors of [`Self::open`].
     pub fn open_with_clock(
-        pool: &ConnectionFence,
+        fence: &ConnectionFence,
         dir: &Path,
         key: &[u8],
         clock: ClockFn,
     ) -> Result<Self, StorageError> {
-        Self::open_impl(pool, dir, key, clock)
+        Self::open_impl(fence, dir, key, clock)
     }
 
     fn open_impl(
-        pool: &ConnectionFence,
+        fence: &ConnectionFence,
         dir: &Path,
         key: &[u8],
         clock: ClockFn,
@@ -148,47 +151,22 @@ impl CombinedNodeStorage {
         std::fs::create_dir_all(dir)
             .map_err(|e| StorageError::Internal(format!("failed to create directory: {e}")))?;
 
+        let key = <&[u8; 32]>::try_from(key).map_err(|_| {
+            StorageError::Internal(format!(
+                "the SQLCipher key must be 32 bytes, got {}",
+                key.len()
+            ))
+        })?;
         let db_path = dir.join("node.db");
-        // Refuses, before it opens the file, unless SQLite's page-cache bulk
-        // block is absent and no page-cache buffer has held a page, and then
-        // unless this connection's lookaside pool is off (spec section 17.6).
-        let guarded = scp_sqlite_pools::open(pool, &db_path)
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-        let conn = guarded
-            .lock()
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-        // `cipher_memory_security` runs alone and is read back before the key
-        // statement, so SQLCipher wipes every block its allocator frees from
-        // then on and a refusal comes before SQLite frees a block holding the
-        // key's hex text; its `malloc` heap is outside the wiping global
-        // allocator. While no code in the process reconfigures SQLite, `1`
-        // shows memory security is on and that SQLCipher is the linked engine.
-        // The key statement's blocks and the decrypted pages reach that
-        // allocator only because SQLite's reuse paths are off (checked by the
-        // open above) (spec §17.6, and §9.15 of the security-model spec, freed
-        // heap memory).
-        conn.execute_batch("PRAGMA cipher_memory_security = ON;")
-            .map_err(|e| {
-                StorageError::Internal(format!("failed to set cipher_memory_security: {e}"))
-            })?;
-        scp_sqlite_pools::require_memory_security(&conn)
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-        // Apply SQLCipher encryption key and hardening PRAGMAs.
-        // Matches SqliteStorage settings for consistent security posture.
-        let mut hex_key = hex::encode(key);
-        let mut pragma_sql = format!(
-            "PRAGMA key = \"x'{hex_key}'\";\n\
-             PRAGMA cipher_page_size = 4096;\n\
-             PRAGMA kdf_iter = 256000;\n\
-             PRAGMA cipher_hmac_algorithm = HMAC_SHA512;\n\
-             PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;"
-        );
-        hex_key.zeroize();
-        let result = conn.execute_batch(&pragma_sql);
-        pragma_sql.zeroize();
-        result.map_err(|e| StorageError::Internal(format!("failed to set encryption key: {e}")))?;
+        // The open refuses unless SQLite's reuse paths are off, turns memory
+        // security on and reads it back before the key statement, and keys
+        // the connection (spec §17.6, `SQLCipher` configuration).
+        let guarded = scp_sqlite_pools::open(OpenConfig {
+            fence,
+            location: Location::File(&db_path),
+            at_rest: AtRest::Keyed(key),
+        })?;
+        let conn = guarded.lock()?;
 
         // Enable WAL mode for concurrent reads.
         conn.execute_batch("PRAGMA journal_mode = WAL;")
@@ -219,12 +197,10 @@ impl CombinedNodeStorage {
     /// # Errors
     ///
     /// Returns [`StorageError::Internal`] if a thread panicked holding the
-    /// lock, or once the pool's exit fence has begun (spec §17.6,
-    /// Connections at Process Exit).
+    /// lock, and [`StorageError::Closed`] once the store's fence has begun
+    /// (spec §17.6, Connections at Process Exit).
     fn lock_conn(&self) -> Result<ConnectionGuard<'_>, StorageError> {
-        self.conn
-            .lock()
-            .map_err(|e| StorageError::Internal(e.to_string()))
+        Ok(self.conn.lock()?)
     }
 }
 
@@ -242,9 +218,7 @@ impl Storage for CombinedNodeStorage {
         let key = key.to_owned();
         let data = data.to_vec();
         async move {
-            let conn = self
-                .lock_conn()
-                .map_err(|e| PlatformError::StorageError(e.to_string()))?;
+            let conn = self.conn.lock().map_err(PlatformError::from)?;
             conn.execute(
                 "INSERT OR REPLACE INTO kv (key, value) VALUES (?1, ?2)",
                 scp_sqlite_pools::params![key, data],
@@ -260,9 +234,7 @@ impl Storage for CombinedNodeStorage {
     ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, PlatformError>> + Send {
         let key = key.to_owned();
         async move {
-            let conn = self
-                .lock_conn()
-                .map_err(|e| PlatformError::StorageError(e.to_string()))?;
+            let conn = self.conn.lock().map_err(PlatformError::from)?;
             let mut stmt = conn
                 .prepare_cached("SELECT value FROM kv WHERE key = ?1")
                 .map_err(|e| PlatformError::StorageError(format!("prepare failed: {e}")))?;
@@ -282,9 +254,7 @@ impl Storage for CombinedNodeStorage {
     ) -> impl std::future::Future<Output = Result<(), PlatformError>> + Send {
         let key = key.to_owned();
         async move {
-            let conn = self
-                .lock_conn()
-                .map_err(|e| PlatformError::StorageError(e.to_string()))?;
+            let conn = self.conn.lock().map_err(PlatformError::from)?;
             conn.execute(
                 "DELETE FROM kv WHERE key = ?1",
                 scp_sqlite_pools::params![key],
@@ -300,9 +270,7 @@ impl Storage for CombinedNodeStorage {
     ) -> impl std::future::Future<Output = Result<Vec<String>, PlatformError>> + Send {
         let prefix = prefix.to_owned();
         async move {
-            let conn = self
-                .lock_conn()
-                .map_err(|e| PlatformError::StorageError(e.to_string()))?;
+            let conn = self.conn.lock().map_err(PlatformError::from)?;
 
             let keys = if prefix.is_empty() {
                 // Empty prefix: return all keys sorted.
@@ -342,7 +310,7 @@ impl Storage for CombinedNodeStorage {
                         }
                     })
                 })
-                .collect::<Result<Vec<_>, scp_sqlite_pools::Error>>()
+                .collect::<Result<Vec<_>, scp_sqlite_pools::SqliteError>>()
                 .map_err(|e| PlatformError::StorageError(format!("collect failed: {e}")))?
             };
 
@@ -356,9 +324,7 @@ impl Storage for CombinedNodeStorage {
     ) -> impl std::future::Future<Output = Result<u64, PlatformError>> + Send {
         let prefix = prefix.to_owned();
         async move {
-            let conn = self
-                .lock_conn()
-                .map_err(|e| PlatformError::StorageError(e.to_string()))?;
+            let conn = self.conn.lock().map_err(PlatformError::from)?;
 
             let deleted = if prefix.is_empty() {
                 conn.execute("DELETE FROM kv", [])
@@ -403,9 +369,7 @@ impl Storage for CombinedNodeStorage {
     ) -> impl std::future::Future<Output = Result<bool, PlatformError>> + Send {
         let key = key.to_owned();
         async move {
-            let conn = self
-                .lock_conn()
-                .map_err(|e| PlatformError::StorageError(e.to_string()))?;
+            let conn = self.conn.lock().map_err(PlatformError::from)?;
             let mut stmt = conn
                 .prepare_cached("SELECT 1 FROM kv WHERE key = ?1")
                 .map_err(|e| PlatformError::StorageError(format!("prepare failed: {e}")))?;
@@ -484,9 +448,38 @@ impl BlobStorage for CombinedNodeStorage {
 mod tests {
     use super::*;
 
-    /// A pool for one store; each registers its own exit handler.
+    /// A fence for one store; each registers its own exit handler.
     fn test_pool() -> ConnectionFence {
-        ConnectionFence::new().expect("the connection pool should construct")
+        ConnectionFence::new().expect("the connection fence should construct")
+    }
+
+    /// Once the store's fence has fenced, every key-value operation reports
+    /// [`PlatformError::StorageClosed`] and every blob operation
+    /// [`StorageError::Closed`], without running `SQLCipher` code (spec §17.6,
+    /// Connections at Process Exit).
+    #[tokio::test]
+    async fn operations_after_the_exit_fence_report_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let store = scp_sqlite_pools::run_fenced(|fence| async move {
+            let store = CombinedNodeStorage::open(&fence, &path, &[7; 32]).unwrap();
+            Storage::store(&store, "k", b"v").await.unwrap();
+            store
+        })
+        .await
+        .expect("the fence constructs");
+        assert!(matches!(
+            Storage::store(&store, "k", b"w").await,
+            Err(PlatformError::StorageClosed)
+        ));
+        assert!(matches!(
+            Storage::retrieve(&store, "k").await,
+            Err(PlatformError::StorageClosed)
+        ));
+        assert!(matches!(
+            BlobStorage::count(&store).await,
+            Err(StorageError::Closed)
+        ));
     }
 
     use std::sync::Arc;

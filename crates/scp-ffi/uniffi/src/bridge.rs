@@ -31156,7 +31156,7 @@ mod tests {
             panic!("create a tempdir");
         };
         let Ok(pool) = scp_sqlite_pools::ConnectionFence::new() else {
-            panic!("construct the connection pool");
+            panic!("construct the connection fence");
         };
         let storage = match scp_platform::sqlite::SqliteStorage::new(&pool, dir.path(), &[0x5a; 32])
         {
@@ -35783,7 +35783,7 @@ mod tests {
     /// test binary; a child builds an instance whose context actors write
     /// through its `SQLCipher` store, leaves them running, and returns from its
     /// test, so the process exits while they write. The instance's
-    /// connection pool must fence every connection before `SQLCipher`'s and
+    /// connection fence must fence every connection before `SQLCipher`'s and
     /// libcrypto's exit teardown, so every child exits 0.
     #[cfg(feature = "testing")]
     mod exit_without_shutdown {

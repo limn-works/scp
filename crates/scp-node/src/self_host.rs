@@ -1148,10 +1148,6 @@ pub struct HostSiteConfig {
     /// terminates externally), while [`Reach::NatTraversal`] probes NAT and
     /// publishes a routable address.
     pub reach: Reach,
-    /// The pool every `SQLCipher` store of the hosted site opens under: the
-    /// node, custody, and MLS stores and the blob database. It fences their
-    /// connections at process exit (spec §17.6, Connections at Process Exit).
-    pub pool: ConnectionFence,
 
     // --- Enums (M1) ---
     /// How TLS is provisioned for the public listener — the SAME enum as
@@ -1218,9 +1214,9 @@ pub struct HostSiteConfig {
 }
 
 impl HostSiteConfig {
-    /// Constructs a [`HostSiteConfig`] from the irreducible required fields
-    /// (`reach` and `pool`), filling every other field with its **fail-safe**
-    /// default (ADR-052 M4).
+    /// Constructs a [`HostSiteConfig`] from the irreducible required field
+    /// (`reach`), filling every other field with its **fail-safe** default
+    /// (ADR-052 M4).
     ///
     /// Fail-safe defaults: `tls = TlsMode::SelfSigned`, `dht = DhtMode::Disabled`
     /// (no publish), `site_dir = None` (embedded site), `port =
@@ -1228,21 +1224,20 @@ impl HostSiteConfig {
     /// `dht_gateways = []`, `projection_rate_limit = DEFAULT_PROJECTION_RATE_LIMIT`,
     /// `refresh_interval = 1800s`, `on_ready = None`.
     ///
-    /// This enables the spread idiom. Because `reach` and `pool` are moved into
-    /// the returned struct, the caller passes them to `defaults(...)` separate
+    /// This enables the spread idiom. Because `reach` is moved into the returned
+    /// struct, the caller passes a `reach` value to `defaults(...)` separate
     /// from any field it overrides:
     ///
     /// ```ignore
     /// HostSiteConfig {
     ///     tls: TlsMode::Plaintext,
-    ///     ..HostSiteConfig::defaults(Reach::Local, ConnectionFence::new()?)
+    ///     ..HostSiteConfig::defaults(Reach::Local)
     /// }
     /// ```
     #[must_use]
-    pub fn defaults(reach: Reach, pool: ConnectionFence) -> Self {
+    pub fn defaults(reach: Reach) -> Self {
         Self {
             reach,
-            pool,
             tls: TlsMode::SelfSigned,
             dht: DhtMode::Disabled,
             site_dir: None,
@@ -1260,7 +1255,6 @@ impl std::fmt::Debug for HostSiteConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostSiteConfig")
             .field("reach", &self.reach)
-            .field("pool", &self.pool)
             .field("tls", &tls_mode_label(&self.tls))
             .field("dht", &self.dht)
             .field("site_dir", &self.site_dir)
@@ -1378,6 +1372,11 @@ pub enum HostSiteError {
     /// supplies the shutdown future.
     #[error("shutdown signal error: {0}")]
     ShutdownSignal(scp_transport::shutdown::ShutdownSignalError),
+    /// The connection fence that the hosted site's `SQLCipher` stores open
+    /// under could not be constructed, so no store was opened (spec §17.6,
+    /// Connections at Process Exit).
+    #[error("connection fence error: {0}")]
+    ConnectionFence(scp_sqlite_pools::PoolsError),
 }
 
 /// Validates a [`HostSiteConfig`]'s `reach` / `tls` / `dht` triple and lowers
@@ -1533,14 +1532,34 @@ pub async fn host_site(config: HostSiteConfig) -> Result<(), HostSiteError> {
 ///
 /// # Errors
 ///
-/// See [`host_site`].
+/// See [`host_site`]. Also returns [`HostSiteError::ConnectionFence`] when
+/// the site's connection fence cannot be constructed.
+///
+/// Every `SQLCipher` store of the hosted site (the node, custody, and MLS
+/// stores and the blob database) opens under a [`ConnectionFence`] this
+/// function builds for its own use and fences before it returns, so no
+/// connection of the site outlives the call (spec §17.6, Connections at
+/// Process Exit).
 pub async fn host_site_until<F>(config: HostSiteConfig, shutdown: F) -> Result<(), HostSiteError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    scp_sqlite_pools::run_fenced(|fence| host_site_fenced(fence, config, shutdown))
+        .await
+        .map_err(HostSiteError::ConnectionFence)?
+}
+
+/// [`host_site_until`]'s body, with every store opened under `pool`.
+async fn host_site_fenced<F>(
+    pool: ConnectionFence,
+    config: HostSiteConfig,
+    shutdown: F,
+) -> Result<(), HostSiteError>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     let HostSiteConfig {
         reach,
-        pool,
         tls,
         dht: dht_mode,
         site_dir,
@@ -1777,7 +1796,8 @@ struct ServeHostedSite {
     refresh_interval: Duration,
     storage_dir: PathBuf,
     storage_key: Zeroizing<[u8; 32]>,
-    /// The pool the blob and MLS stores open under ([`HostSiteConfig::pool`]).
+    /// The fence the blob and MLS stores open under, which [`host_site_until`]
+    /// built through `scp_sqlite_pools::run_fenced`.
     pool: ConnectionFence,
     node_storage: Arc<SqliteStorage>,
     custody: Arc<SqliteKeyCustody>,
@@ -2441,27 +2461,27 @@ fn read_storage_key_file(key_file: &Path) -> Result<Zeroizing<[u8; 32]>, HostSit
     Ok(key)
 }
 
-/// Opens an encrypted `SQLite` database, returning a [`HostSiteError`] on
-/// failure (the Result-returning analogue of the binary's `open_sqlite_or_exit`).
+/// Opens an encrypted `SQLite` database, returning a
+/// [`HostSiteError::StorageOpen`] on failure.
 ///
-/// The open runs on tokio's blocking pool, under `pool` (spec §17.6,
+/// The open runs on tokio's blocking pool, under `fence` (spec §17.6,
 /// Connections at Process Exit).
 ///
 /// # Errors
 ///
 /// Returns [`HostSiteError::StorageOpen`] if the database cannot be opened.
 pub async fn open_sqlite(
-    pool: &ConnectionFence,
+    fence: &ConnectionFence,
     dir: &Path,
     key: &Zeroizing<[u8; 32]>,
 ) -> Result<SqliteStorage, HostSiteError> {
-    let pool = pool.clone();
+    let fence = fence.clone();
     let dir = dir.to_path_buf();
     let lost_dir = dir.clone();
     let key = key.clone();
     on_blocking_pool(
         move || {
-            SqliteStorage::new(&pool, &dir, key.as_ref())
+            SqliteStorage::new(&fence, &dir, key.as_ref())
                 .map_err(|error| HostSiteError::StorageOpen { dir, error })
         },
         move |message| HostSiteError::StorageOpen {
@@ -3354,7 +3374,7 @@ mod tests {
 
         let (early, store) = finishes_while_the_blocking_pool_is_held(open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &storage.join("mls"),
             &key,
         ));
@@ -3446,7 +3466,7 @@ mod tests {
         let dir = tmp.path().join("mls");
         let store = SqliteStorage::new(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &dir,
             &key,
         )
@@ -3466,7 +3486,7 @@ mod tests {
         );
         let held = open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &dir,
             &Zeroizing::new(key),
         )
@@ -3495,7 +3515,7 @@ mod tests {
         );
         let held = open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &dir,
             &Zeroizing::new(key),
         )
@@ -3520,7 +3540,7 @@ mod tests {
         );
         let reopened = open_sqlite(
             &scp_sqlite_pools::ConnectionFence::new()
-                .expect("the connection pool should construct"),
+                .expect("the connection fence should construct"),
             &dir,
             &Zeroizing::new(key),
         )
@@ -3611,11 +3631,7 @@ mod tests {
             site_dir: Some(site_dir),
             port: 0,
             storage_path: Some(storage_dir),
-            ..HostSiteConfig::defaults(
-                Reach::Local,
-                scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
-            )
+            ..HostSiteConfig::defaults(Reach::Local)
         };
         // A shutdown that never fires: a regression that builds the node would
         // serve until the timeout below and fail instead of hanging.
@@ -3651,10 +3667,7 @@ mod tests {
     /// fail-safe value: self-signed TLS, no-publish DHT, embedded site.
     #[test]
     fn defaults_are_fail_safe() {
-        let config = HostSiteConfig::defaults(
-            Reach::Local,
-            scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct"),
-        );
+        let config = HostSiteConfig::defaults(Reach::Local);
         assert!(
             matches!(config.tls, TlsMode::SelfSigned),
             "defaults must serve self-signed HTTPS, not plaintext"

@@ -10,12 +10,7 @@
 //! (`stored_at`, `blob_id`) order, resume after a [`QueryCursor`], and apply
 //! a [`LifetimeFilter`] in the `WHERE` clause.
 
-use scp_sqlite_pools::OptionalExtension;
-
-/// The connection a pool's [`ConnectionGuard`](scp_sqlite_pools::ConnectionGuard)
-/// dereferences to; owner code names it only through the guard (spec §17.6,
-/// Connections at Process Exit).
-type Connection = <scp_sqlite_pools::ConnectionGuard<'static> as std::ops::Deref>::Target;
+use scp_sqlite_pools::{Connection, OptionalExtension};
 
 use super::storage::{
     LifetimeFilter, QueryCursor, StorageError, StoredBlob, StoredLifetime, lifetime_predicate,
@@ -42,7 +37,7 @@ const COLUMNS: &str = "routing_id, blob_id, recipient_hint, blob_ttl, admission,
 /// The live-row predicate over `?2 = now`: a retained row never expires.
 const LIVE: &str = "(expires_at IS NULL OR expires_at > ?2)";
 
-fn internal(op: &str, e: &scp_sqlite_pools::Error) -> StorageError {
+fn internal(op: &str, e: &scp_sqlite_pools::SqliteError) -> StorageError {
     StorageError::Internal(format!("sqlite {op}: {e}"))
 }
 
@@ -51,10 +46,10 @@ fn column32(
     row: &scp_sqlite_pools::Row<'_>,
     index: usize,
     name: &str,
-) -> Result<[u8; 32], scp_sqlite_pools::Error> {
+) -> Result<[u8; 32], scp_sqlite_pools::SqliteError> {
     let bytes: Vec<u8> = row.get(index)?;
     bytes.as_slice().try_into().map_err(|_| {
-        scp_sqlite_pools::Error::InvalidColumnType(
+        scp_sqlite_pools::SqliteError::InvalidColumnType(
             index,
             name.to_owned(),
             scp_sqlite_pools::types::Type::Blob,
@@ -64,7 +59,7 @@ fn column32(
 
 /// Reads a row of [`COLUMNS`]. A row carrying both a TTL and an admission
 /// counter, or neither, fails as a conversion error.
-fn read_row(row: &scp_sqlite_pools::Row<'_>) -> Result<StoredBlob, scp_sqlite_pools::Error> {
+fn read_row(row: &scp_sqlite_pools::Row<'_>) -> Result<StoredBlob, scp_sqlite_pools::SqliteError> {
     let recipient_hint = match row.get::<_, Option<Vec<u8>>>(2)? {
         Some(_) => Some(column32(row, 2, "recipient_hint")?),
         None => None,
@@ -74,7 +69,7 @@ fn read_row(row: &scp_sqlite_pools::Row<'_>) -> Result<StoredBlob, scp_sqlite_po
         blob_id: column32(row, 1, "blob_id")?,
         recipient_hint,
         lifetime: StoredLifetime::from_columns(row.get(3)?, row.get(4)?).map_err(|e| {
-            scp_sqlite_pools::Error::FromSqlConversionFailure(
+            scp_sqlite_pools::SqliteError::FromSqlConversionFailure(
                 4,
                 scp_sqlite_pools::types::Type::Integer,
                 e.into(),

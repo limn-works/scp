@@ -3950,9 +3950,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 &dir.path().join("push.db"),
-                crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                scp_sqlite_pools::AtRest::Unkeyed,
             )
             .await
             .unwrap();
@@ -3975,9 +3975,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 &dir.path().join("push.db"),
-                crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                scp_sqlite_pools::AtRest::Unkeyed,
             )
             .await
             .unwrap();
@@ -4035,9 +4035,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 &dir.path().join("push.db"),
-                crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                scp_sqlite_pools::AtRest::Unkeyed,
             )
             .await
             .unwrap();
@@ -4327,9 +4327,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()
-                    .expect("the connection pool should construct"),
+                    .expect("the connection fence should construct"),
                 &dir.path().join("push.db"),
-                crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                scp_sqlite_pools::AtRest::Unkeyed,
             )
             .await
             .unwrap();

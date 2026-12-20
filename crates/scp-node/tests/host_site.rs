@@ -27,10 +27,10 @@ const STEP_DEADLINE: Duration = Duration::from_mins(1);
 
 use scp_node::{HostSiteConfig, HostSiteReady, Reach, TlsMode, host_site_until};
 
-/// A fresh connection pool for one store (spec §17.6, Connections at Process
+/// A fresh connection fence for one store (spec §17.6, Connections at Process
 /// Exit).
 fn pool() -> scp_sqlite_pools::ConnectionFence {
-    scp_sqlite_pools::ConnectionFence::new().expect("the connection pool should construct")
+    scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct")
 }
 
 /// Writes a minimal valid site (`index.html` + `style.css`) into `dir`.
@@ -92,7 +92,7 @@ async fn host_site_serves_a_deployed_site_over_http_and_shuts_down() {
                 let _ = tx.send(ready);
             }
         })),
-        ..HostSiteConfig::defaults(Reach::Local, pool())
+        ..HostSiteConfig::defaults(Reach::Local)
     };
 
     // -- Spawn the hosted site as a task; it serves until `shutdown` resolves. --
@@ -189,7 +189,7 @@ async fn host_site_failure_after_deploy_releases_the_mls_store() {
         site_dir: Some(site_dir),
         port: 0,
         storage_path: Some(storage_dir.clone()),
-        ..HostSiteConfig::defaults(Reach::Local, pool())
+        ..HostSiteConfig::defaults(Reach::Local)
     };
     let result = tokio::time::timeout(
         STEP_DEADLINE,
@@ -221,7 +221,7 @@ async fn host_site_held_port_fails_at_the_bind() {
         tls: TlsMode::Plaintext,
         port,
         storage_path: Some(storage_dir.clone()),
-        ..HostSiteConfig::defaults(Reach::Local, pool())
+        ..HostSiteConfig::defaults(Reach::Local)
     };
     let result = tokio::time::timeout(
         STEP_DEADLINE,
