@@ -1890,7 +1890,28 @@
         "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
         "crates/scp-mls/src/group.rs",
         "crates/scp-ffi/common/src/server.rs",
-        "crates/scp-ffi/common/src/bridge_instance.rs"
+        "crates/scp-ffi/common/src/bridge_instance.rs",
+        "crates/scp-protocol/src/context/governance/mod.rs",
+        "crates/scp-protocol/src/context/governance/majority.rs",
+        "crates/scp-protocol/src/context/governance/multisig.rs",
+        "crates/scp-protocol/src/context/governance/unanimity.rs",
+        "crates/scp-protocol/src/context/governance/mls_integration.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-protocol/src/trust/attestation.rs",
+        "crates/scp-event-log/src/payload.rs",
+        "crates/scp-runtime-governance/src/helpers.rs",
+        "crates/scp-runtime-broadcast/src/handler.rs",
+        "crates/scp-runtime/tests/governance_integration.rs",
+        "crates/scp-runtime/tests/test_vectors.rs",
+        "crates/scp-testing/tests/integration/attacks.rs",
+        "crates/scp-testing/tests/integration/conformance.rs",
+        "crates/scp-testing/tests/integration/governance.rs",
+        "crates/scp-testing/tests/integration/persistence.rs",
+        "crates/scp-testing/tests/integration/pseudonym_membership_rotation.rs",
+        "scripts/gen-test-vectors-p256.py",
+        ".docs/specs/09-security-model.md",
+        ".docs/specs/25-test-vectors.md",
+        ".docs/specs/26-conformance-suite.md"
       ],
       "description": "ADR-071 \"What not to build\": \"No member that merges its own Commit before it verifies that Commit's chain entry\", and `05-contexts.md` §5.16.7 \"What it never finalizes\". This story gives each new member operation a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row, deletes `admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core`, and removes `wire_supervisor_to_node` from `crates/scp-ffi/common`. RCTX-054 deletes member export and import in PR 7.3, and RCTX-051 gives the member client its restart in PR 8.3b, so criterion 2 deletes the member-side restore path with the rest of the member-side actor, and criterion 5 deletes the bridge operation `restore_context`. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
@@ -1904,6 +1925,7 @@
       "actionItems": [
         "Add the SDK wrappers and matrix rows.",
         "Delete `admit_and_merge_own_commit`, the member-side actor construction paths and `wire_supervisor_to_node`.",
+        "Delete the V1 vote hash, the V1 proposal ID, the V1 vote and proposal signing paths and their callers, and move Vector 7 to `\"SCP-VOTE-V2:\"`.",
         "Run `check-sdk-coverage.py`."
       ],
       "blockedBy": [
@@ -2284,7 +2306,7 @@
       "acceptanceCriteria": [
         "The device writes SHA-256 of its leaf's `signature_key` for a context into the key store that holds its `#active` key whenever a Welcome, a reset re-add of its own request, a re-seat or an own-device Add seats its leaf, and whenever it replaces its leaf; the hash survives deletion of the member client's stored state (`leaf_key_hash_survives_lost_state`).",
         "The device signs `reset_counter` = max(clock in milliseconds, last kept counter + 1) and keeps that counter in durable state before it publishes the request; one test each with the clock ahead of and behind the kept counter, and one after deletion of the member client's stored state (`reset_counter_rule`).",
-        "A signed request carries as `key_package_hash` the SHA-256 of the TLS-serialized `KeyPackage` it publishes for its re-added leaf, and as `replaced_leaf_key_hash` the kept hash, or `SHA-256(0x00)` when the key store holds none for the context, signed under `#active` with `\"SCP-RESET-REQUEST-V2:\"`; the device refuses to sign a reason longer than 256 bytes (`reset_request_names_kept_leaf`, `reset_request_absent_sentinel_without_hash`).",
+        "A signed request carries as `key_package_hash` the SHA-256 of the TLS-serialized `KeyPackage` it publishes for its re-added leaf, and as `replaced_leaf_key_hash` the kept hash, or `SHA-256(0x00)` when the key store holds none for the context, signed under `#active` with `\"SCP-RESET-REQUEST-V2:\"`; the request's reason is one of the `09-security-model.md` §9.5.2 text forms, and no other text can be signed (`reset_request_names_kept_leaf`, `reset_request_absent_sentinel_without_hash`).",
         "When catch-up reaches a reset Commit that removed the hashed leaf, the device replaces the kept hash with the hash of the seated leaf's `signature_key` when its own request seated that leaf, and otherwise deletes the kept hash and raises the RCTX-053 report (`reset_seating_own_leaf_updates_hash`, `unrequested_reset_deletes_hash`)."
       ],
       "actionItems": [
