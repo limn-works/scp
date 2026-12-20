@@ -127,7 +127,19 @@ impl Identity {
     /// # Errors
     ///
     /// A signing, encoding or key-event-log error, boxed.
-    pub fn rotate(mut self, active_seed: u8) -> TestResult<Self> {
+    pub fn rotate(self, active_seed: u8) -> TestResult<Self> {
+        self.rotate_dropping(active_seed, KeyCondition::Superseded)
+    }
+
+    /// [`Self::rotate`] with every earlier `#active` key dropped in
+    /// `condition`; a `Compromised` entry names this event's own sequence as
+    /// its `from`, as §9.12 step 1 has a controller write it.
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed.
+    pub fn rotate_dropping(mut self, active_seed: u8, condition: KeyCondition) -> TestResult<Self> {
+        let sequence = u64::try_from(self.units.len())?;
         let (dropped, kept): (Vec<KeyEntry>, Vec<KeyEntry>) = self
             .snapshot
             .keys
@@ -144,12 +156,17 @@ impl Identity {
         snapshot
             .keys
             .extend(dropped.into_iter().map(|entry| KeyEntry {
-                condition: KeyCondition::Superseded,
+                condition,
+                compromised_from: if condition == KeyCondition::Compromised {
+                    sequence
+                } else {
+                    0
+                },
                 ..entry
             }));
         let encoded = encode_preimage(&EventPreimage::key_state(KeyStateFields {
             identifier: self.identifier,
-            sequence: u64::try_from(self.units.len())?,
+            sequence,
             predecessor_digest: self.head,
             root_group: root_group(),
             key_state: snapshot.clone(),

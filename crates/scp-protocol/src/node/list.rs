@@ -35,7 +35,9 @@ use sha2::{Digest, Sha256};
 use super::binding::{
     NODE_KEY_LEN, NodeBinding, NodeBindingError, VerifiedNodeBinding, check_binding, node_url_hash,
 };
-use crate::crypto::anchored_key::{AnchoredKeyError, active_at, current_active};
+use crate::crypto::anchored_key::{
+    AnchoredKey, AnchoredKeyError, KeyStateSource, active_at, current_active,
+};
 use crate::crypto::canonical::{CanonicalError, CanonicalField, canonical_hash};
 use crate::envelope::did_record::MAX_BLOB_SIZE;
 
@@ -326,6 +328,16 @@ pub enum NodeListError {
     /// key-event log handed in.
     #[error("node-list record governor key: {0}")]
     GovernorKey(AnchoredKeyError),
+    /// The attribution class read the governor's `#active` at
+    /// `signing_key_state_head`, and the governor's chain lists that key
+    /// `Compromised{from}`. A node-list verifier holds no first-seen
+    /// record, so it attributes nothing under such a key (§9.6.3 "The
+    /// record", §9.7.1 log-anchored row).
+    #[error("node-list record governor key is Compromised from {from}")]
+    GovernorKeyCompromised {
+        /// The position the `Compromised` entry names.
+        from: u64,
+    },
 }
 
 // The JSON shape. Member order here is irrelevant: `crate::jcs` sorts members
@@ -580,12 +592,11 @@ impl VerifiedNodeListRecord {
         governor: &ResolvedState,
     ) -> Result<Self, NodeListError> {
         let governor_active = match class {
-            NodeListKeyClass::Standing => current_active(governor, &record.governor),
-            NodeListKeyClass::Attribution => {
-                active_at(governor, &record.governor, &record.signing_key_state_head)
+            NodeListKeyClass::Standing => {
+                current_active(governor, &record.governor).map_err(NodeListError::GovernorKey)?
             }
-        }
-        .map_err(NodeListError::GovernorKey)?;
+            NodeListKeyClass::Attribution => attribution_key(governor, &record)?,
+        };
         check_record_signature(&record, &governor_active)?;
         Ok(Self {
             record,
@@ -700,6 +711,23 @@ pub struct AdmittedNodeListRecord {
     signing_key: P256PublicKey,
 }
 
+/// The governor's `#active` at the record's `signing_key_state_head` on
+/// `governor`, refused when the chain lists it `Compromised`, because a
+/// node-list verifier holds no first-seen record (§9.7.1).
+fn attribution_key(
+    governor: &impl KeyStateSource,
+    record: &NodeListRecord,
+) -> Result<P256PublicKey, NodeListError> {
+    match active_at(governor, &record.governor, &record.signing_key_state_head)
+        .map_err(NodeListError::GovernorKey)?
+    {
+        AnchoredKey::Uncompromised(key) => Ok(key),
+        AnchoredKey::Compromised { from, .. } => {
+            Err(NodeListError::GovernorKeyCompromised { from })
+        }
+    }
+}
+
 impl AdmittedNodeListRecord {
     /// Verifies `record`'s signature strictly under the governor's `#active`
     /// at `signing_key_state_head` on `governor`, a chain of
@@ -712,8 +740,7 @@ impl AdmittedNodeListRecord {
     /// [`NodeListError::Signature`] when the signature fails, or a digest
     /// error.
     pub fn admit(record: NodeListRecord, governor: &RetainedChain) -> Result<Self, NodeListError> {
-        let signing_key = active_at(governor, &record.governor, &record.signing_key_state_head)
-            .map_err(NodeListError::GovernorKey)?;
+        let signing_key = attribution_key(governor, &record)?;
         check_record_signature(&record, &signing_key)?;
         Ok(Self {
             record,
@@ -1391,6 +1418,47 @@ mod tests {
         assert_eq!(
             AdmittedNodeListEntry::admit(&moved, &op.retained()?),
             Err(NodeListEntryError::UrlHashMismatch)
+        );
+        Ok(())
+    }
+
+    /// The governor's chain later drops the record's signing key
+    /// `Compromised`: a party's attribution and a store's admission hold no
+    /// first-seen record, so each refuses (§9.7.1); Standing reads the
+    /// head's key and is unaffected.
+    #[test]
+    fn a_later_compromised_governor_key_is_refused() -> TestResult {
+        let gov = governor()?;
+        let record = record_of(&gov, &key(9))?;
+        let compromised = gov.rotate_dropping(10, scp_did::KeyCondition::Compromised)?;
+        let refused = Err(NodeListError::GovernorKeyCompromised { from: 1 });
+        assert_eq!(
+            VerifiedNodeListRecord::verify(
+                record.clone(),
+                NodeListKeyClass::Attribution,
+                &compromised.resolved()?
+            )
+            .map(|_| ()),
+            refused
+        );
+        assert_eq!(
+            AdmittedNodeListRecord::admit(record, &compromised.retained()?).map(|_| ()),
+            refused
+        );
+        Ok(())
+    }
+
+    /// The operator's chain later drops a binding's signing key
+    /// `Compromised`: a store admits no entry under it.
+    #[test]
+    fn an_entry_under_a_later_compromised_operator_key_is_not_admitted() -> TestResult {
+        let listed = entry(2, "wss://a.example.com/scp/v1", true)?;
+        let compromised = operator()?.rotate_dropping(4, scp_did::KeyCondition::Compromised)?;
+        assert_eq!(
+            AdmittedNodeListEntry::admit(&listed, &compromised.retained()?).map(|_| ()),
+            Err(NodeListEntryError::Binding(
+                NodeBindingError::OperatorKeyCompromised { from: 1 }
+            ))
         );
         Ok(())
     }

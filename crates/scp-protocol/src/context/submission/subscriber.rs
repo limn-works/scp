@@ -22,10 +22,10 @@ use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
 use super::{
-    HeldGenesis, Reader, SUBMIT_AD_LEN, Submission, SubmissionError, SubmissionField,
+    FirstSeen, HeldGenesis, Reader, SUBMIT_AD_LEN, Submission, SubmissionError, SubmissionField,
     SubmissionKind, SubmitAd, put_prefixed,
 };
-use crate::crypto::anchored_key::{AnchoredKeyError, active_at};
+use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
 
 /// The domain separator of `subscriber_digest`.
 pub const SUBSCRIBER_SUBMIT_TAG: &[u8; 25] = b"SCP-SUBSCRIBER-SUBMIT-V1:";
@@ -56,6 +56,13 @@ pub enum SubscriberSignatureError {
     /// The signature does not verify under that key.
     #[error("subscriber signature: {0}")]
     Signature(#[from] P256Error),
+    /// The subscriber's chain lists the key `Compromised{from}`, and the
+    /// caller holds no first-seen record for the item.
+    #[error("subscriber key is Compromised from {from} and the item has no first-seen record")]
+    CompromisedUnrecorded {
+        /// The position the `Compromised` entry names.
+        from: u64,
+    },
 }
 
 impl SubscriberEnvelope {
@@ -135,12 +142,15 @@ impl Submission {
     /// [`SubscriberEnvelope::decode`], [`SubmissionError::HeaderMismatch`],
     /// or [`SubmissionError::SubscriberSignature`]: its `Key` arm when
     /// `key_state` is another identity's, `key_state_head` is not on its
-    /// chain, or no single `#active` key is `Current` there, and its
+    /// chain, or no single `#active` key is `Current` there, its
+    /// `CompromisedUnrecorded` arm when the chain lists that key
+    /// `Compromised` and `first_seen` is [`FirstSeen::Unrecorded`], and its
     /// `Signature` arm when the signature does not verify.
     pub(super) fn verify_subscriber(
         &self,
         genesis: &HeldGenesis,
         key_state: &ResolvedState,
+        first_seen: FirstSeen,
     ) -> Result<SubscriberEnvelope, SubmissionError> {
         if self.kind != SubmissionKind::ApplicationMessage {
             return Err(SubmissionError::SubscriberKind(self.kind));
@@ -150,8 +160,20 @@ impl Submission {
         }
         let envelope = SubscriberEnvelope::decode(&self.mls)?;
         self.compare_ad(&envelope.ad)?;
-        let key = active_at(key_state, &self.sender, &envelope.key_state_head)
-            .map_err(SubscriberSignatureError::from)?;
+        let key = match (
+            active_at(key_state, &self.sender, &envelope.key_state_head)
+                .map_err(SubscriberSignatureError::from)?,
+            first_seen,
+        ) {
+            (
+                AnchoredKey::Uncompromised(key) | AnchoredKey::Compromised { key, .. },
+                FirstSeen::Recorded,
+            )
+            | (AnchoredKey::Uncompromised(key), FirstSeen::Unrecorded) => key,
+            (AnchoredKey::Compromised { from, .. }, FirstSeen::Unrecorded) => {
+                return Err(SubscriberSignatureError::CompromisedUnrecorded { from }.into());
+            }
+        };
         verify_prehash_strict(
             &key,
             &envelope.digest(genesis.genesis_hash(), &self.sender),
