@@ -1568,7 +1568,8 @@
           "matrix": "no new row"
         },
         "superseded_by": [
-          "SCP-375"
+          "SCP-375",
+          "RCTX-054"
         ]
       }
     },
@@ -1982,7 +1983,11 @@
         }
       ],
       "details": {
-        "missing": "Two gaps stay open after this story, and other owners close them. (1) Spec 05 \u00a75.13.3 rule 11, under which no Commit changes a genesis field of the `0xFF02` extension, has no enforcement: until SCP-338 (the story in which the `0xFF02` extension commits the TTL, the promotion policy, and the context mode) implements the genesis-field half of rule 11, a member can commit a changed `creation_timestamp_secs`, the other members merge that Commit, and a member that joins afterwards installs the changed value as `T0` and as its TTL base. (2) Rule 9 says a member that imported or restored a snapshot carrying no MLS group installs the committed `T0` when a Welcome gives it the group (the MLS group state reset of spec 23 \u00a723.5). `Supervisor::spawn_actor_from_welcome` refuses a context for which the member holds a live actor or a durable snapshot, and a keyless import or restore leaves both, so that Welcome never installs. GitHub issue #3042, \"a member holding a keyless snapshot cannot process the Welcome that would give it the group\", owns this path."
+        "missing": "Two gaps stay open after this story, and other owners close them. (1) Spec 05 \u00a75.13.3 rule 11, under which no Commit changes a genesis field of the `0xFF02` extension, has no enforcement: until SCP-338 (the story in which the `0xFF02` extension commits the TTL, the promotion policy, and the context mode) implements the genesis-field half of rule 11, a member can commit a changed `creation_timestamp_secs`, the other members merge that Commit, and a member that joins afterwards installs the changed value as `T0` and as its TTL base. (2) Rule 9 says a member that imported or restored a snapshot carrying no MLS group installs the committed `T0` when a Welcome gives it the group (the MLS group state reset of spec 23 \u00a723.5). `Supervisor::spawn_actor_from_welcome` refuses a context for which the member holds a live actor or a durable snapshot, and a keyless import or restore leaves both, so that Welcome never installs. GitHub issue #3042, \"a member holding a keyless snapshot cannot process the Welcome that would give it the group\", owns this path.",
+        "superseded_by": [
+          "RCTX-054",
+          "RCTX-043"
+        ]
       }
     },
     {

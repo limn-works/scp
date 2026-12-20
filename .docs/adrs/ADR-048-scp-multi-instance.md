@@ -397,6 +397,8 @@ The old `set_relay_url` / `clear_relay_url` / `pending_relay_url` trio is delete
 
 The UniFFI bridge no longer constructs an identifier-less `ContextManager` with a no-op `FfiBridgeCrypto` stub. Every entry point that attaches a manager — `context_create`, `context_join`, `context_import`, `register_local_did`, `is_local_did` — now carries a local identifier into `init_context_manager_with_did`, which wires `NodeMlsFactory::new(did)`. UniFFI now matches the PyO3 and NAPI bridges.
 
+**Amended 2026-12-19 by ADR-071:** `context_import` is no member operation (`05-contexts.md` §5.16.7, "What it keeps"); the list reads `context_create`, `context_join`, `register_local_did`, `is_local_did`.
+
 Concrete deletions:
 
 - `FfiBridgeCrypto` struct, `FFI_CRYPTO` static, `context_manager_crypto()` accessor — gone.

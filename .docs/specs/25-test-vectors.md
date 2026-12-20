@@ -256,7 +256,7 @@ Domain: `"SCP-RESET-REQUEST-V1:"`
 
 ### Vector 8: Reset Request
 
-**V1 vector.** This vector shows the `"SCP-RESET-REQUEST-V1:"` preimage that the code still implements. `09-security-model.md` §9.5.2 retires that form for `"SCP-RESET-REQUEST-V2:"`, which adds `reset_counter` and `member_since`, and SCP-331 replaces this vector with the V2 form when it changes the code.
+**V1 vector.** This vector shows the `"SCP-RESET-REQUEST-V1:"` preimage that the code still implements. `09-security-model.md` §9.5.2 retires that form for `"SCP-RESET-REQUEST-V2:"`, which adds `reset_counter`, `member_since`, `key_package_hash` and `replaced_leaf_key_hash`, and SCP-331 replaces this vector with the V2 form when it changes the code. The V2 form takes `reset_counter` 3, `member_since` 7, then `key_package_hash` the fixture SHA-256(`SCP test vector reset key package`), 0x9359dcb9b37147e0c119e478f4d8b8c475c4fa31243e94027ca1077b1e71e8cb, and `replaced_leaf_key_hash` the fixture SHA-256(`SCP test vector reset replaced leaf key`), 0xfb1e9bac7f42f1a3fe85d081ae5c5f32f1fc95ca63cb90b64fb2c5dd10c4748c, after `member_since`, with the inputs above; its preimage is 243 bytes, its hash 0x297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e, and its RFC 6979 signature under the reference key above, as 64-byte raw `r ‖ s`, is 0x03864b3a13df44faf45bdc8d9a62b8cf0e93a4be819819809af5b5b121dad2782e7279246680d0a71411d0fa2c60563557d5e5c11747f67961456b79ccd81310.
 
 ```
 Input:
@@ -500,13 +500,13 @@ p = 8
 
 A pruned log that holds the p = 7 compact range and the entry for leaf `"H"` gives root(8), the root the unpruned eight-leaf log gives, and the entry for `"H"` carries `prev_hash` = the p = 7 `last_leaf_hash`.
 
-Note: The vectors above use abstract `data` leaves to pin the RFC 6962 tree construction itself (leaf/interior domain prefixes, unbalanced promotion). The typed-leaf and checkpoint vectors below pin the *typed* leaf preimage and the checkpoint root.
+Note: The vectors above use abstract `data` leaves to pin the RFC 6962 tree construction itself (leaf/interior domain prefixes, unbalanced promotion). The typed-leaf vector below pins the *typed* leaf preimage.
 
 ### Vector 32: Typed-Leaf KAT (closed `EventType` taxonomy)
 
 Each leaf is `SHA-256(0x00 || rmp_serde(Event))` over a canonical `scp_event_log::Event` whose `event_type` is one of the closed `EventType` taxonomy (ADR-011 AC1 + typed-event unification Amendment + the cross-context-saga event model — Amendment §6 added `CrossContextOutletInvoked` (tag 76) and spec §6.2.4 added `CrossContextDivergenceMarker` (tag 77); the ADR-031 amendment of 2026-10-12 (`phase-6.md`) added the `ModifyPseudonymRotationPolicy` action that `PseudonymRotationPolicyModified` (tag 78) records). The events are signed with the §25.2 reference P-256 key under RFC 6979, so the full-event MessagePack bytes — and therefore the leaf hashes — are reproducible across runs and implementations. Structured payloads are encoded with positional `rmp_serde::to_vec` of the per-variant payload struct (`scp_event_log::payload`); the two opaque payloads carry the documented `key=value;…` bytes shown.
 
-**`EventType` tags.** This table is the complete closed `EventType` taxonomy and fixes the `event_type_tag` that the signed value below carries for each variant. The tags are protocol constants and never change. Tag 59 is retired: it belonged to `PseudonymAnnounced`, which is not a durable event, and no event carries it. Row 18 names `KeyEpochAdvance`, which the code carries today: no key epoch advance is a log record (ADR-066 decisions 36 and 37), so SCP-349 removes the variant from the code and retires tag 18 in this row together, as tag 59 was retired. Row 38 names `CeilingModificationPending`, the name the code carries today: ADR-066 decision 21 renames that variant `GovernanceProposalRecorded`, keeping tag 38, and SCP-335 renames it in the code and in this row together. ADR-066 decision 24 adds `Checkpoint` at tag 79, the leaf a checkpoint Commit carries, and SCP-337 adds the variant to the code and its row to this table together.
+**`EventType` tags.** This table is the complete closed `EventType` taxonomy and fixes the `event_type_tag` that the signed value below carries for each variant. The tags are protocol constants and never change. Tag 59 is retired: it belonged to `PseudonymAnnounced`, which is not a durable event, and no event carries it. Row 18 names `KeyEpochAdvance`, which the code carries today: no key epoch advance is a log record (ADR-066 decisions 36 and 37), so SCP-349 removes the variant from the code and retires tag 18 in this row together, as tag 59 was retired. Row 38 names `CeilingModificationPending`, the name the code carries today: ADR-066 decision 21 renames that variant `GovernanceProposalRecorded`, keeping tag 38, and SCP-335 renames it in the code and in this row together. Row 15 names `ConsistencyCheckpoint`, which the code carries today: members exchange no consistency checkpoint (`23-sync-and-offline-strategy.md` §23.16.1), so RCTX-055 removes the variant from the code and retires tag 15 in this row together, as tag 59 was retired. Tag 79 is allocated to `Checkpoint`, the leaf a checkpoint Commit carries (ADR-066 decision 24), and SCP-337 adds the variant to the code and its row to this table together. Tag 80 is allocated to `KeyPositionRecorded`, the leaf a key-position Commit derives for each identity it advances (`09-security-model.md` §9.7.1), and SCP-315 adds the variant to the code and its row to this table together. A new `EventType` variant takes the lowest tag above every tag ever allocated, and no tag is reused, a retired tag included.
 
 | Tag | `EventType` variant |
 |-----|---------------------|
@@ -654,17 +654,11 @@ RFC 6962 tree::root over the 9 leaves:
 
 **Only an RFC 6979 signer reproduces these leaves.** Each leaf hashes the event's signature bytes, so the leaf hash inherits the RFC 6979 determinism of the signature. A hardware signer or a platform signer (§9.5) produces a different signature for the same canonical hash and therefore a different leaf and a different root, which is correct behavior and not a conformance failure. A conformance check for such a signer verifies each event's signature against the signer's public key and compares the root only against a tree it built from its own events.
 
-### Vector 33: Checkpoint Root KAT (§23.16.1)
+Regenerate the vector with `python3.12 scripts/gen-test-vectors-p256.py` (§25.1). `crates/scp-event-log/tests/test_vectors.rs` asserts every leaf and the root.
 
-A `ConsistencyCheckpoint` generated over the Vector 32 log MUST carry `merkle_root == tree::root` (the RFC 6962 root above), NOT a hash-chain head. The checkpoint canonical hash is `SHA-256("SCP-CHECKPOINT-V1:" || len(context_id) || context_id || len(sender_did) || sender_did || event_count_BE || merkle_root || epoch_tag || timestamp_BE)` where `epoch_tag = 0x01 || epoch_BE` for `Some(epoch)` (§23.16.1); the checkpoint signature is the actor's P-256 signature over that canonical hash. The canonical hash and signature depend on the checkpoint `timestamp` (wall clock) and so are not pinned here; the pinned, timestamp-independent invariant is:
+### Vector 33: Checkpoint Root KAT — deleted 2026-12-19
 
-```
-checkpoint.merkle_root == tree::root (Vector 32)
-  = 0xd161de08f68888a0b13e7fb03e8bbc25758701ab247beb7b6bc2232c87971500
-checkpoint.event_count == 9
-```
-
-Regenerate both vectors with `python3.12 scripts/gen-test-vectors-p256.py` (§25.1). `crates/scp-event-log/tests/test_vectors.rs` asserts every leaf, the root, and the checkpoint invariant.
+**This vector is gone and this heading records why.** It pinned the `ConsistencyCheckpoint` root and the `SCP-CHECKPOINT-V1:` hash layout (`23-sync-and-offline-strategy.md` §23.16.1), and members no longer exchange consistency checkpoints. Vector 32 still pins the root it reused. The number 33 is not reused.
 
 ### Vector 35: `DataProvenance` -> `provenance_hash` KAT (§24.3.3)
 
@@ -1866,47 +1860,9 @@ indexed signature (raw form, 64):  e06a292f1bb82840708833e72107fee5e97c7344feb53
 
 **Conformance procedure.** Rebuild the snapshot from the key-entry order §9.7.4.2's definitions state, read byte 43 of each key entry, and compare the nine values against the table above. An implementation that numbers `CustodyType` from `0x00`, or that orders the nine variants differently, produces a different snapshot, a different preimage, a different digest, and a different identifier.
 
-### Vector 52: the context-export signature preimage, with its length-prefixed JCS field
+### Vector 52: the context-export signature preimage — deleted 2026-12-19
 
-`23-sync-and-offline-strategy.md` §23.16.8 fixes the export preimage as the separator, the one-byte scope tag, the 32-byte `key_state_head` written raw, and `JCS(ContextSnapshot)`. **`JCS(ContextSnapshot)` is a variable-length field, so it carries §9.5.1's 4-byte big-endian length prefix.** Without that pinned, a producer reading the displayed formula literally writes the JCS bytes bare, the two digests differ, and every export one binding signs fails at the other with an import abort naming tampering rather than an encoding split.
-
-The snapshot below is a fixture, not a protocol object: it is the smallest ASCII JSON value that exercises RFC 8785 member ordering.
-
-```
-scope_tag:            0x00   (Full)
-key_state_head:       5d23919df0fa99fb5076951e9b98aba559d7fb0dcab48cb0bbc40fe5df4ff568
-JCS bytes:            244
-JCS length prefix:    000000f4
-preimage_len:         303
-```
-
-**JCS(ContextSnapshot):**
-
-```
-{"context_id":"b0e0d2ec6d9d4d2f9c4e7a1b3f5c8d90","created_at":1700000000,"creator_did":"<scp-identifier:creator>","event_log_merkle_root":"0000000000000000000000000000000000000000000000000000000000000000","key_boundaries":[],"schema_version":3}
-```
-
-**Preimage (303 bytes):**
-
-```
-  5343502d434f4e544558542d4558504f52542d56333a005d23919df0fa99fb50
-  76951e9b98aba559d7fb0dcab48cb0bbc40fe5df4ff568000000f47b22636f6e
-  746578745f6964223a2262306530643265633664396434643266396334653761
-  31623366356338643930222c22637265617465645f6174223a31373030303030
-  3030302c2263726561746f725f646964223a223c7363702d6964656e74696669
-  65723a63726561746f723e222c226576656e745f6c6f675f6d65726b6c655f72
-  6f6f74223a223030303030303030303030303030303030303030303030303030
-  3030303030303030303030303030303030303030303030303030303030303030
-  303030303030222c226b65795f626f756e646172696573223a5b5d2c22736368
-  656d615f76657273696f6e223a337d
-```
-
-```
-preimage_digest:      45db170bec7a4d4b78eee252e8ad5b482b6bb3fcde52da077644d614073a5530
-signature (64 raw):   084e4c3594673330da112f97e0ff168abe9d1919310f5930841dbaf47ec455077d866c731e1dbc83af51aa5067e857831754015769d9da4e400b144298c8e5f3
-```
-
-The signer is §25.2's secondary key, the `#active` key of Vector 41's identity.
+**This vector is gone and this heading records why.** A member's SDK exports and imports no context state (`05-contexts.md` §5.16.7, "What it keeps"; ADR-071, "What not to build"), so the `SCP-CONTEXT-EXPORT-V3:` preimage this vector pinned belongs to no construct. A running context moves by the move export of `05-contexts.md` §5.16.2, "Move". That export is an HPKE Auth seal with info `"SCP-CONTEXT-MOVE-V1:" ‖ genesis_hash ‖ new_host_key` and signs no preimage, so this vector cannot pin it. The number 52 is not reused.
 
 ## 25.27 Witness-Layer and Node Vectors (§9.6.3, §9.7.4.2 definitions, §9.7.4.3, §9.18.2)
 

@@ -44,7 +44,10 @@
         "RCTX-026",
         "RCTX-027",
         "RCTX-028",
-        "RCTX-029"
+        "RCTX-029",
+        "RCTX-050",
+        "RCTX-054",
+        "RCTX-057"
       ]
     },
     {
@@ -67,7 +70,14 @@
         "RCTX-042",
         "RCTX-043",
         "RCTX-044",
-        "RCTX-045"
+        "RCTX-045",
+        "RCTX-048",
+        "RCTX-049",
+        "RCTX-051",
+        "RCTX-052",
+        "RCTX-053",
+        "RCTX-055",
+        "RCTX-056"
       ]
     },
     {
@@ -484,13 +494,13 @@
       "files": [
         "crates/scp-protocol/src/context/mod.rs"
       ],
-      "description": "`05-contexts.md` §5.16.5 defines the kind-0x11 context records (0x01 start, 0x02 host-change, 0x03 move, 0x04 baseline, 0x05 saga phase), §5.16.6 \"Join bundle\" the baseline and the bundle a running context delivers to a joiner, and §5.12.3.1 the `InvitationBundle`, which carries the Welcome only in the Add item's `side`, so `welcome_message` goes. `StructuralMetadata` carries the operator set a member reads before it joins. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.5 defines the kind-0x11 context records (0x01 start, 0x02 host-change, 0x03 move, 0x04 baseline, 0x05 saga phase), §5.16.6 \"Join bundle\" the baseline and the bundle a running context delivers to a joiner, including the checkpoint snapshot, its leaves with RFC 6962 inclusion proofs, and an authors group's `read_bans`, and §5.12.3.1 the `InvitationBundle`, which carries the Welcome only in the Add item's `side`, so `welcome_message` goes. `StructuralMetadata` carries the operator set a member reads before it joins. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "Kind-0x11 records 0x01 start, 0x02 host-change, 0x03 move (`\"SCP-CONTEXT-MOVE-RECORD-V1:\"`), 0x04 baseline and 0x05 saga phase (`\"SCP-SAGA-PHASE-V1:\"`) round-trip and match vectors.",
         "The baseline holds nine fields in order, and `baseline_digest` (`\"SCP-CONTEXT-BASELINE-V2:\"`) matches a vector.",
         "`governance_state` has nine members, and its hash matches a vector.",
-        "The join bundle encodes in §5.16.6 order, with founding confirmations sorted by operator.",
-        "`InvitationBundle` has no `welcome_message`.",
+        "The join bundle encodes in §5.16.6 order, with founding confirmations sorted by operator, and round-trips a bundle with a checkpoint snapshot and its leaves, a bundle with an empty snapshot and every leaf from sequence 0, and an authors-group bundle with its `read_bans` set.",
+        "`InvitationBundle` has no `welcome_message`, and carries `checkpoint`, `checkpoint_leaves` (each leaf followed by its inclusion proof) and `checkpoint_read_bans` in §5.12.3.1 order.",
         "`StructuralMetadata` carries the genesis operator set, `operator_threshold`, `leaf_operator` and the current operator set."
       ],
       "actionItems": [
@@ -624,7 +634,7 @@
     },
     {
       "id": "RCTX-014",
-      "title": "Encode the join-time key grant, seals, head route, head records, founding confirmations and close notices",
+      "title": "Encode the join-time key grant, seals, head route, head records, divergence posts, founding confirmations and close notices",
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
@@ -632,17 +642,17 @@
       "files": [
         "crates/scp-protocol/src/context/mod.rs"
       ],
-      "description": "`05-contexts.md` §5.16.7 \"Join-time key\", \"Heads\", \"Founding confirmation\" and \"Close notice\": the join-time key, its hash and grant (`\"SCP-CONTEXT-JOIN-KEY-GRANT-V1:\"`), the seal labels HEAD, RESUBMIT, EVIDENCE, FOUNDING and CLOSE, each seal with a fresh 32-byte salt, `head_route` (`\"SCP-CONTEXT-HEADS-V1:\"`), head records (`\"SCP-CONTEXT-HEAD-V1:\"`), founding confirmations (`\"SCP-CONTEXT-FOUNDING-OK-V1:\"`), and close notices. This story is the pure codec that RCTX-036 and RCTX-037 use. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.7 \"Join-time key\", \"Heads\", \"Divergence post\", \"Founding confirmation\" and \"Close notice\": the join-time key, its hash and grant (`\"SCP-CONTEXT-JOIN-KEY-GRANT-V1:\"`), the seal labels HEAD, DIVERGENCE, RESUBMIT, EVIDENCE, FOUNDING and CLOSE, each seal with a fresh 32-byte salt, `head_route` (`\"SCP-CONTEXT-HEADS-V1:\"`), head records (`\"SCP-CONTEXT-HEAD-V1:\"`) with their appended `BE32(len(e)) ‖ e`, divergence posts (`BE32(len(e)) ‖ e`), founding confirmations (`\"SCP-CONTEXT-FOUNDING-OK-V1:\"`), and close notices. This story is the pure codec that RCTX-036 and RCTX-037 use. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "`join_key_hash`, the grant (`\"SCP-CONTEXT-JOIN-KEY-GRANT-V1:\"`) and each seal label (HEAD, RESUBMIT, EVIDENCE, FOUNDING, CLOSE) match vectors, and each seal uses a fresh 32-byte salt.",
+        "`join_key_hash`, the grant (`\"SCP-CONTEXT-JOIN-KEY-GRANT-V1:\"`) and each seal label (HEAD, DIVERGENCE, RESUBMIT, EVIDENCE, FOUNDING, CLOSE) match vectors, and each seal uses a fresh 32-byte salt.",
         "`head_route` (`\"SCP-CONTEXT-HEADS-V1:\"`) matches a vector.",
-        "A head record (`\"SCP-CONTEXT-HEAD-V1:\"`) round-trips.",
+        "A head record (`\"SCP-CONTEXT-HEAD-V1:\"`) with its appended `BE32(len(e)) ‖ e` round-trips, and a `divergence_post` (`BE32(len(e)) ‖ e`) round-trips.",
         "A founding confirmation (`\"SCP-CONTEXT-FOUNDING-OK-V1:\"`) verifies as log-anchored evidence.",
         "A close notice decodes and exposes its entry, item, assignment and key.",
         "`resubmission_seal_salt_unique` passes."
       ],
       "actionItems": [
-        "Add the join-time key, grant, seal, head route, head record, founding confirmation and close notice codecs.",
+        "Add the join-time key, grant, seal, head route, head record, divergence post, founding confirmation and close notice codecs.",
         "Add the vectors and tests the criteria name."
       ],
       "blockedBy": [],
@@ -817,7 +827,7 @@
         ".docs/standards/sdk-capability-matrix.json",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs"
       ],
-      "description": "`05-contexts.md` §5.16.2 \"Move\": on its old computer a running context stops accepting submissions, appends a move record that lists every operator's new host assignment, refuses later submissions with reason 9, and seals its full state as a move export under HPKE Auth. On the new computer it starts in `Import` mode, checks the export, rebuilds per item 10, draws a new storage key and replaces the context leaf before it accepts submissions. The old host deletes its state when shown a later entry signed by the new host. The host operations are named `context_move_export` and `context_move_import`, so no name is shared with the member operations `context_export` and `context_import` that stay until a later spec change (plan section 10, O9 option (a)). Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.2 \"Move\": on its old computer a running context stops accepting submissions, appends a move record that lists every operator's new host assignment, refuses later submissions with reason 9, and seals its full state as a move export under HPKE Auth. On the new computer it starts in `Import` mode, checks the export, rebuilds per item 10, draws a new storage key and replaces the context leaf before it accepts submissions. The old host deletes its state when shown a later entry signed by the new host. The host operations are named `context_move_export` and `context_move_import` (plan section 10, O9 option (a)). RCTX-054 deletes the member operations `context_export` and `context_import` in the same PR, and RCTX-050 adds the state checks of step 4. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "The old host stops accepting, appends the move record, and refuses later submissions with reason 9.",
         "`move_export` is HPKE Auth under `\"SCP-CONTEXT-MOVE-V1:\"` with the §5.16.2 `aad`.",
@@ -1546,13 +1556,14 @@
       "files": [
         "crates/scp-client/src/member.rs"
       ],
-      "description": "`05-contexts.md` §5.16.6 \"Checks before joining\": a joiner runs checks 1 to 8 on its join bundle before it installs anything, including check 2 that the Welcome's group ID is the derived one, and installs governance state, ceiling, policies, key positions and open proposals from the signed baseline. After catching up to the head it reruns its consent check and leaves when it fails. A held-group Welcome installs only under the rule after check 11. A joiner installs from the baseline; it rebuilds no state from a checkpoint (plan section 1.1, SCP-337). Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.6 \"Checks before joining\": a joiner runs checks 1 to 8 on its join bundle before it installs anything, including check 2 that the Welcome's group ID is the derived one, and installs governance state, ceiling, policies, key positions and open proposals from the signed baseline. After catching up to the head it reruns its consent check and leaves when it fails. A held-group Welcome installs only under the rule after check 11. A joiner installs from the baseline after checking it against the state it computes from the checkpoint snapshot and leaves its bundle carries, and takes from that computation only `member_since`, `change_seq`, `reset_counter_floor`, the executed-proposal set, `recorded_proposals` and `read_bans`, which the baseline lacks. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "A table test fails each of checks 1 to 8 and asserts that nothing is installed.",
         "Check 2 rejects a Welcome whose group ID is not the derived one.",
-        "The joiner installs governance state, ceiling, policies, key positions and open proposals from the baseline (`baseline_hash_mismatch_rejected`, `joiner_rejects_genesis_not_matching_ff02`, `baseline_assignment_signature_checked`).",
+        "The joiner installs governance state, ceiling, policies, key positions and open proposals from the baseline, and `member_since`, `change_seq`, `reset_counter_floor`, the executed-proposal set, `recorded_proposals` and `read_bans` from the checkpoint snapshot and leaves its join bundle carries, and rejects a bundle whose baseline `governance_state`, `governance_policy`, `capability_ceiling`, `economic_policy`, `key_positions` or `open_proposals` differs from the value it computes from them (`baseline_hash_mismatch_rejected`, `joiner_rejects_genesis_not_matching_ff02`, `baseline_assignment_signature_checked`, `baseline_disagreeing_with_snapshot_rejected`).",
         "After catching up to the head, the joiner reruns its consent check and leaves when it fails.",
-        "A held-group Welcome installs only under the rule after check 11."
+        "A held-group Welcome installs only under the rule after check 11.",
+        "A joiner grants no right in the context when a leaf of its bundle fails its RFC 6962 inclusion proof against the Welcome's `scp_event_log_head` root, when its bundle lacks a leaf from the latest `Checkpoint` leaf at or before `p_add` (or from sequence 0 when no such leaf exists) through `p_add`, or when its bundle's leaves show a `Checkpoint` leaf at or before `p_add` and its `checkpoint` is empty (`bundle_missing_leaf_grants_no_right`, `bundle_without_required_snapshot_grants_no_right`)."
       ],
       "actionItems": [
         "Add join checks 1 to 8 and install from the baseline.",
@@ -1561,7 +1572,9 @@
       ],
       "blockedBy": [
         "RCTX-010",
-        "RCTX-032"
+        "RCTX-032",
+        "SCP-337",
+        "SCP-335"
       ],
       "sources": [
         {
@@ -1629,12 +1642,13 @@
         "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "`05-contexts.md` §5.16.7 \"Heads\" and \"Resubmission\", and `09-security-model.md` §9.9.3 and §9.9.4: each member posts a signed head record sealed under the join-time key at `head_route`; \"It also publishes a head record after every reconnect and periodically, as its context's sync policy sets\". It reads other members' heads and builds equivocation and drop proofs. A refused submitter posts its sealed bytes, and any member resubmits them as kind 0x05 (RCTX-028). `context_head`, `context_publish_head` and `context_resubmit` reach the member client through every bridge and SDK. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.7 \"Heads\" and \"Resubmission\", and `09-security-model.md` §9.9.3 and §9.9.4: each member posts a signed head record sealed under the join-time key at `head_route`; \"It also publishes a head record after every reconnect, and every `HEAD_RECORD_INTERVAL_SECS` (600 s, `09-security-model.md` §9.18.11) while it runs, whether or not its context link is up, each with a `blob_ttl` of `HEAD_RECORD_BLOB_TTL_SECS` (1,200 s)\". RCTX-048 adds the head-record and divergence-post reader checks and the alert. It reads other members' heads and builds equivocation and drop proofs. A refused submitter posts its sealed bytes, and any member resubmits them as kind 0x05 (RCTX-028). `context_head`, `context_publish_head` and `context_resubmit` reach the member client through every bridge and SDK. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "Each member posts a signed head record sealed under the join-time key at `head_route` after every reconnect and periodically (`head_record_published_after_reconnect`).",
-        "The member client reads other heads and builds equivocation and drop proofs (`equivocation_proof_verifies_from_bytes`, `drop_proof_verifies_from_bytes`, `proof_survives_later_compromise_mark`).",
+        "Each member posts a signed head record sealed under the join-time key at `head_route` after every reconnect and every `HEAD_RECORD_INTERVAL_SECS`, with a `blob_ttl` of `HEAD_RECORD_BLOB_TTL_SECS`, with or without a context link, each head record carrying its `chain_entry` at its position with its full `record_sig` set (`head_record_published_after_reconnect`, `head_record_published_every_interval_without_link`).",
+        "The member client reads other heads and builds equivocation and drop proofs (`equivocation_proof_verifies_from_bytes`, `drop_proof_verifies_from_bytes`, `proof_survives_later_compromise_mark`); it posts its own entry as a divergence post when a head record or post carries another entry at a position it holds signed by at least `operator_threshold` operators of an operator set its own chain puts in force at or below that position, checked before any key-event log is resolved, under host keys `Current` at their `key_state_head`, walks down to the lowest position both sides hold, counts both entries under its own chain's assignments, and raises the §9.9.2 alert for an entry that passes that trigger and fails the count, a host-change record on one branch included.",
         "A refused submitter posts sealed bytes, and any member resubmits them as kind 0x05.",
-        "`context_head`, `context_publish_head` and `context_resubmit` are exported on every bridge, wrapped in every SDK and listed in the capability matrix."
+        "`context_head`, `context_publish_head` and `context_resubmit` are exported on every bridge, wrapped in every SDK and listed in the capability matrix.",
+        "The member client reads every head-route node by paging with `after_blob` from a cursor it keeps per node, stops at `HEAD_ROUTE_PAGE_LIMIT` blobs per node per reconnect, and resumes at that cursor on the next reconnect (`head_route_paging_resumes_at_cursor`)."
       ],
       "actionItems": [
         "Add head publication, head reading and proof building to the member client.",
@@ -1658,6 +1672,14 @@
         {
           "file": ".docs/specs/09-security-model.md",
           "section": "### 9.9.4 Refused Submissions and Resubmission"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.2 Suppression Detection"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "#### 9.18.11 Transport and Node"
         }
       ],
       "details": {}
@@ -1723,7 +1745,7 @@
         "crates/scp-ffi/src/testing.rs",
         "crates/scp-testing/tests/integration/ffi_conformance.rs"
       ],
-      "description": "ADR-071 \"What not to build\": \"No `ContextActor` and no copy of a context's state in a member's SDK\"; ADR-071 Consequences names `wire_supervisor_to_node`. AGENTS.md checklist item 1 gives the member path as SDK call to the `scp-client` member client. On the PyO3 bridge, every member operation (tagged M or MI in the workstream design's operation table) calls the member client, the bridge spawns no `ContextActor` on create or Welcome, and `wire_supervisor_to_node` leaves its server module. The bridge's tests run member operations against a running context that `scp-node` starts in-process under `testing`. Enforcement files change only by added assertions. RCTX-043 adds the SDK wrappers and matrix rows; this story and RCTX-043 ship in the PR that waits on the later spec change that removes member export, import and restore (plan section 2.2c). Module and file locations named here are indicators.",
+      "description": "ADR-071 \"What not to build\": \"No `ContextActor` and no copy of a context's state in a member's SDK\"; ADR-071 Consequences names `wire_supervisor_to_node`. AGENTS.md checklist item 1 gives the member path as SDK call to the `scp-client` member client. On the PyO3 bridge, every member operation (tagged M or MI in the workstream design's operation table) calls the member client, the bridge spawns no `ContextActor` on create or Welcome, and `wire_supervisor_to_node` leaves its server module. The bridge's tests run member operations against a running context that `scp-node` starts in-process under `testing`. Enforcement files change only by added assertions. RCTX-043 adds the SDK wrappers and matrix rows; this story and RCTX-043 ship in PR 8.4, after RCTX-054 has deleted member export and import and RCTX-051 has given the member client its restart (`05-contexts.md` §5.16.7, \"What it keeps\" and \"Restart\"). Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "Every member operation the workstream design tags M or MI calls the member client on the PyO3 bridge.",
         "The PyO3 bridge spawns no `ContextActor` on create or Welcome, and `spawn_actor_from_welcome` has zero occurrences in that bridge.",
@@ -1771,7 +1793,7 @@
         "crates/scp-ffi/napi/src/testing.rs",
         "crates/scp-testing/tests/integration/ffi_conformance.rs"
       ],
-      "description": "ADR-071 \"What not to build\": \"No `ContextActor` and no copy of a context's state in a member's SDK\"; ADR-071 Consequences names `wire_supervisor_to_node`. AGENTS.md checklist item 1 gives the member path as SDK call to the `scp-client` member client. On the napi bridge, every member operation (tagged M or MI in the workstream design's operation table) calls the member client, the bridge spawns no `ContextActor` on create or Welcome, and `wire_supervisor_to_node` leaves its server module. The bridge's tests run member operations against a running context that `scp-node` starts in-process under `testing`. Enforcement files change only by added assertions. RCTX-043 adds the SDK wrappers and matrix rows; this story and RCTX-043 ship in the PR that waits on the later spec change that removes member export, import and restore (plan section 2.2c). Module and file locations named here are indicators.",
+      "description": "ADR-071 \"What not to build\": \"No `ContextActor` and no copy of a context's state in a member's SDK\"; ADR-071 Consequences names `wire_supervisor_to_node`. AGENTS.md checklist item 1 gives the member path as SDK call to the `scp-client` member client. On the napi bridge, every member operation (tagged M or MI in the workstream design's operation table) calls the member client, the bridge spawns no `ContextActor` on create or Welcome, and `wire_supervisor_to_node` leaves its server module. The bridge's tests run member operations against a running context that `scp-node` starts in-process under `testing`. Enforcement files change only by added assertions. RCTX-043 adds the SDK wrappers and matrix rows; this story and RCTX-043 ship in PR 8.4, after RCTX-054 has deleted member export and import and RCTX-051 has given the member client its restart (`05-contexts.md` §5.16.7, \"What it keeps\" and \"Restart\"). Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "Every member operation the workstream design tags M or MI calls the member client on the napi bridge.",
         "The napi bridge spawns no `ContextActor` on create or Welcome, and `spawn_actor_from_welcome` has zero occurrences in that bridge.",
@@ -1817,7 +1839,7 @@
         "crates/scp-ffi/uniffi/src/server.rs",
         "crates/scp-testing/tests/integration/ffi_conformance.rs"
       ],
-      "description": "ADR-071 \"What not to build\": \"No `ContextActor` and no copy of a context's state in a member's SDK\"; ADR-071 Consequences names `wire_supervisor_to_node`. AGENTS.md checklist item 1 gives the member path as SDK call to the `scp-client` member client. On the UniFFI bridge, every member operation (tagged M or MI in the workstream design's operation table) calls the member client, the bridge spawns no `ContextActor` on create or Welcome, and `wire_supervisor_to_node` leaves its server module. The bridge's tests run member operations against a running context that `scp-node` starts in-process under `testing`. Enforcement files change only by added assertions. RCTX-043 adds the SDK wrappers and matrix rows; this story and RCTX-043 ship in the PR that waits on the later spec change that removes member export, import and restore (plan section 2.2c). Module and file locations named here are indicators.",
+      "description": "ADR-071 \"What not to build\": \"No `ContextActor` and no copy of a context's state in a member's SDK\"; ADR-071 Consequences names `wire_supervisor_to_node`. AGENTS.md checklist item 1 gives the member path as SDK call to the `scp-client` member client. On the UniFFI bridge, every member operation (tagged M or MI in the workstream design's operation table) calls the member client, the bridge spawns no `ContextActor` on create or Welcome, and `wire_supervisor_to_node` leaves its server module. The bridge's tests run member operations against a running context that `scp-node` starts in-process under `testing`. Enforcement files change only by added assertions. RCTX-043 adds the SDK wrappers and matrix rows; this story and RCTX-043 ship in PR 8.4, after RCTX-054 has deleted member export and import and RCTX-051 has given the member client its restart (`05-contexts.md` §5.16.7, \"What it keeps\" and \"Restart\"). Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "Every member operation the workstream design tags M or MI calls the member client on the UniFFI bridge.",
         "The UniFFI bridge spawns no `ContextActor` on create or Welcome, and `spawn_actor_from_welcome` has zero occurrences in that bridge.",
@@ -1870,12 +1892,13 @@
         "crates/scp-ffi/common/src/server.rs",
         "crates/scp-ffi/common/src/bridge_instance.rs"
       ],
-      "description": "ADR-071 \"What not to build\": \"No member that merges its own Commit before it verifies that Commit's chain entry\", and `05-contexts.md` §5.16.7 \"What it never finalizes\". This story gives each new member operation a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row, deletes `admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core`, and removes `wire_supervisor_to_node` from `crates/scp-ffi/common`. Criterion 2 waits on the later spec change that removes member export, import and restore (plan section 2.2c), because those three operations run on the member-side actor until then. Module and file locations named here are indicators.",
+      "description": "ADR-071 \"What not to build\": \"No member that merges its own Commit before it verifies that Commit's chain entry\", and `05-contexts.md` §5.16.7 \"What it never finalizes\". This story gives each new member operation a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row, deletes `admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core`, and removes `wire_supervisor_to_node` from `crates/scp-ffi/common`. RCTX-054 deletes member export and import in PR 7.3, and RCTX-051 gives the member client its restart in PR 8.3b, so criterion 2 deletes the member-side restore path with the rest of the member-side actor, and criterion 5 deletes the bridge operation `restore_context`. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "Each new member operation has a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row.",
         "`admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core` are gone.",
         "`wire_supervisor_to_node` has zero occurrences in `crates/scp-ffi/common`.",
-        "`python3.12 scripts/check-sdk-coverage.py` passes."
+        "`python3.12 scripts/check-sdk-coverage.py` passes.",
+        "`restore_context` has zero occurrences in the PyO3, napi and UniFFI bridges and the Python, TypeScript, Swift and Kotlin SDKs, and the capability-matrix rows `restore_context` and `restore_context_includes_consequence_state` are deleted, because a member client restarts by loading what it keeps (RCTX-051)."
       ],
       "actionItems": [
         "Add the SDK wrappers and matrix rows.",
@@ -1885,7 +1908,9 @@
       "blockedBy": [
         "RCTX-040",
         "RCTX-041",
-        "RCTX-042"
+        "RCTX-042",
+        "RCTX-051",
+        "RCTX-054"
       ],
       "sources": [
         {
@@ -2027,6 +2052,507 @@
         {
           "file": ".docs/specs/18-addressability-and-deployment.md",
           "section": "## 18.11 HTTP Broadcast Projection"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-048",
+      "title": "Check head records and divergence posts, and raise the equivocation alert",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs",
+        "crates/scp-protocol/src/sync/mod.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        ".docs/standards/sdk-capability-matrix.json"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"Heads\" and \"Divergence post\", `09-security-model.md` §9.9.2 and §9.9.3, and `23-sync-and-offline-strategy.md` §23.15 and §23.16.6: a reader rejects a head record whose appended entry names another position or digest or fails the divergence trigger; a member client posts its own entry at a position where no post of its own is still stored, and walks down by posting its entry at p − 1 when the other entry's `previous_hash` also differs; a reader checks a divergence post in the §5.16.7 order and discards one that fails; a verified proof raises the §23.16.6 `EquivocationAlert`; and a failure to publish or read head records reports `HeadRecordFailed`. RCTX-037 builds publication, proofs and the walk's outline. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "A reader rejects a head record whose appended `e` names another position or another `entry_digest`, and one whose `e` fails the divergence-post trigger, one test each; a head record whose `e` passes the trigger and fails the \"Re-founding\" count yields no proof and raises the `09-security-model.md` §9.9.2 alert (`head_record_entry_mismatch_rejected`, `head_record_entry_failing_count_raises_alert`).",
+        "A member client that holds another chain's entry at p posts its own entry at p only at a position where no post of its own is still stored, and also posts its entry at p − 1 when the other entry's `previous_hash` differs from its own entry at p − 1 and it holds that entry; two clients on chains forked at f each reach the lowest position both hold (`divergence_walk_reaches_fork`, `divergence_post_not_repeated_while_stored`).",
+        "A reader of a divergence post checks, in the §5.16.7 order, the genesis hash, that it holds its own entry at that position, that the digests differ, and the trigger, and discards a post that fails any check, one test each; a test with a signer whose key-event log cannot be resolved shows the operator-set part of the trigger runs before any resolution.",
+        "Two entries at one position that pass the count are an equivocation proof whose evidence carries the first such pair the reader holds, and a posted entry that passes the trigger and fails the count raises the §9.9.2 alert and the walk continues below it (`evidence_carries_first_pair`, `trigger_pass_count_fail_alerts_and_walks`).",
+        "A verified equivocation or drop proof raises an `EquivocationAlert` `ContextEvent` carrying `context_id`, `detector_did`, `position`, `evidence`, `operators`, `detected_at` and `local_epoch`, appends no log leaf, and reaches the application through each bridge's event stream and each SDK's event type, listed in the capability matrix.",
+        "`SyncError::EventLogSyncFailed` is renamed `HeadRecordFailed`, has zero occurrences under its old name in `crates/` and `bindings/`, and the member client reports `HeadRecordFailed` when it cannot publish or read head records (`head_record_publish_failure_reports_head_record_failed`)."
+      ],
+      "actionItems": [
+        "Add the head-record entry checks and the divergence-post reader to the member client.",
+        "Add the post-slot rule and the p − 1 walk.",
+        "Emit `EquivocationAlert` with its seven fields through every bridge and SDK.",
+        "Rename `EventLogSyncFailed` to `HeadRecordFailed`.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-037",
+        "RCTX-014",
+        "RCTX-011"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.2 Suppression Detection"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.3 Equivocation Detection — Context Chain Proofs"
+        },
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "## 23.15 Error Model"
+        },
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "### 23.16.6 EquivocationAlert"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-049",
+      "title": "Post close notices and misconduct attestations, and give every head-route post its TTL",
+      "gate": "gate-rctx-8",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"Close notice\", \"Founding confirmation\", \"Resubmission\" and \"Divergence post\", `09-security-model.md` §9.9.3 step 1, §9.10.2 and §9.10.11 \"Head-route TTLs\": a member client that merges a closing Commit posts a close notice; a re-founding member posts its context misconduct attestation at the old context's head route; a head record takes `HEAD_RECORD_BLOB_TTL_SECS`, and a divergence post, a resubmission, a close notice, a founding confirmation, founding evidence and a context misconduct attestation take `MAX_BLOB_TTL`. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "A member client that merges a closing Commit posts its `close_notice` at its head route, sealed under its join-time key with label `SCP-CONTEXT-CLOSE-SEAL-V1`, with a `blob_ttl` of `MAX_BLOB_TTL` (`close_notice_posted_after_closing_commit`).",
+        "A member that re-founds posts its context misconduct attestation, founding evidence included, sealed under the old context's join-time key with label `SCP-CONTEXT-EVIDENCE-SEAL-V1` at the old context's head route, with a `blob_ttl` of `MAX_BLOB_TTL` (`misconduct_attestation_posted_at_old_head_route`).",
+        "One test captures every blob the member client posts at its head route and finds a head record with `blob_ttl` `HEAD_RECORD_BLOB_TTL_SECS` and each divergence post, resubmission, close notice, founding confirmation, founding evidence and context misconduct attestation with `blob_ttl` `MAX_BLOB_TTL` (`head_route_blob_ttls_match_table`)."
+      ],
+      "actionItems": [
+        "Add close-notice posting after a closing Commit merges.",
+        "Add misconduct-attestation posting on re-founding.",
+        "Set each head-route post's `blob_ttl` from its §9.10.2 row.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-036",
+        "RCTX-037",
+        "RCTX-039",
+        "RCTX-048"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.3 Equivocation Detection — Context Chain Proofs"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.10.2 Minimal Outer Envelope"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-050",
+      "title": "Check loaded state in a running context's `Import` and `Resume` modes",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-lifecycle/src/handler.rs",
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-node/src/host/start.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs",
+        ".docs/standards/sdk-capability-matrix.json",
+        ".docs/standards/call-invariants-baseline.json"
+      ],
+      "description": "`05-contexts.md` §5.16.2 \"Move\" step 4 and §5.13.3 rules 8 to 10, 12 to 15 and 17, and `23-sync-and-offline-strategy.md` §23.17.2 Invariants 2 and 3: a running context in `Import` mode checks its imported group's epoch and `0xFF02` extension against its imported chain's last Commit, reads that Commit's GroupContextExtensions proposal only by decrypting it from the chain, checks the imported state under §5.13.3 rules 1 to 10, 12 to 15 and 17, derives every value the checked governance state determines, and keeps the replay and consumption records its move export carries. A running context in `Resume` mode runs the same §5.13.3 state check on the state it loads. ADR-070's 2026-12-19 amendment replaces the call invariant `snapshot-validation-on-import` with one that requires these checks; RCTX-054 deletes the old one in the same PR. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`Import` refuses to start with a typed error, one test each, when the imported group's epoch is not the epoch the last Commit on the imported chain created, when the group's `0xFF02` extension is not the one that Commit's GroupContextExtensions proposal sets, and when the move export carries a decrypted copy of that proposal that differs from the proposal decrypted from the chain under that Commit's sending-epoch secrets (`import_reads_gce_from_chain_not_copy`).",
+        "`Import` and `Resume` run the §5.13.3 state check (rules 1 to 10, 12 to 15 and 17) on the state they load before they sign anything or accept a submission, and a failing check refuses to start with a typed error and installs nothing; one test each in `Import` and `Resume` mode with loaded state that fails rule 10 (`import_refuses_rule_10_mismatch`, `resume_refuses_rule_10_mismatch`).",
+        "`Import` derives every value the checked governance state determines, the `member_capabilities` cache included, and a move export whose cache grants a capability the state does not grant starts with the derived cache (`import_derives_capability_cache`).",
+        "`Import` keeps the spending nonces, caveat counters and per-sender sequence floors its move export carries, and sets each `SequenceFloor[C, D]` to the higher of the exported floor and the `sender_seq` of D's latest item on the imported chain; `Resume` sets each to `max(snapshot_floor[D], retained_floor[D])`; a test each shows no floor goes down.",
+        "`Import` and `Resume` install `T0` and the TTL base from the committed `creation_timestamp_secs` and keep every binding epoch the state they load holds (`05-contexts.md` §5.13.3 rules 9 and 15).",
+        "`pipeline_wiring.rs` asserts that the `Import` and `Resume` start steps call the §5.13.3 state check, and `sdk-capability-matrix.json` `call_invariants[]` and `call-invariants-baseline.json` gain the rule `import-mode-state-checks`, which requires the lifecycle domain's import method to call that check, with the baseline digest recomputed."
+      ],
+      "actionItems": [
+        "Add the epoch, extension and chain-decrypt checks to the `Import` start.",
+        "Call the §5.13.3 state check from the `Import` and `Resume` starts.",
+        "Derive the capability cache; keep the replay records; set the floors.",
+        "Add the `pipeline_wiring.rs` assertions and the `import-mode-state-checks` call invariant.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-018",
+        "RCTX-015",
+        "SCP-338"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.3 Creation"
+        },
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "### 23.17.2 Invariants"
+        },
+        {
+          "file": ".docs/adrs/ADR-070-runtime-crate-split.md",
+          "section": "# ADR-070: Split scp-runtime into Types, Core, Domain and Assembly Crates"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-051",
+      "title": "Restart a member client",
+      "gate": "gate-rctx-8",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"Restart\" and \"Re-seat\", §5.13.3 rules 9, 15 and 17, and `23-sync-and-offline-strategy.md` §23.1 and §23.17.2 Invariant 2: a member client that restarts loads what it keeps, runs the §5.13.3 state check before it verifies a chain entry or submits anything, discards state that fails, keeps its floors and binding epochs, advances its send sequence and send generation past its own items after catch-up, and, when it discarded or lost its state and the re-seat trigger holds for its identity, returns by a re-seat. Its return by a reset under trigger 4 waits on `00-open-questions.md` \"ResetRequest delivery\" and has no criterion here. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "A restarted member client loads what it keeps and runs the §5.13.3 state check against the `0xFF02` extension of the group state it loads before it verifies a chain entry or submits anything, and fetches by recorded digest any held chain it lacks (`restart_checks_before_verify`).",
+        "A member client whose loaded state fails a check discards that state and submits nothing; one test with kept state that fails rule 13 (`restart_discards_failing_state`).",
+        "After a restart each `SequenceFloor[C, D]` is `max(snapshot_floor[D], retained_floor[D])`, every binding epoch the loaded state holds is kept, and the client rejects a message sent in epoch F or later under a key bound below F (`restart_keeps_floors_and_binding_epochs`).",
+        "After it catches up and before it submits anything, the client advances its `send_sequence` past the highest `sender_seq` of its own items on its chain and, in its current epoch, its MLS send generation past the highest generation of its own items in that epoch (`restart_advances_send_sequence_and_generation`).",
+        "A client that discarded or lost its state, and for whose identity a Commit has recorded a `RootRecovery`, a key installed at or above it and its confirmation, opens a re-seat link and submits a re-seat request (RCTX-027); it replays no chain from its join baseline and adopts no checkpoint snapshot (`lost_state_after_root_recovery_reseats`).",
+        "A restart writes no `last_relay_contact` value, and installs `T0` and the TTL base from the committed `creation_timestamp_secs` (`restart_records_no_last_contact`)."
+      ],
+      "actionItems": [
+        "Add the restart load, state check and discard.",
+        "Keep floors and binding epochs across restart.",
+        "Advance the send sequence and send generation after catch-up.",
+        "Route a discarded or lost state to the re-seat link when the trigger holds.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-030",
+        "RCTX-032",
+        "RCTX-027",
+        "SCP-338"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.3 Creation"
+        },
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "## 23.1 Three-Tier Offline Strategy"
+        },
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "### 23.17.2 Invariants"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-052",
+      "title": "Keep each context's leaf-key hash and the reset counter, and sign reset requests",
+      "gate": "gate-rctx-8",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs",
+        "crates/scp-runtime-types/src/sync/weeks_offline.rs"
+      ],
+      "description": "`23-sync-and-offline-strategy.md` §23.5.2 step 1 and §23.16.7: a device keeps the SHA-256 of its leaf's `signature_key` for each context in the key store that holds its `#active` key, chooses `reset_counter` as the greater of its clock in milliseconds and one more than the last counter it kept in durable state, and signs a `ResetRequest` whose `key_package_hash` names the KeyPackage it publishes and whose `replaced_leaf_key_hash` names its kept leaf hash or carries the absent sentinel. How a request reaches the member that builds a reset Commit, how a member that lost its state obtains `member_since`, and trigger 4 wait on `00-open-questions.md` \"ResetRequest delivery\", so no criterion here delivers a request or runs trigger 4. The record codec is SCP-331's. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The device writes SHA-256 of its leaf's `signature_key` for a context into the key store that holds its `#active` key whenever a Welcome, a reset re-add of its own request, a re-seat or an own-device Add seats its leaf, and whenever it replaces its leaf; the hash survives deletion of the member client's stored state (`leaf_key_hash_survives_lost_state`).",
+        "The device signs `reset_counter` = max(clock in milliseconds, last kept counter + 1) and keeps that counter in durable state before it publishes the request; one test each with the clock ahead of and behind the kept counter, and one after deletion of the member client's stored state (`reset_counter_rule`).",
+        "A signed request carries as `key_package_hash` the SHA-256 of the TLS-serialized `KeyPackage` it publishes for its re-added leaf, and as `replaced_leaf_key_hash` the kept hash, or `SHA-256(0x00)` when the key store holds none for the context, signed under `#active` with `\"SCP-RESET-REQUEST-V2:\"`; the device refuses to sign a reason longer than 256 bytes (`reset_request_names_kept_leaf`, `reset_request_absent_sentinel_without_hash`).",
+        "When catch-up reaches a reset Commit that removed the hashed leaf, the device replaces the kept hash with the hash of the seated leaf's `signature_key` when its own request seated that leaf, and otherwise deletes the kept hash and raises the RCTX-053 report (`reset_seating_own_leaf_updates_hash`, `unrequested_reset_deletes_hash`)."
+      ],
+      "actionItems": [
+        "Add the per-context leaf-key hash to the key store and write it at every seating path.",
+        "Add the durable reset counter.",
+        "Build and sign the V2 request with the two hashes.",
+        "Update or delete the kept hash when a reset Commit removes the leaf.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "SCP-331",
+        "RCTX-030",
+        "RCTX-032"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "### 23.5.2 Reset Protocol"
+        },
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "### 23.16.7 ResetRequest"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-053",
+      "title": "Report an unrequested reset",
+      "gate": "gate-rctx-8",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/member.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        ".docs/standards/sdk-capability-matrix.json"
+      ],
+      "description": "`23-sync-and-offline-strategy.md` §23.5.2 \"Unrequested reset notice\": a device of a member X reports a possible compromise of X's `#active` key when it merges a reset Commit with a `MemberReset` leaf for X, or installs a join bundle whose leaves carry such a leaf or whose checkpoint snapshot carries a nonzero `reset_counter_floor[X]`, and that leaf's `reset_counter` or that floor answers no `ResetRequest` this device signed; a reset whose Remove takes a sibling device's leaf is reported too. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The device keeps, per context and in durable state, every `reset_counter` it signs, and a restart keeps them (`signed_reset_counters_survive_restart`).",
+        "Merging a Commit with no proposal that carries a `MemberReset` leaf for X whose `reset_counter` answers no request this device signed raises the report, and one whose counter answers this device's request raises none, one test each.",
+        "Installing a join bundle whose leaves carry such a leaf, or whose checkpoint snapshot carries a nonzero `reset_counter_floor[X]` that answers no request this device signed, raises the report, one test each.",
+        "With two devices of X, a reset that removes the other device's leaf raises the report on this device, and a reset that removes this device's own leaf without its request raises it too (`sibling_reset_reported`, `own_leaf_unrequested_reset_reported`).",
+        "The report reaches the application as a `ContextEvent` through each bridge's event stream and each SDK's event type, listed in the capability matrix."
+      ],
+      "actionItems": [
+        "Keep the signed counters.",
+        "Check each merged `MemberReset` leaf and each installed bundle's leaves and floor for X.",
+        "Emit the report through every bridge and SDK.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-052",
+        "RCTX-035"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "### 23.5.2 Reset Protocol"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.4.2 Root-Authority Recovery and Fork Precedence"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-054",
+      "title": "Delete member context export and import",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-core/src/context/export_import.rs",
+        "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/scp.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "crates/scp-ffi/common/src/error_codes.rs",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/typescript/src/scp.ts",
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        ".docs/standards/sdk-capability-matrix.json",
+        ".docs/standards/call-invariants-baseline.json"
+      ],
+      "description": "`05-contexts.md` §5.16.7 \"What it keeps\": \"A member client exports no context state and imports none.\" `23-sync-and-offline-strategy.md` §23.16.8 retires `SCP-CTX-2093` and `SCP-CTX-2094` and never reassigns `SCP-CONTEXT-EXPORT-V3:` or `SCP-EXPORT-ENTRY:`. This story deletes the member operations `context_export` and `context_import`, their Supervisor and lifecycle paths, `ContextExport` and `validate_export_for_import`, their error variants, tests and gate entries, as ADR-070's 2026-12-19 amendment directs. RCTX-050 adds the replacement call invariant in the same PR. The persisted ADR-049 `ContextSnapshot` and `restore_context` stay until RCTX-043. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`context_export` and `context_import` have zero occurrences in the PyO3, napi and UniFFI bridges and the Python, TypeScript, Swift and Kotlin SDKs, and their entries in `ffi_conformance.rs`, `bridge-aliases.json` and `ffi-export-allowlist.json` are deleted.",
+        "`ContextExport`, `validate_export_for_import`, `export_import.rs`, `Supervisor::export_context`, `Supervisor::import_context`, the lifecycle `export_context_blocks` and `import_context`, `\"SCP-CONTEXT-EXPORT-V3:\"` and `\"SCP-EXPORT-ENTRY:\"` have zero occurrences in `crates/` and `bindings/`, and every test whose subject they are is deleted, `import_refuses_inconsistent_role_state` included.",
+        "`ContextError::SnapshotSignatureInvalid`, `ContextError::ExportVersionUnsupported`, `CTX_2093` and `CTX_2094` have zero occurrences in `crates/` and `bindings/`, and no other error takes either code.",
+        "The capability-matrix rows `import_context`, `import_context_validates_snapshots`, `export_context_signs_snapshot` (whose notes cite Vector 52) and `import_context_verifies_snapshot_signature` are deleted; the row `snapshot_context_includes_consequence_state` names `snapshot_context` in place of `export_context` in its notes and in each SDK note; and the call invariant `snapshot-validation-on-import` is deleted from `sdk-capability-matrix.json` `call_invariants[]` and from `call-invariants-baseline.json` `required_rule_ids`, with the digest recomputed.",
+        "`python3.12 scripts/check-sdk-coverage.py`, `python3.12 scripts/check-call-invariants.py` and `scripts/check-bridge-symmetry.sh` pass."
+      ],
+      "actionItems": [
+        "Delete the bridge exports, SDK wrappers and gate entries.",
+        "Delete the export and import code, its error variants and codes, and its tests.",
+        "Delete the matrix rows and the call invariant, and fix the remaining notes.",
+        "Run the three checks."
+      ],
+      "blockedBy": [
+        "RCTX-050"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "### 23.16.8 Signed Context Export — deleted 2026-12-19"
+        },
+        {
+          "file": ".docs/adrs/ADR-070-runtime-crate-split.md",
+          "section": "# ADR-070: Split scp-runtime into Types, Core, Domain and Assembly Crates"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-055",
+      "title": "Delete the member consistency-checkpoint exchange",
+      "gate": "gate-rctx-8",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-event-log/src/checkpoint.rs",
+        "crates/scp-protocol/src/envelope/inner/mod.rs",
+        "crates/scp-protocol/src/envelope/outer/mod.rs",
+        "crates/scp-protocol/src/sync/mod.rs",
+        "crates/scp-relay-client/src/protocol.rs",
+        "crates/scp-runtime/tests/test_vectors.rs",
+        "scripts/gen-test-vectors-p256.py"
+      ],
+      "description": "`23-sync-and-offline-strategy.md` §23.12 and §23.16.1: members exchange no consistency checkpoint; `09-security-model.md` §9.5.2 retires `InnerEnvelope` message type 0x04, and `25-test-vectors.md` retires `EventType` tag 15 and withdraws Vector 33. This story deletes `ConsistencyCheckpoint` and everything built only on it, the 0x04 inner-envelope path, `CHECKPOINT_BLOB_TTL_SECS`, `CheckpointSignatureFailure`, `MAX_PEER_VERIFICATION_FAILURES` and `EquivocationEvidence`, and Vector 33's test and generator lines. Pruning keeps its SCP-337 form on `Checkpoint` leaves. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`ConsistencyCheckpoint`, `CheckpointComparison`, `CheckpointScheduler`, `CheckpointPolicy`, `generate_checkpoint`, `compare_checkpoint`, every function that takes or returns a `ConsistencyCheckpoint`, and `\"SCP-CHECKPOINT-V1:\"` have zero occurrences in `crates/`, `bindings/` and `scripts/`, and pruning takes its bound from the latest verified `Checkpoint` leaf (SCP-337).",
+        "`EventType::ConsistencyCheckpoint` is deleted and no variant takes tag 15, and the same change makes row 15 of the `25-test-vectors.md` Vector 32 tag table read `retired`, and the inner-envelope decoder rejects message type 0x04 as unknown, one test each.",
+        "`CHECKPOINT_BLOB_TTL_SECS`, `CheckpointSignatureFailure`, `MAX_PEER_VERIFICATION_FAILURES` and `EquivocationEvidence` have zero occurrences in `crates/` and `bindings/`.",
+        "The Vector 33 test in `crates/scp-runtime/tests/test_vectors.rs` and the generator's `vector_33` lines are deleted, and the generator's output matches `25-test-vectors.md`.",
+        "The Phase 2 integration test no longer generates or compares consistency checkpoints, and it passes."
+      ],
+      "actionItems": [
+        "Delete the checkpoint-exchange types and functions and their tests.",
+        "Retire inner type 0x04 and tag 15.",
+        "Delete the constants, error and evidence types.",
+        "Delete Vector 33's test and generator lines.",
+        "Run the touched crates' tests."
+      ],
+      "blockedBy": [
+        "SCP-337",
+        "RCTX-048",
+        "RCTX-043"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "## 23.12 Checkpoint Signature Verification — deleted 2026-12-19"
+        },
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "### 23.16.1 ConsistencyCheckpoint — deleted 2026-12-19"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.5.2 Signed Structure Definitions"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-056",
+      "title": "Delete member-to-member sync",
+      "gate": "gate-rctx-8",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-core/src/sync/days_offline.rs",
+        "crates/scp-runtime-core/src/sync/hours_offline.rs",
+        "crates/scp-ffi/common/src/reconnect.rs",
+        "crates/scp-ffi/common/src/error_codes.rs",
+        "crates/scp-protocol/src/context/mod.rs"
+      ],
+      "description": "`23-sync-and-offline-strategy.md` §23.16.2 to §23.16.5 and §23.17.5: members request no Commit range from each other and serve each other no state snapshot, and `SnapshotFloorRegression` is retired because every floor merge takes a maximum. This story deletes `CommitRangeRequest`, `CommitRangeResponse`, the sync `ContextSnapshot`, `SnapshotDelta`, `DeltaSyncEngine` and its relay-backed engine, `SnapshotFloorRegression`, and the reconnect driver whose last bridge caller RCTX-040 to RCTX-042 removed. The ADR-049 persisted `ContextSnapshot` stays. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "`CommitRangeRequest`, `CommitRangeResponse`, `\"SCP-COMMIT-RANGE-REQ-V1:\"` and `\"SCP-COMMIT-RANGE-RESP-V1:\"` have zero occurrences in `crates/`, `bindings/` and `scripts/`.",
+        "The sync `ContextSnapshot`, `SnapshotDelta`, `DeltaSyncEngine`, `RelayBackedDeltaSyncEngine` and `\"SCP-CONTEXT-SNAPSHOT-V3:\"` have zero occurrences in `crates/`, `bindings/` and `scripts/`, and the ADR-049 `ContextSnapshot` in `scp-client` keeps its tests passing.",
+        "`SnapshotFloorRegression` and its error code have zero occurrences in `crates/` and `bindings/`, and a load whose stored floor is below the retained floor sets the higher value and starts (`floor_merge_takes_maximum`).",
+        "`reconnect_contexts` and its tier drivers in `crates/scp-ffi/common/src/reconnect.rs` have zero occurrences in `crates/`, because every bridge reconnects through the member client (RCTX-031)."
+      ],
+      "actionItems": [
+        "Delete the range, snapshot and delta types with their tests.",
+        "Delete `SnapshotFloorRegression` and its code.",
+        "Delete the Supervisor-driven reconnect driver.",
+        "Run the touched crates' tests."
+      ],
+      "blockedBy": [
+        "RCTX-043"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "### 23.16.2 CommitRangeRequest — deleted 2026-12-19"
+        },
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "### 23.16.4 ContextSnapshot — deleted 2026-12-19"
+        },
+        {
+          "file": ".docs/specs/23-sync-and-offline-strategy.md",
+          "section": "### 23.17.5 Error reporting — deleted 2026-12-19"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-057",
+      "title": "Deliver the checkpoint snapshot and its leaves in every join bundle",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-runtime-governance/src/helpers.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.6 \"Join bundle\" and §5.12.3.1, and `07-trust-validation-and-capabilities.md` §7.3.1.1 step 2: a running context stores the snapshot it computes for each checkpoint Commit, and every join bundle, a re-seat's and a reset's included, carries the snapshot stored beside the latest `Checkpoint` leaf at or before `p_add`, that leaf and every later leaf through `p_add` with RFC 6962 inclusion proofs, or every leaf from sequence 0 when no such leaf exists, and, in a broadcast context's authors group, the full `read_bans` set. RCTX-022 delivers the bundle; this story fills its checkpoint fields. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "A running context that processes a checkpoint Commit stores the snapshot it computed for it (`running_context_stores_checkpoint_snapshot`).",
+        "A join bundle at `p_add` carries the snapshot stored beside the latest `Checkpoint` leaf at or before `p_add`, that leaf and every leaf after it through `p_add`, each with an RFC 6962 inclusion proof that verifies against the Merkle root of the Welcome's `scp_event_log_head` body.",
+        "With no `Checkpoint` leaf at or before `p_add`, the bundle's `checkpoint` is empty and its leaves run from sequence 0 through `p_add`, each with its proof.",
+        "An authors-group bundle carries the full `read_bans` set whose root and count the snapshot holds, and every other bundle carries an empty `checkpoint_read_bans`.",
+        "A re-seat's and a reset's join bundles carry the same checkpoint fields as a first join's, one test each."
+      ],
+      "actionItems": [
+        "Store the computed snapshot at each checkpoint Commit.",
+        "Fill `checkpoint`, `checkpoint_leaves` and `checkpoint_read_bans` with inclusion proofs.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-022",
+        "RCTX-010",
+        "SCP-337",
+        "SCP-349"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.6 Genesis Record"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "#### 5.12.3.1 InvitationBundle Wire Format"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
         }
       ],
       "details": {}

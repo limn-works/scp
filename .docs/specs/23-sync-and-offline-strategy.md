@@ -13,7 +13,7 @@ Offline durations are classified into three tiers, each with a progressively str
 | Tier | Duration | Strategy | Trade-off |
 |------|----------|----------|-----------|
 | **Tier 1 (Short)** | < 4 hours | Running-context catch-up + sequential MLS catch-up | Lossless recovery. Handles 95%+ of offline events (mobile sleep, brief network outages, WiFi/cellular transitions). |
-| **Tier 2 (Extended)** | 4 hours -- 7 days | State snapshot comparison + delta sync with selective epoch reconstruction | May lose access to messages encrypted in skipped epochs (forward secrecy preserved). Covers overnight offline, travel, hardware issues. |
+| **Tier 2 (Extended)** | 4 hours -- 7 days | Running-context catch-up + sequential MLS catch-up, then Welcome-based fast-forward (§23.4.1 source 3) past the limit of §23.4.2 | May lose access to messages encrypted in skipped epochs (forward secrecy preserved). Covers overnight offline, travel, hardware issues. |
 | **Tier 3 (Long)** | > 7 days | Forced re-join via MLS group state reset | Loses access to messages in the gap. Identity, role, and event log history are preserved. Last resort for extended disconnection. |
 
 Tier classification uses `saturating_sub` for the duration calculation -- SCP does not require synchronized clocks (section 9.8.3). If the reconnection timestamp precedes `last_relay_contact` (clock skew), the duration is treated as zero (Tier 1).
@@ -26,7 +26,7 @@ classify_offline_duration(last_relay_contact, now) -> OfflineTier:
     else:                             return Long       // > 7 days
 ```
 
-`last_relay_contact` is the time of a member client's last successful contact with its context's running context; its name is a stored key and stays. Creating a context, joining it by Welcome, and importing it record the current time as the first value; restoring a context from local storage records nothing, because the value measures how long the member was offline. A reconnection fails a context with no recorded value instead of classifying it, and reconnects the other contexts.
+`last_relay_contact` is the time of a member client's last successful contact with its context's running context; its name is a stored key and stays. Creating a context and joining it by Welcome record the current time as the first value; a member client's restart (`05-contexts.md` §5.16.7, "Restart") records nothing, because the value measures how long the member was offline. A reconnection fails a context with no recorded value instead of classifying it, and reconnects the other contexts.
 
 All tiers use the Merkle event log (ADR-011) as the state reconciliation mechanism and running-context catch-up over a context link (§23.4.1 source 1) as the primary message recovery path.
 
@@ -51,7 +51,7 @@ When a member client reaches its running context again, the SDK executes the fol
 
 **Phase 2 -- MLS epoch reconciliation.** For each context, compare the local MLS epoch number against the epoch numbers in received messages. If the local epoch is behind, enter the epoch catch-up procedure (section 23.4). If epochs match, the context is current.
 
-**Phase 3 -- Event log sync.** For each context, exchange consistency checkpoints (ADR-011 criterion 8) with online members. Compare Merkle roots. If roots match at the same event count, the logs are consistent. If they diverge, identify the first divergent event and resolve (section 23.6).
+**Phase 3 -- Head record.** For each context, the member client publishes a head record and reads the head records at its context's head route (`05-contexts.md` §5.16.7, "Heads"; `09-security-model.md` §9.9.2).
 
 **Phase 4 -- Sender key re-acquisition.** For each context, check for `SenderKeyEpochAdvance` events received during catch-up. For any sender whose key epoch has advanced beyond the locally cached version, issue `SenderKeyRequest` (ADR-007) to obtain the current key. Messages encrypted with missed sender key epochs are buffered until the key is obtained or the sender key timeout expires (RECOMMENDED default: **60 seconds**, configurable via `SyncPolicy`). After timeout, those messages are marked as `UnrecoverableSenderKey` and the application layer is notified.
 
@@ -73,9 +73,9 @@ Tried in order:
 
 1. **Running-context catch-up.** A reconnecting member sends CatchUp frames over its context link, and its running context returns each chain entry and item from the position it names, in position order (`05-contexts.md` §5.16.7). MLS Commits travel as MLS `PrivateMessage` under the `PURE_CIPHERTEXT` wire policy (ADR-057 T3) inside submissions and chain items (`05-contexts.md` §5.16.5).
 
-2. **Peer request.** If its running context cannot serve some Commits, the reconnecting member broadcasts a `CommitRangeRequest` as an MLS application message (using their current epoch keys -- they can still encrypt at their stale epoch). Online members who have persisted the Commit messages respond with the missing Commits. This is best-effort -- members are not required to retain raw Commit messages beyond the MLS grace window. A device inside the sender hold of `09-security-model.md` §9.7.1 ("A rotated device holds its in-group sends") sends no `CommitRangeRequest`.
+2. **Peer request — deleted 2026-12-19.** A member sends every message through its running context (`05-contexts.md` §5.16.5, "Submission"), so a request for Commits its running context does not serve, and every answer to it, passes through that same running context. The number 2 is not reused, so source 3 keeps its number.
 
-3. **Welcome-based fast-forward.** If the epoch gap is too large (> 100 epochs or no member can provide the full Commit chain), the reconnecting member is treated as a new joiner. The reconnecting member asks for the re-add with a signed `ResetRequest` (§23.5.2) whose reason is `CatchUpFailed`. An online member that holds both `MemberInvite` and `MemberRemove` (typically an admin) then generates a fresh Welcome message for the member's pre-published KeyPackage, whose `0xFF03` attestation is newer than the one on the member's old leaf, effectively re-adding them to the group at the current epoch. The member's old leaf node is removed in the same Commit, which records the re-add as one `MemberReset` leaf, carries the request in its governance block for every receiver to verify, and leaves the member's join point, role, and governance state unchanged (`07-trust-validation-and-capabilities.md` §7.3.1.1 steps 1.6, 1.7, and 2). This preserves membership and context continuity, but the member loses access to messages encrypted in epochs between their stale epoch and the current epoch (forward secrecy is maintained).
+3. **Welcome-based fast-forward.** If the epoch gap is too large (more Commits than §23.4.2 allows, or a Commit the device cannot process), the reconnecting member is treated as a new joiner. The reconnecting member asks for the re-add with a signed `ResetRequest` (§23.5.2) whose reason is `CatchUpFailed`. An online member that holds both `MemberInvite` and `MemberRemove` (typically an admin) then generates a fresh Welcome message for the member's pre-published KeyPackage, whose `0xFF03` attestation is newer than the one on the member's old leaf, effectively re-adding them to the group at the current epoch. The member's old leaf node is removed in the same Commit, which records the re-add as one `MemberReset` leaf, carries the request in its governance block for every receiver to verify, and leaves the member's join point, role, and governance state unchanged (`07-trust-validation-and-capabilities.md` §7.3.1.1 steps 1.6, 1.7, and 2). This preserves membership and context continuity, but the member loses access to messages encrypted in epochs between their stale epoch and the current epoch (forward secrecy is maintained).
 
 **Processing the chain.** A context's running context appends every submission it accepts to its chain at its next position and signs each chain entry, and it appends exactly one Commit per epoch (`05-contexts.md` §5.16.2 item 1, `07-trust-validation-and-capabilities.md` §7.3.1.1 "Commit order"). Whichever source above returns them, a device verifies each entry (`05-contexts.md` §5.16.5, "Acceptance") and processes the Commits it lacks in chain position order, from the position after the last one it processed, merging each after it passes steps 1 and 2 of `07-trust-validation-and-capabilities.md` §7.3.1.1 "Receiver processing" in its state. A Commit in the chain that fails either step is an invalid item (`05-contexts.md` §5.16.7). A device that receives a Commit for an epoch above its own obtains the earlier positions first.
 
@@ -117,12 +117,15 @@ When a member has been offline for more than 7 days, or when the epoch catch-up 
 Any one of the following triggers a group state reset:
 
 1. Offline duration exceeds 7 days (measured from `last_relay_contact`, §23.1, persisted in `ProtocolRepository`).
-2. Epoch catch-up fails: running-context catch-up, peer request, and Welcome-based fast-forward all failed.
+2. Epoch catch-up fails: running-context catch-up and Welcome-based fast-forward both failed.
 3. The context's governance model explicitly requests reset (governance action).
+4. A restarted member client's loaded state fails a check of `05-contexts.md` §5.16.7 "Restart", or the client lost its stored state; the client holds a key its identity's key state lists `Current` in the `#active` role; and the re-seat trigger of `09-security-model.md` §9.7.1 does not hold for its identity. A client whose key store holds no hash of its leaf's `signature_key` for the context, and which therefore carries the absent sentinel (§23.5.2 step 1), asks under this trigger only when no other device of its identity holds a leaf in the context, as its running context reports (`00-open-questions.md` "ResetRequest delivery"). A client whose loaded state fails a check discards that state, so both arms reach §23.5.2 as a member that lost its state.
+
+**Reset and re-seat.** A reset serves a member whose identity no recorded `RootRecovery` cut off and whose group state its running context's catch-up cannot bring to its context's current epoch. A re-seat (`05-contexts.md` §5.16.7, "Re-seat") serves an identity whose every leaf a recorded `RootRecovery` cut off. A member asks for a reset with its own `ResetRequest`, signed under its identity's `#active` key (§23.5.2), so a member client that lost its stored state and holds that key asks for one, with the `reset_counter`, `member_since` and `last_known_epoch` that §23.5.2 step 1 gives a member that lost its state. A member whose device lost the `#active` key gets a new one on a new device by a `KeyState` its identity's standing root signs (`09-security-model.md` §9.12 step 1, "Active Signing Key compromise"), and asks from that device. An identity that can sign no `KeyState` records a `RootRecovery` and returns by a re-seat (`05-contexts.md` §5.16.7, "Re-seat"). When the lost device's key store holds no hash of its leaf's `signature_key` for the context and another device of the identity holds a leaf in the context, that device adds the new device by an own-device Commit, and no reset or re-seat runs (`09-security-model.md` §9.7.1, "Own devices"). A leaf the lost device held then stays current, because an own-device Commit removes no current leaf of its identity, until the identity's next `#active` rotation makes it stale and step 1a of `09-security-model.md` §9.12 removes it; until then it counts toward `MAX_LEAVES_PER_IDENTITY` (`09-security-model.md` §9.7.1). A request under trigger 4 runs once `00-open-questions.md` "ResetRequest delivery" is settled, because that entry holds who builds the reset Commit, how the request reaches that party, how the member obtains its `member_since`, and trigger 4's text form.
 
 ### 23.5.2 Reset Protocol
 
-1. The reconnecting member publishes a `ResetRequest`, not MLS-encrypted, because the member may not be able to encrypt at the current epoch; how it reaches the member that builds a reset Commit is open (`00-open-questions.md`, "ResetRequest delivery"). The request carries the fields of the `ResetRequest` preimage of `09-security-model.md` §9.5.2, which defines each field and its encoding: `context_id`, `member_did`, `last_known_epoch`, `reset_counter`, `member_since`, `reason`, a 16-byte random `nonce` (CSPRNG), and `timestamp` (Unix seconds), with the member's signature over that preimage under its `#active` identity key and the separator `"SCP-RESET-REQUEST-V2:"`. The member chooses a `reset_counter` greater than every counter it signed before during its current membership, and keeps the last one it signed in durable state. A responder verifies the signature against the key the member's key state lists `Current` in the `#active` role.
+1. The reconnecting member publishes a `ResetRequest`, not MLS-encrypted, because the member may not be able to encrypt at the current epoch; how it reaches the member that builds a reset Commit is open (`00-open-questions.md`, "ResetRequest delivery"). The request carries the fields of the `ResetRequest` preimage of `09-security-model.md` §9.5.2, which defines each field and its encoding: `context_id`, `member_did`, `last_known_epoch`, `reset_counter`, `member_since`, `key_package_hash` (SHA-256 of the TLS-serialized MLS `KeyPackage` (RFC 9420 §10, not wrapped in `MLSMessage`) it publishes for its re-added leaf), `replaced_leaf_key_hash` (SHA-256 of the `signature_key` of the leaf its reset replaces, or the absent sentinel), `reason`, a 16-byte random `nonce` (CSPRNG), and `timestamp` (Unix seconds), with the member's signature over that preimage under its `#active` identity key and the separator `"SCP-RESET-REQUEST-V2:"`. The member chooses as `reset_counter` the greater of its clock's Unix time in milliseconds and one more than the last counter it kept in durable state, and keeps the counter it signs in durable state, so a member that lost its state still signs a counter above every counter it signed before unless its clock now runs behind the clock it used then. A member that lost its state (§23.5.1 trigger 4) takes `member_since` from its running context and sets `last_known_epoch` to 0, because it holds no epoch. A wrong `member_since`, or a counter at or below the member's floor, makes every receiver reject the reset Commit under `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.7, which costs the member only liveness, and the member already trusts its running context for liveness (ADR-071). A `member_since` that names a later join point of the member makes the request executable once in that later membership, as a reset the member signed, which also costs the member only liveness. Every receiver rejects a counter more than five minutes ahead of the reset Commit's time (§7.3.1.1 step 1.7), so a member whose kept counter came from a clock that ran ahead waits until real time passes it. A device names in `replaced_leaf_key_hash` the leaf it holds state for. A device keeps the SHA-256 of its leaf's `signature_key` for each context in the key store that holds its `#active` key, so a device under trigger 4, whose key store survived, names its own leaf and carries the absent sentinel only when that store holds no such hash for the context. When its catch-up reaches a reset Commit that removed that leaf, it names the leaf that Commit seated if its own request seated it, whose `signature_key` is the one in the KeyPackage it published, and otherwise it reports that Commit ("Unrequested reset notice" below) and deletes that leaf's hash from its key store. A device whose key store holds no hash of its leaf's `signature_key` for the context carries the absent sentinel `SHA-256(0x00)`, which every receiver accepts only when the member holds exactly one leaf (§7.3.1.1 step 1.7). A receiver applies that rule, and the rule that a named leaf is the leaf the Commit's Remove takes, without knowing the trigger the request answers. A responder verifies the signature against the key the member's key state lists `Current` in the `#active` role.
 
    **Anti-replay validation.** Because the ResetRequest is transmitted as plaintext (not MLS-encrypted), it is visible to nodes and network observers. An attacker who captures a valid ResetRequest could replay it to force-remove and re-add the member repeatedly, disrupting their session at low cost. To prevent this, the member that builds a reset Commit from a request (step 2) MUST validate all three of the following before it builds that Commit, and no node validates it (`05-contexts.md` §5.16.1). A member that processes a reset Commit applies only step 1.7 of `07-trust-validation-and-capabilities.md` §7.3.1.1, which reads no clock, and its reset-counter floor stops a replayed request from executing twice.
 
@@ -130,10 +133,14 @@ Any one of the following triggers a group state reset:
    - **(b) Timestamp freshness.** Reject a request whose `timestamp` differs from the building member's clock by more than 30 seconds (matching the freshness window used for SenderKeyRequest in section 9.16.2 and AccessKeyRequest in section 9.17). A member that rebuilds a reset Commit after a refusal does not repeat checks (b) and (c) on a request it already accepted; step 1.7 still binds the rebuilt Commit.
    - **(c) Nonce uniqueness.** Maintain a deduplication cache of `(member_did, nonce)` pairs with a 60-second TTL. Reject any request whose nonce has been seen within the TTL window. The 60-second TTL is 2x the freshness window to prevent replay after nonce eviction at the window boundary. Cache capacity: bounded at 10,000 entries with oldest-first eviction.
 
-2. An online member that holds both `MemberRemove` and `MemberInvite` (typically an admin) processes the reset in one Commit: (a) removes the offline member's stale leaf node via MLS `remove_member()`, (b) re-adds the member using a fresh KeyPackage whose `0xFF03` attestation is newer than the stale leaf's, via MLS `add_member()`, (c) carries the member's `ResetRequest` in the Commit's governance block, where every receiver verifies its signature under the `active_key` of the member's re-added leaf (`09-security-model.md` §9.7.1, 'The attested key is group state') and accepts it only when its `reset_counter` is above the member's reset counter floor, its `member_since` is the member's join point, and its `last_known_epoch` is at most the Commit's sending epoch, so the request executes once (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.7), and (d) carries the Commit's Welcome in its submission's `side` (`05-contexts.md` §5.16.5, "Submission"), and its running context delivers that Welcome in a join bundle after it finalizes the Commit (`05-contexts.md` §5.16.2 item 3). It submits the reset Commit to its running context with the class its proposals give, a Remove (`05-contexts.md` §5.16.2 item 1), and when its running context refuses it because another Commit took that epoch, it re-checks the request against the new state and submits a new reset Commit (§23.4.1). The checks in step 1 protect the plaintext path; the block check binds the reset to the member's own request for every member, and no member resets another without that request or an executed `ResetMember` governance action. A member that does not receive the Welcome of its executed reset signs a new request with a higher `reset_counter` and publishes it: the executed request's counter became its floor, so the new request is accepted and the old one is not.
+2. An online member that holds both `MemberRemove` and `MemberInvite` (typically an admin) processes the reset in one Commit: (a) removes the member's leaf that its `ResetRequest` names by `replaced_leaf_key_hash`, or the member's only leaf when that field is the absent sentinel, via MLS `remove_member()`, (b) re-adds the member using the KeyPackage whose SHA-256 its `ResetRequest` names as `key_package_hash`, whose `0xFF03` attestation is newer than the stale leaf's, via MLS `add_member()`, (c) carries the member's `ResetRequest` in the Commit's governance block, where every receiver verifies its signature under the `active_key` of the member's re-added leaf (`09-security-model.md` §9.7.1, 'The attested key is group state') and accepts it only when its `reset_counter` is above the member's reset counter floor, its `member_since` is the member's join point, its `last_known_epoch` is at most the Commit's sending epoch, the Commit's Remove takes the leaf its `replaced_leaf_key_hash` names, or the member's only leaf under the absent sentinel, its `reset_counter`, divided by 1,000 and rounded down, is at most t + 300, computed without overflow, with t its `MemberReset` leaf's `timestamp`, and the `issued_at` of the re-added leaf's `0xFF03` attestation is later than the removed leaf's, so the request executes once (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.7), and (d) carries the Commit's Welcome in its submission's `side` (`05-contexts.md` §5.16.5, "Submission"), and its running context delivers that Welcome in a join bundle after it finalizes the Commit (`05-contexts.md` §5.16.2 item 3). It submits the reset Commit to its running context with the class its proposals give, a Remove (`05-contexts.md` §5.16.2 item 1), and when its running context refuses it because another Commit took that epoch, it re-checks the request against the new state and submits a new reset Commit (§23.4.1). The checks in step 1 protect the plaintext path; the block check binds the reset to the member's own request for every member, and no member resets another without that request or an executed `ResetMember` governance action. A member that does not receive the Welcome of its executed reset signs a new request with a higher `reset_counter` and publishes it: the executed request's counter became its floor, so the new request is accepted and the old one is not.
 3. The reconnecting member processes the Welcome, running the installer check of `09-security-model.md` §9.7.1 ("a member that installs a tree it did not build"), which fetches each held key position's chain from nodes by its recorded digests, joining the group at the current epoch. They request sender keys for all current members via the pull-based protocol (ADR-007).
 4. The reconnecting member's outbound queue is drained using the new epoch's key schedule.
 5. A `MemberReset` event (distinct from `MemberLeft` + `MemberJoined`) is appended to the event log, recording the reset member and the request's `last_known_epoch`, `reset_counter`, and `reason`; its `actor_did` is the member that processed it, and the Commit that carries it fixes the new epoch, so the leaf holds no value the request did not sign (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6). It changes no role, join point, or conflict key (`07-trust-validation-and-capabilities.md` §7.3.1.1).
+
+**Unrequested reset notice.** A device of a member X that merges a Commit with no proposal carrying a `MemberReset` leaf for X, or that installs a join bundle whose leaves carry such a leaf or whose checkpoint snapshot carries a nonzero `reset_counter_floor[X]`, reports a possible compromise of X's `#active` key to its user when that leaf's `reset_counter` or that floor answers no `ResetRequest` this device signed, as `09-security-model.md` §9.7.4.2 requires for key events a device did not sign. The remedy is X's rotation of `#active` by a `KeyState` (`09-security-model.md` §9.12 step 1), after which step 1a of `09-security-model.md` §9.12 removes the stale leaf. Every request names the leaf it replaces or carries the absent sentinel (step 1), so a device whose own leaf a reset Commit removes reports that Commit whenever the `reset_counter` of that Commit's `MemberReset` leaf for X answers no request this device signed, and that report means that a holder of X's `#active` key other than this device signed the request: a thief, or a device of X that carried the absent sentinel without knowing that another device of X held the context's only leaf of X. A device of X also reports a reset whose Remove takes a sibling device's leaf, because it holds no record of its siblings' requests, so a member with several devices gets the report whenever one of its devices resets.
+
+**Residuals.** A thief's reset that names a leaf whose device merges Commits is reported by that device. A device of X misses a reset by a holder of X's `#active` key when two conditions hold together: the device's own reset executed and the device missed that reset's Welcome (step 2), so the device merges no later Commit; and the thief's request names the leaf that reset seated, or carries the absent sentinel while that leaf is X's only leaf. The device's later requests then name the leaf its reset seated, which is gone, so every receiver rejects each under step 1.7 of `07-trust-validation-and-capabilities.md` §7.3.1.1, and the device installs no join bundle and sees no floor. It stays out, and the thief's leaf stays in the tree, until X's next `#active` rotation makes that leaf stale and step 1a of `09-security-model.md` §9.12 removes it, or until `00-open-questions.md` "ResetRequest delivery" gives a requester the outcome of its request. Separately, step 1.7 of `07-trust-validation-and-capabilities.md` §7.3.1.1 bounds `reset_counter` by the `MemberReset` leaf's `timestamp`, which the committer sets and no receiver checks against a clock. A colluding committer can therefore execute a counter up to 2^64 − 1 and leave X no higher counter in that membership. X then returns by an own-device Commit, by a reset that a `ResetMember` governance action orders, or by a re-seat after a `RootRecovery`, and loses liveness only. A device of X that lost its state, whose key store holds no hash of its leaf's `signature_key` for a context, and that asks for a reset under trigger 4 there with the absent sentinel while the context's only leaf of X belongs to a live sibling device removes that sibling's leaf, because step 1.7 of `07-trust-validation-and-capabilities.md` §7.3.1.1 accepts the absent sentinel whenever X holds one leaf. That sibling then reports a compromise for a request its own identity's device signed. This residual ends when `00-open-questions.md` "ResetRequest delivery" settles how such a device learns whether a sibling holds a leaf.
 
 ### 23.5.3 State Preservation
 
@@ -178,12 +185,10 @@ Concurrent offline operations create conflicts when two or more members make inc
 
 ## 23.7 Event Log Reconciliation
 
-The Merkle event log (ADR-011) is the authoritative state record. After running-context catch-up and epoch reconciliation, the SDK verifies event log consistency:
+The Merkle event log (ADR-011) is the authoritative state record. After running-context catch-up and epoch reconciliation, the member's event log is the log its group context commits, because it merged each caught-up Commit only after rule 11 matched its derived `log_head_hash` (`05-contexts.md` §5.13.3 rule 11):
 
-1. **Exchange checkpoints.** The reconnecting member generates a `ConsistencyCheckpoint` from their local log state and sends it to the context. Online members compare and respond with their own checkpoints.
-2. **Compare Merkle roots.** If roots match at the same event count, the logs are consistent -- no further action.
-3. **Behind.** If the reconnecting member's event count is less than the group's (the expected case after offline), the member obtains the missing events through the **Phase 1 running-context catch-up** (CatchUp frames, section 23.3; `05-contexts.md` §5.16.7). The backfilled suffix events are independently authenticated by the normal MLS receive path: per-event signature verification (section 23.13 paragraph 1), sequence-number ordering (section 23.13 paragraph 3), and `prev_hash` chain continuity (section 23.13 paragraph 5). To confirm the fetched suffix is a genuine continuation of the member's own history -- and that its running context did not rewrite the events the member already held -- the member then verifies catch-up integrity **locally**: it computes a Merkle **consistency proof** (RFC 6962 section 2.1.2; ADR-011) via `verify_consistency` that its pre-gap last-known checkpoint root is a **prefix** of the root it reaches by replaying the backfilled events, and gates that reached root (via constant-time `ct_eq`) against the peer's **already-authenticated** signed `ConsistencyCheckpoint` target root (membership plus the P-256 signature, per section 23.12 and section 9.9.3). The member constructs and checks the consistency proof itself; no peer supplies it. This is the same-log catch-up integrity check, distinct from cross-member equivocation detection (which compares roots across members, per section 9.9.3).
-4. **Divergent.** If Merkle roots differ at one event count, the two members exchange the chain entries their running context signed at the first position where their logs differ (`09-security-model.md` §9.9.3, "Divergence resolution"). Honest members that verify one running context's chain hold one log, so no concurrent Commit explains a divergence. Two entries at that position with different `entry_digest`, each carrying record signatures of at least `operator_threshold` distinct operators, prove the equivocation of each operator that signed both, and a member that verifies such a proof raises the local, SDK-surfaced `EquivocationDetected` alert. A member acts on a proof only as `09-security-model.md` §9.9.3 "What a member does with a proof" states, and it re-founds only under `05-contexts.md` §5.16.7 "Re-founding". This is NOT a majority vote: no number of members outweighs a proof (`09-security-model.md` §9.9.3).
+1. **Behind.** If the reconnecting member's event count is less than the group's (the expected case after offline), the member obtains the missing events through the **Phase 1 running-context catch-up** (CatchUp frames, section 23.3; `05-contexts.md` §5.16.7). The backfilled suffix events are independently authenticated by the normal MLS receive path: per-event signature verification (section 23.13 paragraph 1), sequence-number ordering (section 23.13 paragraph 3), and `prev_hash` chain continuity (section 23.13 paragraph 5). Check 1 of `05-contexts.md` §5.16.7 "What it verifies" proves that each fetched entry extends the member's own chain, and rule 11 proves that each appended leaf batch reaches the committed head, so the member compares its log with no peer's root.
+2. **Divergent.** If a head record names a position the member holds with another `entry_digest`, the member posts its own entry at that position (`05-contexts.md` §5.16.7, "Divergence post"; `09-security-model.md` §9.9.3, "Divergence resolution"). Honest members that verify one running context's chain hold one log, so no concurrent Commit explains a divergence. Two entries at that position with different `entry_digest`, each carrying record signatures of at least `operator_threshold` distinct operators, prove the equivocation of each operator that signed both, and a member that verifies such a proof raises the local, SDK-surfaced `EquivocationDetected` alert. A member acts on a proof only as `09-security-model.md` §9.9.3 "What a member does with a proof" states, and it re-founds only under `05-contexts.md` §5.16.7 "Re-founding". This is NOT a majority vote: no number of members outweighs a proof (`09-security-model.md` §9.9.3).
 
 ## 23.8 Multi-Device Coordination
 
@@ -237,43 +242,31 @@ If the transaction fails, neither the MLS group state nor the grace window entri
 
 This fallback is conservative -- it prioritizes forward secrecy (destroy keys) over message recovery (retain keys). Messages encrypted under the lost epoch keys are unrecoverable, which is the same outcome as a grace window expiring normally.
 
-## 23.12 Checkpoint Signature Verification
+## 23.12 Checkpoint Signature Verification — deleted 2026-12-19
 
-Consistency checkpoints (ADR-011, section 23.7) are exchanged between members during event log reconciliation. Each checkpoint includes the Merkle root, event count, and a signature from the checkpoint's author. Without mandatory signature verification, a malicious relay or peer could forge checkpoints to trigger false equivocation alerts or suppress real equivocation detection.
-
-**Verification requirements:**
-
-1. Clients MUST verify the signature on every received `ConsistencyCheckpoint` before accepting it for comparison. The signature is verified against the key the author's key state lists `Current` in the role `signing_key_id` names, derived by replaying that author's key-event log (`03-identity.md` §3.10.4).
-
-2. If signature verification fails, the checkpoint MUST be rejected entirely. The client MUST NOT use the checkpoint's Merkle root or event count for any comparison or reconciliation decision. A failed verification SHOULD be reported as a `CheckpointSignatureFailure` event to the application layer, indicating a potential relay compromise or peer impersonation.
-
-3. A checkpoint with a valid signature from a known key but containing a Merkle root that diverges from the local log at the same event count is NOT a verification failure -- it is a legitimate equivocation detection signal. Signature verification confirms authenticity; divergence detection confirms consistency. These are separate concerns.
+**This section is gone and this heading records why.** Members exchange no consistency checkpoint. Rule 11 of `05-contexts.md` §5.13.3 checks every member's log against the head its group context commits, and head records detect a split (`09-security-model.md` §9.9.2).
 
 ## 23.13 Event Verification During Reconciliation
 
-During event log reconciliation (section 23.7, Phase 3 of the reconnection protocol), the reconnecting member receives events from peers to fill gaps in their local log. Without per-event verification, a malicious peer could inject fabricated events -- forging governance actions, membership changes, or other protocol events that never occurred.
+During event log reconciliation (section 23.7, Phase 3 of the reconnection protocol), the reconnecting member receives events through running-context catch-up to fill gaps in its local log. Without per-event verification, a running context could inject fabricated events -- forging governance actions, membership changes, or other protocol events that never occurred.
 
 **Per-event signature verification:**
 
 1. During reconciliation, each received event MUST be verified against the claimed sender's signing key before being accepted into the local event log. The verification reads the `actor_did`, `signing_key_id`, and `key_state_head` fields of the `Event` struct (ADR-011, as ADR-066 decision 23 amends it), replays that actor's key-event log (`03-identity.md` §3.10.4) to the position `key_state_head` names, and takes the key that held the role `signing_key_id` names at that position. An event's signature is log-anchored evidence (`09-security-model.md` §9.7.1, and the §9.5.2 Event preimage): it verifies iff that key was `Current` at that position, so a key the actor's state now lists `Superseded` or `Retired` keeps the event valid, and where the state lists the key `Compromised{from: N}` the verifier accepts the event only when first-seen holds as §9.7.1 defines it. The verifier needs no Commit history for the epoch that carried the event, which a member rebuilding from a checkpoint does not hold. Events that fail signature verification MUST be rejected and MUST NOT be added to the local log. **Amendment (2026-10-20, ADR-066 decision 27).** In an encrypted context, a member whose group context commits a `log_head_hash` accepts each event at a `sequence` that head covers by its inclusion alone, an RFC 6962 inclusion proof against the committed root or the `prev_hash` chain back from the committed head, and verifies no event signature (`05-contexts.md` §5.13.3 rule 14), because every member validated the Commit that appended the event before it merged it. The member receives every later event in the Commit that appends it, and verifies that event under the `active_key` of the leaf `09-security-model.md` §9.7.1 'The attested key is group state' names (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6). A leaf whose `signing_key_id` is `"#ctx"` carries 64 zero bytes as its signature. A verifier accepts it only in the Commit that carries it, under `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6; for a leaf before the founding Commit, as `05-contexts.md` §5.16.6 "Founding region" derives it; or by inclusion under a log head that a group context it holds commits. A verifier that holds neither rejects it and counts it as a failure under item 2. The key-state check above binds a verifier that holds no committed head for the context, such as a verifier outside the group.
 
-2. The SDK MUST log rejected events with the reason (`InvalidSignature`) and the claimed actor DID. If more than 3 events from the same peer fail verification in a single reconciliation session, the SDK MUST abort reconciliation with that peer and attempt reconciliation with a different online member.
+2. The SDK MUST log rejected events with the reason (`InvalidSignature`) and the claimed actor DID.
 
 **Sequence number ordering:**
 
 3. The reconciliation protocol MUST verify event ordering: sequence numbers MUST be monotonically increasing per sender within the context's event log. An event with a sequence number less than or equal to the last known sequence number from that sender (that is not already in the local log as a duplicate) indicates either replay or fabrication. Such events MUST be rejected.
 
-4. If the backfill yields events with gaps in the sequence (e.g., events 5 and 8 from a sender arrive but not events 6 and 7), the client MUST obtain the missing events -- via the Phase 1 running-context catch-up (CatchUp frames, section 23.3; `05-contexts.md` §5.16.7) -- and verify them (local consistency proof, section 23.7 step 3) before accepting the later ones. Events MUST NOT be accepted out of order -- the gap must be filled first. The suffix is authenticated by the normal MLS receive path (paragraphs 1, 3, and 5). If the missing events cannot be obtained within the reconnection timeout (section 23.3), the events after the gap are discarded and the gap is recorded as an `EventGapDetected` notification to the application layer.
+4. If the backfill yields events with gaps in the sequence (e.g., events 5 and 8 from a sender arrive but not events 6 and 7), the client MUST obtain the missing events -- via the Phase 1 running-context catch-up (CatchUp frames, section 23.3; `05-contexts.md` §5.16.7) -- and verify them (rule 11, section 23.7 "Behind") before accepting the later ones. Events MUST NOT be accepted out of order -- the gap must be filled first. The suffix is authenticated by the normal MLS receive path (paragraphs 1, 3, and 5). If the missing events cannot be obtained within the reconnection timeout (section 23.3), the events after the gap are discarded and the gap is recorded as an `EventGapDetected` notification to the application layer.
 
 **Hash chain continuity:**
 
 5. Each event's `prev_hash` field MUST chain to the hash of the immediately preceding event in the log (ADR-011 criterion 2). During reconciliation, the SDK MUST verify this chain for every received event. If an event's `prev_hash` does not match the hash of the event at `sequence - 1`, the chain is broken. A broken hash chain indicates tampering or data loss.
 
-6. When a hash chain break is detected, the SDK MUST reject the event and all subsequent events from that peer in the current reconciliation. The SDK MUST attempt to obtain the correct event chain from a different peer. If no peer can provide a consistent chain, the SDK MUST raise an `EventChainTampered` alert to the application layer and mark the context's event log as `Unverified` until a consistent chain is obtained.
-
-**Merkle proof verification:**
-
-7. After accepting events into the local log, the SDK MUST recompute the Merkle tree and verify -- via constant-time comparison (`ct_eq`) -- that the resulting root matches the root carried by the single signed `ConsistencyCheckpoint` target it is reconciling against (membership plus the P-256 signature verified per section 23.12). This is the same-log catch-up integrity check of section 23.7 step 3: the recomputed root is gated against one already-authenticated checkpoint, NOT against a root agreed by a majority of peers. There is no majority vote -- consistent with section 9.9.3, which detects cross-member equivocation by equal-count-different-root comparison between honest members and resolves it with inclusion proofs, never by majority. Individual event verification (paragraphs 1, 3, 5) ensures authenticity; this root comparison ensures completeness (no events were omitted).
+6. When a hash chain break is detected, the SDK MUST reject the event and all subsequent events in the current catch-up, and MUST raise an `EventChainTampered` alert to the application layer and mark the context's event log as `Unverified` until a consistent chain is obtained.
 
 ## 23.14 Constants
 
@@ -291,7 +284,6 @@ During event log reconciliation (section 23.7, Phase 3 of the reconnection proto
 | `RESET_REQUEST_FRESHNESS_WINDOW` | 30 seconds | Maximum age of a valid ResetRequest timestamp |
 | `RESET_NONCE_DEDUP_TTL` | 60 seconds | TTL for ResetRequest nonce deduplication cache entries |
 | `RESET_NONCE_DEDUP_CAPACITY` | 10,000 entries | Maximum entries in ResetRequest nonce dedup cache |
-| `MAX_PEER_VERIFICATION_FAILURES` | 3 | Maximum event signature failures from a single peer before aborting reconciliation with that peer |
 
 ## 23.15 Error Model
 
@@ -299,7 +291,7 @@ Sync errors are categorized by the reconnection phase in which they occur:
 
 - **RelayCatchUpFailed** -- Phase 1 running-context catch-up failed.
 - **EpochCatchUpFailed** -- Phase 2 MLS epoch catch-up failed.
-- **EventLogSyncFailed** -- Phase 3 event log sync failed.
+- **HeadRecordFailed** -- Phase 3 could not publish or read head records.
 - **SenderKeyTimeout** -- Phase 4 sender key re-acquisition timed out.
 - **MlsUpdateFailed** -- Phase 5 MLS Update issuance failed.
 - **QueueDrainFailed** -- Phase 6 queue drain failed.
@@ -309,12 +301,10 @@ Sync errors are categorized by the reconnection phase in which they occur:
 - **GapTimeoutExpired** -- Gap timeout expired before a missing chain position arrived.
 - **ReconnectionTimeout** -- Overall 120-second reconnection timeout exceeded.
 - **ResetRequestRejected** -- ResetRequest failed anti-replay validation (invalid signature, stale timestamp, or replayed nonce).
-- **CheckpointSignatureFailure** -- A received checkpoint failed signature verification (section 23.12).
 - **EpochGraceStoreInconsistency** -- Persisted grace state was inconsistent with MLS group state on recovery (section 23.11).
 - **EventSignatureFailure** -- A received event failed per-event signature verification during reconciliation (section 23.13).
 - **EventGapDetected** -- Gap in event sequence could not be filled during reconciliation (section 23.13).
 - **EventChainTampered** -- Hash chain continuity was broken during reconciliation, indicating tampering or data loss (section 23.13).
-- **SnapshotFloorRegression** -- Imported or restored snapshot would lower the local SequenceFloor for one or more senders, indicating stale state or a replay attempt (section 23.17).
 
 Per-context sync outcomes are reported to the application layer:
 
@@ -326,134 +316,41 @@ Per-context sync outcomes are reported to the application layer:
 
 ## 23.16 Sync Protocol Wire Formats
 
-Every sync protocol message serializes as MessagePack with named fields (`rmp-serde` in its `named` configuration). Two implementations exchanging these types as MLS application messages, or as a plaintext `ResetRequest` (§23.5.2), use the exact field names and types below. Every signature is a 64-byte raw P-256 signature over a canonical hash the `09-security-model.md` §9.5.1 construction builds.
+Every sync protocol message serializes as MessagePack with named fields (`rmp-serde` in its `named` configuration). Two implementations exchanging a plaintext `ResetRequest` (§23.5.2) use the exact field names and types below. Every signature is a 64-byte raw P-256 signature over a canonical hash the `09-security-model.md` §9.5.1 construction builds.
 
-### 23.16.1 ConsistencyCheckpoint
+### 23.16.1 ConsistencyCheckpoint — deleted 2026-12-19
 
-Exchanged between members as MLS application messages during event log reconciliation (§23.7, §9.9.3).
+**This type is gone and this heading records why.** Members exchange no consistency checkpoint (section 23.12). `09-security-model.md` §9.5.2 retires `InnerEnvelope` message type 0x04, and `EventType` tag 15 is never reassigned (`25-test-vectors.md` Vector 32).
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `context_id` | string | Context identifier |
-| `sender_did` | string | The sending member's identifier |
-| `event_count` | u64 | Number of events in the sender's local event log |
-| `merkle_root` | bytes (32) | SHA-256 Merkle root of the sender's event log |
-| `epoch` | u64 | MLS epoch on the sender's device; in a Broadcast context, the authors group's (`05-contexts.md` §5.14.13) |
-| `timestamp` | u64 | Unix seconds when generated |
-| `signature` | bytes (64) | P-256 signature over the canonical hash of every field above |
+### 23.16.2 CommitRangeRequest — deleted 2026-12-19
 
-**Signature construction.** Domain separator `"SCP-CHECKPOINT-V1:"` (§9.18.2). The canonical hash is `SHA-256("SCP-CHECKPOINT-V1:" ‖ BE32(len(context_id)) ‖ context_id ‖ BE32(len(sender_did)) ‖ sender_did ‖ event_count ‖ merkle_root ‖ epoch_flag ‖ epoch ‖ timestamp)`, with every integer 8-byte big-endian, `merkle_root` carried raw as a fixed-length field, and `epoch_flag` one byte, `0x01` followed by the epoch when present and `0x00` alone when null. `sender_did` sits in the preimage so a checkpoint cannot be misattributed.
+**This type is gone and this heading records why.** Members request no Commit range from each other (§23.4.1, source 2). `"SCP-COMMIT-RANGE-REQ-V1:"` is never reassigned.
 
-**Who signs it.** In an MLS context, including a broadcast context's authors group, a member verifies the checkpoint under the tree-key arm (`09-security-model.md` §9.7.1). Toward a broadcast subscriber, which holds no tree, the verifier uses the key the sender's key state lists `Current` in `#active`.
+### 23.16.3 CommitRangeResponse — deleted 2026-12-19
 
-### 23.16.2 CommitRangeRequest
+**This type is gone and this heading records why.** Members request no Commit range from each other (§23.4.1, source 2). `"SCP-COMMIT-RANGE-RESP-V1:"` is never reassigned.
 
-Sent as an MLS application message when running-context catch-up does not carry every Commit an epoch catch-up needs (§23.4.1).
+### 23.16.4 ContextSnapshot — deleted 2026-12-19
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `context_id` | string | Context identifier |
-| `from_epoch` | u64 | First epoch to retrieve, inclusive |
-| `to_epoch` | u64 | Last epoch to retrieve, inclusive |
-| `requester_did` | string | The requesting member's identifier |
-| `signature` | bytes (64) | P-256 signature authenticating the requester |
+**This type is gone and this heading records why.** No member serves another a state snapshot. A reconnecting member catches up from its running context (§23.4.1), and a member that takes a Welcome adopts the ADR-030 checkpoint snapshot its join bundle carries (`05-contexts.md` §5.16.6, "Join bundle"). A member learns a key's boundary only by observation (`09-security-model.md` §9.7.1). `"SCP-CONTEXT-SNAPSHOT-V3:"` is never reassigned. The local persisted `ContextSnapshot` of ADR-049 §9 is a different type and stays.
 
-**Signature construction.** Domain separator `"SCP-COMMIT-RANGE-REQ-V1:"` (§9.18.2), over `BE32(len(context_id)) ‖ context_id ‖ from_epoch ‖ to_epoch ‖ BE32(len(requester_did)) ‖ requester_did`. The signature is what stops a party forging a request under another member's identifier. A member verifies it under the tree-key arm (`09-security-model.md` §9.7.1).
+### 23.16.5 SnapshotDelta — deleted 2026-12-19
 
-### 23.16.3 CommitRangeResponse
-
-The response to a `CommitRangeRequest`, sent as an MLS application message.
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `context_id` | string | Context identifier |
-| `commits` | array of bytes | Serialized MLS Commit messages in ascending epoch order, one per epoch: the Commit the responder merged at that epoch (§23.4.1) |
-| `responder_did` | string | The responding member's identifier |
-| `signature` | bytes (64) | P-256 signature authenticating the responder |
-
-**Signature construction.** Domain separator `"SCP-COMMIT-RANGE-RESP-V1:"` (§9.18.2), over `BE32(len(context_id)) ‖ context_id ‖ BE32(len(commits_concat)) ‖ commits_concat ‖ BE32(len(responder_did)) ‖ responder_did`, where `commits_concat` prefixes each commit with its own `BE32` length before concatenating. Each entry is an opaque serialized MLS Commit as the MLS library produced it. A member verifies it under the tree-key arm (`09-security-model.md` §9.7.1).
-
-### 23.16.4 ContextSnapshot
-
-Self-contained context state at a point in time, used for the Tier 2 delta sync recovery of §23.5 (ADR-029).
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `context_id` | string | Context identifier |
-| `timestamp` | u64 | Unix seconds when the snapshot was taken |
-| `mls_epoch` | u64 | MLS epoch at snapshot time; in a Broadcast context, the authors group's (`05-contexts.md` §5.14.13) |
-| `event_log_merkle_root` | bytes (32) | SHA-256 Merkle root at snapshot time |
-| `event_count` | u64 | Number of events in the log at snapshot time |
-| `members` | map | Identifier to `MembershipEntry`, ordered by key |
-| `role_definitions` | map | Role name to capability names |
-| `params_hash` | bytes (32) | SHA-256 of the RFC 8785 bytes of the genesis `ContextParams` (`05-contexts.md` §5.12.3.5) |
-| `outlet_names` | array of string | Registered outlet names at snapshot time |
-| `creator_did` | string | The snapshot creator's identifier |
-| `key_boundaries` | array of `KeyBoundaryEntry` | One entry per (identity, key) pair whose key this context retired, ascending by identifier then key bytes |
-| `key_state_head` | bytes (32) | The creator's key-state anchor at the moment it signed (`09-security-model.md` §9.7.1) |
-| `signature` | bytes (64) | P-256 signature over every field except this one |
-| `sequence` | u64 | Monotonically increasing snapshot sequence per context |
-
-**Signature construction.** Domain separator `"SCP-CONTEXT-SNAPSHOT-V3:"` (§9.18.2), over `BE32(len(context_id)) ‖ context_id ‖ timestamp ‖ mls_epoch_flag ‖ mls_epoch ‖ event_log_merkle_root ‖ event_count ‖ members_hash ‖ role_definitions_hash ‖ params_hash ‖ outlet_names_hash ‖ key_boundaries_hash ‖ BE32(len(creator_did)) ‖ creator_did ‖ key_state_head ‖ sequence`, with `key_state_head` raw as a fixed-length field. **The separator carries `-V3` because the preimage gained `key_state_head` and then `key_boundaries_hash`**, and §9.5.1 requires a version bump on any added field. Each of the four component hashes is `SHA-256` over its collection under §9.5.1's rules, in key order for a map and array order for a list: a member emits `BE32(len(did)) ‖ did ‖ BE32(len(role_name)) ‖ role_name ‖ sequence_number`, a role `BE32(len(role)) ‖ role ‖ BE32(count) ‖ [BE32(len(cap)) ‖ cap …]`, an outlet name `BE32(len(name)) ‖ name` behind a `BE32` count, and a key boundary `BE32(len(did)) ‖ did ‖ key_bytes ‖ boundary_epoch ‖ first_commit_epoch ‖ retirement_commit_epoch ‖ commit_transcript_hash`.
-
-**Who signs it, and against which key a verifier checks it.** The signer is the `#active` key the `creator_did`'s key state listed `Current` at the position `key_state_head` names. A verifier checks the signature under the log-anchored evidence class of `09-security-model.md` §9.7.1 and never against the creator's present `Current` key: a snapshot is durable evidence a later joiner reads to learn a boundary, so a routine rotation by the creator would otherwise void every snapshot it ever signed.
-
-**KeyBoundaryEntry:**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `did` | string | The identity whose key this context retired |
-| `key_bytes` | bytes (33) | The retired key's SEC1 compressed P-256 public key (`09-security-model.md` §9.5) |
-| `boundary_epoch` | u64 | The epoch of the Commit that follows that key's retirement in this context (`09-security-model.md` §9.7.1) |
-| `first_commit_epoch` | u64 | The epoch of the earliest Commit from that identity whose leaf attestation verified under `key_bytes` |
-| `retirement_commit_epoch` | u64 | The epoch of the retirement Commit itself |
-| `commit_transcript_hash` | bytes (32) | SHA-256 over the `confirmed_transcript_hash` of the two Commits those epochs name, in that order |
-
-A producer emits an entry only for a key whose retirement Commit it holds, and none for a key it never watched sign in this context. A member adopts a `boundary_epoch` only where the entry's evidence supports it and returns `ContentVerdict::Invalid{NoBoundary}` for the span otherwise (`09-security-model.md` §9.7.1). Without the evidence field a member syncing one snapshot would adopt whatever boundary the producer asserted.
-
-**MembershipEntry:**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `did` | string | The member's identifier |
-| `role_name` | string | Assigned role name |
-| `sequence_number` | u64 | Per-sender monotonic sequence at snapshot time, preserved under §23.17 |
-
-### 23.16.5 SnapshotDelta
-
-The computed difference between two `ContextSnapshot` values, for the efficient state update of §23.5.
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `context_id` | string | Context identifier |
-| `from_sequence` / `to_sequence` | u64 | The stale and current snapshot sequences |
-| `from_epoch` / `to_epoch` | u64 or null | MLS epoch at each snapshot |
-| `membership_changes` | array of `MembershipChange` | Changes between the two snapshots |
-| `role_definition_changes` | map | Roles added or modified |
-| `removed_role_definitions` | array of string | Roles removed |
-| `added_outlets` / `removed_outlets` | array of string | Outlets added and removed |
-| `params_changed` | bool | Whether the context parameters hash changed |
-| `events_added` | u64 | Events added between the snapshots |
-| `old_merkle_root` / `new_merkle_root` | bytes (32) | Merkle root at each snapshot |
-
-`MembershipChange` is a tagged enum: `Joined` carrying a `MembershipEntry`, `Left` carrying the member's identifier, and `RoleChanged` carrying the identifier with the old and new role names.
+**This type is gone and this heading records why.** It was the difference between two §23.16.4 snapshots, and that type is gone.
 
 ### 23.16.6 EquivocationAlert
 
-Raised when a member verifies a proof of an operator's equivocation (§9.9.3, §23.7 step 4), and recordable in the event log.
+Raised when a member verifies a proof of misconduct by its running context (`09-security-model.md` §9.9.3). It is a local `ContextEvent` surfaced to the application layer, never a log entry (`09-security-model.md` §9.9.3, "Convergent-log requirement").
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `context_id` | string | Where the detector observed the equivocation |
+| `context_id` | string | The context whose chain the proof covers |
 | `detector_did` | string | The detecting member's identifier |
-| `divergent_did` | string | The identifier whose checkpoint diverges |
-| `divergent_event_count` | u64 | Event count at which the Merkle roots diverge |
-| `local_merkle_root` / `remote_merkle_root` | bytes (32) | The two roots at that count |
-| `evidence` | `EquivocationEvidence` or null | The two conflicting checkpoints, where the detector holds them |
+| `position` | u64 | The chain position both records name |
+| `evidence` | bytes | The `evidence` bytes of `09-security-model.md` §9.9.3 step 1, tag 0x01 for an equivocation or 0x02 for a drop |
+| `operators` | array of string | The identifiers of the operators the evidence names (§9.9.3, "Who the evidence names") |
 | `detected_at` | u64 | Unix seconds when the alert was raised |
 | `local_epoch` | u64 or null | MLS epoch on the detector's device |
-
-`EquivocationEvidence` carries the detector's `ConsistencyCheckpoint`, the divergent member's, and the event count at divergence.
 
 ### 23.16.7 ResetRequest
 
@@ -466,80 +363,48 @@ Sent as plaintext, because the member cannot encrypt at the current epoch; how i
 | `last_known_epoch` | u64 | The last MLS epoch the member holds state for |
 | `reset_counter` | u64 | Greater than every counter the member signed before during this membership |
 | `member_since` | u64 | The member's join point (`07-trust-validation-and-capabilities.md` §7.3.1.1) |
+| `key_package_hash` | bytes (32) | SHA-256 of the TLS-serialized MLS `KeyPackage` (RFC 9420 §10, not wrapped in `MLSMessage`) whose leaf the reset re-adds (§23.5.2 step 2) |
+| `replaced_leaf_key_hash` | bytes (32) | SHA-256 of the `signature_key` of the member's leaf that the reset removes, or the absent sentinel `SHA-256(0x00)` when the key store of the member's device holds no hash of its leaf's `signature_key` for the context (§23.5.2 step 1) |
 | `reason` | `ResetReason` | Why the reset is needed, signed as its §9.5.2 text form |
 | `nonce` | bytes (16) | Drawn from a CSPRNG, anti-replay |
 | `timestamp` | u64 | Unix seconds |
 | `signature` | bytes (64) | P-256 signature under `"SCP-RESET-REQUEST-V2:"` over the `ResetRequest` preimage of `09-security-model.md` §9.5.2 |
 
-`ResetReason` is a tagged enum: `ExtendedOffline` carrying the offline duration in seconds, and `CatchUpFailed` carrying the non-empty set of §23.4.1 sources the member attempted: running-context catch-up, peer request, and Welcome-based fast-forward, named `relay-backfill`, `peer-request`, and `welcome-fast-forward` in the text form `09-security-model.md` §9.5.2 defines. A reset that governance orders is a `ResetMember` action and carries no request, so no request carries a governance reason.
+`ResetReason` is a tagged enum: `ExtendedOffline` carrying the offline duration in seconds, and `CatchUpFailed` carrying the non-empty set of §23.4.1 sources the member attempted: running-context catch-up and Welcome-based fast-forward, named `relay-backfill` and `welcome-fast-forward` in the text form `09-security-model.md` §9.5.2 defines. That text form still admits `peer-request`, the name of the deleted source 2, until `00-open-questions.md` "ResetRequest delivery" settles the text forms. A reset that governance orders is a `ResetMember` action and carries no request, so no request carries a governance reason.
 
-### 23.16.8 Signed Context Export
+### 23.16.8 Signed Context Export — deleted 2026-12-19
 
-**Scope.** This section governs the signed integrity proof on a `ContextExport`, the full embedded context state produced for backup, migration, and device transfer (§17.5). It is a different artifact from the §23.16.4 `ContextSnapshot`, which is the Tier-2 sync delta exchanged as an MLS application message, and the enumerated-subset hash of §23.16.4 MUST NOT be used to sign an export.
-
-**The signature covers the whole snapshot**, because an import restores trusted state verbatim: role ceilings, per-member capabilities, suspended capabilities, role assignments, the threshold signer set and its threshold, the governance model, the economic policy, consequence rules, the read-exclusion list, the access-key store, a pending ceiling modification, and outlet registrations. An enumerated-subset hash would leave a tampered export able to raise a role's ceiling, inject capabilities, rewrite the quorum, or swap the governance model under a valid signature.
-
-**The event log is bound through the snapshot.** The exported log's Merkle root rides as the snapshot's `event_log_merkle_root`, all-zero where the export carries no log, so the signature covers it. Once the signature verifies, the importer recomputes the root over the received log and compares it in constant time against the signed value, rejecting a mismatch; an unsigned envelope root MUST equal the signed one or the import is rejected. The root is the RFC 6962 `tree::root` (ADR-011) over typed-event leaves, and it binds the whole ordered leaf set, so a prefix truncation, a suffix truncation, a reorder, and a forged entry each yield a different root. Truncation forgery is closed by construction rather than detected.
-
-**Construction.** The export signature is a P-256 signature over
-
-```
-SHA-256("SCP-CONTEXT-EXPORT-V3:" ‖ scope_tag ‖ key_state_head ‖ BE32(len(JCS)) ‖ JCS(ContextSnapshot))
-```
-
-- `scope_tag` is one byte, `0x00` for a `Full` export and `0x01` for a `Public` one, placed immediately after the separator. Binding the scope into the preimage means a holder of a signed `Public` export cannot flip the envelope's unsigned `scope` field to `Full` and still verify: the verifier sources the scope from the received envelope and recomputes, so a flipped scope yields a different digest. These byte values are stable wire values that never change once shipped, and a new scope takes a new value.
-- `key_state_head` is the exporting identity's 32-byte key-state anchor, written raw as a fixed-length field (§9.5.1). It sits inside the preimage, so the signer cannot revise the anchoring position afterwards. The snapshot's own `key_state_head` field carries the same 32 bytes, and a verifier finding the two different rejects the export. `09-security-model.md` §9.7.1's log-anchored row constructs the value.
-- `JCS(ContextSnapshot)` is the RFC 8785 canonical JSON of the entire snapshot value, every field and not a subset. It is a variable-length field, so the four-byte prefix above is §9.5.1's length-prefix rule applied to it, the rule that governs every other variable-length field of a signed preimage. A producer that wrote the bytes bare would compute a different digest, and every export it signed would fail at a producer that read the rule, with an import abort naming tampering rather than an encoding split. The snapshot's `key_boundaries` array rides inside it like every other field, so an export carries each retired key's boundary epoch and its Commit-history evidence under the same signature.
-- **The separator carries `-V3` because the preimage gained `key_state_head`** and the snapshot it covers gained `key_boundaries`, and §9.5.1 requires a version bump on any added field. It is distinct from `"SCP-CONTEXT-SNAPSHOT-V3:"`, because both digests are signed under the same key and must be domain-separated against cross-protocol signature confusion.
-
-**Set and map canonicalization.** Any snapshot field whose type is a set or map with non-deterministic iteration order is canonicalized to a deterministic ordering — sorted by key for a map, sorted by element for a set — in the value fed to JCS, so the digest is byte-identical across runs. RFC 8785 fixes object-member ordering by key, and a producing implementation MUST NOT rely on a set's incidental iteration order for an array-valued field.
-
-**Who signs it.** The signer is the snapshot's `creator_did`, through the `#active` key that identity's key state listed `Current` at the position `key_state_head` names. An identity's key state names one operational role, so there is one such key and no fallback. **No witness cosignature enters an export's verification, and an export carries none**, so an importer offline at import time reaches the verdict an online importer reaches from the same bytes: the chain the importer replays authenticates the anchored key, and `09-security-model.md` §9.7.4.3's witness layer covers the key-event log alone.
-
-**Importer verification, before any state is restored.**
-
-1. **Resolve the verifying key under the log-anchored evidence class.** Replay the `creator_did`'s key-event log (`03-identity.md` §3.10.4), because establishing control authority takes the sequence of key events, which KERI requires of a validator in `spec-body` §Verifier. Accept the signature under the log-anchored evidence class of `09-security-model.md` §9.7.1, whose row states both conditions: the signing key was `Current` at the position `key_state_head` names, and where the key state lists that key `Compromised{from: N}`, the further first-seen test that row's paragraph states. The verifying key comes from `creator_did` and the signed anchor, never from an unauthenticated envelope field and never from the creator's present `Current` key. An importer holding neither the creator's chain up to that position nor a network path to fetch one MUST reject the import rather than restore state under an unverified key.
-2. **Assert that the envelope's `exporter_did` equals the snapshot's `creator_did`**, and reject the export where they differ. This binds the signing authority to the creator and stops a non-creator re-wrapping a snapshot under its own key.
-3. **Verify the signature before restore.** Recompute the digest over the received envelope, sourcing `scope_tag` from its `scope` field and `key_state_head` from the snapshot, and verify the P-256 signature against the resolved key. Verification happens before any snapshot field reaches authoritative state, and a failed signature aborts the import with a signature error (`SCP-CTX-2093`) distinct from the version error (`SCP-CTX-2094`).
-4. **Install the key positions.** Before any state is restored, run the installer check of `09-security-model.md` §9.7.1 ("a member that installs a tree it did not build") on the snapshot's `key_positions`. It fetches the chain of every held position from relays by its recorded digests, as §9.10.12 frames, and reads nothing beyond a recorded `seq`. An importer that cannot fetch a held Linear chain rejects the import with the installer's typed error. A Contested branch it cannot fetch leaves that identity's leaves unverified.
-
-**Signed but not trusted.** The importer wipes the per-instance fields carrying local anti-abuse and accounting state, because inheriting them would let an exporter pre-load enforcement state against the importing node: it rebuilds the approved-proposal set from the imported event log, resets the proposal sequence, wipes the budget tracker, the participation cache and the proposal timestamps, starts a fresh spending-nonce tracker, and sanitizes the anti-spam trackers, rejecting future timestamps and clamping a cooldown to a bounded horizon. The fields the paragraph above enumerates are trusted verbatim and rest on the full-snapshot signature.
-
-**Format version.** The export format version is **6**, for the boundary-carrying, anchor-bound, scope-bound, full-snapshot signed construction; version 5's snapshot carried no `key_boundaries`, so an importing member learned no boundary from the export. An import rejects any other version with the version error above, which fires before any signature check so a caller tells an unsupported format from a forged signature. SCP is pre-release with no deployed exports, so no prior version is accepted.
+**This section is gone and this heading records why.** A member's SDK exports and imports no context state (`05-contexts.md` §5.16.7, "What it keeps"; ADR-071, "What not to build"). A running context moves by the HPKE Auth move export of `05-contexts.md` §5.16.2, "Move", whose plaintext the AEAD covers and whose entries carry threshold record signatures, so no snapshot signature remains. `SCP-CTX-2093` and `SCP-CTX-2094` are retired, and `SCP-CONTEXT-EXPORT-V3:` and `SCP-EXPORT-ENTRY:` are never reassigned.
 
 ## 23.17 Snapshot Sequence-Floor Invariants
 
-The `ContextSnapshot` wire format (§23.16.4) persists each member's `sequence_number` in the `MembershipEntry` map, and other per-sender monotonic counters live in related persisted state (MLS epoch, `send_sequence`, sender-key epoch, receive-side sequence tracker). To prevent snapshot-mediated replay — where an attacker uses an older snapshot to roll a node's accepted-sequence high-water mark backward — this section specifies the normative invariants that restoring and importing implementations MUST enforce.
+A running context's stored state (ADR-049 §9; `05-contexts.md` §5.16.2 item 8) and a member client's kept state (`05-contexts.md` §5.16.7, "What it keeps") hold per-sender monotonic counters: MLS epoch, `send_sequence`, sender-key epoch, and the receive-side sequence tracker. To prevent snapshot-mediated replay — where an attacker uses an older snapshot to roll a node's accepted-sequence high-water mark backward — this section specifies the normative invariants that a running context in `Resume` or `Import` mode and a restarted member client MUST enforce.
 
 ### 23.17.1 Definitions
 
 - **Local sequence floor.** For each context `C` and each sender DID `D`, the local node's `SequenceFloor[C, D]` is the highest sequence number the node has ever accepted from `D` in `C`. Sequence numbers strictly below the floor are always rejected as replay (§23.13 paragraph 3).
-- **Snapshot sequence floor.** For each `MembershipEntry` in a `ContextSnapshot`, the `sequence_number` field is the snapshot author's floor for that member at snapshot time. The floor concept also applies transitively to `mls_epoch`, `send_sequence`, sender-key `epoch` (§9.16.1, §9.17), and receive-side sequence-tracker entries persisted alongside or within the snapshot.
+- **Snapshot sequence floor.** For each sender, the floor that stored state, kept state, or a move export (`05-contexts.md` §5.16.2, "Move") holds for that sender. The floor concept also applies transitively to `mls_epoch`, `send_sequence`, sender-key `epoch` (§9.16.1, §9.17), and receive-side sequence-tracker entries persisted alongside or within the snapshot.
 
 ### 23.17.2 Invariants
 
 **Invariant 1 — Floor monotonicity on save.** When taking a snapshot, each per-sender sequence value written into the snapshot MUST equal the current local floor for that sender. Implementations MUST NOT write a lower value for any sender. A snapshot that regresses any floor relative to a prior snapshot from the same node for the same context is a protocol violation.
 
-**Invariant 2 — Floor preservation on restore.** When restoring a local snapshot (Tier 3 recovery, crash recovery, or device migration from this node's own prior state), the restoring node MUST initialize each `SequenceFloor[C, D]` to:
+**Invariant 2 — Floor preservation on restore.** When a running context in `Resume` mode or a restarted member client loads its own stored state, the restoring node MUST initialize each `SequenceFloor[C, D]` to:
 
 ```
 max(snapshot_floor[D], retained_floor[D])
 ```
 
-where `retained_floor[D]` is any value the node retains through persistence paths orthogonal to the snapshot (for example, event-log entries for `D` at a sequence higher than the snapshot's `MembershipEntry.sequence_number`, or a sender-key epoch high-water map persisted alongside the snapshot). The restored floor MUST NEVER be lower than either source. If the node has no other retained state for `D`, the snapshot's value is authoritative.
+where `retained_floor[D]` is any value the node retains through persistence paths orthogonal to the snapshot (for example, event-log entries for `D` at a sequence higher than the stored floor, or a sender-key epoch high-water map persisted alongside the stored state). The restored floor MUST NEVER be lower than either source. If the node has no other retained state for `D`, the snapshot's value is authoritative.
 
-**Invariant 3 — Floor monotonicity on import.** When importing a snapshot received from another member (delta sync recovery, device migration from a peer), the importing node MUST compare each per-sender sequence value in the imported snapshot against the node's current local floor for that sender:
+**Invariant 3 — Floor monotonicity on import.** A running context in `Import` mode initializes each `SequenceFloor[C, D]` to the higher of the floor its move export carries for `D` and the `sender_seq` of `D`'s latest item on its imported chain (`09-security-model.md` §9.16.1, "Receive-side replay detection").
 
-- If the imported value is greater than or equal to the local floor, the local floor is updated to `max(local, imported)`.
-- If the imported value is strictly less than the local floor for ANY sender, the import MUST be rejected entirely with `SnapshotFloorRegression` (§23.15). A partial import that accepts some senders' floors but rejects others is forbidden — the snapshot is atomic.
-
-**Invariant 4 — Append-only dominance.** A receiving node MUST NEVER lower its own `SequenceFloor` as the result of snapshot import or restore. The floor is append-only over the lifetime of the node's state for a given context. If a snapshot would require lowering the floor for any sender, the snapshot is malformed, stale, or adversarial, and the import MUST be rejected.
+**Invariant 4 — Append-only dominance.** A receiving node MUST NEVER lower its own `SequenceFloor` as the result of snapshot import or restore. The floor is append-only over the lifetime of the node's state for a given context.
 
 ### 23.17.3 Scope
 
 These invariants apply to every per-sender monotonic counter persisted as part of context state, including but not limited to:
 
-- `MembershipEntry.sequence_number` for each context member (§23.16.4).
 - The sending node's own `send_sequence` counter per context (§9.16.1 sender-key AEAD AAD binding).
 - Per-sender `mls_epoch` observation from received Commits where tracked.
 - Sender-key `epoch` high-water mark maintained by the sender-key store (§9.16.1, §9.17) — preserved on member removal per the sender-key store contract.
@@ -552,10 +417,10 @@ An implementation MUST ensure every counter in this set is covered by a concrete
 
 Without these invariants, an attacker who obtains any historical snapshot of a context can replay it at a victim node to reset the victim's replay-detection state, allowing previously-rejected messages (replayed from a captured event log or relay buffer) to be accepted as fresh. The floor invariants guarantee that a node's accepted-sequence state is strictly non-decreasing over time regardless of snapshot lineage, matching the per-sender monotonicity guarantee in §23.13 and the sender-key epoch monotonicity guarantee in §9.16.1.
 
-### 23.17.5 Error reporting
+### 23.17.5 Error reporting — deleted 2026-12-19
 
-A rejected snapshot MUST produce a `SnapshotFloorRegression` error (§23.15) with per-sender details (sender DID, local floor value, imported value) suitable for diagnostic logging. The error MUST NOT be silently swallowed, as it may indicate either benign stale state (for example, an out-of-order delta sync) or an active replay attempt. Implementations SHOULD log each per-sender regression distinctly so operators can distinguish single-sender anomalies from broad-front replay attempts.
+**This subsection is gone and this heading records why.** Every floor merge above takes a maximum, so no load or import rejects a floor, and `SnapshotFloorRegression` is retired.
 
 ### 23.17.6 Interaction with reconciliation
 
-After a valid snapshot restore, the node's `SequenceFloor` map is initialized per Invariant 2 and remains subject to §23.13 paragraph 3: any subsequent event received during reconciliation with a `sequence_number` at or below the floor is rejected as replay. Reconciliation NEVER overrides the floor — it only accepts events at or above it. Conversely, reconciliation MAY advance the floor when it accepts a higher-numbered event for a sender; this advancement is propagated into the next snapshot save per Invariant 1.
+After a running context in `Resume` mode or a restarted member client loads its stored state, its `SequenceFloor` map is initialized per Invariant 2 and remains subject to §23.13 paragraph 3: any subsequent event received during reconciliation with a `sequence_number` at or below the floor is rejected as replay. Reconciliation NEVER overrides the floor — it only accepts events at or above it. Conversely, reconciliation MAY advance the floor when it accepts a higher-numbered event for a sender; this advancement is propagated into the next snapshot save per Invariant 1.

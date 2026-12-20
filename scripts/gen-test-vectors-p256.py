@@ -2075,62 +2075,14 @@ def emit_custody_registry_key_state() -> None:
     emit_hex("vector_51.indexed_signature", sig)
 
 
-# --- §25.26 Vector 52: the context-export signature preimage ---
-#
-# `23-sync-and-offline-strategy.md` §23.16.8 fixes the preimage as the
-# separator, the one-byte scope tag, the 32-byte `key_state_head` written raw,
-# and `JCS(ContextSnapshot)` under §9.5.1's variable-length rule, which is a
-# 4-byte big-endian length prefix. Without the prefix pinned here a producer
-# that read the displayed formula literally wrote the JCS bytes bare, and every
-# export it signed failed at a producer that read the rule.
-
-EXPORT_SEPARATOR = b"SCP-CONTEXT-EXPORT-V3:"
-EXPORT_SCOPE_FULL = 0x00
-EXPORT_SNAPSHOT = {
-    "context_id": "b0e0d2ec6d9d4d2f9c4e7a1b3f5c8d90",
-    "created_at": 1700000000,
-    "creator_did": "<scp-identifier:creator>",
-    "event_log_merkle_root": "00" * 32,
-    "key_boundaries": [],
-    "schema_version": 3,
-}
-
-
 def jcs(value: object) -> bytes:
-    """RFC 8785 canonical JSON over the ASCII fixture above.
+    """RFC 8785 canonical JSON over an ASCII fixture.
 
     Members sort by key, no insignificant whitespace, integers as integers.
     """
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
-
-
-def emit_context_export_preimage() -> None:
-    snapshot_jcs = jcs(EXPORT_SNAPSHOT)
-    key_state_head = sha256(custody_inception_preimage())
-    preimage = (
-        EXPORT_SEPARATOR
-        + u8(EXPORT_SCOPE_FULL)
-        + fixed_field(key_state_head)
-        + var_field(snapshot_jcs)
-    )
-    digest = sha256(preimage)
-    emit("vector_52.scope_tag", "0x00")
-    emit_hex("vector_52.key_state_head", key_state_head)
-    emit("vector_52.jcs_len", len(snapshot_jcs))
-    emit("vector_52.jcs", snapshot_jcs.decode("utf-8"))
-    emit("vector_52.preimage_len", len(preimage))
-    emit_hex("vector_52.preimage", preimage)
-    emit_hex("vector_52.preimage_digest", digest)
-    # The JCS field carries the 4-byte prefix and never runs bare.
-    assert var_field(snapshot_jcs)[:4] == u32(len(snapshot_jcs))
-    sig = ecdsa_sign(REF_KEY_2.d, digest)
-    assert ecdsa_verify(REF_KEY_2.point, digest, sig)
-    if _HAVE_CRYPTOGRAPHY:
-        _verify_with_cryptography(REF_KEY_2, digest, sig, "vector_52")
-    assert int.from_bytes(sig[32:], "big") * 2 <= N, "vector_52: high-s"
-    emit_hex("vector_52.signature", sig)
 
 
 # --- §25.27 the cosigned head and the node proof of control ---
@@ -5116,7 +5068,6 @@ def main() -> int:
     emit_keypackage_attestation()
     emit_key_event_signatures()
     emit_custody_registry_key_state()
-    emit_context_export_preimage()
     emit_witness_and_node_objects()
     emit_commitment_and_service_record()
     emit_reveal_ranking_and_text_form()
