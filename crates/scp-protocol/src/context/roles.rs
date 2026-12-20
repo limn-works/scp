@@ -1890,33 +1890,81 @@ pub struct ContextRoleState {
     pub(crate) blocked: HashMap<String, HashSet<Capability>>,
 }
 
-/// Shared read over the inputs of a capability answer. Both
-/// [`ContextRoleState`] and [`ContextRoleClassCParts`] build one, so the two
-/// answer every query by the same code.
-#[derive(Clone, Copy)]
-struct HeldCapabilities<'a> {
-    ceiling: &'a CapabilityCeiling,
-    role_definitions: &'a HashMap<String, RoleDefinition>,
-    assignments: &'a HashMap<String, RoleAssignment>,
-    members: &'a HashSet<String>,
-    signers: &'a BTreeSet<String>,
-    suspended: &'a HashMap<String, HashSet<Capability>>,
-    blocked: &'a HashMap<String, HashSet<Capability>>,
+/// The membership inputs of a capability answer: who is a member, which role
+/// each member holds, and who is in the signer set.
+///
+/// [`ContextRoleState`] keeps them as a member set, a map of role assignments
+/// and a signer set; the governance state of
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1 keeps them as a map of
+/// members to role names and its governance configuration's signers. Each
+/// supplies a roster, so [`HeldCapabilities::holds`] decides every capability
+/// answer for both.
+pub(crate) trait MemberRoster {
+    /// Whether `member_did` is a member.
+    fn is_member(&self, member_did: &str) -> bool;
+
+    /// The name of the role `member_did` holds, or `None` when it holds none.
+    fn role_of(&self, member_did: &str) -> Option<&str>;
+
+    /// Whether `did` is in the signer set, member or not.
+    fn is_signer(&self, did: &str) -> bool;
 }
 
-impl HeldCapabilities<'_> {
+/// The roster of a [`ContextRoleState`]: its member set, its role
+/// assignments and its signer set.
+#[derive(Clone, Copy)]
+struct AssignedRoster<'a> {
+    members: &'a HashSet<String>,
+    assignments: &'a HashMap<String, RoleAssignment>,
+    signers: &'a BTreeSet<String>,
+}
+
+impl MemberRoster for AssignedRoster<'_> {
+    fn is_member(&self, member_did: &str) -> bool {
+        self.members.contains(member_did)
+    }
+
+    fn role_of(&self, member_did: &str) -> Option<&str> {
+        self.assignments
+            .get(member_did)
+            .map(|assignment| assignment.role_name.as_str())
+    }
+
+    fn is_signer(&self, did: &str) -> bool {
+        self.signers.contains(did)
+    }
+}
+
+/// Shared read over the inputs of a capability answer. [`ContextRoleState`],
+/// [`ContextRoleClassCParts`] and the governance state each build one, so the
+/// three answer every query by the same code.
+#[derive(Clone, Copy)]
+pub(crate) struct HeldCapabilities<'a, R> {
+    /// The capability ceiling in effect.
+    pub(crate) ceiling: &'a CapabilityCeiling,
+    /// Every role definition, keyed by role name.
+    pub(crate) role_definitions: &'a HashMap<String, RoleDefinition>,
+    /// The members, their roles and the signer set.
+    pub(crate) roster: R,
+    /// Suspended capabilities per member.
+    pub(crate) suspended: &'a HashMap<String, HashSet<Capability>>,
+    /// Full blocks per member: the capabilities restored since the block.
+    pub(crate) blocked: &'a HashMap<String, HashSet<Capability>>,
+}
+
+impl<R: MemberRoster> HeldCapabilities<'_, R> {
     /// The capabilities `member_did`'s assigned role's definition lists, or
     /// none when the member holds no assignment.
     fn role_capabilities(&self, member_did: &str) -> Option<&HashSet<Capability>> {
-        self.assignments
-            .get(member_did)
-            .and_then(|assignment| self.role_definitions.get(&assignment.role_name))
+        self.roster
+            .role_of(member_did)
+            .and_then(|role_name| self.role_definitions.get(role_name))
             .map(|role| &role.capabilities)
     }
 
     /// Whether `member_did` is a member in the signer set.
     fn member_signer(&self, member_did: &str) -> bool {
-        self.members.contains(member_did) && self.signers.contains(member_did)
+        self.roster.is_member(member_did) && self.roster.is_signer(member_did)
     }
 
     /// Whether `member_did`'s role or its place in the signer set gives
@@ -1930,7 +1978,7 @@ impl HeldCapabilities<'_> {
     /// The union of `member_did`'s role capabilities and the signer
     /// capabilities its place in the signer set gives, without the ceiling, a
     /// block or a suspension applied.
-    fn granted_set(&self, member_did: &str) -> HashSet<Capability> {
+    pub(crate) fn granted_set(&self, member_did: &str) -> HashSet<Capability> {
         let mut caps = self
             .role_capabilities(member_did)
             .cloned()
@@ -1949,8 +1997,10 @@ impl HeldCapabilities<'_> {
             .is_some_and(|restored| !restored.contains(capability))
     }
 
-    /// The `05-contexts.md` §5.3.2 step 8 rule; the block is checked first.
-    fn holds(&self, member_did: &str, capability: &Capability) -> bool {
+    /// The `05-contexts.md` §5.3.2 step 8 and
+    /// `07-trust-validation-and-capabilities.md` §7.2.2 rule; the block is
+    /// checked first.
+    pub(crate) fn holds(&self, member_did: &str, capability: &Capability) -> bool {
         !self.blocked_denies(member_did, capability)
             && self.ceiling.contains(capability)
             && !self
@@ -1968,11 +2018,152 @@ impl HeldCapabilities<'_> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Suspension, restoration and block transitions
+//
+// `07-trust-validation-and-capabilities.md` §7.2.2 states one rule for each.
+// `ContextRoleState` and the governance state both call these functions, so
+// neither keeps a second copy.
+// ---------------------------------------------------------------------------
+
+/// Adds `capabilities` to `member_did`'s suspended set and reports whether
+/// the set grew (`SuspendCapability`, and the suspensions `RevokeAccess`
+/// writes).
+///
+/// # Errors
+///
+/// [`RoleError::MemberNotInContext`] when `roster` does not hold
+/// `member_did` as a member; nothing is written.
+pub(crate) fn suspend_member(
+    roster: &impl MemberRoster,
+    suspended: &mut HashMap<String, HashSet<Capability>>,
+    member_did: &str,
+    capabilities: impl IntoIterator<Item = Capability>,
+) -> Result<bool, RoleError> {
+    if !roster.is_member(member_did) {
+        return Err(RoleError::MemberNotInContext(member_did.to_owned()));
+    }
+    let entry = suspended.entry(member_did.to_owned()).or_default();
+    let before = entry.len();
+    entry.extend(capabilities);
+    Ok(entry.len() != before)
+}
+
+/// Restores `capabilities` for `member_did` (`RestoreAccess`): removes them
+/// from its suspended set, dropping a set that empties, and, when the member
+/// is blocked, lifts the block for exactly these capabilities.
+pub(crate) fn restore_member(
+    suspended: &mut HashMap<String, HashSet<Capability>>,
+    blocked: &mut HashMap<String, HashSet<Capability>>,
+    member_did: &str,
+    capabilities: &[Capability],
+) {
+    if let Some(set) = suspended.get_mut(member_did) {
+        for cap in capabilities {
+            set.remove(cap);
+        }
+        if set.is_empty() {
+            suspended.remove(member_did);
+        }
+    }
+    if let Some(restored) = blocked.get_mut(member_did) {
+        restored.extend(capabilities.iter().cloned());
+    }
+}
+
+/// Blocks `member_did` (`SuspendAccess`): a new block replaces an earlier one
+/// and its restorations.
+///
+/// # Errors
+///
+/// [`RoleError::MemberNotInContext`] when `roster` does not hold
+/// `member_did` as a member; nothing is written.
+pub(crate) fn block_member(
+    roster: &impl MemberRoster,
+    blocked: &mut HashMap<String, HashSet<Capability>>,
+    member_did: &str,
+) -> Result<(), RoleError> {
+    if !roster.is_member(member_did) {
+        return Err(RoleError::MemberNotInContext(member_did.to_owned()));
+    }
+    blocked.insert(member_did.to_owned(), HashSet::new());
+    Ok(())
+}
+
+/// Drops every suspension of `member_did` outside `granted`, the capabilities
+/// its role and its place in the signer set now give. A role assignment runs
+/// it. SHRINK-only: it never adds a suspension, and it leaves a block alone.
+pub(crate) fn prune_member_suspensions(
+    suspended: &mut HashMap<String, HashSet<Capability>>,
+    member_did: &str,
+    granted: &HashSet<Capability>,
+) {
+    if let Some(set) = suspended.get_mut(member_did) {
+        set.retain(|cap| granted.contains(cap));
+        if set.is_empty() {
+            suspended.remove(member_did);
+        }
+    }
+}
+
+/// The `AddSigner` rule (ADR-031 §6): `member_did` is a member, is not
+/// already a signer, the signer set holds fewer than [`MAX_SIGNERS`], and the
+/// ceiling in effect contains `GovernanceVote`, because §2 of ADR-031 requires
+/// every signer to be able to vote.
+///
+/// # Errors
+///
+/// [`RoleError::MemberNotInContext`], or [`RoleError::Context`] carrying
+/// [`ContextError::PermissionDenied`] for a member already in the set,
+/// [`ContextError::LimitExceeded`] at [`MAX_SIGNERS`], or
+/// [`ContextError::CeilingExcludesSignerCapability`].
+pub(crate) fn check_signer_addition(
+    roster: &impl MemberRoster,
+    signer_count: usize,
+    member_did: &str,
+    ceiling: &CapabilityCeiling,
+) -> Result<(), RoleError> {
+    if !roster.is_member(member_did) {
+        return Err(RoleError::MemberNotInContext(member_did.to_owned()));
+    }
+    if roster.is_signer(member_did) {
+        return Err(ContextError::PermissionDenied(format!(
+            "DID is already a signer: {member_did}"
+        ))
+        .into());
+    }
+    if signer_count >= MAX_SIGNERS {
+        return Err(ContextError::LimitExceeded(format!(
+            "threshold signer limit of {MAX_SIGNERS} exceeded"
+        ))
+        .into());
+    }
+    ContextRoleState::check_signer_ceiling(true, ceiling)?;
+    Ok(())
+}
+
+/// The `Threshold` signer and threshold counts (ADR-031 §6): from one to
+/// [`MAX_SIGNERS`] signers and a threshold from one to that count.
+///
+/// # Errors
+///
+/// [`RoleStateError::SignerCountOutOfRange`] or
+/// [`RoleStateError::ThresholdOutOfRange`].
+pub(crate) fn check_threshold_counts(signers: usize, threshold: u32) -> Result<(), RoleStateError> {
+    if signers == 0 || signers > MAX_SIGNERS {
+        return Err(RoleStateError::SignerCountOutOfRange { count: signers });
+    }
+    if threshold == 0 || usize::try_from(threshold).map_or(true, |t| t > signers) {
+        return Err(RoleStateError::ThresholdOutOfRange { threshold, signers });
+    }
+    Ok(())
+}
+
 /// The role definitions a context with genesis ceiling `ceiling` and genesis
 /// custom roles `custom_roles` holds: the built-in and built-in broadcast roles
 /// over `ceiling`, then each custom role, which must have a valid name and lie
 /// within `ceiling`.
-fn genesis_role_definitions(
+pub(crate) fn genesis_role_definitions(
     ceiling: &CapabilityCeiling,
     custom_roles: Vec<RoleDefinition>,
 ) -> Result<HashMap<String, RoleDefinition>, RoleError> {
@@ -2217,14 +2408,7 @@ impl ContextRoleState {
         threshold: u32,
     ) -> Result<(), RoleStateError> {
         match model {
-            GovernanceModel::Threshold { .. } => {
-                if signers == 0 || signers > MAX_SIGNERS {
-                    return Err(RoleStateError::SignerCountOutOfRange { count: signers });
-                }
-                if threshold == 0 || usize::try_from(threshold).map_or(true, |t| t > signers) {
-                    return Err(RoleStateError::ThresholdOutOfRange { threshold, signers });
-                }
-            }
+            GovernanceModel::Threshold { .. } => check_threshold_counts(signers, threshold)?,
             GovernanceModel::SingleAdmin
             | GovernanceModel::Majority { .. }
             | GovernanceModel::Unanimity { .. } => {
@@ -2377,13 +2561,19 @@ impl ContextRoleState {
         }
     }
 
-    const fn held(&self) -> HeldCapabilities<'_> {
+    const fn roster(&self) -> AssignedRoster<'_> {
+        AssignedRoster {
+            members: &self.members,
+            assignments: &self.assignments,
+            signers: &self.signers,
+        }
+    }
+
+    const fn held(&self) -> HeldCapabilities<'_, AssignedRoster<'_>> {
         HeldCapabilities {
             ceiling: &self.ceiling,
             role_definitions: &self.role_definitions,
-            assignments: &self.assignments,
-            members: &self.members,
-            signers: &self.signers,
+            roster: self.roster(),
             suspended: &self.suspended_capabilities,
             blocked: &self.blocked,
         }
@@ -2527,22 +2717,12 @@ impl ContextRoleState {
     /// [`ContextError::PermissionDenied`] for a member already in the set, or
     /// [`ContextError::LimitExceeded`] at [`MAX_SIGNERS`]. Nothing is written.
     pub fn add_signer(&mut self, member_did: &str) -> Result<(), RoleError> {
-        if !self.members.contains(member_did) {
-            return Err(RoleError::MemberNotInContext(member_did.to_owned()));
-        }
-        if self.signers.contains(member_did) {
-            return Err(ContextError::PermissionDenied(format!(
-                "DID is already a signer: {member_did}"
-            ))
-            .into());
-        }
-        if self.signers.len() >= MAX_SIGNERS {
-            return Err(ContextError::LimitExceeded(format!(
-                "threshold signer limit of {MAX_SIGNERS} exceeded"
-            ))
-            .into());
-        }
-        Self::check_signer_ceiling(true, &self.ceiling)?;
+        check_signer_addition(
+            &self.roster(),
+            self.signers.len(),
+            member_did,
+            &self.ceiling,
+        )?;
         self.signers.insert(member_did.to_owned());
         Ok(())
     }
@@ -2674,17 +2854,12 @@ impl ContextRoleState {
     /// the member's suspended set and, when the member is blocked, lifts the
     /// block for exactly these capabilities. An empty suspended set is removed.
     pub fn restore_capabilities(&mut self, member_did: &str, capabilities: &[Capability]) {
-        if let Some(suspended) = self.suspended_capabilities.get_mut(member_did) {
-            for cap in capabilities {
-                suspended.remove(cap);
-            }
-            if suspended.is_empty() {
-                self.suspended_capabilities.remove(member_did);
-            }
-        }
-        if let Some(restored) = self.blocked.get_mut(member_did) {
-            restored.extend(capabilities.iter().cloned());
-        }
+        restore_member(
+            &mut self.suspended_capabilities,
+            &mut self.blocked,
+            member_did,
+            capabilities,
+        );
     }
 
     /// Whether `restore_capabilities(member_did, capabilities)` would lift
@@ -2925,13 +3100,19 @@ pub struct ContextRoleClassCParts<'a> {
 }
 
 impl ContextRoleClassCParts<'_> {
-    const fn held(&self) -> HeldCapabilities<'_> {
+    const fn roster(&self) -> AssignedRoster<'_> {
+        AssignedRoster {
+            members: self.members,
+            assignments: &*self.assignments,
+            signers: self.signers,
+        }
+    }
+
+    const fn held(&self) -> HeldCapabilities<'_, AssignedRoster<'_>> {
         HeldCapabilities {
             ceiling: self.ceiling,
             role_definitions: self.role_definitions,
-            assignments: &*self.assignments,
-            members: self.members,
-            signers: self.signers,
+            roster: self.roster(),
             suspended: &*self.suspended_capabilities,
             blocked: &*self.blocked,
         }
@@ -2989,11 +3170,12 @@ impl ContextRoleClassCParts<'_> {
     /// [`RoleError::MemberNotInContext`] when `member_did` is not a member;
     /// nothing is written.
     pub fn block(&mut self, member_did: &str) -> Result<(), RoleError> {
-        if !self.members.contains(member_did) {
-            return Err(RoleError::MemberNotInContext(member_did.to_owned()));
-        }
-        self.blocked.insert(member_did.to_owned(), HashSet::new());
-        Ok(())
+        let roster = AssignedRoster {
+            members: self.members,
+            assignments: &*self.assignments,
+            signers: self.signers,
+        };
+        block_member(&roster, self.blocked, member_did)
     }
 
     /// Suspends `capabilities` for `member_did` and reports whether the
@@ -3009,29 +3191,25 @@ impl ContextRoleClassCParts<'_> {
         member_did: &str,
         capabilities: impl IntoIterator<Item = Capability>,
     ) -> Result<bool, RoleError> {
-        if !self.members.contains(member_did) {
-            return Err(RoleError::MemberNotInContext(member_did.to_owned()));
-        }
-        let entry = self
-            .suspended_capabilities
-            .entry(member_did.to_owned())
-            .or_default();
-        let before = entry.len();
-        entry.extend(capabilities);
-        Ok(entry.len() != before)
+        let roster = AssignedRoster {
+            members: self.members,
+            assignments: &*self.assignments,
+            signers: self.signers,
+        };
+        suspend_member(
+            &roster,
+            self.suspended_capabilities,
+            member_did,
+            capabilities,
+        )
     }
 
     /// Drops every suspension of `member_did` that neither its role nor its
-    /// place in the signer set gives any longer. SHRINK-only: it never adds a
-    /// suspension, and it leaves a block alone.
+    /// place in the signer set gives any longer; see
+    /// [`prune_member_suspensions`].
     fn prune_suspensions_to_grants(&mut self, member_did: &str) {
         let granted = self.held().granted_set(member_did);
-        if let Some(suspended) = self.suspended_capabilities.get_mut(member_did) {
-            suspended.retain(|cap| granted.contains(cap));
-            if suspended.is_empty() {
-                self.suspended_capabilities.remove(member_did);
-            }
-        }
+        prune_member_suspensions(self.suspended_capabilities, member_did, &granted);
     }
 
     /// Mint and apply a system-level role assignment (ADR-049 §9). Bypasses the
