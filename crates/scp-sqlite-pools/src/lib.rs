@@ -195,11 +195,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::ExitCode;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use rusqlite::{InterruptHandle, ffi};
+
+use crate::exit_flag::ExitFlag;
 
 /// The connection a [`ConnectionGuard`] dereferences to. Clippy's
 /// `disallowed-methods` bans its constructors outside this crate, so every
@@ -439,7 +441,7 @@ pub struct ConnectionFence {
 impl fmt::Debug for ConnectionFence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectionFence")
-            .field("exiting", &self.shared.exiting.load(Ordering::SeqCst))
+            .field("exiting", &self.shared.exiting.is_set())
             .finish_non_exhaustive()
     }
 }
@@ -448,8 +450,8 @@ impl fmt::Debug for ConnectionFence {
 /// The exit handler holds only a weak reference, so the state is freed once
 /// the last clone and the last connection drop.
 struct PoolShared {
-    /// Set once by the fence; never cleared.
-    exiting: AtomicBool,
+    /// Raised once by the fence; never cleared.
+    exiting: ExitFlag,
     /// Opens between their `exiting` check and the moment their connection
     /// joins `slots`.
     opens_in_flight: AtomicUsize,
@@ -564,7 +566,7 @@ impl ConnectionFence {
         let probe = checked_connection(configured, Connection::open_in_memory)?;
         probe.close().map_err(|(_, e)| PoolsError::Probe(e))?;
         let shared = Arc::new(PoolShared {
-            exiting: AtomicBool::new(false),
+            exiting: ExitFlag::default(),
             opens_in_flight: AtomicUsize::new(0),
             slots: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -770,7 +772,7 @@ impl GuardedConnection {
             Ok(guard) => (guard, false),
             Err(poison) => (poison.into_inner(), true),
         };
-        if self.fence.exiting.load(Ordering::SeqCst) {
+        if self.fence.exiting.is_set() {
             return Err(PoolsError::ProcessExiting);
         }
         let Some(conn) = guard.as_mut() else {
@@ -803,7 +805,7 @@ impl GuardedConnection {
         let mut guard = lock_recovering(&self.slot.conn);
         let closed = match guard.take() {
             None => Ok(()),
-            Some(conn) if self.fence.exiting.load(Ordering::SeqCst) => {
+            Some(conn) if self.fence.exiting.is_set() => {
                 std::mem::forget(conn);
                 Ok(())
             }
@@ -1063,7 +1065,7 @@ impl<'a> OpenInFlight<'a> {
     fn enter(shared: &'a PoolShared) -> Result<Self, PoolsError> {
         shared.opens_in_flight.fetch_add(1, Ordering::SeqCst);
         let entered = Self(shared);
-        if shared.exiting.load(Ordering::SeqCst) {
+        if shared.exiting.is_set() {
             return Err(PoolsError::ProcessExiting);
         }
         Ok(entered)
@@ -1130,7 +1132,7 @@ fn lock_recovering<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Rust thread-local, never calls `std::thread::current`, recovers every
 /// poisoned lock, and closes nothing.
 fn fence_shared(shared: &PoolShared) -> Result<(), PoolsError> {
-    shared.exiting.store(true, Ordering::SeqCst);
+    shared.exiting.raise_exiting();
     let start = Instant::now();
     let me = ThreadToken::current();
     loop {
@@ -1211,6 +1213,8 @@ fn terminate_still_held() -> ! {
         std::process::abort()
     }
 }
+
+mod exit_flag;
 
 /// libcrypto's initialization, on the targets whose `SQLCipher` links
 /// libcrypto: libsqlite3-sys links `CommonCrypto` only when both the build
@@ -1637,6 +1641,7 @@ fn status_high_water(conn: &Connection, op: c_int) -> Result<c_int, PoolsError> 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
 
     use super::*;
 

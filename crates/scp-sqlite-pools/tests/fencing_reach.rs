@@ -10,8 +10,14 @@
 //! graph over-approximates every call. An `extern "C"` function is reached
 //! only through the address the crate registers with the C library, so the
 //! traversal enters none: the exit handler fences at exit, which §17.6
-//! permits. The test also requires that only `fence_shared` writes a fence's
-//! `exiting` flag.
+//! permits.
+//!
+//! The test also holds the fence's `exiting` flag to its type in
+//! `src/exit_flag.rs`: the type's field is private, its module is private and
+//! defines exactly a read and one writer, and the writer's name appears in
+//! exactly one call in the crate, in `fence_shared`, in any call syntax. The
+//! compiler then refuses every other write, whether through a parameter, a
+//! local, or a fully qualified call.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,8 +41,6 @@ struct Function {
     extern_c: bool,
     /// Every name the body calls, names as a value, or calls as a method.
     refs: BTreeSet<String>,
-    /// Whether the body writes the `exiting` flag.
-    writes_exiting: bool,
 }
 
 /// Whether `attrs` hold a `cfg` that compiles the item only for tests or the
@@ -81,29 +85,10 @@ fn test_only_predicate(meta: &syn::Meta) -> bool {
     }
 }
 
-/// Whether `expr` reads a field named `exiting`.
-fn names_exiting(expr: &syn::Expr) -> bool {
-    struct Find(bool);
-    impl<'ast> Visit<'ast> for Find {
-        fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
-            if matches!(&node.member, syn::Member::Named(m) if m == "exiting") {
-                self.0 = true;
-            }
-            syn::visit::visit_expr_field(self, node);
-        }
-    }
-    let mut find = Find(false);
-    find.visit_expr(expr);
-    find.0
-}
-
 /// Collects the references of one body.
 #[derive(Default)]
 struct Body {
     refs: BTreeSet<String>,
-    writes_exiting: bool,
-    /// Locals whose initializer names an `exiting` field.
-    exiting_aliases: BTreeSet<String>,
 }
 
 impl<'ast> Visit<'ast> for Body {
@@ -116,21 +101,6 @@ impl<'ast> Visit<'ast> for Body {
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         self.refs.insert(node.method.to_string());
-        // Any method but `load` on the flag, or on a local bound to it, can
-        // write it.
-        let on_flag = match &*node.receiver {
-            syn::Expr::Field(field) => {
-                matches!(&field.member, syn::Member::Named(m) if m == "exiting")
-            }
-            syn::Expr::Path(path) => path
-                .path
-                .get_ident()
-                .is_some_and(|ident| self.exiting_aliases.contains(&ident.to_string())),
-            _ => false,
-        };
-        if on_flag && node.method != "load" {
-            self.writes_exiting = true;
-        }
         syn::visit::visit_expr_method_call(self, node);
     }
 
@@ -168,17 +138,6 @@ impl<'ast> Visit<'ast> for Body {
         syn::visit::visit_expr(self, node);
     }
 
-    fn visit_local(&mut self, node: &'ast syn::Local) {
-        if let Some(init) = &node.init
-            && names_exiting(&init.expr)
-        {
-            let mut idents = Vec::new();
-            pattern_idents(&node.pat, &mut idents);
-            self.exiting_aliases.extend(idents);
-        }
-        syn::visit::visit_local(self, node);
-    }
-
     fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
         let attrs = match node {
             syn::Stmt::Local(l) => &l.attrs,
@@ -193,17 +152,6 @@ impl<'ast> Visit<'ast> for Body {
         if !test_only(attrs) {
             syn::visit::visit_stmt(self, node);
         }
-    }
-}
-
-/// The names a pattern binds.
-fn pattern_idents(pat: &syn::Pat, out: &mut Vec<String>) {
-    match pat {
-        syn::Pat::Ident(p) => out.push(p.ident.to_string()),
-        syn::Pat::Type(p) => pattern_idents(&p.pat, out),
-        syn::Pat::Reference(p) => pattern_idents(&p.pat, out),
-        syn::Pat::Tuple(p) => p.elems.iter().for_each(|e| pattern_idents(e, out)),
-        _ => {}
     }
 }
 
@@ -232,7 +180,6 @@ fn collect(items: &[syn::Item], module_public: bool, out: &mut Vec<Function>) {
                     public: module_public && is_pub(&f.vis),
                     extern_c: extern_c(&f.sig),
                     refs: body.refs,
-                    writes_exiting: body.writes_exiting,
                 });
                 // Functions declared inside the body.
                 let nested: Vec<syn::Item> = f
@@ -268,7 +215,6 @@ fn collect(items: &[syn::Item], module_public: bool, out: &mut Vec<Function>) {
                             public: module_public && (imp.trait_.is_some() || is_pub(&m.vis)),
                             extern_c: extern_c(&m.sig),
                             refs: body.refs,
-                            writes_exiting: body.writes_exiting,
                         });
                     }
                 }
@@ -283,9 +229,8 @@ fn collect(items: &[syn::Item], module_public: bool, out: &mut Vec<Function>) {
     }
 }
 
-/// The public functions of `source` that reach [`ROUTINE`], and the
-/// functions that write the `exiting` flag.
-fn analyze(source: &str) -> syn::Result<(BTreeSet<String>, BTreeSet<String>)> {
+/// The public functions of `source` that reach [`ROUTINE`].
+fn analyze(source: &str) -> syn::Result<BTreeSet<String>> {
     let file = syn::parse_file(source)?;
     let mut functions = Vec::new();
     collect(&file.items, true, &mut functions);
@@ -314,34 +259,23 @@ fn analyze(source: &str) -> syn::Result<(BTreeSet<String>, BTreeSet<String>)> {
         }
         false
     };
-    let fencing = functions
+    Ok(functions
         .iter()
         .enumerate()
         .filter(|(i, f)| f.public && f.name != ROUTINE && reaches(*i))
         .map(|(_, f)| f.key.clone())
-        .collect();
-    let writers = functions
-        .iter()
-        .filter(|f| f.writes_exiting)
-        .map(|f| f.key.clone())
-        .collect();
-    Ok((fencing, writers))
+        .collect())
 }
 
 const LIB: &str = include_str!("../src/lib.rs");
 
 #[test]
 fn no_public_item_but_run_executable_fences() -> syn::Result<()> {
-    let (fencing, writers) = analyze(LIB)?;
+    let fencing = analyze(LIB)?;
     assert_eq!(
         fencing,
         BTreeSet::from([PERMITTED.to_owned()]),
         "the public functions that reach {ROUTINE}"
-    );
-    assert_eq!(
-        writers,
-        BTreeSet::from([ROUTINE.to_owned()]),
-        "the functions that write a fence's exiting flag"
     );
     Ok(())
 }
@@ -354,21 +288,8 @@ fn a_public_scope_end_fence_is_reported() -> syn::Result<()> {
         "{LIB}\npub async fn fence_at_scope_end(fence: ConnectionFence) {{ \
          let shared = Arc::clone(&fence.shared); fence_or_terminate(&shared); }}\n"
     );
-    let (fencing, _) = analyze(&planted)?;
+    let fencing = analyze(&planted)?;
     assert!(fencing.contains("fence_at_scope_end"), "{fencing:?}");
-    Ok(())
-}
-
-/// A public method that sets the flag itself is reported twice: as a writer
-/// of the flag, and, when it calls the routine, as a fencing item.
-#[test]
-fn a_public_method_that_sets_the_flag_is_reported() -> syn::Result<()> {
-    let planted = format!(
-        "{LIB}\nimpl ConnectionFence {{ pub fn shut(&self) {{ \
-         self.shared.exiting.store(true, Ordering::SeqCst); }} }}\n"
-    );
-    let (_, writers) = analyze(&planted)?;
-    assert!(writers.contains("ConnectionFence::shut"), "{writers:?}");
     Ok(())
 }
 
@@ -383,7 +304,7 @@ fn an_ungated_testing_item_is_reported() -> syn::Result<()> {
         ungated, LIB,
         "the testing item's cfg is where the test expects it"
     );
-    let (fencing, _) = analyze(&ungated)?;
+    let fencing = analyze(&ungated)?;
     assert!(fencing.contains("fence_for_testing"), "{fencing:?}");
     Ok(())
 }
@@ -401,7 +322,7 @@ fn a_fencing_function_under_a_production_cfg_is_reported() -> syn::Result<()> {
             "{LIB}\n#[cfg({cfg})]\npub fn fence_now(fence: &ConnectionFence) {{ \
              let _ = fence_shared(&fence.shared); }}\n"
         );
-        let (fencing, _) = analyze(&planted)?;
+        let fencing = analyze(&planted)?;
         assert!(fencing.contains("fence_now"), "cfg({cfg}): {fencing:?}");
     }
     for cfg in [
@@ -414,21 +335,254 @@ fn a_fencing_function_under_a_production_cfg_is_reported() -> syn::Result<()> {
             "{LIB}\n#[cfg({cfg})]\npub fn fence_now(fence: &ConnectionFence) {{ \
              let _ = fence_shared(&fence.shared); }}\n"
         );
-        let (fencing, _) = analyze(&planted)?;
+        let fencing = analyze(&planted)?;
         assert!(!fencing.contains("fence_now"), "cfg({cfg}): {fencing:?}");
     }
     Ok(())
 }
 
-/// A method that writes the flag through a local bound to it is reported as
-/// a writer.
-#[test]
-fn a_write_through_a_local_reference_is_reported() -> syn::Result<()> {
-    let planted = format!(
-        "{LIB}\nimpl ConnectionFence {{ pub fn shut(&self) {{ \
-         let flag = &self.shared.exiting; flag.store(true, Ordering::SeqCst); }} }}\n"
-    );
-    let (_, writers) = analyze(&planted)?;
-    assert!(writers.contains("ConnectionFence::shut"), "{writers:?}");
+const FLAG: &str = include_str!("../src/exit_flag.rs");
+
+/// The private module that owns the flag's type.
+const FLAG_MODULE: &str = "exit_flag";
+
+/// The flag's type.
+const FLAG_TYPE: &str = "ExitFlag";
+
+/// The flag's read.
+const READ: &str = "is_set";
+
+/// The flag's one writer.
+const WRITER: &str = "raise_exiting";
+
+/// Checks that `lib` declares [`FLAG_MODULE`] as a private out-of-line
+/// module, and that `flag`, the module's source, defines [`FLAG_TYPE`] with
+/// private fields, derives nothing but `Default`, and gives it exactly the
+/// methods [`READ`] and [`WRITER`] and no other item but `use`.
+fn flag_module_shape(lib: &str, flag: &str) -> Result<(), String> {
+    let lib = syn::parse_file(lib).map_err(|e| format!("src/lib.rs: {e}"))?;
+    let decls: Vec<&syn::ItemMod> = lib
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Mod(m) if m.ident == FLAG_MODULE => Some(m),
+            _ => None,
+        })
+        .collect();
+    match decls.as_slice() {
+        [m] if matches!(m.vis, syn::Visibility::Inherited) && m.content.is_none() => {}
+        _ => {
+            return Err(format!(
+                "src/lib.rs must declare `mod {FLAG_MODULE};` once, private and out of line"
+            ));
+        }
+    }
+    let file = syn::parse_file(flag).map_err(|e| format!("src/{FLAG_MODULE}.rs: {e}"))?;
+    let mut types = 0;
+    let mut methods = BTreeSet::new();
+    for item in &file.items {
+        match item {
+            syn::Item::Use(_) => {}
+            syn::Item::Struct(st) if st.ident == FLAG_TYPE => {
+                types += 1;
+                if st
+                    .fields
+                    .iter()
+                    .any(|f| !matches!(f.vis, syn::Visibility::Inherited))
+                {
+                    return Err(format!(
+                        "a field of {FLAG_TYPE} is visible outside its module"
+                    ));
+                }
+                for attr in st.attrs.iter().filter(|a| a.path().is_ident("derive")) {
+                    let derived = attr
+                        .parse_args_with(
+                            syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                        )
+                        .map_err(|e| format!("{FLAG_TYPE} derive: {e}"))?;
+                    if derived.iter().any(|p| !p.is_ident("Default")) {
+                        return Err(format!("{FLAG_TYPE} derives a trait other than Default"));
+                    }
+                }
+            }
+            syn::Item::Impl(imp)
+                if imp.trait_.is_none()
+                    && matches!(&*imp.self_ty, syn::Type::Path(p) if p.path.is_ident(FLAG_TYPE)) =>
+            {
+                for ii in &imp.items {
+                    match ii {
+                        syn::ImplItem::Fn(m) => {
+                            methods.insert(m.sig.ident.to_string());
+                        }
+                        _ => {
+                            return Err(format!(
+                                "an impl of {FLAG_TYPE} holds an item other than a method"
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "src/{FLAG_MODULE}.rs holds an item other than `use`, {FLAG_TYPE} and its inherent impl"
+                ));
+            }
+        }
+    }
+    if types != 1 {
+        return Err(format!("src/{FLAG_MODULE}.rs must define {FLAG_TYPE} once"));
+    }
+    let expected = BTreeSet::from([READ.to_owned(), WRITER.to_owned()]);
+    if methods != expected {
+        return Err(format!(
+            "{FLAG_TYPE}'s methods are {methods:?}, not {expected:?}"
+        ));
+    }
     Ok(())
+}
+
+/// Records every function in which [`WRITER`] is named as a method call, as
+/// a path (a call or a value), or inside a macro's arguments.
+#[derive(Default)]
+struct WriterUses {
+    enclosing: Vec<String>,
+    uses: Vec<String>,
+}
+
+impl WriterUses {
+    fn record(&mut self) {
+        self.uses.push(
+            self.enclosing
+                .last()
+                .cloned()
+                .unwrap_or_else(|| String::from("<outside a function>")),
+        );
+    }
+}
+
+impl<'ast> Visit<'ast> for WriterUses {
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        self.enclosing.push(node.sig.ident.to_string());
+        syn::visit::visit_item_fn(self, node);
+        self.enclosing.pop();
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        self.enclosing.push(node.sig.ident.to_string());
+        syn::visit::visit_impl_item_fn(self, node);
+        self.enclosing.pop();
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if node.method == WRITER {
+            self.record();
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if node.path.segments.last().is_some_and(|s| s.ident == WRITER) {
+            self.record();
+        }
+        syn::visit::visit_expr_path(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        for _ in 0..writer_idents(node.tokens.clone()) {
+            self.record();
+        }
+        syn::visit::visit_macro(self, node);
+    }
+}
+
+/// How many identifier tokens in `tokens` are [`WRITER`].
+fn writer_idents(tokens: proc_macro2::TokenStream) -> usize {
+    tokens
+        .into_iter()
+        .map(|tt| match tt {
+            proc_macro2::TokenTree::Ident(i) => usize::from(i == WRITER),
+            proc_macro2::TokenTree::Group(g) => writer_idents(g.stream()),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The functions that use [`WRITER`] across `sources`, the crate's files.
+/// Fails when an identifier token names [`WRITER`] in a place the walk does
+/// not read, so no form of use goes uncounted.
+fn writer_uses(sources: &[&str]) -> Result<Vec<String>, String> {
+    let mut walk = WriterUses::default();
+    let mut tokens = 0;
+    for source in sources {
+        let file = syn::parse_file(source).map_err(|e| e.to_string())?;
+        walk.visit_file(&file);
+        tokens += writer_idents(
+            source
+                .parse::<proc_macro2::TokenStream>()
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    // The definition is the one token the walk does not record.
+    if tokens != walk.uses.len() + 1 {
+        return Err(format!(
+            "{tokens} tokens name {WRITER}, but the walk read {} uses and one definition",
+            walk.uses.len()
+        ));
+    }
+    Ok(walk.uses)
+}
+
+#[test]
+fn only_the_fence_routine_raises_the_exiting_flag() -> Result<(), String> {
+    flag_module_shape(LIB, FLAG)?;
+    assert_eq!(
+        writer_uses(&[LIB, FLAG])?,
+        vec![ROUTINE.to_owned()],
+        "the functions that call {WRITER}"
+    );
+    Ok(())
+}
+
+/// A second caller of the writer is reported in each call syntax.
+#[test]
+fn a_second_caller_of_the_writer_is_reported() -> Result<(), String> {
+    for body in [
+        "s.exiting.raise_exiting();",
+        "ExitFlag::raise_exiting(&s.exiting);",
+        "crate::exit_flag::ExitFlag::raise_exiting(&s.exiting);",
+        "let raise = ExitFlag::raise_exiting; raise(&s.exiting);",
+        "[&s.exiting].into_iter().for_each(ExitFlag::raise_exiting);",
+        "debug_assert!({ s.exiting.raise_exiting(); true });",
+    ] {
+        let planted = format!("{LIB}\nfn shut(s: &PoolShared) {{ {body} }}\n");
+        let uses = writer_uses(&[&planted, FLAG])?;
+        assert!(uses.contains(&"shut".to_owned()), "{body}: {uses:?}");
+    }
+    Ok(())
+}
+
+/// The flag module keeps exactly its read and its writer, private fields and
+/// a private declaration.
+#[test]
+fn a_wider_flag_module_is_reported() {
+    let lower = FLAG.replace(
+        "    pub fn raise_exiting(&self) {",
+        "    pub fn lower(&self) {\n        self.0.store(false, Ordering::SeqCst);\n    }\n\n    pub fn raise_exiting(&self) {",
+    );
+    let public_field = FLAG.replace(
+        "struct ExitFlag(AtomicBool);",
+        "struct ExitFlag(pub AtomicBool);",
+    );
+    let public_module = LIB.replace("\nmod exit_flag;\n", "\npub mod exit_flag;\n");
+    for (what, lib, flag) in [
+        ("a third method", LIB, lower.as_str()),
+        ("a crate-visible field", LIB, public_field.as_str()),
+        ("a public module", public_module.as_str(), FLAG),
+    ] {
+        assert!(
+            lib != LIB || flag != FLAG,
+            "{what}: the planted text did not change the source"
+        );
+        assert!(flag_module_shape(lib, flag).is_err(), "{what} passed");
+    }
 }
