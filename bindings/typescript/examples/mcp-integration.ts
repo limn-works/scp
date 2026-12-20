@@ -14,6 +14,9 @@
  * below describes.
  */
 
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { SCP, defineOutletDefinition } from "../src/index";
 
 async function main(): Promise<void> {
@@ -36,6 +39,13 @@ async function main(): Promise<void> {
       name: "summarize",
       description: "Summarize text content",
       kind: "action",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      // The SHA-256 of the artifact that implements the outlet: this file.
+      implementationHash: new Uint8Array(
+        createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest(),
+      ),
       inputSchema: {
         type: "object",
         properties: { text: { type: "string" } },

@@ -942,7 +942,28 @@ export interface Capability {
  */
 export type OutletKind = "query" | "action";
 
-/** Definition of an outlet that can be registered in a context. */
+/**
+ * An area of context content an outlet's executor reads (spec section 5.4.1
+ * `reads_context`). The bridge turns a definition's set of areas into the
+ * bit set the registration signs.
+ */
+export type OutletReadArea = "messages" | "event_log" | "membership" | "outlet_registry";
+
+/** One entry of an outlet's message catalog (spec sections 5.4.1, 5.4.4). */
+export interface OutletMessageTemplate {
+  /** The catalog key, matching `^[a-z][a-z0-9-]{0,63}(\.[a-z][a-z0-9-]{0,63})*$`. */
+  readonly key: string;
+  /** The template text, at most 1,024 UTF-8 bytes. */
+  readonly template: string;
+}
+
+/**
+ * Definition of an outlet that can be registered in a context.
+ *
+ * `kind`, `readsContext`, `declaredCapabilities`, `messageCatalog` and
+ * `implementationHash` are required: each is a term of the registration the
+ * operator signs (spec section 5.4.1), so the caller chooses it.
+ */
 export interface OutletDefinition {
   /** Human-readable outlet name. */
   readonly name: string;
@@ -953,16 +974,27 @@ export interface OutletDefinition {
    * a TypeScript compile error; the NAPI bridge re-enforces it at runtime.
    */
   readonly kind: OutletKind;
+  /** The areas of context content the executor reads. Empty: it reads none. */
+  readonly readsContext: ReadonlySet<OutletReadArea>;
+  /**
+   * Spec section 5.3.1 capability names the executor exercises through the
+   * invoker's handle, ascending by UTF-8 bytes with no repeats.
+   */
+  readonly declaredCapabilities: readonly string[];
+  /** The outlet's message catalog, in the order the registration commits. */
+  readonly messageCatalog: readonly OutletMessageTemplate[];
   /** JSON Schema for outlet input. */
   readonly inputSchema: Readonly<Record<string, unknown>>;
   /** JSON Schema for outlet output. */
   readonly outputSchema: Readonly<Record<string, unknown>>;
+  /** JSON Schema of a streamed invocation's terminal aggregate (spec section 5.4.5). */
+  readonly aggregateSchema?: Readonly<Record<string, unknown>>;
   /** DID of the outlet operator (responsible party) or Identity reference. */
   readonly operator: string;
   /** Test vectors for integrity verification. */
   readonly testVectors?: readonly TestVector[];
-  /** SHA-256 hash of the implementation binary. */
-  readonly implementationHash?: Uint8Array;
+  /** The 32-byte SHA-256 of the outlet's implementation artifact (spec section 5.4.1). */
+  readonly implementationHash: Uint8Array;
   /** Optional per-invocation cost metadata (spec section 5.4.1). */
   readonly cost?: OutletCost;
 }

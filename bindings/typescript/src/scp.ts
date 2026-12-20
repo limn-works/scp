@@ -62,6 +62,7 @@ import {
   NATIVE_ADDON_LOAD_FAILED_CODE,
   type NativeNodeStart,
   type NativeAddon as RawNativeAddon,
+  toNapiOutletDefinition,
 } from "./internal/native";
 import { assertTestEnvironment } from "./internal/test-guard";
 import { McpClient, McpServer } from "./mcp";
@@ -3246,30 +3247,8 @@ export class SCP {
     const handle = contextHandle("outletRegister", "context", context);
     try {
       // `#native` is the raw napi addon, whose `NapiOutletDefinition` uses
-      // different field names than the public `OutletDefinition` (JSON-string
-      // schemas, `operatorDid`). Convert here — mirrors `internal/native.ts`.
-      const napiDef = {
-        name: definition.name,
-        description: definition.description,
-        kind: definition.kind,
-        inputSchemaJson: JSON.stringify(definition.inputSchema),
-        outputSchemaJson: JSON.stringify(definition.outputSchema),
-        operatorDid: definition.operator,
-        testVectorsJson: definition.testVectors
-          ? JSON.stringify(definition.testVectors)
-          : undefined,
-        implementationHash: definition.implementationHash
-          ? Array.from(definition.implementationHash)
-          : undefined,
-        cost: definition.cost
-          ? {
-              amount: definition.cost.amount,
-              currency: definition.cost.currency,
-              payee: definition.cost.payee,
-              costFormula: definition.cost.costFormula,
-            }
-          : undefined,
-      };
+      // different field names than the public `OutletDefinition`.
+      const napiDef = toNapiOutletDefinition(definition);
       return await (
         this.#native.outletRegister as (h: unknown, d: typeof napiDef) => Promise<string>
       )(handle, napiDef);

@@ -416,12 +416,16 @@ func opOutletRegister(_ req: BridgeRequest) async throws -> [String: JSONValue] 
             name: parityOutletName,
             description: "parity harness probe outlet",
             kind: .action,
+            readsContext: [],
+            declaredCapabilities: [],
             inputSchemaJson: inputSchema,
             outputSchemaJson: outputSchema,
+            aggregateSchemaJson: nil,
             operatorDid: identity.did(),
             testVectorsJson: nil,
-            implementationHash: nil,
-            cost: nil
+            implementationHash: Data(repeating: 0xAB, count: 32),
+            cost: nil,
+            messageCatalog: []
         )
     )
     return ["outlet_id": .string(outletId)]

@@ -4,6 +4,7 @@
 // (ADR-048). MCP server/client methods are available as `SCP` instance
 // methods once the bridge is wired.
 
+import CryptoKit
 import Foundation
 import SCP
 
@@ -27,19 +28,30 @@ struct McpIntegration {
             maxChainDepth: nil,
             maxNestingDepth: nil,
             sessionCap: nil,
-            economicPolicy: nil
+            economicPolicy: nil,
+            consequenceRulesJson: nil,
+            consequenceConfigJson: nil,
+            capabilityRequirementsJson: nil,
+            pseudonymRotation: nil
         )
         let handle = try await scp.contextCreate(identity: identity, params: params)
 
+        let implementationSource = try Data(contentsOf: URL(fileURLWithPath: #filePath))
         let outlet = OutletDefinition(
             name: "summarize",
             description: "Summarize text content",
+            kind: .query,
+            readsContext: [.messages],
+            declaredCapabilities: ["messages:read"],
             inputSchemaJson: #"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#,
             outputSchemaJson: #"{"type":"object","properties":{"summary":{"type":"string"}}}"#,
+            aggregateSchemaJson: nil,
             operatorDid: identity.did(),
             testVectorsJson: nil,
-            implementationHash: nil,
-            cost: nil
+            // The SHA-256 of the artifact that implements the outlet: this file.
+            implementationHash: Data(SHA256.hash(data: implementationSource)),
+            cost: nil,
+            messageCatalog: []
         )
         _ = try await scp.outletRegister(handle: handle, definition: outlet)
 

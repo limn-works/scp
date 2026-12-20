@@ -14,6 +14,9 @@
  * Run it as the "Running the examples" section of ../README.md describes.
  */
 
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { SCP, type OutletDefinition, type UcanToken, defineOutletDefinition } from "../src/index";
 
 async function main(): Promise<void> {
@@ -36,6 +39,13 @@ async function main(): Promise<void> {
       name: "weather",
       description: "Get current weather for a city",
       kind: "action",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      // The SHA-256 of the artifact that implements the outlet: this file.
+      implementationHash: new Uint8Array(
+        createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest(),
+      ),
       inputSchema: {
         type: "object",
         properties: { city: { type: "string" } },

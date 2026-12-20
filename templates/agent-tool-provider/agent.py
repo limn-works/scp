@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import math
 import os
@@ -48,12 +49,20 @@ logger = logging.getLogger("tool-agent")
 # ---------------------------------------------------------------------------
 
 
+# The SHA-256 of the artifact that implements both outlets: this file.
+IMPLEMENTATION_HASH = hashlib.sha256(Path(__file__).read_bytes()).digest()
+
+
 def calculator_outlet(operator_did: str) -> OutletDefinition:
     """Return the calculator outlet definition operated by ``operator_did``."""
     return OutletDefinition(
         name="calculator",
         description="Evaluate arithmetic expressions with two operands.",
         kind=OutletKind.Query,
+        reads_context=frozenset(),
+        declared_capabilities=[],
+        message_catalog=[],
+        implementation_hash=IMPLEMENTATION_HASH,
         input_schema={
             "type": "object",
             "properties": {
@@ -96,6 +105,10 @@ def search_outlet(operator_did: str) -> OutletDefinition:
         name="search",
         description="Search a knowledge base by keyword query.",
         kind=OutletKind.Query,
+        reads_context=frozenset(),
+        declared_capabilities=[],
+        message_catalog=[],
+        implementation_hash=IMPLEMENTATION_HASH,
         input_schema={
             "type": "object",
             "properties": {

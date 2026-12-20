@@ -46,7 +46,7 @@ val myProvider = UniffiKeyCustody(AndroidKeyCustody(applicationContext))
 identityExample(myProvider, File(filesDir, "scp-identity"), passphrase)
 contextExample(aliceProvider, bobProvider, filesDir, passphrase)
 messagingExample(aliceProvider, bobProvider, "wss://relay.example.com", filesDir, passphrase)
-toolsExample(myProvider, File(filesDir, "scp-tools"), passphrase)
+toolsExample(myProvider, File(filesDir, "scp-tools"), passphrase, File(packageCodePath))
 ```
 
 `messagingExample` needs a relay both nodes reach. Each node attaches the relay

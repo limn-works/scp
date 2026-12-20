@@ -52,6 +52,44 @@ import type {
 import { toCapabilityValidation, wrapBridgeErrors } from "./bridge";
 import { safeJsonParse } from "./json-utils";
 
+/**
+ * The `NapiOutletDefinition` object the addon's `outletRegister` takes for
+ * `definition`: JSON-text schemas, `operatorDid`, the read areas as a sorted
+ * list of names, and the implementation hash as a byte array.
+ *
+ * @internal
+ */
+export function toNapiOutletDefinition(definition: OutletDefinition) {
+  return {
+    name: definition.name,
+    description: definition.description,
+    kind: definition.kind,
+    readsContext: [...definition.readsContext].sort(),
+    declaredCapabilities: [...definition.declaredCapabilities],
+    messageCatalog: definition.messageCatalog.map((entry) => ({
+      key: entry.key,
+      template: entry.template,
+    })),
+    inputSchemaJson: JSON.stringify(definition.inputSchema),
+    outputSchemaJson: JSON.stringify(definition.outputSchema),
+    aggregateSchemaJson:
+      definition.aggregateSchema === undefined
+        ? undefined
+        : JSON.stringify(definition.aggregateSchema),
+    operatorDid: definition.operator,
+    testVectorsJson: definition.testVectors ? JSON.stringify(definition.testVectors) : undefined,
+    implementationHash: Array.from(definition.implementationHash),
+    cost: definition.cost
+      ? {
+          amount: definition.cost.amount,
+          currency: definition.cost.currency,
+          payee: definition.cost.payee,
+          costFormula: definition.cost.costFormula,
+        }
+      : undefined,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Load-failure codes
 // ---------------------------------------------------------------------------
@@ -837,29 +875,7 @@ export function createNativeBridge(scp: SCP): Bridge {
       handle: BridgeContextHandle,
       definition: OutletDefinition,
     ): Promise<string> {
-      // NapiOutletDefinition has different field names from the Bridge OutletDefinition.
-      const napiDef = {
-        name: definition.name,
-        description: definition.description,
-        kind: definition.kind,
-        inputSchemaJson: JSON.stringify(definition.inputSchema),
-        outputSchemaJson: JSON.stringify(definition.outputSchema),
-        operatorDid: definition.operator,
-        testVectorsJson: definition.testVectors
-          ? JSON.stringify(definition.testVectors)
-          : undefined,
-        implementationHash: definition.implementationHash
-          ? Array.from(definition.implementationHash)
-          : undefined,
-        cost: definition.cost
-          ? {
-              amount: definition.cost.amount,
-              currency: definition.cost.currency,
-              payee: definition.cost.payee,
-              costFormula: definition.cost.costFormula,
-            }
-          : undefined,
-      };
+      const napiDef = toNapiOutletDefinition(definition);
       const outletId = await (
         native.outletRegister as (h: BridgeContextHandle, d: typeof napiDef) => Promise<string>
       )(handle, napiDef);

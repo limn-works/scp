@@ -12,6 +12,8 @@ See ``.docs/standards/python.md`` for test naming conventions.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 import scp_sdk
@@ -26,7 +28,13 @@ from scp_sdk.errors import (
     UcanPermissionError,
     ValidationError,
 )
-from scp_sdk.outlets import OutletDefinition, OutletKind, TestVector
+from scp_sdk.outlets import (
+    OutletDefinition,
+    OutletKind,
+    OutletMessageTemplate,
+    OutletReadArea,
+    TestVector,
+)
 from scp_sdk.types import (
     Capability,
     CeilingPolicy,
@@ -313,125 +321,91 @@ class TestTestVector:
         assert tv.description == ""
 
 
+def _outlet_definition(**overrides: Any) -> OutletDefinition:
+    fields: dict[str, Any] = {
+        "name": "recipe_search",
+        "description": "Search recipes",
+        "kind": OutletKind.Query,
+        "reads_context": frozenset({OutletReadArea.OutletRegistry, OutletReadArea.Messages}),
+        "declared_capabilities": ["messages:read"],
+        "message_catalog": [
+            OutletMessageTemplate("recipe.found", "Found {count} recipes."),
+            OutletMessageTemplate("recipe.none", "No recipe matched."),
+        ],
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"},
+        "implementation_hash": bytes.fromhex("de" * 32),
+        "operator": "did:dht:z6MkOperator",
+    }
+    fields.update(overrides)
+    return OutletDefinition(**fields)
+
+
 class TestOutletDefinition:
-    """Tests for the OutletDefinition dataclass."""
+    """The registration dict ``OutletDefinition`` gives the PyO3 bridge."""
 
-    def test_outlet_definition_required_fields(self) -> None:
-        outlet = OutletDefinition(
-            name="recipe_search",
-            description="Search recipes by ingredients",
-            kind=OutletKind.Action,
-            input_schema={"type": "object"},
-            output_schema={"type": "object"},
-            operator="did:dht:z6MkOperator",
-        )
-        assert outlet.name == "recipe_search"
-        assert outlet.description == "Search recipes by ingredients"
-        assert outlet.input_schema == {"type": "object"}
-        assert outlet.output_schema == {"type": "object"}
-        assert outlet.operator == "did:dht:z6MkOperator"
-        assert outlet.test_vectors is None
-        assert outlet.implementation_hash is None
+    def test_to_dict_carries_every_signed_term(self) -> None:
+        payload = _outlet_definition(
+            aggregate_schema={"type": "object"},
+            test_vectors=[TestVector(input={"q": "x"}, expected_output={"r": 1}, description="d")],
+        ).to_dict()
+        assert payload == {
+            "name": "recipe_search",
+            "description": "Search recipes",
+            "kind": "query",
+            "reads_context": ["messages", "outlet_registry"],
+            "declared_capabilities": ["messages:read"],
+            "message_catalog": [
+                {"key": "recipe.found", "template": "Found {count} recipes."},
+                {"key": "recipe.none", "template": "No recipe matched."},
+            ],
+            "operator_did": "did:dht:z6MkOperator",
+            "schema": {
+                "input_schema": {"type": "object"},
+                "output_schema": {"type": "object"},
+                "aggregate_schema": {"type": "object"},
+            },
+            "implementation_hash": "de" * 32,
+            "test_vectors": [
+                {"input": {"q": "x"}, "expected_output": {"r": 1}, "description": "d"}
+            ],
+        }
 
-    def test_outlet_definition_with_test_vectors(self) -> None:
-        tv = TestVector(
-            input={"query": "cake"},
-            expected_output={"results": ["chocolate cake"]},
-        )
-        outlet = OutletDefinition(
-            name="recipe_search",
-            description="Search recipes",
-            kind=OutletKind.Action,
-            input_schema={},
-            output_schema={},
-            operator="did:dht:z6MkOp",
-            test_vectors=[tv],
-        )
-        assert outlet.test_vectors is not None
-        assert len(outlet.test_vectors) == 1
-        assert outlet.test_vectors[0].input == {"query": "cake"}
-
-    def test_outlet_definition_with_implementation_hash(self) -> None:
-        outlet = OutletDefinition(
-            name="hasher",
-            description="Hash outlet",
-            kind=OutletKind.Action,
-            input_schema={},
-            output_schema={},
-            operator="did:dht:z6MkOp",
-            implementation_hash=b"\xde\xad\xbe\xef",
-        )
-        assert outlet.implementation_hash == b"\xde\xad\xbe\xef"
-
-    def test_outlet_definition_operator_can_be_string(self) -> None:
-        outlet = OutletDefinition(
-            name="t",
-            description="d",
-            kind=OutletKind.Action,
-            input_schema={},
-            output_schema={},
-            operator="did:dht:z6MkSomeone",
-        )
-        assert isinstance(outlet.operator, str)
-
-    def test_outlet_definition_kind_required(self) -> None:
-        import pytest
-
-        with pytest.raises(TypeError):
-            OutletDefinition(  # type: ignore[call-arg]
-                name="t",
-                description="d",
-                input_schema={},
-                output_schema={},
-                operator="did:dht:z6MkSomeone",
-            )
-
-    def test_outlet_definition_to_dict_query_kind(self) -> None:
-        outlet = OutletDefinition(
-            name="recipe_search",
-            description="Search recipes",
-            kind=OutletKind.Query,
-            input_schema={"type": "object"},
-            output_schema={"type": "object"},
-            operator="did:dht:z6MkOperator",
-        )
-        payload = outlet.to_dict()
-        assert payload["kind"] == "query"
-        assert payload["name"] == "recipe_search"
-        assert payload["description"] == "Search recipes"
-        assert payload["operator_did"] == "did:dht:z6MkOperator"
+    def test_to_dict_omits_an_absent_aggregate_schema(self) -> None:
+        payload = _outlet_definition().to_dict()
         assert payload["schema"] == {
             "input_schema": {"type": "object"},
             "output_schema": {"type": "object"},
         }
-        # Optional fields are omitted when unset.
-        assert "test_vectors" not in payload
-        assert "implementation_hash" not in payload
-        assert "cost" not in payload
 
-    def test_outlet_definition_to_dict_action_kind_and_optionals(self) -> None:
-        tv = TestVector(input={"q": "x"}, expected_output={"r": 1}, description="d")
-        outlet = OutletDefinition(
-            name="do_thing",
-            description="An action outlet",
-            kind=OutletKind.Action,
-            input_schema={},
-            output_schema={},
-            operator="did:dht:z6MkOp",
-            test_vectors=[tv],
-            implementation_hash=b"\xde\xad\xbe\xef",
-        )
-        payload = outlet.to_dict()
-        assert payload["kind"] == "action"
-        assert payload["test_vectors"] == [
-            {"input": {"q": "x"}, "expected_output": {"r": 1}, "description": "d"}
-        ]
-        # implementation_hash crosses the bridge as a hex string, not raw bytes.
-        assert payload["implementation_hash"] == "deadbeef"
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "kind",
+            "reads_context",
+            "declared_capabilities",
+            "message_catalog",
+            "implementation_hash",
+        ],
+    )
+    def test_each_signed_term_is_required(self, field: str) -> None:
+        fields = {
+            "name": "t",
+            "description": "d",
+            "kind": OutletKind.Action,
+            "reads_context": frozenset(),
+            "declared_capabilities": [],
+            "message_catalog": [],
+            "input_schema": {},
+            "output_schema": {},
+            "implementation_hash": bytes(32),
+            "operator": "did:dht:z6MkSomeone",
+        }
+        del fields[field]
+        with pytest.raises(TypeError):
+            OutletDefinition(**fields)
 
     def test_outlet_kind_parse(self) -> None:
-        import pytest
-
         from scp_sdk.errors import ValidationError
 
         assert OutletKind.parse("query") is OutletKind.Query
@@ -447,20 +421,11 @@ class TestOutletDefinition:
         from scp_sdk.scp import SCP
 
         scp = MagicMock()
-        scp._native.outlet_register.return_value = "outlet-do_thing"
-        outlet = OutletDefinition(
-            name="do_thing",
-            description="An action outlet",
-            kind=OutletKind.Query,
-            input_schema={},
-            output_schema={},
-            operator="did:dht:z6MkOp",
-        )
-        result = await SCP.outlet_register(scp, "ctx-123", outlet)
-        assert result == "outlet-do_thing"
-        # The bridge received the serialized dict with the wire kind string.
+        scp._native.outlet_register.return_value = "outlet-recipe_search"
+        result = await SCP.outlet_register(scp, "ctx-123", _outlet_definition())
+        assert result == "outlet-recipe_search"
         (_ctx, payload), _kwargs = scp._native.outlet_register.call_args
-        assert payload["kind"] == "query"
+        assert payload == _outlet_definition().to_dict()
 
 
 # -----------------------------------------------------------------------

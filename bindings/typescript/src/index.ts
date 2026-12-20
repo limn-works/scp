@@ -329,6 +329,8 @@ export type {
   OutletCost,
   OutletDefinition,
   OutletKind,
+  OutletMessageTemplate,
+  OutletReadArea,
   OutletSessionInvokeResult,
   OutletSessionResult,
   OutletVerificationResult,

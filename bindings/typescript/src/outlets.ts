@@ -28,7 +28,14 @@ import {
   StreamGap,
   ValidationError,
 } from "./errors";
-import type { OutletCost, OutletDefinition, OutletKind, TestVector } from "./types";
+import type {
+  OutletCost,
+  OutletDefinition,
+  OutletKind,
+  OutletMessageTemplate,
+  OutletReadArea,
+  TestVector,
+} from "./types";
 
 // ---------------------------------------------------------------------------
 // Outlet definition builder
@@ -48,11 +55,15 @@ export function defineOutletDefinition(params: {
   readonly name: string;
   readonly description: string;
   readonly kind: OutletKind;
+  readonly readsContext: ReadonlySet<OutletReadArea>;
+  readonly declaredCapabilities: readonly string[];
+  readonly messageCatalog: readonly OutletMessageTemplate[];
   readonly inputSchema: Readonly<Record<string, unknown>>;
   readonly outputSchema: Readonly<Record<string, unknown>>;
+  readonly aggregateSchema?: Readonly<Record<string, unknown>>;
   readonly operator: string;
   readonly testVectors?: readonly TestVector[];
-  readonly implementationHash?: Uint8Array;
+  readonly implementationHash: Uint8Array;
   readonly cost?: OutletCost;
 }): OutletDefinition {
   if (params.name.length === 0) {
@@ -71,17 +82,22 @@ export function defineOutletDefinition(params: {
     name: params.name,
     description: params.description,
     kind: params.kind,
+    readsContext: params.readsContext,
+    declaredCapabilities: params.declaredCapabilities,
+    messageCatalog: params.messageCatalog,
     inputSchema: params.inputSchema,
     outputSchema: params.outputSchema,
     operator: params.operator,
+    implementationHash: params.implementationHash,
   };
+
+  if (params.aggregateSchema !== undefined) {
+    (result as { aggregateSchema: Readonly<Record<string, unknown>> }).aggregateSchema =
+      params.aggregateSchema;
+  }
 
   if (params.testVectors !== undefined) {
     (result as { testVectors: readonly TestVector[] }).testVectors = params.testVectors;
-  }
-
-  if (params.implementationHash !== undefined) {
-    (result as { implementationHash: Uint8Array }).implementationHash = params.implementationHash;
   }
 
   if (params.cost !== undefined) {
