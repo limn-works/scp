@@ -630,7 +630,7 @@ This section tabulates the wire format for all economy protocol types that cross
 | Wire Representation | Type | Notes |
 |---------------------|------|-------|
 | JSON | `string` (canonical decimal) | e.g., `"1500"` = 15.00 USD. Strict: digits only, no leading zeros (except `"0"`), no sign, separators, whitespace, decimal point, or exponent (ADR-060). |
-| MessagePack | `uint 64` | Native unsigned 64-bit integer, e.g. `1500` (ADR-060). NOT a string. |
+| MessagePack | an unsigned integer in its shortest MessagePack form | Native unsigned 64-bit integer value, e.g. `1500` as `cd 05dc` (ADR-060). NOT a string. |
 
 **`CurrencyCode`** — Newtype wrapping `[u8; 4]`. ISO 4217 currency code, null-padded to 4 bytes.
 
@@ -646,7 +646,7 @@ This section tabulates the wire format for all economy protocol types that cross
 | Wire Representation | Type | Notes |
 |---------------------|------|-------|
 | JSON | `string` (canonical decimal) | e.g., `"1500000"` = 1.5. A single leading `-` is allowed for negatives; otherwise strict as for `Amount` (ADR-060). |
-| MessagePack | `int 64` | Native signed 64-bit integer, e.g. `1500000` or `-500000` (ADR-060). NOT a string. |
+| MessagePack | an integer in its shortest MessagePack form | Native signed 64-bit integer value, e.g. `1500000` or `-500000` (ADR-060). NOT a string. |
 
 ### 19.15.2 Cost Structure
 
@@ -821,7 +821,7 @@ The spending UCAN `att` (attenuation) resource uses the capability URI format `s
 | Fact Key | Type | Semantics |
 |----------|------|-----------|
 | `max_amount` | `u64` | Maximum amount per transaction. |
-| `currency` | `String` (4 chars) | Allowed currency code. |
+| `currency` | `String` (3-4 chars) | Allowed currency code, in the §19.15.1 JSON form. |
 | `context_id` | `String` | If present, spending restricted to this context. |
 | `action_types` | `Vec<String>` | If present, restrict to these `PaidActionType` variants. |
 | `expires_at` | `u64` | Absolute expiry (in addition to UCAN `exp`). |
