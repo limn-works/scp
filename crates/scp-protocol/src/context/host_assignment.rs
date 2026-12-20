@@ -410,7 +410,7 @@ impl AnchoredAssignment {
 ///
 /// It is the one that the last start, host-change or move record at or
 /// before that position carries for the operator, and at position 0 the one
-/// that the start record at position 1 carries (`05-contexts.md` §5.16.3;
+/// that the start record at position 1 carries (`05-contexts.md` §5.16.4;
 /// §5.16.5 "Acceptance").
 ///
 /// A record signature at a position is made under, and checked against, the

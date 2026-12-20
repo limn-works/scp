@@ -16,8 +16,13 @@
 //! the last field, `e1`, `e2`, a drop's `e`, an observation's `e` and a
 //! non-empty founding `se` each a chain entry that
 //! [`ReceivedChainEntry::decode`] accepts, `e1` before `e2`
-//! in ascending byte order of `entry_digest`, and a `v` whose indices are
-//! none or exactly 1, 7 and 8, ascending.
+//! in ascending byte order of `entry_digest`, a `v` whose indices are
+//! none or exactly 1, 7 and 8, ascending, and, under the first founding
+//! condition (`v` holds no field), a non-empty `si` and `se`.
+//!
+//! Every evidence kind is a type with private fields, built only by its
+//! checked constructor or by [`Evidence::decode`], and both run the same
+//! checks, so this crate builds no evidence its own decoder refuses.
 //! Signature counts and key-event-log checks belong to the verifier
 //! (RCTX-011).
 
@@ -68,6 +73,11 @@ pub enum EvidenceError {
     /// `e1`'s `entry_digest` does not sort strictly before `e2`'s.
     #[error("equivocation entries are not in ascending order of entry_digest")]
     EquivocationOutOfOrder,
+    /// Founding evidence under the first condition (`v` holds no field)
+    /// carries an empty `si`; only the second condition allows one
+    /// (`09-security-model.md` §9.9.3 step 1).
+    #[error("founding evidence under the first condition carries an empty si")]
+    EmptyStartItem,
     /// `v` holds a set of field indices other than none or exactly 1, 7 and
     /// 8 in ascending order.
     #[error("founding evidence v holds a field index set other than none or 1, 7, 8")]
@@ -128,10 +138,10 @@ pub struct FoundingEvidenceFields {
     /// The RFC 8785 bytes `c` of the genesis `ContextParams`.
     pub c: Vec<u8>,
     /// The start record item `si`; empty is allowed for the second
-    /// condition.
+    /// condition only.
     pub si: Vec<u8>,
     /// The start record's chain entry `se` at position 1; empty is allowed
-    /// for the second condition.
+    /// for the second condition only.
     pub se: Vec<u8>,
     /// The hash form `bh` of a baseline.
     pub bh: Vec<u8>,
@@ -156,8 +166,9 @@ impl FoundingEvidence {
     /// # Errors
     ///
     /// [`EvidenceError::FieldTooLong`] when a field, or `v`, exceeds a
-    /// `BE32` length, and [`EvidenceError::MalformedChainEntry`] when `se`
-    /// is not empty and is no chain entry.
+    /// `BE32` length; [`EvidenceError::EmptyStartItem`] when `si` is empty
+    /// under the first condition; and [`EvidenceError::MalformedChainEntry`]
+    /// when `se` is no chain entry, or is empty under the first condition.
     pub fn new(fields: FoundingEvidenceFields) -> Result<Self, EvidenceError> {
         let FoundingEvidenceFields {
             g,
@@ -179,7 +190,11 @@ impl FoundingEvidence {
         for field in evidence.head_fields() {
             be32(field.len())?;
         }
-        read_start_entry(&evidence.se)?;
+        check_start(
+            &evidence.si,
+            &evidence.se,
+            evidence.condition == FoundingCondition::FoundingRegion,
+        )?;
         Ok(evidence)
     }
 
@@ -297,6 +312,118 @@ impl Equivocation {
     }
 }
 
+/// Tag 0x02: a Receipt frame body `r`, a chain entry `e` at the position
+/// `r` names, and the member submission `s` whose SHA-256 `r` names.
+///
+/// Only [`DropEvidence::new`] and [`Evidence::decode`] build one, and both
+/// read `e` through the chain-entry decoder:
+///
+/// ```compile_fail,E0451
+/// use scp_protocol::context::evidence::DropEvidence;
+/// fn unchecked(r: Vec<u8>, e: Vec<u8>, s: Vec<u8>) -> DropEvidence {
+///     DropEvidence { r, e, s }
+/// }
+/// ```
+///
+/// ```
+/// use scp_protocol::context::evidence::{DropEvidence, EvidenceError};
+/// fn checked(r: Vec<u8>, e: Vec<u8>, s: Vec<u8>) -> Result<DropEvidence, EvidenceError> {
+///     DropEvidence::new(r, e, s)
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropEvidence {
+    r: Vec<u8>,
+    e: Vec<u8>,
+    s: Vec<u8>,
+}
+
+impl DropEvidence {
+    /// Drop evidence from its fields, after the checks [`Evidence::decode`]
+    /// runs for tag 0x02.
+    ///
+    /// # Errors
+    ///
+    /// [`EvidenceError::FieldTooLong`] when a field exceeds a `BE32`
+    /// length, and [`EvidenceError::MalformedChainEntry`] when `e` is no
+    /// chain entry. `r` and `s` are checked by the verifier (RCTX-009,
+    /// RCTX-011).
+    pub fn new(r: Vec<u8>, e: Vec<u8>, s: Vec<u8>) -> Result<Self, EvidenceError> {
+        check_drop(&r, &e, &s)?;
+        Ok(Self { r, e, s })
+    }
+
+    /// The Receipt frame body.
+    #[must_use]
+    pub fn r(&self) -> &[u8] {
+        &self.r
+    }
+
+    /// The chain entry at `r`'s position.
+    #[must_use]
+    pub fn e(&self) -> &[u8] {
+        &self.e
+    }
+
+    /// The member submission `r` names.
+    #[must_use]
+    pub fn s(&self) -> &[u8] {
+        &self.s
+    }
+}
+
+/// Tag 0x03: a chain entry `e` and its item `i`, which its holder observed
+/// to be invalid.
+///
+/// Only [`ObservationEvidence::new`] and [`Evidence::decode`] build one,
+/// and both read `e` through the chain-entry decoder:
+///
+/// ```compile_fail,E0451
+/// use scp_protocol::context::evidence::ObservationEvidence;
+/// fn unchecked(e: Vec<u8>, i: Vec<u8>) -> ObservationEvidence {
+///     ObservationEvidence { e, i }
+/// }
+/// ```
+///
+/// ```
+/// use scp_protocol::context::evidence::{EvidenceError, ObservationEvidence};
+/// fn checked(e: Vec<u8>, i: Vec<u8>) -> Result<ObservationEvidence, EvidenceError> {
+///     ObservationEvidence::new(e, i)
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationEvidence {
+    e: Vec<u8>,
+    i: Vec<u8>,
+}
+
+impl ObservationEvidence {
+    /// Observation evidence from its fields, after the checks
+    /// [`Evidence::decode`] runs for tag 0x03.
+    ///
+    /// # Errors
+    ///
+    /// [`EvidenceError::FieldTooLong`] when a field exceeds a `BE32`
+    /// length, and [`EvidenceError::MalformedChainEntry`] when `e` is no
+    /// chain entry. `i` is checked by the verifier (RCTX-011).
+    pub fn new(e: Vec<u8>, i: Vec<u8>) -> Result<Self, EvidenceError> {
+        check_observation(&e, &i)?;
+        Ok(Self { e, i })
+    }
+
+    /// The chain entry.
+    #[must_use]
+    pub fn e(&self) -> &[u8] {
+        &self.e
+    }
+
+    /// Its item.
+    #[must_use]
+    pub fn i(&self) -> &[u8] {
+        &self.i
+    }
+}
+
 /// The tag that begins evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -316,23 +443,10 @@ pub enum EvidenceTag {
 pub enum Evidence {
     /// Tag 0x01: `e1` and `e2`, `e1`'s `entry_digest` first.
     Equivocation(Equivocation),
-    /// Tag 0x02: a Receipt frame body `r`, a chain entry `e` at the position
-    /// `r` names, and the member submission `s` whose SHA-256 `r` names.
-    Drop {
-        /// The Receipt frame body.
-        r: Vec<u8>,
-        /// The chain entry at `r`'s position.
-        e: Vec<u8>,
-        /// The member submission `r` names.
-        s: Vec<u8>,
-    },
-    /// Tag 0x03: a chain entry `e` and its item `i`.
-    Observation {
-        /// The chain entry.
-        e: Vec<u8>,
-        /// Its item.
-        i: Vec<u8>,
-    },
+    /// Tag 0x02: a receipt and a chain entry at its position.
+    Drop(DropEvidence),
+    /// Tag 0x03: a chain entry and its item.
+    Observation(ObservationEvidence),
     /// Tag 0x04: founding evidence.
     Founding(FoundingEvidence),
 }
@@ -366,8 +480,8 @@ impl Evidence {
     pub const fn tag(&self) -> EvidenceTag {
         match self {
             Self::Equivocation(_) => EvidenceTag::Equivocation,
-            Self::Drop { .. } => EvidenceTag::Drop,
-            Self::Observation { .. } => EvidenceTag::Observation,
+            Self::Drop(_) => EvidenceTag::Drop,
+            Self::Observation(_) => EvidenceTag::Observation,
             Self::Founding(_) => EvidenceTag::FoundingContradiction,
         }
     }
@@ -381,8 +495,8 @@ impl Evidence {
     pub fn encode(&self) -> Result<Vec<u8>, EvidenceError> {
         let fields: Vec<&[u8]> = match self {
             Self::Equivocation(Equivocation { e1, e2 }) => vec![e1, e2],
-            Self::Drop { r, e, s } => vec![r, e, s],
-            Self::Observation { e, i } => vec![e, i],
+            Self::Drop(DropEvidence { r, e, s }) => vec![r, e, s],
+            Self::Observation(ObservationEvidence { e, i }) => vec![e, i],
             Self::Founding(founding) => return founding.encode(),
         };
         let mut out = vec![self.tag() as u8];
@@ -423,15 +537,15 @@ impl Evidence {
                 let e = field(&mut reader)?.to_vec();
                 let s = field(&mut reader)?.to_vec();
                 finish(&reader)?;
-                read_chain_entry(&e)?;
-                Self::Drop { r, e, s }
+                check_drop(&r, &e, &s)?;
+                Self::Drop(DropEvidence { r, e, s })
             }
             0x03 => {
                 let e = field(&mut reader)?.to_vec();
                 let i = field(&mut reader)?.to_vec();
                 finish(&reader)?;
-                read_chain_entry(&e)?;
-                Self::Observation { e, i }
+                check_observation(&e, &i)?;
+                Self::Observation(ObservationEvidence { e, i })
             }
             0x04 => Self::Founding(decode_founding(&mut reader)?),
             other => return Err(EvidenceError::UnknownTag(other)),
@@ -476,7 +590,7 @@ fn read_founding<'a>(reader: &mut Reader<'a>) -> Result<FoundingView<'a>, Eviden
         _ => return Err(EvidenceError::BaselineFieldSet),
     };
     finish(&v_reader)?;
-    read_start_entry(head[3])?;
+    check_start(head[2], head[3], v.is_none())?;
     Ok(FoundingView { head, v })
 }
 
@@ -518,6 +632,26 @@ fn decode_founding(reader: &mut Reader<'_>) -> Result<FoundingEvidence, Evidence
     })
 }
 
+/// The checks of tag 0x02 that need no signature, run by
+/// [`DropEvidence::new`] and by [`Evidence::decode`]: each field fits a
+/// `BE32` length and `e` is a chain entry.
+fn check_drop(r: &[u8], e: &[u8], s: &[u8]) -> Result<(), EvidenceError> {
+    for f in [r, e, s] {
+        be32(f.len())?;
+    }
+    read_chain_entry(e).map(drop)
+}
+
+/// The checks of tag 0x03 that need no signature, run by
+/// [`ObservationEvidence::new`] and by [`Evidence::decode`]: each field
+/// fits a `BE32` length and `e` is a chain entry.
+fn check_observation(e: &[u8], i: &[u8]) -> Result<(), EvidenceError> {
+    for f in [e, i] {
+        be32(f.len())?;
+    }
+    read_chain_entry(e).map(drop)
+}
+
 /// Checks that `e1` and `e2` are chain entries and that `e1`'s
 /// `entry_digest` sorts strictly before `e2`'s.
 fn check_equivocation_order(e1: &[u8], e2: &[u8]) -> Result<(), EvidenceError> {
@@ -528,9 +662,17 @@ fn check_equivocation_order(e1: &[u8], e2: &[u8]) -> Result<(), EvidenceError> {
     }
 }
 
-/// Reads founding evidence's `se` through the chain-entry decoder when it is
-/// not empty; the second condition allows an empty `se`.
-fn read_start_entry(se: &[u8]) -> Result<(), EvidenceError> {
+/// Founding evidence's start record rules (`09-security-model.md` §9.9.3
+/// step 1): "for this condition, `si` and `se` may be empty" holds for the
+/// second condition only, so under the first (`first_condition`) an empty
+/// `si` or `se` is refused; a non-empty `se` is a chain entry under either.
+fn check_start(si: &[u8], se: &[u8], first_condition: bool) -> Result<(), EvidenceError> {
+    if first_condition && si.is_empty() {
+        return Err(EvidenceError::EmptyStartItem);
+    }
+    if first_condition && se.is_empty() {
+        return Err(EvidenceError::MalformedChainEntry);
+    }
     if se.is_empty() {
         Ok(())
     } else {
@@ -686,25 +828,128 @@ mod tests {
         let entry = chain_entry("equivocation item a", 2)?;
         let drop_bytes = framed(0x02, &[b"receipt", &entry, b"submission"])?;
         let evidence = Evidence::decode(&drop_bytes)?;
+        let Evidence::Drop(drop) = &evidence else {
+            return Err("tag 0x02 decoded as another tag".into());
+        };
         assert_eq!(
-            evidence,
-            Evidence::Drop {
-                r: b"receipt".to_vec(),
-                e: entry.clone(),
-                s: b"submission".to_vec()
-            }
+            (drop.r(), drop.e(), drop.s()),
+            (&b"receipt"[..], entry.as_slice(), &b"submission"[..])
         );
         assert_eq!(evidence.encode()?, drop_bytes);
         let observation = framed(0x03, &[&entry, b"item"])?;
         let evidence = Evidence::decode(&observation)?;
+        let Evidence::Observation(observed) = &evidence else {
+            return Err("tag 0x03 decoded as another tag".into());
+        };
         assert_eq!(
-            evidence,
-            Evidence::Observation {
-                e: entry,
-                i: b"item".to_vec()
-            }
+            (observed.e(), observed.i()),
+            (entry.as_slice(), &b"item"[..])
         );
         assert_eq!(evidence.encode()?, observation);
+        Ok(())
+    }
+
+    /// Each kind built through its checked constructor encodes to bytes
+    /// that decode to an equal value.
+    #[test]
+    fn equivocation_built_round_trips() -> TestResult {
+        let built = Evidence::equivocation(
+            chain_entry("equivocation item a", 2)?,
+            chain_entry("equivocation item b", 2)?,
+        )?;
+        assert_eq!(Evidence::decode(&built.encode()?)?, built);
+        Ok(())
+    }
+
+    #[test]
+    fn drop_built_round_trips() -> TestResult {
+        let built = Evidence::Drop(DropEvidence::new(
+            b"receipt".to_vec(),
+            chain_entry("equivocation item a", 2)?,
+            b"submission".to_vec(),
+        )?);
+        assert_eq!(Evidence::decode(&built.encode()?)?, built);
+        Ok(())
+    }
+
+    #[test]
+    fn observation_built_round_trips() -> TestResult {
+        let built = Evidence::Observation(ObservationEvidence::new(
+            chain_entry("equivocation item a", 2)?,
+            b"item".to_vec(),
+        )?);
+        assert_eq!(Evidence::decode(&built.encode()?)?, built);
+        Ok(())
+    }
+
+    #[test]
+    fn founding_built_round_trips() -> TestResult {
+        for condition in [
+            FoundingCondition::FoundingRegion,
+            FoundingCondition::OperatorSet {
+                governance_state: b"state".to_vec(),
+                host_assignments: b"assignments".to_vec(),
+                operator_set: b"set".to_vec(),
+            },
+        ] {
+            let built = Evidence::Founding(FoundingEvidence::new(FoundingEvidenceFields {
+                g: b"g".to_vec(),
+                c: b"c".to_vec(),
+                si: b"si".to_vec(),
+                se: chain_entry("equivocation item a", 2)?,
+                bh: b"bh".to_vec(),
+                condition,
+            })?);
+            assert_eq!(Evidence::decode(&built.encode()?)?, built);
+        }
+        Ok(())
+    }
+
+    /// `09-security-model.md` §9.9.3 step 1: "for this condition, `si` and
+    /// `se` may be empty" holds for the second condition only. Under the
+    /// first (`v` holds no field) an empty `se` and an empty `si` are
+    /// refused, read and built; under the second both pass.
+    ///
+    /// Mutants (each run, then restored): the empty-`se` refusal deleted;
+    /// the empty-`si` refusal deleted; the condition ignored (both refused
+    /// under either); `FoundingEvidence::new` and the reader each passing
+    /// the second condition.
+    #[test]
+    fn founding_start_record_may_be_empty_only_under_the_second_condition() -> TestResult {
+        let se = chain_entry("equivocation item a", 2)?;
+        let first_v = v_bytes(&[])?;
+        let second_v = v_bytes(&[(1, b"state"), (7, b"assignments"), (8, b"set")])?;
+        let second = FoundingCondition::OperatorSet {
+            governance_state: b"state".to_vec(),
+            host_assignments: b"assignments".to_vec(),
+            operator_set: b"set".to_vec(),
+        };
+        let build = |si: &[u8], se: &[u8], condition: FoundingCondition| {
+            FoundingEvidence::new(FoundingEvidenceFields {
+                g: b"g".to_vec(),
+                c: b"c".to_vec(),
+                si: si.to_vec(),
+                se: se.to_vec(),
+                bh: b"bh".to_vec(),
+                condition,
+            })
+        };
+        for (si, se, expected) in [
+            (&b"si"[..], &b""[..], EvidenceError::MalformedChainEntry),
+            (&b""[..], se.as_slice(), EvidenceError::EmptyStartItem),
+        ] {
+            let bytes = framed(0x04, &[b"g", b"c", si, se, b"bh", &first_v])?;
+            assert_eq!(Evidence::decode(&bytes), Err(expected));
+            assert_eq!(founding_head_fields(&bytes), Err(expected));
+            assert_eq!(
+                build(si, se, FoundingCondition::FoundingRegion),
+                Err(expected)
+            );
+        }
+        let bytes = framed(0x04, &[b"g", b"c", b"", b"", b"bh", &second_v])?;
+        assert!(Evidence::decode(&bytes).is_ok());
+        assert!(founding_head_fields(&bytes).is_ok());
+        assert!(build(b"", b"", second).is_ok());
         Ok(())
     }
 
@@ -712,11 +957,11 @@ mod tests {
     /// carries through the chain-entry decoder, so an entry with 17 record
     /// signatures, two of one operator, or two in descending order is
     /// refused as `e1`, as a drop's `e`, as an observation's `e` and as a
-    /// founding `se`, read or built; an empty `se` is allowed.
+    /// founding `se`, read or built.
     ///
-    /// Mutants (each run, then restored): a drop's `e` not decoded; an
-    /// observation's `e` not decoded; `e1` read by its header alone; `se`
-    /// not decoded.
+    /// Mutants (each run, then restored): a drop's `e` not decoded, read
+    /// or built; an observation's `e` not decoded, read or built; `e1` read
+    /// by its header alone; `se` not decoded.
     #[test]
     fn evidence_refuses_each_chain_entry_the_decoder_refuses() -> TestResult {
         let operators: Vec<u8> = (1..=17).collect();
@@ -759,17 +1004,18 @@ mod tests {
                 Err(EvidenceError::MalformedChainEntry)
             );
             assert_eq!(
+                DropEvidence::new(b"receipt".to_vec(), refused.clone(), b"submission".to_vec()),
+                Err(EvidenceError::MalformedChainEntry)
+            );
+            assert_eq!(
+                ObservationEvidence::new(refused.clone(), b"item".to_vec()),
+                Err(EvidenceError::MalformedChainEntry)
+            );
+            assert_eq!(
                 Evidence::equivocation(refused, good.clone()),
                 Err(EvidenceError::MalformedChainEntry)
             );
         }
-        assert!(
-            Evidence::decode(&framed(
-                0x04,
-                &[b"g", b"c", b"si", b"", b"bh", &v_bytes(&[])?]
-            )?)
-            .is_ok()
-        );
         Ok(())
     }
 
