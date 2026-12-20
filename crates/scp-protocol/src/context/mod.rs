@@ -31,7 +31,7 @@ pub mod evidence;
 pub mod join_key;
 pub mod record_carrier;
 #[cfg(test)]
-pub(crate) mod test_fixtures;
+pub mod test_fixtures;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
