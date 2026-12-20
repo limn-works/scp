@@ -49,6 +49,13 @@ const _: () = assert!(SUBMIT_AD_TAG.len() + 1 + 1 + 8 + 32 + 8 + 32 == SUBMIT_AD
 /// The `version` byte every submission opens with.
 pub const SUBMISSION_VERSION: u8 = 1;
 
+/// The bytes of a submission outside `side` and `mls`: `version`, `kind`,
+/// `class`, `genesis_hash`, `sender`, `leaf_index`, `sender_seq` and the
+/// two `BE32` lengths.
+const SUBMISSION_FIXED_LEN: usize = 1 + 1 + 1 + 32 + 32 + 4 + 8 + 4 + 4;
+
+const _: () = assert!(SUBMISSION_FIXED_LEN == 87);
+
 /// The length of a Commit's governance leaf block
 /// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Wire placement"):
 /// 4 + 1 + 12 + 4 + 32,784 bytes.
@@ -574,12 +581,16 @@ impl<'a> Reader<'a> {
         self.array().map(u64::from_be_bytes)
     }
 
-    /// The next `BE32(len) ‖ bytes`: `Err(true)` when the prefix itself is
-    /// cut short, `Err(false)` when the prefix names more bytes than remain.
-    pub(crate) fn prefixed(&mut self) -> Result<&'a [u8], bool> {
-        let len = self.u32().ok_or(true)?;
-        let len = usize::try_from(len).map_err(|_| false)?;
-        self.take(len).ok_or(false)
+    /// The next `BE32(len) ‖ bytes`: `cut_prefix` when the prefix itself is
+    /// cut short, `cut_body` when the prefix names more bytes than remain.
+    pub(crate) fn prefixed<E>(&mut self, cut_prefix: E, cut_body: E) -> Result<&'a [u8], E> {
+        let Some(len) = self.u32() else {
+            return Err(cut_prefix);
+        };
+        let Ok(len) = usize::try_from(len) else {
+            return Err(cut_body);
+        };
+        self.take(len).ok_or(cut_body)
     }
 }
 
@@ -748,7 +759,7 @@ impl Submission {
     /// [`SubmissionError::FieldTooLong`] when `side` or `mls` is longer than
     /// a `BE32` length holds.
     pub fn encode(&self) -> Result<Vec<u8>, SubmissionError> {
-        let mut out = Vec::with_capacity(83 + 8 + self.side.len() + self.mls.len());
+        let mut out = Vec::with_capacity(SUBMISSION_FIXED_LEN + self.side.len() + self.mls.len());
         out.push(SUBMISSION_VERSION);
         out.push(self.kind.byte());
         out.push(self.kind.class_byte());
@@ -789,12 +800,8 @@ impl Submission {
         let sender = Identifier::from_bytes(reader.array().ok_or(Cut(F::Sender))?);
         let leaf_index = reader.u32().ok_or(Cut(F::LeafIndex))?;
         let sender_seq = reader.u64().ok_or(Cut(F::SenderSeq))?;
-        let side = reader
-            .prefixed()
-            .map_err(|in_prefix| Cut(if in_prefix { F::SideLength } else { F::Side }))?;
-        let mls = reader
-            .prefixed()
-            .map_err(|in_prefix| Cut(if in_prefix { F::MlsLength } else { F::Mls }))?;
+        let side = reader.prefixed(Cut(F::SideLength), Cut(F::Side))?;
+        let mls = reader.prefixed(Cut(F::MlsLength), Cut(F::Mls))?;
         if reader.remaining() != 0 {
             return Err(SubmissionError::TrailingBytes(reader.remaining()));
         }
@@ -907,7 +914,7 @@ impl Submission {
                 })
             }
             SubmissionPairing::NoMls => {
-                self.check_carries_no_mls()?;
+                self.check_zero_sender_seq_and_no_mls()?;
                 let request = ReseatRequest::decode(&self.side)?;
                 if self.sender != request.identifier {
                     return Err(SubmissionError::HeaderMismatch(HeaderField::Sender));
@@ -918,7 +925,7 @@ impl Submission {
                 Ok(CheckedKind::Reseat { request })
             }
             SubmissionPairing::Inner => {
-                self.check_carries_no_mls()?;
+                self.check_zero_sender_seq_and_no_mls()?;
                 let in_inner = |error| SubmissionError::Inner(Box::new(error));
                 let inner = Self::decode(&self.side).map_err(in_inner)?;
                 if !inner.kind.pairing().carries_ad() {
@@ -940,7 +947,7 @@ impl Submission {
 
     /// Kinds 0x04 and 0x05: `sender_seq` is 0 and `mls` is empty. Their
     /// class is 0 by decoding.
-    const fn check_carries_no_mls(&self) -> Result<(), SubmissionError> {
+    const fn check_zero_sender_seq_and_no_mls(&self) -> Result<(), SubmissionError> {
         if self.sender_seq != 0 {
             return Err(SubmissionError::NotZero(HeaderField::SenderSeq));
         }
@@ -1029,12 +1036,8 @@ impl ContextCommitItem {
             kind: ItemKind::ContextCommit.byte(),
             class,
         })?;
-        let side = reader
-            .prefixed()
-            .map_err(|in_prefix| Cut(if in_prefix { F::SideLength } else { F::Side }))?;
-        let mls = reader
-            .prefixed()
-            .map_err(|in_prefix| Cut(if in_prefix { F::MlsLength } else { F::Mls }))?;
+        let side = reader.prefixed(Cut(F::SideLength), Cut(F::Side))?;
+        let mls = reader.prefixed(Cut(F::MlsLength), Cut(F::Mls))?;
         if reader.remaining() != 0 {
             return Err(SubmissionError::TrailingBytes(reader.remaining()));
         }

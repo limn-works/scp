@@ -12,6 +12,16 @@ use super::*;
 const GENESIS: [u8; 32] = [0x6e; 32];
 const SENDER: [u8; 32] = [0x5a; 32];
 
+/// `BE32(len(field)) ‖ field`.
+pub(super) fn prefixed(field: &[u8]) -> Vec<u8> {
+    let mut out = u32::try_from(field.len())
+        .unwrap_or(u32::MAX)
+        .to_be_bytes()
+        .to_vec();
+    out.extend_from_slice(field);
+    out
+}
+
 /// `BE8(1) ‖ BE8(kind) ‖ BE8(class) ‖ genesis ‖ sender ‖ BE32(leaf_index)
 /// ‖ BE64(sender_seq) ‖ BE32(len(side)) ‖ side ‖ BE32(len(mls)) ‖ mls`,
 /// written out from §5.16.5.
@@ -21,10 +31,8 @@ fn wire(kind: u8, class: u8, leaf_index: u32, sender_seq: u64, side: &[u8], mls:
     out.extend_from_slice(&SENDER);
     out.extend_from_slice(&leaf_index.to_be_bytes());
     out.extend_from_slice(&sender_seq.to_be_bytes());
-    out.extend_from_slice(&u32::try_from(side.len()).unwrap_or(u32::MAX).to_be_bytes());
-    out.extend_from_slice(side);
-    out.extend_from_slice(&u32::try_from(mls.len()).unwrap_or(u32::MAX).to_be_bytes());
-    out.extend_from_slice(mls);
+    out.extend(prefixed(side));
+    out.extend(prefixed(mls));
     out
 }
 

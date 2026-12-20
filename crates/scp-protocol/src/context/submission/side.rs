@@ -181,13 +181,7 @@ impl ReseatRequest {
         let anchor_seq = reader.u64().ok_or(Cut(F::AnchorSeq))?;
         let anchor_digest = reader.array().ok_or(Cut(F::AnchorDigest))?;
         let request_seq = reader.u64().ok_or(Cut(F::RequestSeq))?;
-        let key_package = reader.prefixed().map_err(|in_prefix| {
-            Cut(if in_prefix {
-                F::KeyPackageLength
-            } else {
-                F::KeyPackage
-            })
-        })?;
+        let key_package = reader.prefixed(Cut(F::KeyPackageLength), Cut(F::KeyPackage))?;
         let signature = reader.array().ok_or(Cut(F::Signature))?;
         if reader.remaining() != 0 {
             return Err(SideError::TrailingBytes {
@@ -252,27 +246,9 @@ impl CommitSide {
         use SideError::Truncated as Cut;
         use SideField as F;
         let mut reader = Reader::new(bytes);
-        let welcome = reader.prefixed().map_err(|in_prefix| {
-            Cut(if in_prefix {
-                F::WelcomeLength
-            } else {
-                F::Welcome
-            })
-        })?;
-        let reseat_request = reader.prefixed().map_err(|in_prefix| {
-            Cut(if in_prefix {
-                F::ReseatRequestLength
-            } else {
-                F::ReseatRequest
-            })
-        })?;
-        let rejoin_proofs = reader.prefixed().map_err(|in_prefix| {
-            Cut(if in_prefix {
-                F::RejoinProofsLength
-            } else {
-                F::RejoinProofs
-            })
-        })?;
+        let welcome = reader.prefixed(Cut(F::WelcomeLength), Cut(F::Welcome))?;
+        let reseat_request = reader.prefixed(Cut(F::ReseatRequestLength), Cut(F::ReseatRequest))?;
+        let rejoin_proofs = reader.prefixed(Cut(F::RejoinProofsLength), Cut(F::RejoinProofs))?;
         if reader.remaining() != 0 {
             return Err(SideError::TrailingBytes {
                 after: F::Side,
@@ -344,13 +320,10 @@ fn decode_rejoin_proofs(bytes: &[u8]) -> Result<Vec<RejoinProof>, SideError> {
     }
     let mut proofs = Vec::new();
     for _ in 0..n {
-        let proof = reader.prefixed().map_err(|in_prefix| {
-            SideError::Truncated(if in_prefix {
-                SideField::ProofLength
-            } else {
-                SideField::Proof
-            })
-        })?;
+        let proof = reader.prefixed(
+            SideError::Truncated(SideField::ProofLength),
+            SideError::Truncated(SideField::Proof),
+        )?;
         proofs.push(RejoinProof::decode(proof)?);
     }
     if reader.remaining() != 0 {
