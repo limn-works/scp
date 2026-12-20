@@ -2509,7 +2509,7 @@ pub async fn open_sqlite(
     let key = key.clone();
     on_blocking_pool(
         move || {
-            SqliteStorage::new(&fence, &dir, key.as_ref())
+            SqliteStorage::new(&fence, &dir, &key)
                 .map_err(|error| HostSiteError::StorageOpen { dir, error })
         },
         move |message| HostSiteError::StorageOpen {
@@ -3742,7 +3742,7 @@ mod tests {
         let key = resolve_storage_key(&storage_dir)
             .await
             .expect("the storage key");
-        SqliteStorage::new(&fence, &storage_dir.join("mls"), key.as_ref())
+        SqliteStorage::new(&fence, &storage_dir.join("mls"), &key)
             .expect("the closed store released its lock, so it reopens");
     }
 

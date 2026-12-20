@@ -142,11 +142,18 @@ impl SqliteStorage {
     /// Returns [`PlatformError::StorageLockHeld`] if another `SqliteStorage`
     /// (same process or other) holds the directory's advisory lock, and
     /// [`PlatformError::StorageError`] if the lock file or database cannot
-    /// be opened, the encryption key is not 32 bytes or is rejected, memory
+    /// be opened, the encryption key is rejected, memory
     /// security is not on, or the schema cannot be created, and
     /// [`PlatformError::StorageClosed`] once `fence` has begun fencing.
-    pub fn new(fence: &ConnectionFence, dir: &Path, key: &[u8]) -> Result<Self, PlatformError> {
-        let key = Self::raw_key(key)?;
+    ///
+    /// A key of any other length does not compile:
+    ///
+    /// ```compile_fail,E0308
+    /// # fn open(fence: &scp_sqlite_pools::ConnectionFence) {
+    /// let _ = scp_platform::sqlite::SqliteStorage::new(fence, std::path::Path::new("db"), &[0u8; 16]);
+    /// # }
+    /// ```
+    pub fn new(fence: &ConnectionFence, dir: &Path, key: &[u8; 32]) -> Result<Self, PlatformError> {
         std::fs::create_dir_all(dir)
             .map_err(|e| PlatformError::StorageError(format!("failed to create directory: {e}")))?;
 
@@ -266,27 +273,9 @@ impl SqliteStorage {
         // different derived key; SQLCipher rejects it on the first query inside
         // `new`, and that error propagates here (fail closed) — `new` never
         // silently creates a fresh DB on key rejection.
-        Self::new(fence, dir, key.as_ref())
+        Self::new(fence, dir, &key)
         // `key` (Zeroizing) is dropped here; SQLCipher retains its own derived
         // key internally for the connection lifetime.
-    }
-
-    /// Checks that `key` is the raw 32-byte key [`Self::new`] takes, opening
-    /// nothing. A bridge calls it before it constructs the instance's
-    /// [`ConnectionFence`], so a malformed key registers no exit-handler entry
-    /// (spec §17.6, Connections at Process Exit).
-    ///
-    /// # Errors
-    ///
-    /// [`PlatformError::StorageError`] naming the length when `key` is not 32
-    /// bytes.
-    pub fn raw_key(key: &[u8]) -> Result<&[u8; 32], PlatformError> {
-        <&[u8; 32]>::try_from(key).map_err(|_| {
-            PlatformError::StorageError(format!(
-                "the SQLCipher key must be 32 bytes, got {}",
-                key.len()
-            ))
-        })
     }
 
     /// The fence that tracks this store's connection (spec §17.6,

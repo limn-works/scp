@@ -117,11 +117,19 @@ impl CombinedNodeStorage {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Internal`] if the key is not 32 bytes, the
-    /// database cannot be opened or keyed, or the schema cannot be
+    /// Returns [`StorageError::Internal`] if the database cannot be opened
+    /// or keyed, or the schema cannot be
     /// initialized, and [`StorageError::Closed`] once `fence` has begun
     /// fencing.
-    pub fn open(fence: &ConnectionFence, dir: &Path, key: &[u8]) -> Result<Self, StorageError> {
+    ///
+    /// A key of any other length does not compile:
+    ///
+    /// ```compile_fail,E0308
+    /// # fn open(fence: &scp_sqlite_pools::ConnectionFence) {
+    /// let _ = scp_transport::native::combined::CombinedNodeStorage::open(fence, std::path::Path::new("db"), &[0u8; 16]);
+    /// # }
+    /// ```
+    pub fn open(fence: &ConnectionFence, dir: &Path, key: &[u8; 32]) -> Result<Self, StorageError> {
         Self::open_impl(fence, dir, key, system_clock())
     }
 
@@ -135,7 +143,7 @@ impl CombinedNodeStorage {
     pub fn open_with_clock(
         fence: &ConnectionFence,
         dir: &Path,
-        key: &[u8],
+        key: &[u8; 32],
         clock: ClockFn,
     ) -> Result<Self, StorageError> {
         Self::open_impl(fence, dir, key, clock)
@@ -144,19 +152,13 @@ impl CombinedNodeStorage {
     fn open_impl(
         fence: &ConnectionFence,
         dir: &Path,
-        key: &[u8],
+        key: &[u8; 32],
         clock: ClockFn,
     ) -> Result<Self, StorageError> {
         // Ensure the target directory exists.
         std::fs::create_dir_all(dir)
             .map_err(|e| StorageError::Internal(format!("failed to create directory: {e}")))?;
 
-        let key = <&[u8; 32]>::try_from(key).map_err(|_| {
-            StorageError::Internal(format!(
-                "the SQLCipher key must be 32 bytes, got {}",
-                key.len()
-            ))
-        })?;
         let db_path = dir.join("node.db");
         // The open refuses unless SQLite's reuse paths are off, turns memory
         // security on and reads it back before the key statement, and keys

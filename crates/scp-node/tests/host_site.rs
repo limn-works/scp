@@ -163,7 +163,7 @@ async fn assert_mls_store_reopens(storage_dir: &std::path::Path) {
     let key = scp_node::self_host::resolve_storage_key(storage_dir)
         .await
         .expect("storage key");
-    scp_platform::sqlite::SqliteStorage::new(&fence(), &storage_dir.join("mls"), key.as_ref())
+    scp_platform::sqlite::SqliteStorage::new(&fence(), &storage_dir.join("mls"), &key)
         .expect("the MLS store must reopen on the first attempt after host_site_until returns");
 }
 

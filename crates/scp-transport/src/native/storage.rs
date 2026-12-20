@@ -824,10 +824,10 @@ impl BlobStorageBackend {
     pub async fn combined(
         fence: &scp_sqlite_pools::ConnectionFence,
         dir: &std::path::Path,
-        key: &[u8],
+        key: &[u8; 32],
     ) -> Result<Self, StorageError> {
         let dir = dir.to_path_buf();
-        let key = zeroize::Zeroizing::new(key.to_vec());
+        let key = zeroize::Zeroizing::new(*key);
         let fence = fence.clone();
         open_on_blocking_pool(move || {
             Ok(Self::Combined(super::combined::CombinedNodeStorage::open(

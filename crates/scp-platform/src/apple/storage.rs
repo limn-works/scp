@@ -68,8 +68,8 @@ impl AppleStorage {
     /// Open (or create) an encrypted `SQLite` database in `dir`, with its
     /// connection tracked by `fence`.
     ///
-    /// The database file is named `scp.db` inside `dir`. The encryption key
-    /// must be exactly 32 bytes (AES-256). [`scp_sqlite_pools::open`] turns
+    /// The database file is named `scp.db` inside `dir`, encrypted with the
+    /// 32-byte `encryption_key` (AES-256). [`scp_sqlite_pools::open`] turns
     /// memory security on, reads it back, and keys the connection with
     /// 4096-byte pages, 256,000 PBKDF2-HMAC-SHA512 iterations and
     /// HMAC-SHA512 (spec §17.6, `SQLCipher` configuration); this constructor
@@ -78,24 +78,25 @@ impl AppleStorage {
     /// # Errors
     ///
     /// Returns [`PlatformError::StorageError`] if:
-    /// - The encryption key is not exactly 32 bytes.
     /// - The database file cannot be opened or created.
     /// - Memory security is not on, or the key does not open the database.
     /// - WAL mode or the schema fails to apply.
     ///
     /// Returns [`PlatformError::StorageClosed`] once `fence` has begun
     /// fencing.
+    ///
+    /// A key of any other length does not compile:
+    ///
+    /// ```compile_fail,E0308
+    /// # fn open(fence: &scp_sqlite_pools::ConnectionFence) {
+    /// let _ = scp_platform::apple::AppleStorage::open(fence, std::path::Path::new("db"), &[0u8; 16]);
+    /// # }
+    /// ```
     pub fn open(
         fence: &ConnectionFence,
         dir: &Path,
-        encryption_key: &[u8],
+        encryption_key: &[u8; 32],
     ) -> Result<Self, PlatformError> {
-        let key = <&[u8; 32]>::try_from(encryption_key).map_err(|_| {
-            PlatformError::StorageError(format!(
-                "encryption key must be exactly 32 bytes, got {}",
-                encryption_key.len()
-            ))
-        })?;
         let db_path = dir.join("scp.db");
         // The open refuses unless SQLite's reuse paths are off, turns memory
         // security on and reads it back before the key statement, and keys
@@ -103,7 +104,7 @@ impl AppleStorage {
         let guarded = scp_sqlite_pools::open(OpenConfig {
             fence,
             location: Location::File(&db_path),
-            at_rest: AtRest::Keyed(key),
+            at_rest: AtRest::Keyed(encryption_key),
         })
         .map_err(|e| match PlatformError::from(e) {
             PlatformError::StorageError(text) => {
@@ -579,14 +580,6 @@ mod tests {
         storage.store("empty", b"").await.unwrap();
         let result = storage.retrieve("empty").await.unwrap();
         assert_eq!(result, Some(vec![]));
-    }
-
-    #[tokio::test]
-    async fn rejects_wrong_key_length() {
-        let dir = tempfile::tempdir().unwrap();
-        let short_key = [0u8; 16];
-        let result = AppleStorage::open(&test_fence(), dir.path(), &short_key);
-        assert!(result.is_err());
     }
 
     #[tokio::test]
