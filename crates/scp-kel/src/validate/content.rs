@@ -6,13 +6,13 @@
 //! and the chain at the predecessor, so every failure is an illegality
 //! failure (§9.7.4.2, the illegality criterion).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use scp_crypto::p256::P256PublicKey;
 use scp_did::{FixedCommitment, Identifier, KeyCondition, KeyEntry, KeyRole, StandingCommitment};
 
-use super::chain::{ChainEvent, ResolvedKeys, ValidatedChain};
+use super::chain::{ChainEvent, Installation, ResolvedKeys, ValidatedChain};
 use super::change::{ChangeEffect, NamedKey, SignerGroupSpec};
 use super::defect::{ContentDefect, DistinctList, ThresholdField};
 use super::verdicts::KeySet;
@@ -45,8 +45,8 @@ pub(super) struct Applied {
     pub(super) commitment: Arc<StandingCommitment>,
     pub(super) snapshot: Arc<KeyStateSnapshot>,
     pub(super) resolved: ResolvedKeys,
-    /// The keys the event installs, with their roles.
-    pub(super) installed: Vec<([u8; 33], KeyRole)>,
+    /// The keys the event installs, with what each is installed as.
+    pub(super) installed: Vec<([u8; 33], Installation)>,
     /// The commitments the event fixes.
     pub(super) fixed: Vec<[u8; 32]>,
     /// The keys the event reveals.
@@ -284,20 +284,24 @@ fn check_sentinels(preimage: &EventPreimage) -> Result<(), ContentDefect> {
     Ok(())
 }
 
-/// Every 33-byte key the preimage carries, the revealed keys (field 8), the
-/// installed root set (field 9) and the snapshot's keys (field 10), is a
-/// valid compressed P-256 point (§9.5, point validation). Field 9 repeats
-/// the snapshot's root members, and the check order reads each anyway, so
-/// no key reaches a verification or a key set unvalidated.
+/// Every 33-byte point the preimage carries, the revealed keys (field 8),
+/// the installed root set (field 9), and the snapshot's keys and host
+/// wrapping keys (field 10), is a valid compressed P-256 point (§9.5, point
+/// validation: "a verifier validates every P-256 point it reads from any
+/// wire"). Field 9 repeats the snapshot's root members, and the check order
+/// reads each anyway, so no key reaches a verification, a key set or a key
+/// agreement unvalidated.
 fn check_points(preimage: &EventPreimage) -> Result<(), ContentDefect> {
     let installed = preimage
         .installed_root_set
         .iter()
         .flat_map(|root| root.members.iter());
-    let listed = preimage
-        .key_state
-        .iter()
-        .flat_map(|snapshot| snapshot.keys.iter().map(|entry| &entry.key));
+    let listed = preimage.key_state.iter().flat_map(|snapshot| {
+        snapshot
+            .keys
+            .iter()
+            .flat_map(|entry| std::iter::once(&entry.key).chain(&entry.host_wrap_key))
+    });
     preimage
         .revealed_keys
         .iter()
@@ -468,14 +472,14 @@ fn check_reveal(
 /// what the checks resolved in it.
 struct AppliedSnapshot {
     snapshot: KeyStateSnapshot,
-    installed: Vec<([u8; 33], KeyRole)>,
+    installed: Vec<([u8; 33], Installation)>,
     dropped: Vec<KeyEntry>,
     resolved: ResolvedKeys,
 }
 
 /// What a snapshot's key list installs and drops against the predecessor's.
 struct KeyList {
-    installed: Vec<([u8; 33], KeyRole)>,
+    installed: Vec<([u8; 33], Installation)>,
     dropped: Vec<KeyEntry>,
 }
 
@@ -525,14 +529,25 @@ fn check_snapshot(
             return Err(ContentDefect::KeyListedTwice { key: entry.key });
         }
     }
-    let mut operational = HashSet::new();
-    for entry in &snapshot.keys {
-        if entry.condition == KeyCondition::Current
-            && entry.role != KeyRole::RootMember
-            && !operational.insert(entry.role)
-        {
-            return Err(ContentDefect::TwoCurrentInRole { role: entry.role });
+    // "A `Host` entry whose `host_wrap_key` equals any `key` or any other
+    // entry's `host_wrap_key` in the snapshot" (R3 indicators).
+    let mut wraps = BTreeSet::new();
+    for wrap in snapshot.keys.iter().filter_map(|entry| entry.host_wrap_key) {
+        if listed.contains(&wrap) || !wraps.insert(wrap) {
+            return Err(ContentDefect::HostWrapKeyNotDistinct { wrap_key: wrap });
         }
+    }
+    // "More than one key `Current` in the `Active` role" (R3 indicators):
+    // the `Host` role holds any number of `Current` keys (§9.7.4.2, "Key
+    // role"), and the root's count is the root set's own.
+    let mut active = snapshot
+        .keys
+        .iter()
+        .filter(|entry| entry.condition == KeyCondition::Current && entry.role == KeyRole::Active);
+    if active.next().is_some() && active.next().is_some() {
+        return Err(ContentDefect::TwoCurrentInRole {
+            role: KeyRole::Active,
+        });
     }
     if snapshot.service_key_role != KeyRole::Active {
         return Err(ContentDefect::ServiceRoleNotActive {
@@ -602,7 +617,7 @@ fn inception_key_list(snapshot: &KeyStateSnapshot) -> Result<KeyList, ContentDef
         if entry.condition != KeyCondition::Current {
             return Err(ContentDefect::KeyNotCurrentNorDropped { key: entry.key });
         }
-        installed.push((entry.key, entry.role));
+        installed.push((entry.key, Installation::of(entry)));
     }
     Ok(KeyList {
         installed,
@@ -633,14 +648,17 @@ fn successor_key_list(
     let mut installed = Vec::new();
     let mut dropped = Vec::new();
     for entry in &snapshot.keys {
-        if let Some(role) = chain.installed_role(&entry.key)
-            && role != entry.role
-        {
-            return Err(ContentDefect::RoleChanged {
-                key: entry.key,
-                installed: role,
-                listed: entry.role,
-            });
+        if let Some(installation) = chain.installation(&entry.key) {
+            if installation.role != entry.role {
+                return Err(ContentDefect::RoleChanged {
+                    key: entry.key,
+                    installed: installation.role,
+                    listed: entry.role,
+                });
+            }
+            if installation.host_wrap_key != entry.host_wrap_key {
+                return Err(ContentDefect::HostWrapKeyChanged { key: entry.key });
+            }
         }
         let at_predecessor = previous_current.get(&entry.key).copied();
         let segment = match (entry.condition, at_predecessor) {
@@ -667,10 +685,17 @@ fn successor_key_list(
             return Err(ContentDefect::KeptRootMember { key: entry.key });
         }
         if segment == Segment::Added {
-            if chain.installed_role(&entry.key).is_some() {
+            if chain.installation(&entry.key).is_some() {
                 return Err(ContentDefect::KeyInstalledTwice { key: entry.key });
             }
-            installed.push((entry.key, entry.role));
+            // "A `Host` entry the event installs whose `host_wrap_key` an
+            // earlier event on the chain listed" (R3 indicators).
+            if let Some(wrap) = entry.host_wrap_key
+                && chain.listed_host_wrap_key(&wrap)
+            {
+                return Err(ContentDefect::HostWrapKeyReused { wrap_key: wrap });
+            }
+            installed.push((entry.key, Installation::of(entry)));
         }
         if matches!(segment, Segment::Dropped(_)) {
             dropped.push(*entry);
@@ -683,7 +708,9 @@ fn successor_key_list(
         }
     }
     for entry in &dropped {
-        let successor = installed.iter().any(|(_, role)| *role == entry.role);
+        let successor = installed
+            .iter()
+            .any(|(_, installation)| installation.role == entry.role);
         match entry.condition {
             KeyCondition::Superseded if !successor => {
                 return Err(ContentDefect::SupersededWithoutSuccessor { key: entry.key });
@@ -810,7 +837,7 @@ fn check_freshness(
     snapshot: Option<&AppliedSnapshot>,
     continuation: Option<&StandingCommitment>,
 ) -> Result<(), ContentDefect> {
-    let installed: &[([u8; 33], KeyRole)] =
+    let installed: &[([u8; 33], Installation)] =
         snapshot.map_or(&[], |applied| applied.installed.as_slice());
     let fixed = fixed_commitments(continuation);
     let seen = AtOrBefore {

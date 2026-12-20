@@ -201,9 +201,10 @@ pub enum ContentDefect {
     /// predecessor.
     #[error("a KeyState changes the standing root")]
     KeyStateRootChanged,
-    /// A 33-byte key in field 8, 9 or 10 that is not a valid compressed
-    /// P-256 point: a leading byte other than `0x02` or `0x03`, or no point
-    /// on the curve (§9.5, point validation).
+    /// A 33-byte key in field 8, 9 or 10, or a host wrapping key in field
+    /// 10, that is not a valid compressed P-256 point: a leading byte other
+    /// than `0x02` or `0x03`, or no point on the curve (§9.5, point
+    /// validation).
     #[error("a key is not a valid compressed P-256 point")]
     InvalidPoint {
         /// The key.
@@ -221,6 +222,13 @@ pub enum ContentDefect {
     TwoCurrentInRole {
         /// The role.
         role: KeyRole,
+    },
+    /// A `Host` entry whose `host_wrap_key` equals a key the snapshot lists
+    /// or another entry's `host_wrap_key` (§9.7.4.2 R3 indicators).
+    #[error("a host wrapping key repeats a key or another host wrapping key")]
+    HostWrapKeyNotDistinct {
+        /// The repeated wrapping key.
+        wrap_key: [u8; 33],
     },
     /// A service-key role other than `Active`, the one registered value.
     #[error("the service-key role is {role:?}")]
@@ -279,6 +287,23 @@ pub enum ContentDefect {
         installed: KeyRole,
         /// The role the snapshot lists.
         listed: KeyRole,
+    },
+    /// A `Host` entry whose `host_wrap_key` differs from the one listed when
+    /// its key was installed (§9.7.4.2 R3 indicators). A new wrapping key
+    /// takes a new host key, which is a rotation.
+    #[error("a host key is listed with a wrapping key other than its installed one")]
+    HostWrapKeyChanged {
+        /// The host key.
+        key: [u8; 33],
+    },
+    /// A `Host` entry an event installs whose `host_wrap_key` an earlier
+    /// event on the chain listed (§9.7.4.2 R3 indicators): a wrapping key
+    /// whose private half a dropped host key's custody held is never armed
+    /// again.
+    #[error("an installed host entry reuses a wrapping key an earlier event listed")]
+    HostWrapKeyReused {
+        /// The reused wrapping key.
+        wrap_key: [u8; 33],
     },
     /// A key installed by a second event.
     #[error("a key an earlier event installed is installed again")]

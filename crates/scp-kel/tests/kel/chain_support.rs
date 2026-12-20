@@ -436,6 +436,14 @@ pub const fn current(key: [u8; 33], role: KeyRole) -> KeyEntry {
     entry(key, role, KeyCondition::Current)
 }
 
+/// A `Host` entry listing `key` with its wrapping key `wrap`.
+pub const fn host(key: [u8; 33], wrap: [u8; 33], condition: KeyCondition) -> KeyEntry {
+    KeyEntry {
+        host_wrap_key: Some(wrap),
+        ..entry(key, KeyRole::Host, condition)
+    }
+}
+
 /// A snapshot over `keys` with Vector 41's witness set, an interval of
 /// 3600, the `Active` service role and no delegator.
 pub fn snapshot(keys: Vec<KeyEntry>, root_threshold: u32) -> Result<KeyStateSnapshot, Error> {

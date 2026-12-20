@@ -9,9 +9,9 @@
 
 use std::sync::Arc;
 
-use scp_did::{Identifier, KeyRole};
+use scp_did::Identifier;
 
-use super::chain::{ChainEvent, ValidatedChain};
+use super::chain::{ChainEvent, Installation, ValidatedChain};
 use super::change::{ChangeEffect, SignerGroupSpec};
 use super::content::{Applied, Position, chain_event, check_content, reveal_key_set, root_key_set};
 use super::defect::{ContentDefect, EventDefect, InceptionDefect};
@@ -36,7 +36,7 @@ pub(super) enum Signing {
 /// A unit that passed every step it runs, with what it adds to the chain.
 pub(super) struct Accepted {
     pub(super) event: ChainEvent,
-    pub(super) installed: Vec<([u8; 33], KeyRole)>,
+    pub(super) installed: Vec<([u8; 33], Installation)>,
     pub(super) fixed: Vec<[u8; 32]>,
     pub(super) revealed: Vec<[u8; 33]>,
     /// The signed preimage, separator included, as received.
@@ -353,6 +353,7 @@ mod tests {
     use scp_crypto::p256::{P256SecretKey, SeedLabel};
     use scp_did::{
         CommitmentEntry, CustodyType, FixedCommitment, KeyAlgorithm, KeyCondition, KeyEntry,
+        KeyRole,
     };
 
     use super::*;
