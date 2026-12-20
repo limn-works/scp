@@ -1264,12 +1264,14 @@ pub enum IdentityError {
     /// nothing was published (`09-security-model.md` §9.7.4.2 R10).
     NoPendingSignature { event_digest: [u8; 32] },
     /// SCP-IDENT-1121. The method of the next-set custody `create` was
-    /// handed does not conform on the config's `CustodyProfile`, while
-    /// another method is offered on that profile, so `create` generated no
-    /// key (`09-security-model.md` §9.7.4.1 item 4, "Method by profile").
-    /// The caller changes its next-set custody to a method the profile
-    /// offers. Where no method is offered on the profile, `create` returns
-    /// `NoIndependentSubstrate` instead.
+    /// handed is not admitted on the config's `CustodyProfile`, while
+    /// another method is admitted on that profile, shipped or
+    /// caller-supplied, so `create` generated no key
+    /// (`09-security-model.md` §9.7.4.1 item 4, "Method by profile"). On
+    /// `Headless` the floor rule of §9.7.4.1 item 4, "The headless floor in
+    /// a set", decides the code. The caller changes its next-set custody to
+    /// a method the profile admits. Where no method is admitted on the
+    /// profile, `create` returns `NoIndependentSubstrate` instead.
     MethodNotOfferedOnProfile,
     /// SCP-IDENT-1122. `abandon_unfinished` named a creation for which the
     /// store holds no creation record (`17-persistence-and-storage.md`
