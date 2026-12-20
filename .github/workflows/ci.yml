@@ -5480,10 +5480,13 @@ jobs:
 
   # Builds in the pypa manylinux_2_28 aarch64 image build-matrix.yml's
   # python-wheels-linux job names, with the same mounts; that job's comment states
-  # what each input is and why the mounts are read-only.
+  # what each input is and why the mounts are read-only. The `rust` output also
+  # selects it: any crate linked into the extension can call a newer C library
+  # function and raise the wheel's glibc floor, which only loading the wheel in
+  # this image detects.
   native-c-manylinux-aarch64:
     needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
+    if: github.event_name == 'pull_request' && (needs.changes.outputs.native-c == 'true' || needs.changes.outputs.rust == 'true')
     name: Native C / Python wheel (manylinux_2_28 aarch64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90

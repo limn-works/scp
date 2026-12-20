@@ -885,6 +885,10 @@ PULL_REQUEST_ONLY_FILTER_JOBS = ("fix-round-check-selftest",)
 # needs that.
 NATIVE_C_JOBS = ("native-c-manylinux-aarch64", "native-c-universal2", "native-c-windows")
 PULL_REQUEST_ONLY_FILTER_JOBS += NATIVE_C_JOBS
+# The native-c job the `rust` output also selects: loading the wheel in the
+# manylinux_2_28 image is what detects a crate raising the wheel's glibc floor,
+# and any crate linked into the extension can.
+RUST_NATIVE_C_JOBS = ("native-c-manylinux-aarch64",)
 
 # The job the `sqlite-exit` output selects, with `if: github.event_name != 'push' &&
 # needs.changes.outputs.sqlite-exit == 'true'`: it runs the Windows exit-fence test,
@@ -1033,8 +1037,8 @@ RUST_ONLY_RUNS = {
     "uniffi-cdylib-linux": True,
     "xcframework": True,
 } | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(NATIVE_C_JOBS, False) | dict.fromkeys(
-    SQLITE_EXIT_JOBS, False
-)
+    RUST_NATIVE_C_JOBS, True
+) | dict.fromkeys(SQLITE_EXIT_JOBS, False)
 DOCS_ONLY_RUNS = dict.fromkeys(RUST_ONLY_RUNS, False)
 # A Rust-only pull request skips the four macOS bridge jobs, while a Rust-only
 # merge_group run runs all four and a Rust-only push runs the two producers among
