@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use scp_kel::{
     Continuation, EncodedPreimage, EventPreimage, InceptionFields, KeyStateFields,
     KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState, RetainedChain,
-    RetainedLog, SignatureForm, SignerGroup, SourceExhaustion, SourceOrigin, SourceRead, classify,
+    RetainedLog, SignatureForm, SignerGroup, SourceExhaustion, SourceRead, classify,
     encode_preimage, prerotation_commitment,
 };
 use sha2::{Digest, Sha256};
@@ -205,7 +205,7 @@ impl Identity {
         let reads: Vec<SourceRead> = listed
             .iter()
             .map(|url| SourceRead {
-                origin: SourceOrigin::Node(url.clone()),
+                url: url.clone(),
                 units: self.units.clone(),
                 exhaustion: SourceExhaustion::Exhausted,
             })
@@ -215,6 +215,7 @@ impl Identity {
             held: None,
             reads: &reads,
             listed: &listed,
+            own_nodes: &HashSet::new(),
             now: SystemTime::now(),
         })?;
         match classification.verdict {

@@ -24,7 +24,7 @@ use super::fixtures::{
 use super::{Branch, ChainPairing, Error, Keys, Kind, chain_of, pair_chains, v41_digest};
 use crate::{
     Classification, ClassifyError, InconclusiveCause, ResolutionInput, ResolutionVerdict,
-    ResolvedState, SequenceRange, SourceExhaustion, SourceOrigin, SourceRead, classify, replay,
+    ResolvedState, SequenceRange, SourceExhaustion, SourceRead, classify, replay,
 };
 use scp_did::{EntryRole, KeyCondition, KeyEntry};
 
@@ -38,11 +38,6 @@ fn now() -> Result<SystemTime, Error> {
 /// The canonical URL of the test node `name`.
 fn url(name: &str) -> Result<NodeUrl, Error> {
     Ok(NodeUrl::new(&format!("wss://{name}.example/scp/v1"))?)
-}
-
-/// The node `name` reached over the network.
-fn origin(name: &str) -> Result<SourceOrigin, Error> {
-    Ok(SourceOrigin::Node(url(name)?))
 }
 
 /// The accepted node list [`run_for`] passes: nodes `a` to `d`. Every other
@@ -65,7 +60,7 @@ fn source(
         }
     }
     Ok(SourceRead {
-        origin: origin(name)?,
+        url: url(name)?,
         units,
         exhaustion,
     })
@@ -86,6 +81,24 @@ fn floor_sources(branches: &[&Branch]) -> Result<Vec<SourceRead>, Error> {
     ])
 }
 
+/// `classify` over [`listed`], for a verifier that runs the nodes at
+/// `own_nodes`.
+fn run_own(
+    held: Option<&RetentionSet>,
+    reads: &[SourceRead],
+    own_nodes: &HashSet<NodeUrl>,
+) -> Result<Classification, Error> {
+    Ok(classify(ResolutionInput {
+        identifier: fixtures::identifier(V41_IDENTIFIER)?,
+        held,
+        reads,
+        listed: &listed()?,
+        own_nodes,
+        now: now()?,
+    })?)
+}
+
+/// `classify` over [`listed`], for a verifier that runs no node.
 fn run_for(
     identifier: Identifier,
     held: Option<&RetentionSet>,
@@ -96,6 +109,7 @@ fn run_for(
         held,
         reads,
         listed: &listed()?,
+        own_nodes: &HashSet::new(),
         now: now()?,
     })?)
 }
@@ -270,7 +284,7 @@ fn a_url_outside_the_list_counts_toward_no_floor() -> TestResult {
 ///
 /// Mutant (run, then restored): `below_floor` collects the exhausted URLs
 /// into a `Vec`, so each read counts and the chain is adopted. A dedup on
-/// the caller's spelling cannot be written: `SourceOrigin` holds only the
+/// the caller's spelling cannot be written: `SourceRead.url` holds only the
 /// canonical `NodeUrl`.
 #[test]
 fn the_floor_counts_one_canonical_url_however_spelled() -> TestResult {
@@ -278,7 +292,7 @@ fn the_floor_counts_one_canonical_url_however_spelled() -> TestResult {
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
     let read = |spelling: &str| -> Result<SourceRead, Error> {
         Ok(SourceRead {
-            origin: SourceOrigin::Node(NodeUrl::new(spelling)?),
+            url: NodeUrl::new(spelling)?,
             units: o.base.units.clone(),
             exhaustion: SourceExhaustion::Exhausted,
         })
@@ -298,43 +312,64 @@ fn the_floor_counts_one_canonical_url_however_spelled() -> TestResult {
     Ok(())
 }
 
-/// R11: "A resolver that runs a node counts its own store toward no floor"
-/// (`03-identity.md` §3.10.10 step 5), even where the accepted list names
-/// that node's URL. Two listed nodes and the own store at listed node `c`
-/// stay below the floor, and the own store's chain still feeds the ranking
-/// once a third listed node meets it.
+/// R11: "A verifier that runs a node counts its own store toward no floor"
+/// (`09-security-model.md` §9.7.4.2), even where the accepted list names
+/// that node's URL and the verifier reached it as an ordinary read. Two
+/// listed nodes and the verifier's own listed node `c` stay below the floor
+/// with two reached; a verifier that runs no node counts all three.
 ///
-/// Mutant (run, then restored): `floor_url` counts the own store's URL
-/// like a reached node's, so the read is adopted.
+/// Mutants (each run, then restored): `below_floor` drops the `own_nodes`
+/// filter from the served count, so the read is adopted; it drops it from
+/// the reached count, so three are reached.
 #[test]
-fn the_own_store_counts_toward_no_floor_even_when_listed() -> TestResult {
+fn an_own_node_counts_toward_no_floor_even_when_listed() -> TestResult {
     let mut keys = Keys::new()?;
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
-    let own = SourceRead {
-        origin: SourceOrigin::OwnStore(url("c")?),
-        units: o.base.units.clone(),
-        exhaustion: SourceExhaustion::Exhausted,
-    };
-    assert!(listed()?.contains(own.origin.url()));
-    let result = run(
-        None,
-        &[exhausted("a", &[&o])?, exhausted("b", &[&o])?, own.clone()],
-    )?;
+    let reads = [
+        exhausted("a", &[&o])?,
+        exhausted("b", &[&o])?,
+        exhausted("c", &[&o])?,
+    ];
+    let own_nodes = HashSet::from([url("c")?]);
+    assert!(listed()?.contains(&url("c")?));
+    let result = run_own(None, &reads, &own_nodes)?;
     assert_eq!(result.verdict, below_floor(2, 2));
     assert!(result.retention.is_none());
-    let met = run(
-        None,
-        &[
-            exhausted("a", &[&o])?,
-            exhausted("b", &[&o])?,
-            exhausted("d", &[&o])?,
-            own,
-        ],
-    )?;
     assert_eq!(
-        met.verdict,
+        run_own(None, &reads, &HashSet::new())?.verdict,
         ResolutionVerdict::Adopted {
             head: o.head(),
+            baseline_decreased: false,
+        }
+    );
+    Ok(())
+}
+
+/// An own node's read counts toward no floor but feeds R6's ranking as any
+/// served chain does (`09-security-model.md` §9.7.4.2 R11): the verifier's
+/// own listed node `c` serves `o2`, `o` extended by one `KeyState`, which
+/// only it holds, and listed nodes `a`, `b` and `d` serve `o`. The floor is
+/// met by `a`, `b` and `d`, and `o2` wins.
+///
+/// Mutant (run, then restored): `classify` drops every read at an own
+/// node before it ranks, so `o` is adopted.
+#[test]
+fn an_own_node_feeds_the_ranking() -> TestResult {
+    let mut keys = Keys::new()?;
+    let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
+    let mut o2 = o.clone();
+    o2.push(&mut keys, Kind::KeyState, 0)?;
+    let reads = [
+        exhausted("a", &[&o])?,
+        exhausted("b", &[&o])?,
+        exhausted("d", &[&o])?,
+        exhausted("c", &[&o2])?,
+    ];
+    let result = run_own(None, &reads, &HashSet::from([url("c")?]))?;
+    assert_eq!(
+        result.verdict,
+        ResolutionVerdict::Adopted {
+            head: o2.head(),
             baseline_decreased: false,
         }
     );
@@ -353,9 +388,9 @@ fn an_invalid_inception_from_any_source_is_invalid() -> TestResult {
     preimage.signer_groups = vec![group(&[0, 0])];
     let forged = sign_inception(&Ring::new()?, &preimage)?;
     let identifier = identifier_of(signed_of(&forged)?);
-    let a = origin("a")?;
+    let a = url("a")?;
     let serving = |exhaustion| SourceRead {
-        origin: a.clone(),
+        url: a.clone(),
         units: vec![forged.clone()],
         exhaustion,
     };
@@ -387,7 +422,7 @@ fn no_inception_anywhere_is_missing_events() -> TestResult {
     let mut keys = Keys::new()?;
     let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
     let headless = SourceRead {
-        origin: origin("a")?,
+        url: url("a")?,
         units: o.base.units.iter().skip(1).cloned().collect(),
         exhaustion: SourceExhaustion::Exhausted,
     };
@@ -503,7 +538,7 @@ fn vector_54_beats_vector_55_in_either_order_through_classify() -> TestResult {
         let mut units = first.units.clone();
         units.extend(second.units.iter().skip(1).cloned());
         let read = SourceRead {
-            origin: origin("a")?,
+            url: url("a")?,
             units,
             exhaustion: SourceExhaustion::Exhausted,
         };
@@ -535,15 +570,12 @@ fn vector_54_beats_vector_55_in_either_order_through_classify() -> TestResult {
 fn resolved_state_accessors_on_vector_41_50() -> TestResult {
     let v50 = v41_v50()?;
     let chain = chain_of(&v50)?;
-    let read = |origin: SourceOrigin| SourceRead {
-        origin,
+    let read = |url: NodeUrl| SourceRead {
+        url,
         units: v50.units.clone(),
         exhaustion: SourceExhaustion::Exhausted,
     };
-    let result = run(
-        None,
-        &[read(origin("a")?), read(origin("b")?), read(origin("c")?)],
-    )?;
+    let result = run(None, &[read(url("a")?), read(url("b")?), read(url("c")?)])?;
     let state = key_state(&result)?;
     let replayed = replay(&chain);
     assert_eq!(state.identifier(), &fixtures::identifier(V41_IDENTIFIER)?);
@@ -582,15 +614,12 @@ fn resolved_state_reads_the_earlier_active_after_a_rotation() -> TestResult {
     let head = digest_of(signed_of(&unit)?);
     let mut units = base.units.clone();
     units.push(unit);
-    let read = |origin: SourceOrigin| SourceRead {
-        origin,
+    let read = |url: NodeUrl| SourceRead {
+        url,
         units: units.clone(),
         exhaustion: SourceExhaustion::Exhausted,
     };
-    let result = run(
-        None,
-        &[read(origin("a")?), read(origin("b")?), read(origin("c")?)],
-    )?;
+    let result = run(None, &[read(url("a")?), read(url("b")?), read(url("c")?)])?;
     let state = key_state(&result)?;
     assert_eq!(state.head_digest(), head);
     let current_active = |keys: &[KeyEntry]| -> Vec<[u8; 33]> {
@@ -1165,6 +1194,7 @@ fn held_set_of_another_identifier_is_refused() -> TestResult {
         held: Some(&held),
         reads: &reads,
         listed: &listed()?,
+        own_nodes: &HashSet::new(),
         now: now()?,
     });
     assert_eq!(
@@ -1260,19 +1290,16 @@ fn worked_example_2_copied_pre_rotation_key_against_intact_root() -> TestResult 
     let copy = Branch::of(&mut keys, &[Kind::Lost], 1)?;
     let mut units = v54.units;
     units.extend(copy.base.units.iter().skip(1).cloned());
-    let read = |origin: SourceOrigin| SourceRead {
-        origin,
+    let read = |url: NodeUrl| SourceRead {
+        url,
         units: units.clone(),
         exhaustion: SourceExhaustion::Exhausted,
     };
     let held = RetentionSet::new(RetentionBasis::Accepted(controller.clone()));
-    let baselined = run(Some(&held), &[read(origin("a")?)])?;
+    let baselined = run(Some(&held), &[read(url("a")?)])?;
     assert_eq!(baselined.verdict, ResolutionVerdict::Confirmed);
     assert_eq!(suffix_heads(retention(&baselined)?), vec![copy.head()]);
-    let first = run(
-        None,
-        &[read(origin("a")?), read(origin("b")?), read(origin("c")?)],
-    )?;
+    let first = run(None, &[read(url("a")?), read(url("b")?), read(url("c")?)])?;
     assert_eq!(
         first.verdict,
         ResolutionVerdict::Adopted {
@@ -1358,7 +1385,7 @@ fn a_key_state_extending_the_baseline_is_adopted_without_a_rank() -> TestResult 
         ChainPairing::RightPrefixOfLeft
     );
     let read = SourceRead {
-        origin: origin("a")?,
+        url: url("a")?,
         units: v50.units,
         exhaustion: SourceExhaustion::Exhausted,
     };
