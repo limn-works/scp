@@ -410,6 +410,11 @@ jobs:
               # `scaffold-typescript-web-check` fail to link without it. A `[build]`
               # stanza added there would change what every other lane compiles.
               - '.cargo/**'
+              # Git applies its attributes to every file of every checkout, so this file
+              # decides the bytes each lane reads: a line that turns on text conversion
+              # rewrites LF as CRLF on a Windows runner, which breaks every test that
+              # pins a file's digest.
+              - '.gitattributes'
               # The step every Rust job runs before its first cargo command: it installs
               # the channel `rust-toolchain.toml` names with the job's components and
               # targets and makes it the checkout's override, so a change to it decides

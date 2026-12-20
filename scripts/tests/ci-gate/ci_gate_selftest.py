@@ -3930,6 +3930,41 @@ def check_client_uploads(documents: list[tuple[Path, dict]]) -> None:
     )
 
 
+# CRITERION for line_ending_gaps: `.gitattributes` at the repository root has an
+# effective line `* -text`, and no line sets a `text`, `eol` or `crlf` attribute, so
+# every checkout holds each file's bytes as the index stores them, Windows
+# included (Git for Windows sets core.autocrlf=true system-wide).
+def line_ending_gaps(text: str | None) -> list[str]:
+    if text is None:
+        return [".gitattributes is absent, so core.autocrlf rewrites line endings on a Windows checkout"]
+    lines = [line.split("#", 1)[0].split() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    gaps = []
+    if ["*", "-text"] not in lines:
+        gaps.append(".gitattributes has no line `* -text`")
+    for line in lines:
+        for attr in line[1:]:
+            if re.fullmatch(r"!?(text|eol|crlf)(=.*)?", attr):
+                gaps.append(f".gitattributes line {' '.join(line)!r} sets {attr}, which converts line endings")
+    return gaps
+
+
+def check_line_endings() -> None:
+    path = REPO / ".gitattributes"
+    gaps = line_ending_gaps(path.read_text() if path.exists() else None)
+    check("every checkout holds the index's bytes: `* -text`, and no text, eol or crlf attribute", not gaps, "\n".join(gaps))
+    for label, text in (
+        ("an absent file", None),
+        ("a file without `* -text`", "*.json binary\n"),
+        ("`* text=auto eol=lf`", "* text=auto eol=lf\n"),
+        ("`* -text` then `*.json text`", "* -text\n*.json text\n"),
+        ("`* -text` then `*.bat eol=crlf`", "* -text\n*.bat eol=crlf\n"),
+        ("`* -text` commented out", "# * -text\n"),
+    ):
+        check(f"line-endings reports {label}", bool(line_ending_gaps(text)), f"{text!r}")
+    check("line-endings accepts `* -text` with comments", line_ending_gaps("# why\n* -text  # note\n") == [], "")
+
+
 def cargo_doc_commands(doc: dict) -> list[tuple[str, str]]:
     """Return (job_id, command) for every `cargo doc` a workflow's steps run."""
     found = []
@@ -15883,6 +15918,11 @@ def run_client_upload(inputs: Inputs) -> None:
     check_client_uploads(inputs.documents)
 
 
+def run_line_endings(inputs: Inputs) -> None:
+    print("line-endings — a checkout on any platform holds the bytes the index stores")
+    check_line_endings()
+
+
 def run_downloaded_module(inputs: Inputs) -> None:
     workflow = inputs.workflow
     print(
@@ -17056,6 +17096,7 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
     "release-test-features": run_release_test_features,
     "empty-input": run_empty_input,
     "client-upload": run_client_upload,
+    "line-endings": run_line_endings,
     "downloaded-module": run_downloaded_module,
     "downloaded-addon": run_downloaded_addon,
     "retention": run_retention,
@@ -17121,6 +17162,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "release-test-features",
         "empty-input",
         "client-upload",
+        "line-endings",
         "downloaded-module",
         "downloaded-addon",
         "retention",

@@ -1,0 +1,7 @@
+# Git writes every file to a checkout exactly as the index holds it, on every
+# platform. Git for Windows sets core.autocrlf=true system-wide, so without this
+# line a Windows checkout rewrites LF as CRLF, and a test that pins a file's
+# SHA-256 (the vendored Wycheproof vectors in crates/scp-crypto/tests/wycheproof)
+# reads different bytes there than on Linux and macOS. Check `line-endings` of
+# scripts/tests/ci-gate/ci_gate_selftest.py fails a line that sets text, eol or crlf.
+* -text
