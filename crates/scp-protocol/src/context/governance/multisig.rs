@@ -607,7 +607,7 @@ impl GovernanceEngine for ThresholdEngine {
         super::invalidate_in(&mut self.proposals, proposal_id, reason)
     }
 
-    fn discard_votes_of(&mut self, voter: &DID) {
+    fn discard_votes_of_departed_signer(&mut self, voter: &DID) {
         for proposal in self.proposals.values_mut() {
             if proposal.status.is_pending() {
                 proposal.approvals.retain(|v| v.voter_did != *voter);
@@ -858,7 +858,7 @@ mod tests {
             ProposalStatus::Pending,
             "carol's earlier vote does not count once she leaves the signer set"
         );
-        engine.discard_votes_of(&carol());
+        engine.discard_votes_of_departed_signer(&carol());
         assert!(
             engine
                 .get_proposal(&pid)
@@ -866,7 +866,7 @@ mod tests {
                 .approvals
                 .iter()
                 .all(|v| v.voter_did != carol()),
-            "discard_votes_of drops carol's vote"
+            "discard_votes_of_departed_signer drops carol's vote"
         );
         let refused = engine.approve(&pid, &carol(), &after, &sk_carol());
         assert!(matches!(refused, Err(GovernanceError::NotEligible(_))));

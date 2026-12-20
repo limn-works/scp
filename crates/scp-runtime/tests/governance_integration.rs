@@ -5872,6 +5872,70 @@ struct EveryMember {
     sup: Arc<Supervisor>,
     clock: Arc<scp_clock::TestClock>,
     store: SnapshotStore,
+    /// While set, every event-log read fails, so an execute stops before its
+    /// first effect and leaves the proposal `Approved` (spec 17 §17.3).
+    fail_reads: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The production `MerkleEventLogProvider`, whose reads fail while
+/// `fail_reads` is set; appends always reach it.
+struct ReadFaultLog {
+    inner: scp_runtime_core::context::providers::MerkleEventLogProvider,
+    fail_reads: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl scp_runtime_core::context::builder::ContextEventLogProvider for ReadFaultLog {
+    async fn init_event_log(
+        &self,
+        id: &[u8; 32],
+    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+        self.inner.init_event_log(id).await
+    }
+    async fn append_event(
+        &self,
+        id: &[u8; 32],
+        event: scp_event_log::EventType,
+        actor: &str,
+        payload: scp_event_log::EventPayload,
+        timestamp_secs: u64,
+    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+        self.inner
+            .append_event(id, event, actor, payload, timestamp_secs)
+            .await
+    }
+    async fn append_event_after_side_effect(
+        &self,
+        id: &[u8; 32],
+        event: scp_event_log::EventType,
+        actor: &str,
+        payload: scp_event_log::EventPayload,
+        timestamp_secs: u64,
+    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+        self.inner
+            .append_event_after_side_effect(id, event, actor, payload, timestamp_secs)
+            .await
+    }
+    async fn destroy_event_log(
+        &self,
+        id: &[u8; 32],
+    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+        self.inner.destroy_event_log(id).await
+    }
+    fn release_event_log(&self, id: &[u8; 32]) {
+        self.inner.release_event_log(id);
+    }
+    fn event_log_entries(
+        &self,
+        id: &[u8; 32],
+    ) -> Result<Option<Vec<scp_event_log::Event>>, ContextError> {
+        if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ContextError::EventLogFailed(
+                "injected event log read failure".to_owned(),
+            ));
+        }
+        self.inner.event_log_entries(id)
+    }
 }
 
 /// The action under test.
@@ -5901,13 +5965,17 @@ impl EveryMember {
         use scp_runtime_core::context::providers::MerkleEventLogProvider;
         let clock = Arc::new(scp_clock::TestClock::new(EM_T0));
         let store = SnapshotStore::default();
+        let fail_reads = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sup = Supervisor::with_providers(
             Arc::new(NodeMlsFactory::new(
                 "did:dht:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_owned(),
                 Arc::new(scp_clock::SystemClock),
             )),
             Box::new(MockTransport::connected()),
-            Box::new(MerkleEventLogProvider::new()),
+            Box::new(ReadFaultLog {
+                inner: MerkleEventLogProvider::new(),
+                fail_reads: Arc::clone(&fail_reads),
+            }),
             mock_key_resolver(),
             Some(Box::new(store.clone())),
             None,
@@ -5920,7 +5988,12 @@ impl EveryMember {
             ),
             scp_runtime::domain_handlers(),
         );
-        Self { sup, clock, store }
+        Self {
+            sup,
+            clock,
+            store,
+            fail_reads,
+        }
     }
 
     /// Creates `ctx_id` with Alice as creator, a TTL unless `ttl` is false,
@@ -6494,9 +6567,9 @@ async fn a_member_added_while_pending_must_approve_too() {
 }
 
 /// A member who leaves while a proposal waits no longer counts: once Alice
-/// and Bob approved and Carol left, the next governance tick marks the
-/// proposal `Approved`, and a direct execute extends the deadline over Alice
-/// and Bob.
+/// and Bob approved and Carol left, the next governance tick approves the
+/// proposal and executes it over Alice and Bob, and a direct execute after
+/// that is answered as already executed.
 #[tokio::test(start_paused = true)]
 async fn a_member_who_leaves_while_pending_no_longer_counts() {
     let h = EveryMember::new();
@@ -6506,18 +6579,60 @@ async fn a_member_who_leaves_while_pending_no_longer_counts() {
         .leave_context(&handle, &carol(), &carol())
         .await
         .expect("Carol leaves");
+    assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Pending);
 
     fire_governance_tick().await;
-    assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Approved);
-    h.execute(ctx_id, &id)
-        .await
-        .expect("the direct execute runs");
     h.assert_executed(
         ctx_id,
         Subject::ExtendTtl,
         &[alice(), bob()],
         &before,
-        "after Carol left",
+        "after Carol left and the tick",
+    )
+    .await;
+    let again = h.execute(ctx_id, &id).await;
+    assert!(
+        matches!(&again, Err(ContextError::PermissionDenied(m)) if m.contains("already been executed")),
+        "got {again:?}"
+    );
+}
+
+/// A governed `RemoveMember` of the one member who had not approved lets the
+/// next governance tick execute the extension: the tick approves it and runs
+/// the execute the vote path runs, so the deadline rises by
+/// `additional_secs` with one `TtlExtended` leaf over Alice and Bob.
+#[tokio::test(start_paused = true)]
+async fn removing_the_last_holdout_lets_the_tick_execute_the_extension() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-remove-holdout";
+    let (_handle, id, _) = three_member_extension(&h, ctx_id, &[bob()]).await;
+    let removal = h
+        .propose(
+            ctx_id,
+            &alice(),
+            GovernanceAction::RemoveMember {
+                did: carol(),
+                reason: None,
+            },
+        )
+        .await
+        .expect("propose the removal");
+    assert_eq!(
+        removal.status,
+        ProposalStatus::Approved,
+        "the admin's removal executes when proposed"
+    );
+    let before = h.before(ctx_id).await;
+    assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Pending);
+    assert_eq!(before.snapshot.ttl_deadline_secs, Some(EM_T0 + EM_TTL_SECS));
+
+    fire_governance_tick().await;
+    h.assert_executed(
+        ctx_id,
+        Subject::ExtendTtl,
+        &[alice(), bob()],
+        &before,
+        "after the removal and one tick",
     )
     .await;
 }
@@ -6590,28 +6705,43 @@ async fn an_extension_short_of_an_approval_expires_with_its_window() {
     );
 }
 
-/// The executor re-checks the rule before the replay marker and invalidates
-/// a proposal that fails it, so it never executes later. Alice and Bob
-/// approved, Carol left, and the tick marked the proposal `Approved`; Carol is
-/// admitted again before anyone executes it. The direct execute is refused
-/// naming one missing approval of three; the proposal is `Invalidated`; the
-/// snapshot holds no replay marker and no conflict-tracking entry for it. The
-/// tick that approved it adds no conflict-tracking entry, so the removal of an
-/// entry is shown by the broadcast handler's tampered-action refusal, which
-/// runs the same refusal helper over a tracked proposal.
-/// After Carol leaves again a direct execute is still refused, and the
-/// deadline never moved.
+/// A departed member's approval leaves an `Approved` proposal that has not
+/// executed, and the executor re-checks the rule before the replay marker and
+/// invalidates a proposal that fails it, so it never executes later. Every
+/// member approved, but the execute Carol's approval started failed on an
+/// event-log read before any effect, so the proposal waits `Approved` and
+/// tracked for conflicts. Carol leaves and is admitted again: her approval left
+/// with her, so the direct execute is refused naming one missing approval of
+/// three; the proposal is `Invalidated`; the snapshot holds no replay marker
+/// and no conflict-tracking entry for it. After Carol leaves again a direct
+/// execute is still refused, and the deadline never moved.
 #[tokio::test(start_paused = true)]
 async fn a_refused_extension_never_executes_later() {
     let h = EveryMember::new();
     let ctx_id = "ctx-every-member-invalidated";
     let (handle, id, before) = three_member_extension(&h, ctx_id, &[bob()]).await;
+    h.fail_reads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = h.approve(ctx_id, &id, &carol()).await;
+    h.fail_reads
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        matches!(&failed, Err(ContextError::EventLogFailed(_))),
+        "the execute Carol's approval starts fails, got {failed:?}"
+    );
+    assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Approved);
+    assert!(
+        h.snapshot(ctx_id)
+            .await
+            .approved_proposals
+            .contains_key(&id),
+        "the approved proposal is tracked for conflicts"
+    );
+    assert!(h.new_leaves(ctx_id, &before).is_empty());
     h.sup
         .leave_context(&handle, &carol(), &carol())
         .await
         .expect("Carol leaves");
-    fire_governance_tick().await;
-    assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Approved);
     h.sup
         .test_insert_member(ctx_id, carol(), "member")
         .await
@@ -6689,6 +6819,7 @@ async fn an_action_the_context_can_never_execute_is_refused_at_proposal() {
         let ctx_id = format!("ctx-every-member-refused-{i}");
         h.create(&ctx_id, GovernanceModel::SingleAdmin, ttl, promotion, &[])
             .await;
+        let deadline = h.snapshot(&ctx_id).await.ttl_deadline_secs;
         let refused = h.propose(&ctx_id, &alice(), subject.action()).await;
         assert!(
             matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains(says)),
@@ -6705,11 +6836,231 @@ async fn an_action_the_context_can_never_execute_is_refused_at_proposal() {
         assert!(h.decision_leaves(&ctx_id).is_empty(), "{case}: no leaf");
         let snapshot = h.snapshot(&ctx_id).await;
         assert_eq!(snapshot.context_params.ttl.is_some(), ttl, "{case}");
-        if !ttl {
-            assert_eq!(
-                snapshot.ttl_deadline_secs, None,
-                "{case}: a context with no TTL keeps no deadline"
+        assert_eq!(snapshot.ttl_deadline_secs, deadline, "{case}: deadline");
+        assert_eq!(
+            snapshot.ttl_deadline_secs.is_some(),
+            ttl,
+            "{case}: a context keeps a deadline exactly when it has a TTL"
+        );
+    }
+}
+
+/// A vote cast at or after the voting deadline is refused before any tick
+/// marks the proposal `Expired`: Carol's approval, which would complete the
+/// set, and Bob's withdrawal both fail, the proposal stays `Pending`, and no
+/// leaf lands.
+#[tokio::test]
+async fn a_vote_at_the_deadline_is_refused_without_a_tick() {
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-late-vote";
+    let (_handle, id, before) = three_member_extension(&h, ctx_id, &[bob()]).await;
+    h.clock
+        .advance(scp_protocol::context::governance::every_member::SINGLE_ADMIN_VOTING_WINDOW_SECS);
+
+    let approval = h.approve(ctx_id, &id, &carol()).await;
+    assert!(
+        approval.is_err(),
+        "a late approval is refused, got {approval:?}"
+    );
+    let withdrawal = h.sup.withdraw_governance_vote(ctx_id, &id, &bob()).await;
+    assert!(
+        withdrawal.is_err(),
+        "a late withdrawal is refused, got {withdrawal:?}"
+    );
+    let proposal = h
+        .sup
+        .get_proposal(ctx_id, &id)
+        .await
+        .expect("the proposal is tracked");
+    assert_eq!(proposal.status, ProposalStatus::Pending);
+    assert_eq!(
+        proposal.approvals.len(),
+        2,
+        "Alice's and Bob's approvals stay"
+    );
+    assert!(h.new_leaves(ctx_id, &before).is_empty());
+    assert_eq!(
+        h.snapshot(ctx_id).await.ttl_deadline_secs,
+        before.snapshot.ttl_deadline_secs
+    );
+}
+
+/// The model still decides who may propose either action. Under
+/// `SingleAdmin`, Bob holds the `admin` role but is not the context's admin;
+/// under `Threshold`, Carol holds the `admin` role but is not a signer. Each
+/// holds `governance:propose`, and each is refused for both actions, with no
+/// proposal recorded and no leaf.
+#[tokio::test]
+async fn a_member_the_model_does_not_admit_cannot_propose_either_action() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let cases = [
+        (
+            "SingleAdmin, Bob not the admin",
+            GovernanceModel::SingleAdmin,
+            vec![(bob(), "admin")],
+            bob(),
+            "not the admin",
+        ),
+        (
+            "Threshold, Carol not a signer",
+            GovernanceModel::Threshold {
+                threshold: 2,
+                signers: vec![alice(), bob()],
+            },
+            vec![(bob(), "member"), (carol(), "admin")],
+            carol(),
+            "signer",
+        ),
+    ];
+    for (i, (case, governance, others, proposer, says)) in cases.into_iter().enumerate() {
+        let ctx_id = format!("ctx-every-member-proposer-{i}");
+        h.create(
+            &ctx_id,
+            governance,
+            true,
+            PromotionPolicy::Promotable,
+            &others,
+        )
+        .await;
+        for subject in [Subject::ExtendTtl, Subject::PromoteContext] {
+            let refused = h.propose(&ctx_id, &proposer, subject.action()).await;
+            assert!(
+                matches!(&refused, Err(ContextError::GovernanceFailed(m)) if m.contains(says)),
+                "{case}, {subject:?}: got {refused:?}"
             );
         }
+        assert!(
+            h.sup
+                .list_proposals(&ctx_id)
+                .await
+                .expect("list")
+                .is_empty(),
+            "{case}: no proposal is recorded"
+        );
+        assert!(h.decision_leaves(&ctx_id).is_empty(), "{case}: no leaf");
     }
+}
+
+/// A signer who leaves the signer set stays a member, so its approval of an
+/// `ExtendTtl` stays. `Threshold` 2 of Alice, Bob and Carol: Alice proposes an
+/// extension and Bob approves; a `RemoveSigner` of Bob, approved by Carol,
+/// executes; Carol's approval of the extension then executes it over all
+/// three, Bob included.
+#[tokio::test]
+async fn a_signer_removed_from_the_signer_set_keeps_its_extension_approval() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-remove-signer";
+    h.create(
+        ctx_id,
+        GovernanceModel::Threshold {
+            threshold: 2,
+            signers: vec![alice(), bob(), carol()],
+        },
+        true,
+        PromotionPolicy::NoPromotion,
+        &[(bob(), "member"), (carol(), "member")],
+    )
+    .await;
+    let extension = h
+        .propose(ctx_id, &alice(), Subject::ExtendTtl.action())
+        .await
+        .expect("propose the extension")
+        .proposal_id;
+    assert_eq!(
+        h.approve(ctx_id, &extension, &bob()).await.ok(),
+        Some(ProposalStatus::Pending)
+    );
+    let removal = h
+        .propose(
+            ctx_id,
+            &alice(),
+            GovernanceAction::RemoveSigner { did: bob() },
+        )
+        .await
+        .expect("propose the RemoveSigner")
+        .proposal_id;
+    assert_eq!(
+        h.approve(ctx_id, &removal, &carol()).await.ok(),
+        Some(ProposalStatus::Approved)
+    );
+    let before = h.before(ctx_id).await;
+    let role_state = &before.snapshot.role_state;
+    assert!(
+        !role_state.signers.contains(bob().as_ref()),
+        "Bob left the signer set"
+    );
+    assert!(
+        role_state.members.contains(bob().as_ref()),
+        "Bob stays a member"
+    );
+    assert_eq!(h.status(ctx_id, &extension).await, ProposalStatus::Pending);
+
+    assert_eq!(
+        h.approve(ctx_id, &extension, &carol()).await.ok(),
+        Some(ProposalStatus::Approved)
+    );
+    h.assert_executed(
+        ctx_id,
+        Subject::ExtendTtl,
+        &[alice(), bob(), carol()],
+        &before,
+        "after Carol, with Bob's approval kept",
+    )
+    .await;
+}
+
+/// An executed proposal is answered as already executed before any check
+/// that writes. Alice alone extends the TTL of her one-member context; Bob
+/// joins; a direct execute of the same proposal is refused as already
+/// executed, the proposal stays `Approved`, not `Invalidated`, and no second
+/// leaf lands.
+#[tokio::test]
+async fn an_executed_extension_stays_executed_when_a_member_joins() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-replay";
+    h.create(
+        ctx_id,
+        GovernanceModel::SingleAdmin,
+        true,
+        PromotionPolicy::NoPromotion,
+        &[],
+    )
+    .await;
+    let before = h.before(ctx_id).await;
+    let proposal = h
+        .propose(ctx_id, &alice(), Subject::ExtendTtl.action())
+        .await
+        .expect("propose");
+    assert_eq!(proposal.status, ProposalStatus::Approved);
+    h.assert_executed(
+        ctx_id,
+        Subject::ExtendTtl,
+        &[alice()],
+        &before,
+        "Alice alone",
+    )
+    .await;
+    let executed = h.before(ctx_id).await;
+    h.sup
+        .test_insert_member(ctx_id, bob(), "member")
+        .await
+        .expect("Bob joins");
+
+    let again = h.execute(ctx_id, &proposal.proposal_id).await;
+    assert!(
+        matches!(&again, Err(ContextError::PermissionDenied(m)) if m.contains("already been executed")),
+        "got {again:?}"
+    );
+    assert_eq!(
+        h.status(ctx_id, &proposal.proposal_id).await,
+        ProposalStatus::Approved
+    );
+    assert!(h.new_leaves(ctx_id, &executed).is_empty(), "no second leaf");
+    assert_eq!(
+        h.snapshot(ctx_id).await.ttl_deadline_secs,
+        executed.snapshot.ttl_deadline_secs
+    );
 }

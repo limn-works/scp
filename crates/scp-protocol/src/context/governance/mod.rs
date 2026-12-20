@@ -2258,13 +2258,16 @@ pub trait GovernanceEngine: Send + Sync {
     ) -> Result<Vec<GovernanceEvent>, GovernanceError>;
 
     /// Drop every vote `voter` cast on a pending proposal, without resolving
-    /// any (`RemoveSigner`, `RemoveInactiveSigner`). The next vote, withdrawal
-    /// or timeout tick resolves against the quorum in effect.
+    /// any, because `voter` left the signer set (`RemoveSigner`,
+    /// `ReconfigureGovernance`; ADR-031 §6). The next vote, withdrawal or
+    /// timeout tick resolves against the quorum in effect. A departure from
+    /// the membership is a different operation:
+    /// [`every_member::GovernanceEngines::discard_votes_of_departed_member`].
     ///
     /// # Default implementation
     ///
     /// Does nothing, for an engine with no signer set to remove from.
-    fn discard_votes_of(&mut self, voter: &DID) {
+    fn discard_votes_of_departed_signer(&mut self, voter: &DID) {
         let _ = voter;
     }
 

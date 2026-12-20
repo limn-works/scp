@@ -26,7 +26,7 @@ use scp_protocol::context::governance::mls_integration::{
 use scp_protocol::context::governance::{
     AccessScope, ApprovalEligibility, GovernanceAction, GovernanceContext, GovernanceEngine as _,
     GovernanceEvent, GovernanceProposal, ProposalId, ProposalStatus, ProposeIntent, PruningPolicy,
-    VoteIntent, VoteType, every_member, signed_vote,
+    VoteIntent, VoteType, signed_vote,
 };
 use scp_protocol::context::membership::ContextEvent;
 use scp_protocol::context::outlets::interface::OutletInterface;
@@ -2460,14 +2460,16 @@ pub async fn execute_remove_signer(
         Ok(())
     })
     .await?;
-    // The removed signer's votes leave every pending proposal (ADR-031 §6).
-    // The tally counts only the quorum's voting signers, so they no longer
-    // count either way; pending proposals are engine memory, not snapshot
+    // The removed signer's votes leave every pending proposal of the model
+    // engine (ADR-031 §6). The tally counts only the quorum's voting signers,
+    // so they no longer count either way. The signer stays a member, so its
+    // approval of an `ExtendTtl` or `PromoteContext` stays (spec 07 §7.3.1.1
+    // step 1.4); pending proposals are engine memory, not snapshot
     // state, so this rides the Class-C view.
     cell.class_c_view()
         .governance_class_c_mut()
         .engine_mut()
-        .discard_votes_of(did);
+        .discard_votes_of_departed_signer(did);
     deps.event_log
         .append_context_event(
             scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
@@ -2915,7 +2917,7 @@ pub async fn execute_promote_context(
     // active-state guard reads through the cell's `Deref` before the commit;
     // `execute_governance_action` already re-checked the promotion policy and
     // every current member's approval before the replay marker
-    // (`every_member::check_context_admits`, `check_every_member_approved`).
+    // (`GovernanceAction::check_context_admits`, `check_every_member_approved`).
     // The `ttl` / `handle` mutations ride the
     // fail-closed persist via `view.rest_mut()`. The `ContextPromoted` leaf is
     // appended AFTER the durable persist succeeds, and remains only a RECORD (it
@@ -3283,7 +3285,7 @@ pub async fn execute_reconfigure_governance(
         cell.class_c_view()
             .governance_class_c_mut()
             .engine_mut()
-            .discard_votes_of(did);
+            .discard_votes_of_departed_signer(did);
     }
     deps.event_log
         .append_context_event(
@@ -4223,7 +4225,7 @@ pub async fn propose_governance_action_inner(
     // An `ExtendTtl` or `PromoteContext` the context's params can never let
     // execute is refused before it is recorded, for the same reason: no
     // member spends an approval on it (spec 07 §7.3.1.1 step 1.6).
-    every_member::check_context_admits(&action, cell.handle.params())?;
+    action.check_context_admits(cell.handle.params())?;
     let intent = cell
         .governance()
         .engine
@@ -4746,88 +4748,18 @@ pub async fn vote_on_proposal_inner(
         VoteIntent::NoOp(status) => (status, Vec::new(), resolved_bootstrap),
     };
 
-    let proposal_for_execution = if status == ProposalStatus::Approved {
-        cell.governance().engine.get_proposal(proposal_id).cloned()
-    } else {
-        None
-    };
-
-    let conflict_events = proposal_for_execution
-        .as_ref()
-        .map_or_else(Vec::new, |proposal| {
-            detect_and_handle_conflicts(cell, deps, proposal)
-        });
-
-    // Emit conflict events to the event log.
-    if !conflict_events.is_empty() {
-        let context_id_bytes = context_id_to_bytes(context_id);
-        // Conflict detected/resolved deterministically while processing this
-        // approved proposal: the convergent leaf timestamp is the proposal's
-        // signed `created_at` (§7.3.1, §9.9.3).
-        let conflict_ts = proposal_for_execution.as_ref().map_or(0, |p| p.created_at);
-        let mut conflict_event_count: u64 = 0;
-        for event in &conflict_events {
-            match event {
-                GovernanceEvent::ConflictDetected { .. } => {
-                    deps.event_log
-                        .append_context_event(
-                            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-                            &context_id_bytes,
-                            scp_event_log::EventType::GovernanceConflictDetected,
-                            voter_did.as_ref(),
-                            conflict_ts,
-                        )
-                        .await?;
-                    conflict_event_count += 1;
-                }
-                GovernanceEvent::ConflictResolved { .. } => {
-                    deps.event_log
-                        .append_context_event(
-                            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-                            &context_id_bytes,
-                            scp_event_log::EventType::GovernanceConflictResolved,
-                            voter_did.as_ref(),
-                            conflict_ts,
-                        )
-                        .await?;
-                    conflict_event_count += 1;
-                }
-                _ => {}
-            }
-        }
-        if conflict_event_count > 0 {
-            *cell.class_c_view().checkpoint_events_since_mut() += conflict_event_count;
-        }
-    }
-
-    let invalidated_by_conflict = conflict_events.iter().any(|e| {
-        matches!(e, GovernanceEvent::ConflictResolved { loser_id, .. } if *loser_id == *proposal_id)
-    });
-
-    // A freeze, standing or set by the conflict detection above, holds the
-    // execution back.
-    let in_freeze = cell.governance().freeze.is_some();
-    if let Some(proposal) =
-        proposal_for_execution.filter(|_| !in_freeze && !invalidated_by_conflict)
-    {
-        // The top `state` borrow has ended (NLL); hand the cell to the execute
-        // path so the governance leaves it reaches can later migrate.
-        //
-        // Quorum-approval path: the executor is THIS voter — the member
-        // whose approval crossed quorum and therefore committed the action
-        // (ADR-031 §7.3.1 "committing member"). This is the divergence-
-        // causing path: stamping the proposer here (the old behavior) made
-        // the leaf diverge whenever proposer != quorum-crossing
-        // voter.
-        Box::pin(execute_governance_action(
+    if status == ProposalStatus::Approved {
+        // Quorum-approval path: the executor is THIS voter — the member whose
+        // approval crossed quorum and therefore committed the action (ADR-031
+        // §7.3.1 "committing member"). Stamping the proposer here made the
+        // leaf diverge whenever proposer != quorum-crossing voter.
+        Box::pin(execute_approved_proposal(
             cell,
             deps,
             context_id,
-            &proposal.proposal_id,
+            proposal_id,
+            voter_did,
             Some(voter_did),
-            // The quorum-approval path never carries an invitee KeyPackage
-            // (deferred governed invite is issue #2027).
-            None,
             bootstrap,
         ))
         .await?;
@@ -4838,6 +4770,90 @@ pub async fn vote_on_proposal_inner(
     scp_runtime_core::context::snapshot::persist_state_best_effort(&*cell, deps, context_id).await;
 
     Ok((status, events))
+}
+
+/// Runs conflict detection on the `Approved` proposal `proposal_id`, then
+/// executes it unless a governance freeze holds it back or the conflict
+/// detection made it the loser.
+///
+/// Every path that leaves a proposal `Approved` runs this step: a vote that
+/// completes the approval set (`vote_on_proposal_inner`) and the governance
+/// timeout tick, which resolves a proposal when a voter departs
+/// (`evaluate_governance_timeouts`). `actor_did` signs the conflict leaves;
+/// `executor` is the committing voter, or `None` for the tracked proposer
+/// that `execute_governance_action` resolves (ADR-031 §8).
+///
+/// # Errors
+///
+/// Returns the error of a conflict-leaf append or of
+/// `execute_governance_action`.
+pub async fn execute_approved_proposal(
+    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+    deps: &ActorDeps,
+    context_id: &str,
+    proposal_id: &ProposalId,
+    actor_did: &DID,
+    executor: Option<&DID>,
+    bootstrap: Option<MigrationBootstrap>,
+) -> Result<(), ContextError> {
+    let Some(proposal) = cell.governance().engine.get_proposal(proposal_id).cloned() else {
+        drop(bootstrap);
+        return Ok(());
+    };
+    let conflict_events = detect_and_handle_conflicts(cell, deps, &proposal);
+
+    // Conflict detected/resolved deterministically while processing this
+    // approved proposal: the convergent leaf timestamp is the proposal's
+    // signed `created_at` (§7.3.1, §9.9.3).
+    let context_id_bytes = context_id_to_bytes(context_id);
+    let mut conflict_event_count: u64 = 0;
+    for event in &conflict_events {
+        let event_type = match event {
+            GovernanceEvent::ConflictDetected { .. } => {
+                scp_event_log::EventType::GovernanceConflictDetected
+            }
+            GovernanceEvent::ConflictResolved { .. } => {
+                scp_event_log::EventType::GovernanceConflictResolved
+            }
+            _ => continue,
+        };
+        deps.event_log
+            .append_context_event(
+                scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
+                &context_id_bytes,
+                event_type,
+                actor_did.as_ref(),
+                proposal.created_at,
+            )
+            .await?;
+        conflict_event_count += 1;
+    }
+    if conflict_event_count > 0 {
+        *cell.class_c_view().checkpoint_events_since_mut() += conflict_event_count;
+    }
+
+    let invalidated_by_conflict = conflict_events.iter().any(|e| {
+        matches!(e, GovernanceEvent::ConflictResolved { loser_id, .. } if *loser_id == *proposal_id)
+    });
+    // A freeze, standing or set by the conflict detection above, holds the
+    // execution back.
+    if cell.governance().freeze.is_some() || invalidated_by_conflict {
+        drop(bootstrap);
+        return Ok(());
+    }
+    Box::pin(execute_governance_action(
+        cell,
+        deps,
+        context_id,
+        proposal_id,
+        executor,
+        // An approval never carries an invitee KeyPackage (deferred governed
+        // invite is issue #2027).
+        None,
+        bootstrap,
+    ))
+    .await?;
+    Ok(())
 }
 
 // The unchecked actor-shape twin of `vote_on_proposal` is not provided
@@ -4852,9 +4868,11 @@ pub async fn vote_on_proposal_inner(
 // approve_governance_proposal (entry point — checked)
 // ---------------------------------------------------------------------------
 
-/// Casts an approval vote on a pending governance proposal with
-/// `GovernanceVote` capability validation under the same atomic path
-/// as the vote.
+/// Casts an approval vote on a pending governance proposal.
+///
+/// The same atomic path as the vote checks that the voter holds
+/// `GovernanceVote`, or, on an `ExtendTtl` or `PromoteContext`, that the
+/// voter is a current member (spec 05 §5.9.1 check 4).
 ///
 /// # Errors
 ///
@@ -4888,9 +4906,11 @@ pub async fn approve_governance_proposal(
 // reject_governance_proposal (entry point — checked)
 // ---------------------------------------------------------------------------
 
-/// Casts a rejection vote on a pending governance proposal with
-/// `GovernanceVote` capability validation under the same atomic path
-/// as the vote.
+/// Casts a rejection vote on a pending governance proposal.
+///
+/// The same atomic path as the vote checks that the voter holds
+/// `GovernanceVote`, or, on an `ExtendTtl` or `PromoteContext`, that the
+/// voter is a current member (spec 05 §5.9.1 check 4).
 #[instrument(skip_all, fields(context_id))]
 pub async fn reject_governance_proposal(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
@@ -6166,6 +6186,22 @@ pub async fn execute_governance_action(
         )));
     }
 
+    // "Already executed" is answered before any check that can write: the
+    // refusals below invalidate the proposal, which must never happen to a
+    // proposal that already ran. The marker itself is written further down,
+    // in the same actor turn (actor-owned state, one linear sequence; the
+    // commit-fault gate already ran above).
+    if cell
+        .governance()
+        .class_s
+        .executed_proposals
+        .contains_key(&proposal.proposal_id)
+    {
+        return Err(ContextError::PermissionDenied(
+            "governance proposal has already been executed".into(),
+        ));
+    }
+
     // The `GovernanceActionExecuted` leaf's payload, built before the replay
     // marker and the dispatch: a proposal whose action bytes do not hash to its
     // own id is refused here, so no effect lands for an action the leaf could
@@ -6186,19 +6222,6 @@ pub async fn execute_governance_action(
         return Err(refuse_unexecutable_proposal(cell, deps, context_id, proposal, refused).await);
     }
 
-    // Atomically check replay AND mark as executed before dispatch (the
-    // commit-fault gate already ran above). Actor-owned state — single linear
-    // sequence.
-    if cell
-        .governance()
-        .class_s
-        .executed_proposals
-        .contains_key(&proposal.proposal_id)
-    {
-        return Err(ContextError::PermissionDenied(
-            "governance proposal has already been executed".into(),
-        ));
-    }
     // ADR-049 Decision 9: the replay marker below is this call's first
     // record, so a migration's bootstrap is reserved before it and a busy
     // lock or claim leaves the proposal executable by a retry.
@@ -6329,9 +6352,11 @@ fn check_every_member_still_approves(
     if !proposal.action.requires_every_member() {
         return Ok(());
     }
-    every_member::check_context_admits(&proposal.action, cell.handle.params())?;
+    proposal.action.check_context_admits(cell.handle.params())?;
     let members = build_governance_context(cell, &*deps.clock).members;
-    every_member::check_every_member_approved(&proposal.action, &members, &proposal.approvals)
+    proposal
+        .action
+        .check_every_member_approved(&members, &proposal.approvals)
 }
 
 /// Refuses an approved proposal that can never execute and returns the error

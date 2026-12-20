@@ -2634,8 +2634,8 @@ mod tests {
             self.inner.model_config(quorum)
         }
 
-        fn discard_votes_of(&mut self, voter: &DID) {
-            self.inner.discard_votes_of(voter);
+        fn discard_votes_of_departed_signer(&mut self, voter: &DID) {
+            self.inner.discard_votes_of_departed_signer(voter);
         }
 
         fn eligible_voters(

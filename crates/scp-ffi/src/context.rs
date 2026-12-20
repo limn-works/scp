@@ -4251,10 +4251,10 @@ impl crate::scp::PyScp {
 
     /// Casts an approval vote on a pending governance proposal.
     ///
-    /// Delegates to `ContextManager::approve_governance_proposal`, which
-    /// validates the voter's `GovernanceVote` capability before casting the
-    /// vote. If the vote pushes the proposal past quorum, the action is
-    /// auto-executed.
+    /// Dispatches `GovernanceCommand::ApproveGovernanceProposal`. The voter
+    /// needs `GovernanceVote`, except on an `ExtendTtl` or `PromoteContext`,
+    /// which any current member approves (spec 05 §5.9.1 check 4). If the
+    /// vote completes the approval the action needs, the action executes.
     ///
     /// # Arguments
     ///
@@ -4321,9 +4321,10 @@ impl crate::scp::PyScp {
 
     /// Casts a rejection vote on a pending governance proposal.
     ///
-    /// Delegates to `ContextManager::reject_governance_proposal`, which
-    /// validates the voter's `GovernanceVote` capability before casting the
-    /// vote.
+    /// Dispatches `GovernanceCommand::RejectGovernanceProposal`. The voter
+    /// needs `GovernanceVote`, except on an `ExtendTtl` or `PromoteContext`,
+    /// which any current member may reject (spec 05 §5.9.1 check 4); one
+    /// rejection ends either of those two (§5.10.1 step 6).
     ///
     /// # Arguments
     ///

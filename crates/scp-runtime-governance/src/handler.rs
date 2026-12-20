@@ -1142,6 +1142,60 @@ async fn handle_process_pending_commits_actor(
     Outcome::ok_mutated(())
 }
 
+/// Executes each proposal that `events` resolves to `Approved`, through
+/// [`crate::helpers::execute_approved_proposal`], with the tracked proposer as
+/// executor and as the actor of any conflict leaf (ADR-031 §8).
+///
+/// The tick has no caller to answer, so an execute error is logged with the
+/// proposal id; the proposal stays `Approved` and a direct execute can run it.
+async fn execute_proposals_the_tick_approved(
+    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+    deps: &ActorDeps,
+    context_id: &str,
+    events: &[scp_protocol::context::governance::GovernanceEvent],
+) {
+    use scp_protocol::context::governance::{
+        GovernanceEngine as _, GovernanceEvent, ProposalStatus,
+    };
+
+    for event in events {
+        let GovernanceEvent::ProposalResolved {
+            proposal_id,
+            status: ProposalStatus::Approved,
+        } = event
+        else {
+            continue;
+        };
+        let Some(proposer) = cell
+            .governance()
+            .engine
+            .get_proposal(proposal_id)
+            .map(|p| p.proposer_did.clone())
+        else {
+            continue;
+        };
+        if let Err(error) = Box::pin(crate::helpers::execute_approved_proposal(
+            cell,
+            deps,
+            context_id,
+            proposal_id,
+            &proposer,
+            None,
+            None,
+        ))
+        .await
+        {
+            tracing::warn!(
+                context_id,
+                proposal_id = %hex::encode(proposal_id),
+                %error,
+                "a proposal the governance tick approved did not execute; it stays \
+                 Approved for a direct execute"
+            );
+        }
+    }
+}
+
 /// Run one tick of the governance timeout / consequence pipeline for
 /// THIS actor's context (phases 1 through 5), on actor-owned state.
 ///
@@ -1253,6 +1307,11 @@ pub async fn evaluate_governance_timeouts(
                 .recovery_in_progress = true;
         }
     }
+
+    // Phase 3b: a proposal the tick resolved to `Approved` (a departure
+    // completed its approval set) takes the same conflict-detection-then-execute
+    // step as a vote that completes it.
+    execute_proposals_the_tick_approved(cell, deps, &context_id, &result.events).await;
 
     // Phase 4: periodic consequence evaluation (#1531). Reuses the
     // actor-shape sweep body via direct call rather than a nested
