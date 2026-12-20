@@ -49,7 +49,9 @@
 //! rotation is replacing.
 //!
 //! What a reader of the file without the host wrapping key learns: the
-//! number of rows of each kind, their sizes, and when they change.
+//! number of rows of each kind, their sizes, when they change, and, through
+//! `state_key_seq`, which every table keeps in clear, how many times the
+//! store replaced its storage key (`05-contexts.md` §5.16.2 item 8).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -94,11 +96,16 @@ const WRAP_CT_LEN: usize = scp_protocol::context::state_wrap::WRAP_CT_LEN;
 const NONCE_LEN: usize = 12;
 
 // Every HMAC state this module creates is keyed by a storage key or a key it
-// derives. With the `zeroize` features of `hmac` 0.13 and `sha2` 0.11, each
-// part of `Hmac<Sha256>` wipes on drop: the inner and outer SHA-256 cores, the
-// block buffer, and the finalized output. `hmac` 0.13 marks none of those as a
-// `ZeroizeOnDrop` on `Hmac` itself, so these assertions name each part; a
-// dependency change that drops a wipe fails to compile here.
+// derives. With the `zeroize` features of `hmac` 0.13 and `sha2` 0.11, the
+// parts of `Hmac<Sha256>` this module holds wipe on drop: the inner and outer
+// SHA-256 cores, the block buffer, and the finalized output, which
+// `hmac_sha256` reads through a reference into a `Zeroizing` buffer and never
+// copies out by value. `hmac` 0.13 marks none of those as a `ZeroizeOnDrop`
+// on `Hmac` itself, so these assertions name each part; a dependency change
+// that drops a wipe fails to compile here. Two copies stay on the stack
+// unwiped, inside `hmac` 0.13 and out of this module's reach: the padded key
+// block `KeyInit::new` builds (`storage_key ‖ 0^32` XOR the pads), and the
+// inner hash `finalize` computes. Rust gives no stack-wiping guarantee.
 const _: () = {
     const fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
     wipes_on_drop::<<sha2_zeroize::Sha256 as hmac_zeroize::EagerHash>::Core>();
@@ -243,6 +250,14 @@ pub enum ContextStoreError {
         source: rusqlite::Error,
     },
 
+    /// `SQLite` kept the journal mode `mode` instead of switching the file
+    /// to its write-ahead log.
+    #[error("context store file stayed in journal mode {mode}, not WAL")]
+    WalUnavailable {
+        /// The journal mode `SQLite` reported.
+        mode: String,
+    },
+
     /// Another connection holds the store file's lock: the file is open as
     /// a store elsewhere.
     #[error("context store file is open elsewhere")]
@@ -346,18 +361,13 @@ pub enum ContextStoreError {
         object_id: [u8; 32],
     },
 
-    /// A row opened, but its name's keyed id is not the row's `object_id`.
-    #[error(
-        "object of kind {object_kind:#04x} id {} under state_key_seq {state_key_seq} holds a name of another id",
-        hex::encode(object_id)
-    )]
-    ObjectIdMismatch {
-        /// The row's `state_key_seq`.
+    /// The highest wrap's `enc` or `ct` column has the wrong length.
+    #[error("storage key wrap of state_key_seq {state_key_seq} is malformed: {detail}")]
+    MalformedWrap {
+        /// The wrap's `state_key_seq`.
         state_key_seq: u64,
-        /// The row's `object_kind`.
-        object_kind: u8,
-        /// The row's `object_id`.
-        object_id: [u8; 32],
+        /// Which column.
+        detail: &'static str,
     },
 
     /// A row's column has the wrong length, or its opened plaintext does not
@@ -407,8 +417,8 @@ pub enum ContextStoreError {
         state_key_seq: u64,
     },
 
-    /// AES-256-GCM refused to seal (unreachable with a 32-byte key and a
-    /// 12-byte nonce).
+    /// AES-256-GCM refused to seal: the plaintext exceeds the GCM length
+    /// limit.
     #[error("object of kind {object_kind:#04x} under state_key_seq {state_key_seq} was not sealed")]
     SealFailed {
         /// The `state_key_seq` being written.
@@ -467,7 +477,7 @@ fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
         mac.update(part);
     }
     let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(&mac.finalize().into_bytes());
+    out.copy_from_slice(mac.finalize().as_bytes());
     out
 }
 
@@ -574,11 +584,7 @@ impl SealedStore {
         plaintext: &[u8],
     ) -> Result<SealedRow, ContextStoreError> {
         let key = Self::object_key(storage_key, object_kind, object_id);
-        let cipher =
-            Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| ContextStoreError::SealFailed {
-                state_key_seq,
-                object_kind,
-            })?;
+        let cipher = Aes256Gcm::new((&*key).into());
         let mut nonce = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut nonce);
         let aad = self.aad(state_key_seq, object_kind, object_id);
@@ -629,7 +635,7 @@ impl SealedStore {
             object_id,
         };
         let key = Self::object_key(storage_key, row.object_kind, &object_id);
-        let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| failed())?;
+        let cipher = Aes256Gcm::new((&*key).into());
         let aad = self.aad(state_key_seq, row.object_kind, &object_id);
         let plaintext = cipher
             .decrypt(
@@ -649,21 +655,14 @@ impl SealedStore {
         object_kind: u8,
         plaintext: &[u8],
     ) -> Result<(&[u8], &[u8]), ContextStoreError> {
-        let malformed = ContextStoreError::MalformedObject {
+        let malformed = || ContextStoreError::MalformedObject {
             state_key_seq,
             object_kind,
             detail: "plaintext is shorter than its name length",
         };
-        let (len, rest) = plaintext.split_first_chunk::<2>().ok_or(malformed)?;
-        let len = usize::from(u16::from_be_bytes(*len));
-        if rest.len() < len {
-            return Err(ContextStoreError::MalformedObject {
-                state_key_seq,
-                object_kind,
-                detail: "plaintext is shorter than its name length",
-            });
-        }
-        Ok(rest.split_at(len))
+        let (len, rest) = plaintext.split_first_chunk::<2>().ok_or_else(malformed)?;
+        rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))
+            .ok_or_else(malformed)
     }
 
     /// `BE16(len(name)) ‖ name ‖ value`.
@@ -700,8 +699,14 @@ impl SealedStore {
         // memory and no other connection reads the file while it is open.
         conn.pragma_update(None, "locking_mode", "EXCLUSIVE")
             .map_err(sql("locking_mode pragma"))?;
-        conn.pragma_update(None, "journal_mode", "WAL")
+        // SQLite answers a journal mode it cannot set with the mode it kept,
+        // not an error, so the answer is read and anything but WAL refused.
+        let mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
             .map_err(lock("journal_mode pragma"))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(ContextStoreError::WalUnavailable { mode });
+        }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS wraps (\
                 state_key_seq INTEGER PRIMARY KEY, \
@@ -739,9 +744,8 @@ impl SealedStore {
         let Some((state_key_seq, enc, ct)) = row else {
             return Ok(None);
         };
-        let malformed = |detail| ContextStoreError::MalformedObject {
+        let malformed = |detail| ContextStoreError::MalformedWrap {
             state_key_seq,
-            object_kind: META_KIND,
             detail,
         };
         let enc = enc
@@ -825,7 +829,7 @@ impl SealedStore {
     ///
     /// [`ContextStoreError::StoreInUse`] when the file is open as a store
     /// elsewhere, [`ContextStoreError::NoStorageKeyWrap`] when the file holds
-    /// no wrap, [`ContextStoreError::MalformedObject`] when the wrap's columns
+    /// no wrap, [`ContextStoreError::MalformedWrap`] when the wrap's columns
     /// have the wrong length, and the connection and `SQLite` errors.
     pub(super) fn open_file(path: &Path) -> Result<StoreFile, ContextStoreError> {
         let conn = Self::connect(path)?;
@@ -841,19 +845,21 @@ impl SealedStore {
     /// Loads `file` under `storage_key`, the key its highest wrap opened to.
     ///
     /// It opens every row of that `state_key_seq`, and refuses on the first
-    /// row that does not open, whose name does not map to its `object_id`, or
-    /// whose kind is not registered. Only then does it delete the rows and
-    /// wraps of every other `state_key_seq` (the leftovers of a rotation that
-    /// crashed before its delete, or of one that crashed before its wrap
-    /// committed) and truncate the write-ahead log, which it does on every
-    /// open.
+    /// row that does not open or whose kind is not registered. A row's `aad`
+    /// binds its kind and `object_id` and its key derives from the storage
+    /// key, so a row that opens was written for that id by this store. Only
+    /// then does it delete the rows and wraps of every other `state_key_seq`
+    /// and truncate the write-ahead log, which it does on every open. Those
+    /// rows are the leftovers of a rotation that committed and stopped
+    /// before its cleanup, or rows of a higher `state_key_seq` with no wrap,
+    /// which only a party that writes the disk leaves: a rotation commits its
+    /// rows and its wrap in one transaction.
     ///
     /// # Errors
     ///
     /// [`ContextStoreError::WalNotTruncated`] when the write-ahead log does
     /// not truncate,
     /// [`ContextStoreError::ObjectOpenFailed`],
-    /// [`ContextStoreError::ObjectIdMismatch`],
     /// [`ContextStoreError::UnregisteredObjectKind`],
     /// [`ContextStoreError::MalformedObject`],
     /// [`ContextStoreError::MetaMissing`], and the `SQLite` errors.
@@ -880,7 +886,6 @@ impl SealedStore {
     fn load_current_rows(&mut self) -> Result<(), ContextStoreError> {
         let state_key_seq = self.state_key_seq;
         let rows = self.rows_of(state_key_seq)?;
-        let meta_id = Self::object_id(&self.keys.id_key, META_NAME);
         let mut write_count = None;
         let mut index = BTreeMap::new();
         for row in &rows {
@@ -899,13 +904,6 @@ impl SealedStore {
             let (object_id, plaintext) =
                 self.open_row(&self.keys.storage_key, state_key_seq, row)?;
             let Some(kind) = kind else {
-                if object_id != meta_id {
-                    return Err(ContextStoreError::ObjectIdMismatch {
-                        state_key_seq,
-                        object_kind: META_KIND,
-                        object_id,
-                    });
-                }
                 let count: [u8; 8] = plaintext.as_slice().try_into().map_err(|_| {
                     ContextStoreError::MalformedObject {
                         state_key_seq,
@@ -917,13 +915,6 @@ impl SealedStore {
                 continue;
             };
             let (name, _) = Self::split_object(state_key_seq, row.object_kind, &plaintext)?;
-            if Self::object_id(&self.keys.id_key, name) != object_id {
-                return Err(ContextStoreError::ObjectIdMismatch {
-                    state_key_seq,
-                    object_kind: row.object_kind,
-                    object_id,
-                });
-            }
             let name = String::from_utf8(name.to_vec()).map_err(|_| {
                 ContextStoreError::MalformedObject {
                     state_key_seq,
@@ -1095,43 +1086,19 @@ impl SealedStore {
     /// # Errors
     ///
     /// [`ContextStoreError::ObjectOpenFailed`] when the row does not open,
-    /// [`ContextStoreError::ObjectIdMismatch`] when it holds another name,
-    /// and the `SQLite` errors.
+    /// [`ContextStoreError::MalformedObject`] when its plaintext does not
+    /// parse, and the `SQLite` errors.
     pub(super) fn get(
         &self,
         kind: ObjectKind,
         name: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, ContextStoreError> {
         let object_id = Self::object_id(&self.keys.id_key, name.as_bytes());
-        let row = self
-            .conn
-            .query_row(
-                "SELECT nonce, ciphertext FROM objects \
-                 WHERE state_key_seq = ?1 AND object_kind = ?2 AND object_id = ?3",
-                params![self.state_key_seq, kind.byte(), object_id.as_slice()],
-                |row| {
-                    Ok(RawRow {
-                        object_kind: kind.byte(),
-                        object_id: object_id.to_vec(),
-                        nonce: row.get(0)?,
-                        ciphertext: row.get(1)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(sql("read row"))?;
-        let Some(row) = row else {
+        let Some(row) = self.read_raw(self.state_key_seq, kind.byte(), &object_id)? else {
             return Ok(None);
         };
         let (_, plaintext) = self.open_row(&self.keys.storage_key, self.state_key_seq, &row)?;
-        let (stored_name, value) = Self::split_object(self.state_key_seq, kind.byte(), &plaintext)?;
-        if stored_name != name.as_bytes() {
-            return Err(ContextStoreError::ObjectIdMismatch {
-                state_key_seq: self.state_key_seq,
-                object_kind: kind.byte(),
-                object_id,
-            });
-        }
+        let (_, value) = Self::split_object(self.state_key_seq, kind.byte(), &plaintext)?;
         Ok(Some(Zeroizing::new(value.to_vec())))
     }
 
@@ -1165,11 +1132,22 @@ impl SealedStore {
     /// Every stored name of `kind` that starts with `prefix`, in byte order.
     #[must_use]
     pub(super) fn list_names(&self, kind: ObjectKind, prefix: &str) -> Vec<String> {
+        self.with_prefix(kind, prefix)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Every indexed name of `kind` that starts with `prefix`, with its
+    /// `object_id`, in byte order.
+    fn with_prefix<'a>(
+        &'a self,
+        kind: ObjectKind,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a [u8; 32])> {
         self.index
             .range((kind, prefix.to_owned())..)
-            .take_while(|((k, name), _)| *k == kind && name.starts_with(prefix))
-            .map(|((_, name), _)| name.clone())
-            .collect()
+            .take_while(move |((k, name), _)| *k == kind && name.starts_with(prefix))
+            .map(|((_, name), id)| (name, id))
     }
 
     /// Deletes every name of `kind` that starts with `prefix`, in one
@@ -1184,10 +1162,8 @@ impl SealedStore {
         prefix: &str,
     ) -> Result<u64, ContextStoreError> {
         let doomed: Vec<(String, [u8; 32])> = self
-            .index
-            .range((kind, prefix.to_owned())..)
-            .take_while(|((k, name), _)| *k == kind && name.starts_with(prefix))
-            .map(|((_, name), id)| (name.clone(), *id))
+            .with_prefix(kind, prefix)
+            .map(|(name, id)| (name.clone(), *id))
             .collect();
         let tx = self
             .conn
@@ -1279,7 +1255,15 @@ impl SealedStore {
             .map_err(sql("begin re-seal"))?;
         let mut new_index = BTreeMap::new();
         for ((kind, name), old_id) in &self.index {
-            let row = self.read_raw(current, kind.byte(), old_id)?;
+            // The index names only stored rows, so a row it names and the
+            // disk lacks was deleted by a party that writes the disk.
+            let row = self.read_raw(current, kind.byte(), old_id)?.ok_or(
+                ContextStoreError::ObjectOpenFailed {
+                    state_key_seq: current,
+                    object_kind: kind.byte(),
+                    object_id: *old_id,
+                },
+            )?;
             let (_, plaintext) = self.open_row(&self.keys.storage_key, current, &row)?;
             let new_id = Self::object_id(&new_keys.id_key, name.as_bytes());
             let row = self.seal(
@@ -1308,13 +1292,13 @@ impl SealedStore {
         })
     }
 
-    /// One stored row of `state_key_seq`.
+    /// One stored row of `state_key_seq`, or `None`.
     fn read_raw(
         &self,
         state_key_seq: u64,
         object_kind: u8,
         object_id: &[u8; 32],
-    ) -> Result<RawRow, ContextStoreError> {
+    ) -> Result<Option<RawRow>, ContextStoreError> {
         self.conn
             .query_row(
                 "SELECT nonce, ciphertext FROM objects \
@@ -1329,7 +1313,8 @@ impl SealedStore {
                     })
                 },
             )
-            .map_err(sql("read row for re-seal"))
+            .optional()
+            .map_err(sql("read row"))
     }
 
     /// Installs a completed re-seal; the old keys drop here and wipe.

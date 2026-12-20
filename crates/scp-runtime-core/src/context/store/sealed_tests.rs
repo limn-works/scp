@@ -401,11 +401,12 @@ fn crash_after_wrap_resumes_at_new_seq() -> TestResult {
     Ok(())
 }
 
-/// Rows re-sealed under `state_key_seq` 1 whose wrap never committed, as a
-/// rotation that committed rows before its wrap would leave them, reopen at
-/// `state_key_seq` 0, and the open deletes them.
+/// Rows of `state_key_seq` 1 with no wrap reopen at `state_key_seq` 0, and
+/// the open deletes them. No crash leaves this state, because a rotation
+/// commits its rows and its wrap in one transaction: the test makes it by
+/// deleting wrap 1 by hand, as a party that writes the disk could.
 #[test]
-fn crash_before_wrap_resumes_at_old_seq() -> TestResult {
+fn rows_without_wrap_are_deleted_on_open() -> TestResult {
     let (fixture, mut store) = fresh_store()?;
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
     let (new_key, wrap1, key1) = rotation();
@@ -660,17 +661,32 @@ fn create_refuses_existing_store() -> TestResult {
     Ok(())
 }
 
-/// A name over 65,535 bytes is refused at write, and one of 65,535 bytes is
-/// stored.
+/// Name length at the `BE16` bound, through the writer and the reader:
+/// 65,534 and 65,535 bytes are stored and read back after a reopen, and
+/// 65,536 is refused at write and leaves nothing.
 #[test]
-fn name_longer_than_u16_refused() -> TestResult {
-    let (_fixture, mut store) = fresh_store()?;
-    let longest = "n".repeat(65_535);
-    store.put(ObjectKind::Chain, &longest, b"v")?;
-    assert!(matches!(
-        store.put(ObjectKind::Chain, &"n".repeat(65_536), b"v"),
-        Err(ContextStoreError::NameTooLong { len: 65_536 })
-    ));
+fn name_length_boundary() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    for (len, stored) in [(65_534, true), (65_535, true), (65_536, false)] {
+        let name = "n".repeat(len);
+        let result = store.put(ObjectKind::Chain, &name, b"v");
+        if stored {
+            result?;
+        } else {
+            assert!(
+                matches!(result, Err(ContextStoreError::NameTooLong { len: l }) if l == len),
+                "{len}"
+            );
+        }
+    }
+    assert_eq!(store.write_count(), 5, "two writes of two seals each");
+    drop(store);
+    let (_, store) = reopen(&fixture.path, &[(fixture.wrap0, fixture.key0)])?;
+    for (len, stored) in [(65_534, true), (65_535, true), (65_536, false)] {
+        let value = store.get(ObjectKind::Chain, &"n".repeat(len))?;
+        assert_eq!(value.is_some(), stored, "{len}");
+    }
+    assert_eq!(store.list_names(ObjectKind::Chain, "").len(), 2);
     Ok(())
 }
 
@@ -847,8 +863,13 @@ fn second_open_of_store_file_is_refused() -> TestResult {
     });
     assert!(raw_read.is_err(), "a raw reader is locked out");
     drop(store);
+    // A reopened store, whose open writes nothing new, holds the file too.
     let (_, store) = reopen(&fixture.path, &[(fixture.wrap0, fixture.key0)])?;
     assert_eq!(store.state_key_seq(), 0);
+    assert!(matches!(
+        SealedStore::open_file(&fixture.path),
+        Err(ContextStoreError::StoreInUse)
+    ));
     Ok(())
 }
 
@@ -943,4 +964,303 @@ fn open_truncates_wal_left_by_crash() -> TestResult {
         );
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bounds, delete paths and crash points
+// ---------------------------------------------------------------------------
+
+/// The write bound, through the writer and the reader: from counts of
+/// 2^32 − 4 and 2^32 − 3 a two-seal write lands at 2^32 − 2 and 2^32 − 1;
+/// from 2^32 − 2 it would reach 2^32 and is refused. The reopened store
+/// reads the count it left.
+#[test]
+fn write_bound_boundary() -> TestResult {
+    for (start, accepted) in [
+        (WRITE_BOUND - 3, true),
+        (WRITE_BOUND - 2, true),
+        (WRITE_BOUND - 1, false),
+    ] {
+        let (fixture, mut store) = fresh_store()?;
+        store.set_write_count_for_test(start)?;
+        let result = store.put(ObjectKind::Chain, "entry/0", b"x");
+        let expected = if accepted {
+            result?;
+            start + 2
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(ContextStoreError::WriteBoundReached { state_key_seq: 0 })
+                ),
+                "{start}"
+            );
+            start
+        };
+        assert_eq!(store.write_count(), expected);
+        drop(store);
+        let (_, store) = reopen(&fixture.path, &[(fixture.wrap0, fixture.key0)])?;
+        assert_eq!(store.write_count(), expected, "{start}");
+        assert_eq!(store.get(ObjectKind::Chain, "entry/0")?.is_some(), accepted);
+    }
+    Ok(())
+}
+
+/// A fresh store whose only wrap and meta object sit at `seq`, as a store
+/// that rotated `seq` times would hold them.
+fn store_at_seq(seq: u64) -> Result<(Fixture, SealedStore), Box<dyn std::error::Error>> {
+    let (fixture, mut store) = fresh_store()?;
+    store
+        .conn
+        .execute_batch("DELETE FROM objects; DELETE FROM wraps;")?;
+    store.state_key_seq = seq;
+    let meta = store.sealed_meta(&store.keys, seq, 1)?;
+    SealedStore::insert_row(&store.conn, seq, META_KIND, &meta)?;
+    store.conn.execute(
+        "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            seq,
+            fixture.wrap0.enc.as_slice(),
+            fixture.wrap0.ct.as_slice()
+        ],
+    )?;
+    Ok((fixture, store))
+}
+
+/// `state_key_seq` at its storage bound, through the writer and the reader:
+/// a stored seq is an `SQLite` `INTEGER`, so from 2^63 − 2 a rotation lands at
+/// 2^63 − 1, which a reopen reads back; from 2^63 − 1 the next seq does not
+/// bind, so the rotation is refused, commits nothing, and leaves the store
+/// working at 2^63 − 1.
+#[test]
+fn state_key_seq_boundary() -> TestResult {
+    let top = u64::try_from(i64::MAX)?;
+    let (fixture, mut store) = store_at_seq(top - 1)?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+    let (new_key, wrap_top, key_top) = rotation();
+    assert_eq!(store.rotate(new_key, wrap_top)?.state_key_seq(), top);
+    drop(store);
+
+    let (asked, mut store) = reopen(&fixture.path, &[(wrap_top, key_top)])?;
+    assert_eq!(asked, top);
+    let (new_key, new_wrap, _) = rotation();
+    assert!(matches!(
+        store.rotate(new_key, new_wrap),
+        Err(ContextStoreError::Sqlite { .. })
+    ));
+    assert_eq!(store.state_key_seq(), top);
+    assert_eq!(count(&store.conn, "SELECT COUNT(*) FROM wraps")?, 1);
+    store.put(ObjectKind::Chain, "entry/1", b"one")?;
+    assert_eq!(
+        store.get(ObjectKind::Chain, "entry/0")?.map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
+    Ok(())
+}
+
+/// A delete removes the name from the index, so a later rotation re-seals
+/// only the names still stored.
+#[test]
+fn delete_then_rotate_keeps_other_names() -> TestResult {
+    let (_fixture, mut store) = fresh_store()?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+    store.put(ObjectKind::Chain, "entry/1", b"one")?;
+    assert!(store.delete(ObjectKind::Chain, "entry/0")?);
+    assert_eq!(store.list_names(ObjectKind::Chain, "entry/"), ["entry/1"]);
+    let (new_key, new_wrap, _) = rotation();
+    store.rotate(new_key, new_wrap)?;
+    assert_eq!(
+        store.get(ObjectKind::Chain, "entry/1")?.map(|v| v.to_vec()),
+        Some(b"one".to_vec())
+    );
+    assert!(store.get(ObjectKind::Chain, "entry/0")?.is_none());
+    Ok(())
+}
+
+/// A prefix delete removes its rows from disk: a reopen lists none of them
+/// and keeps the rest.
+#[test]
+fn delete_prefix_reaches_disk() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    store.put(ObjectKind::Chain, "a/0", b"x")?;
+    store.put(ObjectKind::Chain, "a/1", b"y")?;
+    store.put(ObjectKind::Chain, "b/0", b"z")?;
+    assert_eq!(store.delete_prefix(ObjectKind::Chain, "a/")?, 2);
+    drop(store);
+    let (_, store) = reopen(&fixture.path, &[(fixture.wrap0, fixture.key0)])?;
+    assert!(store.list_names(ObjectKind::Chain, "a/").is_empty());
+    assert_eq!(store.list_names(ObjectKind::Chain, "b/"), ["b/0"]);
+    Ok(())
+}
+
+/// After a rotation the index holds the new ids, so a prefix delete reaches
+/// the re-sealed rows on disk.
+#[test]
+fn delete_prefix_after_rotate_reaches_disk() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    store.put(ObjectKind::Chain, "a/0", b"x")?;
+    let (new_key, wrap1, key1) = rotation();
+    store.rotate(new_key, wrap1)?;
+    assert_eq!(store.delete_prefix(ObjectKind::Chain, "a/")?, 1);
+    drop(store);
+    let (_, store) = reopen(&fixture.path, &[(wrap1, key1)])?;
+    assert!(store.list_names(ObjectKind::Chain, "a/").is_empty());
+    Ok(())
+}
+
+/// The stored ciphertext of the one `OpenMLS` state row.
+fn mls_ciphertext(store: &SealedStore) -> Result<Vec<u8>, rusqlite::Error> {
+    store.conn.query_row(
+        "SELECT ciphertext FROM objects WHERE object_kind = 1",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// A delete of an `OpenMLS` state object leaves its ciphertext in none of
+/// the database, write-ahead log and shared-memory files.
+#[test]
+fn mls_delete_leaves_no_ciphertext() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    store.put(ObjectKind::MlsState, "group", &[0x33; 600])?;
+    let ciphertext = mls_ciphertext(&store)?;
+    assert!(contains(&file_bytes(&fixture.path), &ciphertext), "control");
+    assert!(store.delete(ObjectKind::MlsState, "group")?);
+    assert!(!contains(&file_bytes(&fixture.path), &ciphertext));
+    Ok(())
+}
+
+/// A prefix delete of `OpenMLS` state objects leaves their ciphertext in
+/// none of the database, write-ahead log and shared-memory files.
+#[test]
+fn mls_delete_prefix_leaves_no_ciphertext() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    store.put(ObjectKind::MlsState, "g/0", &[0x33; 600])?;
+    let ciphertext = mls_ciphertext(&store)?;
+    assert!(contains(&file_bytes(&fixture.path), &ciphertext), "control");
+    assert_eq!(store.delete_prefix(ObjectKind::MlsState, "g/")?, 1);
+    assert!(!contains(&file_bytes(&fixture.path), &ciphertext));
+    Ok(())
+}
+
+/// A re-seal that fails inside its transaction, on the row it reaches last
+/// (corrupted on disk), commits no row and no wrap of the next seq, so the
+/// wrap is not committed ahead of the rows.
+#[test]
+fn reseal_failure_mid_transaction_commits_nothing() -> TestResult {
+    let (_fixture, mut store) = fresh_store()?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+    store.put(ObjectKind::Chain, "entry/1", b"one")?;
+    let last = store.index[&(ObjectKind::Chain, "entry/1".to_owned())];
+    store.conn.execute(
+        "UPDATE objects SET ciphertext = zeroblob(length(ciphertext)) WHERE object_id = ?1",
+        rusqlite::params![last.as_slice()],
+    )?;
+    let (new_key, new_wrap, _) = rotation();
+    assert!(matches!(
+        store.rotate(new_key, new_wrap),
+        Err(ContextStoreError::ObjectOpenFailed {
+            state_key_seq: 0,
+            ..
+        })
+    ));
+    assert_eq!(store.state_key_seq(), 0);
+    assert_eq!(
+        count(
+            &store.conn,
+            "SELECT COUNT(*) FROM wraps WHERE state_key_seq = 1"
+        )?,
+        0
+    );
+    assert_eq!(
+        count(
+            &store.conn,
+            "SELECT COUNT(*) FROM objects WHERE state_key_seq = 1"
+        )?,
+        0
+    );
+    Ok(())
+}
+
+/// Copies the database and its write-ahead log at `from` to `to` while a
+/// connection holds them, as a process that crashed leaves them.
+fn copy_as_crashed(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    let mut wal = from.as_os_str().to_owned();
+    wal.push("-wal");
+    let mut to_wal = to.as_os_str().to_owned();
+    to_wal.push("-wal");
+    std::fs::copy(wal, to_wal).map(|_| ())
+}
+
+/// A rotation that committed and stopped before its cleanup reopens at the
+/// new seq, and while the reopened store runs, no file holds the old wrap's
+/// `enc`.
+#[test]
+fn reopen_after_crash_leaves_no_old_wrap_bytes() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    for i in 0..5 {
+        store.put(ObjectKind::Chain, &format!("entry/{i}"), &[0x11; 200])?;
+    }
+    let (new_key, wrap1, key1) = rotation();
+    let _resealed = store.reseal_under(new_key, &wrap1)?;
+    let crashed = fixture.path.with_file_name("crashed.db");
+    copy_as_crashed(&fixture.path, &crashed)?;
+    drop(store);
+    assert!(
+        contains(&file_bytes(&crashed), &fixture.wrap0.enc),
+        "control"
+    );
+
+    let (asked, store) = reopen(&crashed, &[(wrap1, key1)])?;
+    assert_eq!((asked, store.state_key_seq()), (1, 1));
+    assert!(!contains(&file_bytes(&crashed), &fixture.wrap0.enc));
+    Ok(())
+}
+
+/// A crash after a cleanup's delete committed and before its truncate leaves
+/// the old wrap's `enc` in the write-ahead log; the reopen truncates it, so
+/// no file holds it while the store runs.
+#[test]
+fn crash_between_delete_and_truncate_leaves_no_old_wrap_bytes() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    for i in 0..5 {
+        store.put(ObjectKind::Chain, &format!("entry/{i}"), &[0x11; 200])?;
+    }
+    let (new_key, wrap1, key1) = rotation();
+    let resealed = store.reseal_under(new_key, &wrap1)?;
+    store.adopt(resealed);
+    store.conn.execute_batch(
+        "BEGIN; DELETE FROM objects WHERE state_key_seq = 0; \
+         DELETE FROM wraps WHERE state_key_seq = 0; COMMIT;",
+    )?;
+    let crashed = fixture.path.with_file_name("crashed.db");
+    copy_as_crashed(&fixture.path, &crashed)?;
+    drop(store);
+    assert!(
+        contains(&file_bytes(&crashed), &fixture.wrap0.enc),
+        "control"
+    );
+
+    let (asked, store) = reopen(&crashed, &[(wrap1, key1)])?;
+    assert_eq!((asked, store.state_key_seq()), (1, 1));
+    assert!(!contains(&file_bytes(&crashed), &fixture.wrap0.enc));
+    for i in 0..5 {
+        assert!(
+            store
+                .get(ObjectKind::Chain, &format!("entry/{i}"))?
+                .is_some()
+        );
+    }
+    Ok(())
+}
+
+/// A file `SQLite` cannot put in WAL mode (an in-memory database answers
+/// `memory`) is refused with the mode it kept, not opened in another mode.
+#[test]
+fn journal_mode_other_than_wal_is_refused() {
+    assert!(matches!(
+        SealedStore::open_file(Path::new(":memory:")),
+        Err(ContextStoreError::WalUnavailable { mode }) if mode == "memory"
+    ));
 }
