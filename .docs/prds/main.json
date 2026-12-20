@@ -24,7 +24,8 @@
         "SCP-014",
         "SCP-015",
         "SCP-016",
-        "SCP-017"
+        "SCP-017",
+        "SCP-400"
       ]
     },
     {
@@ -332,7 +333,8 @@
         "SCP-387",
         "SCP-388",
         "SCP-394",
-        "SCP-395"
+        "SCP-395",
+        "SCP-399"
       ]
     },
     {
@@ -702,36 +704,35 @@
         "crates/scp-identity/src/kel/*.rs",
         "crates/scp-identity/src/lib.rs"
       ],
-      "description": "Implement identity creation in the scp-identity crate, over the wasm-safe identity data model in scp-did. The module handles creation, verification, and key-state management. An identity's first key event is its inception event, and the identifier is SHA-256(\"SCP-KEL-ID-V1:\" || inception_signed_preimage) — 32 raw digest bytes that encode no key, which is what makes the identifier self-certifying (security spec §9.7.4.2 R13). The module publishes through the sealed `IdentityBackend` that `NodeNetwork` implements (`03-identity.md` §3.10.10), and the bridge instance's identity registry reaches it through its `create` (SCP-371). The read-side criterion this story carried as W2 moved to SCP-378, the node resolution story. The shipped crate carries `generate_ephemeral_ed25519_seed`, which names the superseded curve; the code workstream that moves the key material to P-256 renames it, and this story names it as it ships today rather than inventing a name no author chose (ADR-054). Creation takes two custody providers: key_custody holds the root members and the operational keys, and a `NextSetCustody` (SCP-345) holds each next-set key, because §9.7.4.1 item 3 forbids the operational provider from holding the recovery key. Where no substrate satisfies §9.7.4.1 item 3a's independent-residence requirement, every creation path fails closed with IdentityError::NoIndependentSubstrate (SCP-IDENT-1100, `03-identity.md` §3.10.10). `create` writes the inception's `KeptComposition` into the device record before it returns (`09-security-model.md` §9.7.4.2 R10, `17-persistence-and-storage.md` §17.3), and `abandon_pending` destroys the keys that composition minted. Publication and resolution are SCP-007; rotation is SCP-008.",
+      "description": "Implement identity creation in the scp-identity crate, over the wasm-safe identity data model in scp-did. The module handles creation, verification, and key-state management. An identity's first key event is its inception event, and the identifier is SHA-256(\"SCP-KEL-ID-V1:\" || inception_signed_preimage) — 32 raw digest bytes that encode no key, which is what makes the identifier self-certifying (security spec §9.7.4.2 R13). The module publishes through the sealed `IdentityBackend` that `NodeNetwork` implements (`03-identity.md` §3.10.10), and the bridge instance's identity registry reaches it through its `create` (SCP-371). The read-side criterion this story carried as W2 moved to SCP-378, the node resolution story. The registry clause of its first criterion and its `Created` criterion moved to SCP-371, the identity registry story, and the bridge clause of its substrate criterion moved to SCP-314, the bridge story. The shipped crate carries `generate_ephemeral_ed25519_seed`, which names the superseded curve; the code workstream that moves the key material to P-256 renames it, and this story names it as it ships today rather than inventing a name no author chose (ADR-054). Creation takes two custody providers: key_custody holds the root members and the operational keys, and a `NextSetCustody` (SCP-345) holds each next-set key, because §9.7.4.1 item 3 forbids the operational provider from holding the recovery key. Where no substrate satisfies §9.7.4.1 item 3a's independent-residence requirement, every creation path fails closed with IdentityError::NoIndependentSubstrate (SCP-IDENT-1100, `03-identity.md` §3.10.10). `create` writes the inception's `KeptComposition` into the device record before it returns (`09-security-model.md` §9.7.4.2 R10, `17-persistence-and-storage.md` §17.3), and `abandon_pending` destroys the keys that composition minted. Publication and resolution are SCP-007; rotation is SCP-008.",
       "acceptanceCriteria": [
-        "AC1: `scp.identity_create(config, signers)` reaches the registry's `create`, which calls `scp-identity`'s create function, which returns `Result<Created, CreateError>` under the collection flow `03-identity.md` §3.10.10 states and generates the root member (#0) and the Active Signing Key (#active) as ECDSA P-256 keypairs, with each root member minted by `generate_key_event_keypair` as `KeyType::P256KeyEvent`, in the custody the config names; `pipeline_wiring.rs` asserts the step (`03-identity.md` §3.10.10, §9.5, §9.7.4.2 definitions)",
+        "AC1: `scp-identity`'s create function generates the root member (#0) and the Active Signing Key (#active) as ECDSA P-256 keypairs, with each root member minted by `generate_key_event_keypair` as `KeyType::P256KeyEvent`, in the custody the config names (`03-identity.md` §3.10.10, §9.5, §9.7.4.2 definitions)",
         "AC2: The identity-creation path generates each next-set key inside `NextSetCustody::generate`, reads its 33-byte SEC1 public key through `reveal_public_key`, and moves no next-set private key byte across any trait; key_custody never holds it — §9.7.4.1 item 3 (storage isolation)",
         "AC3: The identity-creation path computes the pre-rotation commitment as SHA-256(\"SCP-PREROTATION-COMMITMENT-V1:\" || pre_rotation_public_key) over the 33-byte SEC1 compressed point (§9.7.4.2 definitions)",
         "AC4: The identity-creation path derives the identifier as SHA-256(\"SCP-KEL-ID-V1:\" || inception_signed_preimage), with the preimage's identifier and predecessor-digest fields all-zero, and stores those 32 raw digest bytes on the ScpIdentity (§9.7.4.2 R13)",
         "AC5: The identity-creation path builds the key state the inception event carries: the standing root with its threshold and each member's custody type, the Active Signing Key in the #active role, the standing commitment list with its next threshold, the service-key designation, and the all-zero delegator (§9.7.4.2 definitions)",
-        "AC6: `Created {identity, outcome}` carries an `IdentityHandle` for the new identity, whose actor the registry spawned, and the identity's key handles (never raw private keys) and pre-rotation commitment; `outcome` is the `PublishOutcome` of the inception's publication, naming every entry of the publication set once and carrying `fallback_reached`; a `compile_fail` doctest shows that no accessor returns secret bytes (`03-identity.md` §3.10.10)",
-        "AC7: verify_did(identifier, inception_event) -> bool recomputes SHA-256(\"SCP-KEL-ID-V1:\" || inception_signed_preimage) and compares it to the identifier (§9.7.4.2 R2 — local, no network call)",
-        "AC8: ScpIdentity declares exactly four public fields: identity_key (KeyHandle), active_signing_key (KeyHandle), pre_rotation_commitment (FixedCommitment, the standing commitment the inception event fixes: its commitment list and next threshold, `09-security-model.md` §9.7.4.2 definitions), identifier (Identifier); a test destructures ScpIdentity exhaustively",
-        "AC9: Every identity-creation entry point — Identity::create and the identity_create paths of the PyO3, napi-rs, and UniFFI bridges — returns IdentityError::NoIndependentSubstrate where no substrate satisfying §9.7.4.1 item 3a is available, and the three bridges surface it as error code SCP-IDENT-1100; a test drives each entry point with no such substrate and asserts that code (`03-identity.md` §3.10.10)",
-        "AC10: An identity publishes no W3C DID Core document: key material and each key's condition live in the key-event log, and every transport and service field is a service-record entry. AC8's exhaustive destructure shows ScpIdentity carries no document field, and `IdentityBackend::publish(&self, identifier: &Identifier, chain: &[Vec<u8>])` (`03-identity.md` §3.10.10, AC21) takes key-event units and no document type",
-        "AC11: The identity API maps `IdentifierError::NonCanonicalIdentifier` to `IdentityError::NonCanonicalIdentifier`, SCP-IDENT-1106 (`03-identity.md` §3.1, §3.10.10)",
-        "AC12: All public items have /// doc comments",
-        "AC13: Unit tests for create, verify_did, and key-state construction",
-        "AC14: A build without `testing` fails `create` before it generates any key when the method of the handed next-set custody, which `create` reads from `NextSetCustody::custody_kind()`, does not conform as the next set's one member on `config.profile` (`09-security-model.md` §9.7.4.1 item 4). `create` returns `IdentityError::NoIndependentSubstrate` (SCP-IDENT-1100) when `CustodyType::offered_on(config.profile)` answers `Offered` for no method, because then no substrate satisfying §9.7.4.1 item 3a is available, and returns `IdentityError::MethodNotOfferedOnProfile` (SCP-IDENT-1121) when it answers `Offered` for another method: a test for each. A `compile_fail` doctest shows that an `IdentityConfig` without `next_set_custody` does not compile (`03-identity.md` §3.10.10)",
-        "AC15: No unwrap() or expect() in library code",
-        "AC16: Before composing the inception event, `create` confirms the next-set key is reachable (§9.7.4.1 item 5, step (d)) by having the `NextSetCustody` sign a fresh `CustodyProbe` and verifying the `ProbeSignature`; a `NextSetCustody` whose `sign_probe` signs with another key fails `create` with `IdentityError::CustodySigningFailed` (SCP-IDENT-1111), the next-set member is destroyed, and zero operational keys are minted: a test",
-        "AC17: `create` writes the inception's `KeptComposition` (identifier, sequence 0, event digest) into the device record `identity/{identifier}/device_state` (`17-persistence-and-storage.md` §17.3) before it returns, in the same write as the key handles (`09-security-model.md` §9.7.4.2 R10). Two tests: `create_persists_kept_composition_before_returning` reads the store when `create` returns, and `device_record_written_by_create_is_read_by_a_second_writer` writes through one `IdentityConfig` over `EncryptingAdapter<SqliteStorage>`, reopens the same file under a second config whose `abandon_pending` succeeds, and reopens it under a third that finds no entry",
-        "AC18: `Identity::abandon_pending(config, pending)` on an inception composition destroys the next-set member, #0 and #active, then writes the device record without the `KeptComposition`; where the device holds a `PendingSignatureRecord` for the inception, it removes both entries and destroys no key (`17-persistence-and-storage.md` §17.3): a test; a second call with the same `PendingEvent` returns `IdentityError::NoPendingSignature` (SCP-IDENT-1120): a test (`03-identity.md` §3.10.10, `09-security-model.md` §9.7.4.2 R10)",
-        "AC19: A `create` future dropped before it returns leaves zero live keys and no `KeptComposition`: one test drops it after the next-set `generate` returns, and one drops it after `create`'s task has sent its `CreateResult` and before `create` takes the `PendingEvent` out of it, where the dropped `CreateResult` spawns `abandon_pending` and every key is destroyed",
-        "AC20: Once the creation record rewrite that names a key has completed, no failure, failed cleanup, panic, runtime shutdown or crash of `create` leaves that key unlisted by `Identity::unfinished`; a crash after a custody generates a key and before the rewrite that names it leaves that one key named by no record, which `17-persistence-and-storage.md` §17.3 states. `create` names each minted key in the creation record `identity/creation/{creation_id}` before it generates the next, a failed cleanup returns `CreateError` with the original error and `CleanupFailure::Incomplete` naming every live key, a runtime-cancelled `create` returns `CleanupFailure::NotAttempted` naming every key minted and the records that name them, and `abandon_unfinished` destroys every key a listed creation names. A test injects a failure and a failing destroy at each step, then lists, abandons, and asserts zero live keys and no record; a test shuts the runtime down mid-create and asserts `NotAttempted` names every minted key (`17-persistence-and-storage.md` §17.3, `03-identity.md` §3.10.10)",
-        "AC21: Under `SignerPlan::ThisSdk`, `create` publishes the inception in the same call through the sealed `IdentityBackend` that `NodeNetwork` implements, and the trait carries the ten methods `03-identity.md` §3.10.10 names and no others: `resolve`, `publish`, `read_service_record`, `publish_service_record`, `read_policy`, `node_list`, `observe`, `publish_private`, `read_private` and `publish_key_packages`; a test against `AdversarialNode` reads the inception back from every publication-set entry that answered `OK`",
-        "AC22: With no accepted node list, or with no publication-set entry that passes both the read probe and the publish probe of `09-security-model.md` §9.7.4.2 R10, `create` returns `IdentityError::NoFallbackSourceReachable` (SCP-IDENT-1102) and generates no key: one `AdversarialNode` test per probe failure (QUERY unanswered, record bytes differ, PUBLISH refused), one with no list, and each asserts zero keys in every custody",
-        "AC23: `IdentityConfig` has the fields `custody`, `next_set_custody` and `profile`, no `persistence` field and no type parameter: a test destructures it exhaustively, and `git grep -w persistence -- crates/scp-identity/src/kel` prints nothing"
+        "AC6: verify_did(identifier, inception_event) -> bool recomputes SHA-256(\"SCP-KEL-ID-V1:\" || inception_signed_preimage) and compares it to the identifier (§9.7.4.2 R2 — local, no network call)",
+        "AC7: ScpIdentity declares exactly four public fields: identity_key (KeyHandle), active_signing_key (KeyHandle), pre_rotation_commitment (FixedCommitment, the standing commitment the inception event fixes: its commitment list and next threshold, `09-security-model.md` §9.7.4.2 definitions), identifier (Identifier); a test destructures ScpIdentity exhaustively",
+        "AC8: Identity::create returns IdentityError::NoIndependentSubstrate where no substrate satisfying §9.7.4.1 item 3a is available; a test drives it with no such substrate and asserts that error (`03-identity.md` §3.10.10)",
+        "AC9: An identity publishes no W3C DID Core document: key material and each key's condition live in the key-event log, and every transport and service field is a service-record entry. AC7's exhaustive destructure shows ScpIdentity carries no document field, and `IdentityBackend::publish(&self, identifier: &Identifier, chain: &[Vec<u8>])` (`03-identity.md` §3.10.10, AC20) takes key-event units and no document type",
+        "AC10: The identity API maps `IdentifierError::NonCanonicalIdentifier` to `IdentityError::NonCanonicalIdentifier`, SCP-IDENT-1106 (`03-identity.md` §3.1, §3.10.10)",
+        "AC11: All public items have /// doc comments",
+        "AC12: Unit tests for create, verify_did, and key-state construction",
+        "AC13: A build without `testing` fails `create` before it generates any key when the method of the handed next-set custody, which `create` reads from `NextSetCustody::custody_kind()`, does not conform as the next set's one member on `config.profile` (`09-security-model.md` §9.7.4.1 item 4). `create` returns `IdentityError::NoIndependentSubstrate` (SCP-IDENT-1100) when `CustodyType::offered_on(config.profile)` answers `Offered` for no method, because then no substrate satisfying §9.7.4.1 item 3a is available, and returns `IdentityError::MethodNotOfferedOnProfile` (SCP-IDENT-1121) when it answers `Offered` for another method: a test for each. A `compile_fail` doctest shows that an `IdentityConfig` without `next_set_custody` does not compile (`03-identity.md` §3.10.10)",
+        "AC14: No unwrap() or expect() in library code",
+        "AC15: Before composing the inception event, `create` confirms the next-set key is reachable (§9.7.4.1 item 5, step (d)) by having the `NextSetCustody` sign a fresh `CustodyProbe` and verifying the `ProbeSignature`; a `NextSetCustody` whose `sign_probe` signs with another key fails `create` with `IdentityError::CustodySigningFailed` (SCP-IDENT-1111), the next-set member is destroyed, and zero operational keys are minted: a test",
+        "AC16: `create` writes the inception's `KeptComposition` (identifier, sequence 0, event digest) into the device record `identity/{identifier}/device_state` (`17-persistence-and-storage.md` §17.3) before it returns, in the same write as the key handles (`09-security-model.md` §9.7.4.2 R10). Two tests: `create_persists_kept_composition_before_returning` reads the store when `create` returns, and `device_record_written_by_create_is_read_by_a_second_writer` writes through one `IdentityConfig` over `EncryptingAdapter<SqliteStorage>`, reopens the same file under a second config whose `abandon_pending` succeeds, and reopens it under a third that finds no entry",
+        "AC17: `Identity::abandon_pending(config, pending)` on an inception composition destroys the next-set member, #0 and #active, then writes the device record without the `KeptComposition`; where the device holds a `PendingSignatureRecord` for the inception, it removes both entries and destroys no key (`17-persistence-and-storage.md` §17.3): a test; a second call with the same `PendingEvent` returns `IdentityError::NoPendingSignature` (SCP-IDENT-1120): a test (`03-identity.md` §3.10.10, `09-security-model.md` §9.7.4.2 R10)",
+        "AC18: A `create` future dropped before it returns leaves zero live keys and no `KeptComposition`: one test drops it after the next-set `generate` returns, and one drops it after `create`'s task has sent its `CreateResult` and before `create` takes the `PendingEvent` out of it, where the dropped `CreateResult` spawns `abandon_pending` and every key is destroyed",
+        "AC19: Once the creation record rewrite that names a key has completed, no failure, failed cleanup, panic, runtime shutdown or crash of `create` leaves that key unlisted by `Identity::unfinished`; a crash after a custody generates a key and before the rewrite that names it leaves that one key named by no record, which `17-persistence-and-storage.md` §17.3 states. `create` names each minted key in the creation record `identity/creation/{creation_id}` before it generates the next, a failed cleanup returns `CreateError` with the original error and `CleanupFailure::Incomplete` naming every live key, a runtime-cancelled `create` returns `CleanupFailure::NotAttempted` naming every key minted and the records that name them, and `abandon_unfinished` destroys every key a listed creation names. A test injects a failure and a failing destroy at each step, then lists, abandons, and asserts zero live keys and no record; a test shuts the runtime down mid-create and asserts `NotAttempted` names every minted key (`17-persistence-and-storage.md` §17.3, `03-identity.md` §3.10.10)",
+        "AC20: Under `SignerPlan::ThisSdk`, `create` publishes the inception in the same call through the sealed `IdentityBackend` that `NodeNetwork` implements, and the trait carries the ten methods `03-identity.md` §3.10.10 names and no others: `resolve`, `publish`, `read_service_record`, `publish_service_record`, `read_policy`, `node_list`, `observe`, `publish_private`, `read_private` and `publish_key_packages`; a test against `AdversarialNode` reads the inception back from every publication-set entry that answered `OK`",
+        "AC21: With no accepted node list, or with no publication-set entry that passes both the read probe and the publish probe of `09-security-model.md` §9.7.4.2 R10, `create` returns `IdentityError::NoFallbackSourceReachable` (SCP-IDENT-1102) and generates no key: one `AdversarialNode` test per probe failure (QUERY unanswered, record bytes differ, PUBLISH refused), one with no list, and each asserts zero keys in every custody",
+        "AC22: `IdentityConfig` has the fields `custody`, `next_set_custody` and `profile`, no `persistence` field and no type parameter: a test destructures it exhaustively, and `git grep -w persistence -- crates/scp-identity/src/kel` prints nothing"
       ],
       "actionItems": [
         "Define ScpIdentity, IdentityError, IdentityConfig and Identity in crates/scp-identity/src/kel/, re-exported from the crate root in crates/scp-identity/src/lib.rs",
         "Define ScpIdentity with identity_key, active_signing_key, pre_rotation_commitment, and identifier fields",
-        "Define `Identity::create` returning `Created<S>`, `Identity::abandon_pending`, `Identity::unfinished` and `Identity::abandon_unfinished`, in crates/scp-identity/src/kel/; publish the inception through the sealed `IdentityBackend` (AC21)",
+        "Define `Identity::create` returning `Created<S>`, `Identity::abandon_pending`, `Identity::unfinished` and `Identity::abandon_unfinished`, in crates/scp-identity/src/kel/; publish the inception through the sealed `IdentityBackend` (AC20)",
         "Implement verify_did in crates/scp-identity/src/kel/ — recompute the identifier from the inception preimage and compare",
         "Build the key-state snapshot in crates/scp-identity/src/kel/ — standing root, operational roles, standing commitment, designation, delegator",
         "Run the §9.7.4.1 item 5 step (d) probe against the next-set custody before minting any operational key",
@@ -743,11 +744,10 @@
         "Write unit tests for verify_did with valid and invalid inception events",
         "Write unit tests for key-state serialization and deserialization",
         "Write unit tests asserting that creation fails closed with NoIndependentSubstrate where no substrate satisfies §9.7.4.1 item 3a",
-        "Refuse with SCP-IDENT-1102 before any key when no list is held or no publication-set entry passes both R10 probes (AC22), and delete `IdentityConfig.persistence` and the `ThisSdk` stub (AC23)."
+        "Refuse with SCP-IDENT-1102 before any key when no list is held or no publication-set entry passes both R10 probes (AC21), and delete `IdentityConfig.persistence` and the `ThisSdk` stub (AC22)."
       ],
       "blockedBy": [
         "SCP-001",
-        "SCP-345",
         "SCP-311",
         "SCP-007"
       ],
@@ -791,7 +791,7 @@
       ],
       "details": {
         "scpIdentityStruct": "```rust\npub struct ScpIdentity {\n    /// The root member (`#0`). Signs establishment events and nothing else,\n    /// so it stays cold. Held in highest-security custody (Secure Enclave,\n    /// HSM). NEVER used for MLS, envelopes, or UCANs.\n    pub identity_key: KeyHandle,\n\n    /// Current Active Signing Key (`#active`), the identity's one operational\n    /// role: MLS KeyPackage attestations, inner-envelope signatures, UCAN\n    /// issuance. A `KeyState` event the root signs rotates it, and the\n    /// identifier never changes.\n    pub active_signing_key: KeyHandle,\n\n    /// The standing commitment the inception event fixes: the commitment list,\n    /// each entry SHA-256(\"SCP-PREROTATION-COMMITMENT-V1:\" || next public key),\n    /// and the next threshold (`09-security-model.md` §9.7.4.2 definitions).\n    /// Each next-set private key lives in a `NextSetCustody`, never in\n    /// key_custody (§9.7.4.1 item 3).\n    pub pre_rotation_commitment: FixedCommitment,\n\n    /// SHA-256(\"SCP-KEL-ID-V1:\" || inception_signed_preimage), 32 raw digest\n    /// bytes. Its text form is `03-identity.md` §3.1's.\n    pub identifier: Identifier,\n}\n```",
-        "preRotationFailClosed": "Security spec §9.7.4.1 item 3a states that where no substrate satisfying the independent-residence requirement is available, identity creation MUST fail closed with `IdentityError::NoIndependentSubstrate`, which `03-identity.md` §3.10.10 numbers SCP-IDENT-1100. The PyO3, napi-rs, and UniFFI bridges surface that code."
+        "preRotationFailClosed": "Security spec §9.7.4.1 item 3a states that where no substrate satisfying the independent-residence requirement is available, identity creation MUST fail closed with `IdentityError::NoIndependentSubstrate`, which `03-identity.md` §3.10.10 numbers SCP-IDENT-1100. The PyO3, napi-rs, and UniFFI bridges surface that code (SCP-314)."
       }
     },
     {
@@ -806,7 +806,7 @@
         "crates/scp-identity/src/network/mod.rs",
         "crates/scp-identity/tests/network_publish.rs"
       ],
-      "description": "Implement publishing an identity's key-event log and service record to SCP nodes through `NodeNetwork` (`03-identity.md` §3.10.5, §3.10.10). A publisher splits the chain into frame-sized segments and publishes them to every entry of the publication set: the identity's own `SCPNode` entries and the fallback set. A conforming node honors the PUBLISH's `retain` flag and gives the record no TTL (`09-security-model.md` §9.10.12). Confirmed publication is durable self-retention plus acceptance by any publication-set entry; every cycle still sends to every fallback-set entry, and `PublishOutcome.fallback_reached` reports whether one accepted (`09-security-model.md` §9.7.4.2 R10). The self-observation cadence criteria this story carried moved to SCP-370, and the resolution, cache and observation criteria moved to SCP-378. SCP-008 composes the events the cadence re-publishes, and SCP-305 carries the recovery entry points. Node backend execution plan code PR C9.",
+      "description": "Implement publishing an identity's key-event log and service record to SCP nodes through `NodeNetwork` (`03-identity.md` §3.10.5, §3.10.10). A publisher splits the chain into frame-sized segments and publishes them to every entry of the publication set: the identity's own `SCPNode` entries and the fallback set. A conforming node honors the PUBLISH's `retain` flag and gives the record no TTL (`09-security-model.md` §9.10.12). Confirmed publication is durable self-retention plus acceptance by any publication-set entry; every cycle still sends to every fallback-set entry, and `PublishOutcome.fallback_reached` reports whether one accepted (`09-security-model.md` §9.7.4.2 R10). The self-observation cadence criteria this story carried moved to SCP-370, and the resolution, cache and observation criteria moved to SCP-378. SCP-008 and SCP-400 compose the events the cadence re-publishes, and SCP-305 carries the recovery entry points. Node backend execution plan code PR C9.",
       "acceptanceCriteria": [
         "`IdentityBackend::publish` splits the chain into frame-sized segments of at most `MAX_EVENTS_PER_FRAME` events and publishes them to every entry of the publication set in sequence order (`03-identity.md` §3.10.5, `09-security-model.md` §9.18.17)",
         "The root signs every establishment event and an operational key signs none (§9.7.4.2)",
@@ -871,7 +871,7 @@
     },
     {
       "id": "SCP-008",
-      "title": "Implement the key-event-log rotation and recovery kinds: KeyState, CommitmentRollover and RootRecovery",
+      "title": "Implement the key-event-log rotation kind: KeyState",
       "gate": "gate-1",
       "priority": "P0",
       "severity": "critical",
@@ -881,13 +881,54 @@
         "crates/scp-identity/src/republish.rs",
         "crates/scp-identity/src/key_state.rs"
       ],
-      "description": "Implement the key-event-log rotation and recovery kinds. Under ADR-063, the inception-derived key-event-log identity substrate, the identifier is the digest of the inception event and never changes (`09-security-model.md` §9.7.4.2 R13), so there is no migration and no migration proof: `\"SCP-MIGRATION-V1:\"` is registered as retired in §9.18.2's separator registry. Every change to an identity's keys is an event appended to its one chain. This story implements the three event kinds a controller signs and the ceremony §9.7.4.2 R10 orders. (1) A `KeyState` event installs a fresh `#active` key under the standing root and changes no commitment; the key state carries the keys that are current and no history, so the replaced key leaves the list with a condition entry and a verifier derives any earlier key's condition by replaying the log (§9.7.4.2 R8). (2) A `CommitmentRollover` reveals the standing commitment under the standing root and fixes the next one, which is what a controller signs on suspicion of a copied pre-rotation key. (3) A `RootRecovery` at either `standing_root` value installs a fresh root set K' under a reveal, which is what a controller signs when it must retire or has lost its root. R10's situation table decides which of the three a controller signs. The two reveal-authorized kinds carry the ceremony duties R10 states: the persist of the `RecoveryHandle` precedes the signature, the controller durably retains the signed event before it destroys the spent keys, and confirmed publication is that retention together with acceptance by at least one entry of the fallback set. The self-observation cadence that adopts or withholds a served chain is SCP-007's, and the recovery entry points are SCP-305's; this story owns the extending arm's fork, which the controller composes from the adopted log.",
+      "description": "Implement the key-event-log rotation kind. Under ADR-063, the inception-derived key-event-log identity substrate, the identifier is the digest of the inception event and never changes (`09-security-model.md` §9.7.4.2 R13), so there is no migration and no migration proof: `\"SCP-MIGRATION-V1:\"` is registered as retired in §9.18.2's separator registry. Every change to an identity's keys is an event appended to its one chain. This story implements the `KeyState` event a controller signs. A `KeyState` event installs a fresh `#active` key under the standing root and changes no commitment; the key state carries the keys that are current and no history, so the replaced key leaves the list with a condition entry and a verifier derives any earlier key's condition by replaying the log (§9.7.4.2 R8). The two reveal-authorized kinds, `CommitmentRollover` and `RootRecovery`, and the ceremony §9.7.4.2 R10 orders for them are SCP-400.",
       "acceptanceCriteria": [
         "rotate_active_key(identity, key_custody) -> Identity generates a fresh P-256 keypair, appends a `KeyState` event at the predecessor's sequence plus one that lists the new key `Current` in the `#active` role and lists the replaced key with a condition entry, and signs that event under a threshold of the standing root and never under the replaced active key (`09-security-model.md` §9.7.4.2 R3, R8).",
         "A `KeyState` event changes no commitment: a test asserts that an event whose standing commitment differs from its predecessor's is refused at composition with SCP-IDENT-1117, and that a hand-signed copy is discarded at verification, because a commitment changes only in a reveal-authorized event (`09-security-model.md` §9.7.4.2 R1).",
         "After rotate_active_key the identifier is byte-identical and the standing root set is byte-identical: a test asserts both against the values the inception event fixed (`09-security-model.md` §9.7.4.2 R13, R2).",
         "The key state lists at most one key `Current` in the `#active` role: a test builds a snapshot listing two and asserts the composer refuses it with SCP-IDENT-1117 before any sign call, and that `validate_entry` over a hand-signed copy discards it at stage `Content`, and a second test asserts the replaced key appears exactly once in the list, carrying a condition other than `Current` (`09-security-model.md` §9.7.4.2 R3, R8).",
         "rotate_active_key publishes the extended chain through `IdentityBackend::publish` and returns its `PublishOutcome`; a cycle no fallback-set entry accepted returns a per-entry list carrying `Refused` or `Failed` at each such entry and no error variant, because `IdentityError` carries no rate-limit variant, and the caller reports a failed publication (`03-identity.md` §3.10.5, §3.10.6, §3.10.10).",
+        "No unwrap() or expect() in library code."
+      ],
+      "actionItems": [
+        "Implement rotate_active_key in the identity backend: generate a fresh P-256 keypair, build the `KeyState` snapshot listing it `Current` in the `#active` role and the replaced key with a condition entry, sign the twelve-field preimage under a threshold of the standing root, and publish the extended chain through `IdentityBackend::publish`.",
+        "Write tests for rotation (identifier and root-set invariance, the one-current-key rule, the unchanged commitment)."
+      ],
+      "blockedBy": [
+        "SCP-007",
+        "SCP-345"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-063-inception-derived-identity-key-event-log.md",
+          "section": "### Which authority signs"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.4.2 Root-Authority Recovery and Fork Precedence"
+        }
+      ],
+      "details": {
+        "eventKinds": "The kind this story implements is `KeyState` (`0x02`), whose field composition `09-security-model.md` §9.7.4.2's definitions fix under the twelve-field preimage with a sentinel for every field a kind does not carry.",
+        "noMigration": "There is no migration layer. The identifier is the inception event's digest and never changes (`09-security-model.md` §9.7.4.2 R13), so no event carries a migration proof, no key state carries a forwarding pointer, and `\"SCP-MIGRATION-V1:\"` is registered as retired in §9.18.2. A person whose root cannot be recovered by key material establishes a new identity, and each context's admins remove the old identifier and admit the new one after confirming the head from a fallback-set relay (§9.7.4.1's failure-mode table).",
+        "postRotationRequirements": "After a rotation the caller MUST issue MLS Update proposals in all active contexts (PCS, §9.7.3) and reissue UCAN tokens signed by the replaced active key, because rotation is revocation (§9.12).",
+        "keyStateShape": "The key state carries the keys that are current and no history (`09-security-model.md` §9.7.4.2 R8), so a rotation adds one entry and changes one condition rather than accumulating a retired-key list, and no cap on retained retired entries applies."
+      }
+    },
+    {
+      "id": "SCP-400",
+      "title": "Implement the key-event-log recovery kinds: CommitmentRollover and RootRecovery",
+      "gate": "gate-1",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-identity/src/backend.rs",
+        "crates/scp-identity/src/republish.rs",
+        "crates/scp-identity/src/key_state.rs"
+      ],
+      "description": "Implement the two reveal-authorized key-event-log kinds and the ceremony `09-security-model.md` §9.7.4.2 R10 orders, over the `KeyState` event SCP-008 implements. (1) A `CommitmentRollover` reveals the standing commitment under the standing root and fixes the next one, which is what a controller signs on suspicion of a copied pre-rotation key. (2) A `RootRecovery` at either `standing_root` value installs a fresh root set K' under a reveal, which is what a controller signs when it must retire or has lost its root. R10's situation table decides which of the three a controller signs. The two reveal-authorized kinds carry the ceremony duties R10 states: the persist of the `RecoveryHandle` precedes the signature, the controller durably retains the signed event before it destroys the spent keys, and confirmed publication is that retention together with acceptance by at least one entry of the fallback set. The self-observation cadence that adopts or withholds a served chain is SCP-007's, and the recovery entry points are SCP-305's; this story owns the extending arm's fork, which the controller composes from the adopted log.",
+      "acceptanceCriteria": [
         "compose_commitment_rollover(identity, next_set_custody, key_custody) -> CommitmentRollover reveals the standing commitment at the index the commitment list names, fixes the next commitment list and next threshold inside the same event, and carries the reveal group's signer index list; a test asserts a revealed key whose commitment is not the standing list's member at the named index is refused at composition with SCP-IDENT-1117, and that a hand-signed copy is discarded at verification (`09-security-model.md` §9.7.4.2 R1, R3).",
         "compose_root_recovery(identity, standing_root, next_set_custody, key_custody) -> RootRecovery installs a fresh root set K' and its threshold under a reveal, and carries the standing-root signature group at `standing_root: CoSigns` and omits it at `standing_root: Lost`; a test asserts the SDK refuses to sign `standing_root: Lost` with `IdentityError::RootThresholdHeld` while it holds a threshold of the standing root (`09-security-model.md` §9.7.4.2 R3, `03-identity.md` §3.10.10).",
         "The ceremony order holds: a test drives each reveal-authorized kind and asserts that the display confirmation precedes the `Composed` handle write, that the `RecoveryHandle` reaches every member of the store set, which is keyed on the pre-rotation credential, before the signature, and that a controller that crashes between the two resumes from that handle rather than composing a fresh next set (`09-security-model.md` §9.7.4.2 R10).",
@@ -909,22 +950,16 @@
         "No unwrap() or expect() in library code."
       ],
       "actionItems": [
-        "Implement rotate_active_key in the identity backend: generate a fresh P-256 keypair, build the `KeyState` snapshot listing it `Current` in the `#active` role and the replaced key with a condition entry, sign the twelve-field preimage under a threshold of the standing root, and publish the extended chain through `IdentityBackend::publish`.",
         "Implement compose_commitment_rollover: read the standing commitment and the current key list from the log the controller durably retains, reveal at the named index, fix the next commitment list and next threshold in the same event, and sign the reveal group plus the standing-root group.",
         "Implement compose_root_recovery for both `standing_root` values: generate K' and the operational keys under the device boundary §9.7.4.1 states, carry the standing-root group at `CoSigns` and omit it at `Lost`, and refuse `Lost` with `IdentityError::RootThresholdHeld` where the SDK holds a threshold of the standing root.",
         "Implement the ceremony order of §9.7.4.2 R10: read from the retained log, generate the next set, compose, confirm on a display, persist the preimage, persist the `RecoveryHandle` at `Composed` into every member of the store set, sign, persist the signed event into the SDK's own store, publish, confirm, retain, destroy, and remove the handle from every member.",
         "Implement the one-reveal-at-a-time rule and the store set: read every member before composing, refuse with `StorePartiallyUnreadable` where any member of a non-empty set is unreached, admit a `largeBlob` member only after a write lands, and remove it alone when a write fails.",
-        "Write tests for rotation (identifier and root-set invariance, the one-current-key rule, the unchanged commitment), for each reveal-authorized kind (commitment match at the named index, the `Lost` refusal), for the ceremony order, for the store-set refusals, and for the lagging-device fork."
+        "Write tests for each reveal-authorized kind (commitment match at the named index, the `Lost` refusal), for the ceremony order, for the store-set refusals, and for the lagging-device fork."
       ],
       "blockedBy": [
-        "SCP-007",
-        "SCP-345"
+        "SCP-008"
       ],
       "sources": [
-        {
-          "file": ".docs/adrs/ADR-063-inception-derived-identity-key-event-log.md",
-          "section": "### Which authority signs"
-        },
         {
           "file": ".docs/specs/09-security-model.md",
           "section": "### 9.7.4.2 Root-Authority Recovery and Fork Precedence"
@@ -935,10 +970,7 @@
         }
       ],
       "details": {
-        "eventKinds": "The three kinds this story implements are `KeyState` (`0x02`), `CommitmentRollover` and `RootRecovery`, whose field composition `09-security-model.md` §9.7.4.2's definitions fix under the twelve-field preimage with a sentinel for every field a kind does not carry.",
-        "noMigration": "There is no migration layer. The identifier is the inception event's digest and never changes (`09-security-model.md` §9.7.4.2 R13), so no event carries a migration proof, no key state carries a forwarding pointer, and `\"SCP-MIGRATION-V1:\"` is registered as retired in §9.18.2. A person whose root cannot be recovered by key material establishes a new identity, and each context's admins remove the old identifier and admit the new one after confirming the head from a fallback-set relay (§9.7.4.1's failure-mode table).",
-        "postRotationRequirements": "After a rotation the caller MUST issue MLS Update proposals in all active contexts (PCS, §9.7.3) and reissue UCAN tokens signed by the replaced active key, because rotation is revocation (§9.12).",
-        "keyStateShape": "The key state carries the keys that are current and no history (`09-security-model.md` §9.7.4.2 R8), so a rotation adds one entry and changes one condition rather than accumulating a retired-key list, and no cap on retained retired entries applies."
+        "eventKinds": "The two kinds this story implements are `CommitmentRollover` and `RootRecovery`, whose field composition `09-security-model.md` §9.7.4.2's definitions fix under the twelve-field preimage with a sentinel for every field a kind does not carry."
       }
     },
     {
@@ -9633,7 +9665,7 @@
         "crates/scp-ffi/src/runtime.rs",
         ".docs/specs/09-security-model.md"
       ],
-      "description": "Wire platform-injected KeyCustodyProvider callbacks through all three FFI bridges (PyO3, UniFFI, NAPI) into scp-core crypto operations. Currently, all bridges use InMemoryKeyCustody unconditionally — platform custody adapters exist (`AppleKeyCustody` under SCP-093, which holds Ed25519 keys in the Keychain and P-256 signing and HPKE P-256 keys in the Secure Enclave, or in the Security-framework platform signer on a host without one; Android Keystore under SCP-110, which holds Ed25519, P-256 signing and HPKE P-256 keys and is in progress for the gaps that story lists) but Rust cannot reach them. KeyHandle references are not retained across FFI boundaries, making all cryptographic operations impossible with real key material.\n\nWithout this wiring, 14 scp-core public functions that take &impl KeyCustody are unreachable from production FFI code:\n- Identity: the identity-creation path that signs and publishes an inception event, and the rotation path that appends a `KeyState` event under the standing root (`09-security-model.md` §9.7.4.2 R2, R3)\n- Envelope: create_inner_envelope (message signing), derive_pseudonym (routing IDs)\n- Event log: CheckpointManager::maybe_create_checkpoint, CheckpointManager::force_create_checkpoint, generate_checkpoint (checkpoint signing)\n- UCAN: mint_ucan (token signing — py_ucan_mint is a stub that doesn't call scp-core yet), delegate_ucan (delegation chain signing — no FFI bridge function exists)\n- Sender keys: publish_sender_key_epoch_advance, request_sender_key, open_sender_key_response, send_block_notification, rotate_sender_key_for_block\n\nAdditionally, 4 internal functions (the signing-closure builder, rotate_active_key, create_new_identity_keys, and generate_checkpoint_at) take KeyCustody but are called by the above — they don't need separate FFI wiring. There is no migration function to wire: the identifier is the inception event's digest and never changes (`09-security-model.md` §9.7.4.2 R13), so SCP-008 implements rotation and the two reveal-authorized recovery kinds and no migration.\n\nseal_envelope takes a pre-computed routing_id: &[u8] parameter, so it does not take KeyCustody directly — but its two inputs (routing_id from derive_pseudonym and InnerEnvelope from create_inner_envelope) both require KeyCustody upstream. The entire message send path is blocked.\n\nAdditionally, the InMemoryKeyCustody implementation must use the HKDF-derived pseudonym_secret (crate::pseudonym::derive_pseudonym_secret, HKDF-SHA256 over the P-256 private scalar) as the HMAC key for derive_pseudonym, per §9.10.4.A. The HMAC key is the private-derived pseudonym_secret, never the public key — public-key-keyed derivation is rejected as a membership-enumeration oracle. The golden vector test must assert this private-seed-HKDF derivation.\n\nThis is a P0 blocker because:\n1. Routing IDs use a stub HMAC derivation (context.rs) instead of KeyCustody::derive_pseudonym — relay probes never match real envelopes\n2. InMemoryKeyCustody stores private keys in unprotected heap memory on mobile devices — the entire TEE/Secure Enclave security model is dead code\n3. Key rotation always errors (\"requires wired KeyCustodyProvider\")\n4. UniFFI KeyCustodyProvider callback interface is incomplete — missing derive_pseudonym and dh_agree methods vs the full KeyCustody trait (7 methods)\n5. Inner envelope signing, UCAN minting/delegation, checkpoint signing, and all sender key protocol operations are unreachable with platform key material\n6. py_ucan_mint (ucan.rs:320) is a stub that builds a local PyUcanToken without calling scp-core::mint_ucan — no real signing occurs\n7. No py_ucan_delegate bridge function exists despite the scp-core implementation being complete (SCP-056)\n8. InMemoryKeyCustody::derive_pseudonym must key the HMAC with the private-derived pseudonym_secret (HKDF-SHA256 over the P-256 private scalar) per §9.10.4.A, never the public key — public-key-keyed derivation is a rejected membership-enumeration oracle\n\nThe architecture is fully specified in ADR-006, ADR-021, ADR-022, ADR-025, ADR-027. Both platform custody adapters hold P-256 signing and HPKE P-256 keys, and SCP-110 tracks the Android adapter's remaining gaps. This story adds the wiring from each bridge to the platform adapter.",
+      "description": "Wire platform-injected KeyCustodyProvider callbacks through all three FFI bridges (PyO3, UniFFI, NAPI) into scp-core crypto operations. Currently, all bridges use InMemoryKeyCustody unconditionally — platform custody adapters exist (`AppleKeyCustody` under SCP-093, which holds Ed25519 keys in the Keychain and P-256 signing and HPKE P-256 keys in the Secure Enclave, or in the Security-framework platform signer on a host without one; Android Keystore under SCP-110, which holds Ed25519, P-256 signing and HPKE P-256 keys and is in progress for the gaps that story lists) but Rust cannot reach them. KeyHandle references are not retained across FFI boundaries, making all cryptographic operations impossible with real key material.\n\nWithout this wiring, 14 scp-core public functions that take &impl KeyCustody are unreachable from production FFI code:\n- Identity: the identity-creation path that signs and publishes an inception event, and the rotation path that appends a `KeyState` event under the standing root (`09-security-model.md` §9.7.4.2 R2, R3)\n- Envelope: create_inner_envelope (message signing), derive_pseudonym (routing IDs)\n- Event log: CheckpointManager::maybe_create_checkpoint, CheckpointManager::force_create_checkpoint, generate_checkpoint (checkpoint signing)\n- UCAN: mint_ucan (token signing — py_ucan_mint is a stub that doesn't call scp-core yet), delegate_ucan (delegation chain signing — no FFI bridge function exists)\n- Sender keys: publish_sender_key_epoch_advance, request_sender_key, open_sender_key_response, send_block_notification, rotate_sender_key_for_block\n\nAdditionally, 4 internal functions (the signing-closure builder, rotate_active_key, create_new_identity_keys, and generate_checkpoint_at) take KeyCustody but are called by the above — they don't need separate FFI wiring. There is no migration function to wire: the identifier is the inception event's digest and never changes (`09-security-model.md` §9.7.4.2 R13), so SCP-008 implements rotation and SCP-400 the two reveal-authorized recovery kinds and no migration.\n\nseal_envelope takes a pre-computed routing_id: &[u8] parameter, so it does not take KeyCustody directly — but its two inputs (routing_id from derive_pseudonym and InnerEnvelope from create_inner_envelope) both require KeyCustody upstream. The entire message send path is blocked.\n\nAdditionally, the InMemoryKeyCustody implementation must use the HKDF-derived pseudonym_secret (crate::pseudonym::derive_pseudonym_secret, HKDF-SHA256 over the P-256 private scalar) as the HMAC key for derive_pseudonym, per §9.10.4.A. The HMAC key is the private-derived pseudonym_secret, never the public key — public-key-keyed derivation is rejected as a membership-enumeration oracle. The golden vector test must assert this private-seed-HKDF derivation.\n\nThis is a P0 blocker because:\n1. Routing IDs use a stub HMAC derivation (context.rs) instead of KeyCustody::derive_pseudonym — relay probes never match real envelopes\n2. InMemoryKeyCustody stores private keys in unprotected heap memory on mobile devices — the entire TEE/Secure Enclave security model is dead code\n3. Key rotation always errors (\"requires wired KeyCustodyProvider\")\n4. UniFFI KeyCustodyProvider callback interface is incomplete — missing derive_pseudonym and dh_agree methods vs the full KeyCustody trait (7 methods)\n5. Inner envelope signing, UCAN minting/delegation, checkpoint signing, and all sender key protocol operations are unreachable with platform key material\n6. py_ucan_mint (ucan.rs:320) is a stub that builds a local PyUcanToken without calling scp-core::mint_ucan — no real signing occurs\n7. No py_ucan_delegate bridge function exists despite the scp-core implementation being complete (SCP-056)\n8. InMemoryKeyCustody::derive_pseudonym must key the HMAC with the private-derived pseudonym_secret (HKDF-SHA256 over the P-256 private scalar) per §9.10.4.A, never the public key — public-key-keyed derivation is a rejected membership-enumeration oracle\n\nThe architecture is fully specified in ADR-006, ADR-021, ADR-022, ADR-025, ADR-027. Both platform custody adapters hold P-256 signing and HPKE P-256 keys, and SCP-110 tracks the Android adapter's remaining gaps. This story adds the wiring from each bridge to the platform adapter.",
       "acceptanceCriteria": [
         "UniFFI KeyCustodyProvider callback interface includes all 7 KeyCustody trait methods: generate_keypair, sign, get_public_key, destroy_key, dh_agree, derive_pseudonym, custody_type",
         "UniFFI identity_create with CustodyMethod::Platform accepts an injected KeyCustodyProvider and creates the identity using it, signing and publishing the inception event through that provider",
@@ -9666,7 +9698,7 @@
         "Wire create_inner_envelope signing through retained KeyCustody in all bridge send paths",
         "Replace py_ucan_mint stub (ucan.rs:320) with real scp_core::mint_ucan call using retained KeyCustody",
         "Add py_ucan_delegate bridge function (new) calling scp_core::delegate_ucan with retained KeyCustody — no bridge function exists today despite SCP-056/SCP-057 implementing scp-core and Python wrapper",
-        "Add no migration bridge function: SCP-008 implements rotation and the two reveal-authorized recovery kinds, and the identifier never changes, so there is nothing to migrate",
+        "Add no migration bridge function: SCP-008 implements rotation and SCP-400 the two reveal-authorized recovery kinds, and the identifier never changes, so there is nothing to migrate",
         "Implement py_identity_rotate_key using the retained KeyCustodyProvider, appending the `KeyState` event SCP-008 defines and publishing the extended chain through `IdentityBackend::publish`",
         "Verify InMemoryKeyCustody::derive_pseudonym uses the shared crate::pseudonym::derive_pseudonym_secret helper (HKDF-SHA256 over the P-256 private scalar) as the HMAC key — never verifying_key.to_bytes() — matching spec §9.10.4.A",
         "Verify the InMemoryKeyCustody::derive_pseudonym golden vector test asserts the private-seed-HKDF derivation per §9.10.4.A; do not key it to public-key-based HMAC",
@@ -10590,7 +10622,7 @@
         "crates/scp-identity/src/recovery.rs",
         "crates/scp-identity/src/lib.rs"
       ],
-      "description": "Implement the ceremony's four entry points on the `Recovery` type that `09-security-model.md` §9.7.4.2 R10 declares, obtained through `identity.recovery()` over the identity's own persistence, custody and backend slots. `RecoveryPhase` has six values, `Composed`, `Signed`, `PublishSent`, `Confirmed`, `Discarded` and `Lost`, and the ceremony removes the handle from every member of the store set once, after the spent keys are destroyed at `Confirmed`. `abort_recovery` refuses with `IdentityError::SignedRevealUnpublished` (SCP-IDENT-1107, `03-identity.md` §3.10.10) where the device's own store holds the signed event, and clears the handle otherwise. The ceremony's event composition is SCP-008; the bridge exports are SCP-314. `begin` composes a `PendingEvent`, and SCP-312's `Identity::cosign` and `Identity::attach` complete it. A `RootRecovery` keeps `Current` only the host keys `kept_host_keys` names, each with an `OwnHostKeyRecord` on the composing device (`09-security-model.md` §9.7.4.2 R10), and drops every other `Current` host key as `Compromised{from: N}` (`09-security-model.md` §9.12 step 1); SCP-382, the host-role story, carries the `Host` entries this reads.",
+      "description": "Implement the ceremony's four entry points on the `Recovery` type that `09-security-model.md` §9.7.4.2 R10 declares, obtained through `identity.recovery()` over the identity's own persistence, custody and backend slots. `RecoveryPhase` has six values, `Composed`, `Signed`, `PublishSent`, `Confirmed`, `Discarded` and `Lost`, and the ceremony removes the handle from every member of the store set once, after the spent keys are destroyed at `Confirmed`. `abort_recovery` refuses with `IdentityError::SignedRevealUnpublished` (SCP-IDENT-1107, `03-identity.md` §3.10.10) where the device's own store holds the signed event, and clears the handle otherwise. The ceremony's event composition is SCP-400; the bridge exports are SCP-314. `begin` composes a `PendingEvent`, and SCP-312's `Identity::cosign` and `Identity::attach` complete it. A `RootRecovery` keeps `Current` only the host keys `kept_host_keys` names, each with an `OwnHostKeyRecord` on the composing device (`09-security-model.md` §9.7.4.2 R10), and drops every other `Current` host key as `Compromised{from: N}` (`09-security-model.md` §9.12 step 1); SCP-382, the host-role story, carries the `Host` entries this reads.",
       "acceptanceCriteria": [
         "`Recovery::begin(kind, signers)` runs the ceremony order from its first step through the `Composed` handle write and returns a `PendingEvent` whose preimage binds each group's signer index list and form list from `signers`; `RecoveryKind::RootRecovery { standing_root, kept_host_keys }` sets the event's `standing_root` to `standing_root` and `begin` refuses `Lost` with `RootThresholdHeld` where the SDK holds a threshold of the standing root: one test per kind (`09-security-model.md` §9.7.4.2 R10)",
         "`RecoveryKind` declares exactly the variants `CommitmentRollover`, `RootRecovery { standing_root: StandingRootDeclaration, kept_host_keys: Vec<[u8; 33]> }` and `Abandon` (`09-security-model.md` §9.7.4.2 R10)",
@@ -10626,11 +10658,13 @@
         "The display confirmation of a `RootRecovery` shows each kept `Host` entry with its `host_wrap_key` and the sequence of the event that installed it: a test asserts the displayed fields for a recovery keeping two host keys (`09-security-model.md` §9.7.4.2 R10)",
         "`IdentityError::HostKeyForeign` maps to code `SCP-IDENT-1129`: a test asserts the code (`03-identity.md` §3.10.10)",
         "No unwrap() or expect() in library code",
-        "A composer whose retained log sits only on the custody the asserted compromise reached composes a `RootRecovery` from the chain it resolves under R11 and R12 from the fallback set, re-declares the service-key designation itself, takes no value from that chain, and keeps no operational key that custody held: a test composes on a device holding no retained log against a served chain whose service-key designation differs from the controller's and asserts the composed snapshot carries the controller's designation and a fresh `#active` (`09-security-model.md` §9.7.4.2 R10, §9.12 step 1)"
+        "A composer whose retained log sits only on the custody the asserted compromise reached composes a `RootRecovery` from the chain it resolves under R11 and R12 from the fallback set, re-declares the service-key designation itself, takes no value from that chain, and keeps no operational key that custody held: a test composes on a device holding no retained log against a served chain whose service-key designation differs from the controller's and asserts the composed snapshot carries the controller's designation and a fresh `#active` (`09-security-model.md` §9.7.4.2 R10, §9.12 step 1)",
+        "One signing path: the `SignerPlan::ThisSdk` path of recovery `begin` obtains a `SigningChange` first, through `HeldHead::check_next`, and signs only through `KeyEventSigner::sign_change` (`09-security-model.md` §9.7.4.2 R10)",
+        "`IdentityError::IllegalKeyEvent { stage: CheckStep }`, SCP-IDENT-1117, is returned by the composers of SCP-305 (`03-identity.md` §3.10.10)"
       ],
       "actionItems": [
         "Implement `begin` over a `SignerPlan`, and the handle re-read before signing and publishing.",
-        "Implement `Recovery::begin` over SCP-008's composition, selecting the event kind from `RecoveryKind`.",
+        "Implement `Recovery::begin` over SCP-400's composition, selecting the event kind from `RecoveryKind`.",
         "Declare `RecoveryPhase`, `RecoveryHandle`, `CredentialStore`, `StoreRemoval`, `RemovalOutcome`, `RecoveryCompletion` and `Recovery` as §9.7.4.2 R10 declares them.",
         "Add `Identity::recovery` and build `Recovery` from the identity's own slots.",
         "Implement `load_pending_recovery` over every member of the store set.",
@@ -10639,8 +10673,7 @@
         "Write crash-injection tests at every phase and the abort and resume tests the acceptance criteria name."
       ],
       "blockedBy": [
-        "SCP-312",
-        "SCP-382"
+        "SCP-312"
       ],
       "sources": [
         {
@@ -11413,7 +11446,7 @@
         "crates/scp-identity/src/lib.rs",
         "crates/scp-identity/src/error.rs"
       ],
-      "description": "The write API `03-identity.md` §3.10.10 declares. Every event that needs a root threshold is composed as a `PendingEvent`: `Identity::create` composes the inception event, `rotate_active` composes a `KeyState`, and `Recovery::begin` (SCP-305) composes the reveal-authorized events. Each holder of a named member calls `Identity::cosign`, and `Identity::attach` checks the signatures and publishes. SCP-008 implements the event composition these operations call. Every signing path signs only a `SigningChange`, which SCP-309's `HeldHead::check_next` builds against the head the signing device holds, through SCP-345's `KeyEventSigner` (`09-security-model.md` §9.7.4.2 R10).",
+      "description": "The write API `03-identity.md` §3.10.10 declares. Every event that needs a root threshold is composed as a `PendingEvent`: `Identity::create` composes the inception event, `rotate_active` composes a `KeyState`, and `Recovery::begin` (SCP-305) composes the reveal-authorized events. Each holder of a named member calls `Identity::cosign`, and `Identity::attach` checks the signatures and publishes. SCP-008 and SCP-400 implement the event composition these operations call. Every signing path signs only a `SigningChange`, which SCP-309's `HeldHead::check_next` builds against the head the signing device holds, through SCP-345's `KeyEventSigner` (`09-security-model.md` §9.7.4.2 R10).",
       "acceptanceCriteria": [
         "`Identity<S>` declares `create`, `rotate_active`, `cosign`, `attach` and `abandon_pending` with the signatures `03-identity.md` §3.10.10 declares: a compile test calls each",
         "A root threshold of 1 held by this SDK completes in one call: `Identity::create(config, SignerPlan::ThisSdk)` and `rotate_active(reason, SignerPlan::ThisSdk)` each return `EventOutcome::Published`, and `SignerPlan::ThisSdk` on an identity whose threshold this SDK's members do not meet returns `IdentityError::SignatureSetIncomplete`: a test per method and one for the shortfall (`03-identity.md` §3.10.10)",
@@ -11425,10 +11458,10 @@
         "`cosign` and `attach` each refuse a `PendingEvent` whose `event_digest` differs from SHA-256 of its `preimage` with `IdentityError::PendingDigestMismatch` (SCP-IDENT-1114): a test per operation (`03-identity.md` §3.10.10)",
         "`cosign`'s confirmation shows every field the event's kind carries: a test composes a `rotate_active` `KeyState` and asserts that the display lists the identifier, the sequence, the predecessor digest, each `Current` key with its role, each dropped key with its condition, and the seals (`09-security-model.md` §9.7.4.2 R10)",
         "`create` and every composing method refuse a root set or next set of more than one member whose threshold is at or below half its size with `IdentityError::ThresholdAdmitsDisjointQuorums` (SCP-IDENT-1115), and accept a 3-of-4 set: a test per case (`09-security-model.md` §9.7.4.1)",
-        "One signing path: `Identity::cosign`, `Identity::attach`, and the `SignerPlan::ThisSdk` path of `create`, `rotate_active` and recovery `begin` (SCP-305) each obtain a `SigningChange` first, `create` through `SigningChange::inception` and every other operation through `HeldHead::check_next`, and sign only through `KeyEventSigner::sign_change`; no public function in scp-identity, scp-ffi or any binding accepts key-event preimage bytes and returns a signature; `abandon_pending` makes no sign call: a test over a recording `KeyEventSigner` asserts zero `sign_change` calls across `abandon_pending` (`09-security-model.md` §9.7.4.2 R10)",
+        "One signing path: `Identity::cosign`, `Identity::attach`, and the `SignerPlan::ThisSdk` path of `create` and `rotate_active` each obtain a `SigningChange` first, `create` through `SigningChange::inception` and every other operation through `HeldHead::check_next`, and sign only through `KeyEventSigner::sign_change`; no public function in scp-identity, scp-ffi or any binding accepts key-event preimage bytes and returns a signature; `abandon_pending` makes no sign call: a test over a recording `KeyEventSigner` asserts zero `sign_change` calls across `abandon_pending` (`09-security-model.md` §9.7.4.2 R10)",
         "`PendingEvent` carries `chain`, the encoded event units from the inception through the predecessor; `cosign` runs `validate_entry` over `chain` against `pending.identifier` and requires the outcome `Valid` with exactly one chain and no discard, then `HeldHead::check_next` on `pending.preimage`, checks `digest() == pending.event_digest` (SCP-IDENT-1114), checks that its custody key is a member of the group whose index it signs, and displays the event's effect before it signs: a test per check (`03-identity.md` §3.10.10)",
         "`attach` runs `validate_entry` over `chain` followed by the signed unit before it publishes, and publishes nothing on a discard: a test (`09-security-model.md` §9.7.4.2 R10)",
-        "`IdentityError::IllegalKeyEvent { stage: CheckStep }`, SCP-IDENT-1117, is returned by `cosign` and `attach` and by the composers of SCP-006, SCP-008 and SCP-305: `cosign` with a `chain` carrying one flipped byte of Vector 41 returns 1117 or the resolve error and makes zero sign calls, and `cosign` on an A26 preimage returns 1117 and makes zero sign calls (`03-identity.md` §3.10.10)",
+        "`IdentityError::IllegalKeyEvent { stage: CheckStep }`, SCP-IDENT-1117, is returned by `cosign` and `attach` and by the composers of SCP-006, SCP-008 and SCP-400: `cosign` with a `chain` carrying one flipped byte of Vector 41 returns 1117 or the resolve error and makes zero sign calls, and `cosign` on an A26 preimage returns 1117 and makes zero sign calls (`03-identity.md` §3.10.10)",
         "`Identity::create` under `SignerPlan::ThisSdk` signs only an R2-checked inception: an inception carrying two `Current` `#active` keys is refused with SCP-IDENT-1117 and makes zero sign calls (`09-security-model.md` §9.7.4.2 R10)",
         "`cosign` signs only at the head this device holds: a test hands a cosigner the genuine prefix of its own chain truncated one event below its head, with a legal change on top, and asserts `SigningBaseStale` (SCP-IDENT-1118) and zero sign calls; an equal-height test hands a chain whose head at the cosigner's held sequence is the other branch's event and asserts `SigningBaseStale` and zero sign calls; a device with no retained log adopts the head through one self-observation pass, writes its `HeldHeadMarker` naming that adopted head, and signs; and a device with no log, no marker and no reachable relay refuses with `SigningBaseStale` (`09-security-model.md` §9.7.4.2 R10)",
         "`Identity::create` mints each root member through `generate_key_event_keypair`, each custody record's type is `P256KeyEvent`, and `create` makes zero calls to `generate_identity_keypair`: a test over a counting custody wrapper (`09-security-model.md` §9.7.4.2 R10)",
@@ -11454,9 +11487,7 @@
         "Write one test per acceptance criterion."
       ],
       "blockedBy": [
-        "SCP-008",
-        "SCP-309",
-        "SCP-345"
+        "SCP-400"
       ],
       "sources": [
         {
@@ -11559,7 +11590,7 @@
         "scripts/ffi-export-allowlist.json",
         ".docs/standards/sdk-capability-matrix.json"
       ],
-      "description": "Architecture slice S11. PyO3, UniFFI and napi export identical identity and recovery functions, each calling `check_ready` and then the bridge instance's registry method of the same operation (`03-identity.md` §3.10.10). Every name-bound enumeration keeps the spec's PascalCase in every language. `identity_create` and `identity_load` belong to SCP-372, and the SDK wrappers, the conformance fixture and the capability-matrix rows moved to SCP-379. This satisfies the integration checklist's second check. Node backend execution plan code PR C17.",
+      "description": "Architecture slice S11. PyO3, UniFFI and napi export identical identity and recovery functions, each calling `check_ready` and then the bridge instance's registry method of the same operation (`03-identity.md` §3.10.10). Every name-bound enumeration keeps the spec's PascalCase in every language. `identity_create` and `identity_load` belong to SCP-372, and this story tests that each bridge's `identity_create` surfaces SCP-IDENT-1100. The SDK wrappers, the conformance fixture and the capability-matrix rows moved to SCP-379. This satisfies the integration checklist's second check. Node backend execution plan code PR C17.",
       "acceptanceCriteria": [
         "PyO3, UniFFI and napi each export `identity_cosign`, `identity_attach`, `identity_rotate_active`, `identity_add_host_key`, `identity_rotate_host_key`, `identity_retire_host_key`, `identity_abandon_pending`, `identity_unfinished`, `identity_abandon_unfinished`, `identity_observe_self`, `identity_publish_service_record`, `identity_private_append`, `identity_private_sync`, `identity_resolve`, `identity_node_list`, `identity_fallback_set`, `identity_read_policy`, the `recovery_*` functions (`recovery_begin`, `recovery_resume`, `recovery_load_pending` and `recovery_abort`) and `scpid_verify`, each calling `check_ready` and then the registry method of the same operation, where `identity_cosign` takes a `PendingEvent` including `chain` and no bridge exports a key-event signer over raw bytes: `ffi_conformance.rs` asserts each export on each bridge, and `check_ready_coverage.rs` carries one assertion per bridge that every `identity_*` export and `scpid_verify` calls `check_ready`",
         "Withdrawn 2026-11-02: moved to SCP-379, the SDK wrapper story. (was: Each SDK wraps each export under the name the shared scaffold's naming table gives: a test per SDK calls each wrapper)",
@@ -11572,6 +11603,7 @@
         "Each bridge returns `ResolutionOutcome.key_state` as a `KeyStateView` built from the `ResolvedState` through `From<&ResolvedState>`, and no bridge export or SDK function takes a `KeyStateView` parameter: a test per bridge resolves [Vector 41, Vector 50] and asserts every field (`03-identity.md` §3.10.10)",
         "Each bridge maps SCP-IDENT-1116 through SCP-IDENT-1122, SCP-IDENT-1128 and SCP-IDENT-1129 to the host error type and exposes `SelfObservation.discarded_own` with `DiscardedOwnEvent` and `OwnDiscardClass`: a test per bridge per code, and one per bridge for the observation (`03-identity.md` §3.10.10)",
         "The change that creates `KeyStateView` in `crates/scp-ffi/common` adds to `crates/scp-testing/tests/integration/key_state_params.rs` the allowlist entries `(path, item, digest, reason)` for the defining struct and inherent impls of `KeyStateView`, and the gate asserts each entry matches at least once (SCP-310's `key_state_params.rs` criterion, `03-identity.md` §3.10.10)",
+        "The identity_create paths of the PyO3, napi-rs, and UniFFI bridges return IdentityError::NoIndependentSubstrate where no substrate satisfying §9.7.4.1 item 3a is available, and the three bridges surface it as error code SCP-IDENT-1100; a test drives each entry point with no such substrate and asserts that code (`03-identity.md` §3.10.10)",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
@@ -11582,7 +11614,7 @@
       ],
       "blockedBy": [
         "SCP-313",
-        "SCP-311"
+        "SCP-372"
       ],
       "sources": [
         {
@@ -13948,7 +13980,8 @@
       ],
       "blockedBy": [
         "SCP-367",
-        "SCP-394"
+        "SCP-399",
+        "SCP-346"
       ],
       "sources": [
         {
@@ -14121,6 +14154,7 @@
       "files": [
         "crates/scp-ffi/common/src/bridge_instance.rs",
         "crates/scp-identity/src/registry.rs",
+        "crates/scp-identity/src/kel/create.rs",
         "crates/scp-identity/src/actor.rs",
         "crates/scp-identity/src/actor/handlers.rs",
         "crates/scp-identity/src/lib.rs",
@@ -14139,6 +14173,8 @@
         "`IdentityConfig` has the fields `custody`, `next_set_custody` and `profile`, no `persistence` field, no `witnesses` field and no type parameter: a test destructures it exhaustively",
         "The per-identity MLS binding (`NodeMlsFactory`) is created at actor spawn and not at instance construction: a test",
         "The identity registry implements `SigningAnchorSource` (RCTX-030) for each identity it holds, by calling that identity actor's `signing_anchor`. A member client built in the same bridge instance takes it as `MemberClientConfig`'s anchor field. A test builds a member client over the registry, rotates `#active`, and asserts that the next leaf's `key_state_head` names the rotating `KeyState` and its signature verifies under the new key (`09-security-model.md` §9.7.4.2 R10)",
+        "`scp.identity_create(config, signers)` reaches the registry's `create`, which calls `scp-identity`'s create function, which returns `Result<Created, CreateError>` under the collection flow `03-identity.md` §3.10.10 states; `pipeline_wiring.rs` asserts the step (`03-identity.md` §3.10.10)",
+        "`Created {identity, outcome}` carries an `IdentityHandle` for the new identity, whose actor the registry spawned, and the identity's key handles (never raw private keys) and pre-rotation commitment; `outcome` is the `PublishOutcome` of the inception's publication, naming every entry of the publication set once and carrying `fallback_reached`; a `compile_fail` doctest shows that no accessor returns secret bytes (`03-identity.md` §3.10.10)",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
@@ -14843,8 +14879,7 @@
         "Write one test per acceptance criterion."
       ],
       "blockedBy": [
-        "SCP-312",
-        "SCP-382"
+        "SCP-371"
       ],
       "sources": [
         {
@@ -14937,12 +14972,12 @@
         "crates/scp-node/src/config.rs",
         "crates/scp-kel/tests/kel/vectors.rs"
       ],
-      "description": "A node holds no key, has no identity and signs nothing, and no witness signs (`09-security-model.md` §9.7.4.2 definitions, §9.7.4.3; ADR-063, \"Nodes sign nothing: the amendment of 2026-12-20\"). This story deletes the code that still encodes node keys, the keri `NodeBinding`, node proofs, cosigned heads, conflict statements, fault proofs, the witness API, the witness routing kinds and the witness fields of the key state. It rewrites the node-list record to the §9.6.3 layout under its existing `SCP-NODE-LIST-V1:` separator and `0x06` frame, removes `via` from `NodeAddress`, and re-derives every `25-test-vectors.md` vector those changes touch, with the generator and the Rust tests in the same change, because a vector pin needs the generator's output. The `NodeBinding` in `crates/scp-ffi/common/src/bridge_instance.rs`, which records the node an instance's transport is bound to, is not keri's and stays. It removes from the done stories SCP-308, SCP-310, SCP-364 and SCP-366 the parts that encode deleted constructs, which each of those stories' descriptions names; their other criteria stand. File locations and function names are indicators.",
+      "description": "A node holds no key, has no identity and signs nothing, and no witness signs (`09-security-model.md` §9.7.4.2 definitions, §9.7.4.3; ADR-063, \"Nodes sign nothing: the amendment of 2026-12-20\"). This story deletes the code that still encodes node keys, the keri `NodeBinding`, node proofs, cosigned heads, conflict statements, fault proofs, the witness API, the witness routing kinds and the witness fields of the key state. It deletes the node-list record that carries a node binding, and no type encodes a node-list record until SCP-399 lands, which encodes the §9.6.3 layout under the existing `SCP-NODE-LIST-V1:` separator and `0x06` frame. It removes `via` from `NodeAddress` and re-derives every `25-test-vectors.md` vector those changes touch, with the generator and the Rust tests in the same change, because a vector pin needs the generator's output. The `NodeBinding` in `crates/scp-ffi/common/src/bridge_instance.rs`, which records the node an instance's transport is bound to, is not keri's and stays. It removes from the done stories SCP-308, SCP-310, SCP-364 and SCP-366 the parts that encode deleted constructs, which each of those stories' descriptions names; their other criteria stand. File locations and function names are indicators.",
       "acceptanceCriteria": [
         "The keri `NodeBinding` is deleted: `git grep -n NodeBinding -- crates/scp-protocol crates/scp-node crates/scp-runtime` prints nothing (`09-security-model.md` §9.7.4.2 definitions)",
         "Node proofs are deleted: `git grep -n -e NodeProof -e node_proof -e proof_nonce -- crates bindings scripts fuzz` prints nothing (`10-infrastructure-and-self-hosting.md` §10.4.1)",
         "`derive_node_id` and `crates/scp-kel/src/node_id.rs` are deleted, and `NodeId` is derived only as `SHA-256(\"SCP-NODE-URL-ID-V1:\" || canonical URL)`: a known-answer test, and `git grep -n -e derive_node_id -e SCP-NODE-ID-V1 -- crates bindings scripts fuzz` prints nothing (`09-security-model.md` §9.7.4.2 definitions, §9.18.2)",
-        "The deleted separators are gone: `git grep -n -e SCP-NODE-BIND-V1 -e SCP-NODE-PROOF-V1 -e SCP-COSIGNED-HEAD -e SCP-WITNESS-CONFLICT -- crates bindings scripts fuzz` prints nothing, and the `SCP-NODE-LIST-V1` sites stay (`09-security-model.md` §9.18.2)",
+        "The deleted separators are gone: `git grep -n -e SCP-NODE-BIND-V1 -e SCP-NODE-PROOF-V1 -e SCP-COSIGNED-HEAD -e SCP-WITNESS-CONFLICT -- crates bindings scripts fuzz` prints nothing (`09-security-model.md` §9.18.2)",
         "The witness routing kinds are gone: `git grep -n -e 'scp:wit:' -e 'scp:wcf:' -- crates bindings scripts fuzz` prints nothing; a node refuses a `retain` PUBLISH at either prefix as the flag on a kind that is not retained: a node test per prefix (`09-security-model.md` §9.10.12, \"PUBLISH gains one field\")",
         "The witness record types are deleted: `git grep -n -i -e CosignedHead -e cosigned_head -e ConflictStatement -e conflict_statement -e 'conflict statement' -e FaultProof -e fault_proof -- crates bindings scripts fuzz` prints nothing",
         "The witness API is deleted: `git grep -n -e WitnessChoice -e set_witnesses -e witness_status -e WitnessAnswer -e WitnessWarning -e default_witness_set -- crates bindings` prints nothing (`03-identity.md` §3.10.10)",
@@ -14951,22 +14986,20 @@
         "The key-state snapshot carries no witness set and no witnessing interval: a round-trip test of the `09-security-model.md` §9.7.4.2 snapshot layout, and a decode test that refuses a snapshot carrying the old witness-set count, witness entries and interval",
         "The node-proof degrees of R11's floor are deleted: `git grep -n -e OperatorProof -e SingleSource -e ClockSkewRejected -e proven_sources -- crates` prints nothing, and below `FIRST_CONTACT_FLOOR` `classify` returns `Inconclusive { BelowFloor { exhausted, reached } }`: a test per degree of `09-security-model.md` §9.7.4.2 R11 (`03-identity.md` §3.10.10)",
         "The fallback-set confirmation is deleted: `git grep -n -e FallbackConfirmation -e node_list_sequence -- crates scripts` prints nothing (`09-security-model.md` §9.7.1)",
-        "`NodeListRecord` takes the `09-security-model.md` §9.6.3 layout under its existing `SCP-NODE-LIST-V1:` separator and `0x06` frame, with no `NodeListEntry` binding, and its decoder refuses a record carrying a node binding (indicator name `node_list_record_rejects_node_binding`); Vector 49 is re-derived for it; and a node admits a `0x06` frame only as §9.10.12's `scp:nls:` row states: one node test per refusal that row names",
         "`NodeAddress` carries no `via`, and the present `bridge` body is 65 bytes (`bridge_target` then `wrapping_key`): `NODE_BRIDGE_LEN` is 65 in `crates/scp-protocol/src/context/node_address.rs`, and a decode test refuses a 97-byte bridge body (`09-security-model.md` §9.5.2, \"NodeAddress\")",
-        "A node retains exactly three kinds, `scp:did:`, `scp:svc:` and `scp:nls:`: a node test per kind stores a `retain` PUBLISH with no TTL, and a test refuses the flag on a KeyPackage routing id (`09-security-model.md` §9.10.12)",
+        "A node retains `scp:did:` and `scp:svc:`: a node test per kind stores a `retain` PUBLISH with no TTL, and a test refuses the flag on a KeyPackage routing id (`09-security-model.md` §9.10.12)",
         "An `IdentityPrivateState` service-record entry carries no derivation id, and every device derives the target's id from its URL; Vector 48 is re-derived without it (`03-identity.md` §3.7, §3.10.13)",
         "Vectors 41, 42, 50 and 51 (`25-test-vectors.md` §25.26) are re-derived over the snapshot without the witness-set count, the witness entries and the interval, and the generator emits no `vector_41.witness`, `vector_41.witnessing_interval`, `vector_41.routing_id_wit` or `vector_41.routing_id_wcf`",
         "Vectors 53 to 57, 68 and 69 (§25.29), and Vectors 48 and 70 (§25.28), are re-derived from the new Vector 41 identifier, and check 4 of `scripts/check-test-vectors-p256.py` reads the re-derived `bridgeTarget`; Vectors 102, 111, 112 and 113 (§25.37) are re-derived over key positions without `confirmed`, `displaced_at`, `displaced_top` and `node_list_sequence`, so `key_positions_hash` and every byte built on it match `05-contexts.md`",
-        "Vectors 43 to 46, 90 and 91 are withdrawn: §25.27 is headed \"Node-List Vectors (§9.6.3)\" and holds Vector 49, a paragraph there names the six withdrawn vectors and why, and the generator's `emit_witness_and_node_objects`, `emit_node_id` and `emit_node_binding` are deleted",
+        "Vectors 43 to 46, 90 and 91 are withdrawn: §25.27 is headed \"Node-List Vectors (§9.6.3)\", a paragraph there names the six withdrawn vectors and why, and the generator's `emit_witness_and_node_objects`, `emit_node_id` and `emit_node_binding` are deleted",
         "Vector 80 (§25.23) is re-derived without the `FallbackConfirmation` bytes and without `node_list_sequence`",
         "`python3.12 scripts/check-test-vectors-p256.py` and its `--self-test` pass, and every Rust test that cites `25-test-vectors.md` (`crates/scp-runtime/tests/test_vectors.rs`, the `scp-kel` test tree, `kel_cross_target_kat.rs`, and the `scp-testing` custody conformance tests) passes against the re-derived vectors",
-        "The module comment at line 3 of `crates/scp-identity/src/kel/create_tests.rs` cites SCP-006's criteria by their current labels, AC1–5, 8, 14 and 16–20",
+        "The module comment at line 3 of `crates/scp-identity/src/kel/create_tests.rs` cites SCP-006's criteria by their current labels, AC1–5, 7, 13 and 15–19",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
         "Delete the node-key, node-binding, node-proof and witness-layer code and tests listed in `files`.",
-        "Rewrite `NodeListRecord` and the node's `0x06` admission to §9.6.3 and §9.10.12.",
         "Remove `via` from `NodeAddress`.",
         "Re-derive the vectors with the generator, re-pin spec 25, and update the Rust tests that cite them."
       ],
@@ -14997,6 +15030,58 @@
         {
           "file": ".docs/specs/03-identity.md",
           "section": "### 3.10.13 The Service Record"
+        },
+        {
+          "file": ".docs/adrs/ADR-063-inception-derived-identity-key-event-log.md",
+          "section": "### Nodes sign nothing: the amendment of 2026-12-20"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-399",
+      "title": "Encode the node-list record of `09-security-model.md` §9.6.3",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/node/list.rs",
+        "crates/scp-protocol/src/node/mod.rs",
+        "crates/scp-node/src/public_records/admission.rs",
+        "crates/scp-node/src/public_records/mod.rs",
+        "crates/scp-node/src/public_records/selection.rs",
+        "crates/scp-node/tests/public_records.rs",
+        "crates/scp-runtime/tests/test_vectors.rs",
+        "scripts/gen-test-vectors-p256.py",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "The node-list record of `09-security-model.md` §9.6.3 carries the operator set and genesis commitment that RCTX-004 encodes and the host assignments that RCTX-006 encodes, so this story waits on both codecs. SCP-394 deletes the node-list record that carries a node binding, and no type encodes a node-list record from SCP-394 until this story lands. This story encodes the §9.6.3 layout under the existing `SCP-NODE-LIST-V1:` separator and `0x06` frame, re-derives Vector 49, and admits a `0x06` frame at a node as §9.10.12 states. File locations and function names are indicators.",
+      "acceptanceCriteria": [
+        "`NodeListRecord` takes the `09-security-model.md` §9.6.3 layout under its existing `SCP-NODE-LIST-V1:` separator and `0x06` frame, with no `NodeListEntry` binding, and its decoder refuses a record carrying a node binding (indicator name `node_list_record_rejects_node_binding`); Vector 49 is re-derived for it; and a node admits a `0x06` frame only as §9.10.12's `scp:nls:` row states: one node test per refusal that row names",
+        "`25-test-vectors.md` §25.27 holds Vector 49",
+        "The `SCP-NODE-LIST-V1` sites stay (`09-security-model.md` §9.18.2)",
+        "A node retains `scp:nls:`, the third of the three kinds it retains beside `scp:did:` and `scp:svc:`: a node test stores a `retain` PUBLISH at `scp:nls:` with no TTL (`09-security-model.md` §9.10.12)",
+        "No `unwrap()` or `expect()` in library code",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Encode `NodeListRecord` and the node's `0x06` admission to §9.6.3 and §9.10.12.",
+        "Re-derive Vector 49 with the generator, re-pin spec 25, and update the Rust tests that cite it."
+      ],
+      "blockedBy": [
+        "SCP-394",
+        "RCTX-004",
+        "RCTX-006"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.3 Node List Authentication"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.10.12 Node Record Frames"
         },
         {
           "file": ".docs/adrs/ADR-063-inception-derived-identity-key-event-log.md",
