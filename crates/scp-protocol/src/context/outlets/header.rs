@@ -1,0 +1,825 @@
+//! The outlet registration header (SCP-OUT-040, spec §5.4.1 "Header and V3").
+//!
+//! An [`OutletRegistrationHeader`] carries every term of the V3 preimage with
+//! each hash already computed, and `cost` as the bytes `cost_hash` hashes, so
+//! a receiver computes the V3 digest from the header alone. It is what an
+//! outlet leaf and a `RegisterOutlet` action carry (§5.4).
+//!
+//! The wire form is the 15-element `MessagePack` array
+//! `[outlet_id, kind_byte, reads_context, declared_capabilities, name,
+//! description_hash, operator_did, schema_hash, implementation_hash,
+//! test_vectors_hash, cost, catalog_hash, registered_at, key_state_head,
+//! signature]`, each element in its shortest form. [`OutletRegistrationHeader::decode`]
+//! refuses any other bytes: it re-encodes what it read and compares, so two
+//! byte strings never decode to one header.
+
+use sha2::{Digest, Sha256};
+
+use scp_crypto::p256::SIGNATURE_LEN;
+use scp_did::DID;
+
+use super::hash::{
+    V3Terms, capabilities_hash, catalog_hash, cost_hash, cost_messagepack, description_hash,
+    schema_hash, test_vectors_hash, v3_preimage_from_hashes, write_array_len, write_bin, write_nil,
+    write_str, write_uint,
+};
+use super::registration::{
+    ContextReadAreas, OutletRegistration, RegistrationError, check_capabilities,
+};
+use super::registry::OutletCost;
+use super::{MAX_OUTLET_COST_BYTES, OutletId, OutletKind};
+use crate::economy::types::{Amount, CurrencyCode};
+
+/// The number of elements of a header's `MessagePack` array (§5.4.1).
+const HEADER_FIELDS: u32 = 15;
+
+/// One element of the header array, named for [`OutletHeaderError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutletHeaderField {
+    /// Element 0, `outlet_id`.
+    OutletId,
+    /// Element 1, `kind_byte`.
+    Kind,
+    /// Element 2, `reads_context`.
+    ReadsContext,
+    /// Element 3, `declared_capabilities`.
+    DeclaredCapabilities,
+    /// Element 4, `name`.
+    Name,
+    /// Element 5, `description_hash`.
+    DescriptionHash,
+    /// Element 6, `operator_did`.
+    OperatorDid,
+    /// Element 7, `schema_hash`.
+    SchemaHash,
+    /// Element 8, `implementation_hash`.
+    ImplementationHash,
+    /// Element 9, `test_vectors_hash`.
+    TestVectorsHash,
+    /// Element 10, `cost`.
+    Cost,
+    /// Element 11, `catalog_hash`.
+    CatalogHash,
+    /// Element 12, `registered_at`.
+    RegisteredAt,
+    /// Element 13, `key_state_head`.
+    KeyStateHead,
+    /// Element 14, `signature`.
+    Signature,
+}
+
+/// Why bytes are not an outlet registration header (§5.4.1).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OutletHeaderError {
+    /// The bytes do not open with an array of 15 elements.
+    #[error("a header is a 15-element MessagePack array")]
+    Shape,
+    /// An element is not of the type §5.4.1 gives it, or ends early.
+    #[error("header element {0:?} is malformed")]
+    Field(OutletHeaderField),
+    /// A hash, `key_state_head` or `signature` has another length.
+    #[error("header element {field:?} holds {actual} bytes, not {expected}")]
+    Length {
+        /// The element.
+        field: OutletHeaderField,
+        /// The length read.
+        actual: usize,
+        /// The length §5.4.1 fixes.
+        expected: usize,
+    },
+    /// `kind_byte` is neither 0 (Query) nor 1 (Action).
+    #[error("kind_byte {0} names no outlet kind")]
+    Kind(u64),
+    /// `reads_context` sets a bit above 0x08, or `declared_capabilities`
+    /// breaks the order, name or size rule.
+    #[error("header terms are invalid: {0}")]
+    Terms(#[from] RegistrationError),
+    /// `cost` exceeds [`MAX_OUTLET_COST_BYTES`] (§9.18.A). A `cost` that is
+    /// not the `[amount, currency, payee, cost_formula]` array is
+    /// [`Self::Field`] of [`OutletHeaderField::Cost`].
+    #[error("header cost holds {actual} bytes (max {max})", max = MAX_OUTLET_COST_BYTES)]
+    CostTooLarge {
+        /// The length read.
+        actual: usize,
+    },
+    /// Bytes follow the array.
+    #[error("{0} bytes follow the header array")]
+    TrailingBytes(usize),
+    /// The bytes are a header in some form other than the shortest one.
+    #[error("the header is not in the shortest MessagePack form")]
+    NonCanonical,
+}
+
+/// An outlet registration header (§5.4.1): the V3 terms with each hash
+/// computed, the operator's `key_state_head` and its signature.
+///
+/// [`OutletRegistration::header`] and [`Self::decode`] build it, so `cost`
+/// never exceeds [`MAX_OUTLET_COST_BYTES`], `reads_context` sets no bit
+/// above 0x08, and `declared_capabilities` meets the rules of §5.4.1. The
+/// signature is as signed or as read: verifying it is the receiver's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutletRegistrationHeader {
+    outlet_id: OutletId,
+    kind: OutletKind,
+    reads_context: ContextReadAreas,
+    declared_capabilities: Vec<String>,
+    name: String,
+    description_hash: [u8; 32],
+    operator_did: DID,
+    schema_hash: [u8; 32],
+    implementation_hash: [u8; 32],
+    test_vectors_hash: [u8; 32],
+    cost: Option<OutletCost>,
+    catalog_hash: [u8; 32],
+    registered_at: u64,
+    key_state_head: [u8; 32],
+    signature: [u8; SIGNATURE_LEN],
+}
+
+impl OutletRegistration {
+    /// The header of this registration (§5.4.1): each term hashed as the
+    /// preimage hashes it, `cost` as its `MessagePack` bytes, and the
+    /// registration's `key_state_head` and signature.
+    #[must_use]
+    pub fn header(&self) -> OutletRegistrationHeader {
+        let terms = self.terms();
+        OutletRegistrationHeader {
+            outlet_id: terms.outlet_id.clone(),
+            kind: terms.kind,
+            reads_context: terms.reads_context,
+            declared_capabilities: terms.declared_capabilities.clone(),
+            name: terms.name.clone(),
+            description_hash: description_hash(&terms.description),
+            operator_did: terms.operator_did.clone(),
+            schema_hash: schema_hash(&terms.schema),
+            implementation_hash: terms.implementation_hash,
+            test_vectors_hash: test_vectors_hash(&terms.test_vectors),
+            cost: terms.cost.clone(),
+            catalog_hash: catalog_hash(&terms.message_catalog),
+            registered_at: terms.registered_at,
+            key_state_head: *self.key_state_head(),
+            signature: *self.signature(),
+        }
+    }
+}
+
+impl OutletRegistrationHeader {
+    /// Decodes a header from exactly its §5.4.1 bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`OutletHeaderError`] names the first element that is malformed, a
+    /// bound it breaks, bytes after the array, or a form other than the
+    /// shortest.
+    pub fn decode(bytes: &[u8]) -> Result<Self, OutletHeaderError> {
+        let mut rd = bytes;
+        let len = rmp::decode::read_array_len(&mut rd).map_err(|_| OutletHeaderError::Shape)?;
+        if len != HEADER_FIELDS {
+            return Err(OutletHeaderError::Shape);
+        }
+        let outlet_id = read_string(&mut rd, OutletHeaderField::OutletId)?;
+        let kind = match read_uint(&mut rd, OutletHeaderField::Kind)? {
+            0 => OutletKind::Query,
+            1 => OutletKind::Action,
+            other => return Err(OutletHeaderError::Kind(other)),
+        };
+        let reads_context = u8::try_from(read_uint(&mut rd, OutletHeaderField::ReadsContext)?)
+            .map_err(|_| OutletHeaderError::Field(OutletHeaderField::ReadsContext))
+            .and_then(|bits| Ok(ContextReadAreas::from_bits(bits)?))?;
+        let declared_capabilities = read_strings(&mut rd)?;
+        check_capabilities(&declared_capabilities)?;
+        let name = read_string(&mut rd, OutletHeaderField::Name)?;
+        let description_hash = read_hash(&mut rd, OutletHeaderField::DescriptionHash)?;
+        let operator_did = DID::from(read_string(&mut rd, OutletHeaderField::OperatorDid)?);
+        let schema_hash = read_hash(&mut rd, OutletHeaderField::SchemaHash)?;
+        let implementation_hash = read_hash(&mut rd, OutletHeaderField::ImplementationHash)?;
+        let test_vectors_hash = read_hash(&mut rd, OutletHeaderField::TestVectorsHash)?;
+        let cost = if let Some((&NIL_MARKER, rest)) = rd.split_first() {
+            rd = rest;
+            None
+        } else {
+            let cost = read_bin(&mut rd, OutletHeaderField::Cost)?;
+            if cost.len() > MAX_OUTLET_COST_BYTES {
+                return Err(OutletHeaderError::CostTooLarge { actual: cost.len() });
+            }
+            Some(read_cost(cost)?)
+        };
+        let catalog_hash = read_hash(&mut rd, OutletHeaderField::CatalogHash)?;
+        let registered_at = read_uint(&mut rd, OutletHeaderField::RegisteredAt)?;
+        let key_state_head = read_hash(&mut rd, OutletHeaderField::KeyStateHead)?;
+        let signature = read_fixed::<SIGNATURE_LEN>(&mut rd, OutletHeaderField::Signature)?;
+        if !rd.is_empty() {
+            return Err(OutletHeaderError::TrailingBytes(rd.len()));
+        }
+        let header = Self {
+            outlet_id,
+            kind,
+            reads_context,
+            declared_capabilities,
+            name,
+            description_hash,
+            operator_did,
+            schema_hash,
+            implementation_hash,
+            test_vectors_hash,
+            cost,
+            catalog_hash,
+            registered_at,
+            key_state_head,
+            signature,
+        };
+        if header.encode() != bytes {
+            return Err(OutletHeaderError::NonCanonical);
+        }
+        Ok(header)
+    }
+
+    /// The header's §5.4.1 bytes, each element in its shortest form.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        write_array_len(&mut buf, 15);
+        write_str(&mut buf, &self.outlet_id);
+        write_uint(&mut buf, u64::from(self.kind.canonical_byte()));
+        write_uint(&mut buf, u64::from(self.reads_context.bits()));
+        write_array_len(&mut buf, self.declared_capabilities.len());
+        for capability in &self.declared_capabilities {
+            write_str(&mut buf, capability);
+        }
+        write_str(&mut buf, &self.name);
+        write_bin(&mut buf, &self.description_hash);
+        write_str(&mut buf, &self.operator_did.0);
+        write_bin(&mut buf, &self.schema_hash);
+        write_bin(&mut buf, &self.implementation_hash);
+        write_bin(&mut buf, &self.test_vectors_hash);
+        match &self.cost {
+            Some(cost) => write_bin(&mut buf, &cost_messagepack(cost)),
+            None => write_nil(&mut buf),
+        }
+        write_bin(&mut buf, &self.catalog_hash);
+        write_uint(&mut buf, self.registered_at);
+        write_bin(&mut buf, &self.key_state_head);
+        write_bin(&mut buf, &self.signature);
+        buf
+    }
+
+    /// The V3 digest the operator signed, computed from the header alone
+    /// (§5.4.1): it equals [`OutletRegistration::digest`] of the registration
+    /// the header came from.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(v3_preimage_from_hashes(&V3Terms {
+            outlet_id: self.outlet_id.as_bytes(),
+            kind_byte: self.kind.canonical_byte(),
+            reads_context_byte: self.reads_context.bits(),
+            capabilities_hash: capabilities_hash(&self.declared_capabilities),
+            name: self.name.as_bytes(),
+            description_hash: self.description_hash,
+            operator_did: self.operator_did.0.as_bytes(),
+            schema_hash: self.schema_hash,
+            implementation_hash: self.implementation_hash,
+            test_vectors_hash: self.test_vectors_hash,
+            cost_hash: cost_hash(self.cost.as_ref()),
+            catalog_hash: self.catalog_hash,
+            registered_at: self.registered_at,
+            key_state_head: self.key_state_head,
+        }))
+        .into()
+    }
+
+    /// `outlet_id`.
+    #[must_use]
+    pub fn outlet_id(&self) -> &str {
+        &self.outlet_id
+    }
+
+    /// The outlet's kind.
+    #[must_use]
+    pub const fn kind(&self) -> OutletKind {
+        self.kind
+    }
+
+    /// The areas of context content the outlet reads.
+    #[must_use]
+    pub const fn reads_context(&self) -> ContextReadAreas {
+        self.reads_context
+    }
+
+    /// The capabilities the outlet declares, ascending by UTF-8 bytes.
+    #[must_use]
+    pub fn declared_capabilities(&self) -> &[String] {
+        &self.declared_capabilities
+    }
+
+    /// The outlet's display name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The operator's DID text.
+    #[must_use]
+    pub const fn operator_did(&self) -> &DID {
+        &self.operator_did
+    }
+
+    /// The outlet's cost, absent for a free outlet. The header carries it
+    /// as the bytes `hash::cost_messagepack` writes.
+    #[must_use]
+    pub const fn cost(&self) -> Option<&OutletCost> {
+        self.cost.as_ref()
+    }
+
+    /// When the operator registered the outlet, in seconds since the epoch.
+    #[must_use]
+    pub const fn registered_at(&self) -> u64 {
+        self.registered_at
+    }
+
+    /// The operator's key-state position when it signed (§9.7.1).
+    #[must_use]
+    pub const fn key_state_head(&self) -> &[u8; 32] {
+        &self.key_state_head
+    }
+
+    /// The operator's P-256 signature over [`Self::digest`].
+    #[must_use]
+    pub const fn signature(&self) -> &[u8; SIGNATURE_LEN] {
+        &self.signature
+    }
+}
+
+/// The `MessagePack` nil marker, the absent `cost`.
+const NIL_MARKER: u8 = 0xc0;
+
+/// Takes `len` bytes off the front of `rd`.
+fn take<'a>(
+    rd: &mut &'a [u8],
+    len: u32,
+    field: OutletHeaderField,
+) -> Result<&'a [u8], OutletHeaderError> {
+    let len = usize::try_from(len).map_err(|_| OutletHeaderError::Field(field))?;
+    if rd.len() < len {
+        return Err(OutletHeaderError::Field(field));
+    }
+    let (taken, rest) = rd.split_at(len);
+    *rd = rest;
+    Ok(taken)
+}
+
+fn read_string(rd: &mut &[u8], field: OutletHeaderField) -> Result<String, OutletHeaderError> {
+    let len = rmp::decode::read_str_len(rd).map_err(|_| OutletHeaderError::Field(field))?;
+    let bytes = take(rd, len, field)?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| OutletHeaderError::Field(field))
+}
+
+fn read_strings(rd: &mut &[u8]) -> Result<Vec<String>, OutletHeaderError> {
+    let field = OutletHeaderField::DeclaredCapabilities;
+    let len = rmp::decode::read_array_len(rd).map_err(|_| OutletHeaderError::Field(field))?;
+    // Collecting into a `Result` reserves nothing up front, so a count above
+    // the bytes left fails at the first string it cannot read.
+    (0..len).map(|_| read_string(rd, field)).collect()
+}
+
+/// Reads the bytes a header's `cost` carries as the cost §5.4.1 writes:
+/// `[amount, currency, payee, cost_formula]`, `currency` a `bin 8` of a
+/// valid code and an absent `cost_formula` nil. Bytes left over, or any other
+/// shape, are malformed; a longer form than the shortest is caught when the
+/// whole header is re-encoded.
+fn read_cost(mut rd: &[u8]) -> Result<OutletCost, OutletHeaderError> {
+    let field = OutletHeaderField::Cost;
+    let malformed = OutletHeaderError::Field(field);
+    if rmp::decode::read_array_len(&mut rd).map_err(|_| malformed.clone())? != 4 {
+        return Err(malformed);
+    }
+    let amount = Amount(read_uint(&mut rd, field)?);
+    let currency = CurrencyCode::from_padded(read_fixed::<4>(&mut rd, field)?)
+        .map_err(|_| malformed.clone())?;
+    let payee = DID::from(read_string(&mut rd, field)?);
+    let cost_formula = if let Some((&NIL_MARKER, rest)) = rd.split_first() {
+        rd = rest;
+        None
+    } else {
+        Some(read_string(&mut rd, field)?)
+    };
+    if !rd.is_empty() {
+        return Err(malformed);
+    }
+    Ok(OutletCost {
+        amount,
+        currency,
+        payee,
+        cost_formula,
+    })
+}
+
+fn read_uint(rd: &mut &[u8], field: OutletHeaderField) -> Result<u64, OutletHeaderError> {
+    rmp::decode::read_int(rd).map_err(|_| OutletHeaderError::Field(field))
+}
+
+fn read_bin<'a>(
+    rd: &mut &'a [u8],
+    field: OutletHeaderField,
+) -> Result<&'a [u8], OutletHeaderError> {
+    let len = rmp::decode::read_bin_len(rd).map_err(|_| OutletHeaderError::Field(field))?;
+    take(rd, len, field)
+}
+
+fn read_fixed<const N: usize>(
+    rd: &mut &[u8],
+    field: OutletHeaderField,
+) -> Result<[u8; N], OutletHeaderError> {
+    let bytes = read_bin(rd, field)?;
+    <[u8; N]>::try_from(bytes).map_err(|_| OutletHeaderError::Length {
+        field,
+        actual: bytes.len(),
+        expected: N,
+    })
+}
+
+fn read_hash(rd: &mut &[u8], field: OutletHeaderField) -> Result<[u8; 32], OutletHeaderError> {
+    read_fixed::<32>(rd, field)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use scp_crypto::p256::{P256SecretKey, SeedLabel, verify_prehash_strict};
+
+    use super::*;
+    use crate::context::outlets::OutletRegistrationTerms;
+    use crate::context::outlets::message_catalog::MessageTemplate;
+    use crate::context::outlets::registry::{OutletCost, OutletSchema};
+    use crate::economy::types::{Amount, CurrencyCode};
+    use crate::test_kel::{TestResult, incept, key};
+
+    /// Vector 111's genesis outlet header (`25-test-vectors.md`, "Vector 111:
+    /// the founding region"), the one entry of its genesis `outlets`.
+    const VECTOR_111_HEADER: [&str; 8] = [
+        "9faa6b61742d6f75746c6574000190aa4b4154206f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248",
+        "e5daef9b98eacd3165fd9a87d9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75626b",
+        "77357337327568726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e95db0188",
+        "f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076cea",
+        "f246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bff",
+        "d069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d504",
+        "18c4012d6db1c44046cc3ea557c64ea665cda5acd49383559c20dc946edd093fbb1b8027c6f3209e157eaa8b083a7f60",
+        "0743cde0e33c8a1caaedec21ee9883690431f95c52e6275c",
+    ];
+
+    fn vector_111_header() -> Vec<u8> {
+        hex::decode(VECTOR_111_HEADER.concat()).unwrap()
+    }
+
+    /// The §25.2 reference key, Vector 111's admin operator's `#active`.
+    fn reference_key() -> P256SecretKey {
+        let seed: [u8; 32] =
+            hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        P256SecretKey::from_seed(SeedLabel::TestVectorKey, &seed)
+    }
+
+    fn sha(bytes: &[u8]) -> [u8; 32] {
+        Sha256::digest(bytes).into()
+    }
+
+    #[test]
+    fn vector_111s_header_decodes_to_the_terms_spec_25_names() {
+        let header = OutletRegistrationHeader::decode(&vector_111_header()).unwrap();
+        assert_eq!(header.outlet_id(), "kat-outlet");
+        assert_eq!(header.kind(), OutletKind::Query);
+        assert_eq!(header.reads_context(), ContextReadAreas::MESSAGES);
+        assert!(header.declared_capabilities().is_empty());
+        assert_eq!(header.name(), "KAT outlet");
+        assert_eq!(header.description_hash, sha(b"KAT outlet description"));
+        assert_eq!(
+            header.operator_did().0,
+            "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"
+        );
+        assert_eq!(header.schema_hash, sha(b"SCP test vector outlet schema"));
+        assert_eq!(
+            header.implementation_hash,
+            sha(b"SCP test vector outlet implementation")
+        );
+        assert_eq!(header.test_vectors_hash, sha(&[0x90]));
+        assert_eq!(header.cost(), None);
+        assert_eq!(header.catalog_hash, sha(&[0x90]));
+        assert_eq!(header.registered_at(), 1_700_000_000);
+        assert_eq!(
+            hex::encode(header.key_state_head()),
+            "9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1"
+        );
+    }
+
+    #[test]
+    fn vector_111s_header_re_encodes_byte_for_byte() {
+        let bytes = vector_111_header();
+        assert_eq!(
+            OutletRegistrationHeader::decode(&bytes).unwrap().encode(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn vector_111s_signature_verifies_under_the_reference_key_over_the_header_digest() {
+        let header = OutletRegistrationHeader::decode(&vector_111_header()).unwrap();
+        assert_eq!(
+            verify_prehash_strict(
+                &reference_key().public_key(),
+                &header.digest(),
+                header.signature()
+            ),
+            Ok(())
+        );
+        assert!(
+            verify_prehash_strict(&key(1).public_key(), &header.digest(), header.signature())
+                .is_err()
+        );
+    }
+
+    fn signed_registration(cost: Option<OutletCost>) -> TestResult<OutletRegistration> {
+        let op = incept(0x31, 1, 0x33)?;
+        let terms = OutletRegistrationTerms::try_new(OutletRegistrationTerms {
+            outlet_id: OutletId::from("search"),
+            kind: OutletKind::Action,
+            reads_context: ContextReadAreas::MESSAGES.union(ContextReadAreas::EVENT_LOG),
+            declared_capabilities: vec!["messages:read".to_owned()],
+            name: "Search".to_owned(),
+            description: "Searches the web.".to_owned(),
+            operator_did: DID::from(op.identifier.to_string()),
+            schema: OutletSchema::new(
+                serde_json::json!({"type": "object"}),
+                serde_json::json!({"type": "object"}),
+            ),
+            implementation_hash: [7; 32],
+            test_vectors: Vec::new(),
+            cost,
+            message_catalog: vec![MessageTemplate::try_new("k", "t")?],
+            registered_at: 1_700_000_000,
+        })?;
+        Ok(OutletRegistration::sign(terms, op.head, &key(1))?)
+    }
+
+    fn usd_cost(payee_len: usize) -> OutletCost {
+        OutletCost {
+            amount: Amount(1),
+            currency: CurrencyCode::from_code("USD").unwrap(),
+            payee: DID::from("p".repeat(payee_len)),
+            cost_formula: None,
+        }
+    }
+
+    #[test]
+    fn the_header_digest_equals_the_registration_digest() -> TestResult {
+        for cost in [None, Some(usd_cost(9))] {
+            let registration = signed_registration(cost)?;
+            let header = registration.header();
+            assert_eq!(header.digest(), registration.digest());
+            let decoded = OutletRegistrationHeader::decode(&header.encode())?;
+            assert_eq!(decoded, header);
+            assert_eq!(decoded.digest(), registration.digest());
+            assert_eq!(decoded.signature(), registration.signature());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_header_cost_of_512_bytes_decodes_and_513_is_refused() -> TestResult {
+        let mut header = signed_registration(Some(usd_cost(500)))?.header();
+        assert_eq!(
+            header.cost().map(|cost| cost_messagepack(cost).len()),
+            Some(512)
+        );
+        assert!(OutletRegistrationHeader::decode(&header.encode()).is_ok());
+        header.cost = Some(usd_cost(501));
+        assert_eq!(
+            OutletRegistrationHeader::decode(&header.encode()),
+            Err(OutletHeaderError::CostTooLarge { actual: 513 })
+        );
+        Ok(())
+    }
+
+    /// Vector 111's header with element `index` replaced by `element`.
+    fn with_element(index: usize, element: &[u8]) -> Vec<u8> {
+        let header = OutletRegistrationHeader::decode(&vector_111_header()).unwrap();
+        let mut elements: Vec<Vec<u8>> = Vec::new();
+        let mut one = |write: &dyn Fn(&mut Vec<u8>)| {
+            let mut buf = Vec::new();
+            write(&mut buf);
+            elements.push(buf);
+        };
+        one(&|b| write_str(b, &header.outlet_id));
+        one(&|b| write_uint(b, 0));
+        one(&|b| write_uint(b, 1));
+        one(&|b| write_array_len(b, 0));
+        one(&|b| write_str(b, &header.name));
+        one(&|b| write_bin(b, &header.description_hash));
+        one(&|b| write_str(b, &header.operator_did.0));
+        one(&|b| write_bin(b, &header.schema_hash));
+        one(&|b| write_bin(b, &header.implementation_hash));
+        one(&|b| write_bin(b, &header.test_vectors_hash));
+        one(&|b| write_nil(b));
+        one(&|b| write_bin(b, &header.catalog_hash));
+        one(&|b| write_uint(b, header.registered_at));
+        one(&|b| write_bin(b, &header.key_state_head));
+        one(&|b| write_bin(b, &header.signature));
+        assert_eq!(elements.concat().len() + 1, vector_111_header().len());
+        elements[index] = element.to_vec();
+        let mut bytes = vec![0x9f];
+        bytes.extend(elements.concat());
+        bytes
+    }
+
+    #[test]
+    fn the_rebuilt_elements_are_vector_111s_bytes() {
+        let header = OutletRegistrationHeader::decode(&vector_111_header()).unwrap();
+        let mut name = vec![0xaa];
+        name.extend_from_slice(header.name.as_bytes());
+        assert_eq!(with_element(4, &name), vector_111_header());
+    }
+
+    #[test]
+    fn a_kind_byte_other_than_0_or_1_is_refused() {
+        assert_eq!(
+            OutletRegistrationHeader::decode(&with_element(1, &[0x02])),
+            Err(OutletHeaderError::Kind(2))
+        );
+    }
+
+    #[test]
+    fn a_read_bit_above_0x08_is_refused() {
+        assert_eq!(
+            OutletRegistrationHeader::decode(&with_element(2, &[0x10])),
+            Err(OutletHeaderError::Terms(RegistrationError::ReadAreas {
+                bits: 0x10
+            }))
+        );
+    }
+
+    #[test]
+    fn declared_capabilities_out_of_order_are_refused() {
+        let mut caps = vec![0x92, 0xad];
+        caps.extend_from_slice(b"messages:read");
+        caps.push(0xa9);
+        caps.extend_from_slice(b"member:in");
+        assert!(matches!(
+            OutletRegistrationHeader::decode(&with_element(3, &caps)),
+            Err(OutletHeaderError::Terms(_))
+        ));
+    }
+
+    #[test]
+    fn a_hash_of_another_length_is_refused() {
+        for actual in [31_u8, 33] {
+            let mut hash = vec![0xc4, actual];
+            hash.extend_from_slice(&vec![0; usize::from(actual)]);
+            assert_eq!(
+                OutletRegistrationHeader::decode(&with_element(7, &hash)),
+                Err(OutletHeaderError::Length {
+                    field: OutletHeaderField::SchemaHash,
+                    actual: usize::from(actual),
+                    expected: 32
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_signature_of_63_bytes_is_refused() {
+        let mut short = vec![0xc4, 63];
+        short.extend_from_slice(&[0; 63]);
+        assert_eq!(
+            OutletRegistrationHeader::decode(&with_element(14, &short)),
+            Err(OutletHeaderError::Length {
+                field: OutletHeaderField::Signature,
+                actual: 63,
+                expected: 64
+            })
+        );
+    }
+
+    #[test]
+    fn a_cost_that_is_neither_bin_nor_nil_is_refused() {
+        assert_eq!(
+            OutletRegistrationHeader::decode(&with_element(10, &[0xa1, b'x'])),
+            Err(OutletHeaderError::Field(OutletHeaderField::Cost))
+        );
+    }
+
+    #[test]
+    fn cost_bytes_that_are_no_outlet_cost_are_refused() {
+        for cost in [&[0xc4, 0x01, 0x90][..], &[0xc4, 0x01, 0x93][..]] {
+            assert_eq!(
+                OutletRegistrationHeader::decode(&with_element(10, cost)),
+                Err(OutletHeaderError::Field(OutletHeaderField::Cost))
+            );
+        }
+        let mut bad_currency = vec![
+            0xc4, 0x11, 0x94, 0x01, 0xc4, 0x04, 0, 0, 0, 0, 0xa1, b'p', 0xc0,
+        ];
+        bad_currency[1] = u8::try_from(bad_currency.len() - 2).unwrap();
+        assert_eq!(
+            OutletRegistrationHeader::decode(&with_element(10, &bad_currency)),
+            Err(OutletHeaderError::Field(OutletHeaderField::Cost))
+        );
+    }
+
+    #[test]
+    fn cost_bytes_with_a_byte_after_the_cost_are_refused() {
+        let cost = [
+            0x94, 0x01, 0xc4, 0x04, b'U', b'S', b'D', 0, 0xa1, b'p', 0xc0, 0xc0,
+        ];
+        let mut element = vec![0xc4, u8::try_from(cost.len()).unwrap()];
+        element.extend_from_slice(&cost);
+        assert_eq!(
+            OutletRegistrationHeader::decode(&with_element(10, &element)),
+            Err(OutletHeaderError::Field(OutletHeaderField::Cost))
+        );
+    }
+
+    #[test]
+    fn a_cost_array_of_three_holding_four_elements_is_refused() {
+        let cost = [
+            0x93, 0x01, 0xc4, 0x04, b'U', b'S', b'D', 0, 0xa1, b'p', 0xc0,
+        ];
+        let mut element = vec![0xc4, u8::try_from(cost.len()).unwrap()];
+        element.extend_from_slice(&cost);
+        assert_eq!(
+            OutletRegistrationHeader::decode(&with_element(10, &element)),
+            Err(OutletHeaderError::Field(OutletHeaderField::Cost))
+        );
+    }
+
+    #[test]
+    fn a_cost_with_a_longer_amount_form_is_refused_as_non_canonical() {
+        let cost = [
+            0x94, 0xcd, 0x00, 0x01, 0xc4, 0x04, b'U', b'S', b'D', 0, 0xa1, b'p', 0xc0,
+        ];
+        let mut element = vec![0xc4, u8::try_from(cost.len()).unwrap()];
+        element.extend_from_slice(&cost);
+        assert_eq!(
+            OutletRegistrationHeader::decode(&with_element(10, &element)),
+            Err(OutletHeaderError::NonCanonical)
+        );
+    }
+
+    #[test]
+    fn a_longer_integer_form_is_refused_as_non_canonical() {
+        let mut long = vec![0xcf];
+        long.extend_from_slice(&1_700_000_000_u64.to_be_bytes());
+        assert_eq!(
+            OutletRegistrationHeader::decode(&with_element(12, &long)),
+            Err(OutletHeaderError::NonCanonical)
+        );
+    }
+
+    #[test]
+    fn a_longer_string_form_is_refused_as_non_canonical() {
+        let mut long = vec![0xd9, 10];
+        long.extend_from_slice(b"KAT outlet");
+        assert_eq!(
+            OutletRegistrationHeader::decode(&with_element(4, &long)),
+            Err(OutletHeaderError::NonCanonical)
+        );
+    }
+
+    #[test]
+    fn another_array_length_is_refused() {
+        let mut bytes = vector_111_header();
+        bytes[0] = 0x9e;
+        assert_eq!(
+            OutletRegistrationHeader::decode(&bytes),
+            Err(OutletHeaderError::Shape)
+        );
+    }
+
+    #[test]
+    fn a_trailing_byte_is_refused() {
+        let mut bytes = vector_111_header();
+        bytes.push(0x00);
+        assert_eq!(
+            OutletRegistrationHeader::decode(&bytes),
+            Err(OutletHeaderError::TrailingBytes(1))
+        );
+    }
+
+    #[test]
+    fn a_truncated_header_is_refused() {
+        let bytes = vector_111_header();
+        assert_eq!(
+            OutletRegistrationHeader::decode(&bytes[..bytes.len() - 1]),
+            Err(OutletHeaderError::Field(OutletHeaderField::Signature))
+        );
+    }
+
+    #[test]
+    fn a_capability_count_above_the_bytes_left_is_refused() {
+        assert_eq!(
+            OutletRegistrationHeader::decode(&with_element(3, &[0xdd, 0xff, 0xff, 0xff, 0xff])),
+            Err(OutletHeaderError::Field(
+                OutletHeaderField::DeclaredCapabilities
+            ))
+        );
+    }
+}
