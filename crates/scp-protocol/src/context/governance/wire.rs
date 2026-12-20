@@ -629,7 +629,7 @@ pub fn decode_action(action_bytes: &[u8]) -> Result<GovernanceAction, Governance
 ///
 /// [`GovernanceWireError::InvalidActionIdentifier`] naming the first field
 /// that fails.
-pub fn check_action_identifiers(action: &GovernanceAction) -> Result<(), GovernanceWireError> {
+fn check_action_identifiers(action: &GovernanceAction) -> Result<(), GovernanceWireError> {
     let mut found = Vec::new();
     action_identifiers(action, &mut found);
     for (member, did) in found {
