@@ -61,6 +61,54 @@ fn i_json_value(value: &impl serde::Serialize) -> Result<serde_json::Value, Stri
 /// canonicalize to the same bytes.
 pub const I_JSON_MAX_INTEGER: u64 = 1 << 53;
 
+/// The largest integer magnitude RFC 7493 §2.2 admits: 2^53 − 1.
+///
+/// `05-contexts.md` §5.9.1, "The I-JSON bound on `action_bytes`", holds every
+/// integer of a `GovernanceAction` to the range −(2^53 − 1) to 2^53 − 1, and
+/// §5.12.3.5 holds every integer of a context's genesis parameters to the same
+/// range.
+pub const I_JSON_SAFE_MAX_INTEGER: u64 = (1 << 53) - 1;
+
+/// The integer range a JCS value is checked against.
+///
+/// `09-security-model.md` §9.5.2 bounds an attestation `claim` at
+/// [`Exact`](Self::Exact); `05-contexts.md` §5.9.1 bounds a `GovernanceAction`
+/// at [`Safe`](Self::Safe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegerBound {
+    /// Magnitude at most 2^53 ([`I_JSON_MAX_INTEGER`]).
+    Exact,
+    /// Magnitude at most 2^53 − 1 ([`I_JSON_SAFE_MAX_INTEGER`]).
+    Safe,
+}
+
+impl IntegerBound {
+    /// The largest integer magnitude the bound admits.
+    #[must_use]
+    pub const fn max(self) -> u64 {
+        match self {
+            Self::Exact => I_JSON_MAX_INTEGER,
+            Self::Safe => I_JSON_SAFE_MAX_INTEGER,
+        }
+    }
+
+    /// [`max`](Self::max) as a double. Both values are exact doubles.
+    const fn max_f64(self) -> f64 {
+        match self {
+            Self::Exact => 9_007_199_254_740_992.0,
+            Self::Safe => 9_007_199_254_740_991.0,
+        }
+    }
+
+    /// The bound as the error text writes it.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Exact => "2^53",
+            Self::Safe => "2^53 - 1",
+        }
+    }
+}
+
 /// A JSON value that breaks the I-JSON numeric constraint (RFC 7493 §2.2).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("I-JSON violation at {path}: {reason}")]
@@ -92,22 +140,40 @@ pub struct IJsonViolation {
 /// Returns [`IJsonViolation`] naming the JSON Pointer of the first offending
 /// number.
 pub fn require_i_json(value: &serde_json::Value) -> Result<(), IJsonViolation> {
-    let mut path = String::new();
-    walk_i_json(value, &mut path)
+    require_i_json_within(value, IntegerBound::Exact)
 }
 
-fn walk_i_json(value: &serde_json::Value, path: &mut String) -> Result<(), IJsonViolation> {
+/// [`require_i_json`] with the integer range `bound` in place of
+/// [`IntegerBound::Exact`].
+///
+/// # Errors
+///
+/// Returns [`IJsonViolation`] naming the JSON Pointer of the first number that
+/// is not finite or whose integer magnitude exceeds `bound`.
+pub fn require_i_json_within(
+    value: &serde_json::Value,
+    bound: IntegerBound,
+) -> Result<(), IJsonViolation> {
+    let mut path = String::new();
+    walk_i_json(value, &mut path, bound)
+}
+
+fn walk_i_json(
+    value: &serde_json::Value,
+    path: &mut String,
+    bound: IntegerBound,
+) -> Result<(), IJsonViolation> {
     match value {
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {
             Ok(())
         }
-        serde_json::Value::Number(n) => check_number(n, path),
+        serde_json::Value::Number(n) => check_number(n, path, bound),
         serde_json::Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
                 let len = path.len();
                 path.push('/');
                 path.push_str(&i.to_string());
-                walk_i_json(item, path)?;
+                walk_i_json(item, path, bound)?;
                 path.truncate(len);
             }
             Ok(())
@@ -118,7 +184,7 @@ fn walk_i_json(value: &serde_json::Value, path: &mut String) -> Result<(), IJson
                 path.push('/');
                 // RFC 6901 §3: `~` becomes `~0` and `/` becomes `~1`.
                 path.push_str(&key.replace('~', "~0").replace('/', "~1"));
-                walk_i_json(item, path)?;
+                walk_i_json(item, path, bound)?;
                 path.truncate(len);
             }
             Ok(())
@@ -126,20 +192,25 @@ fn walk_i_json(value: &serde_json::Value, path: &mut String) -> Result<(), IJson
     }
 }
 
-fn check_number(n: &serde_json::Number, path: &str) -> Result<(), IJsonViolation> {
+fn check_number(
+    n: &serde_json::Number,
+    path: &str,
+    bound: IntegerBound,
+) -> Result<(), IJsonViolation> {
     let violation = |reason: String| IJsonViolation {
         path: path.to_owned(),
         reason,
     };
+    let name = bound.name();
     if let Some(u) = n.as_u64() {
-        if u > I_JSON_MAX_INTEGER {
-            return Err(violation(format!("integer {u} has magnitude above 2^53")));
+        if u > bound.max() {
+            return Err(violation(format!("integer {u} has magnitude above {name}")));
         }
         return Ok(());
     }
     if let Some(i) = n.as_i64() {
-        if i.unsigned_abs() > I_JSON_MAX_INTEGER {
-            return Err(violation(format!("integer {i} has magnitude above 2^53")));
+        if i.unsigned_abs() > bound.max() {
+            return Err(violation(format!("integer {i} has magnitude above {name}")));
         }
         return Ok(());
     }
@@ -149,12 +220,10 @@ fn check_number(n: &serde_json::Number, path: &str) -> Result<(), IJsonViolation
     if !f.is_finite() {
         return Err(violation(format!("number {n} is not finite")));
     }
-    // 2^53 is exactly representable, so the comparison is exact.
-    #[allow(clippy::cast_precision_loss)]
-    let max = I_JSON_MAX_INTEGER as f64;
-    if f.fract() == 0.0 && f.abs() > max {
+    // Both bounds are exact doubles, so the comparison is exact.
+    if f.fract() == 0.0 && f.abs() > bound.max_f64() {
         return Err(violation(format!(
-            "integral number {n} has magnitude above 2^53"
+            "integral number {n} has magnitude above {name}"
         )));
     }
     Ok(())
@@ -194,6 +263,26 @@ mod i_json_tests {
         require_i_json(&serde_json::json!(0.1)).unwrap();
         // 2^53 held as a double is still exact.
         require_i_json(&serde_json::json!(9_007_199_254_740_992.0_f64)).unwrap();
+    }
+
+    /// RFC 7493 §2.2: under [`IntegerBound::Safe`], 2^53 − 1 passes in both
+    /// signs and 2^53 fails in both signs, as an integer and as a double.
+    #[test]
+    fn safe_bound_rejects_2_53_and_accepts_2_53_minus_1() {
+        let safe = IntegerBound::Safe;
+        require_i_json_within(&serde_json::json!(9_007_199_254_740_991_u64), safe).unwrap();
+        require_i_json_within(&serde_json::json!(-9_007_199_254_740_991_i64), safe).unwrap();
+        require_i_json_within(&serde_json::json!(9_007_199_254_740_991.0_f64), safe).unwrap();
+        for (value, path) in [
+            (serde_json::json!({"p": 9_007_199_254_740_992_u64}), "/p"),
+            (serde_json::json!({"n": -9_007_199_254_740_992_i64}), "/n"),
+            (serde_json::json!({"d": 9_007_199_254_740_992.0_f64}), "/d"),
+        ] {
+            let err = require_i_json_within(&value, safe).unwrap_err();
+            assert_eq!(err.path, path);
+            // The exact bound admits the same value.
+            require_i_json(&value).unwrap();
+        }
     }
 
     /// The hazard the check exists for: both values canonicalize identically
