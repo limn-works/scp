@@ -5223,10 +5223,15 @@ def emit_join_key_and_carrier() -> None:
     )
     record = b"\x04" + head + u32(len(v)) + v
     assert len(record) == record_len
+    # A record longer than MAX_RECORD_CHUNK_BYTES travels chunked, so k >= 2
+    # (§5.16.7 "Records larger than one blob").
+    assert record_len > MAX_RECORD_CHUNK_BYTES
     chunks = [record[i : i + MAX_RECORD_CHUNK_BYTES] for i in range(0, record_len, MAX_RECORD_CHUNK_BYTES)]
     assert [len(x) for x in chunks] == [MAX_RECORD_CHUNK_BYTES, 1]
+    # Chunks take their own label, so no chunk opens under the EVIDENCE label
+    # a reader of the head route tries.
     sealed_chunks = [
-        join_key_seal(join_key, "EVIDENCE", genesis_hash, fixture_digest(f"carrier chunk {i} salt"), x)
+        join_key_seal(join_key, "EVIDENCE-CHUNK", genesis_hash, fixture_digest(f"carrier chunk {i} salt"), x)
         for i, x in enumerate(chunks)
     ]
     manifest = u64(record_len) + u32(len(chunks)) + b"".join(sha256(s) for s in sealed_chunks)

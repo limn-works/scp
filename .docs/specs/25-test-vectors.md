@@ -3533,7 +3533,7 @@ join_key_seal (113 bytes):
 
 ### Vector 120: founding evidence one byte past one chunk
 
-The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si`, `se` and `bh` are the fixtures "carrier start item", "carrier start entry" and "carrier baseline hash form". `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 258186 bytes of 0x6f. `A` is BE32-length-prefixed `g`, `c`, `si`, `se` and `bh`, 2838 bytes. The record splits into two chunks of 261,120 bytes and 1 byte. Each blob is sealed under the EVIDENCE seal with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
+The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si`, `se` and `bh` are the fixtures "carrier start item", "carrier start entry" and "carrier baseline hash form". `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 258186 bytes of 0x6f. `A` is BE32-length-prefixed `g`, `c`, `si`, `se` and `bh`, 2838 bytes. `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
 
 ```
 genesis record (g, 469 bytes):
@@ -3548,20 +3548,20 @@ genesis record (g, 469 bytes):
 evidence_hash of R:
   0xad1ecd22cc3442347479dcc9d924cc811f5fb827d524fd6e5010e2f82513ce67
 manifest (76 bytes):
-  000000000003fc01000000020179216499a86dd42b24d59a6ae66997bffcf0255bfad858cc9e77759edcd2663631871cf3a5a849a8b3e123880a79c0ff15fb8b
-  2a70967e3129fc9182e8b537
+  000000000003fc01000000024575bf0ea5ef7c8547cf9b2fbe5aea40ea6cabef9b6b2b0ad56dd143a4cd8d4e5b9f3311af7d6f5317a500d6cc319b96735d01
+  8bf3585bc138753fd0e95db922
 manifest_hash:
-  0xe575f0900a68a0271d246d7dc2a558fad3beb7077481ef5f8bb832c4119a1079
+  0x693e1cf5425fd730351783c909d6117326e5954dca56b0a7a7c9bccb705c90d3
 chunk_route_0:
-  0x5359bc036d029d4059c60977c086b6c123ff14504185c4e60be74b7d80882210
+  0x7baed21dbe1565df3f06cf6a5d6849555dd12bbf75b40057c76b218cef1ba27a
 chunk_route_1:
-  0x0fcaa762cdc4f8f03a7a622fadcffcc41b6ba825c17f6f5142a145df07430d73
+  0xca9623b6da900cf1effc81913f397921989490d8e4b94d75609ccc04e50937e5
 sealed chunk 0: 261168 bytes, SHA-256
-  0x0179216499a86dd42b24d59a6ae66997bffcf0255bfad858cc9e77759edcd266
+  0x4575bf0ea5ef7c8547cf9b2fbe5aea40ea6cabef9b6b2b0ad56dd143a4cd8d4e
 sealed chunk 1: 49 bytes, SHA-256
-  0x3631871cf3a5a849a8b3e123880a79c0ff15fb8b2a70967e3129fc9182e8b537
+  0x5b9f3311af7d6f5317a500d6cc319b96735d018bf3585bc138753fd0e95db922
 first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 2919 bytes, SHA-256
-  0x69f748597808f78c2509ba9c9ef882b15af51546dadee561581287a6543f974c
+  0x1e2759397ed64e003b56d13ad71b168f74ed4243fe42321ac87ccd28f90c627b
 sealed first blob: 2967 bytes, SHA-256
-  0x9c742c5381b800b28a66e8be3e69d69e7f82308af2d1e4de1a43715b303834a9
+  0xd453107ac0e98e7b6003d3bb2b2b35d38f6f06c45c58cc3030b0f7758974bff4
 ```
