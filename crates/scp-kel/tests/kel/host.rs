@@ -17,7 +17,7 @@ use scp_kel::{
 use crate::chain_rows::{Expect, Row, check};
 use crate::chain_support::{
     Base, ENTRY_LEN, ENTRY_ROLE, HOST_ENTRY_LEN, NOT_A_POINT, Recovery, Ring, Wire, current, fixes,
-    group, host, inception, inception_base, key_state_on, point, sign_on, snapshot, v41,
+    group, host, inception, inception_base, key_state_on, point, rotated, sign_on, snapshot, v41,
     v41_changed, v41_next, v41_v53,
 };
 use crate::chain_valid::chain_of;
@@ -36,7 +36,7 @@ const KEY_STATE_SNAPSHOT_AT: usize = 74 + 5 + 5 + 4 + 4;
 /// §9.7.4.2: "45 bytes for every role but `Host` and 78 bytes for a `Host`
 /// entry", the `Host` entry "then carries its `host_wrap_key`". Vector 114's
 /// printed field bytes hold each host entry's role byte `0x03` at entry
-/// offset 33 and its wrapping key at offsets 45 to 78, the witness count
+/// offset 33 and its wrapping key at offsets 45 to 78, the service-key role
 /// follows the second host entry, and the codec reads and writes those
 /// bytes as the two `Host` entries.
 #[test]
@@ -55,10 +55,9 @@ fn a_host_entry_encodes_as_78_bytes_with_its_wrap_key_after_the_algorithm() -> T
             Some(bytes(wrap)?.as_slice())
         );
     }
-    let witnesses = member + HOST_ENTRY_LEN;
     assert_eq!(
-        printed.get(witnesses..witnesses + 4),
-        Some(&[0, 0, 0, 1][..])
+        printed.get(member + HOST_ENTRY_LEN),
+        Some(&KeyRole::Active.to_byte())
     );
 
     let preimage = v114_key_state()?;
@@ -137,8 +136,8 @@ fn v41_entries() -> Result<(KeyEntry, KeyEntry), Error> {
     ))
 }
 
-/// A `KeyState` on `base`, signed by its root, carrying Vector 41's
-/// snapshot at interval 7200 with `edit` applied.
+/// A `KeyState` on `base`, signed by its root, carrying Vector 50's
+/// snapshot with `edit` applied.
 fn key_state_unit(
     ring: &Ring,
     base: &Base,
@@ -453,33 +452,40 @@ fn a_dropped_host_key_with_a_new_wrap_key_is_rejected() -> TestResult {
 
 /// A host key kept `Current` under its installed wrapping key across an
 /// event that changes nothing about it is kept, not installed, so no
-/// installation rule fires: the event changes only the witnessing interval.
+/// installation rule fires: the event only rotates `#active`.
 #[test]
 fn a_host_key_kept_with_its_wrap_key_across_an_unrelated_event_is_accepted() -> TestResult {
     let ring = Ring::new()?;
     let two = two_hosts(&ring)?;
     let keys = replayed_keys(&two)?;
-    let (preimage, unit) = key_state_unit(&ring, &two, |s| {
-        s.keys = keys.clone();
-        s.witnessing_interval = 7201;
-    })?;
+    let after = rotated(&snapshot(keys.clone(), 1), "host-kept-active");
+    let (preimage, unit) = key_state_unit(&ring, &two, |s| s.keys = after.keys.clone())?;
     let next = two.then(&Wire::of(&preimage).fields(), unit, two.root.clone());
     let replayed = replay(&chain_of(&next)?);
-    assert_eq!(replayed.key_state().keys, keys);
-    assert_eq!(replayed.key_state().witnessing_interval, 7201);
+    assert_eq!(replayed.key_state().keys, after.keys);
+    let hosts = |keys: &[KeyEntry]| -> Vec<KeyEntry> {
+        keys.iter()
+            .filter(|entry| entry.role.kind() == KeyRole::Host)
+            .copied()
+            .collect()
+    };
+    assert_eq!(hosts(&after.keys), hosts(&keys));
+    assert_eq!(hosts(&keys).len(), 2);
     Ok(())
 }
 
 /// A `KeyState` after a `CommitmentRollover` that lists every key Vector 41
-/// listed is accepted: the rollover carries the key state as a sentinel, so
-/// "the key state at its predecessor (R8)" is Vector 41's, every key is
-/// kept, and keeping installs nothing (§9.7.4.2 **Installation**).
+/// listed, beside one new host key, is accepted: the rollover carries the
+/// key state as a sentinel, so "the key state at its predecessor (R8)" is
+/// Vector 41's, both of its keys are kept, and keeping installs nothing
+/// (§9.7.4.2 **Installation**); only the host key is installed.
 #[test]
 fn a_key_state_keeping_every_key_after_a_rollover_is_accepted() -> TestResult {
     let ring = Ring::new()?;
     let rolled = v41_v53()?;
     let (root, active) = v41_entries()?;
-    let keys = vec![root, active];
+    let (h1, w1) = host_pair(1);
+    let keys = vec![root, active, host(h1, w1, KeyCondition::Current)];
     let next = extended(&ring, &rolled, keys.clone())?;
     assert_eq!(replayed_keys(&next)?, keys);
     assert_eq!(chain_of(&next)?.head_sequence(), 2);
@@ -997,7 +1003,7 @@ fn recovery_installing(ring: &Ring, installed: KeyEntry) -> Result<(Base, Vec<u8
             host(h2, w2, KeyCondition::Current),
         ],
         1,
-    )?;
+    );
     let mut recovery = Recovery {
         base: &base,
         previous: &previous,
@@ -1048,7 +1054,7 @@ fn a_recovery_installing_a_host_entry_over_the_key_it_reveals_is_rejected() -> T
 
 /// F1's inception with H1 under W1 listed `Current`, committing to
 /// `next`.
-fn inception_with_host(next: [u8; 33]) -> Result<EventPreimage, Error> {
+fn inception_with_host(next: [u8; 33]) -> EventPreimage {
     let (h1, w1) = host_pair(1);
     let mut preimage = inception(
         &[point("pr3-f1-root")],
@@ -1056,11 +1062,11 @@ fn inception_with_host(next: [u8; 33]) -> Result<EventPreimage, Error> {
         &[0],
         point("pr3-f1-active"),
         fixes(&[next], 1),
-    )?;
+    );
     if let Some(snapshot) = preimage.key_state.as_mut() {
         snapshot.keys.push(host(h1, w1, KeyCondition::Current));
     }
-    Ok(preimage)
+    preimage
 }
 
 /// The inception's `Host` entry, kept with its wrapping key by the next
@@ -1071,16 +1077,15 @@ fn a_host_entry_an_inception_lists_is_installed() -> TestResult {
     let ring = Ring::new()?;
     let (h1, w1) = host_pair(1);
     let (h2, _) = host_pair(2);
-    let incepted = inception_base("FH", &ring, &inception_with_host(point("pr3-next-0"))?)?;
+    let incepted = inception_base("FH", &ring, &inception_with_host(point("pr3-next-0")))?;
     let root = current(point("pr3-f1-root"), EntryRole::RootMember);
     let active = current(point("pr3-f1-active"), EntryRole::Active);
     let keys = vec![root, active, host(h1, w1, KeyCondition::Current)];
-    let mut changed = snapshot(keys.clone(), 1)?;
-    changed.witnessing_interval = 7200;
-    let kept = appended(&ring, &incepted, &key_state_on(&incepted, changed))?;
-    assert_eq!(replayed_keys(&kept)?, keys);
+    let changed = rotated(&snapshot(keys, 1), "fh-kept-active");
+    let kept = appended(&ring, &incepted, &key_state_on(&incepted, changed.clone()))?;
+    assert_eq!(replayed_keys(&kept)?, changed.keys);
 
-    let mut reused = snapshot(
+    let reused = snapshot(
         vec![
             root,
             active,
@@ -1088,8 +1093,7 @@ fn a_host_entry_an_inception_lists_is_installed() -> TestResult {
             host(h2, w1, KeyCondition::Current),
         ],
         1,
-    )?;
-    reused.witnessing_interval = 7200;
+    );
     rejects_unit(
         "later-host-under-inception-wrap-key",
         &incepted,
@@ -1097,8 +1101,7 @@ fn a_host_entry_an_inception_lists_is_installed() -> TestResult {
         ContentDefect::HostWrapKeyNotDistinct { wrap_key: w1 },
     )?;
 
-    let mut after_retire = snapshot(vec![root, active, host(h1, w1, KeyCondition::Retired)], 1)?;
-    after_retire.witnessing_interval = 7200;
+    let after_retire = snapshot(vec![root, active, host(h1, w1, KeyCondition::Retired)], 1);
     let retired = appended(&ring, &incepted, &key_state_on(&incepted, after_retire))?;
     rejects_unit(
         "new-host-under-inception-wrap-key",
@@ -1108,7 +1111,7 @@ fn a_host_entry_an_inception_lists_is_installed() -> TestResult {
             &retired,
             &key_state_on(
                 &retired,
-                snapshot(vec![root, active, host(h2, w1, KeyCondition::Current)], 1)?,
+                snapshot(vec![root, active, host(h2, w1, KeyCondition::Current)], 1),
             ),
         )?,
         ContentDefect::PointReused { point: w1 },

@@ -1146,11 +1146,10 @@ mod tests {
              1b69649c2295b1517883d47f3027000000010000000100000002033b1cac23f4\
              5cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f30270101000000\
              000000000001010223702a648232f2d00713de9289753c2fbd4c4efa7e1e3390\
-             5e3723a412b20aea02010000000000000000010100000001575d27a9d81af87b\
-             505b07f00c00031382c4ca1f3b9bf03e874f25179e21bcae00000e1002000000\
-             0000000000000000000000000000000000000000000000000000000000000000\
-             000100000001421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a51\
-             5de80a3e43eb010100000001";
+             5e3723a412b20aea020100000000000000000101020000000000000000000000\
+             000000000000000000000000000000000000000000000000000100000001421b\
+             e508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb0101\
+             00000001";
         fn unhex(s: &str) -> Vec<u8> {
             let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
             hex::decode(compact).unwrap()
@@ -1227,11 +1226,11 @@ mod tests {
         let signature_41 = sign_prehash_rfc6979(&key, &v.digest_41).unwrap();
         assert_eq!(
             hex::encode(signature_41),
-            "0f53fa982d5dedc4e0f7b0c0216098ee17e8fa0e0c42609a976c4b1d444a9ba1\
-             5f6fe6f9cbc80d4f37cf39e620b9ae7ff4e022e3810beab421655170ec4ddd07"
+            "8d5c42a8f3082785c0edf45ab32a83281a6aab252cbad008388a6ea7bf52da05\
+             35819066579126c5f4f369fbbe38e8c1a7be35abc913219e517265455a0e9f59"
                 .replace(char::is_whitespace, ""),
-            "Vector 41: preimage length {} (spec 364), byte 100 {:#04x} (spec 0x01), \
-             D {} (spec fcd42118a68664c30ff6b44a74aa21fcee2e248e863b973dcad7c75dead5a763)",
+            "Vector 41: preimage length {} (spec 324), byte 100 {:#04x} (spec 0x01), \
+             D {} (spec c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e08)",
             v.preimage_41.len(),
             v.preimage_41[100],
             hex::encode(v.digest_41),
@@ -1241,14 +1240,14 @@ mod tests {
         let signature_42 = sign_prehash_rfc6979(&key, &v.digest_assertion).unwrap();
         assert_eq!(
             hex::encode(signature_42),
-            "56594bcea202cce44d7a4587ad15f5e2629a42a11b2f68b99c7833c33ac5143a\
-             739f7439120872390466883124368fa5200b86df15e25155f9746492320f3225"
+            "f3741ea8d610913ac86871f7fb17fb5b7cae2b637ca628306d9685133aa46314\
+             3c6821b6b93f2423b675494314d353d2cc7541f6c59c1aa0622145880b2530b5"
                 .replace(char::is_whitespace, ""),
-            "Vector 42: D {} (spec 386f6c642383574c5a6cb2910158aa41619e2c91a0058b5125f9c70b7079dadc), \
-             challenge {} (spec U0NQLUtFWS1FVkVOVC1WMTo4b2xkI4NXTFpsspEBWKpBYZ4skaAFi1El-ccLcHna3A), \
+            "Vector 42: D {} (spec bddbda8dc903dd5a11a9db956b04a74c0d5bc6ad1ad7f6b6c4ff1ada88479621), \
+             challenge {} (spec U0NQLUtFWS1FVkVOVC1WMTq929qNyQPdWhGp25VrBKdMDVvGrRrX9rbE_xraiEeWIQ), \
              clientDataJSON length {} (spec 155), \
-             SHA-256(clientDataJSON) {} (spec 035e3fb00ac00e96b7003f45c4acb263d0d751d76e1ee9a5d146f21168627420), \
-             signed digest {} (spec 201ce67c1b0826ae8a57b5649b8893bc1ff95e49ba532baba6e6ae9d106b5bce)",
+             SHA-256(clientDataJSON) {} (spec 954673a88759289561e0e9152c64aed1666233e25961ada15be51a397e0594fe), \
+             signed digest {} (spec afd3f466546cddcfbf34deff180070f3a12436e2b31bf18f5752f17d6758f074)",
             hex::encode(v.digest_42),
             v.challenge_b64url,
             v.client_data_json.len(),

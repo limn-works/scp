@@ -3,25 +3,21 @@
 //!
 //! Each is `SHA-256(separator ‖ identifier_bytes)` over the identifier's 32
 //! raw digest bytes. One function keyed by [`RoutingKind`] is the one
-//! implementation of all four.
+//! implementation of both. A node-list context's routing identifier hashes
+//! its genesis hash instead, through [`node_list_routing_id`].
 
 use scp_did::Identifier;
 use sha2::{Digest, Sha256};
 
 use crate::constants::{
-    CONFLICT_STATEMENTS_ROUTING_SEPARATOR, COSIGNED_HEADS_ROUTING_SEPARATOR,
     KEY_EVENTS_ROUTING_SEPARATOR, NODE_LIST_ROUTING_SEPARATOR, SERVICE_RECORD_ROUTING_SEPARATOR,
 };
 
-/// The four retained object kinds an identity's routing identifiers address.
+/// The retained object kinds an identity's routing identifiers address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoutingKind {
     /// Key-event records, at `"scp:did:"`.
     KeyEvents,
-    /// Witness-cosigned heads, at `"scp:wit:"`.
-    CosignedHeads,
-    /// Witness conflict statements, at `"scp:wcf:"`.
-    ConflictStatements,
     /// The service record, at `"scp:svc:"`.
     ServiceRecord,
 }
@@ -32,8 +28,6 @@ impl RoutingKind {
     pub const fn separator(self) -> &'static [u8] {
         match self {
             Self::KeyEvents => KEY_EVENTS_ROUTING_SEPARATOR,
-            Self::CosignedHeads => COSIGNED_HEADS_ROUTING_SEPARATOR,
-            Self::ConflictStatements => CONFLICT_STATEMENTS_ROUTING_SEPARATOR,
             Self::ServiceRecord => SERVICE_RECORD_ROUTING_SEPARATOR,
         }
     }
@@ -48,20 +42,16 @@ pub fn routing_id(kind: RoutingKind, identifier: &Identifier) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// `SHA-256("scp:nls:" ‖ context_id)`, the routing identifier a node-list
+/// `SHA-256("scp:nls:" ‖ genesis_hash)`, the routing identifier a node-list
 /// context's records are published at (§9.6.3 "The fetch"; §9.10.12).
 ///
-/// `context_id` is the node-list context's identifier string, hashed as its
-/// UTF-8 bytes with no length prefix. A routing derivation hashes one
-/// variable-length input after a fixed separator, so the input's end is the
-/// preimage's end and no two inputs share a preimage. It is a separate
-/// function from [`routing_id`] because its input is a context identifier
-/// string, not an identity's 32-byte [`Identifier`].
+/// It is a separate function from [`routing_id`] because its input is a
+/// context's 32-byte genesis hash, not an identity's [`Identifier`].
 #[must_use]
-pub fn node_list_routing_id(context_id: &str) -> [u8; 32] {
+pub fn node_list_routing_id(genesis_hash: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(NODE_LIST_ROUTING_SEPARATOR);
-    hasher.update(context_id.as_bytes());
+    hasher.update(genesis_hash);
     hasher.finalize().into()
 }
 
@@ -69,13 +59,15 @@ pub fn node_list_routing_id(context_id: &str) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    /// Known answer: `SHA-256("scp:nls:" ‖ [0x11; 32])`, computed outside
+    /// this crate.
     #[test]
-    fn node_list_routing_id_hashes_the_separator_and_the_context_id() {
-        let mut hasher = Sha256::new();
-        hasher.update(b"scp:nls:");
-        hasher.update(b"ctx");
-        let expected: [u8; 32] = hasher.finalize().into();
-        assert_eq!(node_list_routing_id("ctx"), expected);
-        assert_ne!(node_list_routing_id("ctx"), node_list_routing_id("ctx2"));
+    fn node_list_routing_id_hashes_the_separator_and_the_genesis_hash() {
+        let expected = "acf786a403c2aaa56ac441cef01c8d90849d98b76a639fd6965ea1e2d3aeab04";
+        assert_eq!(hex::encode(node_list_routing_id(&[0x11; 32])), expected);
+        assert_ne!(
+            node_list_routing_id(&[0x11; 32]),
+            node_list_routing_id(&[0x12; 32])
+        );
     }
 }

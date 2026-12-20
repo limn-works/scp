@@ -236,12 +236,12 @@ def self_test() -> int:
             {
                 "owner.md": (
                     '<!-- scp:fragment id="probe-four" -->\n'
-                    "A relay charges no `scp:wit:` write.\n"
+                    "A relay charges no `scp:did:` write.\n"
                     '<!-- scp:end id="probe-four" -->\n'
                 ),
                 "site.md": (
                     '<!-- scp:include id="probe-four" from="owner.md" -->\n'
-                    "A relay charges no `scp:wit:` write, and the operator decides.\n"
+                    "A relay charges no `scp:did:` write, and the operator decides.\n"
                     '<!-- scp:end id="probe-four" -->\n'
                 ),
             },

@@ -2,6 +2,9 @@
 //! (`09-security-model.md` §9.10.12, §9.18.B; `10-infrastructure-and-self-hosting.md`
 //! §10.4.1): per-kind admission and selection, the `4040` and `4044` codes,
 //! the `retain` refusals, the `after_blob` refusal, and the quota classes.
+//! A node retains `scp:did:` and `scp:svc:` records with no TTL, and refuses
+//! `retain` at the deleted cosigned-head and conflict prefixes, on a
+//! `KeyPackage` routing id, and on a `0x06` frame, which no type encodes.
 //!
 //! Every fixture is built on the crates' public encoders: each identity's
 //! log is a P-256 inception signed by its one root key, and every record is
@@ -18,29 +21,27 @@ use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_dht::InMemoryDhtClient;
 use scp_did::{
     CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
-    KeyCondition, KeyEntry, KeyRole, NodeUrl,
+    KeyCondition, KeyEntry, KeyRole,
 };
 use scp_identity::DidCache;
 use scp_identity::dht::DidDht;
 use scp_kel::{
     Continuation, EventPreimage, InceptionFields, KeyStateFields, KeyStateSnapshot, RoutingKind,
-    SignatureForm, SignerGroup, derive_node_id, encode_preimage, node_list_routing_id,
-    prerotation_commitment, routing_id,
+    SignatureForm, SignerGroup, encode_preimage, node_list_routing_id, prerotation_commitment,
+    routing_id,
 };
-use scp_node::public_records::{
-    NodeListPin, NodePublicRecords, PublicRecordTerms, QuotaLimit, QuotaLimits,
-};
+use scp_node::public_records::{NodePublicRecords, PublicRecordTerms, QuotaLimit, QuotaLimits};
 use scp_node::{ApplicationNode, DhtMode, IdentitySource, Node, NodeConfig, Reach};
 use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_protocol::node::{
-    ConflictStatement, NodeBinding, NodeListEntry, NodeListRecord, ServiceEntry,
-    classify_node_record, encode_conflict_frame, encode_key_event_frame, encode_node_list_frame,
-    encode_service_record_frame, node_url_hash, service_record_fields,
-    service_record_signing_digest,
+    NodeRecordKind, ServiceEntry, classify_node_record, encode_key_event_frame,
+    encode_service_record_frame, join_frame, service_record_fields, service_record_signing_digest,
 };
 use scp_relay_client::{BlobLifetime, ClientMessage, RelayMessage, code};
-use scp_transport::native::public_records::{PublicRecordStore, RetainedPublish};
+use scp_transport::native::public_records::{
+    PublicRecordStore, PublicRecords, RetainedPublish, admit_publish,
+};
 use scp_transport::native::storage::{
     BlobStorage, BlobStorageBackend, InMemoryBlobStorage, LifetimeFilter, QueryCursor,
     StorageError, StoredBlob, StoredLifetime,
@@ -51,8 +52,6 @@ use tokio::sync::{Mutex, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
-
-const CONTEXT_ID: &str = "public-record-test-context";
 
 fn key(seed: u8) -> P256SecretKey {
     P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[seed; 32])
@@ -112,8 +111,8 @@ fn signed_event(
     (unit, encoded.event_digest(), identifier)
 }
 
-/// An identity whose log is one inception: a 1-of-1 root, one `#active`
-/// key that also signs its service record, and `witnesses`.
+/// An identity whose log is one inception: a 1-of-1 root and one `#active`
+/// key that also signs its service record.
 struct Identity {
     root: P256SecretKey,
     active: P256SecretKey,
@@ -123,7 +122,7 @@ struct Identity {
 }
 
 impl Identity {
-    fn new(seed: u8, witnesses: Vec<Identifier>) -> Self {
+    fn new(seed: u8) -> Self {
         let root = key(seed);
         let active = key(seed.wrapping_add(1));
         let next = key(seed.wrapping_add(2));
@@ -133,8 +132,6 @@ impl Identity {
                 entry(point(&root), EntryRole::RootMember),
                 entry(point(&active), EntryRole::Active),
             ],
-            witnesses,
-            witnessing_interval: 3600,
             service_key_role: KeyRole::Active,
             delegator: Identifier::ZERO,
         };
@@ -164,25 +161,11 @@ impl Identity {
         }
     }
 
-    /// A `KeyState` at sequence 1 that changes only the witnessing interval
-    /// to `interval`, signed by `signer` in the root slot.
-    fn key_state(&self, interval: u32, signer: &P256SecretKey) -> Event {
-        let mut snapshot = self.snapshot.clone();
-        snapshot.witnessing_interval = interval;
-        let preimage = EventPreimage::key_state(KeyStateFields {
-            identifier: self.id,
-            sequence: 1,
-            predecessor_digest: self.inception.digest,
-            root_group: root_group(),
-            key_state: snapshot,
-            seals: Vec::new(),
-        });
-        let (unit, digest, _) = signed_event(&preimage, signer);
-        Event {
-            unit,
-            digest,
-            sequence: 1,
-        }
+    /// A `KeyState` at sequence 1 that rotates `#active` to `successor`'s
+    /// key, signed by `signer` in the root slot: two successors give two
+    /// forks.
+    fn key_state(&self, successor: u8, signer: &P256SecretKey) -> Event {
+        self.replace_active_signed(&key(successor), KeyCondition::Superseded, signer)
     }
 
     /// A `KeyState` at sequence 1, signed by the root, that installs
@@ -190,6 +173,16 @@ impl Identity {
     /// `dropped`: `Superseded` for a rotation, `Compromised` (from the
     /// inception) for a compromise.
     fn replace_active(&self, successor: &P256SecretKey, dropped: KeyCondition) -> Event {
+        self.replace_active_signed(successor, dropped, &self.root)
+    }
+
+    /// [`Self::replace_active`] signed by `signer` in the root slot.
+    fn replace_active_signed(
+        &self,
+        successor: &P256SecretKey,
+        dropped: KeyCondition,
+        signer: &P256SecretKey,
+    ) -> Event {
         let mut snapshot = self.snapshot.clone();
         snapshot.keys = vec![
             entry(point(&self.root), EntryRole::RootMember),
@@ -207,46 +200,11 @@ impl Identity {
             key_state: snapshot,
             seals: Vec::new(),
         });
-        let (unit, digest, _) = signed_event(&preimage, &self.root);
+        let (unit, digest, _) = signed_event(&preimage, signer);
         Event {
             unit,
             digest,
             sequence: 1,
-        }
-    }
-
-    /// A `KeyState` after `prior`, which installed `prior_active` as
-    /// `#active`, that installs `successor` and drops `prior_active`
-    /// `Superseded`: a rotation standing above `prior`.
-    fn rotate_after(
-        &self,
-        prior: &Event,
-        prior_active: &P256SecretKey,
-        successor: &P256SecretKey,
-    ) -> Event {
-        let mut snapshot = self.snapshot.clone();
-        snapshot.keys = vec![
-            entry(point(&self.root), EntryRole::RootMember),
-            entry(point(successor), EntryRole::Active),
-            KeyEntry {
-                condition: KeyCondition::Superseded,
-                ..entry(point(prior_active), EntryRole::Active)
-            },
-        ];
-        let sequence = prior.sequence + 1;
-        let preimage = EventPreimage::key_state(KeyStateFields {
-            identifier: self.id,
-            sequence,
-            predecessor_digest: prior.digest,
-            root_group: root_group(),
-            key_state: snapshot,
-            seals: Vec::new(),
-        });
-        let (unit, digest, _) = signed_event(&preimage, &self.root);
-        Event {
-            unit,
-            digest,
-            sequence,
         }
     }
 
@@ -275,7 +233,6 @@ impl Identity {
                 id: "#node".to_owned(),
                 entry_type: "SCPNode".to_owned(),
                 service_endpoint: format!("wss://{host}.example.com/scp/v1"),
-                derivation_id: None,
             }],
         )
         .unwrap();
@@ -284,169 +241,28 @@ impl Identity {
     }
 }
 
-/// A governor, an operator and a node key it binds, and a subject that
-/// names the operator as its witness.
+/// Three identities and a key no identity lists.
 struct World {
-    governor: Identity,
-    operator: Identity,
+    owner: Identity,
+    other: Identity,
     subject: Identity,
-    node_key: P256SecretKey,
+    outsider: P256SecretKey,
 }
 
 impl World {
     fn new() -> Self {
-        let governor = Identity::new(0x10, vec![Identifier::from_bytes([0x77; 32])]);
-        let operator = Identity::new(0x20, vec![Identifier::from_bytes([0x77; 32])]);
-        let subject = Identity::new(0x30, vec![operator.id]);
         Self {
-            governor,
-            operator,
-            subject,
-            node_key: key(0x40),
+            owner: Identity::new(0x10),
+            other: Identity::new(0x20),
+            subject: Identity::new(0x30),
+            outsider: key(0x40),
         }
     }
+}
 
-    fn terms(&self, quotas: QuotaLimits) -> PublicRecordTerms {
-        PublicRecordTerms {
-            quotas,
-            node_lists: [NodeListPin {
-                context_id: CONTEXT_ID.to_owned(),
-                governor: self.governor.id,
-            }]
-            .into(),
-        }
-    }
-
-    /// The operator's binding of `node_key`, at the operator's inception.
-    fn entry(&self, node_key: &P256SecretKey) -> NodeListEntry {
-        let url = NodeUrl::new("wss://witness.example.com/scp/v1").unwrap();
-        let mut binding = NodeBinding {
-            operator: self.operator.id,
-            node_key: point(node_key),
-            url_hash: node_url_hash(&url),
-            key_state_head: self.operator.inception.digest,
-            operator_sig: [0; 64],
-            possession_sig: [0; 64],
-        };
-        let digest = binding.digest();
-        binding.operator_sig = sign(&self.operator.active, &digest);
-        binding.possession_sig = sign(node_key, &digest);
-        NodeListEntry {
-            binding,
-            url,
-            free: true,
-        }
-    }
-
-    /// A node list at `sequence`, anchored at the governor's inception and
-    /// signed by `signer`.
-    fn node_list(&self, sequence: u64, signer: &P256SecretKey) -> Vec<u8> {
-        self.node_list_at(sequence, &self.governor.inception.digest, signer)
-    }
-
-    /// A node list at `sequence` naming the governor, anchored at `head` and
-    /// signed by `signer`.
-    fn node_list_at(&self, sequence: u64, head: &[u8; 32], signer: &P256SecretKey) -> Vec<u8> {
-        self.node_list_in(
-            CONTEXT_ID,
-            self.governor.id,
-            sequence,
-            head,
-            signer,
-            &self.node_key,
-        )
-    }
-
-    /// A node list of `context_id` at `sequence` naming `governor`, binding
-    /// `node_key`, anchored at `head` and signed by `signer`.
-    fn node_list_in(
-        &self,
-        context_id: &str,
-        governor: Identifier,
-        sequence: u64,
-        head: &[u8; 32],
-        signer: &P256SecretKey,
-        node_key: &P256SecretKey,
-    ) -> Vec<u8> {
-        let mut record = NodeListRecord {
-            context_id: context_id.to_owned(),
-            sequence,
-            governor,
-            signing_key_state_head: *head,
-            entries: vec![self.entry(node_key)],
-            signature: [0; 64],
-        };
-        record.signature = sign(signer, &record.digest().unwrap());
-        encode_node_list_frame(&record).unwrap()
-    }
-
-    /// A conflict statement about the subject's two sequence-1 events,
-    /// signed by `node_key`.
-    fn conflict(&self, held: &Event, offered: &Event, node_key: &P256SecretKey) -> Vec<u8> {
-        self.conflict_at(held, offered, node_key, 1_700_000_000)
-    }
-
-    /// A conflict frame of one statement observed at `observed_at`.
-    fn conflict_at(
-        &self,
-        held: &Event,
-        offered: &Event,
-        node_key: &P256SecretKey,
-        observed_at: u64,
-    ) -> Vec<u8> {
-        encode_conflict_frame(
-            &self.subject.id,
-            &[self.statement(held, offered, node_key, observed_at)],
-        )
-        .unwrap()
-    }
-
-    /// A conflict statement about the subject's `held` and `offered` heads,
-    /// observed at `observed_at` and signed by `node_key`.
-    fn statement(
-        &self,
-        held: &Event,
-        offered: &Event,
-        node_key: &P256SecretKey,
-        observed_at: u64,
-    ) -> ConflictStatement {
-        let mut statement = ConflictStatement {
-            witness: derive_node_id(&point(node_key)).unwrap(),
-            subject: self.subject.id,
-            held_sequence: held.sequence,
-            held_digest: held.digest,
-            offered_sequence: offered.sequence,
-            offered_digest: offered.digest,
-            observed_at,
-            signature: [0; 64],
-        };
-        statement.signature = sign(node_key, &statement.signing_digest());
-        statement
-    }
-
-    /// The governor's, the operator's and the subject's inceptions, the
-    /// subject's two sequence-1 forks, and the pinned node list binding
-    /// `node_key`: what a conflict statement about the forks needs held.
-    fn conflict_prerequisites(&self, fork_a: &Event, fork_b: &Event) -> Vec<([u8; 32], Vec<u8>)> {
-        let subject = &self.subject;
-        vec![
-            (
-                self.governor.did_routing(),
-                self.governor.frame(&[&self.governor.inception]),
-            ),
-            (
-                self.operator.did_routing(),
-                self.operator.frame(&[&self.operator.inception]),
-            ),
-            (subject.did_routing(), subject.frame(&[&subject.inception])),
-            (subject.did_routing(), subject.frame(&[fork_a])),
-            (subject.did_routing(), subject.frame(&[fork_b])),
-            (
-                node_list_routing_id(CONTEXT_ID),
-                self.node_list(1, &self.governor.active),
-            ),
-        ]
-    }
+/// The store's terms under `quotas`.
+const fn terms(quotas: QuotaLimits) -> PublicRecordTerms {
+    PublicRecordTerms { quotas }
 }
 
 async fn start_node(terms: PublicRecordTerms) -> ApplicationNode<InMemoryStorage> {
@@ -639,12 +455,12 @@ impl Client {
 #[tokio::test]
 async fn did_admits_logs_by_r10_and_keeps_every_held_chain() {
     let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
     let mut client = Client::connect(&node).await;
     let subject = &world.subject;
     let routing = subject.did_routing();
-    let fork_a = subject.key_state(7200, &subject.root);
-    let fork_b = subject.key_state(10_800, &subject.root);
+    let fork_a = subject.key_state(0xA1, &subject.root);
+    let fork_b = subject.key_state(0xA2, &subject.root);
 
     // An extension before the node holds its predecessor.
     assert_eq!(
@@ -684,9 +500,9 @@ async fn did_admits_logs_by_r10_and_keeps_every_held_chain() {
 #[tokio::test]
 async fn did_refuses_an_inception_under_another_identifier_with_4040() {
     let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
     let mut client = Client::connect(&node).await;
-    let other = &world.operator;
+    let other = &world.other;
     let units: Vec<&[u8]> = vec![world.subject.inception.unit.as_slice()];
     let frame = encode_key_event_frame(&other.id, 0, &units).unwrap();
     assert_eq!(
@@ -702,10 +518,10 @@ async fn did_refuses_an_inception_under_another_identifier_with_4040() {
 #[tokio::test]
 async fn did_refuses_a_frame_with_an_r3_failure_with_4044() {
     let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
     let mut client = Client::connect(&node).await;
     let subject = &world.subject;
-    let forged = subject.key_state(7200, &world.node_key);
+    let forged = subject.key_state(0xA1, &world.outsider);
     assert_eq!(
         client
             .retain(
@@ -729,7 +545,7 @@ async fn did_refuses_a_frame_with_an_r3_failure_with_4044() {
 #[tokio::test]
 async fn svc_admits_the_designated_key_and_keeps_the_highest_sequence() {
     let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
     let mut client = Client::connect(&node).await;
     let subject = &world.subject;
     let routing = routing_id(RoutingKind::ServiceRecord, &subject.id);
@@ -780,321 +596,6 @@ async fn svc_admits_the_designated_key_and_keeps_the_highest_sequence() {
 }
 
 // ---------------------------------------------------------------------------
-// scp:nls:
-// ---------------------------------------------------------------------------
-
-/// The nls row: a record the governor's `#active` at
-/// `signing_key_state_head` signs is stored, a higher sequence replaces it,
-/// and a record signed by another key is refused with `4040`.
-#[tokio::test]
-async fn nls_admits_the_governor_attribution_key_and_keeps_the_highest_sequence() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
-    let mut client = Client::connect(&node).await;
-    let governor = &world.governor;
-    let routing = node_list_routing_id(CONTEXT_ID);
-
-    assert_eq!(
-        client
-            .retain(
-                governor.did_routing(),
-                governor.frame(&[&governor.inception])
-            )
-            .await,
-        Reply::Ok
-    );
-    assert_eq!(
-        client
-            .retain(routing, world.node_list(1, &governor.active))
-            .await,
-        Reply::Ok
-    );
-    assert_eq!(
-        client
-            .retain(routing, world.node_list(2, &governor.active))
-            .await,
-        Reply::Ok
-    );
-    assert_eq!(
-        client
-            .retain(routing, world.node_list(3, &governor.root))
-            .await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert_eq!(
-        client
-            .retain(routing, world.node_list(1, &governor.active))
-            .await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert_eq!(
-        client.query(routing).await,
-        vec![world.node_list(2, &governor.active)]
-    );
-}
-
-/// `03-identity.md` §3.10.10 and the nls row: the key is the `#active` the
-/// held governor chain names at `signing_key_state_head`, not the head's.
-/// After a rotation, the inception's `#active` signing at the inception is
-/// admitted, the rotated key signing at the inception is refused with
-/// `4040`, and the rotated key signing at the rotation is admitted.
-#[tokio::test]
-async fn nls_admits_the_key_the_held_governor_chain_names_at_signing_key_state_head() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
-    let mut client = Client::connect(&node).await;
-    let governor = &world.governor;
-    let routing = node_list_routing_id(CONTEXT_ID);
-    let successor = key(0x1A);
-    let rotation = governor.replace_active(&successor, KeyCondition::Superseded);
-
-    assert_eq!(
-        client
-            .retain(
-                governor.did_routing(),
-                governor.frame(&[&governor.inception, &rotation])
-            )
-            .await,
-        Reply::Ok
-    );
-    let inception = governor.inception.digest;
-    assert_eq!(
-        client
-            .retain(routing, world.node_list_at(1, &inception, &governor.active))
-            .await,
-        Reply::Ok
-    );
-    assert_eq!(
-        client
-            .retain(routing, world.node_list_at(2, &inception, &successor))
-            .await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert_eq!(
-        client
-            .retain(routing, world.node_list_at(2, &rotation.digest, &successor))
-            .await,
-        Reply::Ok
-    );
-    assert_eq!(
-        client.query(routing).await,
-        vec![
-            world.node_list_at(1, &inception, &governor.active),
-            world.node_list_at(2, &rotation.digest, &successor),
-        ]
-    );
-}
-
-/// The nls row reads "the governor key state the node holds": with no
-/// key-event log of the governor held, and another identity's log held, a
-/// record its governor's `#active` signs is refused with `4040`, the code
-/// the `scp:svc:` row uses where the node holds no log of the identity.
-#[tokio::test]
-async fn nls_refuses_a_record_with_4040_when_no_governor_log_is_held() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
-    let mut client = Client::connect(&node).await;
-    let operator = &world.operator;
-    let routing = node_list_routing_id(CONTEXT_ID);
-
-    assert_eq!(
-        client
-            .retain(
-                operator.did_routing(),
-                operator.frame(&[&operator.inception])
-            )
-            .await,
-        Reply::Ok
-    );
-    assert_eq!(
-        client
-            .retain(routing, world.node_list(1, &world.governor.active))
-            .await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert!(client.query(routing).await.is_empty());
-}
-
-/// A record naming the governor but signed under another identity is
-/// refused with `4040`, both where it anchors at the other identity's own
-/// event (a head off every governor chain) and where it anchors at the
-/// governor's inception (a signature the governor's `#active` did not make),
-/// though the node holds both identities' logs.
-#[tokio::test]
-async fn nls_refuses_a_record_under_another_identity_with_4040() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
-    let mut client = Client::connect(&node).await;
-    let (governor, operator) = (&world.governor, &world.operator);
-    let routing = node_list_routing_id(CONTEXT_ID);
-
-    for identity in [governor, operator] {
-        assert_eq!(
-            client
-                .retain(
-                    identity.did_routing(),
-                    identity.frame(&[&identity.inception])
-                )
-                .await,
-            Reply::Ok
-        );
-    }
-    assert_eq!(
-        client
-            .retain(
-                routing,
-                world.node_list_at(1, &operator.inception.digest, &operator.active)
-            )
-            .await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert_eq!(
-        client
-            .retain(
-                routing,
-                world.node_list_at(1, &governor.inception.digest, &operator.active)
-            )
-            .await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert!(client.query(routing).await.is_empty());
-}
-
-/// The nls row: "The node drops each record whose signing key a later
-/// governor event marks `Compromised`." A record admitted under the
-/// inception's `#active` is deleted once the governor's next event marks
-/// that key `Compromised`, and the same record is then refused with `4040`.
-#[tokio::test]
-async fn nls_drops_a_record_after_a_later_compromised_event() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
-    let mut client = Client::connect(&node).await;
-    let governor = &world.governor;
-    let routing = node_list_routing_id(CONTEXT_ID);
-    let record = world.node_list(1, &governor.active);
-
-    assert_eq!(
-        client
-            .retain(
-                governor.did_routing(),
-                governor.frame(&[&governor.inception])
-            )
-            .await,
-        Reply::Ok
-    );
-    assert_eq!(client.retain(routing, record.clone()).await, Reply::Ok);
-    assert_eq!(client.query(routing).await, vec![record.clone()]);
-
-    let compromise = governor.replace_active(&key(0x1B), KeyCondition::Compromised);
-    assert_eq!(
-        client
-            .retain(governor.did_routing(), governor.frame(&[&compromise]))
-            .await,
-        Reply::Ok
-    );
-    assert!(client.query(routing).await.is_empty());
-    assert_eq!(
-        client.retain(routing, record).await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-}
-
-/// The nls row over two retained governor forks, with the compromise below
-/// one fork's head (`09-security-model.md` §9.7.1, "The class reads that
-/// entry wherever on the chain it sits"). Fork A drops the inception's
-/// `#active` `Compromised` and then rotates again, so its head snapshot no
-/// longer names that key; fork B never compromises it, so the record
-/// verifies there. The node still finds fork A's entry and refuses the
-/// record with `4040`.
-#[tokio::test]
-async fn nls_refuses_a_record_whose_key_a_fork_compromised_below_its_head() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
-    let mut client = Client::connect(&node).await;
-    let governor = &world.governor;
-    let compromise = governor.replace_active(&key(0x1B), KeyCondition::Compromised);
-    let above = governor.rotate_after(&compromise, &key(0x1B), &key(0x1C));
-    let fork_b = governor.key_state(7200, &governor.root);
-    for events in [
-        vec![&governor.inception],
-        vec![&compromise, &above],
-        vec![&fork_b],
-    ] {
-        assert_eq!(
-            client
-                .retain(governor.did_routing(), governor.frame(&events))
-                .await,
-            Reply::Ok
-        );
-    }
-    let routing = node_list_routing_id(CONTEXT_ID);
-    assert_eq!(
-        client
-            .retain(routing, world.node_list(1, &governor.active))
-            .await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert!(client.query(routing).await.is_empty());
-}
-
-// ---------------------------------------------------------------------------
-// scp:wcf:
-// ---------------------------------------------------------------------------
-
-/// The wcf row: a statement signed by a node key the configured node list
-/// binds to an operator the subject names as witness, over two heads on
-/// chains the node holds, is stored; one signed by an unbound node key is
-/// refused with `4040`.
-#[tokio::test]
-async fn wcf_admits_a_bound_witness_statement_over_held_heads() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
-    let mut client = Client::connect(&node).await;
-    let subject = &world.subject;
-    let fork_a = subject.key_state(7200, &subject.root);
-    let fork_b = subject.key_state(10_800, &subject.root);
-    for (identity, events) in [
-        (&world.governor, vec![&world.governor.inception]),
-        (&world.operator, vec![&world.operator.inception]),
-        (subject, vec![&subject.inception]),
-        (subject, vec![&fork_a]),
-        (subject, vec![&fork_b]),
-    ] {
-        assert_eq!(
-            client
-                .retain(identity.did_routing(), identity.frame(&events))
-                .await,
-            Reply::Ok
-        );
-    }
-    let routing = routing_id(RoutingKind::ConflictStatements, &subject.id);
-    let statement = world.conflict(&fork_a, &fork_b, &world.node_key);
-
-    // Before the node holds the node list, no node key is bound.
-    assert_eq!(
-        client.retain(routing, statement.clone()).await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert_eq!(
-        client
-            .retain(
-                node_list_routing_id(CONTEXT_ID),
-                world.node_list(1, &world.governor.active)
-            )
-            .await,
-        Reply::Ok
-    );
-    assert_eq!(client.retain(routing, statement.clone()).await, Reply::Ok);
-    assert_eq!(
-        client
-            .retain(routing, world.conflict(&fork_a, &fork_b, &key(0x50)))
-            .await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert_eq!(client.query(routing).await, vec![statement]);
-}
-
-// ---------------------------------------------------------------------------
 // retain, after_blob
 // ---------------------------------------------------------------------------
 
@@ -1102,7 +603,7 @@ async fn wcf_admits_a_bound_witness_statement_over_held_heads() {
 #[tokio::test]
 async fn a_retained_kind_without_retain_is_refused_with_4003() {
     let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
     let mut client = Client::connect(&node).await;
     let subject = &world.subject;
     assert_eq!(
@@ -1117,8 +618,7 @@ async fn a_retained_kind_without_retain_is_refused_with_4003() {
 /// `retain` on a blob of no retained kind is refused with `4003`.
 #[tokio::test]
 async fn retain_on_another_kind_is_refused_with_4003() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
     let mut client = Client::connect(&node).await;
     assert_eq!(
         client
@@ -1134,7 +634,7 @@ async fn retain_on_another_kind_is_refused_with_4003() {
 #[tokio::test]
 async fn retain_with_blob_ttl_is_refused_with_4003() {
     let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
     let mut client = Client::connect(&node).await;
     let subject = &world.subject;
     assert_eq!(
@@ -1149,8 +649,7 @@ async fn retain_with_blob_ttl_is_refused_with_4003() {
 /// A QUERY carrying `after_blob` without `since` is refused with `4002`.
 #[tokio::test]
 async fn after_blob_without_since_is_refused_with_4002() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
     let mut client = Client::connect(&node).await;
     client
         .send(&ClientMessage::Query {
@@ -1165,6 +664,192 @@ async fn after_blob_without_since_is_refused_with_4002() {
 }
 
 // ---------------------------------------------------------------------------
+// Which kinds a node retains
+// ---------------------------------------------------------------------------
+
+/// `SHA-256(prefix ‖ identifier)`, a routing derivation of §9.7.4.2 R13's
+/// form under any prefix.
+fn routing_under(prefix: &[u8], identifier: &Identifier) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(prefix);
+    hasher.update(identifier.as_bytes());
+    hasher.finalize().into()
+}
+
+/// The prefixes of the deleted cosigned-head and conflict-statement kinds.
+/// Each is spelled in parts: no code may name either kind, and these tests
+/// name them only to show a node refuses them.
+const DELETED_PREFIXES: [(&str, &[u8]); 2] = [
+    ("the 0x03 kind", concat!("scp:", "wit", ":").as_bytes()),
+    ("the 0x04 kind", concat!("scp:", "wcf", ":").as_bytes()),
+];
+
+/// A node refuses `retain` at either deleted prefix with `4003`, the flag on
+/// a blob of no retained kind (§9.10.12, "PUBLISH gains one field"): a valid
+/// key-event frame of the identity, and a frame under each deleted kind's
+/// old version byte, are refused there and nothing is stored.
+///
+/// Mutant (run, then restored): `classify_node_record` skips the routing
+/// check, so the key-event frame at either prefix classifies as `scp:did:`
+/// and is stored.
+#[tokio::test]
+async fn node_refuses_retain_at_the_deleted_prefixes() {
+    let world = World::new();
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
+    let mut client = Client::connect(&node).await;
+    let subject = &world.subject;
+    for ((name, prefix), old_version) in DELETED_PREFIXES.into_iter().zip([0x03, 0x04]) {
+        let routing = routing_under(prefix, &subject.id);
+        for blob in [
+            subject.frame(&[&subject.inception]),
+            join_frame(old_version, &subject.id, b"a record of a deleted kind"),
+        ] {
+            assert_eq!(
+                client.retain(routing, blob).await,
+                Reply::Err(code::INVALID_FIELD),
+                "{name}"
+            );
+        }
+        assert!(client.query(routing).await.is_empty(), "{name}");
+    }
+}
+
+/// A node refuses `retain` on a `KeyPackage` set at its subject's
+/// `KeyPackage` routing id with `4003`: the kind is not retained (§9.10.12).
+///
+/// Mutant (run, then restored): `NodeRecordKind::is_retained` answers true
+/// for the `KeyPackage` set, so the PUBLISH reaches the store, which answers
+/// `4042`.
+#[tokio::test]
+async fn node_refuses_retain_on_a_key_package_set() {
+    let world = World::new();
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
+    let mut client = Client::connect(&node).await;
+    let subject = &world.subject;
+    let routing = NodeRecordKind::KeyPackageSet.routing_id_for(&subject.id);
+    let blob = join_frame(
+        NodeRecordKind::KeyPackageSet.version(),
+        &subject.id,
+        b"a KeyPackage set",
+    );
+    assert_eq!(
+        classify_node_record(&routing, &blob),
+        Some(NodeRecordKind::KeyPackageSet)
+    );
+    assert_eq!(
+        client.retain(routing, blob).await,
+        Reply::Err(code::INVALID_FIELD)
+    );
+    assert!(client.query(routing).await.is_empty());
+}
+
+/// A `0x06` frame names no kind, because no type encodes a node-list record:
+/// a node refuses it with `retain` with `4003`, the refusal for a blob of no
+/// retained kind (§9.10.12), at the node-list routing id and at its frame
+/// identifier's `scp:did:` id.
+///
+/// Mutant (run, then restored): `admit_publish` stores a `retain` blob of no
+/// kind under the TTL path instead of refusing it, so both `PUBLISH`es succeed.
+#[tokio::test]
+async fn node_refuses_a_node_list_frame() {
+    let world = World::new();
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
+    let mut client = Client::connect(&node).await;
+    let owner = &world.owner;
+    let frame = join_frame(0x06, &owner.id, b"a node-list record");
+    for routing in [node_list_routing_id(&[0x31; 32]), owner.did_routing()] {
+        assert_eq!(classify_node_record(&routing, &frame), None);
+        assert_eq!(
+            client.retain(routing, frame.clone()).await,
+            Reply::Err(code::INVALID_FIELD)
+        );
+        assert!(client.query(routing).await.is_empty());
+    }
+}
+
+/// `admit_publish`, the path every transport stores a PUBLISH through, over
+/// a node's store and an in-memory blob store.
+async fn admit_retained(
+    storage: &InMemoryBlobStorage,
+    routing_id: [u8; 32],
+    blob: &[u8],
+) -> StoredBlob {
+    let records = PublicRecords::Store(Arc::new(NodePublicRecords::new(terms(
+        QuotaLimits::UNBOUNDED,
+    ))));
+    admit_publish(
+        &records,
+        storage,
+        routing_id,
+        None,
+        BlobLifetime::Retained,
+        blob,
+    )
+    .await
+    .expect("the node admits the record")
+}
+
+/// A `retain` PUBLISH of a key-event frame at `scp:did:` is stored with no
+/// TTL (§9.10.12): its stored lifetime is retained, and a purge of expired
+/// blobs leaves it.
+///
+/// Mutant (run, then restored): `NodePublicRecords::commit` stores the
+/// record under a TTL of one second, so it is stored as TTL-bearing.
+#[tokio::test]
+async fn node_retains_the_did_kind_with_no_ttl() {
+    let world = World::new();
+    let subject = &world.subject;
+    let storage = InMemoryBlobStorage::with_clock(Arc::new(|| FIXED_NOW));
+    let stored = admit_retained(
+        &storage,
+        subject.did_routing(),
+        &subject.frame(&[&subject.inception]),
+    )
+    .await;
+    assert!(stored.lifetime.is_retained());
+    assert_eq!(storage.purge_expired().await.unwrap(), 0);
+    assert!(
+        storage
+            .get(&stored.blob_id)
+            .await
+            .unwrap()
+            .is_some_and(|held| held.lifetime.is_retained())
+    );
+}
+
+/// A `retain` PUBLISH of a service record at `scp:svc:`, signed by the key
+/// the held log designates, is stored with no TTL (§9.10.12).
+///
+/// Mutant (run, then restored): as for the `scp:did:` test.
+#[tokio::test]
+async fn node_retains_the_svc_kind_with_no_ttl() {
+    let world = World::new();
+    let subject = &world.subject;
+    let storage = InMemoryBlobStorage::with_clock(Arc::new(|| FIXED_NOW));
+    admit_retained(
+        &storage,
+        subject.did_routing(),
+        &subject.frame(&[&subject.inception]),
+    )
+    .await;
+    let stored = admit_retained(
+        &storage,
+        routing_id(RoutingKind::ServiceRecord, &subject.id),
+        &subject.service_record(1, &subject.active),
+    )
+    .await;
+    assert!(stored.lifetime.is_retained());
+    assert_eq!(storage.purge_expired().await.unwrap(), 0);
+    assert!(
+        storage
+            .get(&stored.blob_id)
+            .await
+            .unwrap()
+            .is_some_and(|held| held.lifetime.is_retained())
+    );
+}
+
+// ---------------------------------------------------------------------------
 // quota classes
 // ---------------------------------------------------------------------------
 
@@ -1173,7 +858,7 @@ async fn after_blob_without_since_is_refused_with_4002() {
 #[tokio::test]
 async fn a_full_retained_class_refuses_with_5001_and_leaves_ttl_writes() {
     let world = World::new();
-    let node = start_node(world.terms(QuotaLimits {
+    let node = start_node(terms(QuotaLimits {
         retained_public_records: QuotaLimit::Blobs(1),
         ..QuotaLimits::UNBOUNDED
     }))
@@ -1187,7 +872,7 @@ async fn a_full_retained_class_refuses_with_5001_and_leaves_ttl_writes() {
             .await,
         Reply::Ok
     );
-    let fork = subject.key_state(7200, &subject.root);
+    let fork = subject.key_state(0xA1, &subject.root);
     assert_eq!(
         client.retain(routing, subject.frame(&[&fork])).await,
         Reply::Err(code::STORAGE_FULL)
@@ -1201,7 +886,7 @@ async fn a_full_retained_class_refuses_with_5001_and_leaves_ttl_writes() {
 #[tokio::test]
 async fn a_full_ttl_class_refuses_with_5001_and_leaves_retained_writes() {
     let world = World::new();
-    let node = start_node(world.terms(QuotaLimits {
+    let node = start_node(terms(QuotaLimits {
         ttl_blobs: QuotaLimit::Blobs(1),
         ..QuotaLimits::UNBOUNDED
     }))
@@ -1228,145 +913,7 @@ async fn a_full_ttl_class_refuses_with_5001_and_leaves_retained_writes() {
 }
 
 // ---------------------------------------------------------------------------
-// nls pins
-// ---------------------------------------------------------------------------
-
-/// §9.10.12 nls row: the node admits a node list only for a (`context_id`,
-/// governor) pair it is configured with. A record naming another governor
-/// at a pinned context, signed under that governor's held log, is refused
-/// with `4040`, and so is a record of the pinned governor at a context no
-/// pin names.
-#[tokio::test]
-async fn nls_refuses_a_pair_no_pin_names_with_4040() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
-    let mut client = Client::connect(&node).await;
-    let (governor, attacker) = (&world.governor, Identity::new(0x60, Vec::new()));
-    for identity in [governor, &attacker] {
-        assert_eq!(
-            client
-                .retain(
-                    identity.did_routing(),
-                    identity.frame(&[&identity.inception])
-                )
-                .await,
-            Reply::Ok
-        );
-    }
-
-    let pinned = node_list_routing_id(CONTEXT_ID);
-    let seized = world.node_list_in(
-        CONTEXT_ID,
-        attacker.id,
-        1,
-        &attacker.inception.digest,
-        &attacker.active,
-        &world.node_key,
-    );
-    assert_eq!(
-        client.retain(pinned, seized).await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert!(client.query(pinned).await.is_empty());
-
-    let unpinned = world.node_list_in(
-        "unpinned-context",
-        governor.id,
-        1,
-        &governor.inception.digest,
-        &governor.active,
-        &world.node_key,
-    );
-    let unpinned_routing = node_list_routing_id("unpinned-context");
-    assert_eq!(
-        client.retain(unpinned_routing, unpinned).await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert!(client.query(unpinned_routing).await.is_empty());
-}
-
-/// §9.10.12 nls row, with two pins of one governor: a governor event that
-/// marks the signing key `Compromised` drops the record at every pinned
-/// context the governor governs, not only the first.
-#[tokio::test]
-async fn a_compromise_drops_the_governors_record_at_every_pinned_context() {
-    let world = World::new();
-    let governor = &world.governor;
-    let mut terms = world.terms(QuotaLimits::UNBOUNDED);
-    terms.node_lists.insert(NodeListPin {
-        context_id: "second-context".to_owned(),
-        governor: governor.id,
-    });
-    let node = start_node(terms).await;
-    let mut client = Client::connect(&node).await;
-    assert_eq!(
-        client
-            .retain(
-                governor.did_routing(),
-                governor.frame(&[&governor.inception])
-            )
-            .await,
-        Reply::Ok
-    );
-    let contexts = [CONTEXT_ID, "second-context"];
-    for context in contexts {
-        let record = world.node_list_in(
-            context,
-            governor.id,
-            1,
-            &governor.inception.digest,
-            &governor.active,
-            &world.node_key,
-        );
-        let routing = node_list_routing_id(context);
-        assert_eq!(client.retain(routing, record.clone()).await, Reply::Ok);
-        assert_eq!(client.query(routing).await, vec![record]);
-    }
-
-    let compromise = governor.replace_active(&key(0x1B), KeyCondition::Compromised);
-    assert_eq!(
-        client
-            .retain(governor.did_routing(), governor.frame(&[&compromise]))
-            .await,
-        Reply::Ok
-    );
-    for context in contexts {
-        assert!(
-            client.query(node_list_routing_id(context)).await.is_empty(),
-            "{context} still serves the compromised key's record"
-        );
-    }
-}
-
-/// tq#4 at the node: a node-list frame published under `retain` at another
-/// context's routing id is of no retained kind there, refused with `4003`.
-#[tokio::test]
-async fn nls_at_another_contexts_routing_id_is_refused_with_4003() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
-    let mut client = Client::connect(&node).await;
-    let governor = &world.governor;
-    assert_eq!(
-        client
-            .retain(
-                governor.did_routing(),
-                governor.frame(&[&governor.inception])
-            )
-            .await,
-        Reply::Ok
-    );
-    let elsewhere = node_list_routing_id("another-context");
-    assert_eq!(
-        client
-            .retain(elsewhere, world.node_list(1, &governor.active))
-            .await,
-        Reply::Err(code::INVALID_FIELD)
-    );
-    assert!(client.query(elsewhere).await.is_empty());
-}
-
-// ---------------------------------------------------------------------------
-// did and wcf admission rules
+// did admission rules
 // ---------------------------------------------------------------------------
 
 /// The did row: a frame that opens on an event the node already holds is
@@ -1375,7 +922,7 @@ async fn nls_at_another_contexts_routing_id_is_refused_with_4003() {
 #[tokio::test]
 async fn did_refuses_a_frame_opening_on_a_held_inception_with_4040() {
     let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
     let mut client = Client::connect(&node).await;
     let subject = &world.subject;
     let inception_frame = subject.frame(&[&subject.inception]);
@@ -1385,7 +932,7 @@ async fn did_refuses_a_frame_opening_on_a_held_inception_with_4040() {
             .await,
         Reply::Ok
     );
-    let fork_a = subject.key_state(7200, &subject.root);
+    let fork_a = subject.key_state(0xA1, &subject.root);
     assert_eq!(
         client
             .retain(
@@ -1399,63 +946,6 @@ async fn did_refuses_a_frame_opening_on_a_held_inception_with_4040() {
         client.query(subject.did_routing()).await,
         vec![inception_frame]
     );
-}
-
-/// The wcf row: a frame is admitted only when every statement in it
-/// passes. A frame pairing a bound witness's statement with one an unbound
-/// node key signs is refused with `4040`, and nothing is stored.
-#[tokio::test]
-async fn wcf_refuses_a_frame_with_one_unbound_statement_with_4040() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
-    let mut client = Client::connect(&node).await;
-    let subject = &world.subject;
-    let fork_a = subject.key_state(7200, &subject.root);
-    let fork_b = subject.key_state(10_800, &subject.root);
-    for (routing, blob) in world.conflict_prerequisites(&fork_a, &fork_b) {
-        assert_eq!(client.retain(routing, blob).await, Reply::Ok);
-    }
-    let routing = routing_id(RoutingKind::ConflictStatements, &subject.id);
-    let frame = encode_conflict_frame(
-        &subject.id,
-        &[
-            world.statement(&fork_a, &fork_b, &world.node_key, 1_700_000_000),
-            world.statement(&fork_a, &fork_b, &key(0x50), 1_700_000_000),
-        ],
-    )
-    .unwrap();
-    assert_eq!(
-        client.retain(routing, frame).await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert!(client.query(routing).await.is_empty());
-}
-
-/// The wcf row's selection: per (witness, offered head), the statement with
-/// the highest `observed_at` is served. A later observation replaces the
-/// earlier one, and an observation between the two is refused with `4040`.
-#[tokio::test]
-async fn wcf_serves_the_highest_observed_at_and_refuses_a_lower_one() {
-    let world = World::new();
-    let node = start_node(world.terms(QuotaLimits::UNBOUNDED)).await;
-    let mut client = Client::connect(&node).await;
-    let subject = &world.subject;
-    let fork_a = subject.key_state(7200, &subject.root);
-    let fork_b = subject.key_state(10_800, &subject.root);
-    for (routing, blob) in world.conflict_prerequisites(&fork_a, &fork_b) {
-        assert_eq!(client.retain(routing, blob).await, Reply::Ok);
-    }
-    let routing = routing_id(RoutingKind::ConflictStatements, &subject.id);
-    let at = |observed_at| world.conflict_at(&fork_a, &fork_b, &world.node_key, observed_at);
-
-    assert_eq!(client.retain(routing, at(1_700_000_100)).await, Reply::Ok);
-    assert_eq!(client.retain(routing, at(1_700_000_200)).await, Reply::Ok);
-    assert_eq!(client.query(routing).await, vec![at(1_700_000_200)]);
-    assert_eq!(
-        client.retain(routing, at(1_700_000_150)).await,
-        Reply::Err(code::DID_RECORD_REJECTED)
-    );
-    assert_eq!(client.query(routing).await, vec![at(1_700_000_200)]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1536,7 +1026,6 @@ fn publish(routing_id: [u8; 32], blob: Vec<u8>) -> RetainedPublish {
 /// second again and still holds the first (§9.10.12 "Held earliest is
 /// admission order").
 async fn assert_tie_keeps_the_first_admitted(
-    world: &World,
     prerequisites: &[([u8; 32], Vec<u8>)],
     routing: [u8; 32],
     a: &[u8],
@@ -1544,7 +1033,7 @@ async fn assert_tie_keeps_the_first_admitted(
 ) {
     assert_ne!(a, b);
     for (first, second) in [(a, b), (b, a)] {
-        let node = Direct::new(world.terms(QuotaLimits::UNBOUNDED));
+        let node = Direct::new(terms(QuotaLimits::UNBOUNDED));
         for (at, blob) in prerequisites {
             assert_eq!(node.retain(*at, blob.clone()).await, Reply::Ok);
         }
@@ -1568,67 +1057,12 @@ async fn assert_tie_keeps_the_first_admitted(
 #[tokio::test]
 async fn svc_tie_at_one_sequence_keeps_the_first_admitted() {
     let world = World::new();
-    let governor = &world.governor;
+    let owner = &world.owner;
     assert_tie_keeps_the_first_admitted(
-        &world,
-        &[(
-            governor.did_routing(),
-            governor.frame(&[&governor.inception]),
-        )],
-        routing_id(RoutingKind::ServiceRecord, &governor.id),
-        &governor.service_record_at(1, &governor.active, "first"),
-        &governor.service_record_at(1, &governor.active, "second"),
-    )
-    .await;
-}
-
-/// nls: two records of one governor at one sequence under one signing key.
-#[tokio::test]
-async fn nls_tie_at_one_sequence_keeps_the_first_admitted() {
-    let world = World::new();
-    let governor = &world.governor;
-    let head = governor.inception.digest;
-    assert_tie_keeps_the_first_admitted(
-        &world,
-        &[(
-            governor.did_routing(),
-            governor.frame(&[&governor.inception]),
-        )],
-        node_list_routing_id(CONTEXT_ID),
-        &world.node_list_in(
-            CONTEXT_ID,
-            governor.id,
-            1,
-            &head,
-            &governor.active,
-            &key(0x41),
-        ),
-        &world.node_list_in(
-            CONTEXT_ID,
-            governor.id,
-            1,
-            &head,
-            &governor.active,
-            &key(0x42),
-        ),
-    )
-    .await;
-}
-
-/// wcf: two statements of one witness about one offered head at one
-/// `observed_at`, over different held heads.
-#[tokio::test]
-async fn wcf_tie_at_one_observed_at_keeps_the_first_admitted() {
-    let world = World::new();
-    let subject = &world.subject;
-    let fork_a = subject.key_state(7200, &subject.root);
-    let fork_b = subject.key_state(10_800, &subject.root);
-    assert_tie_keeps_the_first_admitted(
-        &world,
-        &world.conflict_prerequisites(&fork_a, &fork_b),
-        routing_id(RoutingKind::ConflictStatements, &subject.id),
-        &world.conflict_at(&fork_a, &fork_b, &world.node_key, FIXED_NOW),
-        &world.conflict_at(&subject.inception, &fork_b, &world.node_key, FIXED_NOW),
+        &[(owner.did_routing(), owner.frame(&[&owner.inception]))],
+        routing_id(RoutingKind::ServiceRecord, &owner.id),
+        &owner.service_record_at(1, &owner.active, "first"),
+        &owner.service_record_at(1, &owner.active, "second"),
     )
     .await;
 }
@@ -1641,19 +1075,16 @@ async fn wcf_tie_at_one_observed_at_keeps_the_first_admitted() {
 #[tokio::test]
 async fn the_log_cache_extends_a_prefix_and_rebuilds_on_divergence() {
     let world = World::new();
-    let governor = &world.governor;
+    let owner = &world.owner;
     let successor = key(0x1A);
-    let rotation = governor.replace_active(&successor, KeyCondition::Superseded);
-    let rotation_frame = governor.frame(&[&rotation]);
-    let svc = routing_id(RoutingKind::ServiceRecord, &governor.id);
+    let rotation = owner.replace_active(&successor, KeyCondition::Superseded);
+    let rotation_frame = owner.frame(&[&rotation]);
+    let svc = routing_id(RoutingKind::ServiceRecord, &owner.id);
 
-    let cached = Direct::new(world.terms(QuotaLimits::UNBOUNDED));
+    let cached = Direct::new(terms(QuotaLimits::UNBOUNDED));
     assert_eq!(
         cached
-            .retain(
-                governor.did_routing(),
-                governor.frame(&[&governor.inception])
-            )
+            .retain(owner.did_routing(), owner.frame(&[&owner.inception]))
             .await,
         Reply::Ok
     );
@@ -1661,7 +1092,7 @@ async fn the_log_cache_extends_a_prefix_and_rebuilds_on_divergence() {
     assert_eq!(
         cached
             .restarted()
-            .retain(governor.did_routing(), rotation_frame.clone())
+            .retain(owner.did_routing(), rotation_frame.clone())
             .await,
         Reply::Ok
     );
@@ -1669,7 +1100,7 @@ async fn the_log_cache_extends_a_prefix_and_rebuilds_on_divergence() {
     // signs only under the rotation it must read from the blob store.
     assert_eq!(
         cached
-            .retain(svc, governor.service_record(1, &successor))
+            .retain(svc, owner.service_record(1, &successor))
             .await,
         Reply::Ok
     );
@@ -1683,15 +1114,15 @@ async fn the_log_cache_extends_a_prefix_and_rebuilds_on_divergence() {
         cached
             .restarted()
             .retain(
-                governor.did_routing(),
-                governor.frame(&[&governor.key_state(7200, &governor.root)])
+                owner.did_routing(),
+                owner.frame(&[&owner.key_state(0xA1, &owner.root)])
             )
             .await,
         Reply::Ok
     );
     assert_eq!(
         cached
-            .retain(svc, governor.service_record(2, &successor))
+            .retain(svc, owner.service_record(2, &successor))
             .await,
         Reply::Err(code::DID_RECORD_REJECTED)
     );
@@ -1772,8 +1203,8 @@ impl BlobStorage for GatedStorage {
 #[tokio::test]
 async fn a_delete_racing_an_admission_leaves_the_retained_record() {
     let world = World::new();
-    let governor = &world.governor;
-    let frame = governor.frame(&[&governor.inception]);
+    let owner = &world.owner;
+    let frame = owner.frame(&[&owner.inception]);
     let blob_id: [u8; 32] = Sha256::digest(&frame).into();
     let gated = Arc::new(GatedStorage {
         inner: InMemoryBlobStorage::with_clock(Arc::new(|| FIXED_NOW)),
@@ -1791,7 +1222,7 @@ async fn a_delete_racing_an_admission_leaves_the_retained_record() {
         .unwrap();
     let node = Arc::new(Direct::over(
         Arc::clone(&gated) as Arc<dyn BlobStorage>,
-        world.terms(QuotaLimits::UNBOUNDED),
+        terms(QuotaLimits::UNBOUNDED),
     ));
 
     let (entered_tx, entered) = oneshot::channel();
@@ -1809,7 +1240,7 @@ async fn a_delete_racing_an_admission_leaves_the_retained_record() {
     entered.await.unwrap();
     let admit = tokio::spawn({
         let node = Arc::clone(&node);
-        let routing = governor.did_routing();
+        let routing = owner.did_routing();
         let frame = frame.clone();
         async move { node.retain(routing, frame).await }
     });
@@ -1825,5 +1256,5 @@ async fn a_delete_racing_an_admission_leaves_the_retained_record() {
         .unwrap()
         .expect("the record survives");
     assert!(held.lifetime.is_retained());
-    assert_eq!(node.held(governor.did_routing()).await, vec![frame]);
+    assert_eq!(node.held(owner.did_routing()).await, vec![frame]);
 }

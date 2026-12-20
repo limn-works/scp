@@ -18,27 +18,18 @@ use super::chain::{ChainEvent, ListedPoint, ResolvedKeys, ValidatedChain};
 use super::change::{ChangeEffect, NamedKey, SignerGroupSpec};
 use super::defect::{ContentDefect, DistinctList, ThresholdField};
 use super::verdicts::KeySet;
-use crate::constants::{MAX_ROOT_SET_SIZE, MAX_WITNESSING_INTERVAL, MIN_WITNESSING_INTERVAL};
+use crate::constants::MAX_ROOT_SET_SIZE;
 use crate::{
     Continuation, EventHeader, EventKind, EventPreimage, HeaderGroup, InstalledRootSet,
     KeyStateSnapshot, SignerGroupRole, prerotation_commitment,
 };
 
-/// Where the event sits: the inception, bound to the identifier its signed
-/// preimage recomputes to, or the next position of a valid chain.
+/// Where the event sits: the inception, or the next position of a valid
+/// chain.
 #[derive(Clone, Copy)]
 pub(super) enum Position<'c> {
-    Inception { identifier: Identifier },
+    Inception,
     Next(&'c ValidatedChain),
-}
-
-impl Position<'_> {
-    fn identifier(&self) -> Identifier {
-        match self {
-            Self::Inception { identifier } => *identifier,
-            Self::Next(chain) => chain.identifier(),
-        }
-    }
 }
 
 /// What an event that passed step 8 adds to the chain.
@@ -129,7 +120,7 @@ pub(super) fn check_content(
         (Some(root), _) => Arc::new(root.clone()),
         (None, Position::Next(chain)) => Arc::clone(&chain.head().root),
         // The sentinel check requires field 9 of every inception.
-        (None, Position::Inception { .. }) => return Err(ContentDefect::FieldAbsent { field: 9 }),
+        (None, Position::Inception) => return Err(ContentDefect::FieldAbsent { field: 9 }),
     };
 
     let key_sets = check_groups(position, header, preimage, installed_root)?;
@@ -153,13 +144,13 @@ pub(super) fn check_content(
                 Vec::new(),
                 Vec::new(),
             ),
-            Position::Inception { .. } => return Err(ContentDefect::FieldAbsent { field: 10 }),
+            Position::Inception => return Err(ContentDefect::FieldAbsent { field: 10 }),
         },
     };
     let commitment_after = match (&continuation, position) {
         (Some(standing), _) => Arc::new(standing.clone()),
         (None, Position::Next(chain)) => Arc::clone(&chain.head().commitment),
-        (None, Position::Inception { .. }) => {
+        (None, Position::Inception) => {
             return Err(ContentDefect::InceptionFixesNoCommitment);
         }
     };
@@ -167,7 +158,7 @@ pub(super) fn check_content(
 
     let head = match position {
         Position::Next(chain) => Some(chain.head()),
-        Position::Inception { .. } => None,
+        Position::Inception => None,
     };
     let signers = header
         .groups()
@@ -199,8 +190,6 @@ pub(super) fn check_content(
         continuation: preimage.continuation.clone(),
         root_before: head.map(|event| (*event.root).clone()),
         root_after: (*root_after).clone(),
-        witnesses_before: head.map(|event| event.snapshot.witnesses.clone()),
-        witnesses_after: snapshot_after.witnesses.clone(),
     };
     Ok(Applied {
         root: root_after,
@@ -412,10 +401,7 @@ fn check_groups(
             }
             // An inception carries one root group; the decoder reads no
             // other group for it.
-            (
-                SignerGroupRole::Reveal | SignerGroupRole::StandingRoot,
-                Position::Inception { .. },
-            ) => {
+            (SignerGroupRole::Reveal | SignerGroupRole::StandingRoot, Position::Inception) => {
                 return Err(ContentDefect::KindAtPosition {
                     kind: preimage.kind,
                 });
@@ -558,20 +544,6 @@ fn check_snapshot(
             role: snapshot.service_key_role,
         });
     }
-    if !(MIN_WITNESSING_INTERVAL..=MAX_WITNESSING_INTERVAL).contains(&snapshot.witnessing_interval)
-    {
-        return Err(ContentDefect::WitnessIntervalOutOfRange {
-            interval: snapshot.witnessing_interval,
-        });
-    }
-    if !distinct(snapshot.witnesses.iter()) {
-        return Err(ContentDefect::NotDistinct {
-            list: DistinctList::Witnesses,
-        });
-    }
-    if snapshot.witnesses.contains(&position.identifier()) {
-        return Err(ContentDefect::WitnessNamesSubject);
-    }
     if snapshot.delegator != Identifier::ZERO {
         return Err(ContentDefect::NonzeroDelegator);
     }
@@ -587,7 +559,7 @@ fn check_snapshot(
         }
     }
     let KeyList { installed, dropped } = match position {
-        Position::Inception { .. } => inception_key_list(snapshot)?,
+        Position::Inception => inception_key_list(snapshot)?,
         Position::Next(chain) => successor_key_list(chain, preimage.kind, snapshot)?,
     };
     // The service role resolves after the key list: a `#active` key dropped
@@ -781,7 +753,7 @@ fn check_next_commitment(
         Some(Continuation::Abandons) => {
             // Only a `CommitmentRollover` reaches here (field 12 by kind),
             // and never at the inception.
-            if matches!(position, Position::Inception { .. }) {
+            if matches!(position, Position::Inception) {
                 return Err(ContentDefect::InceptionFixesNoCommitment);
             }
             Ok(Some(StandingCommitment::Abandoned {
@@ -867,7 +839,7 @@ fn check_freshness(
     let seen = AtOrBefore {
         chain: match position {
             Position::Next(chain) => Some(chain),
-            Position::Inception { .. } => None,
+            Position::Inception => None,
         },
         revealed: preimage.revealed_keys.iter().copied().collect(),
         revealed_commitments: preimage

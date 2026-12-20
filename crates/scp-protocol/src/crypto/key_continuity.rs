@@ -246,8 +246,6 @@ mod tests {
         KeyState {
             root_threshold: 1,
             keys,
-            witnesses: Vec::new(),
-            witnessing_interval: 3600,
             service_key_role: KeyRole::Active,
             delegator: Identifier::ZERO,
             standing_commitment: StandingCommitment::Fixed(FixedCommitment {

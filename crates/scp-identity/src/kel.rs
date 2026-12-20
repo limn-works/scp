@@ -16,7 +16,6 @@ mod handle;
 pub mod slot;
 mod unfinished;
 mod verify;
-mod witness;
 
 pub use config::{IdentityConfig, RecordLock};
 pub use create::{Created, EventOutcome, GroupSigners, PendingEvent, SignerPlan};
@@ -26,6 +25,3 @@ pub use handle::{Identity, ScpIdentity};
 pub use slot::{ErasedKeyCustody, ErasedNextSetCustody, KeyCustodySlot, NextSetCustodySlot};
 pub use unfinished::{KeptComposition, Unfinished};
 pub use verify::{parse_identifier, verify_did};
-pub use witness::{
-    ListedOperator, WitnessChoice, WitnessDesignation, WitnessWarning, default_witness_set,
-};

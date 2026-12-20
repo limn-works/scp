@@ -15,15 +15,15 @@ use scp_kel::{
 
 use super::chain_support::{
     Base, Error, Ring, Wire, current, digest_of, entry, f3, f3_inception, group, key_state_on,
-    point, sha256, sign_on, signed, signed_of, slots, unit, v41, v41_v50, v41_v53, v41_v54,
-    v41_v55, v41_v68, v41_v69, v42,
+    point, rotated, sha256, sign_on, signed, signed_of, slots, unit, v41, v41_v50, v41_v53,
+    v41_v54, v41_v55, v41_v68, v41_v69, v42,
 };
 use super::fixtures::{
-    TestResult, V41_ACTIVE, V41_DIGEST, V41_ROOT, V41_WITNESS, V42_DIGEST, V47A_POINT, V50_DIGEST,
+    TestResult, V41_ACTIVE, V41_DIGEST, V41_ROOT, V42_DIGEST, V47A_POINT, V50_ACTIVE, V50_DIGEST,
     V51_DIGEST, V51_IDENTIFIER, V51_INCEPTION_DIGEST, V51_INCEPTION_PREIMAGE,
-    V51_INCEPTION_SIGNATURE, V51_KEYS, V51_PREIMAGE, V51_PREROTATION, V51_SIGNATURE, V51_WITNESS,
-    V53_DIGEST, V54_DIGEST, V55_DIGEST, V68_DIGEST, V69_ACTIVE, V69_DIGEST, array, bytes,
-    event_unit, identifier,
+    V51_INCEPTION_SIGNATURE, V51_KEYS, V51_NEXT_ACTIVE, V51_PREIMAGE, V51_PREROTATION,
+    V51_SIGNATURE, V53_DIGEST, V54_DIGEST, V55_DIGEST, V68_DIGEST, V69_ACTIVE, V69_DIGEST, array,
+    bytes, event_unit, identifier,
 };
 use super::host::hosts_rotated;
 
@@ -71,15 +71,14 @@ fn v54_then_key_state(ring: &Ring) -> Result<(Base, Vec<u8>), Error> {
     let base = v41_v54()?;
     let k_prime = point("scp-25-recovery-cosigns-root");
     let active = point("scp-25-recovery-cosigns-active");
-    let mut snapshot = super::chain_support::snapshot(
+    let snapshot = super::chain_support::snapshot(
         vec![
             current(k_prime, EntryRole::RootMember),
             current(active, EntryRole::Active),
         ],
         1,
-    )?;
-    snapshot.witnessing_interval = 7200;
-    let preimage = key_state_on(&base, snapshot);
+    );
+    let preimage = key_state_on(&base, rotated(&snapshot, "v54-then-active"));
     let fields = Wire::of(&preimage).fields();
     let unit = unit(&fields, &slots(ring, &preimage, &base.root))?;
     Ok((base, unit))
@@ -121,14 +120,13 @@ fn a_compromised_entry_is_found_below_the_head() -> TestResult {
     let base = v41_v69()?;
     let v41_active: [u8; 33] = array(V41_ACTIVE)?;
     let v69_active: [u8; 33] = array(V69_ACTIVE)?;
-    let mut above = super::chain_support::snapshot(
+    let above = super::chain_support::snapshot(
         vec![
             current(array(V41_ROOT)?, EntryRole::RootMember),
             current(v69_active, EntryRole::Active),
         ],
         1,
-    )?;
-    above.witnessing_interval = 7200;
+    );
     let next = sign_on(&ring, &base, &key_state_on(&base, above))?;
     let (chain, discarded) = valid(&base.identifier, &base.with(&next))?;
     assert!(discarded.is_empty(), "{discarded:?}");
@@ -313,7 +311,6 @@ fn on_v41(
     continuation: Option<Continuation>,
     root_after: InstalledRootSet,
 ) -> Result<ChangeEffect, Error> {
-    let witnesses = vec![identifier(V41_WITNESS)?];
     Ok(ChangeEffect {
         kind,
         sequence: 1,
@@ -322,8 +319,6 @@ fn on_v41(
         continuation,
         root_before: Some(root_of(&[array(V41_ROOT)?])),
         root_after,
-        witnesses_before: Some(witnesses.clone()),
-        witnesses_after: witnesses,
     })
 }
 
@@ -352,6 +347,11 @@ fn v51_roots() -> Result<Vec<[u8; 33]>, Error> {
         .take(8)
         .map(|key| array::<33>(key))
         .collect()
+}
+
+/// Vector 51's inception `#active`, the ninth key of its table.
+fn v51_active() -> Result<[u8; 33], Error> {
+    array(V51_KEYS.get(8).ok_or("Vector 51 lists #active")?)
 }
 
 /// What spec 25 states about Vector 54 (`label` "cosigns") or Vector 55
@@ -401,7 +401,6 @@ fn spec_25_changes() -> Result<Vec<(Base, Expected)>, Error> {
     let reveal = group_of(SignerGroupRole::Reveal, &[tertiary])?;
     let standing = group_of(SignerGroupRole::StandingRoot, &[v41_root])?;
     let v51_roots = v51_roots()?;
-    let v51_witnesses = vec![identifier(V51_WITNESS)?];
     Ok(vec![
         (
             v41_v50()?,
@@ -410,8 +409,12 @@ fn spec_25_changes() -> Result<Vec<(Base, Expected)>, Error> {
                 signers: vec![root.clone()],
                 effect: on_v41(
                     EventKind::KeyState,
-                    vec![],
-                    vec![],
+                    vec![current(array(V50_ACTIVE)?, EntryRole::Active)],
+                    vec![entry(
+                        v41_active,
+                        EntryRole::Active,
+                        KeyCondition::Superseded,
+                    )],
                     None,
                     root_of(&[v41_root]),
                 )?,
@@ -472,13 +475,17 @@ fn spec_25_changes() -> Result<Vec<(Base, Expected)>, Error> {
                 effect: ChangeEffect {
                     kind: EventKind::KeyState,
                     sequence: 1,
-                    installed_keys: vec![],
-                    dropped_keys: vec![],
+                    installed_keys: vec![KeyEntry {
+                        custody_type: CustodyType::Software,
+                        ..current(array(V51_NEXT_ACTIVE)?, EntryRole::Active)
+                    }],
+                    dropped_keys: vec![KeyEntry {
+                        custody_type: CustodyType::Software,
+                        ..entry(v51_active()?, EntryRole::Active, KeyCondition::Superseded)
+                    }],
                     continuation: None,
                     root_before: Some(root_of(&v51_roots)),
                     root_after: root_of(&v51_roots),
-                    witnesses_before: Some(v51_witnesses.clone()),
-                    witnesses_after: v51_witnesses,
                 },
             },
         ),
@@ -539,8 +546,6 @@ fn every_spec_25_inception_reports_what_the_vector_states() -> TestResult {
                     continuation: Some(fixes_one(&tertiary)),
                     root_before: None,
                     root_after: root_of(&[v41_root]),
-                    witnesses_before: None,
-                    witnesses_after: vec![identifier(V41_WITNESS)?],
                 },
             },
         ),
@@ -562,8 +567,6 @@ fn every_spec_25_inception_reports_what_the_vector_states() -> TestResult {
                     continuation: Some(fixes_one(&array(V51_PREROTATION)?)),
                     root_before: None,
                     root_after: root_of(&v51_roots),
-                    witnesses_before: None,
-                    witnesses_after: vec![identifier(V51_WITNESS)?],
                 },
             },
         ),
@@ -578,17 +581,16 @@ fn every_spec_25_inception_reports_what_the_vector_states() -> TestResult {
 }
 
 /// A change no spec 25 vector makes: a `KeyState` on F3's 2-of-3 root,
-/// signed by two members, that replaces the witness set. R10 reports the
-/// group's threshold and both named indices, and the witnesses before and
-/// after.
+/// signed by two members, that rotates `#active`. R10 reports the group's
+/// threshold and both named indices, and the key it installs and the key
+/// it drops.
 #[test]
-fn a_two_of_three_witness_change_reports_its_signers_and_witnesses() -> TestResult {
+fn a_two_of_three_rotation_reports_its_signers_and_keys() -> TestResult {
     let ring = Ring::new()?;
     let base = f3(&ring)?;
-    let before = f3_inception()?.key_state.ok_or("F3 carries a snapshot")?;
-    let mut after = before.clone();
-    after.witnesses = vec![Identifier::from_bytes([0x77; 32])];
-    let mut preimage = key_state_on(&base, after.clone());
+    let before = f3_inception().key_state.ok_or("F3 carries a snapshot")?;
+    let after = rotated(&before, "f3-two-of-three-active");
+    let mut preimage = key_state_on(&base, after);
     preimage.signer_groups = vec![group(&[0, 1])];
     let unit = sign_on(&ring, &base, &preimage)?;
     let (chain, discarded) = valid(&base.identifier, &base.with(&unit))?;
@@ -607,7 +609,17 @@ fn a_two_of_three_witness_change_reports_its_signers_and_witnesses() -> TestResu
     signers.indices = vec![0, 1];
     assert_eq!(change.signers(), [signers].as_slice());
     let effect = change.effect();
-    assert_eq!(effect.witnesses_before, Some(before.witnesses));
-    assert_eq!(effect.witnesses_after, after.witnesses);
+    assert_eq!(
+        effect.installed_keys,
+        vec![current(point("f3-two-of-three-active"), EntryRole::Active)]
+    );
+    assert_eq!(
+        effect.dropped_keys,
+        vec![entry(
+            point("pr3-f3-active"),
+            EntryRole::Active,
+            KeyCondition::Superseded
+        )]
+    );
     Ok(())
 }

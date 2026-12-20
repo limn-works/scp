@@ -2896,16 +2896,15 @@ fn identity_abandon_destroys_before_the_record() {
 }
 
 /// §9.7.4.1 item 4: the method-by-profile check runs before the plan check,
-/// and the witness check (§9.7.4.3) after both, all before any key.
+/// both before any key.
 #[test]
 fn identity_create_checks_the_offer_first() {
     let check = body_of(IDENTITY_CREATE_SRC, "check_create");
     let offer = offset_of(&check, "check_offer(", "the offer check");
     let plan = offset_of(&check, "check_plan(", "the plan check");
-    let witnesses = offset_of(&check, "resolve_witnesses(", "the witness check");
     assert!(
-        offer < plan && plan < witnesses,
-        "check_create must run check_offer, then check_plan, then resolve_witnesses"
+        offer < plan,
+        "check_create must run check_offer, then check_plan"
     );
 }
 

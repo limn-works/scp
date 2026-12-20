@@ -23,7 +23,7 @@
 //!
 //! // Identifier-scoped capability
 //! let uri: CapabilityUri =
-//!     "scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq:capability:domain-expertise/v2"
+//!     "scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq:capability:domain-expertise/v2"
 //!         .parse()
 //!         .unwrap();
 //! assert!(uri.is_identifier_scoped());
@@ -449,7 +449,7 @@ mod tests {
     use super::*;
 
     /// Spec 25 Vector 57's identifier in the `03-identity.md` §3.1 text form.
-    const DEFINER: &str = "scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq";
+    const DEFINER: &str = "scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq";
     /// Spec 25 Vector 61's definer, whose last character is `q`.
     const DEFINER_ENDING_Q: &str = "scp:tfgiiao36zlseo2tzfoi32knfx6topped3qloxcsube5gdvfrqgq";
 

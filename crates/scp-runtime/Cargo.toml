@@ -48,8 +48,6 @@ scp-protocol = { workspace = true }
 [dev-dependencies]
 # The shared valid-P-256-point test fixture (`scp_crypto::p256::testing`).
 scp-crypto = { workspace = true, features = ["testing"] }
-# The test vectors drive the KEL resolution verdict through `scp_kel::classify`.
-scp-kel = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 # The `identity` example constructs `InMemoryDhtClient`, gated behind `scp-dht/testing`
 # (ADR-062 §Decision 1). `scp-dht/testing` never appears in a non-testing feature list.

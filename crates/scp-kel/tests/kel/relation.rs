@@ -10,19 +10,19 @@
 //! Vector 54 a `RootRecovery{CoSigns}` (rank 1 there) and Vector 55 a
 //! `RootRecovery{Lost}` (rank 2 there).
 
-use scp_did::KeyCondition;
 use scp_kel::{
     ChainRelation, EntryAdoption, EntryRelations, ExtendingAct, ServedChainReading, TieClass,
     ValidatedChain, WithheldEvent, classify_relation,
 };
 
 use super::chain_support::{
-    Base, Error, Ring, Wire, flip, key_state_on, sign_on, signature_field_at, v41, v41_v50,
-    v41_v53, v41_v54, v41_v55, v55_with, vector,
+    Base, Error, Ring, Wire, flip, key_state_on, rotated, sign_on, signature_field_at, v41,
+    v41_v50, v41_v53, v41_v54, v41_v55, v55_with, vector,
 };
 use super::chain_valid::chain_of;
 use super::fixtures::{
-    TestResult, V41_DIGEST, V50_DIGEST, V53_DIGEST, V54_DIGEST, V55_DIGEST, V55_PREIMAGE, array,
+    TestResult, V41_ACTIVE, V41_DIGEST, V50_ACTIVE, V50_DIGEST, V53_DIGEST, V54_DIGEST, V55_DIGEST,
+    V55_PREIMAGE, array,
 };
 
 /// Bytes no unit frames: a length prefix that runs past the bytes.
@@ -70,17 +70,16 @@ fn last_unit(base: &Base) -> Result<&[u8], Error> {
 }
 
 /// `base` extended by a `KeyState` naming root index 0 that keeps the
-/// current keys of `source`'s snapshot, `base`'s head, with a new
-/// witnessing interval.
+/// current keys of `source`'s snapshot, `base`'s head, other than
+/// `#active`, which it rotates to a fresh key.
 fn key_state_after(ring: &Ring, base: &Base, source: &str) -> Result<Base, Error> {
-    let mut snapshot = vector(source)?
+    let snapshot = vector(source)?
         .key_state
         .ok_or("the source carries a snapshot")?;
-    snapshot.witnessing_interval = 10_800;
-    snapshot
-        .keys
-        .retain(|entry| entry.condition == KeyCondition::Current);
-    let preimage = key_state_on(base, snapshot);
+    let preimage = key_state_on(
+        base,
+        rotated(&snapshot, &format!("relation-after-{source}")),
+    );
     let unit = sign_on(ring, base, &preimage)?;
     let extended = base.then(&Wire::of(&preimage).fields(), unit, base.root.clone());
     chain_of(&extended)?;
@@ -88,13 +87,27 @@ fn key_state_after(ring: &Ring, base: &Base, source: &str) -> Result<Base, Error
 }
 
 /// [Vector 41, Vector 50, a `RootRecovery{Lost}`]: Vector 55's reveal moved
-/// onto Vector 50, which leaves Vector 41's commitment standing.
+/// onto Vector 50, which leaves Vector 41's commitment standing. Vector 50
+/// already superseded Vector 41's `#active`, so the recovery lists Vector
+/// 50's `#active` `Superseded` in its place.
 fn v41_v50_lost(ring: &Ring) -> Result<Base, Error> {
     let v50 = v41_v50()?;
-    let lost = v55_with(|preimage| {
+    let v41_active = array::<33>(V41_ACTIVE)?;
+    let v50_active = array::<33>(V50_ACTIVE)?;
+    let mut lost = v55_with(|preimage| {
         preimage.sequence = 2;
         preimage.predecessor_digest = v50.head;
     })?;
+    let snapshot = lost
+        .key_state
+        .as_mut()
+        .ok_or("Vector 55 carries a snapshot")?;
+    let superseded = snapshot
+        .keys
+        .iter_mut()
+        .find(|entry| entry.key == v41_active)
+        .ok_or("Vector 55 lists Vector 41's #active")?;
+    superseded.key = v50_active;
     let unit = sign_on(ring, &v50, &lost)?;
     let extended = v50.then(&Wire::of(&lost).fields(), unit, v41_v55()?.root);
     chain_of(&extended)?;

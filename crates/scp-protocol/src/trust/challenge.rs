@@ -3693,7 +3693,7 @@ mod tests {
     fn identifier_scoped_uri_fails_closed_at_create() {
         let fx = fixture();
         let other =
-            "scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq:capability:anything/v1";
+            "scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq:capability:anything/v1";
         assert!(matches!(
             ChallengePolicy::resolve(&fx.definitions, other, PolicyPick::default()),
             Err(TrustError::CapabilityDefinitionUnavailable { .. })

@@ -1,6 +1,6 @@
 //! Tests for `Identity::create`, `Identity::abandon_pending`,
 //! `Identity::unfinished` and `Identity::abandon_unfinished`
-//! (`03-identity.md` §3.10.10; SCP-006 AC1–5, 9, 15, 17–22).
+//! (`03-identity.md` §3.10.10; SCP-006 AC1–5, 7, 13 and 15–19).
 
 #![cfg(test)]
 
@@ -13,8 +13,8 @@ use scp_did::{
     CustodyProfile, CustodyType, EntryRole, FixedCommitment, Identifier, KeyCondition, KeyRole,
 };
 use scp_kel::{
-    CheckStep, Continuation, CustodyProbe, EventKind, IndexedSignature, KeyEventSignError,
-    KeyEventSigner, ProbeSignature, SignatureForm, SigningChange, decode_preimage,
+    Continuation, CustodyProbe, EventKind, IndexedSignature, KeyEventSignError, KeyEventSigner,
+    ProbeSignature, SignatureForm, SigningChange, decode_preimage,
 };
 use scp_platform::encrypting_adapter::EncryptingAdapter;
 use scp_platform::in_memory::InMemoryStorage;
@@ -33,8 +33,7 @@ use zeroize::Zeroizing;
 use super::super::device_record::{EventRef, read_device_record, write_device_record};
 use super::*;
 use crate::kel::{
-    KeptComposition, KeyCustodySlot, ListedOperator, NextSetCustodySlot, RecordLock,
-    UndestroyedKey, Unfinished, WitnessChoice, WitnessDesignation, WitnessWarning,
+    KeptComposition, KeyCustodySlot, NextSetCustodySlot, RecordLock, UndestroyedKey, Unfinished,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -351,7 +350,6 @@ fn config_over<S: scp_platform::EncryptedStorage + Clone>(
         }),
         persistence,
         profile,
-        witnesses: WitnessChoice::NoWitness,
         record_lock: RecordLock::new(),
     }
 }
@@ -583,11 +581,6 @@ async fn the_inception_carries_the_snapshot() -> TestResult {
     assert!(event.seals.is_empty());
     let state = event.key_state.as_ref().ok_or("no key state")?;
     assert_eq!(state.root_threshold, 1);
-    assert!(state.witnesses.is_empty());
-    assert_eq!(
-        state.witnessing_interval,
-        scp_kel::constants::DEFAULT_WITNESSING_INTERVAL
-    );
     assert_eq!(state.service_key_role, KeyRole::Active);
     assert_eq!(state.delegator, Identifier::ZERO);
     let software = PlatformCustodyType::InMemory.key_entry_custody_type();
@@ -603,39 +596,6 @@ async fn the_inception_carries_the_snapshot() -> TestResult {
             .keys
             .iter()
             .all(|key| key.condition == KeyCondition::Current)
-    );
-    Ok(())
-}
-
-// AC5: an interval under the floor is refused at step 8.
-#[test]
-fn an_interval_of_299_is_refused_at_content() -> TestResult {
-    let point = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&[7; 32])?
-        .public_key()
-        .to_compressed();
-    let encoded = inception_preimage(&InceptionDraft {
-        root: current_entry(point, EntryRole::RootMember, CustodyType::Software),
-        active: current_entry(point, EntryRole::Active, CustodyType::Software),
-        root_form: SignatureForm::Raw,
-        commitment: FixedCommitment {
-            commitments: vec![scp_did::CommitmentEntry {
-                commitment: [1; 32],
-                custody_type: CustodyType::Passkey,
-                key_algorithm: scp_did::KeyAlgorithm::EcdsaP256Sha256,
-            }],
-            next_threshold: 1,
-        },
-        witnesses: vec![],
-        witnessing_interval: 299,
-    })?;
-    let refusal = SigningChange::inception(&encoded.signed_preimage())
-        .err()
-        .ok_or("an interval of 299 passed")?;
-    assert_eq!(
-        IdentityError::from(refusal),
-        IdentityError::IllegalKeyEvent {
-            stage: CheckStep::Content
-        }
     );
     Ok(())
 }
@@ -889,7 +849,6 @@ async fn device_record_written_by_create_is_read_by_a_second_writer() -> TestRes
         next_set_custody: next_set_custody.clone(),
         persistence: sqlite(&dir)?,
         profile: CustodyProfile::Desktop,
-        witnesses: WitnessChoice::NoWitness,
         record_lock,
     };
     Identity::abandon_pending(&b, &pending).await?;
@@ -1672,7 +1631,6 @@ fn twin_config(
         next_set_custody: NextSetCustodySlot::custom(TwinNextSet(Arc::clone(twins))),
         persistence,
         profile: CustodyProfile::Desktop,
-        witnesses: WitnessChoice::NoWitness,
         record_lock,
     }
 }
@@ -1785,104 +1743,5 @@ async fn abandoning_the_inception_beside_another_entry_keeps_that_entry() -> Tes
     assert_eq!(left.pending, [other]);
     assert_eq!(rec.count("destroy") + rec.count("destroy_key"), 0);
     assert_eq!(rec.live(), 3);
-    Ok(())
-}
-
-fn operator(byte: u8) -> Identifier {
-    Identifier::from_bytes([byte; 32])
-}
-
-fn listed(byte: u8) -> ListedOperator {
-    ListedOperator {
-        operator: operator(byte),
-        key: [byte; 33],
-    }
-}
-
-// AC22: the inception carries the chosen witness set, and `create` reports
-// the warning the choice earns.
-#[tokio::test]
-async fn the_inception_carries_the_witness_set() -> TestResult {
-    let cases = [
-        (
-            WitnessChoice::CommunityDefault {
-                listed: vec![listed(1), listed(2)],
-            },
-            vec![operator(1), operator(2)],
-            None,
-        ),
-        (
-            WitnessChoice::Designated {
-                witnesses: vec![
-                    WitnessDesignation {
-                        operator: operator(1),
-                        key: [1; 33],
-                    },
-                    WitnessDesignation {
-                        operator: operator(3),
-                        key: [3; 33],
-                    },
-                ],
-                listed: vec![listed(1)],
-            },
-            vec![operator(1), operator(3)],
-            Some(WitnessWarning::UnlistedOperators(vec![operator(3)])),
-        ),
-        (
-            WitnessChoice::NoWitness,
-            vec![],
-            Some(WitnessWarning::NoWitness),
-        ),
-    ];
-    for (choice, set, warning) in cases {
-        let rec = Arc::new(Rec::default());
-        let mut config = desktop(&rec);
-        config.witnesses = choice;
-        let Created {
-            outcome,
-            witness_warning,
-            ..
-        } = Identity::create(config, one_root()).await?;
-        assert_eq!(witness_warning, warning);
-        let pending = pending_of(outcome);
-        let fields = pending
-            .preimage
-            .strip_prefix(SEPARATOR)
-            .ok_or("no separator")?;
-        let decoded = decode_preimage(fields)?;
-        let state = decoded
-            .preimage()
-            .key_state
-            .as_ref()
-            .ok_or("no key state")?;
-        assert_eq!(state.witnesses, set);
-    }
-    Ok(())
-}
-
-// AC22: a designated set that repeats an operator is refused before any key.
-#[tokio::test]
-async fn a_repeated_designated_witness_is_refused_before_any_key() -> TestResult {
-    let rec = Arc::new(Rec::default());
-    let mut config = desktop(&rec);
-    let twice = WitnessDesignation {
-        operator: operator(1),
-        key: [1; 33],
-    };
-    config.witnesses = WitnessChoice::Designated {
-        witnesses: vec![twice, twice],
-        listed: vec![listed(1)],
-    };
-    let error = Identity::create(config, one_root())
-        .await
-        .err()
-        .ok_or("create succeeded")?;
-    assert_eq!(
-        error.error,
-        IdentityError::IllegalKeyEvent {
-            stage: CheckStep::Content
-        }
-    );
-    assert_eq!(rec.generate_calls(), 0);
     Ok(())
 }
