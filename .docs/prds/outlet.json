@@ -2558,6 +2558,8 @@
         "crates/scp-protocol/src/context/governance/mod.rs",
         "crates/scp-protocol/src/context/governance/multisig.rs",
         "crates/scp-protocol/src/context/governance/tests/wire.rs",
+        "crates/scp-protocol/src/context/governance/state.rs",
+        "crates/scp-protocol/src/context/governance/tests/state.rs",
         "crates/scp-protocol/src/context/governance/unanimity.rs",
         "crates/scp-protocol/src/context/governance/wire.rs",
         "crates/scp-protocol/src/context/invitation.rs",
