@@ -1656,32 +1656,6 @@
       ]
     },
     {
-      "canonical": "context_propose_ttl_extension",
-      "category": "context",
-      "pyo3": [
-        "context_propose_ttl_extension"
-      ],
-      "uniffi": [
-        "context_propose_ttl_extension"
-      ],
-      "napi": [
-        "context_propose_ttl_extension"
-      ]
-    },
-    {
-      "canonical": "context_reset_ttl_timer",
-      "category": "context",
-      "pyo3": [
-        "context_reset_ttl_timer"
-      ],
-      "uniffi": [
-        "context_reset_ttl_timer"
-      ],
-      "napi": [
-        "context_reset_ttl_timer"
-      ]
-    },
-    {
       "canonical": "broadcast_publish_asset",
       "category": "broadcast",
       "pyo3": [

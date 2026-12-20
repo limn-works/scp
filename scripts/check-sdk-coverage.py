@@ -302,11 +302,6 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
         "typescript": ["contextHandleTtlExpiry"],
         "swift": ["handleTtlExpiry"],
     },
-    ("Governance", "propose_ttl_extension"): {
-        "python": ["context_propose_ttl_extension"],
-        "typescript": ["contextProposeTtlExtension"],
-        "swift": ["proposeTtlExtension"],
-    },
     # Governance -- new GovernanceAction variants dispatched via the existing
     # execute_action / propose_action entry points.
     ("Governance", "execute_suspend_capability"): {

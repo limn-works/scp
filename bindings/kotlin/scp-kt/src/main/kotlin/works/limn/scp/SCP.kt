@@ -730,32 +730,6 @@ class SCP internal constructor(
             did = did,
         )
 
-    /** Forwards to [NativeScp.contextProposeTtlExtension] on [inner]. */
-    suspend fun contextProposeTtlExtension(
-        handle: ContextHandle,
-        memberDid: String,
-        proposedSeconds: ULong,
-    ): Boolean =
-        inner.contextProposeTtlExtension(
-            handle = handle,
-            memberDid = memberDid,
-            proposedSeconds = proposedSeconds,
-        )
-
-    /**
-     * Forwards to [NativeScp.contextResetTtlTimer] on [inner].
-     *
-     * @throws ScpException the bridge's typed error when the reset fails.
-     */
-    suspend fun contextResetTtlTimer(
-        handle: ContextHandle,
-        newSeconds: ULong,
-    ): Unit =
-        inner.contextResetTtlTimer(
-            handle = handle,
-            newSeconds = newSeconds,
-        )
-
     /**
      * Forwards to [NativeScp.contextSend] on [inner].
      *

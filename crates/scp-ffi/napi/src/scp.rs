@@ -2706,35 +2706,6 @@ impl Scp {
         crate::context::context_handle_ttl_expiry_on(&self.inner, handle).await
     }
 
-    /// Per-instance equivalent of the free-function `context_propose_ttl_extension`.
-    #[napi(js_name = "contextProposeTtlExtension")]
-    pub async fn context_propose_ttl_extension(
-        &self,
-        handle: &NapiContextHandle,
-        proposer_did: String,
-        extension_secs: u32,
-    ) -> napi::Result<bool> {
-        crate::napi_check_handle!(&self.inner.core, handle);
-        crate::context::context_propose_ttl_extension_on(
-            &self.inner,
-            handle,
-            proposer_did,
-            extension_secs,
-        )
-        .await
-    }
-
-    /// Per-instance equivalent of the free-function `context_reset_ttl_timer`.
-    #[napi(js_name = "contextResetTtlTimer")]
-    pub async fn context_reset_ttl_timer(
-        &self,
-        handle: &NapiContextHandle,
-        new_duration_secs: u32,
-    ) -> napi::Result<()> {
-        crate::napi_check_handle!(&self.inner.core, handle);
-        crate::context::context_reset_ttl_timer_on(&self.inner, handle, new_duration_secs).await
-    }
-
     /// Per-instance equivalent of the free-function `context_export`.
     #[napi(js_name = "contextExport")]
     pub async fn context_export(&self, handle: &NapiContextHandle) -> napi::Result<Vec<u8>> {

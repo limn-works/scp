@@ -13,8 +13,9 @@ shared outlets, UCAN capability delegation, and governance.
 - **Outlets**: Registration, verification (test vectors), and capability-gated
   invocation via scoped UCAN tokens
 - **Governance**: Role changes, member removal, and TTL extension through
-  `contextGovernancePropose` and `contextProposeTtlExtension`, executed at
-  once under single-admin governance
+  `contextGovernancePropose`, executed at once under single-admin governance.
+  The `ExtendTtl` action runs while the admin is the only member, because a
+  TTL extension needs an approval from every current member
 - **UCAN delegation**: Minting role-scoped tokens, delegating subsets to
   other participants, and validating tokens before outlet invocation
 - **Messaging**: Sends from two members over the relay transport

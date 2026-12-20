@@ -721,27 +721,10 @@ async fn context_ttl_operations() {
         .identity_create("in_memory".to_owned(), None)
         .await
         .unwrap();
-    let alice_did = alice.did();
     let handle = scp
         .context_create(alice, default_encrypted_params())
         .await
         .unwrap();
-
-    scp.context_reset_ttl_timer(handle.clone(), 7200)
-        .await
-        .expect("the creator's TTL reset succeeds");
-
-    // Alice is sole admin of this context, so her extension proposal carries
-    // and applies. An earlier version bound both results to `_`, which passed
-    // whether this bridge reached its supervisor or returned an error.
-    let extended = scp
-        .context_propose_ttl_extension(handle.clone(), alice_did, 14400)
-        .await
-        .expect("a sole admin may propose a TTL extension");
-    assert!(
-        extended,
-        "a single-admin proposal must apply immediately rather than await a vote"
-    );
 
     scp.context_handle_ttl_expiry(handle)
         .await
