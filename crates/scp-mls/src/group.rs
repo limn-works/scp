@@ -1005,8 +1005,8 @@ pub(crate) fn serialize_out<M: TlsSerializeTrait>(
 ///
 /// This path carries the timestamp blob, not a governance leaf block, in the
 /// Commit's `authenticated_data`; the Commit is padded like every other
-/// (§9.10.3 "Commits"). ADR-066 decision 9 retires the blob in favor of the
-/// block; the in-browser committer moves to [`add_member`] with that change.
+/// (§9.10.3 "Commits"). ADR-066 decision 9 and §7.3.1.1 "Timestamps" retire
+/// the blob; story RCTX-043 deletes this builder and the blob.
 ///
 /// # Arguments
 ///
