@@ -42,5 +42,13 @@ syn = { version = "2", features = ["full", "visit"] }
 name = "exit_on_main_thread"
 harness = false
 
+# A shared library that links this crate, which tests/handler_image.rs loads
+# and closes to check that a fence's exit-handler pin holds (spec §17.6,
+# Connections at Process Exit). `cargo test` builds every example.
+[[example]]
+name = "handler_image_fixture"
+path = "tests/fixtures/handler_image_fixture.rs"
+crate-type = ["cdylib"]
+
 [lints]
 workspace = true
