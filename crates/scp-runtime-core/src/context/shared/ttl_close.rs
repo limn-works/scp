@@ -72,7 +72,7 @@ pub const fn convergent_ttl_deadline_secs(
     ttl_secs: Option<u64>,
 ) -> Option<ConvergentDeadline> {
     match ttl_secs {
-        Some(ttl) => Some(ConvergentDeadline(
+        Some(ttl) => Some(ConvergentDeadline::from_derivation(
             creation_timestamp_secs.saturating_add(ttl),
         )),
         None => None,
@@ -185,7 +185,7 @@ pub fn convergent_ttl_deadline(
 
     // Raise the prune-immune base to the highest fail-safe extension.
     Some(match ext {
-        Some(ext) if ext > base.as_secs() => ConvergentDeadline(ext),
+        Some(ext) if ext > base.as_secs() => ConvergentDeadline::from_derivation(ext),
         _ => base,
     })
 }

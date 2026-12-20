@@ -1195,7 +1195,7 @@ pub async fn evaluate_governance_timeouts(
 
     let mls_epoch = cell.epoch().mls_epoch;
     let recovery_in_progress = cell.governance().deadlock.recovery_in_progress;
-    let active_voters = collect_active_voters(cell.governance().engine.as_ref());
+    let active_voters = collect_active_voters(&cell.governance().engine);
 
     // Class-C writes: refresh the last-known-member set, evict stale liveness
     // entries, drain the epoch-reset queue. Each is a short-lived view borrow.
@@ -1216,12 +1216,7 @@ pub async fn evaluate_governance_timeouts(
     {
         let mut view = cell.class_c_view();
         let gov = view.governance_class_c_mut();
-        result = process_pending_proposals(
-            gov.engine_mut().as_mut(),
-            &gov_ctx,
-            &departed,
-            &epoch_resets,
-        );
+        result = process_pending_proposals(gov.engine_mut(), &gov_ctx, &departed, &epoch_resets);
         let (deadlock, engine) = gov.detection_borrows();
         update_detection_state(&mut *deadlock, engine, &gov_ctx, &active_voters);
         // `detect_deadlock` reads both engine and deadlock; the same disjoint

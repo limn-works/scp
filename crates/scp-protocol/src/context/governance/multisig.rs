@@ -604,23 +604,7 @@ impl GovernanceEngine for ThresholdEngine {
         proposal_id: &ProposalId,
         reason: String,
     ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
-        let proposal = self.proposals.get_mut(proposal_id).ok_or_else(|| {
-            GovernanceError::ProposalNotFound {
-                id: hex::encode(proposal_id),
-            }
-        })?;
-        if !proposal.status.is_pending() {
-            return Err(GovernanceError::ProposalNotPending {
-                status: format!("{:?}", proposal.status),
-            });
-        }
-        proposal.status = ProposalStatus::Invalidated {
-            reason: reason.clone(),
-        };
-        Ok(vec![GovernanceEvent::ProposalResolved {
-            proposal_id: *proposal_id,
-            status: ProposalStatus::Invalidated { reason },
-        }])
+        super::invalidate_in(&mut self.proposals, proposal_id, reason)
     }
 
     fn discard_votes_of(&mut self, voter: &DID) {

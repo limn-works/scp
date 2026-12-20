@@ -36,10 +36,10 @@ mod test_support;
 pub mod testing_access {
     pub use crate::handler::evaluate_governance_timeouts;
     pub use crate::helpers::{
-        ExecutedProposal, detect_and_handle_conflicts, execute_extend_ttl,
-        execute_governance_action, execute_propose_context_migration, execute_reset_member,
-        execute_restore_access, execute_revoke, execute_rotate_content_keys, list_proposals,
-        propose_governance_action_inner,
+        ExecutedProposal, approve_governance_proposal, detect_and_handle_conflicts,
+        execute_extend_ttl, execute_governance_action, execute_propose_context_migration,
+        execute_reset_member, execute_restore_access, execute_revoke, execute_rotate_content_keys,
+        list_proposals, propose_governance_action_inner,
     };
 }
 

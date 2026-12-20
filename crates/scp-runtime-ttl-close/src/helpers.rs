@@ -346,20 +346,25 @@ pub async fn handle_ttl_expiry(
 /// [`ConvergentDeadline::extend`], and no path wraps the persisted cache back
 /// into a `ConvergentDeadline` (that would re-open the M3 scalar-trust hole).
 ///
-/// A no-op (no timer mutation, no leaf) when the context has no deadline to
-/// extend: a promoted or no-TTL context.
+/// The order is: with no TTL (a promoted or never-finite context), return
+/// `Ok` with no read, no leaf and no timer move; read the log; derive the
+/// current and the extended deadline and encode the leaf; append the leaf
+/// with [`AppendMode::FailClosed`]; and only after that append succeeds, move
+/// the timer and credit `checkpoint_events_since`. The leaf is the extension's
+/// only record another member can observe, and nothing irreversible precedes
+/// it, so it is appended before the timer moves (spec 17 §17.3, "Event log
+/// write failures"). A member therefore never writes a leaf whose deadlines it
+/// did not derive from its full log, and never moves its timer for a leaf that
+/// did not land.
 ///
-/// The governance decision has already committed when this runs, so the leaf
-/// follows the side effect ([`AppendMode::AfterSideEffect`], spec 17 §17.3,
-/// "Event log write failures"): the timer moves first, and a failed log read,
-/// payload encode, or append is logged at ERROR and does not fail the call,
-/// because an `Err` after the committed decision would tell the caller the
-/// extension did not happen when it did
-/// (`.docs/lessons/post-commit-error-rearms-the-proposal-replay-marker.md`).
-/// An unreadable log makes the extension raise the base derived from an empty
-/// log. A lost leaf leaves the extension only in the runtime scalar, and a
-/// later restore re-derives the shorter un-extended base, so the context
-/// expires no later than its convergent TTL.
+/// # Errors
+///
+/// The provider's error for a log it cannot read;
+/// [`ContextError::EventLogFailed`] for a context whose log is not loaded, for
+/// a payload that does not encode, and for an append that fails. Each leaves
+/// the deadline, the log, `checkpoint_events_since` and the cell's
+/// `mutation_epoch` unchanged, so `execute_governance_action` drops the replay
+/// marker and the proposal can execute again.
 pub async fn extend_ttl_deadline_and_record(
     cell: &mut ClassSCell,
     event_log: &dyn scp_runtime_core::context::builder::ContextEventLogProvider,
@@ -367,87 +372,66 @@ pub async fn extend_ttl_deadline_and_record(
     actor_did: &str,
     additional_secs: u64,
     leaf: ExtensionLeaf,
-) {
-    let context_id = hex::encode(context_id_bytes);
-    let params_ttl = cell.handle.params().ttl.map(|t| t.as_secs());
-    let creation_timestamp_secs = cell.creation_timestamp_secs;
-    let entries = match event_log.event_log_entries(context_id_bytes) {
-        Ok(entries) => entries.unwrap_or_default(),
-        Err(e) => {
-            tracing::error!(
-                context_id = %context_id,
-                error = %e,
-                "extend_ttl_deadline_and_record: the event log cannot be read after the \
-                 governance decision committed; the extension raises the base derived \
-                 from an empty log"
-            );
-            Vec::new()
-        }
-    };
-    let Some(current) = convergent_ttl_deadline(&entries, creation_timestamp_secs, params_ttl)
-    else {
-        tracing::warn!(
-            context_id = %context_id,
-            "extend_ttl_deadline_and_record: no convergent deadline to extend \
-             (promoted / no-TTL context ⇒ params.ttl == None) — no-op, no leaf (H2)"
+) -> Result<(), ContextError> {
+    let Some(params_ttl) = cell.handle.params().ttl.map(|t| t.as_secs()) else {
+        tracing::debug!(
+            context_id = %hex::encode(context_id_bytes),
+            "extend_ttl_deadline_and_record: the context has no TTL (promoted or never \
+             finite), so there is no deadline to extend: no-op, no leaf"
         );
-        return;
+        return Ok(());
     };
+    let entries = event_log
+        .event_log_entries(context_id_bytes)?
+        .ok_or_else(|| {
+            ContextError::EventLogFailed(format!(
+                "the event log of context {} is not loaded, so the TTL extension \
+                 cannot derive the current deadline",
+                hex::encode(context_id_bytes)
+            ))
+        })?;
+    let current = convergent_ttl_deadline(&entries, cell.creation_timestamp_secs, Some(params_ttl))
+        .ok_or_else(|| {
+            ContextError::InvalidState(
+                "a context with a TTL derived no convergent deadline".to_owned(),
+            )
+        })?;
     let extended = current.extend(additional_secs);
-
-    // The committed decision moves the recorded timer deadline (Class-C) before
-    // the append. Scoped so the Class-C view is dropped before the async append.
-    {
-        let mut view = cell.class_c_view();
-        start_ttl_timer(&mut view.ttl_mut().timer, extended);
-    }
 
     let ExtensionLeaf {
         proposal_id,
         committer_timestamp_secs,
         consenting_members,
     } = leaf;
-
-    // This combinator is the one place that knows whether the leaf landed, so
-    // it credits `checkpoint_events_since` itself, in the success arm only. The
-    // counter must equal the durable leaf count, because
-    // `create_checkpoint_if_due_view` gates both §9.9.3 consistency-checkpoint
-    // triggers on it: a credit for a leaf that did not land (no convergent
-    // deadline, encode failure, append failure) would mint this member's
-    // checkpoint one position early.
-    let appended =
-        match scp_event_log::payload::encode_payload(&scp_event_log::payload::TtlExtendedPayload {
+    let payload =
+        scp_event_log::payload::encode_payload(&scp_event_log::payload::TtlExtendedPayload {
             old_deadline_unix: current.as_secs(),
             new_deadline_unix: extended.as_secs(),
             proposal_id,
             consenting_members,
-        }) {
-            Ok(payload) => {
-                event_log
-                    .append_context_event_with_payload(
-                        AppendMode::AfterSideEffect,
-                        context_id_bytes,
-                        scp_event_log::EventType::TtlExtended,
-                        actor_did,
-                        payload,
-                        committer_timestamp_secs,
-                    )
-                    .await
-            }
-            Err(e) => Err(ContextError::EventLogFailed(format!(
-                "failed to encode TtlExtended payload: {e}"
-            ))),
-        };
-    match appended {
-        Ok(()) => *cell.class_c_view().checkpoint_events_since_mut() += 1,
-        Err(e) => tracing::error!(
-            context_id = %context_id,
-            error = %e,
-            "extend_ttl_deadline_and_record: the TtlExtended leaf was not appended; the \
-             extension lives only in the runtime scalar and a later restore re-derives \
-             the shorter un-extended base (fail-safe)"
-        ),
-    }
+        })
+        .map_err(|e| {
+            ContextError::EventLogFailed(format!("failed to encode TtlExtended payload: {e}"))
+        })?;
+    event_log
+        .append_context_event_with_payload(
+            AppendMode::FailClosed,
+            context_id_bytes,
+            scp_event_log::EventType::TtlExtended,
+            actor_did,
+            payload,
+            committer_timestamp_secs,
+        )
+        .await?;
+
+    // The leaf landed: move the recorded timer and credit the leaf in one
+    // Class-C view. `checkpoint_events_since` must equal the durable leaf
+    // count, because `create_checkpoint_if_due_view` gates both §9.9.3
+    // consistency-checkpoint triggers on it.
+    let mut view = cell.class_c_view();
+    start_ttl_timer(&mut view.ttl_mut().timer, extended);
+    *view.checkpoint_events_since_mut() += 1;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -609,6 +593,14 @@ mod tests {
 
     /// A cell for a finite-TTL context created at `CREATION`.
     fn ttl_cell(ctx: [u8; 32]) -> scp_runtime_core::context::actor::class_s::ClassSCell {
+        cell_with_ttl(ctx, Some(TTL))
+    }
+
+    /// A cell for a context created at `CREATION` whose TTL is `ttl` seconds.
+    fn cell_with_ttl(
+        ctx: [u8; 32],
+        ttl: Option<u64>,
+    ) -> scp_runtime_core::context::actor::class_s::ClassSCell {
         let mut state =
             scp_runtime_core::context::actor::state::PerContextState::new_for_test_encrypted(
                 ctx,
@@ -618,7 +610,7 @@ mod tests {
         state.handle = scp_runtime_core::context::ContextHandle::new(
             hex::encode(ctx),
             scp_protocol::context::params::ContextParams {
-                ttl: Some(std::time::Duration::from_secs(TTL)),
+                ttl: ttl.map(std::time::Duration::from_secs),
                 memory_scope: scp_protocol::context::params::MemoryScope::Full,
                 ..Default::default()
             },
@@ -626,37 +618,129 @@ mod tests {
         scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(state)
     }
 
-    /// The committed governance extension still extends when the log cannot
-    /// be read, raising the base derived from an empty log: the decision
-    /// already committed, so the read failure does not undo the extension
-    /// (spec section 17.3, "Event log write failures").
+    fn extension_leaf() -> scp_runtime_core::context::shared::ttl_close::ExtensionLeaf {
+        scp_runtime_core::context::shared::ttl_close::ExtensionLeaf {
+            proposal_id: [1u8; 32],
+            committer_timestamp_secs: CREATION + 1,
+            consenting_members: vec!["did:example:extension-admin".to_owned()],
+        }
+    }
+
+    /// A member never extends from a log it could not read (spec 05 §5.10.1
+    /// step 5; spec 17 §17.3, "Event log write failures"). The context's log
+    /// holds one extension to `CREATION + TTL + 100`, and the read of it fails
+    /// in two ways: (i) the provider returns `Err` for a log it released, and
+    /// (ii) it returns `Ok(None)` for a context id it never initialised. Each
+    /// call returns `Err` and changes nothing: the deadline, the credit, the
+    /// cell's mutation epoch and the provider's log are as before.
     #[tokio::test]
-    async fn an_unreadable_log_still_extends_the_committed_deadline() {
+    async fn an_unreadable_or_absent_log_extends_nothing() {
+        use scp_runtime_core::context::builder::{AppendMode, ContextEventLogProvider};
+        const RECORDED: u64 = CREATION + TTL + 100;
+        let released = [0x7Au8; 32];
+        let never_initialised = [0x7Bu8; 32];
+        let log = scp_runtime_core::context::providers::event_log::MerkleEventLogProvider::new();
+        log.init_event_log(&released).await.expect("init log");
+        let payload =
+            scp_event_log::payload::encode_payload(&scp_event_log::payload::TtlExtendedPayload {
+                old_deadline_unix: CREATION + TTL,
+                new_deadline_unix: RECORDED,
+                proposal_id: [0u8; 32],
+                consenting_members: vec!["did:example:extension-admin".to_owned()],
+            })
+            .expect("encode");
+        log.append_context_event_with_payload(
+            AppendMode::FailClosed,
+            &released,
+            scp_event_log::EventType::TtlExtended,
+            "did:example:extension-admin",
+            payload,
+            CREATION,
+        )
+        .await
+        .expect("append the earlier extension");
+        log.release_event_log(&released);
+
+        for (case, ctx) in [
+            ("released log", released),
+            ("never initialised", never_initialised),
+        ] {
+            let mut cell = ttl_cell(ctx);
+            cell.class_c_view().ttl_mut().timer.deadline_unix_secs = Some(RECORDED);
+            let epoch = cell.mutation_epoch();
+            let credit = cell.checkpoint_events_since;
+            let read_before = log.event_log_entries(&ctx).map(|e| e.map(|e| e.len()));
+
+            let result = super::extend_ttl_deadline_and_record(
+                &mut cell,
+                &log,
+                &ctx,
+                "did:example:extension-admin",
+                50,
+                extension_leaf(),
+            )
+            .await;
+
+            assert!(
+                result.is_err(),
+                "{case}: the call returns Err, got {result:?}"
+            );
+            assert_eq!(
+                cell.ttl().timer.deadline_unix_secs,
+                Some(RECORDED),
+                "{case}: the deadline is unchanged"
+            );
+            assert_eq!(
+                cell.checkpoint_events_since, credit,
+                "{case}: nothing is credited"
+            );
+            assert_eq!(
+                cell.mutation_epoch(),
+                epoch,
+                "{case}: no Class-C view was taken, so the replay marker is dropped"
+            );
+            assert_eq!(
+                log.event_log_entries(&ctx).map(|e| e.map(|e| e.len())).ok(),
+                read_before.ok(),
+                "{case}: the provider holds no new leaf"
+            );
+        }
+    }
+
+    /// A context with no TTL (promoted or never finite) has no deadline to
+    /// extend: the call returns `Ok`, the deadline stays `None`, no leaf lands
+    /// and nothing is credited.
+    #[tokio::test]
+    async fn an_extension_of_a_context_without_a_ttl_arms_no_deadline() {
         use scp_runtime_core::context::builder::ContextEventLogProvider;
-        const ADDITIONAL: u64 = 600;
-        let ctx = [0x7Au8; 32];
+        let ctx = [0x7Cu8; 32];
         let log = scp_runtime_core::context::providers::event_log::MerkleEventLogProvider::new();
         log.init_event_log(&ctx).await.expect("init log");
-        log.release_event_log(&ctx);
+        let mut cell = cell_with_ttl(ctx, None);
+        assert_eq!(cell.handle.params().ttl, None);
+        let entries_before = log.event_log_entries(&ctx).expect("read").map(|e| e.len());
 
-        let mut governance = ttl_cell(ctx);
         super::extend_ttl_deadline_and_record(
-            &mut governance,
+            &mut cell,
             &log,
             &ctx,
             "did:example:extension-admin",
-            ADDITIONAL,
-            scp_runtime_core::context::shared::ttl_close::ExtensionLeaf {
-                proposal_id: [1u8; 32],
-                committer_timestamp_secs: CREATION + 1,
-                consenting_members: vec!["did:example:extension-admin".to_owned()],
-            },
+            50,
+            extension_leaf(),
         )
-        .await;
+        .await
+        .expect("a context with no TTL extends as a no-op");
+
         assert_eq!(
-            governance.ttl().timer.deadline_unix_secs,
-            Some(CREATION + TTL + ADDITIONAL),
-            "the committed extension moves the timer"
+            cell.ttl().timer.deadline_unix_secs,
+            None,
+            "no deadline is armed"
+        );
+        assert_eq!(cell.checkpoint_events_since, 0, "nothing is credited");
+        assert_eq!(
+            log.event_log_entries(&ctx).expect("read").map(|e| e.len()),
+            entries_before,
+            "no leaf lands"
         );
     }
 

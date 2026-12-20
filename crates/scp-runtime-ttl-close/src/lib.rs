@@ -48,7 +48,7 @@ impl scp_runtime_core::context::domains::TtlCloseDomain for TtlClose {
         actor_did: &str,
         additional_secs: u64,
         leaf: scp_runtime_core::context::shared::ttl_close::ExtensionLeaf,
-    ) {
+    ) -> Result<(), scp_protocol::context::ContextError> {
         crate::helpers::extend_ttl_deadline_and_record(
             cell,
             event_log,
@@ -57,7 +57,7 @@ impl scp_runtime_core::context::domains::TtlCloseDomain for TtlClose {
             additional_secs,
             leaf,
         )
-        .await;
+        .await
     }
 
     async fn handle_ttl_expiry(

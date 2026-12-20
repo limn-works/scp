@@ -11,6 +11,7 @@ use scp_did::DID;
 use scp_protocol::context::ContextError;
 use scp_protocol::context::governance::CheckpointAttestationStatus;
 use scp_protocol::context::governance::ContextCheckpoint;
+use scp_protocol::context::governance::GovernanceEngine as _;
 
 /// Creates a governance-aware checkpoint for a context.
 ///
