@@ -345,7 +345,7 @@ The bracket after each function names who calls it: `core`, the calling domain, 
 - **trust_recovery**
   - Functions: `create_governance_checkpoint`, `dispatch` [core].
 - **ttl_close**
-  - Functions: `convergent_ttl_deadline` [lifecycle], `dispatch` [core], `extend_ttl_deadline_and_record` [governance], `finalize_close` [core], `handle_ttl_expiry` [core], `reset_ttl_timer` [core tests].
+  - Functions: `convergent_ttl_deadline` [lifecycle], `dispatch` [core], `extend_ttl_deadline_and_record` [governance], `finalize_close` [core], `handle_ttl_expiry` [core].
   - Types and constants: `ConvergentDeadline`, `ExtensionLeaf`, `HANDLER_TIMEOUT`.
 
 The counts and lists come from a scan of production code on `main` that strips comments and `#[cfg(test)]` modules and matches `<domain>_helpers::`, `<domain>_logic::` and `handlers::<domain>::` paths, including `use` lists. A call made through a glob import or a re-export is not counted, so the implementing story confirms each list against the compiler. The scan did not strip `supervisor.rs`'s `mod tests`, which opens at line 19356 under the `#[cfg(test)]` at line 19342 on `main`. The 2026-11-04 correction re-tagged the eight functions that this miss had tagged `core`.
