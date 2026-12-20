@@ -1563,6 +1563,12 @@ jobs:
       - run: bash scripts/check-deleted-primitives.sh
       - name: Run deleted-primitives fixture tests
         run: bash scripts/tests/deleted-primitives/run-tests.sh
+      # check-runtime-clippy-config.sh reads each clippy configuration with
+      # Python's TOML parser.
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
       - run: bash scripts/check-runtime-clippy-config.sh --self-test
       - run: bash scripts/check-runtime-clippy-config.sh
 
