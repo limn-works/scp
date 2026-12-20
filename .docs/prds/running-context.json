@@ -335,7 +335,8 @@
         "`set_digest` (V1) and `operator_set_hash` (`\"SCP-CONTEXT-OPERATOR-SET-V2:\"` over the operator set and assignment digests) match fixed vectors.",
         "The group ID is SHA-256(`\"SCP-MLS-GROUP-ID-V1:\"` ‖ `genesis_hash` ‖ `context_metadata_key`), and two genesis records that differ only in `context_metadata_key` give different IDs.",
         "A standing-pair genesis carries `pair_digest` (`\"SCP-STANDING-PAIR-V1:\"`) and `id_lo`'s consent (`\"SCP-STANDING-CONSENT-V1:\"`) after the operator signatures. A checker that holds both identifiers of the pair rejects, one test each: a standing-pair record whose operators include `id_lo` and that carries a consent tail, and a standing-pair record whose operators do not include `id_lo` and that has no consent tail.",
-        "The verified genesis record yields the held `genesis_hash` value that RCTX-007's `Submission::check` takes, and that value's type has no other production constructor."
+        "The verified genesis record yields the held `genesis_hash` value that RCTX-007's `Submission::check` takes, and that value's type has no other production constructor.",
+        "`OutletContext`'s genesis term has one production constructor, which takes the verified genesis record and computes `c_0`, `params_hash_0` and `rest_digest_0` from that record's own bytes; a test derives Vector 111's genesis term through it, and a test shows that a genesis record of another context yields a term under which Vector 111's header is refused (`05-contexts.md` §5.4.1; ADR-066 decision 42)."
       ],
       "actionItems": [
         "Add the `operator_set` and `genesis_rest` encodings, the genesis record and its strict parser.",
