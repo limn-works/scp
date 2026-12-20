@@ -16,6 +16,10 @@ Kotlin conventions, toolchain, and CI for the SCP Kotlin SDK. References `sdk-co
 | JUnit 5 | latest | Test framework |
 | kotlinx.coroutines.test | latest | Coroutine test support |
 
+### Native libraries and OpenSSL
+
+Each `.so` file an Android AAR carries (`scp-ffi-uniffi`) embeds an OpenSSL compiled from source (`scp-ffi-uniffi/vendored-openssl`) that SQLCipher uses, because Android ships no OpenSSL an app may link. A `.so` loads no `libcrypto` or `libssl` and exports no OpenSSL symbol. `sdk-common.md` §OpenSSL in Prebuilt Client Artifacts states that rule for every client artifact, and its reason and cost.
+
 ## Code Style
 
 ### Coroutine-first

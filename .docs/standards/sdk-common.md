@@ -768,6 +768,27 @@ channel.send("Are you available for the 3pm sync?")
 
 **Startup reconnection.** On SDK initialization, reconnect transport for all standing contexts. This is background work — the SDK reconnects to relays for all active persistent contexts and begins receiving queued messages. Standing contexts are available immediately after `sdk.init()` returns.
 
+## OpenSSL in Prebuilt Client Artifacts
+
+SQLCipher encrypts each SDK's local storage, and it takes its cipher from OpenSSL or, on an Apple target, from CommonCrypto. Every prebuilt client artifact obeys one rule:
+
+| Artifact | Non-Apple targets | Apple targets |
+|----------|-------------------|---------------|
+| Python wheel (`scp-ffi`, PyO3) | embeds an OpenSSL compiled from source | CommonCrypto |
+| npm addon (`scp-ffi-napi`) | embeds an OpenSSL compiled from source | CommonCrypto |
+| Android AAR's `.so` files (`scp-ffi-uniffi`) | embeds an OpenSSL compiled from source | — |
+| XCFramework (`scp-ffi-uniffi`) | — | CommonCrypto |
+| C ABI shared library (`scp-ffi-uniffi`) | embeds an OpenSSL compiled from source | CommonCrypto |
+
+An OpenSSL compiled from source comes from each bridge crate's `vendored-openssl` feature, which every build of a client artifact for a non-Apple target selects. Requirements:
+
+- A client artifact loads no `libcrypto` or `libssl`, and leaves no OpenSSL symbol for a loading program or loader to supply. An artifact installs on a machine whose OpenSSL its build never saw: Windows and Android ship none, and a Linux distribution ships whichever major version it chose. An artifact bound to its build host's `libcrypto` fails to load on such a machine, or binds its storage encryption to a library its build never tested.
+- A client artifact exports no OpenSSL symbol. A program that loads it beside its own OpenSSL then binds each of its own calls to its own copy, and each of an artifact's calls to an artifact's copy.
+- A prebuilt client artifact is a shared library or a package of shared libraries. A static archive leaves its OpenSSL symbols global, where they collide with a linking program's own OpenSSL, so no static archive ships for a non-Apple target.
+- No other configuration this repository ships compiles OpenSSL from source. A server binary such as `scp-node` or `scp-relay` links its host's OpenSSL, because it runs on a machine its operator installs and patches.
+
+Cost: an OpenSSL security fix reaches an SDK user only through an SDK release, not through an operating-system update. `.github/workflows/build-matrix.yml` checks each client artifact's dependency list and symbol tables before it uploads it.
+
 ## CI Matrix
 
 SDK CI follows the same three-tier structure as the Rust core. See `specs/16-test-infrastructure.md` §16.15 for the full tier definitions. Each language-specific standards file inherits these tiers and may add language-specific jobs.

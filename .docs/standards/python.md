@@ -252,4 +252,4 @@ maturin builds binary wheels with the Rust extension embedded, one per CPython m
 | macOS | universal2 | macosx_11_0_universal2 |
 | Windows | x86_64 | win_amd64 |
 
-The Linux wheels need glibc 2.28 or newer. The Linux and Windows wheels embed an OpenSSL compiled from source (`scp-ffi/vendored-openssl`) that SQLCipher uses; the macOS wheel's SQLCipher uses CommonCrypto from the OS. On a platform with no matching wheel, pip falls back to the sdist, which compiles the extension on the installing machine; `bindings/python/README.md` §Requirements lists the tools that build needs.
+The Linux wheels need glibc 2.28 or newer. The Linux and Windows wheels embed an OpenSSL compiled from source (`scp-ffi/vendored-openssl`) that SQLCipher uses; the macOS wheel's SQLCipher uses CommonCrypto from the OS. `sdk-common.md` §OpenSSL in Prebuilt Client Artifacts states that rule for every client artifact, and its reason and cost. On a platform with no matching wheel, pip falls back to the sdist, which compiles the extension on the installing machine; `bindings/python/README.md` §Requirements lists the tools that build needs.
