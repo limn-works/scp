@@ -1898,7 +1898,8 @@
         "`admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core` are gone.",
         "`wire_supervisor_to_node` has zero occurrences in `crates/scp-ffi/common`.",
         "`python3.12 scripts/check-sdk-coverage.py` passes.",
-        "`restore_context` has zero occurrences in the PyO3, napi and UniFFI bridges and the Python, TypeScript, Swift and Kotlin SDKs, and the capability-matrix rows `restore_context` and `restore_context_includes_consequence_state` are deleted, because a member client restarts by loading what it keeps (RCTX-051)."
+        "`restore_context` has zero occurrences in the PyO3, napi and UniFFI bridges and the Python, TypeScript, Swift and Kotlin SDKs, and the capability-matrix rows `restore_context` and `restore_context_includes_consequence_state` are deleted, because a member client restarts by loading what it keeps (RCTX-051).",
+        "`vote_signing_digest`, `compute_proposal_id`, `proposal_id_for`, `signed_vote`, `sign_vote`, `check_signed_vote`, the `\"SCP-VOTE-V1:\"` and `\"SCP-PROPOSAL-V1:\"` separators, and the `timestamp` fields of `SignedVote` and `GovernanceProposal` have zero occurrences in `crates/` and `scripts/` (`git grep -n -w -E 'vote_signing_digest|compute_proposal_id|proposal_id_for|signed_vote|sign_vote|check_signed_vote|SCP-VOTE-V1|SCP-PROPOSAL-V1' -- crates scripts` prints nothing), and `25-test-vectors.md` Vector 7 prints the `\"SCP-VOTE-V2:\"` preimage."
       ],
       "actionItems": [
         "Add the SDK wrappers and matrix rows.",
