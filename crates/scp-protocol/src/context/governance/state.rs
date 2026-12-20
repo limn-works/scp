@@ -8,6 +8,7 @@
 //! a timestamp a sender chose, so two members that apply the same leaves hold
 //! the same state.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
@@ -15,15 +16,21 @@ use scp_did::{DID, Identifier};
 use scp_event_log::leaf::Event;
 use scp_event_log::payload::{
     ContextExpiredPayload, GovernanceActionExecutedPayload, MemberResetPayload,
-    MembershipChangePayload, TtlExtendedPayload, decode_payload,
+    MembershipChangePayload, OutletRemovedPayload, TtlExtendedPayload, decode_payload,
 };
 use scp_event_log::{EventLogError, EventPayload, EventType};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::wire::{GovernanceWireError, decode_action};
 use super::{
     AccessScope, GovernanceAction, GovernanceModelConfig, GovernanceReconfigAction, ProposalId,
+};
+use crate::context::outlets::registration::canonical_capability;
+use crate::context::outlets::{
+    OutletHeaderError, OutletRegistrationHeader, OutletRegistrationPolicy, OutletUpdate,
+    OutletUpdateError,
 };
 use crate::context::params::{MemoryScope, PseudonymRotationPolicy, PseudonymRotationPolicyError};
 use crate::context::roles::{
@@ -357,6 +364,128 @@ pub enum GovernanceStateError {
     /// it.
     #[error("economic policy has no canonical form: {0}")]
     EconomicPolicyForm(#[from] EconomicPolicyFormError),
+    /// An `OutletRegistered` or `OutletUpdated` leaf's payload is not the
+    /// canonical bytes of an `OutletRegistrationHeader`
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6).
+    #[error("{event_type:?} leaf payload is not an outlet registration header: {source}")]
+    OutletHeader {
+        /// The leaf's event type.
+        event_type: EventType,
+        /// The header decoder's reason.
+        #[source]
+        source: OutletHeaderError,
+    },
+    /// An `OutletRegistered` leaf names an `outlet_id` that `outlets` holds.
+    #[error("outlet {outlet_id:?} is already registered")]
+    OutletAlreadyRegistered {
+        /// The leaf's `outlet_id`.
+        outlet_id: String,
+    },
+    /// An `OutletUpdated` or `OutletRemoved` leaf names an `outlet_id` that
+    /// `outlets` does not hold.
+    #[error("{event_type:?} leaf names outlet {outlet_id:?}, which is not registered")]
+    OutletNotRegistered {
+        /// The leaf's event type.
+        event_type: EventType,
+        /// The leaf's `outlet_id`.
+        outlet_id: String,
+    },
+    /// An `OutletUpdated` leaf's header is not an Update of the held header
+    /// (`05-contexts.md` §5.4).
+    #[error(transparent)]
+    OutletUpdate(#[from] OutletUpdateError),
+    /// After the leaf, the state's `05-contexts.md` §5.13.3 value has no RFC
+    /// 8785 form, so no `governance_state_hash` exists for it.
+    #[error("governance state value: {0}")]
+    ValueForm(#[from] GovernanceStateValueError),
+}
+
+/// A list of the `05-contexts.md` §5.13.3 governance state value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueList {
+    /// `members`.
+    Members,
+    /// `voters`.
+    Voters,
+    /// `roles`.
+    Roles,
+    /// The capabilities of one entry of `roles`.
+    Capabilities,
+    /// `outlets`.
+    Outlets,
+    /// `ucan_revocations`.
+    UcanRevocations,
+}
+
+/// Why bytes are not a `05-contexts.md` §5.13.3 governance state value, or
+/// why a state's value has no RFC 8785 form.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GovernanceStateValueError {
+    /// The bytes are not JSON of the nine-member object, or a member holds a
+    /// value of another type; the outlet policy's own decoder refuses a
+    /// policy here.
+    #[error("not the nine-member governance state object: {0}")]
+    Json(String),
+    /// The bytes decode, and the RFC 8785 form of what they hold differs
+    /// from them.
+    #[error("the value is not in its RFC 8785 form")]
+    NonCanonical,
+    /// The value has no RFC 8785 form, such as an integer outside the range
+    /// of `05-contexts.md` §5.12.3.5 general rule 3.
+    #[error("{0}")]
+    NoRfc8785Form(String),
+    /// A `members` or `voters` entry is not an identifier in its 56-byte
+    /// text form.
+    #[error("{list:?} entry is not an identifier in text form: {text:?}")]
+    Identifier {
+        /// The list.
+        list: ValueList,
+        /// The entry.
+        text: String,
+    },
+    /// A role's capability is not a canonical §5.3.1 name.
+    #[error("role {role:?} holds {name:?}, which is not a canonical capability name")]
+    Capability {
+        /// The role.
+        role: String,
+        /// The entry.
+        name: String,
+    },
+    /// An `outlets` entry is not hexadecimal text of whole bytes.
+    #[error("outlets entry {index} is not hexadecimal")]
+    OutletHex {
+        /// The entry's position.
+        index: usize,
+    },
+    /// An `outlets` entry's bytes are not a canonical
+    /// `OutletRegistrationHeader`.
+    #[error("outlets entry {index} is not an outlet registration header: {source}")]
+    OutletHeader {
+        /// The entry's position.
+        index: usize,
+        /// The header decoder's reason.
+        #[source]
+        source: OutletHeaderError,
+    },
+    /// A `ucan_revocations` entry is not `b` followed by the base32lower
+    /// form, without padding, of 36 bytes.
+    #[error("ucan_revocations entry is not a CID text form: {text:?}")]
+    UcanCid {
+        /// The entry.
+        text: String,
+    },
+    /// The list holds one element twice.
+    #[error("{list:?} repeats an element")]
+    Repeated {
+        /// The list.
+        list: ValueList,
+    },
+    /// The list holds an element out of its order.
+    #[error("{list:?} lists an element out of its order")]
+    Order {
+        /// The list.
+        list: ValueList,
+    },
 }
 
 /// Why an [`EconomicPolicy`] has no form under the general rules of
@@ -407,7 +536,6 @@ impl PolicyInEffect {
 /// is none.
 #[must_use]
 pub fn economic_policy_hash(state: &GovernanceState) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
     let form: &[u8] = state
         .economic_policy
         .as_ref()
@@ -576,6 +704,10 @@ pub struct GenesisGovernance {
     /// `creation_timestamp_secs` plus `ttl`, or `None` for a context with no
     /// TTL (`05-contexts.md` §5.13.3 rules 9 and 10).
     pub ttl_deadline: Option<u64>,
+    /// The genesis `outlet_registration_policy` (`05-contexts.md` §5.4,
+    /// "Registration and its policy"). It has no default, because a default
+    /// would choose for the creator which outlets bypass a vote.
+    pub outlet_policy: OutletRegistrationPolicy,
 }
 
 // ---------------------------------------------------------------------------
@@ -632,10 +764,13 @@ enum LeafStep {
     TtlExtended,
     ActionExecuted,
     ContextExpired,
+    OutletRegistered,
+    OutletUpdated,
+    OutletRemoved,
 }
 
 impl LeafStep {
-    /// The step for a leaf of `event_type`: `Some` for the six types that
+    /// The step for a leaf of `event_type`: `Some` for the nine types that
     /// change the state, `None` for a type that changes no state member, and
     /// an error for a type the state refuses. The match names every variant
     /// and has no catch-all arm, so a new event type does not compile until
@@ -648,10 +783,9 @@ impl LeafStep {
             EventType::TtlExtended => Self::TtlExtended,
             EventType::GovernanceActionExecuted => Self::ActionExecuted,
             EventType::ContextExpired => Self::ContextExpired,
-            // Stub — see RCTX-062
-            EventType::OutletRegistered
-            | EventType::OutletUpdated
-            | EventType::OutletRemoved
+            EventType::OutletRegistered => Self::OutletRegistered,
+            EventType::OutletUpdated => Self::OutletUpdated,
+            EventType::OutletRemoved => Self::OutletRemoved,
             // Stub — see SCP-335
             | EventType::TokenRevoked
             | EventType::CeilingModificationPending
@@ -750,12 +884,12 @@ impl LeafStep {
 /// names it.
 ///
 /// Members of spec 07's list this type does not hold or fill yet, each with
-/// the story that adds it: `outlets` and `outlet_policy` (RCTX-062);
-/// `recorded_proposals`, which the `GovernanceProposalRecorded` leaf fills,
-/// and `ucan_revocations`, which the `TokenRevoked` leaf fills (SCP-335); and
-/// `read_bans` (SCP-349). The two fields this type already holds for the
-/// second pair start empty, as they do at creation, and stay private until a
-/// leaf fills them; [`Self::apply_leaf`] refuses the leaves that would.
+/// the story that adds it: `recorded_proposals`, which the
+/// `GovernanceProposalRecorded` leaf fills, and `ucan_revocations`, which the
+/// `TokenRevoked` leaf fills (SCP-335); and `read_bans` (SCP-349). The two
+/// fields this type already holds for the first pair start empty, as they do
+/// at creation, and stay private until a leaf fills them;
+/// [`Self::apply_leaf`] refuses the leaves that would.
 ///
 /// Spec 07's `key_positions` is held outside this type, because
 /// `05-contexts.md` §5.13.3 rule 17 commits key positions by their own
@@ -763,6 +897,10 @@ impl LeafStep {
 /// adds the type that holds it. [`Self::apply_leaf`] refuses the
 /// `KeyPositionRecorded` leaf that moves a position with
 /// [`GovernanceStateError::KeyPositionLeaf`].
+///
+/// The state holds its `05-contexts.md` §5.13.3 value with it, so every
+/// state has a `governance_state_hash`: [`Self::genesis`] and
+/// [`Self::apply_leaf`] refuse a state whose value has no RFC 8785 form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GovernanceState {
     /// Each member's identifier and the name of its role.
@@ -800,8 +938,20 @@ pub struct GovernanceState {
     pseudonym_rotation: Option<PseudonymRotationPolicy>,
     /// The memory scope in effect.
     memory_scope: MemoryScope,
-    /// The revoked UCAN token CIDs, each the raw `CIDv1` bytes.
-    ucan_revocations: BTreeSet<Vec<u8>>,
+    /// The revoked UCAN token CIDs, each its base32lower text form (`b`
+    /// followed by the unpadded base32lower of the 36 `CIDv1` bytes), so the
+    /// set's order is the value's order of the strings' UTF-8 bytes.
+    ucan_revocations: BTreeSet<String>,
+    /// The names of the custom roles the genesis `ContextParams` `roles`
+    /// lists; the value's `roles` member holds these and no built-in role.
+    custom_roles: BTreeSet<String>,
+    /// The outlet registration policy in effect (`05-contexts.md` §5.4).
+    outlet_policy: OutletRegistrationPolicy,
+    /// The registered outlets' headers, keyed by `outlet_id`; a `String`
+    /// orders by UTF-8 bytes, so iteration is the value's `outlets` order.
+    outlets: BTreeMap<String, OutletRegistrationHeader>,
+    /// The RFC 8785 bytes of the state's §5.13.3 value.
+    value_form: Vec<u8>,
 }
 
 impl GovernanceState {
@@ -819,7 +969,8 @@ impl GovernanceState {
     /// out of bounds; [`GovernanceStateError::PseudonymRotation`] for an
     /// invalid pseudonym rotation policy;
     /// [`GovernanceStateError::EconomicPolicyForm`] for an economic policy
-    /// with no canonical form.
+    /// with no canonical form; [`GovernanceStateError::ValueForm`] when the
+    /// state's §5.13.3 value has no RFC 8785 form.
     pub fn genesis(genesis: GenesisGovernance) -> Result<Self, GovernanceStateError> {
         let GenesisGovernance {
             custom_roles,
@@ -829,14 +980,16 @@ impl GovernanceState {
             pseudonym_rotation,
             memory_scope,
             ttl_deadline,
+            outlet_policy,
         } = genesis;
+        let custom_names = custom_roles.iter().map(|role| role.name.clone()).collect();
         let role_definitions = genesis_role_definitions(&ceiling, custom_roles)?;
         check_genesis_model(&model, &ceiling)?;
         if let Some(policy) = &pseudonym_rotation {
             policy.validate()?;
         }
         let economic_policy = economic_policy.map(PolicyInEffect::new).transpose()?;
-        Ok(Self {
+        let mut state = Self {
             members: BTreeMap::new(),
             model,
             ceiling,
@@ -854,7 +1007,13 @@ impl GovernanceState {
             pseudonym_rotation,
             memory_scope,
             ucan_revocations: BTreeSet::new(),
-        })
+            custom_roles: custom_names,
+            outlet_policy,
+            outlets: BTreeMap::new(),
+            value_form: Vec::new(),
+        };
+        state.value_form = governance_state_form(&state)?;
+        Ok(state)
     }
 
     /// The state the genesis values and `leaves`, applied in order, give.
@@ -891,8 +1050,8 @@ impl GovernanceState {
     /// verification, and this function cannot tell.
     ///
     /// `MemberJoined`, `MemberLeft`, `MemberReset`, `TtlExtended`,
-    /// `GovernanceActionExecuted` and `ContextExpired` leaves change the
-    /// state. A leaf whose effect spec 07 §7.3.1.1 defines and this state does
+    /// `GovernanceActionExecuted`, `ContextExpired`, `OutletRegistered`,
+    /// `OutletUpdated` and `OutletRemoved` leaves change the state. A leaf whose effect spec 07 §7.3.1.1 defines and this state does
     /// not apply yet is refused with [`GovernanceStateError::Unapplied`], a
     /// per-action leaf of ADR-011 that no Commit derives with
     /// [`GovernanceStateError::NotDerived`], a `KeyPositionRecorded` leaf with
@@ -928,7 +1087,11 @@ impl GovernanceState {
             LeafStep::TtlExtended => next.ttl_extended(payload)?,
             LeafStep::ActionExecuted => next.action_executed(sequence, payload)?,
             LeafStep::ContextExpired => next.expire(sequence, payload)?,
+            LeafStep::OutletRegistered => next.outlet_registered(payload)?,
+            LeafStep::OutletUpdated => next.outlet_updated(payload)?,
+            LeafStep::OutletRemoved => next.outlet_removed(payload)?,
         }
+        next.value_form = governance_state_form(&next)?;
         *self = next;
         Ok(())
     }
@@ -943,6 +1106,43 @@ impl GovernanceState {
             .filter(|member| held.holds(member, &Capability::GovernanceVote))
             .map(String::as_str)
             .collect()
+    }
+
+    /// The voters whose approvals count (`05-contexts.md` §5.13.3,
+    /// "Governance state"): under `Threshold`, the members of `signers` that
+    /// [`Self::voters`] names; under every other model, [`Self::voters`].
+    /// Ascending byte order of identifiers.
+    #[must_use]
+    pub fn eligible_voters(&self) -> Vec<&str> {
+        let voters = self.voters();
+        match &self.model {
+            GovernanceModelConfig::Threshold { signers, .. } => voters
+                .into_iter()
+                .filter(|voter| signers.iter().any(|signer| signer.as_ref() == *voter))
+                .collect(),
+            GovernanceModelConfig::SingleAdmin { .. }
+            | GovernanceModelConfig::Majority { .. }
+            | GovernanceModelConfig::Unanimity { .. } => voters,
+        }
+    }
+
+    /// The RFC 8785 bytes of the state's `05-contexts.md` §5.13.3 value,
+    /// which [`governance_state_hash`] hashes.
+    #[must_use]
+    pub fn governance_state_value(&self) -> &[u8] {
+        &self.value_form
+    }
+
+    /// The outlet registration policy in effect (`05-contexts.md` §5.4).
+    #[must_use]
+    pub const fn outlet_policy(&self) -> &OutletRegistrationPolicy {
+        &self.outlet_policy
+    }
+
+    /// The registered outlets' headers, keyed by `outlet_id`.
+    #[must_use]
+    pub const fn outlets(&self) -> &BTreeMap<String, OutletRegistrationHeader> {
+        &self.outlets
     }
 
     /// Whether `action`, proposed at `anchor_seq`, conflicts under
@@ -1113,6 +1313,49 @@ impl GovernanceState {
     }
 
     // -- Leaves -------------------------------------------------------------
+
+    /// An `OutletRegistered` leaf: its payload is the header's bytes (spec 07
+    /// §7.3.1.1 step 1.6), and `outlets` gains the header under its
+    /// `outlet_id`, which `outlets` must not hold.
+    fn outlet_registered(&mut self, payload: &EventPayload) -> Result<(), GovernanceStateError> {
+        let header = leaf_header(EventType::OutletRegistered, payload)?;
+        if self.outlets.contains_key(header.outlet_id()) {
+            return Err(GovernanceStateError::OutletAlreadyRegistered {
+                outlet_id: header.outlet_id().to_owned(),
+            });
+        }
+        self.outlets.insert(header.outlet_id().to_owned(), header);
+        Ok(())
+    }
+
+    /// An `OutletUpdated` leaf: its header replaces the held header of its
+    /// `outlet_id` when it is an Update of it (`05-contexts.md` §5.4: a
+    /// later `registered_at`).
+    fn outlet_updated(&mut self, payload: &EventPayload) -> Result<(), GovernanceStateError> {
+        let header = leaf_header(EventType::OutletUpdated, payload)?;
+        let Some(held) = self.outlets.get_mut(header.outlet_id()) else {
+            return Err(GovernanceStateError::OutletNotRegistered {
+                event_type: EventType::OutletUpdated,
+                outlet_id: header.outlet_id().to_owned(),
+            });
+        };
+        OutletUpdate::new(held, &header)?;
+        *held = header;
+        Ok(())
+    }
+
+    /// An `OutletRemoved` leaf `[outlet_id]`: `outlets` drops the outlet it
+    /// names, which it must hold.
+    fn outlet_removed(&mut self, payload_data: &EventPayload) -> Result<(), GovernanceStateError> {
+        let OutletRemovedPayload { outlet_id } = payload(EventType::OutletRemoved, payload_data)?;
+        if self.outlets.remove(&outlet_id).is_none() {
+            return Err(GovernanceStateError::OutletNotRegistered {
+                event_type: EventType::OutletRemoved,
+                outlet_id,
+            });
+        }
+        Ok(())
+    }
 
     /// A `MemberJoined` leaf: a non-member X joins with the leaf's role,
     /// `member_since[X]` and `reset_counter_floor[X]` start, and
@@ -1574,6 +1817,257 @@ fn payload<T: Serialize + DeserializeOwned>(
     payload: &EventPayload,
 ) -> Result<T, GovernanceStateError> {
     decode_payload(payload).map_err(|source| GovernanceStateError::Payload { event_type, source })
+}
+
+/// The header an `OutletRegistered` or `OutletUpdated` leaf carries: the
+/// leaf's payload bytes are the header's positional array itself
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6).
+fn leaf_header(
+    event_type: EventType,
+    payload: &EventPayload,
+) -> Result<OutletRegistrationHeader, GovernanceStateError> {
+    OutletRegistrationHeader::decode(&payload.data)
+        .map_err(|source| GovernanceStateError::OutletHeader { event_type, source })
+}
+
+// ---------------------------------------------------------------------------
+// Governance state value
+// ---------------------------------------------------------------------------
+
+/// The `05-contexts.md` §5.13.3 "Governance state" object. One type builds
+/// and decodes it, so one form exists; its fields are in the order RFC 8785
+/// writes the object's members.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GovernanceStateWire {
+    members: Vec<(String, String)>,
+    memory_scope: MemoryScope,
+    outlet_policy: OutletRegistrationPolicy,
+    outlets: Vec<String>,
+    pseudonym_rotation: Option<PseudonymRotationPolicy>,
+    roles: Vec<(String, Vec<String>)>,
+    ttl_deadline: Option<u64>,
+    ucan_revocations: Vec<String>,
+    voters: Vec<String>,
+}
+
+/// The RFC 8785 bytes of `state`'s §5.13.3 value: the one function that
+/// computes what `governance_state_hash` hashes.
+fn governance_state_form(state: &GovernanceState) -> Result<Vec<u8>, GovernanceStateValueError> {
+    let mut roles = state
+        .role_definitions
+        .values()
+        .filter(|role| state.custom_roles.contains(&role.name))
+        .map(|role| {
+            let capabilities = role.capabilities.iter().map(ToString::to_string);
+            Ok((role.name.clone(), in_rfc_8785_order(capabilities)?))
+        })
+        .collect::<Result<Vec<_>, GovernanceStateValueError>>()?;
+    roles.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    let wire = GovernanceStateWire {
+        members: state
+            .members
+            .iter()
+            .map(|(member, role)| (member.clone(), role.clone()))
+            .collect(),
+        memory_scope: state.memory_scope,
+        outlet_policy: state.outlet_policy.clone(),
+        outlets: state
+            .outlets
+            .values()
+            .map(|header| hex::encode(header.encode()))
+            .collect(),
+        pseudonym_rotation: state.pseudonym_rotation,
+        roles,
+        ttl_deadline: state.ttl_deadline,
+        ucan_revocations: state.ucan_revocations.iter().cloned().collect(),
+        voters: state.voters().into_iter().map(str::to_owned).collect(),
+    };
+    value_canonical(&wire)
+}
+
+/// `names` in ascending order of the UTF-8 bytes of their RFC 8785 forms.
+fn in_rfc_8785_order(
+    names: impl IntoIterator<Item = String>,
+) -> Result<Vec<String>, GovernanceStateValueError> {
+    let mut keyed = names
+        .into_iter()
+        .map(|name| Ok((value_canonical(&name)?, name)))
+        .collect::<Result<Vec<_>, GovernanceStateValueError>>()?;
+    keyed.sort_unstable();
+    Ok(keyed.into_iter().map(|(_, name)| name).collect())
+}
+
+/// The RFC 8785 bytes of `value`, whose integers lie in the range of
+/// `05-contexts.md` §5.12.3.5 general rule 3.
+fn value_canonical(value: &impl Serialize) -> Result<Vec<u8>, GovernanceStateValueError> {
+    jcs::to_vec(value, jcs::IntegerBound::Safe).map_err(GovernanceStateValueError::NoRfc8785Form)
+}
+
+/// The `governance_state_hash` of `state` (`05-contexts.md` §5.13.3): the
+/// SHA-256 of [`GovernanceState::governance_state_value`].
+#[must_use]
+pub fn governance_state_hash(state: &GovernanceState) -> [u8; 32] {
+    Sha256::digest(&state.value_form).into()
+}
+
+/// A `05-contexts.md` §5.13.3 governance state value, checked for form.
+///
+/// It is a value received from another member, such as the ADR-030
+/// checkpoint snapshot's `governance_state`; [`Self::decode`] is the only
+/// constructor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GovernanceStateValue {
+    bytes: Vec<u8>,
+}
+
+impl GovernanceStateValue {
+    /// Checks `bytes` as a §5.13.3 value.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceStateValueError::Json`] when the bytes are not the
+    /// nine-member object or its outlet policy does not decode;
+    /// [`GovernanceStateValueError::Identifier`],
+    /// [`GovernanceStateValueError::Capability`],
+    /// [`GovernanceStateValueError::OutletHex`],
+    /// [`GovernanceStateValueError::OutletHeader`] or
+    /// [`GovernanceStateValueError::UcanCid`] for an entry of the wrong form;
+    /// [`GovernanceStateValueError::Repeated`] or
+    /// [`GovernanceStateValueError::Order`] for a list that repeats an
+    /// element or lists one out of its order;
+    /// [`GovernanceStateValueError::NoRfc8785Form`] for an integer outside
+    /// general rule 3's range; and [`GovernanceStateValueError::NonCanonical`]
+    /// when the bytes are not the RFC 8785 form of what they hold.
+    pub fn decode(bytes: &[u8]) -> Result<Self, GovernanceStateValueError> {
+        let mut wire: GovernanceStateWire = serde_json::from_slice(bytes)
+            .map_err(|error| GovernanceStateValueError::Json(error.to_string()))?;
+        check_identifiers(ValueList::Members, wire.members.iter().map(|(id, _)| id))?;
+        check_identifiers(ValueList::Voters, wire.voters.iter())?;
+        ascending(
+            ValueList::Roles,
+            wire.roles.iter().map(|(name, _)| name.as_bytes()),
+        )?;
+        for (role, capabilities) in &wire.roles {
+            if let Some(name) = capabilities
+                .iter()
+                .find(|name| canonical_capability(name).is_none())
+            {
+                return Err(GovernanceStateValueError::Capability {
+                    role: role.clone(),
+                    name: name.clone(),
+                });
+            }
+            let forms = capabilities
+                .iter()
+                .map(value_canonical)
+                .collect::<Result<Vec<_>, _>>()?;
+            ascending(ValueList::Capabilities, forms.iter().map(Vec::as_slice))?;
+        }
+        let headers = wire
+            .outlets
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let raw = hex::decode(text)
+                    .map_err(|_| GovernanceStateValueError::OutletHex { index })?;
+                OutletRegistrationHeader::decode(&raw)
+                    .map_err(|source| GovernanceStateValueError::OutletHeader { index, source })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        ascending(
+            ValueList::Outlets,
+            headers.iter().map(|header| header.outlet_id().as_bytes()),
+        )?;
+        if let Some(text) = wire
+            .ucan_revocations
+            .iter()
+            .find(|text| cid_bytes(text).is_none())
+        {
+            return Err(GovernanceStateValueError::UcanCid { text: text.clone() });
+        }
+        ascending(
+            ValueList::UcanRevocations,
+            wire.ucan_revocations.iter().map(String::as_bytes),
+        )?;
+        // Each header's text re-encoded from its decoded bytes, so the
+        // comparison below refuses any other spelling of the same bytes.
+        wire.outlets = headers
+            .iter()
+            .map(|header| hex::encode(header.encode()))
+            .collect();
+        if value_canonical(&wire)? != bytes {
+            return Err(GovernanceStateValueError::NonCanonical);
+        }
+        Ok(Self {
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    /// The value's RFC 8785 bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The value's `governance_state_hash`.
+    #[must_use]
+    pub fn hash(&self) -> [u8; 32] {
+        Sha256::digest(&self.bytes).into()
+    }
+}
+
+/// Each of `texts` is an identifier in its 56-byte text form, and the list
+/// ascends by their UTF-8 bytes.
+fn check_identifiers<'a>(
+    list: ValueList,
+    texts: impl Iterator<Item = &'a String> + Clone,
+) -> Result<(), GovernanceStateValueError> {
+    if let Some(text) = texts
+        .clone()
+        .find(|text| Identifier::from_str(text).is_err())
+    {
+        return Err(GovernanceStateValueError::Identifier {
+            list,
+            text: text.clone(),
+        });
+    }
+    ascending(list, texts.map(String::as_bytes))
+}
+
+/// `keys` strictly ascend: an equal neighbour is a repeat, a smaller one
+/// out of order.
+fn ascending<'a>(
+    list: ValueList,
+    keys: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), GovernanceStateValueError> {
+    let mut previous: Option<&[u8]> = None;
+    for key in keys {
+        match previous.map(|before| before.cmp(key)) {
+            Some(Ordering::Equal) => return Err(GovernanceStateValueError::Repeated { list }),
+            Some(Ordering::Greater) => return Err(GovernanceStateValueError::Order { list }),
+            Some(Ordering::Less) | None => {}
+        }
+        previous = Some(key);
+    }
+    Ok(())
+}
+
+/// The 36 bytes of a `CIDv1` whose text form is `text`: `b` followed by the
+/// unpadded base32lower of the bytes. `None` for any other text; base32
+/// decoding refuses non-zero trailing bits, so one byte string has one text.
+fn cid_bytes(text: &str) -> Option<[u8; 36]> {
+    let body = text.strip_prefix('b')?;
+    if !body
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
+    {
+        return None;
+    }
+    let raw = data_encoding::BASE32_NOPAD
+        .decode(body.to_ascii_uppercase().as_bytes())
+        .ok()?;
+    raw.try_into().ok()
 }
 
 #[cfg(test)]

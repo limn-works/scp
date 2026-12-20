@@ -22,7 +22,7 @@ use crate::context::governance::wire::encode_action;
 use crate::context::governance::{ConflictResolution, DeadlockJustification, PruningPolicy};
 use crate::context::outlets::interface::OutletInterface;
 use crate::context::outlets::{
-    ContextReadAreas, OutletKind, OutletRegistrationTerms, OutletSchema,
+    ContextReadAreas, OutletKind, OutletRegistrationPolicy, OutletRegistrationTerms, OutletSchema,
 };
 use crate::context::params::ContextParams;
 use crate::economy::antispam::HardRateLimitConfig;
@@ -108,6 +108,15 @@ fn genesis(model: GovernanceModelConfig) -> GenesisGovernance {
         pseudonym_rotation: None,
         memory_scope: MemoryScope::Ephemeral,
         ttl_deadline: Some(TTL),
+        outlet_policy: no_outlet_policy(),
+    }
+}
+
+/// The outlet registration policy with no rule.
+fn no_outlet_policy() -> OutletRegistrationPolicy {
+    match OutletRegistrationPolicy::try_new(Vec::new()) {
+        Ok(policy) => policy,
+        Err(err) => unreachable!("a policy with no rule is within every bound: {err}"),
     }
 }
 
@@ -343,6 +352,8 @@ fn genesis_holds_its_values_and_no_member() -> TestResult {
     assert!(state.change_seqs().is_empty());
     assert!(state.recorded_proposals.is_empty());
     assert!(state.ucan_revocations.is_empty());
+    assert!(state.outlets().is_empty());
+    assert_eq!(state.outlet_policy(), &no_outlet_policy());
     let names: BTreeSet<&str> = state
         .role_definitions()
         .keys()
@@ -2414,8 +2425,8 @@ leaf_outcomes! {
     RoleAssigned => NotDerived,
     TokenRevoked => Unapplied,
     MessageSent => Unchanged,
-    OutletRegistered => Unapplied,
-    OutletUpdated => Unapplied,
+    OutletRegistered => Applied,
+    OutletUpdated => Applied,
     OutletInvoked => Unchanged,
     OutletVerified => Unchanged,
     OutletInterfaceEstablished => NotDerived,
@@ -2460,7 +2471,7 @@ leaf_outcomes! {
     HardRateLimitModified => NotDerived,
     EconomicPolicyLocked => NotDerived,
     ContextMigrationStarted => NotDerived,
-    OutletRemoved => Unapplied,
+    OutletRemoved => Applied,
     PruningPolicyModified => NotDerived,
     CommitBroadcasted => Unchanged,
     CommitBroadcastPending => Unchanged,
@@ -2493,7 +2504,8 @@ leaf_outcomes! {
 }
 
 /// Each leaf carries a payload no event type decodes, so every applied type
-/// reaches its decoder and is refused with a payload error naming it.
+/// reaches its decoder and is refused with a payload or header error naming
+/// it.
 #[test]
 fn every_event_type_takes_the_outcome_the_table_gives() -> TestResult {
     assert_eq!(LEAF_OUTCOMES.len(), 80);
@@ -2506,7 +2518,12 @@ fn every_event_type_takes_the_outcome_the_table_gives() -> TestResult {
             LeafOutcome::Applied => {
                 let err = refuse(&mut state, &leaf)?;
                 assert!(
-                    matches!(err, GovernanceStateError::Payload { event_type: refused, .. } if refused == event_type),
+                    matches!(
+                        err,
+                        GovernanceStateError::Payload { event_type: refused, .. }
+                            | GovernanceStateError::OutletHeader { event_type: refused, .. }
+                            if refused == event_type
+                    ),
                     "{event_type:?}: {err}"
                 );
             }

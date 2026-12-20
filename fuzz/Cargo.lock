@@ -2640,6 +2640,7 @@ dependencies = [
  "aes-gcm 0.10.3",
  "base64",
  "bs58",
+ "data-encoding",
  "der",
  "ed25519-dalek",
  "getrandom 0.2.17",
