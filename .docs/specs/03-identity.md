@@ -1754,7 +1754,8 @@ pub struct ResolutionSources {
 /// What a service-record read returned (§3.10.13). `Adopted` carries a
 /// `VerifiedServiceRecord`, the type `publish_service_record` takes and the
 /// only value from which a caller reads a record's entries: only verification
-/// under the identifier read and that identity's key state builds one.
+/// under the `ResolvedState` of the identifier read builds one, and a store's
+/// admission returns a distinct type.
 pub enum ServiceRecordVerdict {
     /// The record the reader verified. `record.frame()` gives the signed
     /// frame bytes a node stores. A reader holding a `Contested` resolution
