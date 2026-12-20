@@ -51,7 +51,7 @@ When a peer resolves an identity, the `SCPNode` entries and the fallback set tog
 |------|---------|----------|-----------|
 | `SCPNode` | URL of one node that holds the identity's public records | `NodeNetwork` (`03-identity.md` §3.10.10) | §18.2.1 |
 | `SCPCapabilities` | The identity's self-asserted capability URIs | Discovery Engine (§6.2.2) | ADR-020 |
-| `IdentityPrivateState` | Node URL and derivation id of one node storing identity private-state blobs; the JSON form carries the derivation id as `derivationId`, 64 lowercase hex digits | Identity actor | §3.7 |
+| `IdentityPrivateState` | URL of one node storing identity private-state blobs; every device derives that node's identifier from the URL, so the entry carries no other field (`03-identity.md` §3.7, "Derivation id") | Identity actor | §3.7 |
 | `SCPBroadcastContext` | Broadcast context identifier and relay URLs for author discovery | Discovery Engine | §5.14.11 |
 | `ParticipationStatements` | Where a verifier fetches the identity's participation statements | Participation Admission | §7.3.2.1 |
 | `AttestationRevocations` | Where a verifier checks attestation revocation status | Attestation Verification | §7.4.4 |
