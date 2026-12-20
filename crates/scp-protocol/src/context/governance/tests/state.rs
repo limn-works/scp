@@ -375,6 +375,14 @@ fn genesis_rejects_a_repeated_signer() {
 }
 
 #[test]
+fn genesis_rejects_signers_out_of_ascending_order() {
+    assert!(matches!(
+        GovernanceState::genesis(genesis(threshold(&[A, C], 1))),
+        Err(GovernanceStateError::SignerOrder(signer)) if signer == C
+    ));
+}
+
+#[test]
 fn genesis_rejects_a_malformed_signer() {
     assert!(matches!(
         GovernanceState::genesis(genesis(threshold(&[A, SHORT], 1))),
@@ -1147,6 +1155,20 @@ fn add_signer_adds_a_member_to_the_signer_set() -> TestResult {
     )?)?;
     assert_eq!(state.signers(), &[did(C), did(A), did(B)]);
     assert!(state.holds(B, &Capability::GovernanceVote));
+    Ok(())
+}
+
+/// A, which sorts between C and B, joins the signer set between them, not at
+/// its end.
+#[test]
+fn add_signer_inserts_the_signer_at_its_sorted_position() -> TestResult {
+    let mut state = roster(threshold(&[C, B], 1))?;
+    state.apply_leaf(&executed(
+        3,
+        1,
+        &GovernanceAction::AddSigner { did: did(A) },
+    )?)?;
+    assert_eq!(state.signers(), &[did(C), did(A), did(B)]);
     Ok(())
 }
 
@@ -2051,40 +2073,43 @@ const NO_POLICY_HASH: &str = "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c
 /// strings, each list ascending by its elements' bytes (`[10,…]` before
 /// `[9,…]`).
 const FULL_POLICY_FORM: &str = concat!(
-    r#"{"cost_schedule":{"currency":"USD","per_byte_stored":null,"per_join":null,"#,
-    r#""per_message":"100","per_outlet_call":null,"per_period":{"amount":"500","#,
-    r#""currency":"EUR","period":"Monthly"}},"locked":false,"#,
+    r#"{"cost_schedule":{"currency":"USD","per_byte_stored":"400","per_join":"300","#,
+    r#""per_message":"100","per_outlet_call":"200","per_period":{"amount":"500","#,
+    r#""currency":"EUR","period":"Monthly"}},"locked":true,"#,
     r#""payee":"scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa","#,
     r#""payment_adapters":["lightning","x402"],"pricing_formula":{"base_cost":"10","#,
-    r#""cap":null,"floor":"1","variables":[{"Linear":{"coefficient":"1500000","#,
+    r#""cap":"1000","floor":"1","variables":[{"Linear":{"coefficient":"1500000","#,
     r#""metric":"MemberCount"}},{"Step":{"metric":"TimeOfDay","#,
     r#""thresholds":[[10,"5"],[9,"3"]]}}]}}"#,
 );
 
 /// SHA-256 of [`FULL_POLICY_FORM`], computed outside this crate.
-const FULL_POLICY_HASH: &str = "fd36144c9868352045e92f44771ae3bc627f8aab2e2364ca38d504155c0c3fa7";
+const FULL_POLICY_HASH: &str = "036f44a89d9cb7991983e328db4586d20de535a96233710f9327bc6db12805ff";
 
 /// SHA-256 of the form of `policy(3)`, computed outside this crate.
 const POLICY_3_HASH: &str = "a83f85e6b2662fd0753594596691999ae4b41bf2b783d4b1cb2bc3b8a344a2c7";
 
+/// A policy in which every field holds a value no other field of its type
+/// holds, so a swap of two fields changes the pinned form: `locked` is true,
+/// which a genesis policy may be, and every amount differs.
 fn full_policy() -> EconomicPolicy {
     use crate::economy::types::{
         Coefficient, PricingFormula, PricingMetric, PricingVariable, SubscriptionCost,
         SubscriptionPeriod,
     };
     EconomicPolicy {
-        locked: false,
+        locked: true,
         cost_schedule: CostSchedule {
             currency: CurrencyCode::from("USD"),
             per_message: Some(Amount::new(100)),
-            per_outlet_call: None,
-            per_join: None,
+            per_outlet_call: Some(Amount::new(200)),
+            per_join: Some(Amount::new(300)),
             per_period: Some(SubscriptionCost {
                 amount: Amount::new(500),
                 period: SubscriptionPeriod::Monthly,
                 currency: CurrencyCode::from("EUR"),
             }),
-            per_byte_stored: None,
+            per_byte_stored: Some(Amount::new(400)),
         },
         payment_adapters: vec!["lightning".to_owned(), "x402".to_owned()],
         pricing_formula: Some(PricingFormula {
@@ -2099,7 +2124,7 @@ fn full_policy() -> EconomicPolicy {
                     thresholds: vec![(10, Amount::new(5)), (9, Amount::new(3))],
                 },
             ],
-            cap: None,
+            cap: Some(Amount::new(1_000)),
             floor: Some(Amount::new(1)),
         }),
         payee: did(A),
@@ -2258,6 +2283,7 @@ fn a_payee_that_is_not_an_identifier_has_no_form() {
 fn a_set_economic_policy_with_no_form_is_refused() -> TestResult {
     let mut state = threshold_roster()?;
     let mut unordered = full_policy();
+    unordered.locked = false;
     unordered.payment_adapters.reverse();
     let err = refuse(
         &mut state,
@@ -2271,5 +2297,803 @@ fn a_set_economic_policy_with_no_form_is_refused() -> TestResult {
         err,
         GovernanceStateError::EconomicPolicyForm(EconomicPolicyFormError::ListOrder { .. })
     ));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Every event type takes one outcome (RCTX-062 criterion 9)
+// ---------------------------------------------------------------------------
+
+/// What `apply_leaf` does with a leaf of one event type
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Governance state
+/// every member holds identically", step 3, and "Which leaves are governance
+/// leaves").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeafOutcome {
+    /// The leaf changes the state.
+    Applied,
+    /// Refused with `GovernanceStateError::Unapplied`.
+    Unapplied,
+    /// Refused with `GovernanceStateError::NotDerived`.
+    NotDerived,
+    /// The state is unchanged.
+    Unchanged,
+}
+
+/// Builds the table of every `EventType` variant and a match over the same
+/// rows. The match has no catch-all arm, so a new variant does not compile
+/// until the table lists it, and the table then holds it too.
+macro_rules! leaf_outcomes {
+    ($($variant:ident => $outcome:ident,)*) => {
+        const LEAF_OUTCOMES: &[(EventType, LeafOutcome)] =
+            &[$((EventType::$variant, LeafOutcome::$outcome)),*];
+
+        const fn expected_outcome(event_type: EventType) -> LeafOutcome {
+            match event_type {
+                $(EventType::$variant => LeafOutcome::$outcome,)*
+            }
+        }
+    };
+}
+
+leaf_outcomes! {
+    ContextCreated => Unchanged,
+    ContextClosing => Unchanged,
+    ContextClosed => Unchanged,
+    ContextExpired => Applied,
+    MemberJoined => Applied,
+    MemberLeft => Applied,
+    RoleAssigned => NotDerived,
+    TokenRevoked => Unapplied,
+    MessageSent => Unchanged,
+    OutletRegistered => Unapplied,
+    OutletUpdated => Unapplied,
+    OutletInvoked => Unchanged,
+    OutletVerified => Unchanged,
+    OutletInterfaceEstablished => Unchanged,
+    GovernanceAction => Unchanged,
+    ConsistencyCheckpoint => Unchanged,
+    AbsenceProofRequested => Unchanged,
+    MemberBlocked => NotDerived,
+    KeyEpochAdvance => Unchanged,
+    MediaSessionStarted => Unchanged,
+    MediaSessionEnded => Unchanged,
+    PaymentReceived => Unchanged,
+    EconomicPolicyChanged => NotDerived,
+    EconomicPolicyApplied => NotDerived,
+    SpendingUcanGranted => Unchanged,
+    SpendingUcanRevoked => Unchanged,
+    GovernanceProposalCreated => Unchanged,
+    GovernanceVoteCast => Unchanged,
+    GovernanceVoteWithdrawn => Unchanged,
+    GovernanceProposalResolved => Unchanged,
+    GovernanceConflictDetected => Unchanged,
+    GovernanceConflictResolved => Unchanged,
+    GovernanceDeadlockRecovery => Unchanged,
+    GovernanceActionExecuted => Applied,
+    ProvenanceAttached => Unchanged,
+    ProvenanceReceived => Unchanged,
+    AdminTransferred => NotDerived,
+    CeilingModified => NotDerived,
+    CeilingModificationPending => Unapplied,
+    ThresholdModified => NotDerived,
+    SignerAdded => NotDerived,
+    SignerRemoved => NotDerived,
+    ChildContextCreated => Unchanged,
+    ContextPromoted => NotDerived,
+    ContentKeysRotated => Unchanged,
+    MemberReset => Applied,
+    MemberSuspended => NotDerived,
+    MemberSuspendedAll => NotDerived,
+    MemberUnblocked => NotDerived,
+    AccessRestored => NotDerived,
+    GovernanceReconfigured => NotDerived,
+    GovernanceFreezeExpired => Unchanged,
+    HardRateLimitModified => Unchanged,
+    EconomicPolicyLocked => NotDerived,
+    ContextMigrationStarted => Unchanged,
+    OutletRemoved => Unapplied,
+    PruningPolicyModified => Unchanged,
+    CommitBroadcasted => Unchanged,
+    CommitBroadcastPending => Unchanged,
+    ContextTombstoned => Unchanged,
+    ContextMigrationCancelled => Unchanged,
+    TtlExtended => Applied,
+    TtlExtensionRejected => Unchanged,
+    AccessRevoked => NotDerived,
+    SpendApproved => Unchanged,
+    PaymentCaptureFailed => Unchanged,
+    ConsequenceTriggered => Unchanged,
+    ConsequenceEnforced => NotDerived,
+    ConsequenceEnforcementFailed => Unchanged,
+    ConsequenceEscalatedToSuspendAll => NotDerived,
+    CommitBroadcastSucceeded => Unchanged,
+    CommitBroadcastFailed => Unchanged,
+    RecoveryEpochAdvanced => Unchanged,
+    AppBound => Unchanged,
+    AppUnbound => Unchanged,
+    CrossContextOutletInvoked => Unchanged,
+    CrossContextDivergenceMarker => Unchanged,
+    PseudonymRotationPolicyModified => NotDerived,
+}
+
+/// Each leaf carries a payload no event type decodes, so an applied type
+/// other than `ContextExpired`, which reads no payload, reaches its decoder
+/// and is refused with a payload error naming it.
+#[test]
+fn every_event_type_takes_the_outcome_the_table_gives() -> TestResult {
+    assert_eq!(LEAF_OUTCOMES.len(), 78);
+    for &(event_type, outcome) in LEAF_OUTCOMES {
+        assert_eq!(expected_outcome(event_type), outcome);
+        let mut state = threshold_roster()?;
+        let before = state.clone();
+        let leaf = leaf(event_type, 3, EventPayload { data: vec![0xc1] })?;
+        match outcome {
+            LeafOutcome::Applied if event_type == EventType::ContextExpired => {
+                state.apply_leaf(&leaf)?;
+                assert_eq!(state.closed_at(), Some(3));
+            }
+            LeafOutcome::Applied => {
+                let err = refuse(&mut state, &leaf)?;
+                assert!(
+                    matches!(err, GovernanceStateError::Payload { event_type: refused, .. } if refused == event_type),
+                    "{event_type:?}: {err}"
+                );
+            }
+            LeafOutcome::Unapplied => {
+                let err = refuse(&mut state, &leaf)?;
+                assert!(
+                    matches!(err, GovernanceStateError::Unapplied(refused) if refused == event_type),
+                    "{event_type:?}: {err}"
+                );
+            }
+            LeafOutcome::NotDerived => {
+                let err = refuse(&mut state, &leaf)?;
+                assert!(
+                    matches!(err, GovernanceStateError::NotDerived(refused) if refused == event_type),
+                    "{event_type:?}: {err}"
+                );
+            }
+            LeafOutcome::Unchanged => {
+                state.apply_leaf(&leaf)?;
+                assert_eq!(state, before, "{event_type:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Refusals the state's own fields decide (RCTX-062 criteria 5, 6, 7 and 10)
+// ---------------------------------------------------------------------------
+
+/// The roster of [`roster`] in a context with no TTL deadline.
+fn no_ttl_roster() -> BoxResult<GovernanceState> {
+    let mut values = genesis(threshold(&[C, A], 1));
+    values.ttl_deadline = None;
+    Ok(GovernanceState::from_leaves(
+        values,
+        &[
+            joined(0, A, "admin")?,
+            joined(1, B, "member")?,
+            joined(2, C, "voter")?,
+        ],
+    )?)
+}
+
+#[test]
+fn every_applied_leaf_after_a_close_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&executed(
+        3,
+        1,
+        &GovernanceAction::CloseContext { reason: None },
+    )?)?;
+    for leaf in [
+        joined(4, D, "member")?,
+        left(4, B, "member")?,
+        reset(4, B)?,
+        ttl_extended(4, TTL, 5_000)?,
+        executed(4, 2, &GovernanceAction::RotateContentKeys { reason: None })?,
+        leaf(EventType::ContextExpired, 4, EventPayload::default())?,
+    ] {
+        let err = refuse(&mut state, &leaf)?;
+        assert!(
+            matches!(err, GovernanceStateError::AlreadyClosed { closed_at: 3 }),
+            "{:?}: {err}",
+            leaf.event_type()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn context_expired_without_a_ttl_deadline_is_refused() -> TestResult {
+    let mut state = no_ttl_roster()?;
+    let err = refuse(
+        &mut state,
+        &leaf(EventType::ContextExpired, 3, EventPayload::default())?,
+    )?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::NoTtlDeadline {
+            event_type: EventType::ContextExpired
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn promote_context_without_a_ttl_deadline_is_refused() -> TestResult {
+    let mut state = no_ttl_roster()?;
+    let err = refuse(
+        &mut state,
+        &executed(3, 1, &GovernanceAction::PromoteContext)?,
+    )?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::NoTtlDeadline {
+            event_type: EventType::GovernanceActionExecuted
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_second_promote_context_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&executed(3, 1, &GovernanceAction::PromoteContext)?)?;
+    let err = refuse(
+        &mut state,
+        &executed(4, 2, &GovernanceAction::PromoteContext)?,
+    )?;
+    assert!(matches!(err, GovernanceStateError::NoTtlDeadline { .. }));
+    Ok(())
+}
+
+#[test]
+fn ttl_extended_after_a_promotion_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&executed(3, 1, &GovernanceAction::PromoteContext)?)?;
+    let err = refuse(&mut state, &ttl_extended(4, TTL, 5_000)?)?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::TtlMismatch {
+            held: None,
+            leaf_old: TTL
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_reset_counter_at_the_floor_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&requested_reset(3, B, 12)?)?;
+    let err = refuse(&mut state, &requested_reset(4, B, 12)?)?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::ResetCounterNotAboveFloor {
+            ref member,
+            floor: 12,
+            counter: 12
+        } if member == B
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_reset_counter_below_the_floor_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&requested_reset(3, B, 12)?)?;
+    let err = refuse(&mut state, &requested_reset(4, B, 11)?)?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::ResetCounterNotAboveFloor {
+            floor: 12,
+            counter: 11,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_reset_counter_of_zero_at_the_join_floor_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    let err = refuse(&mut state, &requested_reset(3, B, 0)?)?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::ResetCounterNotAboveFloor {
+            floor: 0,
+            counter: 0,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn from_leaves_refuses_a_repeated_sequence() -> TestResult {
+    let leaves = vec![joined(0, A, "admin")?, joined(0, B, "member")?];
+    assert!(matches!(
+        GovernanceState::from_leaves(genesis(majority()), &leaves),
+        Err(GovernanceStateError::SequenceNotIncreasing {
+            previous: 0,
+            sequence: 0
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn from_leaves_refuses_a_sequence_that_goes_back() -> TestResult {
+    let leaves = vec![joined(2, A, "admin")?, joined(1, B, "member")?];
+    assert!(matches!(
+        GovernanceState::from_leaves(genesis(majority()), &leaves),
+        Err(GovernanceStateError::SequenceNotIncreasing {
+            previous: 2,
+            sequence: 1
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn an_executed_lock_economic_policy_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    let err = refuse(
+        &mut state,
+        &executed(3, 1, &GovernanceAction::LockEconomicPolicy)?,
+    )?;
+    assert!(matches!(err, GovernanceStateError::LockEconomicPolicy));
+    Ok(())
+}
+
+#[test]
+fn set_economic_policy_while_the_policy_in_effect_is_locked_is_refused() -> TestResult {
+    let mut values = genesis(threshold(&[C, A], 1));
+    values.economic_policy = Some(full_policy());
+    let mut state = GovernanceState::from_leaves(
+        values,
+        &[
+            joined(0, A, "admin")?,
+            joined(1, B, "member")?,
+            joined(2, C, "voter")?,
+        ],
+    )?;
+    let err = refuse(
+        &mut state,
+        &executed(
+            3,
+            1,
+            &GovernanceAction::SetEconomicPolicy { policy: policy(3) },
+        )?,
+    )?;
+    assert!(matches!(err, GovernanceStateError::EconomicPolicyLocked));
+    Ok(())
+}
+
+#[test]
+fn set_economic_policy_that_sets_the_lock_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    let mut locking = policy(3);
+    locking.locked = true;
+    let err = refuse(
+        &mut state,
+        &executed(
+            3,
+            1,
+            &GovernanceAction::SetEconomicPolicy { policy: locking },
+        )?,
+    )?;
+    assert!(matches!(err, GovernanceStateError::NewEconomicPolicyLocked));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A role change writes only the assignment (RCTX-062 criterion 12)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_role_changes_keep_a_suspension() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&executed(
+        3,
+        1,
+        &GovernanceAction::SuspendCapability {
+            did: did(B),
+            capabilities: vec![Capability::MessagesWrite],
+        },
+    )?)?;
+    state.apply_leaf(&executed(4, 2, &change_role(B, "observer"))?)?;
+    state.apply_leaf(&executed(5, 3, &change_role(B, "member"))?)?;
+    assert_eq!(state.members().get(B).map(String::as_str), Some("member"));
+    assert_eq!(
+        state.suspended(B),
+        Some(&caps(&[Capability::MessagesWrite]))
+    );
+    assert!(!state.holds(B, &Capability::MessagesWrite));
+    Ok(())
+}
+
+#[test]
+fn two_role_changes_keep_a_suspension_in_the_context_role_state() -> TestResult {
+    let mut roles = ContextRoleState::new(
+        "ctx-red-002",
+        A,
+        ceiling(),
+        Vec::new(),
+        &scp_clock::SystemClock,
+    )?;
+    roles.suspend_capabilities(A, [Capability::MessagesWrite])?;
+    roles.system_assign_role(A, "observer", &scp_clock::SystemClock)?;
+    roles.system_assign_role(A, "member", &scp_clock::SystemClock)?;
+    assert!(!roles.member_has_capability(A, &Capability::MessagesWrite));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Signers in order, role names once (RCTX-062 criterion 11)
+// ---------------------------------------------------------------------------
+
+fn reviewer() -> RoleDefinition {
+    RoleDefinition {
+        name: "reviewer".to_owned(),
+        capabilities: HashSet::from([Capability::MessagesRead]),
+    }
+}
+
+#[test]
+fn genesis_rejects_a_repeated_custom_role_name() {
+    let mut values = genesis(majority());
+    values.custom_roles = vec![reviewer(), reviewer()];
+    assert!(matches!(
+        GovernanceState::genesis(values),
+        Err(GovernanceStateError::Role(RoleError::DuplicateRoleName(name))) if name == "reviewer"
+    ));
+}
+
+#[test]
+fn context_role_state_rejects_a_repeated_custom_role_name() {
+    assert!(matches!(
+        ContextRoleState::new(
+            "ctx-roles",
+            A,
+            ceiling(),
+            vec![reviewer(), reviewer()],
+            &scp_clock::SystemClock,
+        ),
+        Err(RoleError::DuplicateRoleName(name)) if name == "reviewer"
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Refusals and orders with no test before fix round 1
+// ---------------------------------------------------------------------------
+
+#[test]
+fn modify_ceiling_with_a_malformed_entry_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    let err = refuse(
+        &mut state,
+        &executed(
+            3,
+            1,
+            &GovernanceAction::ModifyCeiling {
+                new_ceiling: vec![
+                    Capability::GovernanceVote,
+                    Capability::Custom("Not An Entry".to_owned()),
+                ],
+            },
+        )?,
+    )?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::Role(RoleError::InvalidCeilingCategory(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn genesis_rejects_a_threshold_of_zero() {
+    assert!(matches!(
+        GovernanceState::genesis(genesis(threshold(&[C, A], 0))),
+        Err(GovernanceStateError::SignerCounts(
+            RoleStateError::ThresholdOutOfRange { threshold: 0, .. }
+        ))
+    ));
+}
+
+#[test]
+fn modify_threshold_to_zero_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    let err = refuse(
+        &mut state,
+        &executed(
+            3,
+            1,
+            &GovernanceAction::ModifyThreshold { new_threshold: 0 },
+        )?,
+    )?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::SignerCounts(RoleStateError::ThresholdOutOfRange {
+            threshold: 0,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn reduce_threshold_to_zero_is_refused() -> TestResult {
+    let mut state = threshold_roster()?;
+    let err = refuse(
+        &mut state,
+        &executed(
+            3,
+            1,
+            &reconfigure(vec![GovernanceReconfigAction::ReduceThreshold {
+                new_threshold: 0,
+            }]),
+        )?,
+    )?;
+    assert!(matches!(
+        err,
+        GovernanceStateError::SignerCounts(RoleStateError::ThresholdOutOfRange {
+            threshold: 0,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn modify_pseudonym_rotation_policy_to_none_clears_the_policy() -> TestResult {
+    let mut values = genesis(threshold(&[C, A], 1));
+    values.pseudonym_rotation = Some(PseudonymRotationPolicy {
+        interval_secs: None,
+        on_membership_change: true,
+    });
+    let mut state = GovernanceState::genesis(values)?;
+    state.apply_leaf(&joined(0, A, "admin")?)?;
+    state.apply_leaf(&executed(
+        1,
+        1,
+        &GovernanceAction::ModifyPseudonymRotationPolicy { new_policy: None },
+    )?)?;
+    assert_eq!(state.pseudonym_rotation(), None);
+    Ok(())
+}
+
+#[test]
+fn reconfigure_governance_applies_the_last_of_two_threshold_changes() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&executed(
+        3,
+        1,
+        &reconfigure(vec![
+            GovernanceReconfigAction::ReduceThreshold { new_threshold: 1 },
+            GovernanceReconfigAction::ReduceThreshold { new_threshold: 2 },
+        ]),
+    )?)?;
+    assert_eq!(state.model(), &threshold(&[C, A], 2));
+    Ok(())
+}
+
+#[test]
+fn a_later_access_action_raises_the_access_key() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&executed(
+        3,
+        1,
+        &GovernanceAction::RevokeAccess {
+            did: did(B),
+            access: AccessScope::Both,
+        },
+    )?)?;
+    state.apply_leaf(&executed(
+        4,
+        2,
+        &GovernanceAction::RevokeAccess {
+            did: did(B),
+            access: AccessScope::Write,
+        },
+    )?)?;
+    let restore = GovernanceAction::RestoreAccess {
+        did: did(B),
+        capabilities: vec![Capability::MessagesRead],
+    };
+    assert_eq!(
+        state.conflicts(&restore, 3),
+        Some(changed(access_key(B), 4))
+    );
+    Ok(())
+}
+
+#[test]
+fn rule_one_reports_the_first_key_of_conflict_keys() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&executed(3, 1, &change_role(B, "voter"))?)?;
+    let remove = GovernanceAction::RemoveMember {
+        did: did(B),
+        reason: None,
+    };
+    assert_eq!(state.change_seq(&member_key(B)), Some(1));
+    assert_eq!(state.conflicts(&remove, 1), Some(changed(role_key(B), 3)));
+    Ok(())
+}
+
+#[test]
+fn a_currency_code_with_a_control_byte_has_no_form() {
+    let mut policy = full_policy();
+    policy.cost_schedule.currency = CurrencyCode::new(*b"U\x01D\0");
+    assert_eq!(
+        form_error(policy),
+        Some(EconomicPolicyFormError::CurrencyCode(*b"U\x01D\0"))
+    );
+}
+
+#[test]
+fn a_currency_code_with_a_space_has_no_form() {
+    let mut policy = full_policy();
+    policy.cost_schedule.currency = CurrencyCode::new(*b"US D");
+    assert_eq!(
+        form_error(policy),
+        Some(EconomicPolicyFormError::CurrencyCode(*b"US D"))
+    );
+}
+
+#[test]
+fn suspending_a_capability_already_suspended_reports_no_change() -> TestResult {
+    let state = threshold_roster()?;
+    let roster = GovernanceRoster {
+        members: &state.members,
+        model: &state.model,
+    };
+    let mut suspended = HashMap::new();
+    assert!(suspend_member(
+        &roster,
+        &mut suspended,
+        B,
+        [Capability::MessagesWrite]
+    )?);
+    assert!(!suspend_member(
+        &roster,
+        &mut suspended,
+        B,
+        [Capability::MessagesWrite]
+    )?);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// One access:X key (RCTX-062 criterion 4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_restore_anchored_before_a_later_block_conflicts() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&executed(
+        10,
+        1,
+        &GovernanceAction::RevokeAccess {
+            did: did(B),
+            access: AccessScope::Write,
+        },
+    )?)?;
+    state.apply_leaf(&executed(
+        12,
+        2,
+        &GovernanceAction::SuspendAccess { did: did(B) },
+    )?)?;
+    let restore = GovernanceAction::RestoreAccess {
+        did: did(B),
+        capabilities: vec![Capability::MessagesRead, Capability::MessagesWrite],
+    };
+    assert_eq!(
+        state.conflicts(&restore, 11),
+        Some(changed(access_key(B), 12))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_restore_anchored_before_a_later_capability_suspension_conflicts() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&executed(
+        12,
+        1,
+        &GovernanceAction::SuspendCapability {
+            did: did(B),
+            capabilities: vec![Capability::GovernanceVote],
+        },
+    )?)?;
+    let restore = GovernanceAction::RestoreAccess {
+        did: did(B),
+        capabilities: vec![Capability::GovernanceVote],
+    };
+    assert_eq!(
+        state.conflicts(&restore, 11),
+        Some(changed(access_key(B), 12))
+    );
+    Ok(())
+}
+
+/// The `change_seq` entries of [`threshold_roster`]: each member's
+/// `member:X` at its join.
+fn roster_keys() -> BTreeMap<GovernanceConflictKey, u64> {
+    BTreeMap::from([(member_key(A), 0), (member_key(B), 1), (member_key(C), 2)])
+}
+
+#[test]
+fn each_keyed_action_sets_exactly_its_keys() -> TestResult {
+    for (action, keys) in [
+        (change_role(B, "observer"), vec![role_key(B)]),
+        (
+            GovernanceAction::RemoveMember {
+                did: did(B),
+                reason: None,
+            },
+            vec![role_key(B), member_key(B)],
+        ),
+        (add_member(D), vec![member_key(D)]),
+        (
+            GovernanceAction::ModifyCeiling {
+                new_ceiling: vec![Capability::MessagesRead, Capability::GovernanceVote],
+            },
+            vec![GovernanceConflictKey::Ceiling],
+        ),
+        (
+            GovernanceAction::SuspendCapability {
+                did: did(B),
+                capabilities: vec![Capability::GovernanceVote],
+            },
+            vec![access_key(B)],
+        ),
+        (
+            GovernanceAction::SuspendAccess { did: did(B) },
+            vec![access_key(B)],
+        ),
+        (
+            GovernanceAction::RevokeAccess {
+                did: did(B),
+                access: AccessScope::Read,
+            },
+            vec![access_key(B)],
+        ),
+        (
+            GovernanceAction::RestoreAccess {
+                did: did(B),
+                capabilities: vec![Capability::GovernanceVote],
+            },
+            vec![access_key(B)],
+        ),
+    ] {
+        let mut state = threshold_roster()?;
+        state.apply_leaf(&executed(3, 1, &action)?)?;
+        let mut expected = roster_keys();
+        for key in keys {
+            expected.insert(key, 3);
+        }
+        assert_eq!(state.change_seqs(), &expected, "{}", action.variant_name());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_departure_drops_the_role_and_access_keys_and_keeps_the_member_key() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&executed(
+        3,
+        1,
+        &GovernanceAction::SuspendAccess { did: did(B) },
+    )?)?;
+    state.apply_leaf(&executed(4, 2, &change_role(B, "observer"))?)?;
+    state.apply_leaf(&left(5, B, "observer")?)?;
+    let mut expected = roster_keys();
+    expected.insert(member_key(B), 5);
+    assert_eq!(state.change_seqs(), &expected);
     Ok(())
 }
