@@ -411,6 +411,14 @@ mod live {
         tv.set_item("description", "test vector").unwrap();
         let tv_list = PyList::new(py, &[tv]).unwrap();
         reg.set_item("test_vectors", tv_list).unwrap();
+        // The five terms §5.4.1 makes the caller choose.
+        reg.set_item("kind", "Action").unwrap();
+        reg.set_item("implementation_hash", "ab".repeat(32))
+            .unwrap();
+        reg.set_item("reads_context", PyList::empty(py)).unwrap();
+        reg.set_item("declared_capabilities", PyList::empty(py))
+            .unwrap();
+        reg.set_item("message_catalog", PyList::empty(py)).unwrap();
         reg
     }
 

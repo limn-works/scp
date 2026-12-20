@@ -109,14 +109,27 @@ def catalog_mp(entries):
     )
 
 
-def schema_mp(obj):
+def schema_mp(input_text, output_text, aggregate_text):
     # OutletSchema is [input, output, aggregate], an absent aggregate nil.
     return (
         b"\x93"
-        + enc(obj["input"])
-        + enc(obj["output"])
-        + (enc(obj["aggregate"]) if "aggregate" in obj else b"\xc0")
+        + enc(parse(input_text))
+        + enc(parse(output_text))
+        + (b"\xc0" if aggregate_text is None else enc(parse(aggregate_text)))
     )
+
+
+def schema_case(name, input_text, output_text, aggregate_text):
+    mp = schema_mp(input_text, output_text, aggregate_text)
+    return mp, {
+        "name": name,
+        "term": "schema",
+        "input_schema": input_text,
+        "output_schema": output_text,
+        "aggregate_schema": aggregate_text,
+        "messagepack": mp.hex(),
+        "hash": hashlib.sha256(mp).hexdigest(),
+    }
 
 
 LONG = (
@@ -141,14 +154,15 @@ catalogs = [
         ),
     ),
 ]
-schema_text = (
-    '{"input":{"type":"object","properties":{"zeta":{"type":"string","maxLength":40},'
+schema_texts = (
+    '{"type":"object","properties":{"zeta":{"type":"string","maxLength":40},'
     '"alpha":{"type":"integer","minimum":-9223372036854775808,"maximum":18446744073709551615}},'
     '"required":["zeta","alpha"],"additionalProperties":false,"x-indexed":true,'
-    '"x-nullable":null,"x-scale":0.5,"x-label":"' + LABEL + '"},'
-    '"output":{"type":"object","properties":{"ok":{"type":"boolean"},"count":{"type":"integer","minimum":-1}}},'
-    '"aggregate":{"type":"object","properties":{"total":{"type":"integer","maximum":300}}}}'
+    '"x-nullable":null,"x-scale":0.5,"x-label":"' + LABEL + '"}',
+    '{"type":"object","properties":{"ok":{"type":"boolean"},"count":{"type":"integer","minimum":-1}}}',
+    '{"type":"object","properties":{"total":{"type":"integer","maximum":300}}}',
 )
+OUTPUT_TEXT = '{"type":"object"}'
 numbers = [
     ("number-1", "1"),
     ("number-1.0", "1.0"),
@@ -180,32 +194,23 @@ for name, text in catalogs:
         {
             "name": name,
             "term": "catalog",
-            "input": text,
+            "catalog": text,
             "messagepack": mp.hex(),
             "hash": hashlib.sha256(mp).hexdigest(),
         }
     )
-mp = schema_mp(parse(schema_text))
-cases.append(
-    {
-        "name": "schema-nontrivial",
-        "term": "schema",
-        "input": schema_text,
-        "messagepack": mp.hex(),
-        "hash": hashlib.sha256(mp).hexdigest(),
-    }
-)
+cases.append(schema_case("schema-nontrivial", *schema_texts)[1])
 # Each literal sits under the keyword "x" of an input schema that the
 # registration checks accept: an object type, and two properties on one side.
 STRING_PROP = "81" + "a474797065" + "a6737472696e67"  # {"type":"string"}
 OBJECT_TYPE = "a474797065" + "a66f626a656374"  # "type": "object"
 for name, lit in numbers:
     text = (
-        '{"input":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"x":'
+        '{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"x":'
         + lit
-        + '},"output":{"type":"object"}}'
+        + "}"
     )
-    mp = schema_mp(parse(text))
+    mp, case = schema_case(name, text, OUTPUT_TEXT, None)
     # input map: "properties" < "type" < "x" by UTF-8 bytes.
     input_hex = (
         "83"
@@ -221,15 +226,7 @@ for name, lit in numbers:
     )
     expected = "93" + input_hex + "81" + OBJECT_TYPE + "c0"
     assert mp.hex() == expected, (lit, mp.hex(), expected)
-    cases.append(
-        {
-            "name": name,
-            "term": "schema",
-            "input": text,
-            "messagepack": mp.hex(),
-            "hash": hashlib.sha256(mp).hexdigest(),
-        }
-    )
+    cases.append(case)
 
 assert catalog_mp(json.loads(catalogs[2][1])).hex().count("da012c") == 1
 out = {

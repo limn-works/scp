@@ -38,7 +38,7 @@ async function main(): Promise<void> {
     const weatherOutlet: OutletDefinition = defineOutletDefinition({
       name: "weather",
       description: "Get current weather for a city",
-      kind: "action",
+      kind: "Action",
       readsContext: new Set(),
       declaredCapabilities: [],
       messageCatalog: [],

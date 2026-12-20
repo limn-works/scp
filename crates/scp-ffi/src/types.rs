@@ -142,22 +142,8 @@ fn py_any_to_json(obj: &Bound<'_, PyAny>, depth: usize) -> Result<Value, ScpPyEr
             });
     }
 
-    // A Python int is a JSON integer literal. Spec 05 §5.4.1 reads one in
-    // −2^63 to 2^64 − 1 as the integer it denotes and one outside that range
-    // as the IEEE 754 double nearest it, which `int.__float__` returns.
     if obj.is_instance_of::<PyInt>() {
-        if let Ok(i) = obj.extract::<i64>() {
-            return Ok(Value::Number(serde_json::Number::from(i)));
-        }
-        if let Ok(u) = obj.extract::<u64>() {
-            return Ok(Value::Number(serde_json::Number::from(u)));
-        }
-        let f: f64 = obj.extract().map_err(|e| {
-            ScpPyError::validation(format!("integer is beyond the range of a double: {e}"))
-        })?;
-        return serde_json::Number::from_f64(f)
-            .map(Value::Number)
-            .ok_or_else(|| ScpPyError::validation(format!("integer {f} is not a finite double")));
+        return py_int_to_json(obj);
     }
 
     if obj.is_instance_of::<PyDict>() {
@@ -183,14 +169,44 @@ fn py_any_to_json(obj: &Bound<'_, PyAny>, depth: usize) -> Result<Value, ScpPyEr
         return Ok(Value::Array(arr));
     }
 
+    // An integer type that is not an `int` subclass, such as `numpy.int64`,
+    // converts through `__index__`, the protocol Python's own `int()`,
+    // `range` and slicing use for "an integer".
+    if obj.hasattr("__index__").unwrap_or(false) {
+        let index = obj
+            .call_method0("__index__")
+            .map_err(|e| ScpPyError::validation(format!("__index__ failed: {e}")))?;
+        if index.is_instance_of::<PyInt>() {
+            return py_int_to_json(&index);
+        }
+    }
+
     let type_name = obj
         .get_type()
         .name()
         .map_or_else(|_| "<unknown>".to_owned(), |n| n.to_string());
     Err(ScpPyError::validation(format!(
         "unsupported Python type for JSON conversion: {type_name} — \
-         only str, int, float, bool, None, list, and dict are supported",
+         only str, int (or a type with __index__), float, bool, None, list, and dict are supported",
     )))
+}
+
+/// A Python int as a JSON integer literal. Spec 05 §5.4.1 reads one in
+/// −2^63 to 2^64 − 1 as the integer it denotes and one outside that range as
+/// the IEEE 754 double nearest it, which `int.__float__` returns.
+fn py_int_to_json(int: &Bound<'_, PyAny>) -> Result<Value, ScpPyError> {
+    if let Ok(i) = int.extract::<i64>() {
+        return Ok(Value::Number(serde_json::Number::from(i)));
+    }
+    if let Ok(u) = int.extract::<u64>() {
+        return Ok(Value::Number(serde_json::Number::from(u)));
+    }
+    let f: f64 = int.extract().map_err(|e| {
+        ScpPyError::validation(format!("integer is beyond the range of a double: {e}"))
+    })?;
+    serde_json::Number::from_f64(f)
+        .map(Value::Number)
+        .ok_or_else(|| ScpPyError::validation(format!("integer {f} is not a finite double")))
 }
 
 // ---------------------------------------------------------------------------
@@ -346,6 +362,20 @@ mod tests {
         assert_eq!(
             converted_int_bytes("2**64 - 1"),
             [0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+        );
+    }
+
+    // An object with `__index__` that is no `int` subclass converts as the
+    // integer `__index__` returns, under the same number rule.
+    #[test]
+    fn an_object_with_index_converts_as_its_integer() {
+        assert_eq!(
+            converted_int_bytes("type('I', (), {'__index__': lambda self: 2**64 - 1})()"),
+            [0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+        );
+        assert_eq!(
+            converted_int_bytes("type('I', (), {'__index__': lambda self: -5})()"),
+            [0xfb]
         );
     }
 

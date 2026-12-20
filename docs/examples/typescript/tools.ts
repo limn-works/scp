@@ -85,7 +85,7 @@ export async function toolsExample(
     const calculator: OutletDefinition = defineOutletDefinition({
       name: "calculator",
       description: "A simple arithmetic calculator",
-      kind: "query",
+      kind: "Query",
       // The calculator reads no context content, exercises no capability
       // through the invoker's handle, and has no message catalog.
       readsContext: new Set(),

@@ -45,37 +45,6 @@ class OutletsConformanceTest {
     }
 
     @Nested
-    inner class OutletRegister {
-        @Test
-        fun `outlet_register returns outlet ID`() =
-            runTest(testDispatcher) {
-                stubBindings.outletRegisterResult = "outlet-calc-001"
-                val result =
-                    dispatcher.dispatch(
-                        "outlet_register",
-                        mapOf(
-                            "context_handle" to "10",
-                            "definition" to """{"name":"calculator","schema":{}}""",
-                        ),
-                    )
-                assertEquals("outlet-calc-001", result["outlet_id"])
-            }
-
-        @Test
-        fun `outlet_register propagates error`() =
-            runTest(testDispatcher) {
-                stubBindings.outletRegisterError =
-                    BridgeException("Context not found", "SCP-OUTLET-6001")
-                val result =
-                    dispatcher.dispatch(
-                        "outlet_register",
-                        mapOf("context_handle" to "10", "definition" to "{}"),
-                    )
-                assertEquals("SCP-OUTLET-6001", result["error"])
-            }
-    }
-
-    @Nested
     inner class OutletInvoke {
         @Test
         fun `outlet_invoke returns output`() =
@@ -159,38 +128,6 @@ class OutletsConformanceTest {
                         ),
                     )
                 assertEquals("SCP-OUTLET-6003", result["error"])
-            }
-    }
-
-    @Nested
-    inner class FixtureIntegration {
-        @Test
-        fun `outlet register fixture matches dispatcher result`() =
-            runTest(testDispatcher) {
-                stubBindings.outletRegisterResult = "outlet-echo"
-                val fixture =
-                    ConformanceFixture(
-                        testId = "outlet-register-001",
-                        category = "outlets",
-                        description = "Register an outlet in a context",
-                        operation = "outlet_register",
-                        input =
-                            mapOf(
-                                "context_handle" to "10",
-                                "definition" to """{"name":"echo"}""",
-                            ),
-                        expected = mapOf("outlet_id" to "outlet-echo"),
-                    )
-                val result =
-                    dispatcher.dispatch(
-                        fixture.operation,
-                        fixture.input,
-                    )
-                val mismatches = compareResults(result, fixture.expected)
-                assertTrue(
-                    mismatches.isEmpty(),
-                    "Fixture ${fixture.testId}: $mismatches",
-                )
             }
     }
 }

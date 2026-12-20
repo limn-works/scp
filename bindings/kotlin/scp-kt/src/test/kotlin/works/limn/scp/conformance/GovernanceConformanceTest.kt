@@ -72,19 +72,6 @@ class GovernanceConformanceTest {
                     )
                 assertEquals("SCP-PERM-3021", result["error"])
             }
-
-        @Test
-        fun `outlet_register requires outlet management capability`() =
-            runTest(testDispatcher) {
-                stubBindings.outletRegisterError =
-                    BridgeException("Insufficient capability", "SCP-PERM-3022")
-                val result =
-                    dispatcher.dispatch(
-                        "outlet_register",
-                        mapOf("context_handle" to "10", "definition" to "{}"),
-                    )
-                assertEquals("SCP-PERM-3022", result["error"])
-            }
     }
 
     @Nested

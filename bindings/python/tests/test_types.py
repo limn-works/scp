@@ -352,7 +352,7 @@ class TestOutletDefinition:
         assert payload == {
             "name": "recipe_search",
             "description": "Search recipes",
-            "kind": "query",
+            "kind": "Query",
             "reads_context": ["messages", "outlet_registry"],
             "declared_capabilities": ["messages:read"],
             "message_catalog": [
@@ -408,12 +408,13 @@ class TestOutletDefinition:
     def test_outlet_kind_parse(self) -> None:
         from scp_sdk.errors import ValidationError
 
-        assert OutletKind.parse("query") is OutletKind.Query
-        assert OutletKind.parse("action") is OutletKind.Action
+        assert OutletKind.parse("Query") is OutletKind.Query
+        assert OutletKind.parse("Action") is OutletKind.Action
         assert OutletKind.parse(OutletKind.Query) is OutletKind.Query
-        with pytest.raises(ValidationError) as excinfo:
-            OutletKind.parse("bogus")
-        assert excinfo.value.code == "SCP-VALID-7050"
+        for other in ("bogus", "query", "action"):
+            with pytest.raises(ValidationError) as excinfo:
+                OutletKind.parse(other)
+            assert excinfo.value.code == "SCP-VALID-7050"
 
     async def test_outlet_register_accepts_typed_definition(self) -> None:
         from unittest.mock import MagicMock

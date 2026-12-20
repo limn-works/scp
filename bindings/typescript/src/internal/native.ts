@@ -77,7 +77,17 @@ export function toNapiOutletDefinition(definition: OutletDefinition) {
         ? undefined
         : JSON.stringify(definition.aggregateSchema),
     operatorDid: definition.operator,
-    testVectorsJson: definition.testVectors ? JSON.stringify(definition.testVectors) : undefined,
+    // A test vector crosses in the spec 05 §5.4.1 field names; the protocol
+    // type refuses any other field, so `expectedOutput` must not reach it.
+    testVectorsJson: definition.testVectors
+      ? JSON.stringify(
+          definition.testVectors.map((vector) => ({
+            input: vector.input,
+            expected_output: vector.expectedOutput,
+            description: vector.description,
+          })),
+        )
+      : undefined,
     implementationHash: Array.from(definition.implementationHash),
     cost: definition.cost
       ? {
