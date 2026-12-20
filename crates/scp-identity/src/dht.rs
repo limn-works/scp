@@ -6701,7 +6701,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // SCP-176 — Concurrent sequence number monotonicity
+    // Concurrent sequence number monotonicity
     // -----------------------------------------------------------------------
 
     #[test]

@@ -405,24 +405,18 @@ impl TtlExtensionProposal {
     /// Votes from members who were removed after casting their vote are
     /// excluded from the tally. The threshold is evaluated against the count
     /// of active-member votes only.
-    ///
-    /// See SCP-195.
     #[must_use]
     pub fn is_approved_active(&self, active_members: &HashSet<DID>) -> bool {
         self.consent.is_unanimous_active(active_members)
     }
 
     /// Returns the number of consents from currently active members.
-    ///
-    /// See SCP-195.
     #[must_use]
     pub fn active_consent_count(&self, active_members: &HashSet<DID>) -> usize {
         self.consent.active_consent_count(active_members)
     }
 
     /// Returns the number of active-member consents still needed.
-    ///
-    /// See SCP-195.
     #[must_use]
     pub fn active_remaining(&self, active_members: &HashSet<DID>) -> usize {
         self.consent.active_remaining(active_members)
@@ -1115,8 +1109,6 @@ impl TtlExtension {
     /// Votes from members who have been removed since casting their vote are
     /// excluded from the count. This prevents a removed member's stale vote
     /// from contributing to the tally at evaluation time.
-    ///
-    /// See SCP-195.
     #[must_use]
     pub fn active_consent_count(&self, active_members: &HashSet<DID>) -> usize {
         self.consented
@@ -1131,16 +1123,12 @@ impl TtlExtension {
     /// Votes from removed members are excluded. The threshold is evaluated
     /// against the count of active-member votes, not the total historical
     /// vote count.
-    ///
-    /// See SCP-195.
     #[must_use]
     pub fn is_unanimous_active(&self, active_members: &HashSet<DID>) -> bool {
         self.active_consent_count(active_members) >= self.required_count
     }
 
     /// Returns the number of active-member consents still needed.
-    ///
-    /// See SCP-195.
     #[must_use]
     pub fn active_remaining(&self, active_members: &HashSet<DID>) -> usize {
         self.required_count

@@ -14,7 +14,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "the SCP-316 reader (keri/p6-reader-scp-316) is the first caller outside the tests"
+        reason = "the SCP-386 reader, which returns the Verified result, is the first caller outside the tests"
     )
 )]
 mod app_attest;
@@ -24,7 +24,7 @@ pub mod digest;
     not(test),
     expect(
         dead_code,
-        reason = "the SCP-316 reader (keri/p6-reader-scp-316) is the first caller outside the tests"
+        reason = "the SCP-386 reader, which returns the Verified result, is the first caller outside the tests"
     )
 )]
 mod play_integrity;
@@ -35,7 +35,7 @@ mod test_ca;
     not(test),
     expect(
         dead_code,
-        reason = "the SCP-316 reader (keri/p6-reader-scp-316) is the first caller outside the tests"
+        reason = "the SCP-386 reader, which returns the Verified result, is the first caller outside the tests"
     )
 )]
 mod x509;

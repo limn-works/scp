@@ -384,7 +384,7 @@ describe("type definitions", () => {
     expect(requirement.minContexts).toBe(3);
   });
 
-  // -- SiteConfig types (SCP-293, §18.11.12) --------------------------------
+  // -- SiteConfig types (§18.11.12) -----------------------------------------
 
   it("SiteConfig with only hostname (defaults)", () => {
     const config: SiteConfig = {
@@ -441,7 +441,7 @@ describe("type definitions", () => {
 });
 
 // ---------------------------------------------------------------------------
-// SiteConfig validation (SCP-293)
+// SiteConfig validation
 // ---------------------------------------------------------------------------
 
 describe("validateSiteConfig", () => {
@@ -606,7 +606,7 @@ describe("validateSiteConfig", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Admission validation (SCP-296)
+// Admission validation
 // ---------------------------------------------------------------------------
 
 describe("validateAdmission", () => {
@@ -636,7 +636,7 @@ describe("validateAdmission", () => {
 });
 
 // ---------------------------------------------------------------------------
-// BroadcastKeyHex validation (SCP-296)
+// BroadcastKeyHex validation
 // ---------------------------------------------------------------------------
 
 describe("validateBroadcastKeyHex", () => {

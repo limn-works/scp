@@ -543,7 +543,7 @@ export class Node implements AsyncDisposable {
   }
 
   // -------------------------------------------------------------------------
-  // Broadcast deployment lifecycle (SCP-296, spec section 18.11.8)
+  // Broadcast deployment lifecycle (spec section 18.11.8)
   // -------------------------------------------------------------------------
 
   /**

@@ -962,7 +962,7 @@ mod tests {
         }
     }
 
-    // -- verify_against_did tests (SCP-188) --------------------------------
+    // -- verify_against_did tests ------------------------------------------
 
     #[tokio::test]
     async fn verify_against_did_passes_with_matching_relay() {

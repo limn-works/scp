@@ -24,7 +24,7 @@
 //!   that reference old epochs are unrecoverable — a warning is logged and a
 //!   [`StaleEpochMessage`] event is emitted.
 //!
-//! # Capacity bound (SCP-171)
+//! # Capacity bound
 //!
 //! The store enforces a maximum capacity ([`MAX_GRACE_EPOCHS`]) to prevent
 //! unbounded memory growth from frequent epoch advances. When capacity is
@@ -54,7 +54,7 @@
 //!   [`StaleEpochMessage`] error, even if `OpenMLS` might still technically
 //!   hold the keys (within its 2-epoch past-secrets window).
 //!
-//! # Epoch expiration callback (SCP-171)
+//! # Epoch expiration callback
 //!
 //! The store supports an optional callback ([`OnEpochExpired`]) that fires
 //! whenever epochs are expired or evicted. This decouples the grace store

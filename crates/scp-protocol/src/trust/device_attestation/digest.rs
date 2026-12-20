@@ -23,7 +23,7 @@ const TAG_SEPARATOR: &[u8] = b"SCP-DEVICE-ATTESTATION-TAG-V1:";
     not(test),
     expect(
         dead_code,
-        reason = "the SCP-316 reader (keri/p6-reader-scp-316) is the first caller outside the tests"
+        reason = "the SCP-386 reader, which returns the Verified result, is the first caller outside the tests"
     )
 )]
 const ASSERTION_SEPARATOR: &[u8] = b"SCP-DEVICE-ASSERTION-V1:";
@@ -32,7 +32,7 @@ const ASSERTION_SEPARATOR: &[u8] = b"SCP-DEVICE-ASSERTION-V1:";
     not(test),
     expect(
         dead_code,
-        reason = "the SCP-316 reader (keri/p6-reader-scp-316) is the first caller outside the tests"
+        reason = "the SCP-386 reader, which returns the Verified result, is the first caller outside the tests"
     )
 )]
 const POLICY_SEPARATOR: &[u8] = b"SCP-DEVICE-ATTESTATION-POLICY-V1:";
@@ -60,7 +60,7 @@ fn binding_preimage(
     not(test),
     expect(
         dead_code,
-        reason = "the SCP-316 reader (keri/p6-reader-scp-316) is the first caller outside the tests"
+        reason = "the SCP-386 reader, which returns the Verified result, is the first caller outside the tests"
     )
 )]
 fn assertion_preimage(request: &[u8]) -> Result<Vec<u8>, CanonicalError> {
@@ -75,7 +75,7 @@ fn assertion_preimage(request: &[u8]) -> Result<Vec<u8>, CanonicalError> {
     not(test),
     expect(
         dead_code,
-        reason = "the SCP-316 reader (keri/p6-reader-scp-316) is the first caller outside the tests"
+        reason = "the SCP-386 reader, which returns the Verified result, is the first caller outside the tests"
     )
 )]
 fn put_var(preimage: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CanonicalError> {
@@ -89,7 +89,7 @@ fn put_var(preimage: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CanonicalError> {
     not(test),
     expect(
         dead_code,
-        reason = "the SCP-316 reader (keri/p6-reader-scp-316) is the first caller outside the tests"
+        reason = "the SCP-386 reader, which returns the Verified result, is the first caller outside the tests"
     )
 )]
 fn put_count(preimage: &mut Vec<u8>, count: usize) -> Result<(), CanonicalError> {
@@ -105,7 +105,7 @@ fn put_count(preimage: &mut Vec<u8>, count: usize) -> Result<(), CanonicalError>
     not(test),
     expect(
         dead_code,
-        reason = "the SCP-316 reader (keri/p6-reader-scp-316) is the first caller outside the tests"
+        reason = "the SCP-386 reader, which returns the Verified result, is the first caller outside the tests"
     )
 )]
 const fn platform_byte(platform: ApplePlatform) -> u8 {
@@ -119,7 +119,7 @@ const fn platform_byte(platform: ApplePlatform) -> u8 {
     not(test),
     expect(
         dead_code,
-        reason = "the SCP-316 reader (keri/p6-reader-scp-316) is the first caller outside the tests"
+        reason = "the SCP-386 reader, which returns the Verified result, is the first caller outside the tests"
     )
 )]
 fn policy_preimage(policy: ValidatedSybilPolicy<'_>) -> Result<Vec<u8>, CanonicalError> {
@@ -250,7 +250,7 @@ pub(crate) fn device_attestation_tag(
     not(test),
     expect(
         dead_code,
-        reason = "the SCP-316 reader (keri/p6-reader-scp-316) is the first caller outside the tests"
+        reason = "the SCP-386 reader, which returns the Verified result, is the first caller outside the tests"
     )
 )]
 pub(crate) fn device_assertion_digest(request: &[u8]) -> Result<[u8; 32], CanonicalError> {
@@ -270,7 +270,7 @@ pub(crate) fn device_assertion_digest(request: &[u8]) -> Result<[u8; 32], Canoni
     not(test),
     expect(
         dead_code,
-        reason = "the SCP-316 reader (keri/p6-reader-scp-316) is the first caller outside the tests"
+        reason = "the SCP-386 reader, which returns the Verified result, is the first caller outside the tests"
     )
 )]
 pub(crate) fn policy_digest(policy: ValidatedSybilPolicy<'_>) -> Result<[u8; 32], CanonicalError> {

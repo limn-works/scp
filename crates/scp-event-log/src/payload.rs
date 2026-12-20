@@ -993,10 +993,10 @@ mod tests {
         assert_eq!(serde_json::to_vec(&parsed).unwrap(), action_bytes);
         assert_eq!(DID_56.len(), 56);
         // The longest variant name with the longest action and a 56-byte
-        // identifier: the leaf bound's worst case, which story SCP-336
-        // acceptance criterion 5 fixes. No single action reaches all three
-        // maxima (`ModifyPseudonymRotationPolicy` has no field to pad), so
-        // this size case alone pairs a name with another variant's bytes.
+        // identifier: the leaf bound's worst case. No single action reaches
+        // all three maxima (`ModifyPseudonymRotationPolicy` has no field to
+        // pad), so this size case alone pairs a name with another variant's
+        // bytes.
         let action_type = "ModifyPseudonymRotationPolicy";
         assert_eq!(action_type.len(), 29);
 

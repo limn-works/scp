@@ -1,5 +1,5 @@
 //! The owner's pure producer half (`09-security-model.md` §9.3.1, "What the
-//! owner's SDK does"), SCP-317 AC2, AC3 and AC5.
+//! owner's SDK does"), SCP-317 AC2 and AC3.
 //!
 //! Every AC3 case runs the owner's whole path through [`publish`]: the
 //! response is read, the verdict assembled and checked, and the entry string

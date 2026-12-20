@@ -631,7 +631,7 @@ class TestPackageReExports:
 
 
 # -----------------------------------------------------------------------
-# SiteConfig tests (SCP-293, spec §18.11.12)
+# SiteConfig tests (spec §18.11.12)
 # -----------------------------------------------------------------------
 
 
@@ -886,7 +886,7 @@ class TestSiteConfigDeployLimitsValidation:
 
 
 # -----------------------------------------------------------------------
-# Admission validation tests (SCP-296 post-merge audit)
+# Admission validation tests
 # -----------------------------------------------------------------------
 
 
@@ -931,7 +931,7 @@ class TestAdmissionValidation:
 
 
 # -----------------------------------------------------------------------
-# BroadcastKeyHex validation tests (SCP-296 post-merge audit)
+# BroadcastKeyHex validation tests
 # -----------------------------------------------------------------------
 
 

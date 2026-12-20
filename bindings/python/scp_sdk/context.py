@@ -356,7 +356,7 @@ class BatchPublishResult:
 
 
 # ---------------------------------------------------------------------------
-# SiteConfig — broadcast projection site configuration (SCP-293)
+# SiteConfig — broadcast projection site configuration
 # ---------------------------------------------------------------------------
 
 # RFC 1123 label pattern: alphanumeric + hyphens, 1-63 chars, no leading/trailing hyphens.
@@ -458,7 +458,7 @@ class SiteConfig:
 
 
 # ---------------------------------------------------------------------------
-# Projection parameter validation (SCP-296 post-merge audit)
+# Projection parameter validation
 # ---------------------------------------------------------------------------
 
 #: Regex for a valid 64-character hex string (32 bytes).

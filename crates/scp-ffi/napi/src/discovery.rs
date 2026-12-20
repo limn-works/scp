@@ -144,7 +144,7 @@ pub fn discovery_normalize_address(address: String) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// context_discover — DHT-based context discovery (SCP-336)
+// context_discover — DHT-based context discovery
 // ---------------------------------------------------------------------------
 
 // `discovery_result_to_json` lives in scp-ffi-common::discovery.

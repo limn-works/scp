@@ -1787,7 +1787,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // validate_block_notification_freshness (SCP-179) — async variants
+    // validate_block_notification_freshness — async variants
     // -------------------------------------------------------------------
 
     #[tokio::test]

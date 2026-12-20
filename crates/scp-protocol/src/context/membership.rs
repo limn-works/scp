@@ -37,7 +37,7 @@ pub const MIN_BUFFER_CAPACITY: usize = 100;
 pub const MAX_BUFFER_CAPACITY: usize = 10_000;
 
 // ---------------------------------------------------------------------------
-// DID (re-exported from identity module -- SCP-187)
+// DID (re-exported from identity module)
 // ---------------------------------------------------------------------------
 
 use scp_did::DID;
@@ -1535,10 +1535,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // SystemClose / Expired variant tests (SCP-203)
+    // SystemClose / Expired variant tests
     // -----------------------------------------------------------------------
 
-    /// SCP-203: `SystemClose` variant carries the initiator DID.
+    /// `SystemClose` variant carries the initiator DID.
     #[test]
     fn system_close_event_carries_initiator_did() {
         let event = ContextEvent::SystemClose {
@@ -1553,14 +1553,14 @@ mod tests {
         }
     }
 
-    /// SCP-203: `Expired` variant is a unit variant (no sentinel DID).
+    /// `Expired` variant is a unit variant (no sentinel DID).
     #[test]
     fn expired_event_is_unit_variant() {
         let event = ContextEvent::Expired;
         assert_eq!(event, ContextEvent::Expired);
     }
 
-    /// SCP-203: `SystemClose` and `Expired` implement `Eq` / `Clone`.
+    /// `SystemClose` and `Expired` implement `Eq` / `Clone`.
     #[test]
     fn close_and_expiry_events_are_eq_and_clone() {
         let close = ContextEvent::SystemClose {
@@ -1574,7 +1574,7 @@ mod tests {
         assert_eq!(expired, expired2);
     }
 
-    /// SCP-203: `SystemClose` is distinct from `MemberLeft`.
+    /// `SystemClose` is distinct from `MemberLeft`.
     #[test]
     fn system_close_is_not_member_left() {
         let close = ContextEvent::SystemClose {
@@ -1586,7 +1586,7 @@ mod tests {
         assert_ne!(close, left);
     }
 
-    /// SCP-203: `Expired` is distinct from `MemberLeft`.
+    /// `Expired` is distinct from `MemberLeft`.
     #[test]
     fn expired_is_not_member_left() {
         let expired = ContextEvent::Expired;
@@ -1596,7 +1596,7 @@ mod tests {
         assert_ne!(expired, left);
     }
 
-    /// SCP-203: Buffer can hold `SystemClose` and `Expired` events.
+    /// Buffer can hold `SystemClose` and `Expired` events.
     #[test]
     fn buffer_holds_close_and_expiry_events() {
         let mut buffer = ReceiveBuffer::new();

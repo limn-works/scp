@@ -54,7 +54,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 // ---------------------------------------------------------------------------
-// DID newtype (SCP-187)
+// DID newtype
 // ---------------------------------------------------------------------------
 
 /// Decentralized Identifier string (e.g., `"did:dht:z6Mk..."`).
@@ -66,8 +66,6 @@ use std::fmt;
 /// Implements `Deref<Target = str>` for ergonomic access to `&str` methods,
 /// `Borrow<str>` for `HashMap`/`HashSet` lookups with `&str` keys, and
 /// `#[serde(transparent)]` for zero-overhead JSON serialization.
-///
-/// See SCP-187 in `.docs/prds/prd.json`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DID(pub String);

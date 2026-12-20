@@ -1,4 +1,4 @@
-"""Unit tests for Node broadcast deployment lifecycle (SCP-296) and for
+"""Unit tests for Node broadcast deployment lifecycle and for
 ``SCP.node_start`` and its ``NodeStartConfig`` (SCP-323).
 
 Most tests mock the ``_scp_core`` bridge layer. The ``node_start`` tests that
@@ -6,7 +6,7 @@ take the ``scp`` fixture run against the built extension
 (``maturin develop --features testing``) and skip only when no extension is
 installed.
 
-See spec section 18.11.8 and ``.docs/prds/http-features.json`` SCP-296.
+See spec section 18.11.8.
 """
 
 from __future__ import annotations
