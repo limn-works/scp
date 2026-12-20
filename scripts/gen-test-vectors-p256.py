@@ -4433,6 +4433,58 @@ def context_genesis_operators() -> dict:
 CONTEXT_CREATED_AT = 1_700_000_000
 
 
+def parse_genesis_record(record: bytes, id_lo: bytes | None) -> tuple:
+    """Parse a genesis record as `05-contexts.md` §5.16.6 "Strict parsing"
+    reads it, from the record's bytes alone: `operator_set`, whose `n` is
+    bounded before any read by `n`; `genesis_rest` field by field; `n`
+    signatures; and a 96-byte consent tail only for a standing pair whose
+    operators do not include `id_lo`. `id_lo` is the pair's lower identifier,
+    or None for a record whose `pair_digest` is zero. Returns
+    (`operator_set`, `genesis_rest`, signatures, tail); fails on any byte the
+    rule rejects."""
+    assert len(record) >= 8, "genesis record: shorter than BE32(threshold) || BE32(n)"
+    n = int.from_bytes(record[4:8], "big")
+    assert 1 <= n <= 16, f"genesis record: n = {n} lies outside 1 to 16"
+    set_end = 40 + 32 * n
+    assert len(record) >= set_end, "genesis record: operator_set truncated"
+    operator_set = record[:set_end]
+    operators = [operator_set[8 + 32 * i : 40 + 32 * i] for i in range(n)]
+    pos = set_end
+
+    def take(count: int, what: str) -> bytes:
+        nonlocal pos
+        assert len(record) >= pos + count, f"genesis record: {what} truncated at byte {pos}"
+        value = record[pos : pos + count]
+        pos += count
+        return value
+
+    take(32, "params_hash")
+    for i in range(n):
+        take(32, f"key_state_head {i}")
+        role_len = take(1, f"role length {i}")[0]
+        assert 1 <= role_len <= 64, f"genesis record: role {i} length {role_len} lies outside 1 to 64"
+        role = take(role_len, f"role {i}")
+        role.decode("utf-8")
+    take(32, "creator")
+    pair_digest = take(32, "pair_digest")
+    has_predecessor = take(1, "has_predecessor")[0]
+    assert has_predecessor in (0, 1), f"genesis record: has_predecessor = {has_predecessor}"
+    if has_predecessor == 1:
+        take(136, "predecessor")
+    take(8, "created_at_secs")
+    take(32, "nonce")
+    genesis_rest = record[set_end:pos]
+    signatures = take(64 * n, "signatures")
+    tail = record[pos:]
+    assert pair_digest == bytes(32) or id_lo is not None, "genesis record: a standing pair needs its id_lo to check the consent tail"
+    tail_required = pair_digest != bytes(32) and id_lo is not None and id_lo not in operators
+    if tail_required:
+        assert len(tail) == 96, f"genesis record: standing pair needs a 96-byte consent tail, has {len(tail)}"
+    else:
+        assert tail == b"", f"genesis record: {len(tail)} bytes after the last signature"
+    return operator_set, genesis_rest, signatures, tail
+
+
 def context_genesis() -> dict:
     """Vector 101's genesis record, the one §25.37's context is founded from
     (`05-contexts.md` §5.16.4, §5.16.6): `operator_set`, `genesis_rest`,
@@ -4461,14 +4513,11 @@ def context_genesis() -> dict:
         assert ecdsa_verify(key.point, genesis_hash, signature)
         signatures += signature
     record = operator_set + genesis_rest + signatures
-    # Strict parsing (§5.16.6): `operator_set` is self-delimiting, and
-    # `genesis_rest` takes `n` from it; re-reading the record's parts and
-    # recomputing the digests from them gives the same `genesis_hash`.
-    n = int.from_bytes(record[4:8], "big")
-    read_set = record[: 40 + 32 * n]
-    read_rest = record[len(read_set) : len(read_set) + len(genesis_rest)]
+    # Re-read the record as a strict reader does (§5.16.6, "Strict parsing")
+    # and recompute the digests from the parts it reads.
+    read_set, read_rest, read_signatures, tail = parse_genesis_record(record, None)
     assert read_set == operator_set and read_rest == genesis_rest
-    assert len(record) - len(read_set) - len(read_rest) == 64 * n
+    assert read_signatures == signatures and tail == b""
     assert genesis_hash == sha256(
         b"SCP-CONTEXT-GENESIS-V2:",
         sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", read_set),
