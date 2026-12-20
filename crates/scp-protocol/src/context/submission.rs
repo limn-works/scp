@@ -29,9 +29,7 @@ mod mls_header;
 mod side;
 mod subscriber;
 
-pub use mls_header::{
-    MlsContentType, MlsHeaderError, MlsMessageHeader, MlsWireFormat, read_mls_message_header,
-};
+pub use mls_header::{MlsContentType, MlsHeaderError, MlsMessageHeader, MlsWireFormat};
 pub use side::{CommitSide, RejoinProof, ReseatRequest, SideError, SideField};
 pub use subscriber::{SUBSCRIBER_SUBMIT_TAG, SubscriberEnvelope, SubscriberSignatureError};
 
@@ -465,7 +463,7 @@ fn read_paired_mls(
     expected: MlsContentType,
     form: AadForm,
 ) -> Result<AadParts<'_>, SubmissionError> {
-    let header = read_mls_message_header(mls)?;
+    let header = MlsMessageHeader::decode(mls)?;
     if header.content_type != expected {
         return Err(SubmissionError::ContentType {
             kind_byte,
