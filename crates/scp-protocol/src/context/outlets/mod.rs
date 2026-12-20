@@ -50,6 +50,7 @@ pub mod cross_context_saga;
 pub mod error_codes;
 pub mod errors;
 pub mod hash;
+pub mod header;
 pub mod integrity;
 pub mod interface;
 pub mod lifecycle;
@@ -73,6 +74,7 @@ pub use hash::{
     json_value_messagepack, outlet_registration_v3_digest, outlet_registration_v3_preimage,
     schema_hash, test_vectors_hash,
 };
+pub use header::{OutletHeaderError, OutletHeaderField, OutletRegistrationHeader};
 pub use lifecycle::{
     AuditAnomaly, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, OutletCancel, OutletInvokedEvent,
     OutletRequest, OutletStatus, Provenance, sha256_json,
