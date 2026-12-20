@@ -12,11 +12,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
 use scp_did::{DID, Identifier};
+use scp_event_log::leaf::Event;
 use scp_event_log::payload::{
     GovernanceActionExecutedPayload, MemberResetPayload, MembershipChangePayload,
     TtlExtendedPayload, decode_payload,
 };
-use scp_event_log::{Event, EventLogError, EventType};
+use scp_event_log::{EventLogError, EventPayload, EventType};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -244,11 +245,14 @@ pub enum GovernanceStateError {
     /// The leaf or action names a member the state does not hold.
     #[error("not a member: {0}")]
     NotAMember(String),
+    /// A `MemberJoined` leaf names a member; spec 07 §7.3.1.1 step 1.6
+    /// derives `MemberJoined` only for a non-member.
+    #[error("already a member: {0}")]
+    AlreadyAMember(String),
     /// The leaf or action names a role no role definition holds.
     #[error("no role definition named {0:?}")]
     UnknownRole(String),
-    /// A `MemberJoined` leaf of a device Add, or a `MemberLeft` leaf, names a
-    /// role other than the one the member holds.
+    /// A `MemberLeft` leaf names a role other than the one the member holds.
     #[error("leaf names role {leaf:?} for {member}, which holds role {held:?}")]
     RoleMismatch {
         /// The member.
@@ -731,10 +735,13 @@ impl GovernanceState {
 
     /// Applies one commit-ordered leaf.
     ///
-    /// `MemberJoined`, `MemberLeft`, `MemberReset`, `TtlExtended`,
-    /// `GovernanceActionExecuted` and `ContextExpired` leaves change the
-    /// state; every other leaf leaves it unchanged. The leaf's `sequence` is
-    /// the only position it reads.
+    /// The leaf is an [`Event`], which its holder built or verified, so a
+    /// received leaf reaches the state only through a verification that
+    /// consumes it (`09-security-model.md` §9.5.2). `MemberJoined`,
+    /// `MemberLeft`, `MemberReset`, `TtlExtended`, `GovernanceActionExecuted`
+    /// and `ContextExpired` leaves change the state; every other leaf leaves
+    /// it unchanged. The state reads the leaf's `event_type`, `sequence` and
+    /// `payload`, and no other field.
     ///
     /// # Errors
     ///
@@ -742,7 +749,18 @@ impl GovernanceState {
     /// is then unchanged: the leaf is applied to a copy that replaces the
     /// state only when every step succeeds.
     pub fn apply_leaf(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
-        let mut next = match leaf.event_type {
+        self.apply_transition(leaf.event_type(), leaf.sequence(), leaf.payload())
+    }
+
+    /// The transition [`Self::apply_leaf`] runs on the three fields of a leaf
+    /// the state reads.
+    fn apply_transition(
+        &mut self,
+        event_type: EventType,
+        sequence: u64,
+        payload: &EventPayload,
+    ) -> Result<(), GovernanceStateError> {
+        let mut next = match event_type {
             EventType::MemberJoined
             | EventType::MemberLeft
             | EventType::MemberReset
@@ -751,13 +769,13 @@ impl GovernanceState {
             | EventType::ContextExpired => self.clone(),
             _ => return Ok(()),
         };
-        match leaf.event_type {
-            EventType::MemberJoined => next.member_joined(leaf)?,
-            EventType::MemberLeft => next.member_left(leaf)?,
-            EventType::MemberReset => next.member_reset(leaf)?,
-            EventType::TtlExtended => next.ttl_extended(leaf)?,
-            EventType::GovernanceActionExecuted => next.action_executed(leaf)?,
-            _ => next.close(leaf.sequence)?,
+        match event_type {
+            EventType::MemberJoined => next.member_joined(sequence, payload)?,
+            EventType::MemberLeft => next.member_left(sequence, payload)?,
+            EventType::MemberReset => next.member_reset(payload)?,
+            EventType::TtlExtended => next.ttl_extended(payload)?,
+            EventType::GovernanceActionExecuted => next.action_executed(sequence, payload)?,
+            _ => next.close(sequence)?,
         }
         *self = next;
         Ok(())
@@ -957,31 +975,27 @@ impl GovernanceState {
 
     // -- Leaves -------------------------------------------------------------
 
-    /// A `MemberJoined` leaf. A non-member X joins with the leaf's role, and
-    /// `member_since[X]` and `reset_counter_floor[X]` start; a member X (a
-    /// device Add) keeps both and must hold the leaf's role. Either sets
-    /// `change_seq[member:X]`.
-    fn member_joined(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
-        let payload: MembershipChangePayload = payload(leaf)?;
+    /// A `MemberJoined` leaf: a non-member X joins with the leaf's role,
+    /// `member_since[X]` and `reset_counter_floor[X]` start, and
+    /// `change_seq[member:X]` is set. Spec 07 §7.3.1.1 step 1.6 derives
+    /// `MemberJoined` only for "X, a non-member", and an own-device Commit
+    /// derives no leaf, so a `MemberJoined` naming a member is refused.
+    fn member_joined(
+        &mut self,
+        sequence: u64,
+        payload_data: &EventPayload,
+    ) -> Result<(), GovernanceStateError> {
+        let payload: MembershipChangePayload = payload(EventType::MemberJoined, payload_data)?;
         let member = identifier_text("subject_did", &payload.subject_did)?;
         self.defined_role(&payload.role_name)?;
-        match self.members.get(&member) {
-            Some(held) if *held != payload.role_name => {
-                return Err(GovernanceStateError::RoleMismatch {
-                    member,
-                    held: held.clone(),
-                    leaf: payload.role_name,
-                });
-            }
-            Some(_) => {}
-            None => {
-                self.members.insert(member.clone(), payload.role_name);
-                self.member_since.insert(member.clone(), leaf.sequence);
-                self.reset_counter_floor.insert(member.clone(), 0);
-            }
+        if self.members.contains_key(&member) {
+            return Err(GovernanceStateError::AlreadyAMember(member));
         }
+        self.members.insert(member.clone(), payload.role_name);
+        self.member_since.insert(member.clone(), sequence);
+        self.reset_counter_floor.insert(member.clone(), 0);
         self.change_seq
-            .insert(GovernanceConflictKey::Member(member), leaf.sequence);
+            .insert(GovernanceConflictKey::Member(member), sequence);
         Ok(())
     }
 
@@ -989,8 +1003,12 @@ impl GovernanceState {
     /// naming X except `member:X`, which the leaf sets, and both of X's
     /// recorded proposals. The signer set keeps X; a non-member holds no
     /// signer capability.
-    fn member_left(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
-        let payload: MembershipChangePayload = payload(leaf)?;
+    fn member_left(
+        &mut self,
+        sequence: u64,
+        payload_data: &EventPayload,
+    ) -> Result<(), GovernanceStateError> {
+        let payload: MembershipChangePayload = payload(EventType::MemberLeft, payload_data)?;
         let member = identifier_text("subject_did", &payload.subject_did)?;
         let Some(held) = self.members.get(&member) else {
             return Err(GovernanceStateError::NotAMember(member));
@@ -1013,14 +1031,14 @@ impl GovernanceState {
         self.recorded_proposals
             .retain(|(proposer, _), _| *proposer != member);
         self.change_seq
-            .insert(GovernanceConflictKey::Member(member), leaf.sequence);
+            .insert(GovernanceConflictKey::Member(member), sequence);
         Ok(())
     }
 
     /// A `MemberReset` leaf: a reset that records a request raises X's floor
     /// to the request's `reset_counter`; nothing else changes.
-    fn member_reset(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
-        let payload: MemberResetPayload = payload(leaf)?;
+    fn member_reset(&mut self, payload_data: &EventPayload) -> Result<(), GovernanceStateError> {
+        let payload: MemberResetPayload = payload(EventType::MemberReset, payload_data)?;
         let member = self.member("subject_did", &payload.subject_did)?;
         if let Some(counter) = payload.reset_counter {
             self.reset_counter_floor.insert(member, counter);
@@ -1030,8 +1048,8 @@ impl GovernanceState {
 
     /// A `TtlExtended` leaf: the deadline it extends must be the one the
     /// state holds, and becomes `new_deadline_unix`.
-    fn ttl_extended(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
-        let payload: TtlExtendedPayload = payload(leaf)?;
+    fn ttl_extended(&mut self, payload_data: &EventPayload) -> Result<(), GovernanceStateError> {
+        let payload: TtlExtendedPayload = payload(EventType::TtlExtended, payload_data)?;
         if self.ttl_deadline != Some(payload.old_deadline_unix) {
             return Err(GovernanceStateError::TtlMismatch {
                 held: self.ttl_deadline,
@@ -1057,8 +1075,13 @@ impl GovernanceState {
     /// action holds takes the leaf's `sequence`. A key naming a member is set
     /// only while that member is a member, except `member:X`, so a
     /// `RemoveMember` whose `MemberLeft` leaf came first leaves no `role:X`.
-    fn action_executed(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
-        let payload: GovernanceActionExecutedPayload = payload(leaf)?;
+    fn action_executed(
+        &mut self,
+        sequence: u64,
+        payload_data: &EventPayload,
+    ) -> Result<(), GovernanceStateError> {
+        let payload: GovernanceActionExecutedPayload =
+            payload(EventType::GovernanceActionExecuted, payload_data)?;
         if self.executed.contains(&payload.proposal_id) {
             return Err(GovernanceStateError::AlreadyExecuted(payload.proposal_id));
         }
@@ -1076,7 +1099,7 @@ impl GovernanceState {
                 action: target.to_owned(),
             });
         }
-        self.apply_action(&action, &payload.proposal_id, leaf.sequence)?;
+        self.apply_action(&action, &payload.proposal_id, sequence)?;
         for key in conflict_keys(&action) {
             let kept = match &key {
                 GovernanceConflictKey::Member(_) | GovernanceConflictKey::Ceiling => true,
@@ -1085,7 +1108,7 @@ impl GovernanceState {
                 | GovernanceConflictKey::Write(member) => self.members.contains_key(member),
             };
             if kept {
-                self.change_seq.insert(key, leaf.sequence);
+                self.change_seq.insert(key, sequence);
             }
         }
         self.executed.insert(payload.proposal_id);
@@ -1345,13 +1368,13 @@ fn identifier_text(field: &'static str, text: &str) -> Result<String, Governance
         })
 }
 
-/// The leaf's payload, decoded by the canonical positional `MessagePack`
-/// check every leaf payload passes.
-fn payload<T: Serialize + DeserializeOwned>(leaf: &Event) -> Result<T, GovernanceStateError> {
-    decode_payload(&leaf.payload).map_err(|source| GovernanceStateError::Payload {
-        event_type: leaf.event_type,
-        source,
-    })
+/// The payload of a leaf of `event_type`, decoded by the canonical
+/// positional `MessagePack` check every leaf payload passes.
+fn payload<T: Serialize + DeserializeOwned>(
+    event_type: EventType,
+    payload: &EventPayload,
+) -> Result<T, GovernanceStateError> {
+    decode_payload(payload).map_err(|source| GovernanceStateError::Payload { event_type, source })
 }
 
 #[cfg(test)]
