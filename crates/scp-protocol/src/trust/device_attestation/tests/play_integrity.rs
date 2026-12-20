@@ -12,16 +12,17 @@
 //! 51, 54 and 69, through scp-kel's shared fixtures), resolved through
 //! `scp_kel::classify`, the only constructor of a `ResolvedState`.
 
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_did::{
     CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
-    KeyCondition, KeyEntry, KeyRole,
+    KeyCondition, KeyEntry, KeyRole, NodeUrl,
 };
 use scp_kel::{
     Continuation, EventPreimage, InceptionFields, KeyStateSnapshot, ResolutionInput,
-    ResolutionVerdict, ResolvedState, SignatureForm, SignerGroup, SourceExhaustion, SourceListing,
+    ResolutionVerdict, ResolvedState, SignatureForm, SignerGroup, SourceExhaustion, SourceOrigin,
     SourceRead, classify, encode_preimage, prerotation_commitment,
 };
 use sha2::{Digest, Sha256};
@@ -210,17 +211,23 @@ impl Identity {
     /// epoch accepts: three listed sources, each read to the end, serve the
     /// log (R11's floor).
     fn resolved_at(&self, resolved_at: Duration) -> BoxResult<ResolvedState> {
-        let source = |name: &str| SourceRead {
-            name: name.to_owned(),
-            units: self.units.clone(),
-            exhaustion: SourceExhaustion::Exhausted,
-            listing: SourceListing::Listed,
-        };
-        let reads = [source("node-a"), source("node-b"), source("node-c")];
+        let listed = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| NodeUrl::new(&format!("wss://{name}.example/scp/v1")))
+            .collect::<Result<HashSet<NodeUrl>, _>>()?;
+        let reads: Vec<SourceRead> = listed
+            .iter()
+            .map(|url| SourceRead {
+                origin: SourceOrigin::Node(url.clone()),
+                units: self.units.clone(),
+                exhaustion: SourceExhaustion::Exhausted,
+            })
+            .collect();
         let classification = classify(ResolutionInput {
             identifier: self.identifier,
             held: None,
             reads: &reads,
+            listed: &listed,
             now: SystemTime::UNIX_EPOCH + resolved_at,
         })?;
         match classification.verdict {

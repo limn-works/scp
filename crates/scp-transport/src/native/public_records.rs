@@ -557,6 +557,7 @@ mod tests {
         for (kind, expected) in [
             (NodeRecordKind::KeyEvents, code::INVALID_FIELD),
             (NodeRecordKind::ServiceRecord, code::INVALID_FIELD),
+            (NodeRecordKind::NodeList, code::INVALID_FIELD),
             (NodeRecordKind::KeyPackageSet, code::KEY_PACKAGE_REJECTED),
         ] {
             let (routing_id, blob) = record(kind);

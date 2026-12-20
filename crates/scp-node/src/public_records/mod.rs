@@ -309,6 +309,13 @@ impl PublicRecordStore for NodePublicRecords {
                     admission::admit_service_record(storage, &self.logs, &publish).await?;
                 self.commit(storage, publish, selection).await
             }
+            // Stub — see SCP-399. SCP-394's description deletes the node-list
+            // record that carried a node binding, and no type encodes the
+            // record until SCP-399, so every `0x06` frame is refused here.
+            NodeRecordKind::NodeList => Err(PublicRecordRefusal::new(
+                code::DID_RECORD_REJECTED,
+                "this node admits no node-list record",
+            )),
             // Stub — see SCP-374
             NodeRecordKind::KeyPackageSet => Err(PublicRecordRefusal::new(
                 code::KEY_PACKAGE_REJECTED,

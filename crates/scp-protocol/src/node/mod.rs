@@ -21,7 +21,9 @@ pub use key_events::{
     FrameEvent, KEY_EVENT_FRAME_VERSION, KeyEventFrame, KeyEventFrameError, decode_key_event_frame,
     encode_key_event_frame,
 };
-pub use kind::{KEY_PACKAGE_SET_FRAME_VERSION, NodeRecordKind, classify_node_record};
+pub use kind::{
+    KEY_PACKAGE_SET_FRAME_VERSION, NODE_LIST_FRAME_VERSION, NodeRecordKind, classify_node_record,
+};
 pub use service::{
     IDENTITY_PRIVATE_STATE_TYPE, SERVICE_RECORD_FRAME_VERSION, SERVICE_RECORD_SEPARATOR,
     ServiceEntry, ServiceRecordFrame, ServiceRecordFrameError, decode_service_record_frame,

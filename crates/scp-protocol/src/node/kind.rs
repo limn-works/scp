@@ -9,17 +9,21 @@
 //! the blob and confirms the routing id against the derivation the kind
 //! registers".
 //!
-//! No type encodes a node-list record, so a `0x06` frame classifies as no
-//! kind: a node refuses it with `retain` as the flag on a kind that is not
-//! retained (§9.10.12, "PUBLISH gains one field").
+//! A `0x06` frame at its own `scp:nls:` derivation classifies as
+//! [`NodeRecordKind::NodeList`], a retained kind, though no type encodes a
+//! node-list record: the node's admission refuses every such frame, so none
+//! falls to the TTL path.
 
 use scp_did::Identifier;
-use scp_kel::{RoutingKind, routing_id};
+use scp_kel::{RoutingKind, node_list_routing_id, routing_id};
 
 use super::frame::split_frame;
 use super::key_events::KEY_EVENT_FRAME_VERSION;
 use super::service::SERVICE_RECORD_FRAME_VERSION;
 use crate::crypto::envelope_seal::derive_key_package_routing_id;
+
+/// The node-list record frame's version byte (§9.10.12).
+pub const NODE_LIST_FRAME_VERSION: u8 = 6;
 
 /// The `KeyPackage` set frame's version byte (§9.10.12).
 pub const KEY_PACKAGE_SET_FRAME_VERSION: u8 = 7;
@@ -31,6 +35,9 @@ pub enum NodeRecordKind {
     KeyEvents,
     /// `0x05` at `scp:svc:`.
     ServiceRecord,
+    /// `0x06` at `scp:nls:`, keyed on the frame's 32-byte field as the
+    /// node-list context's genesis hash (§9.6.3 "The fetch").
+    NodeList,
     /// `0x07` at the subject's `KeyPackage` routing id.
     KeyPackageSet,
 }
@@ -42,6 +49,7 @@ impl NodeRecordKind {
         match version {
             KEY_EVENT_FRAME_VERSION => Some(Self::KeyEvents),
             SERVICE_RECORD_FRAME_VERSION => Some(Self::ServiceRecord),
+            NODE_LIST_FRAME_VERSION => Some(Self::NodeList),
             KEY_PACKAGE_SET_FRAME_VERSION => Some(Self::KeyPackageSet),
             _ => None,
         }
@@ -53,6 +61,7 @@ impl NodeRecordKind {
         match self {
             Self::KeyEvents => KEY_EVENT_FRAME_VERSION,
             Self::ServiceRecord => SERVICE_RECORD_FRAME_VERSION,
+            Self::NodeList => NODE_LIST_FRAME_VERSION,
             Self::KeyPackageSet => KEY_PACKAGE_SET_FRAME_VERSION,
         }
     }
@@ -62,7 +71,7 @@ impl NodeRecordKind {
     #[must_use]
     pub const fn is_retained(self) -> bool {
         match self {
-            Self::KeyEvents | Self::ServiceRecord => true,
+            Self::KeyEvents | Self::ServiceRecord | Self::NodeList => true,
             Self::KeyPackageSet => false,
         }
     }
@@ -73,6 +82,7 @@ impl NodeRecordKind {
         match self {
             Self::KeyEvents => routing_id(RoutingKind::KeyEvents, identifier),
             Self::ServiceRecord => routing_id(RoutingKind::ServiceRecord, identifier),
+            Self::NodeList => node_list_routing_id(identifier.as_bytes()),
             Self::KeyPackageSet => derive_key_package_routing_id(&identifier.to_string()),
         }
     }
@@ -95,9 +105,10 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    const KINDS: [NodeRecordKind; 3] = [
+    const KINDS: [NodeRecordKind; 4] = [
         NodeRecordKind::KeyEvents,
         NodeRecordKind::ServiceRecord,
+        NodeRecordKind::NodeList,
         NodeRecordKind::KeyPackageSet,
     ];
 
@@ -126,14 +137,18 @@ mod tests {
         assert_eq!(classify_node_record(&[0; 32], &[2]), None);
     }
 
-    /// `0x03`, `0x04` and `0x06` name no kind: the cosigned-head and conflict
-    /// frames are deleted, and no type encodes a node-list record.
+    /// Four versions name a kind, and only `0x07` names one a node does not
+    /// retain. `0x03` and `0x04` name none: the cosigned-head and conflict
+    /// frames are deleted.
+    ///
+    /// Mutant (run, then restored): `from_version` drops the `0x06` arm, so
+    /// a node-list frame classifies as no kind and falls to the TTL path.
     #[test]
-    fn only_the_did_svc_and_key_package_versions_name_a_kind() -> TestResult {
+    fn only_the_did_svc_node_list_and_key_package_versions_name_a_kind() -> TestResult {
         for version in u8::MIN..=u8::MAX {
             let kind = NodeRecordKind::from_version(version);
             match version {
-                2 | 5 | 7 => {
+                2 | 5 | 6 | 7 => {
                     let kind = kind.ok_or_else(|| format!("version {version} names a kind"))?;
                     assert_eq!(kind.version(), version);
                     assert_eq!(kind.is_retained(), version != 7);

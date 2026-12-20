@@ -600,6 +600,43 @@ async fn the_inception_carries_the_snapshot() -> TestResult {
     Ok(())
 }
 
+/// `From<InceptionRefusal> for IdentityError` keeps the stage R3 refused
+/// at: one key as both the root member and `#active` is refused at
+/// `Content` (`09-security-model.md` §9.7.4.2 R3, R10), SCP-IDENT-1117.
+///
+/// Mutant (run, then restored): the mapping reports `CheckStep::Header`
+/// whatever the refusal's stage.
+#[test]
+fn one_key_as_root_and_active_is_refused_at_content() -> TestResult {
+    let point = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&[7; 32])?
+        .public_key()
+        .to_compressed();
+    let encoded = inception_preimage(&InceptionDraft {
+        root: current_entry(point, EntryRole::RootMember, CustodyType::Software),
+        active: current_entry(point, EntryRole::Active, CustodyType::Software),
+        root_form: SignatureForm::Raw,
+        commitment: FixedCommitment {
+            commitments: vec![scp_did::CommitmentEntry {
+                commitment: [1; 32],
+                custody_type: CustodyType::Passkey,
+                key_algorithm: scp_did::KeyAlgorithm::EcdsaP256Sha256,
+            }],
+            next_threshold: 1,
+        },
+    })?;
+    let refusal = SigningChange::inception(&encoded.signed_preimage())
+        .err()
+        .ok_or("one key as root and active passed")?;
+    assert_eq!(refusal.stage(), CheckStep::Content);
+    assert_eq!(
+        IdentityError::from(refusal),
+        IdentityError::IllegalKeyEvent {
+            stage: CheckStep::Content
+        }
+    );
+    Ok(())
+}
+
 // Each plan refusal comes before any key.
 #[tokio::test]
 async fn plan_refusals_mint_no_key() -> TestResult {

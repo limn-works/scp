@@ -7,14 +7,15 @@
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_did::{
     CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
-    KeyCondition, KeyEntry, KeyRole,
+    KeyCondition, KeyEntry, KeyRole, NodeUrl,
 };
+use std::collections::HashSet;
 use std::time::SystemTime;
 
 use scp_kel::{
     Continuation, EncodedPreimage, EventPreimage, InceptionFields, KeyStateFields,
-    KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState,
-    RetainedChain, RetainedLog, SignatureForm, SignerGroup, SourceExhaustion, SourceListing, SourceRead, classify,
+    KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState, RetainedChain,
+    RetainedLog, SignatureForm, SignerGroup, SourceExhaustion, SourceOrigin, SourceRead, classify,
     encode_preimage, prerotation_commitment,
 };
 use sha2::{Digest, Sha256};
@@ -197,16 +198,23 @@ impl Identity {
     ///
     /// A signing, encoding or key-event-log error, boxed.
     pub fn resolved(&self) -> TestResult<ResolvedState> {
-        let source = |name: &str| SourceRead {
-            name: name.to_owned(),
-            units: self.units.clone(),
-            exhaustion: SourceExhaustion::Exhausted,
-            listing: SourceListing::Listed,
-        };
+        let listed = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| NodeUrl::new(&format!("wss://{name}.example/scp/v1")))
+            .collect::<Result<HashSet<NodeUrl>, _>>()?;
+        let reads: Vec<SourceRead> = listed
+            .iter()
+            .map(|url| SourceRead {
+                origin: SourceOrigin::Node(url.clone()),
+                units: self.units.clone(),
+                exhaustion: SourceExhaustion::Exhausted,
+            })
+            .collect();
         let classification = classify(ResolutionInput {
             identifier: self.identifier,
             held: None,
-            reads: &[source("node-a"), source("node-b"), source("node-c")],
+            reads: &reads,
+            listed: &listed,
             now: SystemTime::now(),
         })?;
         match classification.verdict {
