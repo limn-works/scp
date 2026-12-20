@@ -2338,8 +2338,9 @@ fn add_member_action_bytes_hold_did_as_string() -> TestResult {
 // The signer entry (`09-security-model.md` §9.5.2 `nonce`)
 // ---------------------------------------------------------------------------
 
-fn reset_config(f: Fx) -> ResetRequestConfig {
+fn reset_config(context_id: &str, f: Fx) -> ResetRequestConfig<'_> {
     ResetRequestConfig {
+        context_id,
         member_did: f.proposer,
         last_known_epoch: 42,
         reset_counter: 3,
@@ -2355,11 +2356,29 @@ fn reset_config(f: Fx) -> ResetRequestConfig {
 /// from the CSPRNG.
 #[test]
 fn unsigned_reset_requests_from_identical_fields_carry_different_nonces() -> TestResult {
-    let config = reset_config(fx()?);
+    let config = reset_config("c", fx()?);
     let a = UnsignedResetRequest::create(config)?;
     let b = UnsignedResetRequest::create(config)?;
     assert_ne!(a.nonce(), b.nonce());
-    assert_ne!(a.digest("c")?, b.digest("c")?);
+    assert_ne!(a.digest()?, b.digest()?);
+    Ok(())
+}
+
+/// A member resetting in two contexts creates one request per context, each
+/// with its own drawn nonce and a digest over its own context, so no nonce
+/// is shared between them.
+#[test]
+fn unsigned_reset_requests_for_two_contexts_carry_different_nonces_and_digests() -> TestResult {
+    let f = fx()?;
+    let a = UnsignedResetRequest::create(reset_config("ctx-a", f))?;
+    let b = UnsignedResetRequest::create(reset_config("ctx-b", f))?;
+    assert_eq!((a.context_id(), b.context_id()), ("ctx-a", "ctx-b"));
+    assert_ne!(a.nonce(), b.nonce());
+    assert_ne!(a.digest()?, b.digest()?);
+    let (nonce_a, digest_a) = (*a.nonce(), a.digest()?);
+    let record_a = a.signed([0x99; 64]);
+    assert_eq!(record_a.preimage("ctx-a").digest()?, digest_a);
+    assert_eq!(record_a.nonce(), &nonce_a);
     Ok(())
 }
 
@@ -2368,9 +2387,9 @@ fn unsigned_reset_requests_from_identical_fields_carry_different_nonces() -> Tes
 /// round-trips through the wire.
 #[test]
 fn signed_reset_request_is_the_record_the_signer_hashed() -> TestResult {
-    let config = reset_config(fx()?);
+    let config = reset_config("ctx", fx()?);
     let unsigned = UnsignedResetRequest::create(config)?;
-    let digest = unsigned.digest("ctx")?;
+    let digest = unsigned.digest()?;
     let nonce = *unsigned.nonce();
     let record = unsigned.signed([0x99; 64]);
     assert_eq!(record.preimage("ctx").digest()?, digest);
