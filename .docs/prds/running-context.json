@@ -19,6 +19,7 @@
       "status": "pending",
       "stories": [
         "RCTX-003",
+        "RCTX-064",
         "RCTX-004",
         "RCTX-005",
         "RCTX-006",
@@ -316,6 +317,48 @@
       "details": {}
     },
     {
+      "id": "RCTX-064",
+      "title": "The genesis operator set and the public commitment",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/genesis.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-protocol/tests/genesis_operator_set_allocation.rs"
+      ],
+      "description": "`05-contexts.md` §5.16.6 lays out a genesis record's `operator_set` as `BE32(operator_threshold) ‖ BE32(n) ‖ n × operator (32) ‖ leaf_operator (32)` and commits it as `set_digest` (`\"SCP-CONTEXT-OPERATOR-SET-V1:\"`, §5.16.4). `genesis_hash` is SHA-256(`\"SCP-CONTEXT-GENESIS-V2:\"` ‖ `set_digest` ‖ `rest_digest`), so a party that holds `operator_set` and `rest_digest` recomputes `genesis_hash` (§5.16.6 \"Public commitment\") and then runs the operator-set checks on `operator_set`. This story builds the `operator_set` codec with its strict parsing, `set_digest`, and that recompute in `scp-protocol`. RCTX-004 builds the rest of the genesis record on them, and the node-list record (SCP-399) and the address-record admission (`09-security-model.md` §9.10.12) recompute `genesis_hash` from `operator_set` and `rest_digest` alone, which reads no `ContextParams`. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "The genesis record's `operator_set` encodes as `BE32(operator_threshold) ‖ BE32(n) ‖ n × operator (32) ‖ leaf_operator (32)` as §5.16.6 lays out, and `set_digest` (V1) matches fixed vectors (`25-test-vectors.md` Vectors 101 and 108).",
+        "Strict parsing rejects, one test each: an `operator_set` whose `n` is 0, 17 or 2^32 − 1, before the parser reads further and before it sizes any allocation from `n`; unsorted or repeated operators; `operator_threshold` 0 or above `n`; `leaf_operator` absent from the operators.",
+        "`genesis_hash` = SHA-256(`\"SCP-CONTEXT-GENESIS-V2:\"` ‖ `set_digest` ‖ `rest_digest`), and `genesis_hash` recomputed from `operator_set` and `rest_digest` alone equals Vector 101's: a test fixes Vector 101's `set_digest`, `rest_digest` and `genesis_hash`.",
+        "No `unwrap()` or `expect()` in library code",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Add the `operator_set` encoding and its strict parser.",
+        "Add `set_digest`, `genesis_hash` over `set_digest` and `rest_digest`, and the recompute from `operator_set` and `rest_digest`.",
+        "Add the vectors and tests the criteria name."
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.6 Genesis Record"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.4 Operators and Operator Set"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.10.12 Node Record Frames"
+        }
+      ],
+      "details": {}
+    },
+    {
       "id": "RCTX-004",
       "title": "Encode and verify the genesis record and derive the context identifier and MLS group ID",
       "gate": "gate-rctx-7",
@@ -326,26 +369,27 @@
         "crates/scp-protocol/src/context/genesis.rs",
         "crates/scp-protocol/src/context/mod.rs"
       ],
-      "description": "`05-contexts.md` §5.16.6 defines the genesis record that founds a context: the genesis record's `operator_set` and `genesis_rest`, committed as `genesis_hash` under `\"SCP-CONTEXT-GENESIS-V2:\"` over `set_digest` and `rest_digest` (`\"SCP-CONTEXT-GENESIS-REST-V1:\"`), its operators with roles, `operator_threshold`, `leaf_operator` and `creator`, and one signature per operator. `context_id` derives from `genesis_hash`. §5.16.4 defines the operator set and its digests, and §5.16.2 \"Start\" derives the MLS group ID from `genesis_hash` and `context_metadata_key`. A standing-pair genesis carries the pair digest and `id_lo`'s consent after the operator signatures. This story builds the pure codec and checks in `scp-protocol`; RCTX-034 builds and signs a record, RCTX-015 starts a running context from one, and RCTX-035 checks one at join. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.6 defines the genesis record that founds a context: the genesis record's `operator_set` and `genesis_rest`, committed as `genesis_hash` under `\"SCP-CONTEXT-GENESIS-V2:\"` over `set_digest` and `rest_digest` (`\"SCP-CONTEXT-GENESIS-REST-V1:\"`), its operators with roles, `operator_threshold`, `leaf_operator` and `creator`, and one signature per operator. `context_id` derives from `genesis_hash`. §5.16.4 defines the operator set and its digests, and §5.16.2 \"Start\" derives the MLS group ID from `genesis_hash` and `context_metadata_key`. A standing-pair genesis carries the pair digest and `id_lo`'s consent after the operator signatures. RCTX-064 builds the `operator_set` codec, `set_digest` and the recompute of `genesis_hash` from `operator_set` and `rest_digest`. This story builds the rest of the pure codec and checks in `scp-protocol` on them; RCTX-034 builds and signs a record, RCTX-015 starts a running context from one, and RCTX-035 checks one at join. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "The genesis record encodes as `operator_set ‖ genesis_rest ‖ signatures ‖ [key_state_head ‖ consent]` as §5.16.6 lays out, and a vector fixes `set_digest`, `rest_digest`, `genesis_hash` = SHA-256(`\"SCP-CONTEXT-GENESIS-V2:\"` ‖ `set_digest` ‖ `rest_digest`) and `context_id` = `\"ctx-\"` ‖ hex(SHA-256(`\"SCP-CONTEXT-ID-V1:\"` ‖ `genesis_hash`)).",
-        "Strict parsing rejects, one test each: an `operator_set` whose `n` is 0, 17 or 2^32 − 1, before the parser reads `genesis_rest` or any signature and before it sizes any allocation from `n`; unsorted or repeated operators; `operator_threshold` 0 or above `n`; `leaf_operator` or `creator` absent from the operators; a role of 0 or 65 bytes; a role naming neither a built-in role nor a role of `c`; a `creator` whose role is not `admin`; a `has_predecessor` other than 0 or 1; a 96-byte consent tail on a record whose `pair_digest` is zero; a 96-byte consent tail on a standing-pair record whose `n` is 2; and bytes after the signatures that are not empty and not exactly 96 bytes.",
+        "The genesis record encodes as `operator_set ‖ genesis_rest ‖ signatures ‖ [key_state_head ‖ consent]` as §5.16.6 lays out, with `operator_set`, `set_digest` and `genesis_hash` as RCTX-064 builds them, and a vector fixes `rest_digest` and `context_id` = `\"ctx-\"` ‖ hex(SHA-256(`\"SCP-CONTEXT-ID-V1:\"` ‖ `genesis_hash`)).",
+        "Strict parsing rejects, one test each: an `operator_set` that RCTX-064's parser rejects, before the parser reads `genesis_rest` or any signature; `creator` absent from the operators; a role of 0 or 65 bytes; a role naming neither a built-in role nor a role of `c`; a `creator` whose role is not `admin`; a `has_predecessor` other than 0 or 1; a 96-byte consent tail on a record whose `pair_digest` is zero; a 96-byte consent tail on a standing-pair record whose `n` is 2; and bytes after the signatures that are not empty and not exactly 96 bytes.",
         "Every operator signature verifies as log-anchored evidence over `genesis_hash`, and a signature by a key that the operator list does not name is rejected.",
-        "`genesis_hash` recomputed from `operator_set` and `rest_digest` alone equals the one recomputed from the whole record, and changing any byte of `genesis_rest` changes `rest_digest`: one test each.",
-        "`set_digest` (V1) and `operator_set_hash` (`\"SCP-CONTEXT-OPERATOR-SET-V2:\"` over the operator set and assignment digests) match fixed vectors.",
+        "`genesis_hash` recomputed from `operator_set` and `rest_digest` alone (RCTX-064) equals the one recomputed from the whole record, and changing any byte of `genesis_rest` changes `rest_digest`: one test each.",
+        "`operator_set_hash` (`\"SCP-CONTEXT-OPERATOR-SET-V2:\"` over the operator set and assignment digests) matches a fixed vector; `set_digest` (V1) is RCTX-064's.",
         "The group ID is SHA-256(`\"SCP-MLS-GROUP-ID-V1:\"` ‖ `genesis_hash` ‖ `context_metadata_key`), and two genesis records that differ only in `context_metadata_key` give different IDs.",
         "A standing-pair genesis carries `pair_digest` (`\"SCP-STANDING-PAIR-V1:\"`) and `id_lo`'s consent (`\"SCP-STANDING-CONSENT-V1:\"`) after the operator signatures. A checker that holds both identifiers of the pair rejects, one test each: a standing-pair record whose operators include `id_lo` and that carries a consent tail, and a standing-pair record whose operators do not include `id_lo` and that has no consent tail.",
         "The verified genesis record yields the held `genesis_hash` value that RCTX-007's `Submission::check` takes, and that value's type has no other production constructor.",
         "`OutletContext`'s genesis term has one production constructor, which takes the verified genesis record and computes `c_0`, `params_hash_0` and `rest_digest_0` from that record's own bytes; a test derives Vector 111's genesis term through it, and a test shows that a genesis record of another context yields a term under which Vector 111's header is refused (`05-contexts.md` §5.4.1; ADR-066 decision 42)."
       ],
       "actionItems": [
-        "Add the `operator_set` and `genesis_rest` encodings, the genesis record and its strict parser.",
-        "Add the `context_id`, operator-set digest and MLS group ID derivations.",
+        "Add the `genesis_rest` encoding, the genesis record and its strict parser over RCTX-064's `operator_set` parser.",
+        "Add the `context_id`, `operator_set_hash` and MLS group ID derivations.",
         "Add the standing-pair fields and their validity rule.",
         "Add the vectors and tests the criteria name."
       ],
       "blockedBy": [
-        "RCTX-003"
+        "RCTX-003",
+        "RCTX-064"
       ],
       "sources": [
         {
