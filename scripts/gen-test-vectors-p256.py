@@ -1236,11 +1236,12 @@ def emit_proposal() -> None:
     emit("vector_23.action_bytes_utf8", action_bytes.decode())
     emit_hex("vector_23.action_bytes", action_bytes)
     proposal_preimage = canonical_preimage(
-        "SCP-PROPOSAL-V1:",
+        "SCP-PROPOSAL-V2:",
         var_field("gov-proposal-context"),
         var_field(ID_PROPOSER),
         var_field(action_bytes),
-        u64(1_700_000_000),
+        u64(4),  # anchor_seq
+        u64(7),  # expires_epoch
     )
     emit("vector_23.preimage_len", len(proposal_preimage))
     emit_hex("vector_23.preimage", proposal_preimage)
@@ -4492,6 +4493,21 @@ def emit_context_leaf_commits() -> None:
     emit("vector_104.proposal_preimage_len", len(proposal_preimage))
     emit_hex("vector_104.proposal_preimage", proposal_preimage)
     emit_hex("vector_104.proposal_id", proposal_id)
+    proposer_leaf_key_hash = sha256(REF_KEY_3.uncompressed)
+    governance_proposal_preimage = canonical_preimage(
+        "SCP-GOVERNANCE-PROPOSAL-V1:",
+        var_field(context_id),
+        fixed_field(proposal_id),
+        fixed_field(proposer_leaf_key_hash),
+    )
+    governance_proposal_digest = sha256(governance_proposal_preimage)
+    governance_proposal_signature = ecdsa_sign(REF_KEY_3.d, governance_proposal_digest)
+    assert ecdsa_verify(REF_KEY_3.point, governance_proposal_digest, governance_proposal_signature)
+    emit_hex("vector_104.proposer_leaf_key_hash", proposer_leaf_key_hash)
+    emit("vector_104.governance_proposal_preimage_len", len(governance_proposal_preimage))
+    emit_hex("vector_104.governance_proposal_preimage", governance_proposal_preimage)
+    emit_hex("vector_104.governance_proposal_canonical_hash", governance_proposal_digest)
+    emit_hex("vector_104.governance_proposal_signature", governance_proposal_signature)
     leaf_key_hash = sha256(REF_KEY_2.uncompressed)
     vote_preimage = canonical_preimage(
         "SCP-VOTE-V2:",
