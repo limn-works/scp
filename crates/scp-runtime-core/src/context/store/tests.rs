@@ -369,6 +369,53 @@ async fn dropped_operation_leaves_store_usable() -> TestResult {
     Ok(())
 }
 
+/// A rotation that is the first call after a dropped operation takes the
+/// body back from that operation's task before it reads the next seq, and
+/// leaves no finished task kept: it reaches seq 1, the held put's value reads
+/// back under the new key, and later calls run on the same store.
+#[tokio::test]
+async fn rotation_first_after_dropped_operation() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let mut store = create_context_store(&host, config_in(&dir)).await?;
+
+    // The work waits for `release`, so the first poll finds it running.
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let mut put = Box::pin(store.on_blocking_pool(move |body| {
+        wait.recv().map_err(|_| ContextStoreError::StoreClosed)?;
+        body.put(ObjectKind::Chain, "entry/0", b"zero")
+    }));
+    assert!(futures::poll!(put.as_mut()).is_pending());
+    drop(put);
+    release.send(())?;
+
+    let fresh = rotate_context_store(&mut store, &host).await?;
+    assert_eq!(fresh.state_key_seq(), 1);
+    assert_eq!(store.state_key_seq(), 1);
+    assert_eq!(store.list_names(ObjectKind::Chain, "").await?, ["entry/0"]);
+    assert_eq!(
+        store
+            .get(ObjectKind::Chain, "entry/0")
+            .await?
+            .map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
+    drop(store);
+    let mut store = open_context_store(&host, config_in(&dir)).await?;
+    assert_eq!(store.state_key_seq(), 1);
+    assert_eq!(
+        store
+            .get(ObjectKind::Chain, "entry/0")
+            .await?
+            .map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
+    Ok(())
+}
+
 /// A put dropped after one poll, through the public surface: whether or not
 /// its work had finished, the next operation on the same store runs, and
 /// sees the value the put committed.
