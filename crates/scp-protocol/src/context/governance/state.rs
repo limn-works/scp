@@ -135,6 +135,58 @@ pub fn conflict_keys(action: &GovernanceAction) -> Vec<GovernanceConflictKey> {
     }
 }
 
+/// A change the conflict rule of `07-trust-validation-and-capabilities.md`
+/// §7.3.1.1, "Conflicts", judges against the state.
+#[derive(Debug, Clone, Copy)]
+pub enum GovernanceChange<'a> {
+    /// A governance action a proposal carries.
+    Action(&'a GovernanceAction),
+    /// A device Add for the member this identifier names: it holds
+    /// `member:X` and names X as its subject.
+    DeviceAdd(&'a str),
+}
+
+impl<'a> GovernanceChange<'a> {
+    /// The conflict keys the change holds.
+    fn keys(self) -> Vec<GovernanceConflictKey> {
+        match self {
+            Self::Action(action) => conflict_keys(action),
+            Self::DeviceAdd(member) => vec![GovernanceConflictKey::Member(member.to_owned())],
+        }
+    }
+
+    /// The member the change names as its subject: an action's target, or
+    /// the device Add's member.
+    fn subject(self) -> Option<&'a str> {
+        match self {
+            Self::Action(action) => action.target_did().map(AsRef::as_ref),
+            Self::DeviceAdd(member) => Some(member),
+        }
+    }
+}
+
+/// Why a change conflicts under `07-trust-validation-and-capabilities.md`
+/// §7.3.1.1, "Conflicts".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GovernanceConflict {
+    /// Rule 1: a leaf at or after the anchor executed a change holding a key
+    /// this change holds.
+    Changed {
+        /// The key both changes hold.
+        key: GovernanceConflictKey,
+        /// `change_seq[key]`, at or after the anchor.
+        change_seq: u64,
+    },
+    /// Rule 2: the change's subject joined or rejoined at or after the
+    /// anchor.
+    Rejoined {
+        /// The subject.
+        member: String,
+        /// `member_since[member]`, at or after the anchor.
+        member_since: u64,
+    },
+}
+
 // ---------------------------------------------------------------------------
 // Recorded proposals
 // ---------------------------------------------------------------------------
@@ -504,6 +556,31 @@ impl GovernanceState {
             .filter(|member| held.holds(member, &Capability::GovernanceVote))
             .map(String::as_str)
             .collect()
+    }
+
+    /// Whether `change`, proposed at `anchor_seq`, conflicts under
+    /// `07-trust-validation-and-capabilities.md` §7.3.1.1, "Conflicts": rule
+    /// 1 when a key it holds has `change_seq[k] ≥ anchor_seq`, checked in key
+    /// order, then rule 2 when its subject X has
+    /// `member_since[X] ≥ anchor_seq`. `None` when neither holds.
+    #[must_use]
+    pub fn conflicts(
+        &self,
+        change: GovernanceChange<'_>,
+        anchor_seq: u64,
+    ) -> Option<GovernanceConflict> {
+        let changed = change.keys().into_iter().find_map(|key| {
+            let change_seq = *self.change_seq.get(&key)?;
+            (change_seq >= anchor_seq).then_some(GovernanceConflict::Changed { key, change_seq })
+        });
+        changed.or_else(|| {
+            let member = change.subject()?;
+            let member_since = self.member_since(member)?;
+            (member_since >= anchor_seq).then(|| GovernanceConflict::Rejoined {
+                member: member.to_owned(),
+                member_since,
+            })
+        })
     }
 
     /// Whether `member_did` holds `capability` under §7.2.2.

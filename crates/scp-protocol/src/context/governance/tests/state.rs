@@ -1749,3 +1749,329 @@ fn from_leaves_stops_at_the_first_refused_leaf() -> TestResult {
     ));
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Conflicts (SCP-335 criterion 4, SCP-361)
+// ---------------------------------------------------------------------------
+
+fn change_role(member: &str, role: &str) -> GovernanceAction {
+    GovernanceAction::ChangeRole {
+        did: did(member),
+        new_role: role.to_owned(),
+    }
+}
+
+fn add_member(member: &str) -> GovernanceAction {
+    GovernanceAction::AddMember {
+        did: did(member),
+        role: "member".to_owned(),
+    }
+}
+
+const fn changed(key: GovernanceConflictKey, change_seq: u64) -> GovernanceConflict {
+    GovernanceConflict::Changed { key, change_seq }
+}
+
+#[test]
+fn conflict_keys_follow_the_conflict_table() {
+    for (action, keys) in [
+        (change_role(B, "voter"), vec![role_key(B)]),
+        (
+            GovernanceAction::RemoveMember {
+                did: did(B),
+                reason: None,
+            },
+            vec![role_key(B), member_key(B)],
+        ),
+        (add_member(D), vec![member_key(D)]),
+        (
+            GovernanceAction::ModifyCeiling {
+                new_ceiling: vec![Capability::GovernanceVote],
+            },
+            vec![GovernanceConflictKey::Ceiling],
+        ),
+        (
+            GovernanceAction::RevokeAccess {
+                did: did(B),
+                access: AccessScope::Read,
+            },
+            vec![read_key(B)],
+        ),
+        (
+            GovernanceAction::RevokeAccess {
+                did: did(B),
+                access: AccessScope::Write,
+            },
+            vec![write_key(B)],
+        ),
+        (
+            GovernanceAction::RevokeAccess {
+                did: did(B),
+                access: AccessScope::Both,
+            },
+            vec![read_key(B), write_key(B)],
+        ),
+        (
+            GovernanceAction::RestoreAccess {
+                did: did(B),
+                capabilities: vec![Capability::MessagesRead],
+            },
+            vec![read_key(B)],
+        ),
+        (
+            GovernanceAction::RestoreAccess {
+                did: did(B),
+                capabilities: vec![Capability::MessagesWrite, Capability::MessagesRead],
+            },
+            vec![read_key(B), write_key(B)],
+        ),
+        (
+            GovernanceAction::RestoreAccess {
+                did: did(B),
+                capabilities: vec![Capability::GovernanceVote],
+            },
+            Vec::new(),
+        ),
+    ] {
+        assert_eq!(conflict_keys(&action), keys, "{}", action.variant_name());
+    }
+}
+
+#[test]
+fn every_action_outside_the_conflict_table_holds_no_key() {
+    let tabled = [
+        "ChangeRole",
+        "RemoveMember",
+        "AddMember",
+        "ModifyCeiling",
+        "RevokeAccess",
+        "RestoreAccess",
+    ];
+    for (action, ..) in every_action() {
+        if !tabled.contains(&action.variant_name()) {
+            assert_eq!(
+                conflict_keys(&action),
+                Vec::new(),
+                "{}",
+                action.variant_name()
+            );
+        }
+    }
+}
+
+/// The roster after a `ChangeRole` of B executed at sequence 3.
+fn after_change_role_of_b() -> BoxResult<GovernanceState> {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&executed(3, 1, &change_role(B, "voter"))?)?;
+    Ok(state)
+}
+
+#[test]
+fn a_change_role_anchored_at_an_executed_change_role_conflicts() -> TestResult {
+    let state = after_change_role_of_b()?;
+    let action = change_role(B, "observer");
+    assert_eq!(
+        state.conflicts(GovernanceChange::Action(&action), 3),
+        Some(changed(role_key(B), 3))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_change_role_anchored_before_an_executed_change_role_conflicts() -> TestResult {
+    let state = after_change_role_of_b()?;
+    let action = change_role(B, "observer");
+    assert_eq!(
+        state.conflicts(GovernanceChange::Action(&action), 2),
+        Some(changed(role_key(B), 3))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_change_role_anchored_after_an_executed_change_role_does_not_conflict() -> TestResult {
+    let state = after_change_role_of_b()?;
+    let action = change_role(B, "observer");
+    assert_eq!(state.conflicts(GovernanceChange::Action(&action), 4), None);
+    Ok(())
+}
+
+#[test]
+fn an_action_naming_a_member_that_rejoined_at_or_after_its_anchor_conflicts() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&left(3, B, "member")?)?;
+    state.apply_leaf(&joined(4, B, "member")?)?;
+    let action = GovernanceAction::SuspendAccess { did: did(B) };
+    assert_eq!(
+        state.conflicts(GovernanceChange::Action(&action), 4),
+        Some(GovernanceConflict::Rejoined {
+            member: B.to_owned(),
+            member_since: 4
+        })
+    );
+    assert_eq!(state.conflicts(GovernanceChange::Action(&action), 5), None);
+    Ok(())
+}
+
+#[test]
+fn an_action_naming_a_member_anchored_before_its_reset_does_not_conflict() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&reset(3, B, Some(9))?)?;
+    let action = change_role(B, "observer");
+    assert_eq!(state.conflicts(GovernanceChange::Action(&action), 2), None);
+    Ok(())
+}
+
+#[test]
+fn a_modify_ceiling_conflicts_through_the_ceiling_key() -> TestResult {
+    let mut state = threshold_roster()?;
+    let ceiling_change = GovernanceAction::ModifyCeiling {
+        new_ceiling: vec![Capability::GovernanceVote, Capability::MessagesRead],
+    };
+    state.apply_leaf(&executed(3, 1, &ceiling_change)?)?;
+    assert_eq!(
+        state.conflicts(GovernanceChange::Action(&ceiling_change), 3),
+        Some(changed(GovernanceConflictKey::Ceiling, 3))
+    );
+    let unrelated = change_role(B, "voter");
+    assert_eq!(
+        state.conflicts(GovernanceChange::Action(&unrelated), 3),
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn a_read_revocation_conflicts_through_the_read_key_only() -> TestResult {
+    let mut state = threshold_roster()?;
+    let read = GovernanceAction::RevokeAccess {
+        did: did(B),
+        access: AccessScope::Read,
+    };
+    state.apply_leaf(&executed(3, 1, &read)?)?;
+    assert_eq!(
+        state.conflicts(GovernanceChange::Action(&read), 3),
+        Some(changed(read_key(B), 3))
+    );
+    let write = GovernanceAction::RevokeAccess {
+        did: did(B),
+        access: AccessScope::Write,
+    };
+    assert_eq!(state.conflicts(GovernanceChange::Action(&write), 3), None);
+    Ok(())
+}
+
+#[test]
+fn a_write_revocation_conflicts_through_the_write_key_only() -> TestResult {
+    let mut state = threshold_roster()?;
+    let write = GovernanceAction::RevokeAccess {
+        did: did(B),
+        access: AccessScope::Write,
+    };
+    state.apply_leaf(&executed(3, 1, &write)?)?;
+    assert_eq!(
+        state.conflicts(GovernanceChange::Action(&write), 3),
+        Some(changed(write_key(B), 3))
+    );
+    let read = GovernanceAction::RevokeAccess {
+        did: did(B),
+        access: AccessScope::Read,
+    };
+    assert_eq!(state.conflicts(GovernanceChange::Action(&read), 3), None);
+    Ok(())
+}
+
+#[test]
+fn each_of_the_four_member_changes_sets_member_key_and_it_survives_departure() -> TestResult {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&joined(3, D, "member")?)?;
+    assert_eq!(state.change_seq(&member_key(D)), Some(3));
+    state.apply_leaf(&executed(4, 1, &add_member(D))?)?;
+    assert_eq!(state.change_seq(&member_key(D)), Some(4));
+    state.apply_leaf(&joined(5, D, "member")?)?;
+    assert_eq!(state.change_seq(&member_key(D)), Some(5));
+    state.apply_leaf(&left(6, D, "member")?)?;
+    assert_eq!(state.change_seq(&member_key(D)), Some(6));
+    state.apply_leaf(&executed(
+        7,
+        2,
+        &GovernanceAction::RemoveMember {
+            did: did(D),
+            reason: None,
+        },
+    )?)?;
+    assert_eq!(state.change_seq(&member_key(D)), Some(7));
+    assert!(!state.members().contains_key(D));
+    Ok(())
+}
+
+/// The roster after D joined at 3 and was removed: its `MemberLeft` leaf at
+/// 4 and the `RemoveMember` leaf at 5.
+fn after_removal_of_d() -> BoxResult<GovernanceState> {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&joined(3, D, "member")?)?;
+    state.apply_leaf(&left(4, D, "member")?)?;
+    state.apply_leaf(&executed(
+        5,
+        1,
+        &GovernanceAction::RemoveMember {
+            did: did(D),
+            reason: None,
+        },
+    )?)?;
+    Ok(state)
+}
+
+#[test]
+fn an_add_member_anchored_at_or_below_an_executed_remove_conflicts() -> TestResult {
+    let state = after_removal_of_d()?;
+    let action = add_member(D);
+    for anchor in [4, 5] {
+        assert_eq!(
+            state.conflicts(GovernanceChange::Action(&action), anchor),
+            Some(changed(member_key(D), 5))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_add_member_anchored_after_an_executed_remove_does_not_conflict() -> TestResult {
+    let state = after_removal_of_d()?;
+    assert_eq!(
+        state.conflicts(GovernanceChange::Action(&add_member(D)), 6),
+        None
+    );
+    Ok(())
+}
+
+/// The roster after D joined at 3 and departed by its own Remove at 4.
+fn after_departure_of_d() -> BoxResult<GovernanceState> {
+    let mut state = threshold_roster()?;
+    state.apply_leaf(&joined(3, D, "member")?)?;
+    state.apply_leaf(&left(4, D, "member")?)?;
+    Ok(state)
+}
+
+#[test]
+fn a_device_add_loses_to_a_departure_at_or_after_its_anchor() -> TestResult {
+    let state = after_departure_of_d()?;
+    assert_eq!(
+        state.conflicts(GovernanceChange::DeviceAdd(D), 4),
+        Some(changed(member_key(D), 4))
+    );
+    assert_eq!(state.conflicts(GovernanceChange::DeviceAdd(D), 5), None);
+    Ok(())
+}
+
+#[test]
+fn an_add_member_loses_to_a_departure_at_or_after_its_anchor() -> TestResult {
+    let state = after_departure_of_d()?;
+    let action = add_member(D);
+    assert_eq!(
+        state.conflicts(GovernanceChange::Action(&action), 4),
+        Some(changed(member_key(D), 4))
+    );
+    assert_eq!(state.conflicts(GovernanceChange::Action(&action), 5), None);
+    Ok(())
+}
