@@ -8631,7 +8631,7 @@ fn every_bridge_node_handle_stop_path_calls_server_stop_node() {
             "napi-rs",
             NAPI_SERVER_SRC,
             "impl NapiNodeHandle {",
-            "impl Drop for NapiNodeHandle {",
+            "impl Drop for NapiNodeHandleShared {",
         ),
         (
             "UniFFI",
@@ -8655,6 +8655,27 @@ fn every_bridge_node_handle_stop_path_calls_server_stop_node() {
             );
         }
     }
+    // The napi-rs handle is a clone-able view of one `NapiNodeHandleShared`,
+    // and the shared state's `Drop` above is the handle's drop path only while
+    // every handle holds that state through an `Arc` and no handle-level
+    // `Drop` runs per clone.
+    let at = NAPI_SERVER_SRC
+        .find("pub struct NapiNodeHandle {")
+        .unwrap_or_else(|| panic!("napi-rs server.rs must contain `pub struct NapiNodeHandle {{`"));
+    let open = at + "pub struct NapiNodeHandle {".len();
+    let close = NAPI_SERVER_SRC[open..].find("\n}").map_or_else(
+        || panic!("napi-rs `pub struct NapiNodeHandle {{` must close"),
+        |end| open + end,
+    );
+    assert!(
+        NAPI_SERVER_SRC[open..close].contains("Arc<NapiNodeHandleShared>"),
+        "napi-rs NapiNodeHandle must hold its state through an Arc<NapiNodeHandleShared>"
+    );
+    assert!(
+        !NAPI_SERVER_SRC.contains("impl Drop for NapiNodeHandle {"),
+        "napi-rs NapiNodeHandle must not define its own Drop; the node stops when the last \
+         Arc<NapiNodeHandleShared> drops"
+    );
 }
 
 /// Verifies that the root AGENTS.md contains the required enforcement sections.
