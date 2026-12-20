@@ -695,28 +695,160 @@ async fn plan_refusals_mint_no_key() -> TestResult {
     Ok(())
 }
 
-// AC15: the shipped build offers no method on Headless, so create refuses
-// with 1100 before any key.
+/// The refusal `create` gives on `Headless` for a next-set custody of
+/// `kind`, `None` for the floor (`09-security-model.md` §9.7.4.1 item 4,
+/// "The headless floor in a set"). The match names every kind, so a kind
+/// added to the enum fails to compile here until it has a row.
+fn headless_refusal_of(kind: PreRotationCustodyKind) -> Option<&'static str> {
+    use PreRotationCustodyKind as Kind;
+    match kind {
+        Kind::IndependentPrincipalBackend => None,
+        // Software, Passkey, and two kinds that declare no method: none is
+        // offered on Headless.
+        Kind::InMemory
+        | Kind::PlatformCloudKeyStore
+        | Kind::SecondaryDeviceEnclave
+        | Kind::Callback => Some("SCP-IDENT-1121"),
+        // Offered on Headless only beside the floor, so never the one member.
+        Kind::HardwareSecurityKey
+        | Kind::EncryptedOfflineBackup
+        | Kind::ShamirSecretSharing
+        | Kind::PaperBackupBip39 => Some("SCP-IDENT-1100"),
+    }
+}
+
+const ALL_KINDS: [PreRotationCustodyKind; 9] = [
+    PreRotationCustodyKind::InMemory,
+    PreRotationCustodyKind::HardwareSecurityKey,
+    PreRotationCustodyKind::SecondaryDeviceEnclave,
+    PreRotationCustodyKind::PlatformCloudKeyStore,
+    PreRotationCustodyKind::EncryptedOfflineBackup,
+    PreRotationCustodyKind::ShamirSecretSharing,
+    PreRotationCustodyKind::PaperBackupBip39,
+    PreRotationCustodyKind::Callback,
+    PreRotationCustodyKind::IndependentPrincipalBackend,
+];
+
+// SCP-311 criteria 7 and 8: on Headless, every kind other than the floor is
+// refused before any key, with 1121 where the table does not offer its
+// method there and 1100 where the method sits only beside the floor, and
+// nothing reaches either custody or the store.
 #[tokio::test]
-async fn create_fails_closed_without_independent_substrate() -> TestResult {
-    for kind in [
-        PreRotationCustodyKind::PlatformCloudKeyStore,
-        PreRotationCustodyKind::InMemory,
-        PreRotationCustodyKind::EncryptedOfflineBackup,
-        PreRotationCustodyKind::HardwareSecurityKey,
-    ] {
+async fn create_on_headless_refuses_each_non_floor_kind() -> TestResult {
+    let mut refused = 0;
+    for kind in ALL_KINDS {
+        let Some(code) = headless_refusal_of(kind) else {
+            continue;
+        };
         let rec = Arc::new(Rec::default());
         let config = config_over(&rec, kind, CustodyProfile::Headless, store());
+        let persistence = config.persistence.clone();
         let error = Identity::create(config, one_root())
             .await
             .err()
             .ok_or("create succeeded on Headless")?
             .error;
-        assert_eq!(error, IdentityError::NoIndependentSubstrate, "{kind:?}");
-        assert_eq!(error.code(), "SCP-IDENT-1100");
+        assert_eq!(error.code(), code, "{kind:?}: {error:?}");
         assert_eq!(rec.generate_calls(), 0, "{kind:?}");
+        assert!(rec.calls().is_empty(), "{kind:?}: {:?}", rec.calls());
+        assert!(records(&persistence).await?.is_empty(), "{kind:?}");
+        refused += 1;
     }
+    assert_eq!(refused, 8);
     Ok(())
+}
+
+// SCP-311 criterion 7: a caller-supplied custody declaring the floor kind is
+// admitted on Headless, and `create` runs through the probe to the device
+// record.
+#[tokio::test]
+async fn create_on_headless_admits_the_floor_kind() -> TestResult {
+    let rec = Arc::new(Rec::default());
+    let config = config_over(
+        &rec,
+        PreRotationCustodyKind::IndependentPrincipalBackend,
+        CustodyProfile::Headless,
+        store(),
+    );
+    let persistence = config.persistence.clone();
+    let (identity, _) = created(config).await?;
+    assert_eq!(
+        rec.calls(),
+        [
+            "generate",
+            "reveal_public_key",
+            "sign_probe",
+            "generate_key_event_keypair",
+            "generate_keypair",
+        ]
+    );
+    let device = read_device_record(&persistence, identity.identifier())
+        .await?
+        .ok_or("no device record")?;
+    assert_eq!(device.next.len(), 1);
+    Ok(())
+}
+
+// SCP-311 criterion 7: the commitment entry of a Headless floor carries
+// custody byte 0x03, `Hsm` (`09-security-model.md` §9.7.4.2 definitions).
+#[tokio::test]
+async fn headless_floor_commitment_entry_carries_hsm_byte() -> TestResult {
+    let rec = Arc::new(Rec::default());
+    let config = config_over(
+        &rec,
+        PreRotationCustodyKind::IndependentPrincipalBackend,
+        CustodyProfile::Headless,
+        store(),
+    );
+    let (_, pending) = created(config).await?;
+    let fields = pending
+        .preimage
+        .strip_prefix(SEPARATOR)
+        .ok_or("no separator")?;
+    let decoded = decode_preimage(fields)?;
+    let Some(Continuation::FixesCommitment(fixed)) = &decoded.preimage().continuation else {
+        return Err("the inception fixes no commitment".into());
+    };
+    assert_eq!(fixed.commitments.len(), 1);
+    assert_eq!(fixed.commitments[0].custody_type.to_byte(), 0x03);
+    assert_eq!(fixed.next_threshold, 1);
+    Ok(())
+}
+
+// Each refusal of the headless floor rule maps to the code the spec names
+// for it (`09-security-model.md` §9.7.4.1 item 4, "The headless floor in a
+// set"); the threshold refusal is the quorum shape `create` checks as
+// content.
+#[test]
+fn headless_refusals_map_to_their_codes() {
+    use scp_did::HeadlessNextSetError as Refusal;
+    for (refusal, code) in [
+        (
+            Refusal::NotOffered {
+                custody: CustodyType::Passkey,
+            },
+            "SCP-IDENT-1121",
+        ),
+        (Refusal::NoFloorMember, "SCP-IDENT-1100"),
+        (
+            Refusal::NonFloorMembersMeetThreshold {
+                non_floor: 2,
+                next_threshold: 2,
+            },
+            "SCP-IDENT-1100",
+        ),
+    ] {
+        assert_eq!(headless_refusal(refusal).code(), code, "{refusal:?}");
+    }
+    assert_eq!(
+        headless_refusal(Refusal::ThresholdOutOfRange {
+            next_threshold: 0,
+            members: 1,
+        }),
+        IdentityError::IllegalKeyEvent {
+            stage: CheckStep::Content
+        }
+    );
 }
 
 // Q-A1: a method the profile does not admit, where another method is
@@ -755,7 +887,19 @@ fn the_offer_check_follows_the_profile() {
         check_offer(passkey, &CustodyProfile::Mobile),
         Ok(CustodyType::Passkey)
     );
-    assert!(check_offer(passkey, &CustodyProfile::Headless).is_err());
+    assert_eq!(
+        check_offer(passkey, &CustodyProfile::Headless),
+        Err(IdentityError::MethodNotOfferedOnProfile)
+    );
+    // On Headless the floor kind is admitted and declares `Hsm`, whatever
+    // this build ships, because the caller supplied the custody.
+    assert_eq!(
+        check_offer(
+            PreRotationCustodyKind::IndependentPrincipalBackend,
+            &CustodyProfile::Headless
+        ),
+        Ok(CustodyType::Hsm)
+    );
     // A conforming hardware token is admitted while this build ships none,
     // because the caller supplied the custody.
     assert_eq!(
@@ -765,6 +909,31 @@ fn the_offer_check_follows_the_profile() {
         ),
         Ok(CustodyType::Fido2Token)
     );
+}
+
+// Off Headless, a refused method gives 1121 where the profile offers another
+// method and 1100 where it offers none: a Browser origin outside the
+// relying-party suffix offers no method.
+#[test]
+fn off_headless_the_refusal_reads_what_the_profile_offers() -> TestResult {
+    let browser = |effective_domain: &str| -> Result<CustodyProfile, scp_did::RpOriginError> {
+        Ok(CustodyProfile::Browser {
+            origin: scp_did::RpOrigin::new(scp_did::RpOriginConfig {
+                effective_domain: effective_domain.to_owned(),
+                rp_id: "example.com".to_owned(),
+            })?,
+        })
+    };
+    let software = PreRotationCustodyKind::InMemory;
+    assert_eq!(
+        check_offer(software, &browser("login.example.com")?),
+        Err(IdentityError::MethodNotOfferedOnProfile)
+    );
+    assert_eq!(
+        check_offer(software, &browser("evil.com")?),
+        Err(IdentityError::NoIndependentSubstrate)
+    );
+    Ok(())
 }
 
 // AC9.
@@ -1111,13 +1280,14 @@ async fn abandoning_a_signed_inception_destroys_no_key() -> TestResult {
 }
 
 // The offer check runs before the plan check: Headless with `ThisSdk`
-// gives 1100, not the plan's refusal.
+// and a method offered there only beside the floor gives 1100, not the
+// plan's refusal.
 #[tokio::test]
 async fn the_offer_check_runs_before_the_plan_check() -> TestResult {
     let rec = Arc::new(Rec::default());
     let config = config_over(
         &rec,
-        PreRotationCustodyKind::PlatformCloudKeyStore,
+        PreRotationCustodyKind::EncryptedOfflineBackup,
         CustodyProfile::Headless,
         store(),
     );
