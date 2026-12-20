@@ -9,7 +9,7 @@
 use scp_did::Identifier;
 use sha2::{Digest, Sha256};
 
-use super::tests::{member_sender, patterned, private_message, public_message};
+use super::tests::{member_sender, patterned, prefixed, private_message, public_message};
 use super::*;
 
 const SENDER: [u8; 32] = [0x33; 32];
@@ -18,16 +18,6 @@ const RESUBMITTER: [u8; 32] = [0x55; 32];
 /// The offset of `content_type` in [`mls`]'s `PrivateMessage`: version (2),
 /// wire format (2), a one-byte size and 5-byte `group_id`, and epoch (8).
 const CONTENT_TYPE_AT: usize = 18;
-
-/// `BE32(len(field)) ‖ field`.
-fn prefixed(field: &[u8]) -> Vec<u8> {
-    let mut out = u32::try_from(field.len())
-        .unwrap_or(u32::MAX)
-        .to_be_bytes()
-        .to_vec();
-    out.extend_from_slice(field);
-    out
-}
 
 /// A Commit `side`: three length-prefixed fields.
 fn side_wire(welcome: &[u8], reseat_request: &[u8], rejoin_proofs: &[u8]) -> Vec<u8> {
