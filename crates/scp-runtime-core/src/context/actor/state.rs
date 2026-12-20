@@ -1979,7 +1979,6 @@ impl PerContextState {
     pub fn new_for_test_encrypted(context_id: [u8; 32], created_at: u64, admin_did: DID) -> Self {
         let context_id_hex = hex_encode_context_id(&context_id);
         Self::new_for_test_with_mode(
-            context_id,
             created_at,
             admin_did,
             &context_id_hex,
@@ -1993,7 +1992,6 @@ impl PerContextState {
     pub fn new_for_test_broadcast(context_id: [u8; 32], created_at: u64, admin_did: DID) -> Self {
         let context_id_hex = hex_encode_context_id(&context_id);
         Self::new_for_test_with_mode(
-            context_id,
             created_at,
             admin_did,
             &context_id_hex,
@@ -2002,12 +2000,14 @@ impl PerContextState {
     }
 
     fn new_for_test_with_mode(
-        context_id: [u8; 32],
         created_at: u64,
         admin_did: DID,
         context_id_str: &str,
         mode: ContextModeState,
     ) -> Self {
+        // The 32-byte id is derived from the text id as production derives
+        // it, so the fixture cannot hold two forms that disagree.
+        let context_id = crate::context::state::context_id_to_bytes(context_id_str);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         // The fixture models a context that creation admitted, so its params
         // carry a non-empty ceiling: restore and import run the same params
@@ -2833,32 +2833,26 @@ impl PerContextState {
     /// The provider's `"no MLS group for this context"` error when this actor is a broadcast
     /// context.
     fn encrypted_crypto_mut(&mut self) -> Result<&mut ContextCryptoState, ContextError> {
-        match &mut self.mode {
-            ContextModeState::Encrypted(crypto) => Ok(crypto.as_mut()),
-            ContextModeState::Broadcast(_) => Err(ContextError::CryptoFailed(
-                "no MLS group for this context".to_string(),
-            )),
-        }
+        Self::encrypted(&mut self.mode)
     }
 
-    /// [`Self::encrypted_crypto_mut`] together with the context's text id,
-    /// whose UTF-8 bytes are the exporter context of every governance leaf
-    /// block this actor seals (`07-trust-validation-and-capabilities.md`
-    /// §7.3.1.1 "Encryption"). The text id is the one the context was created
-    /// with, never a hexadecimal encoding of [`Self::context_id`]: a text id
-    /// that is not 64 lowercase hexadecimal characters maps to the SHA-256 of
-    /// its text, whose encoding names another exporter context.
+    /// The encrypted-mode crypto state of `mode`. It takes the field, not
+    /// `&mut self`, so a committer site can borrow the handle's text id
+    /// beside it: the text id's UTF-8 bytes are the exporter context of every
+    /// governance leaf block this actor seals
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 "Encryption"). The
+    /// text id is the one the context was created with, never a hexadecimal
+    /// encoding of [`Self::context_id`]: a text id that is not 64 lowercase
+    /// hexadecimal characters maps to the SHA-256 of its text, whose encoding
+    /// names another exporter context.
     ///
     /// # Errors
     ///
-    /// The provider's `"no MLS group for this context"` error when this actor
-    /// is a broadcast context.
-    fn encrypted_crypto_and_text_id(
-        &mut self,
-    ) -> Result<(&mut ContextCryptoState, &str), ContextError> {
-        let text_id = self.handle.context_id();
-        match &mut self.mode {
-            ContextModeState::Encrypted(crypto) => Ok((crypto.as_mut(), text_id)),
+    /// The provider's `"no MLS group for this context"` error when `mode` is
+    /// broadcast.
+    fn encrypted(mode: &mut ContextModeState) -> Result<&mut ContextCryptoState, ContextError> {
+        match mode {
+            ContextModeState::Encrypted(crypto) => Ok(crypto.as_mut()),
             ContextModeState::Broadcast(_) => Err(ContextError::CryptoFailed(
                 "no MLS group for this context".to_string(),
             )),
@@ -3075,7 +3069,8 @@ impl PerContextState {
         wrapping_public_key: [u8; 65],
         clock: &dyn Clock,
     ) -> Result<AdvanceEpochOutput, ContextError> {
-        let (crypto, context_id) = self.encrypted_crypto_and_text_id()?;
+        let context_id = self.handle.context_id();
+        let crypto = Self::encrypted(&mut self.mode)?;
         let mls_group = crypto.mls_group.as_mut().ok_or_else(|| {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
@@ -3198,11 +3193,15 @@ impl PerContextState {
             )));
         }
 
-        let (crypto, context_id) = self.encrypted_crypto_and_text_id()?;
+        let context_id = self.handle.context_id();
+        let crypto = Self::encrypted(&mut self.mode)?;
         let mls_group = crypto.mls_group.as_mut().ok_or_else(|| {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
 
+        // Stub — see RCTX-043. §7.3.1.1 step 1.6 derives a `MemberJoined`
+        // leaf for this add; SCP-329's context-leaf Commit carries it, and
+        // RCTX-043 deletes this member-side builder.
         let result = scp_mls::group::add_member(
             mls_group,
             kp_in,
@@ -3240,7 +3239,8 @@ impl PerContextState {
             return Ok(RemoveMemberOutput::default());
         }
 
-        let (crypto, context_id) = self.encrypted_crypto_and_text_id()?;
+        let context_id = self.handle.context_id();
+        let crypto = Self::encrypted(&mut self.mode)?;
         let mls_group = crypto.mls_group.as_mut().ok_or_else(|| {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
@@ -3258,6 +3258,9 @@ impl PerContextState {
             return Ok(RemoveMemberOutput::default());
         };
 
+        // Stub — see RCTX-043. §7.3.1.1 step 1.6 derives a `MemberLeft` leaf
+        // for this remove; SCP-329's context-leaf Commit carries it, and
+        // RCTX-043 deletes this member-side builder.
         let result = scp_mls::group::remove_member(
             mls_group,
             leaf_index,
@@ -3322,13 +3325,17 @@ impl PerContextState {
             )));
         }
 
-        let (crypto, context_id) = self.encrypted_crypto_and_text_id()?;
+        let context_id = self.handle.context_id();
+        let crypto = Self::encrypted(&mut self.mode)?;
         let mls_group = crypto.mls_group.as_mut().ok_or_else(|| {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
         let leaf_index = peer_leaf_index(mls_group, member_did)?
             .ok_or_else(|| ContextError::MemberNotFound(member_did.to_owned()))?;
 
+        // Stub — see RCTX-043. §7.3.1.1 step 1.6 derives a `MemberReset`
+        // leaf for this reset; SCP-329's context-leaf Commit carries it, and
+        // RCTX-043 deletes this member-side builder.
         let result = scp_mls::group::reset_member(
             mls_group,
             leaf_index,
@@ -4969,7 +4976,6 @@ mod tests {
         .create_bare_group_owned(&alice_wrapping)
         .unwrap();
         let mut alice = PerContextState::new_for_test_with_mode(
-            id_bytes,
             0,
             DID(alice_did.to_owned()),
             TEXT_ID,
