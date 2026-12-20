@@ -1455,6 +1455,8 @@ A software signer under RFC 6979 reproduces these exact signature bytes on every
 
 ### Vector 80: key positions, `KeyHistoryAdvance` bodies and `KeyPositionRecorded` (§9.7.1, §9.10.12; §5.13.3 "Key positions")
 
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+
 Every value comes from `scripts/gen-test-vectors-p256.py`, which builds it from the §9.7.1, §9.10.12 and §5.13.3 tables. The fixture identity is Vector 41's inception, `scp:2ww3i46ackb5zgt6p2myyhjrfm5dkowpjbr4cp7hp37daswtrozq`. Its two branch events are Vector 53's `CommitmentRollover` and Vector 54's `RootRecovery{CoSigns}`, both at `seq` 1 after the inception, signed as Vectors 53 and 54 sign them. Under R6 each carries a root signature under the root standing at the fork point, so both rank 1 and a position that holds both is Contested.
 
 ```
@@ -1595,6 +1597,8 @@ The regenerator is `#[ignore]` by default so the default `cargo test` run does n
 **These vectors are gone and this heading records why.** The identity-substrate plan of record marks the custody-violation record and the counter-attestation CUT, on Alec's ruling of 2026-08-25 reconfirmed on 2026-08-31, and its Track U4 owns the teardown of their §9.5.2 preimage tables and of the code that still carries them. Re-signing those preimages onto P-256 would widen a teardown already scoped, so the vectors were deleted rather than carried forward and the generator builds neither.
 
 ## 25.26 Key-Event Preimage and Indexed-Signature Vectors (§9.7.4.2 definitions, §9.5)
+
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
 
 **What these vectors pin.** §9.7.4.2's definitions fix the key-event preimage's field order, so these vectors pin an inception event's own bytes, the digest of those bytes, the identifier that digest derives, and the four routing ids that identifier derives under `09-security-model.md` §9.7.4.2 R13, then the indexed signature each of the two forms produces over the same event.
 
@@ -1928,6 +1932,8 @@ indexed signature (raw form, 64):  a4019804cb0447f3bcdce281022550e04e7b887905077
 
 ## 25.27 Witness-Layer and Node Vectors (§9.6.3, §9.7.4.2 definitions, §9.7.4.3, §9.18.2)
 
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+
 The witness objects below name Vector 41's identity as their subject and Vector 41's event as the event a witness seeded at. **No witness object or node proof below names a position in a signer's own key state**: a witness is a listed node, and a node signs with its node key (§9.7.4.3), which never rotates and has no position to name. A verifier reads a node key from the node's list entry, which Vector 49 pins. The node binding and the node-list record do name positions, the operator's and the governor's.
 
 ### Vector 43: a witness's first cosigned head after a seed
@@ -2190,6 +2196,8 @@ The commitment is `SHA-256("SCP-PREROTATION-COMMITMENT-V1:" || pre_rotation_publ
 
 ### Vector 48: a service record signed by the designated operational key
 
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
+
 A service record is `(identifier, sequence, entries)`, and `03-identity.md` §3.10.13 states its preimage. The signer is the operational key Vector 41's key state designates for the service-record role, which is §25.2's secondary key. The record's sequence is its own and is unrelated to the key-event log's. Entry 3 is a tier 3 bridge entry (`18-addressability-and-deployment.md` §18.2.1) whose `bridgeTarget` is the identity routing ID of `10-infrastructure-and-self-hosting.md` §10.12.4.1 over Vector 41's identifier, and whose `wrappingKey` is the 33-byte SEC1 compressed public key of a fixture keypair, derived from the seed `SHA-256("scp-25-service-record-wrapping-key")` under the §25.2 seed-to-scalar rule. Vector 41's key state carries no wrapping-key entry, so this vector pins the entry's bytes and no key-state lookup. Entries 0 and 1 are `SCPRelay` entries carrying no `bridgeTarget` and no `wrappingKey`, so each signs the absent value `SHA-256(0x00)` bare for the target and under a 4-byte length for the key. Entry 2 is an `IdentityPrivateState` entry, which signs three strings and no further bytes.
 
 ```
@@ -2262,6 +2270,8 @@ Signature, secondary key (579 bytes on the wire):
 ```
 
 ### Vector 70: push signing bytes and push routing IDs
+
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
 
 `09-security-model.md` §9.5.2 states the `PushRegistration` and `PushDeregistration` signature preimages, and §9.18.2 states the two push routing ID derivations. A signer signs, and a relay verifies, the SHA-256 of a preimage. The registrant is the §25.1 sender fixture in its 56-byte `scp:` text form. The token is the 8 bytes `0123456789abcdef`. The registration carries the two routing IDs `SHA-256("SCP test vector push routing id 1")` and `SHA-256("SCP test vector push routing id 2")`, platform APNs (`0x01`) and timestamp 1700000000; the deregistration carries platform FCM (`0x02`) and timestamp 1700000300. Each preimage ends with the canonical relay URL under a 4-byte length and then `bridge_target`, 32 bare bytes.
 
@@ -2339,6 +2349,8 @@ Relays A and B are reached at their `"scp-push-registration"` IDs, so each of th
 **Conformance procedure.** An implementation that omits `bridge_target` produces preimages 32 bytes shorter: 193 bytes for relay A's registration and 127 for its deregistration. One that signs the absent value for the bridge entry produces 70c's preimages with their last 32 bytes replaced by `SHA-256(0x00)`, and a relay holding that entry rejects the signature with `4060`. One that appends the target to the `"scp-push-registration"` form produces `SHA-256("scp-push-registration" || url || target)`, which differs from 70c's tier 3 ID, and when the target is 32 printable ASCII bytes it equals the `"scp-push-registration"` ID of a longer URL.
 
 ## 25.29 Reveal-Authorized Event, Ranking and Identifier Text-Form Vectors (§9.7.4.2 definitions, R3, R6, `03-identity.md` §3.1)
+
+**Pending re-derivation.** These bytes encode key-state fields, node objects or record layouts that `09-security-model.md` and `03-identity.md` no longer define; the change that updates the code re-derives or withdraws them, and until then they do not match those sections.
 
 Vectors 53 through 55, 68 and 69 each extend Vector 41's identity at sequence 1, so each reveal consumes the commitment Vector 41's inception fixed over §25.2's tertiary key, and the standing root at each event's predecessor is Vector 41's one-member root, §25.2's reference key. Every indexed signature takes the raw form, and each vector prints the signature field as the concatenation of its groups' indexed signatures in the kind's group order (§9.7.4.2 R3). The generator derives each fresh key from `SHA-256` of the ASCII seed string it names, under §25.2's test-vector key label.
 
