@@ -248,6 +248,52 @@ pub struct OpenStoreConfig<'a> {
     pub genesis_hash: [u8; 32],
 }
 
+/// The next storage key and its wrap, for [`ContextSealedStorage::rotate`].
+#[derive(Debug)]
+pub struct RotationInput {
+    /// The next storage key, 32 bytes from the operating system's random
+    /// source.
+    pub new_key: StorageKey,
+    /// The store's current `state_key_seq` plus one.
+    pub new_seq: u64,
+    /// `new_key`'s wrap to the host wrapping key, already opened through
+    /// custody by its caller.
+    pub new_wrap: StoredWrap,
+}
+
+/// Proof that a rotation re-sealed the store under a new storage key.
+///
+/// It carries no key bytes, and only [`ContextSealedStorage::rotate`]
+/// constructs one, so a caller that writes a new context leaf's private keys
+/// after a rotation can require it (`05-contexts.md` §5.16.2 item 9).
+///
+/// ```compile_fail,E0451
+/// let fresh = scp_platform::context_store::FreshStorageKey { state_key_seq: 1 };
+/// ```
+///
+/// The value a rotation returns compiles:
+///
+/// ```no_run
+/// # use scp_platform::context_store::{ContextSealedStorage, FreshStorageKey, RotationInput};
+/// # fn f(store: &mut ContextSealedStorage, input: RotationInput) -> Result<(), Box<dyn std::error::Error>> {
+/// let fresh: FreshStorageKey = store.rotate(input)?;
+/// assert_eq!(fresh.state_key_seq(), store.state_key_seq());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct FreshStorageKey {
+    state_key_seq: u64,
+}
+
+impl FreshStorageKey {
+    /// The `state_key_seq` the rotation moved to.
+    #[must_use]
+    pub const fn state_key_seq(&self) -> u64 {
+        self.state_key_seq
+    }
+}
+
 /// Why the store refused an operation.
 ///
 /// No variant carries a key or a decrypted value; a variant names a row only
@@ -365,6 +411,16 @@ pub enum ContextStoreError {
     WriteBoundReached {
         /// The current `state_key_seq`.
         state_key_seq: u64,
+    },
+
+    /// [`ContextSealedStorage::rotate`] got a `new_seq` other than the
+    /// current `state_key_seq` plus one.
+    #[error("rotation to state_key_seq {given} refused: current is {current}")]
+    RotationSeqNotNext {
+        /// The current `state_key_seq`.
+        current: u64,
+        /// The `new_seq` given.
+        given: u64,
     },
 
     /// AES-256-GCM refused to seal (unreachable with a 32-byte key and a
@@ -1091,6 +1147,152 @@ impl ContextSealedStorage {
         }
         Ok(doomed.len() as u64)
     }
+
+    /// Re-seals every object under `input.new_key` at `input.new_seq`,
+    /// commits `input.new_wrap` in the same transaction as the last re-sealed
+    /// row, then deletes every row and the wrap of the old `state_key_seq`,
+    /// truncates the write-ahead log, and drops the old storage key, which
+    /// wipes it.
+    ///
+    /// A crash before the first transaction commits leaves the store at the
+    /// old `state_key_seq`; a crash after it leaves two wraps, and
+    /// [`open`](Self::open) then opens the new one and deletes the old.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextStoreError::RotationSeqNotNext`] when `input.new_seq` is not
+    /// the current `state_key_seq` plus one, the errors of opening a stored
+    /// row, and the `SQLite` errors. On an error the store stays at its
+    /// current `state_key_seq`.
+    pub fn rotate(&mut self, input: RotationInput) -> Result<FreshStorageKey, ContextStoreError> {
+        let old_seq = self.state_key_seq;
+        let new_keys = self.reseal_under(input)?;
+        self.delete_seq(old_seq)?;
+        self.truncate_wal()?;
+        self.adopt(new_keys);
+        Ok(FreshStorageKey {
+            state_key_seq: self.state_key_seq,
+        })
+    }
+
+    /// Rotation's first transaction: every row re-sealed at `new_seq`, the
+    /// new meta object, and the new wrap, inserted with a plain `INSERT` so
+    /// it never replaces a stored wrap. Returns the new keys, the new ids and
+    /// the new count, which [`Self::adopt`] installs.
+    fn reseal_under(&self, input: RotationInput) -> Result<Resealed, ContextStoreError> {
+        let current = self.state_key_seq;
+        if current.checked_add(1) != Some(input.new_seq) {
+            return Err(ContextStoreError::RotationSeqNotNext {
+                current,
+                given: input.new_seq,
+            });
+        }
+        let new_seq = input.new_seq;
+        let new_keys = Keys::new(input.new_key);
+        let count = (self.index.len() as u64).saturating_add(1);
+        if count > WRITE_BOUND {
+            return Err(ContextStoreError::WriteBoundReached {
+                state_key_seq: new_seq,
+            });
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(sql("begin re-seal"))?;
+        let mut new_index = BTreeMap::new();
+        for ((kind, name), old_id) in &self.index {
+            let row = self.read_raw(current, kind.byte(), old_id)?;
+            let (_, plaintext) = self.open_row(&self.keys.storage_key, current, &row)?;
+            let new_id = Self::object_id(&new_keys.id_key, name.as_bytes());
+            let row = self.seal(
+                &new_keys.storage_key,
+                new_seq,
+                kind.byte(),
+                &new_id,
+                &plaintext,
+            )?;
+            Self::insert_row(&tx, new_seq, kind.byte(), &row)?;
+            new_index.insert((*kind, name.clone()), new_id);
+        }
+        let meta_row = self.sealed_meta(&new_keys, new_seq, count)?;
+        Self::insert_row(&tx, new_seq, META_KIND, &meta_row)?;
+        tx.execute(
+            "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (?1, ?2, ?3)",
+            params![
+                new_seq,
+                input.new_wrap.enc.as_slice(),
+                input.new_wrap.ct.as_slice()
+            ],
+        )
+        .map_err(sql("insert wrap"))?;
+        tx.commit().map_err(sql("commit re-seal"))?;
+        Ok(Resealed {
+            keys: new_keys,
+            state_key_seq: new_seq,
+            index: new_index,
+            write_count: count,
+        })
+    }
+
+    /// One stored row of `state_key_seq`.
+    fn read_raw(
+        &self,
+        state_key_seq: u64,
+        object_kind: u8,
+        object_id: &[u8; 32],
+    ) -> Result<RawRow, ContextStoreError> {
+        self.conn
+            .query_row(
+                "SELECT nonce, ciphertext FROM objects \
+                 WHERE state_key_seq = ?1 AND object_kind = ?2 AND object_id = ?3",
+                params![state_key_seq, object_kind, object_id.as_slice()],
+                |row| {
+                    Ok(RawRow {
+                        object_kind,
+                        object_id: object_id.to_vec(),
+                        nonce: row.get(0)?,
+                        ciphertext: row.get(1)?,
+                    })
+                },
+            )
+            .map_err(sql("read row for re-seal"))
+    }
+
+    /// Rotation's second transaction: every row and the wrap of
+    /// `state_key_seq`.
+    fn delete_seq(&self, state_key_seq: u64) -> Result<(), ContextStoreError> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(sql("begin delete of old seq"))?;
+        tx.execute(
+            "DELETE FROM objects WHERE state_key_seq = ?1",
+            params![state_key_seq],
+        )
+        .map_err(sql("delete rows of old seq"))?;
+        tx.execute(
+            "DELETE FROM wraps WHERE state_key_seq = ?1",
+            params![state_key_seq],
+        )
+        .map_err(sql("delete wrap of old seq"))?;
+        tx.commit().map_err(sql("commit delete of old seq"))
+    }
+
+    /// Installs a completed re-seal; the old keys drop here and wipe.
+    fn adopt(&mut self, resealed: Resealed) {
+        self.keys = resealed.keys;
+        self.state_key_seq = resealed.state_key_seq;
+        self.index = resealed.index;
+        self.write_count = resealed.write_count;
+    }
+}
+
+/// What [`ContextSealedStorage::reseal_under`] committed.
+struct Resealed {
+    keys: Keys,
+    state_key_seq: u64,
+    index: BTreeMap<(ObjectKind, String), [u8; 32]>,
+    write_count: u64,
 }
 
 #[cfg(test)]

@@ -147,6 +147,20 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+fn rotation(seq: u64) -> (RotationInput, StoredWrap, [u8; 32]) {
+    let (new_key, bytes) = random_key();
+    let new_wrap = random_wrap();
+    (
+        RotationInput {
+            new_key,
+            new_seq: seq,
+            new_wrap,
+        },
+        new_wrap,
+        bytes,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Key derivations, against values computed outside this crate
 // ---------------------------------------------------------------------------
@@ -193,17 +207,32 @@ fn object_id_matches_keyed_hmac() {
     assert_eq!(hex::encode(object_id), VECTOR_OBJECT_ID);
 }
 
-/// The stored id of a name is not SHA-256 of that name.
+/// The stored id of a name is not SHA-256 of that name, and a rotation
+/// changes it.
 #[test]
 fn object_id_is_keyed() -> TestResult {
     let (fixture, mut store) = fresh_store()?;
     store.put(ObjectKind::EventLog, VECTOR_NAME, b"leaf")?;
-    let stored: Vec<u8> = raw(&fixture.path)?.query_row(
-        "SELECT object_id FROM objects WHERE object_kind = 3",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_ne!(hex::encode(&stored), VECTOR_NAME_SHA256);
+    let stored_id = |path: &Path| -> Result<Vec<u8>, rusqlite::Error> {
+        raw(path)?.query_row(
+            "SELECT object_id FROM objects WHERE object_kind = 3",
+            [],
+            |row| row.get(0),
+        )
+    };
+    let before = stored_id(&fixture.path)?;
+    assert_ne!(hex::encode(&before), VECTOR_NAME_SHA256);
+
+    let (input, _, _) = rotation(1);
+    store.rotate(input)?;
+    let after = stored_id(&fixture.path)?;
+    assert_ne!(before, after, "a rotation re-keys every object id");
+    assert_eq!(
+        store
+            .get(ObjectKind::EventLog, VECTOR_NAME)?
+            .map(|v| v.to_vec()),
+        Some(b"leaf".to_vec())
+    );
     Ok(())
 }
 
@@ -330,7 +359,7 @@ fn node_sees_only_ciphertext() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
-// Open
+// Open, rotation and crash recovery
 // ---------------------------------------------------------------------------
 
 /// Reopening opens the wrap and returns every stored value.
@@ -374,6 +403,121 @@ fn tokio_test_block_on<F: std::future::Future>(future: F) -> Result<F::Output, s
         .block_on(future))
 }
 
+/// A rotation that committed its re-sealed rows and its wrap and then
+/// crashed before its delete reopens at the new `state_key_seq` and deletes
+/// the old one.
+#[test]
+fn crash_after_wrap_resumes_at_new_seq() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+    let (input, wrap1, key1) = rotation(1);
+    let _resealed = store.reseal_under(input)?;
+    drop(store);
+    assert_eq!(count(&fixture.path, "SELECT COUNT(*) FROM wraps")?, 2);
+
+    let opener = TestOpener::with(&[(fixture.wrap0, fixture.key0), (wrap1, key1)]);
+    let store = tokio_test_block_on(ContextSealedStorage::open(
+        OpenStoreConfig {
+            path: &fixture.path,
+            genesis_hash: GENESIS,
+        },
+        &opener,
+    ))??;
+    assert_eq!(store.state_key_seq(), 1);
+    assert_eq!(opener.asked(), [1]);
+    assert_eq!(
+        store.get(ObjectKind::Chain, "entry/0")?.map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
+    assert_eq!(count(&fixture.path, "SELECT COUNT(*) FROM wraps")?, 1);
+    assert_eq!(
+        count(
+            &fixture.path,
+            "SELECT COUNT(*) FROM objects WHERE state_key_seq = 0"
+        )?,
+        0
+    );
+    Ok(())
+}
+
+/// Rows re-sealed under `state_key_seq` 1 whose wrap never committed, as a
+/// rotation that committed rows before its wrap would leave them, reopen at
+/// `state_key_seq` 0, and the open deletes them.
+#[test]
+fn crash_before_wrap_resumes_at_old_seq() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+    let (input, wrap1, key1) = rotation(1);
+    let _resealed = store.reseal_under(input)?;
+    drop(store);
+    raw(&fixture.path)?.execute("DELETE FROM wraps WHERE state_key_seq = 1", [])?;
+    assert!(
+        count(
+            &fixture.path,
+            "SELECT COUNT(*) FROM objects WHERE state_key_seq = 1"
+        )? > 0
+    );
+
+    let opener = TestOpener::with(&[(fixture.wrap0, fixture.key0), (wrap1, key1)]);
+    let store = tokio_test_block_on(ContextSealedStorage::open(
+        OpenStoreConfig {
+            path: &fixture.path,
+            genesis_hash: GENESIS,
+        },
+        &opener,
+    ))??;
+    assert_eq!(store.state_key_seq(), 0);
+    assert_eq!(opener.asked(), [0]);
+    assert_eq!(
+        store.get(ObjectKind::Chain, "entry/0")?.map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
+    assert_eq!(
+        count(
+            &fixture.path,
+            "SELECT COUNT(*) FROM objects WHERE state_key_seq = 1"
+        )?,
+        0
+    );
+    Ok(())
+}
+
+/// When the highest wrap does not open, `open` refuses with
+/// `WrapOpenFailed` for that seq, asks for no lower seq, and leaves every
+/// row and wrap of both seqs on disk, although the lower wrap would open.
+#[test]
+fn open_refuses_unopenable_highest_wrap_and_keeps_rows() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+    let (input, _, _) = rotation(1);
+    let _resealed = store.reseal_under(input)?;
+    drop(store);
+    let rows_before = count(&fixture.path, "SELECT COUNT(*) FROM objects")?;
+
+    let opener = TestOpener::with(&[(fixture.wrap0, fixture.key0)]);
+    let result = tokio_test_block_on(ContextSealedStorage::open(
+        OpenStoreConfig {
+            path: &fixture.path,
+            genesis_hash: GENESIS,
+        },
+        &opener,
+    ))?;
+    assert!(matches!(
+        result,
+        Err(ContextStoreError::WrapOpenFailed {
+            state_key_seq: 1,
+            ..
+        })
+    ));
+    assert_eq!(opener.asked(), [1], "no lower seq is tried");
+    assert_eq!(count(&fixture.path, "SELECT COUNT(*) FROM wraps")?, 2);
+    assert_eq!(
+        count(&fixture.path, "SELECT COUNT(*) FROM objects")?,
+        rows_before
+    );
+    Ok(())
+}
+
 /// A store opened under another genesis hash refuses on its first row and
 /// deletes nothing.
 #[test]
@@ -401,6 +545,179 @@ fn open_refuses_rows_of_another_genesis_hash() -> TestResult {
         count(&fixture.path, "SELECT COUNT(*) FROM objects")?,
         rows_before
     );
+    Ok(())
+}
+
+/// `rotate` refuses a `new_seq` other than the current seq plus one, and the
+/// store stays at its seq.
+#[test]
+fn rotate_refuses_seq_not_next() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero")?;
+    for given in [0, 2] {
+        let (input, _, _) = rotation(given);
+        assert!(matches!(
+            store.rotate(input),
+            Err(ContextStoreError::RotationSeqNotNext { current: 0, given: g }) if g == given
+        ));
+    }
+    assert_eq!(store.state_key_seq(), 0);
+    assert_eq!(count(&fixture.path, "SELECT COUNT(*) FROM wraps")?, 1);
+    assert_eq!(
+        count(
+            &fixture.path,
+            "SELECT COUNT(*) FROM objects WHERE state_key_seq != 0"
+        )?,
+        0
+    );
+    Ok(())
+}
+
+/// A rotation re-seals every row under the new seq, leaves one wrap and no
+/// row of the old seq, and the store reopens under the new key alone.
+#[test]
+fn rotate_reseals_every_row_then_deletes_old() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    for i in 0..5 {
+        store.put(
+            ObjectKind::Chain,
+            &format!("entry/{i}"),
+            format!("value {i}").as_bytes(),
+        )?;
+    }
+    store.put(ObjectKind::MlsState, "group", b"mls")?;
+    let (input, wrap1, key1) = rotation(1);
+    let fresh = store.rotate(input)?;
+    assert_eq!(fresh.state_key_seq(), 1);
+    assert_eq!(store.state_key_seq(), 1);
+    assert_eq!(
+        store.write_count(),
+        7,
+        "six re-sealed rows and the meta object"
+    );
+    assert_eq!(
+        count(
+            &fixture.path,
+            "SELECT COUNT(*) FROM wraps WHERE state_key_seq = 1"
+        )?,
+        1
+    );
+    assert_eq!(count(&fixture.path, "SELECT COUNT(*) FROM wraps")?, 1);
+    assert_eq!(
+        count(
+            &fixture.path,
+            "SELECT COUNT(*) FROM objects WHERE state_key_seq = 0"
+        )?,
+        0
+    );
+    assert_eq!(
+        count(
+            &fixture.path,
+            "SELECT COUNT(*) FROM objects WHERE state_key_seq = 1"
+        )?,
+        7
+    );
+    drop(store);
+
+    let opener = TestOpener::with(&[(wrap1, key1)]);
+    let store = tokio_test_block_on(ContextSealedStorage::open(
+        OpenStoreConfig {
+            path: &fixture.path,
+            genesis_hash: GENESIS,
+        },
+        &opener,
+    ))??;
+    for i in 0..5 {
+        assert_eq!(
+            store
+                .get(ObjectKind::Chain, &format!("entry/{i}"))?
+                .map(|v| v.to_vec()),
+            Some(format!("value {i}").into_bytes())
+        );
+    }
+    assert_eq!(
+        store
+            .get(ObjectKind::MlsState, "group")?
+            .map(|v| v.to_vec()),
+        Some(b"mls".to_vec())
+    );
+    Ok(())
+}
+
+/// After a rotation, neither the database, its write-ahead log nor its
+/// shared-memory file holds the old wrap's 65-byte `enc`.
+#[test]
+fn rotation_leaves_no_old_wrap_bytes() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    for i in 0..20 {
+        store.put(ObjectKind::Chain, &format!("entry/{i}"), &[0x11; 200])?;
+    }
+    assert!(
+        contains(&file_bytes(&fixture.path), &fixture.wrap0.enc),
+        "control"
+    );
+    let (input, wrap1, _) = rotation(1);
+    store.rotate(input)?;
+    let bytes = file_bytes(&fixture.path);
+    assert!(contains(&bytes, &wrap1.enc), "the new wrap is stored");
+    assert!(!contains(&bytes, &fixture.wrap0.enc), "old enc found");
+    drop(store);
+    assert!(
+        !contains(&file_bytes(&fixture.path), &fixture.wrap0.enc),
+        "old enc found after close"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Write bound
+// ---------------------------------------------------------------------------
+
+impl ContextSealedStorage {
+    /// Sets the stored seal count, so a test reaches the bound without 2^32
+    /// writes.
+    fn set_write_count_for_test(&mut self, count: u64) -> Result<(), ContextStoreError> {
+        let meta_row = self.sealed_meta(&self.keys, self.state_key_seq, count)?;
+        Self::insert_row(&self.conn, self.state_key_seq, META_KIND, &meta_row)?;
+        self.write_count = count;
+        Ok(())
+    }
+}
+
+/// From a count of 2^32 − 3, one write brings the count to 2^32 − 1; after
+/// that name is deleted, writing it again is refused, because the count
+/// covers every seal under the storage key and not each name. The count
+/// survives a reopen.
+#[test]
+fn write_bound_counts_rewrites_after_delete() -> TestResult {
+    let (fixture, mut store) = fresh_store()?;
+    store.set_write_count_for_test(WRITE_BOUND - 2)?;
+    store.put(ObjectKind::HeldSubmissions, "held/0", b"submission")?;
+    assert_eq!(store.write_count(), WRITE_BOUND);
+    assert!(store.delete(ObjectKind::HeldSubmissions, "held/0")?);
+    assert!(matches!(
+        store.put(ObjectKind::HeldSubmissions, "held/0", b"submission"),
+        Err(ContextStoreError::WriteBoundReached { state_key_seq: 0 })
+    ));
+    drop(store);
+
+    let opener = TestOpener::with(&[(fixture.wrap0, fixture.key0)]);
+    let mut store = tokio_test_block_on(ContextSealedStorage::open(
+        OpenStoreConfig {
+            path: &fixture.path,
+            genesis_hash: GENESIS,
+        },
+        &opener,
+    ))??;
+    assert_eq!(store.write_count(), WRITE_BOUND);
+    assert!(matches!(
+        store.put(ObjectKind::Chain, "entry/0", b"x"),
+        Err(ContextStoreError::WriteBoundReached { state_key_seq: 0 })
+    ));
+    // A rotation starts a new count.
+    let (input, _, _) = rotation(1);
+    store.rotate(input)?;
+    store.put(ObjectKind::Chain, "entry/0", b"x")?;
     Ok(())
 }
 
