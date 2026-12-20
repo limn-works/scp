@@ -1402,6 +1402,10 @@ mod tests {
                 "{threshold} of {member_count}"
             );
         }
+        // The row (1 << 32, 1, false), which only a 64-bit `usize` holds: a
+        // count narrowed to `u32` reads it as 0 and answers true.
+        #[cfg(target_pointer_width = "64")]
+        assert!(!quorums_overlap(1 << 32, 1), "1 of 2^32");
     }
 
     #[test]
