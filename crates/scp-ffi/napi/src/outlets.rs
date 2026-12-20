@@ -1693,10 +1693,30 @@ mod tests {
             .expect("create supervisor context");
         let handle = NapiContextHandle::test_active_on(&bi, ctx_id.clone(), creator_did.to_owned());
 
-        let definition = NapiOutletDefinition {
-            name: "napi-terms-probe".to_owned(),
+        // A Query row, whose cost the §5.4.2 floor holds at zero with no
+        // formula, and an Action row whose amount is above 2^53, so it
+        // crosses as a BigInt with no rounding, and which has a formula.
+        let rows = [
+            (
+                "napi-terms-probe",
+                NapiOutletKind::Query,
+                OutletKind::Query,
+                0_u64,
+                None,
+            ),
+            (
+                "napi-terms-action",
+                NapiOutletKind::Action,
+                OutletKind::Action,
+                9_007_199_254_740_993_u64,
+                Some("per_call".to_owned()),
+            ),
+        ];
+        for (name, napi_kind, kind, amount, cost_formula) in rows {
+            let definition = NapiOutletDefinition {
+            name: name.to_owned(),
             description: "probes every stored term".to_owned(),
-            kind: NapiOutletKind::Query,
+            kind: napi_kind,
             reads_context: vec![NapiOutletReadArea::Messages, NapiOutletReadArea::Membership],
             declared_capabilities: vec!["outlet:register".to_owned(), "messages:read".to_owned()],
             input_schema_json:
@@ -1710,10 +1730,10 @@ mod tests {
             ),
             implementation_hash: vec![0x5A; 32],
             cost: Some(NapiOutletCost {
-                amount: napi::bindgen_prelude::BigInt::from(0_u64),
+                amount: napi::bindgen_prelude::BigInt::from(amount),
                 currency: "EUR".to_owned(),
                 payee: "did:dht:z6MkNapiPayee".to_owned(),
-                cost_formula: None,
+                cost_formula: cost_formula.clone(),
             }),
             message_catalog: vec![
                 NapiOutletMessageTemplate {
@@ -1727,52 +1747,56 @@ mod tests {
             ],
         };
 
-        let outlet_id = outlet_register_on(&bi, &handle, definition)
-            .await
-            .expect("outlet_register should succeed");
-        let stored = crate::runtime::with_context(&bi, &ctx_id, |rt| {
-            Ok(rt
-                .outlet_registry
-                .get(&outlet_id)
-                .expect("registered")
-                .clone())
-        })
-        .unwrap();
-        let expected = OutletRegistrationTerms {
-            outlet_id: "outlet-napi-terms-probe".to_owned(),
-            kind: OutletKind::Query,
-            reads_context: ContextReadAreas::MESSAGES.union(ContextReadAreas::MEMBERSHIP),
-            declared_capabilities: vec!["messages:read".to_owned(), "outlet:register".to_owned()],
-            name: "napi-terms-probe".to_owned(),
-            description: "probes every stored term".to_owned(),
-            schema: OutletSchema {
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {"a": {"type": "string"}, "b": {"type": "number"}}
+            let outlet_id = outlet_register_on(&bi, &handle, definition)
+                .await
+                .expect("outlet_register should succeed");
+            let stored = crate::runtime::with_context(&bi, &ctx_id, |rt| {
+                Ok(rt
+                    .outlet_registry
+                    .get(&outlet_id)
+                    .expect("registered")
+                    .clone())
+            })
+            .unwrap();
+            let expected = OutletRegistrationTerms {
+                outlet_id: format!("outlet-{name}"),
+                kind,
+                reads_context: ContextReadAreas::MESSAGES.union(ContextReadAreas::MEMBERSHIP),
+                declared_capabilities: vec![
+                    "messages:read".to_owned(),
+                    "outlet:register".to_owned(),
+                ],
+                name: name.to_owned(),
+                description: "probes every stored term".to_owned(),
+                schema: OutletSchema {
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}, "b": {"type": "number"}}
+                    }),
+                    output_schema: serde_json::json!({"type": "object", "title": "out"}),
+                    aggregate_schema: Some(serde_json::json!({"type": "object", "title": "agg"})),
+                },
+                implementation_hash: [0x5A; 32],
+                test_vectors: vec![OutletTestVector {
+                    input: serde_json::json!({"a": "x"}),
+                    expected_output: serde_json::json!({"n": 1}),
+                    description: "one".to_owned(),
+                }],
+                operator_did: creator_did.into(),
+                cost: Some(OutletCost {
+                    amount: scp_core::economy::Amount(amount),
+                    currency: scp_core::economy::CurrencyCode::from_code("EUR").unwrap(),
+                    payee: "did:dht:z6MkNapiPayee".into(),
+                    cost_formula,
                 }),
-                output_schema: serde_json::json!({"type": "object", "title": "out"}),
-                aggregate_schema: Some(serde_json::json!({"type": "object", "title": "agg"})),
-            },
-            implementation_hash: [0x5A; 32],
-            test_vectors: vec![OutletTestVector {
-                input: serde_json::json!({"a": "x"}),
-                expected_output: serde_json::json!({"n": 1}),
-                description: "one".to_owned(),
-            }],
-            operator_did: creator_did.into(),
-            cost: Some(OutletCost {
-                amount: scp_core::economy::Amount(0),
-                currency: scp_core::economy::CurrencyCode::from_code("EUR").unwrap(),
-                payee: "did:dht:z6MkNapiPayee".into(),
-                cost_formula: None,
-            }),
-            message_catalog: vec![
-                MessageTemplate::try_new("rate.limited", "Slow down").unwrap(),
-                MessageTemplate::try_new("busy", "Try later").unwrap(),
-            ],
-            registered_at: stored.registered_at,
-        };
-        assert_eq!(stored, expected);
+                message_catalog: vec![
+                    MessageTemplate::try_new("rate.limited", "Slow down").unwrap(),
+                    MessageTemplate::try_new("busy", "Try later").unwrap(),
+                ],
+                registered_at: stored.registered_at,
+            };
+            assert_eq!(stored, expected, "{name}");
+        }
 
         crate::runtime::remove_context(&bi, &ctx_id);
     }

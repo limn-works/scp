@@ -1286,7 +1286,12 @@ mod tests {
         );
         assert_eq!(parse_outlet_read_areas::<&str>(&[]).unwrap().bits(), 0);
         for other in ["Messages", "event-log", ""] {
-            assert!(parse_outlet_read_areas(&[other]).is_err(), "{other:?}");
+            assert_eq!(
+                parse_outlet_read_areas(&[other]).map_err(|err| err.message),
+                Err(format!(
+                    "reads_context entry {other:?} is not one of {OUTLET_READ_AREA_NAMES:?}"
+                )),
+            );
         }
     }
 
@@ -1327,32 +1332,68 @@ mod tests {
             registered_at: 0,
         };
         assert!(validate_outlet_terms_strings(&terms()).is_ok());
-        let edits: [(&str, TermsEdit); 8] = [
-            ("name", |t| t.name = "<x>".to_owned()),
-            ("description", |t| t.description = "a\u{0}".to_owned()),
-            ("blank description", |t| {
-                t.description = "\u{200B}".to_owned();
-            }),
-            ("operator", |t| t.operator_did = "op".into()),
-            ("template", |t| {
-                t.message_catalog = vec![MessageTemplate::try_new("k", "it's").unwrap()];
-            }),
-            ("vector description", |t| {
-                t.test_vectors[0].description = "a&b".to_owned();
-            }),
-            ("payee", |t| {
-                t.cost.iter_mut().for_each(|c| c.payee = "payee".into());
-            }),
-            ("cost formula", |t| {
-                t.cost
-                    .iter_mut()
-                    .for_each(|c| c.cost_formula = Some("\n".to_owned()));
-            }),
+        // Each row's refusal is the one its field's own check gives.
+        let edits: [(&str, TermsEdit, Result<(), ValidationError>); 8] = [
+            (
+                "name",
+                |t| t.name = "<x>".to_owned(),
+                validate_outlet_name("<x>"),
+            ),
+            (
+                "description",
+                |t| t.description = "a\u{0}".to_owned(),
+                validate_outlet_text("a\u{0}", "outlet description"),
+            ),
+            (
+                "blank description",
+                |t| t.description = "\u{200B}".to_owned(),
+                Err(ValidationError::new(
+                    "outlet description must contain visible content".to_owned(),
+                )),
+            ),
+            (
+                "operator",
+                |t| t.operator_did = "op".into(),
+                validate_did("op"),
+            ),
+            (
+                "template",
+                |t| t.message_catalog = vec![MessageTemplate::try_new("k", "it's").unwrap()],
+                validate_outlet_text("it's", "message_catalog template"),
+            ),
+            (
+                "vector description",
+                |t| t.test_vectors[0].description = "a&b".to_owned(),
+                validate_outlet_text("a&b", "test vector description"),
+            ),
+            (
+                "payee",
+                |t| t.cost.iter_mut().for_each(|c| c.payee = "payee".into()),
+                validate_did("payee"),
+            ),
+            (
+                "cost formula",
+                |t| {
+                    t.cost
+                        .iter_mut()
+                        .for_each(|c| c.cost_formula = Some("\n".to_owned()));
+                },
+                validate_outlet_text("\n", "cost_formula"),
+            ),
         ];
-        for (field, edit) in edits {
+        for (field, edit, expected) in edits {
             let mut refused = terms();
             edit(&mut refused);
-            assert!(validate_outlet_terms_strings(&refused).is_err(), "{field}");
+            let expected = expected.map_err(|err| err.message);
+            assert!(
+                expected.is_err(),
+                "{field}: its own check refuses the value"
+            );
+            assert_eq!(
+                validate_outlet_terms_strings(&refused).map_err(|err| err.message),
+                expected,
+                "{field}"
+            );
         }
     }
 
