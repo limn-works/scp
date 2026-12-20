@@ -2213,33 +2213,6 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       // Should not throw (handles TTL expiry check).
       await napi.contextHandleTtlExpiry(ctx);
     });
-
-    test("propose TTL extension returns a boolean", async () => {
-      const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(
-        identity,
-        JSON.stringify({
-          ceiling: ["messages:read"],
-          ttlSeconds: 3600,
-        }),
-      );
-      const unanimous = await napi.contextProposeTtlExtension(ctx, identity.did, 7200);
-      // With a single member, the extension should be unanimously approved.
-      expect(typeof unanimous).toBe("boolean");
-    });
-
-    test("reset TTL timer does not throw", async () => {
-      const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(
-        identity,
-        JSON.stringify({
-          ceiling: ["messages:read"],
-          ttlSeconds: 3600,
-        }),
-      );
-      // Should not throw.
-      await napi.contextResetTtlTimer(ctx, 7200);
-    });
   });
 
   // ---------------------------------------------------------------------------

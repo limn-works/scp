@@ -1923,25 +1923,6 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       // reports "still active".
       await scp.contextHandleTtlExpiry(ctx);
     });
-
-    it("scp.contextProposeTtlExtension returns a boolean (unanimous with one member)", async () => {
-      const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(
-        identity,
-        JSON.stringify({ ceiling: ["messages:read"], ttlSeconds: 3600 }),
-      );
-      const approved = await scp.contextProposeTtlExtension(ctx, identity.did, 7200);
-      expect(typeof approved).toBe("boolean");
-    });
-
-    it("scp.contextResetTtlTimer completes without error", async () => {
-      const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(
-        identity,
-        JSON.stringify({ ceiling: ["messages:read"], ttlSeconds: 3600 }),
-      );
-      await scp.contextResetTtlTimer(ctx, 7200);
-    });
   });
 
   // -------------------------------------------------------------------

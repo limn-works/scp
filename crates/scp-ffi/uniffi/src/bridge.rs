@@ -13816,7 +13816,6 @@ impl Scp {
     // `outlet_interface_expose`, `outlet_interface_accept`,
     // `outlet_interface_revoke`, `access_key_generate`, `access_key_revoke`,
     // `access_key_restore`, `context_handle_ttl_expiry`,
-    // `context_propose_ttl_extension`, `context_reset_ttl_timer`,
     // `event_log_query`, `event_log_verify`, `event_log_checkpoint`,
     // `ucan_validate`, `ucan_mint`, `ucan_revoke`, `ucan_delegate`) to
     // `impl crate::scp::Scp` methods routing through `&self.inner` (the
@@ -15348,123 +15347,6 @@ impl Scp {
             .map_err(|e| ScpError::Context {
                 msg: format!("tokio task join error during TTL expiry: {e}"),
                 code: codes::CTX_2038.to_owned(),
-            })?
-    }
-
-    /// Per-instance equivalent of the free-function
-    /// `context_propose_ttl_extension`.
-    ///
-    /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-    /// `instance_id` does not match this `SCP`'s.
-    pub async fn context_propose_ttl_extension(
-        &self,
-        handle: Arc<ContextHandle>,
-        member_did: String,
-        proposed_seconds: u64,
-    ) -> Result<bool, ScpError> {
-        self.inner
-            .core
-            .check_handle(handle.instance_id())
-            .map_err(ScpError::from)?;
-        let bi = Arc::clone(&self.inner);
-        runtime()
-            .spawn(async move {
-                let sup = bi.context_manager_or_error()?;
-                let did: scp_did::DID = member_did.into();
-                let duration = std::time::Duration::from_secs(proposed_seconds);
-                use scp_core::context::actor::commands::TtlCloseCommand;
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let cmd = TtlCloseCommand::ExtendTtl {
-                    context_id: handle.context_id.clone(),
-                    member_did: did,
-                    proposed_duration: duration,
-                    reply: tx,
-                };
-                sup.dispatch_ttl_close_command(cmd)
-                    .await
-                    .map_err(ScpError::from)?;
-                rx.await
-                    .map_err(|e| ScpError::Context {
-                        msg: format!("propose_ttl_extension shim reply dropped: {e}"),
-                        code: codes::CTX_2039.to_owned(),
-                    })?
-                    .map_err(ScpError::from)
-            })
-            .await
-            .map_err(|e| ScpError::Context {
-                msg: format!("tokio task join error during TTL extension proposal: {e}"),
-                code: codes::CTX_2039.to_owned(),
-            })?
-    }
-
-    /// Resets the TTL timer after a successful unanimous extension.
-    ///
-    /// EXTENDS the existing convergent TTL deadline by `new_seconds`
-    /// (`old_deadline + new_seconds`), NOT a local `now + new_seconds` — every
-    /// member adds the same duration to the same recorded deadline, so the
-    /// re-armed `ContextExpired`/`ContextClosed` leaf timestamp stays convergent
-    /// across members (§7.3.1). It does NOT cancel/respawn a task: the TTL timer
-    /// is an actor-owned arm and `reconcile_timers` re-derives the one-shot sleep
-    /// from the new recorded deadline (ADR-049 finding A3).
-    ///
-    /// NO-OP on a context with no armed TTL (`deadline_unix_secs == None`): with
-    /// no recorded deadline there is no TTL to extend, so the disarmed timer
-    /// stays disarmed rather than arming a long-past deadline (H2).
-    ///
-    /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-    /// `instance_id` does not match this `SCP`'s.
-    ///
-    /// # Errors
-    ///
-    /// Returns the typed error of every step that can fail: a handle from
-    /// another instance, a bridge with no supervisor, a dispatch the supervisor
-    /// refuses (no actor for the context), a reply the actor dropped, and the
-    /// reset itself, whose `TtlExtended` reset leaf fails closed when its
-    /// event-log append fails (spec 17 §17.3).
-    pub async fn context_reset_ttl_timer(
-        &self,
-        handle: Arc<ContextHandle>,
-        new_seconds: u64,
-    ) -> Result<(), ScpError> {
-        self.inner
-            .core
-            .check_handle(handle.instance_id())
-            .map_err(ScpError::from)?;
-        let bi = Arc::clone(&self.inner);
-        runtime()
-            .spawn(async move {
-                let sup = bi.context_manager_or_error()?;
-                let duration = std::time::Duration::from_secs(new_seconds);
-                use scp_core::context::actor::commands::{TtlCloseCommand, TtlTimerPayload};
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let cmd = TtlCloseCommand::ResetTtlTimer {
-                    payload: Box::new(TtlTimerPayload {
-                        context_id: handle.context_id.clone(),
-                        // Ignored by ResetTtlTimer, which reads the
-                        // actor's own state, as `context_handle_ttl_expiry`.
-                        params: scp_core::context::ContextParams::default(),
-                        duration,
-                        // Ignored by ResetTtlTimer (which extends the existing
-                        // convergent deadline by `duration`, not an absolute
-                        // override).
-                        deadline_override: None,
-                    }),
-                    reply: tx,
-                };
-                sup.dispatch_ttl_close_command(cmd)
-                    .await
-                    .map_err(ScpError::from)?;
-                rx.await
-                    .map_err(|e| ScpError::Context {
-                        msg: format!("reset_ttl_timer shim reply dropped: {e}"),
-                        code: codes::CTX_2039.to_owned(),
-                    })?
-                    .map_err(ScpError::from)
-            })
-            .await
-            .map_err(|e| ScpError::Context {
-                msg: format!("tokio task join error during TTL reset: {e}"),
-                code: codes::CTX_2039.to_owned(),
             })?
     }
 
@@ -26484,56 +26366,6 @@ mod tests {
             ),
             other => panic!("a released log must fail the proof, got {other:?}"),
         }
-    }
-
-    /// A TTL reset returns the actor's error to the caller: with the
-    /// context's log not loaded, the reset cannot read the deadline it
-    /// extends and fails, where the bridge used to drop the reply and return
-    /// nothing (spec section 17.3, "Event log write failures").
-    // Multi-thread flavor: see `event_log_query_projects_role_assigned_subject_did`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[cfg(feature = "testing")]
-    async fn a_ttl_reset_returns_the_actors_error() {
-        let scp = scp_test();
-        let identity = scp
-            .identity_create("in_memory".to_owned(), None)
-            .await
-            .expect("identity_create");
-        let handle = scp
-            .context_create(Arc::clone(&identity), encrypted_join_test_params())
-            .await
-            .expect("context_create attaches the supervisor");
-        scp.context_reset_ttl_timer(Arc::clone(&handle), 60)
-            .await
-            .expect("control: a reset over a loaded log succeeds");
-
-        scp.inner
-            .context_manager_or_error()
-            .expect("supervisor attached")
-            .test_release_event_log(&scp_core::context::state::context_id_to_bytes(
-                &handle.context_id,
-            ))
-            .expect("release");
-        match scp.context_reset_ttl_timer(Arc::clone(&handle), 60).await {
-            Err(ScpError::Context { msg, .. }) => assert!(
-                msg.contains("not loaded"),
-                "the error names the not-loaded log, got {msg}"
-            ),
-            other => panic!("a reset over a released log must fail, got {other:?}"),
-        }
-    }
-
-    /// A TTL reset with a handle another instance minted fails, where the
-    /// bridge used to return nothing.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_ttl_reset_with_a_foreign_handle_fails() {
-        let owner = scp_test();
-        let handle = test_handle_for(&owner);
-        let other = scp_test();
-        assert!(
-            other.context_reset_ttl_timer(handle, 60).await.is_err(),
-            "a foreign handle fails the reset"
-        );
     }
 
     /// `event_log_query` must project a `RoleAssigned` leaf's `subject_did` (the
