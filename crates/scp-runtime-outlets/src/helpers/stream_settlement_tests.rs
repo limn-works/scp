@@ -56,7 +56,7 @@ impl PaymentAdapter for FailCaptureAdapter {
     }
     fn capabilities(&self) -> AdapterCapabilities {
         AdapterCapabilities {
-            supported_currencies: vec![CurrencyCode::from("USD")],
+            supported_currencies: vec![CurrencyCode::from_code("USD").unwrap()],
             supports_streaming: false,
             supports_batch_auth: false,
             supports_single_step: false,
@@ -100,7 +100,7 @@ impl PaymentAdapter for FailCaptureAdapter {
             valid: true,
             adapter_id: "fail-capture".to_owned(),
             verified_amount: Amount(0),
-            verified_currency: CurrencyCode::from("USD"),
+            verified_currency: CurrencyCode::from_code("USD").unwrap(),
             verification_timestamp: 0,
         })
     }
@@ -113,7 +113,7 @@ impl PaymentAdapter for FailCaptureAdapter {
             refund_id: [0u8; 32],
             original_receipt_id: [0u8; 32],
             refunded_amount: Amount(0),
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             adapter_proof: Vec::new(),
         })
     }
@@ -245,7 +245,7 @@ fn policy() -> EconomicPolicy {
     EconomicPolicy {
         locked: false,
         cost_schedule: CostSchedule {
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             per_message: None,
             per_outlet_call: Some(Amount::new(10)),
             per_join: None,

@@ -6768,7 +6768,7 @@ mod tests {
                 payer: caller.clone(),
                 payee: DID("did:example:payee".to_owned()),
                 amount: scp_protocol::economy::types::Amount(10),
-                currency: scp_protocol::economy::types::CurrencyCode::from("USD"),
+                currency: scp_protocol::economy::types::CurrencyCode::from_code("USD").unwrap(),
                 adapter_id: "void-counting".to_owned(),
                 created_at: 1_000_000,
                 expires_at: 2_000_000,

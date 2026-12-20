@@ -464,7 +464,7 @@ mod tests {
 
         fn capabilities(&self) -> AdapterCapabilities {
             AdapterCapabilities {
-                supported_currencies: vec![CurrencyCode::from("USD")],
+                supported_currencies: vec![CurrencyCode::from_code("USD").unwrap()],
                 supports_streaming: false,
                 supports_batch_auth: false,
                 supports_single_step: false,
@@ -540,7 +540,7 @@ mod tests {
 
         fn capabilities(&self) -> AdapterCapabilities {
             AdapterCapabilities {
-                supported_currencies: vec![CurrencyCode::from("USD")],
+                supported_currencies: vec![CurrencyCode::from_code("USD").unwrap()],
                 supports_streaming: false,
                 supports_batch_auth: false,
                 supports_single_step: false,

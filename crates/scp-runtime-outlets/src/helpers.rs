@@ -2427,7 +2427,7 @@ mod tests {
             }
             fn capabilities(&self) -> AdapterCapabilities {
                 AdapterCapabilities {
-                    supported_currencies: vec![CurrencyCode::from("USD")],
+                    supported_currencies: vec![CurrencyCode::from_code("USD").unwrap()],
                     supports_streaming: false,
                     supports_batch_auth: false,
                     supports_single_step: false,
@@ -2470,7 +2470,7 @@ mod tests {
                     valid: true,
                     adapter_id: "failing-capture".to_owned(),
                     verified_amount: Amount(0),
-                    verified_currency: CurrencyCode::from("USD"),
+                    verified_currency: CurrencyCode::from_code("USD").unwrap(),
                     verification_timestamp: 0,
                 })
             }
@@ -2483,7 +2483,7 @@ mod tests {
                     refund_id: [0u8; 32],
                     original_receipt_id: [0u8; 32],
                     refunded_amount: Amount(0),
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                     adapter_proof: vec![],
                 })
             }
@@ -2512,7 +2512,7 @@ mod tests {
             EconomicPolicy {
                 locked: false,
                 cost_schedule: CostSchedule {
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                     per_message: None,
                     per_outlet_call: Some(Amount(50)),
                     per_join: None,
@@ -2540,7 +2540,7 @@ mod tests {
                             &invoker,
                             &DID(PAYEE.to_owned()),
                             Amount(50),
-                            CurrencyCode::from("USD"),
+                            CurrencyCode::from_code("USD").unwrap(),
                         )),
                         payload: Vec::new(),
                     },
@@ -3679,7 +3679,7 @@ mod tests {
             EconomicPolicy {
                 locked: false,
                 cost_schedule: CostSchedule {
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                     per_message: None,
                     per_outlet_call: Some(Amount::new(5)),
                     per_join: None,
@@ -3704,15 +3704,14 @@ mod tests {
             use base64::Engine;
             use base64::engine::general_purpose::URL_SAFE_NO_PAD;
             use scp_protocol::crypto::ucan::nonce::generate_nonce;
-            use scp_protocol::crypto::ucan::spending::{
-                Amount as SpendAmount, CurrencyCode as SpendCurrency, SpendingCapability,
-            };
+            use scp_protocol::crypto::ucan::spending::SpendingCapability;
             use scp_protocol::crypto::ucan::{Attenuation, UcanHeader};
+            use scp_protocol::economy::types::{Amount, CurrencyCode};
 
             let cap = SpendingCapability {
-                max_per_action: SpendAmount(u64::MAX),
-                max_total: SpendAmount(u64::MAX),
-                currency: SpendCurrency::from_code("USD").expect("USD is a valid code"),
+                max_per_action: Amount(u64::MAX),
+                max_total: Amount(u64::MAX),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 time_window: std::time::Duration::from_hours(1),
                 allowed_adapters: vec![],
             };
@@ -4295,7 +4294,7 @@ mod tests {
             EconomicPolicy {
                 locked: false,
                 cost_schedule: CostSchedule {
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                     per_message: None,
                     per_outlet_call: Some(Amount::new(10)),
                     per_join: None,

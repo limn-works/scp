@@ -291,9 +291,31 @@ macro_rules! payment_adapter_conformance {
 /// they are implementation details of the conformance suite.
 pub mod test_helpers {
     use scp_core::economy::{
-        AdapterCapabilities, CurrencyCode, PaidActionType, PaymentAdapter, PaymentMetadata,
+        AdapterCapabilities, CurrencyCode, CurrencyCodeError, PaidActionType, PaymentAdapter,
+        PaymentMetadata,
     };
     use scp_did::DID;
+
+    /// `ZZZZ`, checked when this crate compiles: [`CurrencyCode::from_code`] is
+    /// `const`, so a code §19.15.1 refuses fails the build.
+    const ZZZZ: CurrencyCode = match CurrencyCode::from_code("ZZZZ") {
+        Ok(code) => code,
+        Err(CurrencyCodeError::Length(_) | CurrencyCodeError::Character) => unreachable!(),
+    };
+
+    /// `YYYY`, checked when this crate compiles: [`CurrencyCode::from_code`] is
+    /// `const`, so a code §19.15.1 refuses fails the build.
+    const YYYY: CurrencyCode = match CurrencyCode::from_code("YYYY") {
+        Ok(code) => code,
+        Err(CurrencyCodeError::Length(_) | CurrencyCodeError::Character) => unreachable!(),
+    };
+
+    /// `XXXX`, checked when this crate compiles: [`CurrencyCode::from_code`] is
+    /// `const`, so a code §19.15.1 refuses fails the build.
+    const XXXX: CurrencyCode = match CurrencyCode::from_code("XXXX") {
+        Ok(code) => code,
+        Err(CurrencyCodeError::Length(_) | CurrencyCodeError::Character) => unreachable!(),
+    };
 
     /// Returns a deterministic payer DID for conformance tests.
     #[must_use]
@@ -348,16 +370,16 @@ pub mod test_helpers {
     pub fn unsupported_currency(adapter: &impl PaymentAdapter) -> CurrencyCode {
         let caps = adapter.capabilities();
         // Try "ZZZZ" first — extremely unlikely to be a real currency.
-        let candidate = CurrencyCode::from("ZZZZ");
+        let candidate = ZZZZ;
         if !caps.supported_currencies.contains(&candidate) {
             return candidate;
         }
         // Fallback: try "YYYY".
-        let fallback = CurrencyCode::from("YYYY");
+        let fallback = YYYY;
         if !caps.supported_currencies.contains(&fallback) {
             return fallback;
         }
         // Last resort: "XXXX".
-        CurrencyCode::from("XXXX")
+        XXXX
     }
 }

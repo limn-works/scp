@@ -918,7 +918,7 @@ class CoroutineBridgeTest {
         fun `setEconomicPolicy then getEconomicPolicy roundtrip`() =
             runTest(ioDispatcher) {
                 val policyJson =
-                    """{"locked":false,"cost_schedule":{"currency":[85,83,68,0]},""" +
+                    """{"locked":false,"cost_schedule":{"currency":"USD"},""" +
                         """"payment_adapters":[],"pricing_formula":null,""" +
                         """"payee":"did:dht:z6MkPayee"}"""
 

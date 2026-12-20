@@ -11,10 +11,32 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use scp_core::economy::{
-    AdapterCapabilities, Amount, CurrencyCode, PaymentAdapter, PaymentAuthorization, PaymentError,
-    PaymentMetadata, PaymentReceipt, RefundConfirmation, VerificationResult,
+    AdapterCapabilities, Amount, CurrencyCode, CurrencyCodeError, PaymentAdapter,
+    PaymentAuthorization, PaymentError, PaymentMetadata, PaymentReceipt, RefundConfirmation,
+    VerificationResult,
 };
 use scp_did::DID;
+
+/// `USD`, checked when this crate compiles: [`CurrencyCode::from_code`] is
+/// `const`, so a code §19.15.1 refuses fails the build.
+const USD: CurrencyCode = match CurrencyCode::from_code("USD") {
+    Ok(code) => code,
+    Err(CurrencyCodeError::Length(_) | CurrencyCodeError::Character) => unreachable!(),
+};
+
+/// `BTC`, checked when this crate compiles: [`CurrencyCode::from_code`] is
+/// `const`, so a code §19.15.1 refuses fails the build.
+const BTC: CurrencyCode = match CurrencyCode::from_code("BTC") {
+    Ok(code) => code,
+    Err(CurrencyCodeError::Length(_) | CurrencyCodeError::Character) => unreachable!(),
+};
+
+/// `USDC`, checked when this crate compiles: [`CurrencyCode::from_code`] is
+/// `const`, so a code §19.15.1 refuses fails the build.
+const USDC: CurrencyCode = match CurrencyCode::from_code("USDC") {
+    Ok(code) => code,
+    Err(CurrencyCodeError::Length(_) | CurrencyCodeError::Character) => unreachable!(),
+};
 
 // ---------------------------------------------------------------------------
 // Internal ledger types
@@ -93,7 +115,7 @@ fn lock_ledger(mutex: &Mutex<Ledger>) -> Result<MutexGuard<'_, Ledger>, PaymentE
 /// adapter.seed_balance(
 ///     DID::from("did:dht:z6MkPayer"),
 ///     Amount::new(100_000),
-///     CurrencyCode::from("USD"),
+///     CurrencyCode::from_code("USD").unwrap(),
 /// );
 /// ```
 #[derive(Clone, Debug)]
@@ -195,11 +217,7 @@ impl PaymentAdapter for TestAdapter {
 
     fn capabilities(&self) -> AdapterCapabilities {
         AdapterCapabilities {
-            supported_currencies: vec![
-                CurrencyCode::from("USD"),
-                CurrencyCode::from("BTC"),
-                CurrencyCode::from("USDC"),
-            ],
+            supported_currencies: vec![USD, BTC, USDC],
             supports_streaming: false,
             supports_batch_auth: false,
             supports_single_step: false,
@@ -528,17 +546,17 @@ mod tests {
         adapter.seed_balance(
             payer_did(),
             Amount::new(1_000_000),
-            CurrencyCode::from("USD"),
+            CurrencyCode::from_code("USD").unwrap(),
         );
         adapter.seed_balance(
             payer_did(),
             Amount::new(1_000_000),
-            CurrencyCode::from("BTC"),
+            CurrencyCode::from_code("BTC").unwrap(),
         );
         adapter.seed_balance(
             payer_did(),
             Amount::new(1_000_000),
-            CurrencyCode::from("USDC"),
+            CurrencyCode::from_code("USDC").unwrap(),
         );
         adapter
     }
@@ -556,7 +574,7 @@ mod tests {
     fn new_creates_empty_ledger() {
         let adapter = TestAdapter::new();
         assert_eq!(
-            adapter.available_balance(&payer_did(), &CurrencyCode::from("USD")),
+            adapter.available_balance(&payer_did(), &CurrencyCode::from_code("USD").unwrap()),
             Amount::new(0)
         );
     }
@@ -565,7 +583,7 @@ mod tests {
     fn seed_balance_is_additive() {
         let adapter = TestAdapter::new();
         let did = payer_did();
-        let currency = CurrencyCode::from("USD");
+        let currency = CurrencyCode::from_code("USD").unwrap();
 
         adapter.seed_balance(did.clone(), Amount::new(100), currency);
         adapter.seed_balance(did.clone(), Amount::new(200), currency);
@@ -578,7 +596,7 @@ mod tests {
         let adapter = seeded_adapter();
         let the_payer = payer_did();
         let the_payee = payee_did();
-        let currency = CurrencyCode::from("USD");
+        let currency = CurrencyCode::from_code("USD").unwrap();
 
         let auth = adapter
             .authorize(
@@ -603,7 +621,7 @@ mod tests {
         let adapter = seeded_adapter();
         let the_payer = payer_did();
         let the_payee = payee_did();
-        let currency = CurrencyCode::from("USD");
+        let currency = CurrencyCode::from_code("USD").unwrap();
 
         let auth = adapter
             .authorize(
@@ -637,7 +655,7 @@ mod tests {
             payer: payer_did(),
             payee: payee_did(),
             amount: Amount::new(100),
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             action_type: PaidActionType::MessageSend,
             context_id: None,
             adapter_id: "test".to_owned(),
@@ -659,7 +677,7 @@ mod tests {
         let adapter = seeded_adapter();
         let the_payer = payer_did();
         let the_payee = payee_did();
-        let currency = CurrencyCode::from("USD");
+        let currency = CurrencyCode::from_code("USD").unwrap();
 
         let auth = adapter
             .authorize(
@@ -700,7 +718,7 @@ mod tests {
         let adapter = seeded_adapter();
         let the_payer = payer_did();
         let the_payee = payee_did();
-        let currency = CurrencyCode::from("USD");
+        let currency = CurrencyCode::from_code("USD").unwrap();
 
         let auth = adapter
             .authorize(
@@ -754,7 +772,7 @@ mod tests {
         let adapter = seeded_adapter();
         let the_payer = payer_did();
         let the_payee = payee_did();
-        let currency = CurrencyCode::from("USD");
+        let currency = CurrencyCode::from_code("USD").unwrap();
 
         // Authorize two holds of 100 each.
         let auth_a = adapter
@@ -812,11 +830,15 @@ mod tests {
     #[test]
     fn clone_shares_state() {
         let adapter = TestAdapter::new();
-        adapter.seed_balance(payer_did(), Amount::new(500), CurrencyCode::from("USD"));
+        adapter.seed_balance(
+            payer_did(),
+            Amount::new(500),
+            CurrencyCode::from_code("USD").unwrap(),
+        );
 
         let clone = adapter;
         assert_eq!(
-            clone.available_balance(&payer_did(), &CurrencyCode::from("USD")),
+            clone.available_balance(&payer_did(), &CurrencyCode::from_code("USD").unwrap()),
             Amount::new(500)
         );
     }
