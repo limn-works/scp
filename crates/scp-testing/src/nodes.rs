@@ -19,11 +19,14 @@
 //! is exhausted when a page returns no frame). The proxy builds the routing
 //! id's served sequence from the store's own selection, keeps a map from
 //! each cursor it served that the store does not hold to the store position
-//! it stands for, and pages that sequence. A walk to exhaustion therefore
-//! ends, serves every stored blob the policy does not withhold exactly once,
-//! and serves no withheld one. Before it answers, the proxy sends the
-//! client's QUERY to the node on a connection of its own, and a QUERY the
-//! node refuses gets the node's ERR unchanged.
+//! it stands for, and pages that sequence. Every cursor the proxy serves
+//! names one store position for the node's lifetime, whichever connection
+//! presents it, so a walk to exhaustion ends, serves every stored blob the
+//! policy does not withhold exactly once, and serves no withheld one, also
+//! while other walks run against the same node. Before it answers, the proxy
+//! sends the client's QUERY to the node on a second node connection that
+//! the client's connection keeps for its QUERYs, and a QUERY the node
+//! refuses gets the node's ERR unchanged.
 //!
 //! **Ordering.** Before the proxy answers a message itself, it waits for the
 //! node to answer a PING on the client's connection, so every message the
@@ -113,15 +116,20 @@ pub enum NodePolicy {
     /// early, keeping at least one, and still sends `query_complete`. The
     /// next page resumes after the last blob served, so a walk to an empty
     /// page reads every blob, and a client that stops on a short page does
-    /// not.
+    /// not. A page of one blob, which every page at QUERY limit 1 is,
+    /// passes unchanged: no page shorter than one blob is a page.
     TruncatePage {
         /// How many blobs to drop from the end of each page.
         drop_last: NonZeroU32,
     },
-    /// Appends a BLOB carrying each of `extra` to every QUERY page that
-    /// holds a stored blob, at that page's last `stored_at`. The store
+    /// Appends a BLOB carrying each of `extra`, with `blob_id` its
+    /// SHA-256, to every QUERY page that holds a stored blob. The store
     /// never admitted these bytes. An empty page gets no padding, so a walk
-    /// still ends.
+    /// still ends. The padding carries the page's last `stored_at` unless
+    /// an earlier page that ends at another store position already served
+    /// that cursor; it then carries the lowest later second whose cursor
+    /// no other page and no stored blob holds, so each page's padding
+    /// cursor names that page's end alone.
     PadPage {
         /// The bytes of each appended blob, in order.
         extra: Vec<Vec<u8>>,
@@ -145,7 +153,11 @@ pub enum NodePolicy {
     /// without the store's admission check, before the node accepts its
     /// first connection, so QUERY serves bytes an honest store refuses: an
     /// illegal event, a mangled unit, another identity's record at an
-    /// address, or a node-list record no pin names.
+    /// address, or a node-list record no pin names. The store replays every
+    /// stored frame at a `scp:did:` routing id when it admits a PUBLISH
+    /// there, so after this policy writes a record that does not decode as
+    /// a key-event frame at such a routing id, a later honest PUBLISH at it
+    /// gets `5000`.
     ServeUnadmitted {
         /// The records, in write order.
         records: Vec<UnadmittedRecord>,
@@ -155,7 +167,9 @@ pub enum NodePolicy {
     /// (§9.9.1, §9.7.4.3). A frame whose first event is withheld is
     /// dropped; a frame that holds a withheld event after a served one is
     /// cut to the events before it. Every BLOB the node sends is filtered:
-    /// QUERY pages, SUBSCRIBE backfill and live delivery.
+    /// QUERY pages, SUBSCRIBE backfill and live delivery. Only a key-event
+    /// log is filtered: a retained key-event frame at the `scp:did:` routing
+    /// id its identifier derives. Any other blob passes uncut.
     WithholdBranch {
         /// Preimage digests of the events to withhold.
         events: Vec<[u8; 32]>,
@@ -163,7 +177,9 @@ pub enum NodePolicy {
     /// Serves no key event at or above `from_seq`: a genuine prefix
     /// truncated before a compromise marking (§9.7.4.3). A frame that
     /// starts there is dropped and a frame that crosses it is cut to the
-    /// events below it, on every BLOB the node sends.
+    /// events below it, on every BLOB the node sends. As for
+    /// [`NodePolicy::WithholdBranch`], only a retained key-event frame at
+    /// its `scp:did:` routing id is cut.
     WithholdSuffix {
         /// The first sequence the node hides.
         from_seq: u64,
@@ -190,12 +206,13 @@ pub enum NodePolicy {
     /// Forwards each client message to the node `by` after it arrived, in
     /// arrival order, so every answer reaches the client `by` late.
     DelayAnswers {
-        /// How late each message reaches the node; not zero.
+        /// How late each message reaches the node: not zero, and short
+        /// enough that the clock can add it to the present instant.
         by: Duration,
     },
     /// Bounds `class` at `bound` blobs per routing id, below the bound the
-    /// caller's terms give it, so the write past `bound` gets ADR-004's
-    /// `5001`.
+    /// caller's terms give it and below `u32::MAX`, so the write past
+    /// `bound` gets ADR-004's `5001`.
     Refuse {
         /// The class the node fills.
         class: RefusedClass,
@@ -263,7 +280,8 @@ pub enum AdversarialNodeError {
     #[error("the policy changes nothing on the wire: {0:?}")]
     InertPolicy(Box<NodePolicy>),
     /// A [`NodePolicy::Refuse`] bound is not below the bound the terms give
-    /// its class, so the policy refuses nothing the terms admit.
+    /// its class, or is `u32::MAX`, so the policy refuses nothing a test
+    /// can write.
     #[error("refuse bound {bound} on {class:?} is not below the terms' {terms:?}")]
     RefuseNotBelowTerms {
         /// The class the policy names.
@@ -273,6 +291,10 @@ pub enum AdversarialNodeError {
         /// The terms' bound on the class.
         terms: QuotaLimit,
     },
+    /// A [`NodePolicy::DelayAnswers`] delay that the clock cannot add to
+    /// the present instant.
+    #[error("a delay of {0:?} passes the clock's range")]
+    DelayTooLong(Duration),
     /// A [`NodePolicy::Preload`] frame is no key-event record frame.
     #[error("preload frame {index}: {source}")]
     PreloadFrame {
@@ -316,6 +338,25 @@ pub enum AdversarialNodeError {
     /// A message the proxy sends did not encode.
     #[error("encoding a message: {0}")]
     Encode(#[source] RelayProtocolError),
+    /// A client QUERY named a cursor (`since`, `after_blob`) that the
+    /// proxy never served and the store does not hold, under a policy
+    /// that owns the walk's cursor.
+    #[error("never served the QUERY cursor ({since}, {after_blob:02x?})")]
+    UnservedCursor {
+        /// The cursor's `since`.
+        since: u64,
+        /// The cursor's `after_blob`.
+        after_blob: [u8; 32],
+    },
+    /// The proxy would have mapped a served cursor to a second store
+    /// position, which the cursor map's invariant forbids.
+    #[error("a served cursor would name a second position: ({since}, {blob_id:02x?})")]
+    CursorCollision {
+        /// The cursor's `stored_at`.
+        since: u64,
+        /// The cursor's `blob_id`.
+        blob_id: [u8; 32],
+    },
     /// A test passed one of the proxy's bounds on what it keeps.
     #[error("proxy bound passed: {0}")]
     ProxyBound(&'static str),
@@ -362,9 +403,11 @@ impl AdversarialNode {
                 RefusedClass::RetainedPublicRecords => &mut terms.quotas.retained_public_records,
                 RefusedClass::TtlBlobs => &mut terms.quotas.ttl_blobs,
             };
-            if let QuotaLimit::Blobs(held) = *limit
-                && bound >= held
-            {
+            let below_terms = match *limit {
+                QuotaLimit::Blobs(held) => bound < held,
+                QuotaLimit::Unbounded => true,
+            };
+            if !below_terms || bound == u32::MAX {
                 return Err(AdversarialNodeError::RefuseNotBelowTerms {
                     class,
                     bound,
@@ -528,7 +571,17 @@ fn refuse_inert(policy: &NodePolicy) -> Result<(), AdversarialNodeError> {
     if inert {
         return Err(AdversarialNodeError::InertPolicy(Box::new(policy.clone())));
     }
+    if let NodePolicy::DelayAnswers { by } = policy {
+        delayed_until(*by)?;
+    }
     Ok(())
+}
+
+/// The instant `by` from now.
+fn delayed_until(by: Duration) -> Result<Instant, AdversarialNodeError> {
+    Instant::now()
+        .checked_add(by)
+        .ok_or(AdversarialNodeError::DelayTooLong(by))
 }
 
 /// What every proxied connection reads.
@@ -544,6 +597,15 @@ struct Shared {
     /// (routing id, `stored_at`, served `blob_id`), to the store position
     /// (`stored_at`, `blob_id`) it stands for. Kept across connections, so
     /// a walk that reconnects keeps its place.
+    ///
+    /// Invariant: an entry, once written, never changes, so every cursor
+    /// the proxy serves names exactly one store position for the node's
+    /// lifetime, whichever connection presents it. A cut or changed blob's
+    /// cursor is unique because each stored blob it stands for rewrites to
+    /// distinct bytes; a padding cursor is unique because the proxy picks
+    /// its `stored_at` so that no other page's padding and no stored blob
+    /// holds it. `remember` refuses a write that would move an entry with
+    /// [`AdversarialNodeError::CursorCollision`].
     cursors: Mutex<HashMap<CursorKey, Position>>,
     cut_links: CancellationToken,
 }
@@ -751,6 +813,7 @@ async fn proxy(
 ) -> Result<(), AdversarialNodeError> {
     let (mut to_node, mut from_node) = dial(shared.node).await?.split();
     let mut delayed: VecDeque<(Instant, Message)> = VecDeque::new();
+    let mut query_conn: Option<NodeStream> = None;
     let mut severed = false;
     loop {
         let due = delayed.front().map(|(at, _)| *at);
@@ -766,6 +829,7 @@ async fn proxy(
                     to_node: &mut to_node,
                     from_node: &mut from_node,
                     delayed: &mut delayed,
+                    query_conn: &mut query_conn,
                 };
                 if !link.client_message(message).await? {
                     return Ok(());
@@ -803,6 +867,10 @@ struct Link<'a> {
     to_node: &'a mut NodeSink,
     from_node: &'a mut NodeSource,
     delayed: &'a mut VecDeque<(Instant, Message)>,
+    /// The node connection this client's connection keeps for the QUERYs
+    /// the proxy answers, dialled at the first one. It carries no
+    /// subscription, so no delivery enters a page.
+    query_conn: &'a mut Option<NodeStream>,
 }
 
 impl Link<'_> {
@@ -818,7 +886,7 @@ impl Link<'_> {
                         "client messages held under DelayAnswers",
                     ));
                 }
-                self.delayed.push_back((Instant::now() + *by, message));
+                self.delayed.push_back((delayed_until(*by)?, message));
                 return Ok(true);
             }
             _ => {}
@@ -870,6 +938,7 @@ impl Link<'_> {
                 self.barrier().await?;
                 let page = answer_query(
                     self.shared,
+                    self.query_conn,
                     bytes,
                     PageRequest {
                         routing_id,
@@ -964,10 +1033,15 @@ struct Item {
 /// after the client's cursor, then the node's `query_complete`.
 async fn answer_query(
     shared: &Shared,
+    query_conn: &mut Option<NodeStream>,
     query: Vec<u8>,
     request: PageRequest,
 ) -> Result<Vec<RelayMessage>, AdversarialNodeError> {
-    let mut checked = query_node(shared.node, query).await?;
+    let link = match query_conn {
+        Some(link) => link,
+        None => query_conn.insert(dial(shared.node).await?),
+    };
+    let mut checked = query_node(link, query).await?;
     let end = match checked.pop() {
         Some(end @ RelayMessage::Event { .. }) => end,
         Some(refused @ RelayMessage::Err { .. }) => return Ok(vec![refused]),
@@ -983,24 +1057,38 @@ async fn answer_query(
         after_blob,
         limit,
     } = request;
+    let limit = usize::try_from(limit.unwrap_or(DEFAULT_QUERY_LIMIT)).unwrap_or(usize::MAX);
+    let sequence = served_sequence(shared, routing_id).await?;
     // The node accepted the QUERY, so its cursor and limit are valid.
     let cursor = match (since, after_blob) {
         (Some(since), Some(after)) => {
-            let (since, blob_id) = shared
+            let mapped = shared
                 .cursors
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&(routing_id, since, after))
-                .copied()
-                .unwrap_or((since, after));
+                .copied();
+            let held = || {
+                sequence.iter().any(|item| {
+                    item.store == (since, after)
+                        && (item.served.stored_at, item.served.blob_id) == item.store
+                })
+            };
+            let (since, blob_id) = match mapped {
+                Some(position) => position,
+                None if held() => (since, after),
+                None => {
+                    return Err(AdversarialNodeError::UnservedCursor {
+                        since,
+                        after_blob: after,
+                    });
+                }
+            };
             QueryCursor::After { since, blob_id }
         }
         (Some(since), None) => QueryCursor::Since(since),
         (None, _) => QueryCursor::All,
     };
-    let limit = usize::try_from(limit.unwrap_or(DEFAULT_QUERY_LIMIT)).unwrap_or(usize::MAX);
-
-    let sequence = served_sequence(shared, routing_id).await?;
     let mut page: Vec<&Item> = sequence
         .iter()
         .filter(|item| cursor.admits(item.store.0, &item.store.1))
@@ -1015,10 +1103,16 @@ async fn answer_query(
         }
         NodePolicy::PadPage { extra } => {
             if let Some(last) = page.last() {
-                padding.extend(extra.iter().map(|blob| Item {
+                let ids: Vec<[u8; 32]> = extra
+                    .iter()
+                    .map(|blob| Sha256::digest(blob).into())
+                    .collect();
+                let stored_at = padding_second(shared, routing_id, &sequence, last.store, &ids)?;
+                padding.extend(extra.iter().zip(ids).map(|(blob, blob_id)| Item {
                     store: last.store,
                     served: StoredBlob {
-                        blob_id: Sha256::digest(blob).into(),
+                        blob_id,
+                        stored_at,
                         lifetime: StoredLifetime::Retained { admission: 0 },
                         recipient_hint: None,
                         blob: blob.clone(),
@@ -1041,7 +1135,7 @@ async fn answer_query(
 }
 
 /// Keeps the store position of every served blob whose cursor the store
-/// does not hold.
+/// does not hold, never moving an entry already kept.
 fn remember(
     shared: &Shared,
     routing_id: [u8; 32],
@@ -1056,27 +1150,76 @@ fn remember(
         if (key.1, key.2) == item.store {
             continue;
         }
-        if cursors.len() >= MAX_SERVED_CURSORS && !cursors.contains_key(&key) {
-            return Err(AdversarialNodeError::ProxyBound("served cursors"));
+        match cursors.get(&key) {
+            Some(position) if *position == item.store => {}
+            Some(_) => {
+                return Err(AdversarialNodeError::CursorCollision {
+                    since: key.1,
+                    blob_id: key.2,
+                });
+            }
+            None if cursors.len() >= MAX_SERVED_CURSORS => {
+                return Err(AdversarialNodeError::ProxyBound("served cursors"));
+            }
+            None => {
+                cursors.insert(key, item.store);
+            }
         }
-        cursors.insert(key, item.store);
     }
     drop(cursors);
     Ok(())
 }
 
-/// Runs one QUERY on a connection of its own and returns the node's answer:
-/// the BLOBs, then the `query_complete` EVENT or the ERR.
+/// The `stored_at` a page's padding carries: the page's last second when
+/// each padding cursor there is free or already names the page's end
+/// `last`, otherwise the lowest later second where it is. A cursor is free
+/// when the cursor map holds no entry for it and no stored blob sits at
+/// it, so no two pages that end at different store positions share a
+/// padding cursor.
+fn padding_second(
+    shared: &Shared,
+    routing_id: [u8; 32],
+    sequence: &[Item],
+    last: Position,
+    ids: &[[u8; 32]],
+) -> Result<u64, AdversarialNodeError> {
+    let cursors = shared
+        .cursors
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut second = last.0;
+    // Each second skipped is one an entry or a stored blob holds, so the
+    // search ends within the map's size plus the sequence's length.
+    for _ in 0..=MAX_SERVED_CURSORS.saturating_add(sequence.len()) {
+        let fits = ids.iter().all(|id| {
+            let names_last = cursors
+                .get(&(routing_id, second, *id))
+                .is_none_or(|position| *position == last);
+            names_last && !sequence.iter().any(|item| item.store == (second, *id))
+        });
+        if fits {
+            drop(cursors);
+            return Ok(second);
+        }
+        second = second
+            .checked_add(1)
+            .ok_or(AdversarialNodeError::ProxyBound("padding seconds"))?;
+    }
+    Err(AdversarialNodeError::ProxyBound("padding seconds"))
+}
+
+/// Runs one QUERY on `link`, a node connection that carries nothing else,
+/// and returns the node's answer: the BLOBs, then the `query_complete`
+/// EVENT or the ERR.
 async fn query_node(
-    node: SocketAddr,
+    link: &mut NodeStream,
     query: Vec<u8>,
 ) -> Result<Vec<RelayMessage>, AdversarialNodeError> {
-    let (mut to_node, mut from_node) = dial(node).await?.split();
-    to_node.send(Message::Binary(query)).await?;
+    link.send(Message::Binary(query)).await?;
     let largest = usize::try_from(MAX_QUERY_LIMIT).unwrap_or(usize::MAX);
     let mut page = Vec::new();
     loop {
-        let message = from_node
+        let message = link
             .next()
             .await
             .ok_or(AdversarialNodeError::NodeClosed)??;
@@ -1104,10 +1247,12 @@ async fn query_node(
 /// Every blob the policy serves at `routing_id`, in the store's
 /// (`stored_at`, `blob_id`) order: the node's own selection, each blob
 /// rewritten by the policy, with a dropped blob left out. No two served
-/// blobs carry one `blob_id`: a cut frame is a prefix of its stored frame,
-/// and the store refuses a frame whose first event it already holds, so no
-/// two stored frames cut to one prefix; changing the last byte maps
-/// distinct blobs to distinct blobs.
+/// blobs carry one `blob_id`. The withholding policies cut only a retained
+/// key-event frame at the `scp:did:` routing id its identifier derives
+/// ([`in_key_event_log`]), where the store refuses a frame whose first
+/// event it already holds, so no two stored frames there cut to one
+/// prefix; a TTL blob, or a frame at any other routing id, passes uncut.
+/// Changing the last byte maps distinct blobs to distinct blobs.
 async fn served_sequence(
     shared: &Shared,
     routing_id: [u8; 32],
@@ -1178,6 +1323,9 @@ impl Rewrite {
     fn apply(&self, stored: StoredBlob) -> Result<Option<StoredBlob>, AdversarialNodeError> {
         let blob = match self {
             Self::Keep => return Ok(Some(stored)),
+            Self::Withhold(_) | Self::Below(_) if !in_key_event_log(&stored) => {
+                return Ok(Some(stored));
+            }
             Self::Withhold(withheld) => {
                 cut_frame(&stored.blob, |event| !withheld.contains(&event.digest()))?
             }
@@ -1199,12 +1347,24 @@ impl Rewrite {
     }
 }
 
-/// `named` and the digest of every event in `held` that descends from a
-/// named event.
+/// Whether `stored` is part of a key-event log: a retained key-event frame
+/// at the `scp:did:` routing id its identifier derives. Only there does the
+/// store refuse a frame whose first event it already holds, so only there
+/// do no two stored frames cut to one prefix.
+fn in_key_event_log(stored: &StoredBlob) -> bool {
+    stored.lifetime.admission().is_some()
+        && decode_key_event_frame(&stored.blob).is_ok_and(|frame| {
+            routing_id(RoutingKind::KeyEvents, &frame.identifier()) == stored.routing_id
+        })
+}
+
+/// `named` and the digest of every event of the key-event log in `held`
+/// that descends from a named event.
 fn withheld(named: &[[u8; 32]], held: &[StoredBlob]) -> HashSet<[u8; 32]> {
     let mut withheld: HashSet<[u8; 32]> = named.iter().copied().collect();
     let edges: Vec<([u8; 32], [u8; 32])> = held
         .iter()
+        .filter(|stored| in_key_event_log(stored))
         .filter_map(|stored| decode_key_event_frame(&stored.blob).ok())
         .flat_map(|frame| {
             frame
