@@ -648,18 +648,17 @@ fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> 
         })?),
     };
 
-    // Parse consequence_config from params (ADR-017, #1531). Accepts a JSON
-    // object (preferred) or a JSON-encoded string for legacy callers.
-    // Normalize to a JSON string for the common builder.
-    let consequence_config_json: Option<String> = match &params["consequenceConfig"] {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(s) => Some(s.clone()),
-        other => Some(serde_json::to_string(other).map_err(|e| {
-            NapiError::from(ScpNapiError::Validation {
-                message: format!("invalid consequenceConfig: {e}"),
+    // Whether a consequence rule may name RevokeAccess (spec 05 §5.12.3.5).
+    // Absent means false; any value other than a boolean is refused.
+    let allow_automatic_access_revocation = match &params["allowAutomaticAccessRevocation"] {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        _ => {
+            return Err(NapiError::from(ScpNapiError::Validation {
+                message: "allowAutomaticAccessRevocation must be a boolean".to_owned(),
                 code: codes::VALID_7000.to_owned(),
-            })
-        })?),
+            }));
+        }
     };
 
     // The admission capability requirements (spec §7.3.4.4): the JSON string
@@ -719,7 +718,7 @@ fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> 
         economic_policy_json: economic_policy.clone(),
         capability_requirements_json,
         consequence_rules_json,
-        consequence_config_json,
+        allow_automatic_access_revocation,
         pseudonym_rotation,
         // Named so a new common field does not compile until this bridge
         // reads it.
@@ -8735,13 +8734,13 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // C5: context_create consequence_rules / consequence_config + parity
+    // C5: context_create consequence_rules / allowAutomaticAccessRevocation + parity
     // tests for context_join spending_ucan_jwt threading.
     // -------------------------------------------------------------------
 
     /// Verifies that `context_create` parses both `consequenceRules` and
-    /// `consequenceConfig` from `params_json` and surfaces a created context
-    /// whose stored `ContextParams` reflect both fields.
+    /// `allowAutomaticAccessRevocation` from `params_json` and surfaces a
+    /// created context whose stored `ContextParams` reflect both fields.
     #[cfg(feature = "testing")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn context_create_threads_consequence_rules_and_config() {
@@ -8758,7 +8757,7 @@ mod tests {
             "ceilingPolicy": "immutable",
             "memoryScope": "ephemeral",
             "governance": "single_admin",
-            "consequenceConfig": { "allow_automatic_access_revocation": true },
+            "allowAutomaticAccessRevocation": true,
             "consequenceRules": [
                 {
                     "trigger": "MessageVelocity",
@@ -8785,13 +8784,13 @@ mod tests {
             "consequence_rules should be threaded into stored ContextParams"
         );
         assert!(
-            stored.consequence_config.allow_automatic_access_revocation,
-            "consequence_config.allow_automatic_access_revocation should round-trip true"
+            stored.allow_automatic_access_revocation,
+            "allow_automatic_access_revocation should round-trip true"
         );
     }
 
     /// Verifies that `context_create` rejects a `RevokeAccess` consequence
-    /// rule when `consequenceConfig.allow_automatic_access_revocation` is
+    /// rule when `allowAutomaticAccessRevocation` is
     /// `false` (the default), proving the bridge fails closed at create
     /// time rather than deferring to runtime evaluation.
     #[cfg(feature = "testing")]
@@ -8809,7 +8808,7 @@ mod tests {
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
             "governance": "single_admin",
-            // consequenceConfig omitted -> default (false) -> RevokeAccess illegal.
+            // allowAutomaticAccessRevocation omitted -> false -> RevokeAccess illegal.
             "consequenceRules": [
                 {
                     "trigger": "MessageVelocity",
@@ -8827,7 +8826,7 @@ mod tests {
         let result = super::context_create_on(&bi, &identity, params_json).await;
         assert!(
             result.is_err(),
-            "RevokeAccess rule must be rejected when config.allow_automatic_access_revocation is false"
+            "RevokeAccess rule must be rejected when allowAutomaticAccessRevocation is false"
         );
     }
 

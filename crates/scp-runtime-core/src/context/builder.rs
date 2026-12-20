@@ -1025,8 +1025,6 @@ impl CreationReceipt {
 ///   that breaks the §5.3.1.1 grammar;
 /// - [`ContextCreationError::InvalidPseudonymRotationPolicy`] for a
 ///   `pseudonym_rotation` that fails §9.10.4.1;
-/// - [`ContextCreationError::InvalidSybilPolicy`] for a `sybil_policy` that
-///   fails §9.3.1;
 /// - [`ContextCreationError::TemplateValidationFailed`] for a
 ///   `projection_policy` on an encrypted context (§18.11.2.1) or params that
 ///   differ from their template;
@@ -1463,39 +1461,6 @@ mod tests {
         assert!(
             validate_params(&ceilinged_params()).is_ok(),
             "a non-empty ceiling must be accepted"
-        );
-    }
-
-    /// Phase 1 validation refuses a sybil policy whose device-attestation max
-    /// age is one second above the §9.3.1 one-year maximum, with the typed
-    /// `InvalidSybilPolicy`. The same params at the maximum pass, so the max
-    /// age alone decides the refusal.
-    #[test]
-    fn validate_params_rejects_invalid_policy() {
-        use scp_protocol::trust::sybil::{
-            ContextSybilPolicy, MAX_DEVICE_ATTESTATION_MAX_AGE_SECS, SybilPolicyError,
-        };
-        let with_max_age = |max_age: u64| ContextParams {
-            sybil_policy: Some(ContextSybilPolicy {
-                device_attestation_max_age_secs: max_age,
-                ..ContextSybilPolicy::casual()
-            }),
-            ..ceilinged_params()
-        };
-        let err = validate_params(&with_max_age(MAX_DEVICE_ATTESTATION_MAX_AGE_SECS + 1))
-            .expect_err("a max age above the maximum must be refused");
-        assert!(
-            matches!(
-                err,
-                ContextCreationError::InvalidSybilPolicy(
-                    SybilPolicyError::DeviceAttestationMaxAgeTooLarge { .. }
-                )
-            ),
-            "expected InvalidSybilPolicy(DeviceAttestationMaxAgeTooLarge), got {err:?}"
-        );
-        assert!(
-            validate_params(&with_max_age(MAX_DEVICE_ATTESTATION_MAX_AGE_SECS)).is_ok(),
-            "a max age at the maximum must be accepted"
         );
     }
 

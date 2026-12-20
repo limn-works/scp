@@ -127,14 +127,10 @@ export interface ContextParams {
    */
   readonly consequenceRules?: readonly ConsequenceRule[];
   /**
-   * Per-context consequence config governing which enforcement severities
-   * the rules may reference (ADR-017, #1531).
-   *
-   * When omitted, the protocol default applies
-   * (`allow_automatic_access_revocation = false`). Must opt in explicitly to
-   * permit `RevokeAccess` rules.
+   * Whether a consequence rule may reference `RevokeAccess` (spec 05
+   * §5.12.3.5). Omitted means `false`: revocation stays a governance action.
    */
-  readonly consequenceConfig?: ConsequenceConfig;
+  readonly allowAutomaticAccessRevocation?: boolean;
   /**
    * The context's admission capability requirements (spec 07 §7.3.4.4).
    * Omit for none. {@link SCP.contextCreate} reads this field from the params
@@ -293,7 +289,7 @@ export type AccessScope = "Read" | "Write" | "Both";
  *
  * Consequence rules may only reference `SuspendCapability` and `SuspendAccess`
  * by default. `RevokeAccess` requires
- * `consequenceConfig.allowAutomaticAccessRevocation = true`. `RemoveMember` is
+ * `allowAutomaticAccessRevocation = true`. `RemoveMember` is
  * never allowed in a consequence rule.
  */
 export type EnforcementSeverity =
@@ -361,24 +357,6 @@ export interface ConsequenceRule {
 }
 
 /**
- * Per-context configuration governing which enforcement severities
- * consequence rules may reference (ADR-017, #1531).
- *
- * Mirrors `scp_protocol::context::params::ConsequenceConfig`. Defaults to
- * `allowAutomaticAccessRevocation = false`: contexts must explicitly opt in
- * to permit `RevokeAccess` rules. `RemoveMember` is never allowed in
- * consequence rules regardless of this flag.
- */
-export interface ConsequenceConfig {
-  /**
-   * If `true`, consequence rules may reference
-   * `EnforcementSeverity.RevokeAccess` — i.e., automatic cryptographic
-   * revocation of a member's access keys. Defaults to `false`.
-   */
-  readonly allowAutomaticAccessRevocation: boolean;
-}
-
-/**
  * Encodes a typed {@link ConsequenceRule} array to the JSON wire shape
  * expected by the Rust bridge.
  *
@@ -390,17 +368,6 @@ export interface ConsequenceConfig {
  */
 export function encodeConsequenceRules(rules: readonly ConsequenceRule[]): string {
   return JSON.stringify(rules.map(encodeConsequenceRule));
-}
-
-/**
- * Encodes a typed {@link ConsequenceConfig} to the JSON wire shape expected
- * by the Rust bridge. Field names are snake_cased to match
- * `serde_json::to_string(&ConsequenceConfig)`.
- */
-export function encodeConsequenceConfig(config: ConsequenceConfig): string {
-  return JSON.stringify({
-    allow_automatic_access_revocation: config.allowAutomaticAccessRevocation,
-  });
 }
 
 function encodeConsequenceRule(rule: ConsequenceRule): Record<string, unknown> {

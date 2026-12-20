@@ -104,88 +104,80 @@ class CoroutineBridgeTest {
             }
 
         // C5: contextCreate must accept and forward consequenceRulesJson and
-        // consequenceConfigJson to the bridge so the per-context opt-in for
-        // RevokeAccess flows through to the manager (ADR-017, #1531).
+        // allowAutomaticAccessRevocation to the bridge so the per-context
+        // opt-in for RevokeAccess flows through to the manager (ADR-017).
         @Test
-        fun `contextCreate forwards consequenceRulesJson and consequenceConfigJson`() =
+        fun `contextCreate forwards consequenceRulesJson and allowAutomaticAccessRevocation`() =
             runTest(ioDispatcher) {
                 stubBindings.contextCreateResult = 11L
                 val rules =
                     """[{"trigger":"MessageVelocity","action":{"Enforcement":"SuspendAccess"},""" +
                         """"threshold":5,"window":{"secs":3600,"nanos":0}}]"""
-                val config = """{"allow_automatic_access_revocation":true}"""
                 val result =
                     bridge.context.create(
                         identityHandle = 1L,
                         paramsJson = """{"ceiling":["read"]}""",
                         consequenceRulesJson = rules,
-                        consequenceConfigJson = config,
+                        allowAutomaticAccessRevocation = true,
                     )
                 assertEquals(11L, result)
                 assertEquals(rules, stubBindings.lastConsequenceRulesJson)
-                assertEquals(config, stubBindings.lastConsequenceConfigJson)
+                assertEquals(true, stubBindings.lastAllowAutomaticAccessRevocation)
             }
 
-        // C5: when both consequence params are null, the stub captures null
-        // for both — proves the historical default path still works.
+        // C5: when the consequence params are omitted, the stub captures null
+        // rules and a false opt-in.
         @Test
         fun `contextCreate with null consequence params yields null on stub`() =
             runTest(ioDispatcher) {
                 stubBindings.contextCreateResult = 12L
                 stubBindings.lastConsequenceRulesJson = "preset"
-                stubBindings.lastConsequenceConfigJson = "preset"
+                stubBindings.lastAllowAutomaticAccessRevocation = true
                 bridge.context.create(1L, """{"ceiling":["read"]}""")
                 assertEquals(null, stubBindings.lastConsequenceRulesJson)
-                assertEquals(null, stubBindings.lastConsequenceConfigJson)
+                assertEquals(false, stubBindings.lastAllowAutomaticAccessRevocation)
             }
 
-        // H15: typed ConsequenceRule / ConsequenceConfig overload encodes
-        // discriminated unions to the Rust serde wire format and forwards the
-        // resulting JSON strings to the bridge.
+        // H15: typed ConsequenceRule overload encodes discriminated unions to
+        // the Rust serde wire format and forwards the resulting JSON string and
+        // the revocation opt-in to the bridge.
         @Test
-        fun `contextCreate typed overload encodes consequence rules and config`() =
+        fun `contextCreate typed overload encodes consequence rules and forwards the opt-in`() =
             runTest(ioDispatcher) {
                 stubBindings.contextCreateResult = 13L
                 val rules = h15TypedRulesFixture()
-                val config =
-                    works.limn.scp.ConsequenceConfig(
-                        allowAutomaticAccessRevocation = true,
-                    )
 
                 val handle =
                     bridge.context.create(
                         identityHandle = 1L,
                         paramsJson = """{"ceiling":["read"]}""",
                         consequenceRules = rules,
-                        consequenceConfig = config,
+                        allowAutomaticAccessRevocation = true,
                     )
                 assertEquals(13L, handle)
 
                 val rulesJson = stubBindings.lastConsequenceRulesJson
                 requireNotNull(rulesJson) { "consequenceRulesJson should be forwarded" }
-                val configJson = stubBindings.lastConsequenceConfigJson
-                requireNotNull(configJson) { "consequenceConfigJson should be forwarded" }
-
-                assertConsequenceConfigJson(configJson)
+                assertEquals(true, stubBindings.lastAllowAutomaticAccessRevocation)
                 assertConsequenceRulesJson(rulesJson)
             }
 
-        // H15: typed overload with both null inputs leaves the bridge JSON
-        // strings null — preserves the C5 default path.
+        // H15: typed overload with null rules and a false opt-in forwards
+        // both as written.
         @Test
         fun `contextCreate typed overload with null inputs forwards null`() =
             runTest(ioDispatcher) {
                 stubBindings.contextCreateResult = 14L
                 stubBindings.lastConsequenceRulesJson = "preset"
-                stubBindings.lastConsequenceConfigJson = "preset"
+                stubBindings.lastAllowAutomaticAccessRevocation = true
                 bridge.context.create(
                     identityHandle = 1L,
                     paramsJson = """{"ceiling":["read"]}""",
                     consequenceRules = null,
-                    consequenceConfig = null,
+                    allowAutomaticAccessRevocation = false,
                 )
                 assertEquals(null, stubBindings.lastConsequenceRulesJson)
-                assertEquals(null, stubBindings.lastConsequenceConfigJson)
+                assertEquals(false, stubBindings.lastAllowAutomaticAccessRevocation)
             }
 
         // H15: pin the discriminated-union variant short names so future
@@ -1007,10 +999,6 @@ private fun h15TypedRulesFixture(): List<works.limn.scp.ConsequenceRule> {
     return listOf(velocity, custom, warning)
 }
 
-private fun assertConsequenceConfigJson(configJson: String) {
-    assertTrue(configJson.contains("\"allow_automatic_access_revocation\":true"))
-}
-
 private fun assertConsequenceRulesJson(rulesJson: String) {
     assertTrue(
         rulesJson.contains("\"trigger\":\"MessageVelocity\""),
@@ -1099,7 +1087,7 @@ class StubNativeBindings : NativeBindings {
     var contextCreateResult = 0L
     var contextSubscribeResult = 0L
     var lastConsequenceRulesJson: String? = null
-    var lastConsequenceConfigJson: String? = null
+    var lastAllowAutomaticAccessRevocation = false
     var outletRegisterResult = ""
     var outletInvokeResult = ""
     var outletVerifyResult = """{"outlet_id":"stub","passed":true,"failures":[]}"""
@@ -1133,10 +1121,10 @@ class StubNativeBindings : NativeBindings {
         identityHandle: Long,
         paramsJson: String,
         consequenceRulesJson: String?,
-        consequenceConfigJson: String?,
+        allowAutomaticAccessRevocation: Boolean,
     ): Long {
         lastConsequenceRulesJson = consequenceRulesJson
-        lastConsequenceConfigJson = consequenceConfigJson
+        lastAllowAutomaticAccessRevocation = allowAutomaticAccessRevocation
         return contextCreateResult
     }
 

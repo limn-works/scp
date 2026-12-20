@@ -13,9 +13,8 @@
  * What this file now covers, in three layers:
  *
  * 1. **Pure-function validators** (`_validateEconomicPolicyJson`) and
- *    wire-format encoders (`encodeConsequenceRules`,
- *    `encodeConsequenceConfig`, the discriminated-union variant
- *    pinning exports).
+ *    wire-format encoders (`encodeConsequenceRules`, the
+ *    discriminated-union variant pinning exports).
  * 2. **Forwarder-dispatch plumbing** on the `SCP` class: methods route
  *    to the underlying native handle with the expected arguments.
  *    Verified via the Proxy-backed mock native `Scp` handle from
@@ -171,9 +170,9 @@ describe("EconomicPolicy schema validation (_validateEconomicPolicyJson)", () =>
 });
 
 // ---------------------------------------------------------------------------
-// 2. ConsequenceRule / ConsequenceConfig wire-format encoding (H15)
+// 2. ConsequenceRule wire-format encoding (H15)
 //
-// The SDK's `encodeConsequenceRules` / `encodeConsequenceConfig` produce
+// The SDK's `encodeConsequenceRules` produces
 // the Rust-serde-compatible JSON the native bridge parses. These tests
 // freeze the translation from the TS-facing discriminated union to the
 // Rust tag/variant shape so a wire-format regression at the SDK layer
@@ -316,12 +315,6 @@ describe("ConsequenceRule wire-format encoding (encodeConsequenceRules)", () => 
       "RevokeAccess",
       "RemoveMember",
     ]);
-  });
-
-  it("encodeConsequenceConfig snake-cases the wire field", async () => {
-    const { encodeConsequenceConfig } = await import("../src/types");
-    const encoded = encodeConsequenceConfig({ allowAutomaticAccessRevocation: true });
-    expect(JSON.parse(encoded)).toEqual({ allow_automatic_access_revocation: true });
   });
 });
 

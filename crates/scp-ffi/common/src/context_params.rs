@@ -15,9 +15,8 @@ use std::time::Duration;
 use scp_core::context::ContextParams;
 use scp_core::context::governance::GovernanceAction;
 use scp_core::context::params::{
-    CeilingPolicy, ConsequenceConfig, ContextMode, GovernanceModel, IncompleteVerificationPolicy,
-    MemoryScope, MetadataVisibilityPolicy, OutletRegistration, PromotionPolicy,
-    PseudonymRotationPolicy, RoleDefinition,
+    CeilingPolicy, ContextMode, GovernanceModel, MemoryScope, MetadataVisibilityPolicy,
+    OutletRegistration, PromotionPolicy, PseudonymRotationPolicy, RoleDefinition,
 };
 use scp_core::context::roles::Capability;
 use scp_core::provenance::CounterpartyPolicy;
@@ -147,9 +146,9 @@ pub struct CommonContextParams {
     /// `None` or empty string means no rules.
     pub consequence_rules_json: Option<String>,
 
-    /// Consequence config as a JSON string (ADR-017, #1531).
-    /// `None` means default config.
-    pub consequence_config_json: Option<String>,
+    /// Whether a consequence rule may name `RevokeAccess` (spec 05
+    /// §5.12.3.5, §7.3.7). `false` keeps revocation a governance action.
+    pub allow_automatic_access_revocation: bool,
 
     /// Role definitions mapping role names to capability lists.
     /// Used by `PyO3` bridge; others leave empty.
@@ -188,8 +187,9 @@ pub struct CommonContextParams {
 /// and [`ContextParamsError::Invalid`] on:
 /// - An unsupported governance model string
 /// - Invalid JSON in `economic_policy_json`, `capability_requirements_json`,
-///   `consequence_rules_json`, or `consequence_config_json`
-/// - Consequence rule validation failure against the config
+///   or `consequence_rules_json`
+/// - Consequence rule validation failure against
+///   `allow_automatic_access_revocation`
 pub fn build_context_params(
     params: &CommonContextParams,
 ) -> Result<ContextParams, ContextParamsError> {
@@ -231,10 +231,7 @@ pub fn build_context_params(
     let economic_policy = parse_economic_policy(params.economic_policy_json.as_ref())?;
     let capability_requirements =
         parse_capability_requirements(params.capability_requirements_json.as_ref())?;
-    let (consequence_rules, consequence_config) = parse_and_validate_consequences(
-        params.consequence_rules_json.as_ref(),
-        params.consequence_config_json.as_ref(),
-    )?;
+    let consequence_rules = parse_consequence_rules(params.consequence_rules_json.as_ref())?;
     let template_id = params
         .template_id
         .as_deref()
@@ -245,7 +242,7 @@ pub fn build_context_params(
             .map_err(|e| format!("invalid pseudonym_rotation (spec §9.10.4.1): {e}"))?;
     }
 
-    Ok(ContextParams {
+    let built = ContextParams {
         mode,
         ceiling,
         ceiling_policy,
@@ -259,26 +256,27 @@ pub fn build_context_params(
         economic_policy,
         metadata_visibility: MetadataVisibilityPolicy::default(),
         projection_policy: None,
-        discoverable: false,
         max_chain_depth: params.max_chain_depth,
         max_nesting_depth: params.max_nesting_depth,
         session_cap: params.session_cap,
         counterparty_policy: CounterpartyPolicy::default(),
         participation_requirements: Vec::new(),
         capability_requirements,
-        incomplete_verification_policy: IncompleteVerificationPolicy::default(),
         min_protocol_version: params.min_protocol_version,
-        migration_source: None,
         consequence_rules,
-        consequence_config,
-        sybil_policy: None,
+        allow_automatic_access_revocation: params.allow_automatic_access_revocation,
         pseudonym_rotation: params.pseudonym_rotation,
         // §9.18.B streaming ContextParams fields (SCP-OUT-034) are not yet
         // projected onto the FFI `CommonContextParams` surface; a context
         // created through the bridges takes the protocol defaults until the
         // outlet-streaming FFI surface wires them explicitly.
         ..ContextParams::default()
-    })
+    };
+    for rule in &built.consequence_rules {
+        rule.validate_against_params(&built)
+            .map_err(|e| format!("consequence rule validation failed: {e}"))?;
+    }
+    Ok(built)
 }
 
 // ---------------------------------------------------------------------------
@@ -384,32 +382,17 @@ pub fn modify_capability_requirements_action(
     })
 }
 
-/// Parses and cross-validates consequence rules and config from JSON strings.
-fn parse_and_validate_consequences(
-    rules_json: Option<&String>,
-    config_json: Option<&String>,
-) -> Result<(Vec<ConsequenceRule>, ConsequenceConfig), String> {
-    let rules: Vec<ConsequenceRule> = rules_json
+/// Parses consequence rules from a JSON string; `build_context_params`
+/// validates them against the built params.
+fn parse_consequence_rules(rules_json: Option<&String>) -> Result<Vec<ConsequenceRule>, String> {
+    Ok(rules_json
         .map(String::as_str)
         .filter(|s| !s.is_empty())
         .map(|s| {
             serde_json::from_str(s).map_err(|e| format!("invalid consequence_rules JSON: {e}"))
         })
         .transpose()?
-        .unwrap_or_default();
-    let config: ConsequenceConfig = config_json
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            serde_json::from_str(s).map_err(|e| format!("invalid consequence_config JSON: {e}"))
-        })
-        .transpose()?
-        .unwrap_or_default();
-    for rule in &rules {
-        rule.validate_against_config(&config)
-            .map_err(|e| format!("consequence rule validation failed: {e}"))?;
-    }
-    Ok((rules, config))
+        .unwrap_or_default())
 }
 
 /// Converts role name/capabilities pairs into core `RoleDefinition` values.
@@ -874,15 +857,6 @@ mod tests {
             ..Default::default()
         });
         assert!(err.contains("invalid consequence_rules JSON"));
-    }
-
-    #[test]
-    fn invalid_consequence_config_json_rejected() {
-        let err = build_err(&CommonContextParams {
-            consequence_config_json: Some("not json".to_owned()),
-            ..Default::default()
-        });
-        assert!(err.contains("invalid consequence_config JSON"));
     }
 
     #[test]

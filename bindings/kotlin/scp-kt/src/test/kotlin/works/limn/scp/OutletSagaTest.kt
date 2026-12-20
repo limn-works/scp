@@ -372,7 +372,7 @@ class OutletSagaTest {
             sessionCap = null,
             economicPolicy = null,
             consequenceRulesJson = null,
-            consequenceConfigJson = null,
+            allowAutomaticAccessRevocation = false,
             capabilityRequirementsJson = null,
             pseudonymRotation = null,
         )

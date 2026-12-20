@@ -2259,12 +2259,11 @@ pub struct ContextParams {
     /// the UDL surface with the full `ConsequenceRule` type tree (mirrors the
     /// `aggregate_trust_input` JSON-string pattern). The string is parsed
     /// inside `bridge_params_to_core` and validated against
-    /// `consequence_config_json` before the manager is called.
+    /// `allow_automatic_access_revocation` before the manager is called.
     pub consequence_rules_json: Option<String>,
-    /// Optional consequence config as a JSON-encoded object (ADR-017, #1531).
-    /// `None` means the default config (severe enforcement tiers gated to
-    /// governance only).
-    pub consequence_config_json: Option<String>,
+    /// Whether a consequence rule may name `RevokeAccess` (spec 05
+    /// §5.12.3.5, §7.3.7). `false` keeps revocation a governance action.
+    pub allow_automatic_access_revocation: bool,
     /// The admission capability requirements as a JSON array of
     /// `CapabilityRequirement` (spec §7.3.4.4). `None` means none.
     pub capability_requirements_json: Option<String>,
@@ -7485,7 +7484,7 @@ fn bridge_params_to_core(
         session_cap: params.session_cap,
         economic_policy_json: params.economic_policy.clone(),
         consequence_rules_json: params.consequence_rules_json.clone(),
-        consequence_config_json: params.consequence_config_json.clone(),
+        allow_automatic_access_revocation: params.allow_automatic_access_revocation,
         capability_requirements_json: params.capability_requirements_json.clone(),
         pseudonym_rotation: params.pseudonym_rotation.map(Into::into),
         // Named so a new common field does not compile until this bridge
@@ -20344,7 +20343,7 @@ mod tests {
             session_cap: None,
             economic_policy: None,
             consequence_rules_json: None,
-            consequence_config_json: None,
+            allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
         }
@@ -34528,7 +34527,7 @@ mod tests {
                 session_cap: None,
                 economic_policy: None,
                 consequence_rules_json: None,
-                consequence_config_json: None,
+                allow_automatic_access_revocation: false,
                 capability_requirements_json: None,
                 pseudonym_rotation: None,
             }

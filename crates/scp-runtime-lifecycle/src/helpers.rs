@@ -992,7 +992,7 @@ pub async fn join_context(
         }
     }
 
-    // Phase 1: state + sybil + economy enforcement against actor-owned
+    // Phase 1: state + economy enforcement against actor-owned
     // state. This happens BEFORE any crypto mutations so that a rejected
     // payment never grants MLS group access or sender keys.
     state::require_active(&cell.handle)?;
@@ -1003,17 +1003,6 @@ pub async fn join_context(
     cell.handle
         .params()
         .check_version_compatibility(scp_protocol::envelope::SCP_PROTOCOL_VERSION)?;
-
-    // M13: Sybil resistance check BEFORE economy enforcement so that
-    // a rejected sybil attacker doesn't consume budget. Fail-closed.
-    // Read-only: routed through `&*cell` (the shared sybil-policy + governance
-    // reads), dropped before the Class-C mutations below.
-    crate::logic::evaluate_sybil_resistance(
-        cell.handle.params().sybil_policy.as_ref(),
-        cell.governance(),
-        &member_did,
-        deps.clock.now_secs(),
-    )?;
 
     // Defense-in-depth hard rate limit on joins (Matrix-style token
     // bucket). On any subsequent failure we refund the token. Class-C:
@@ -1664,8 +1653,6 @@ fn rollback_join_economy_ticket(
 ///   breaks the ceiling-entry grammar (spec §5.3.1.1).
 /// - [`ContextCreationError::InvalidPseudonymRotationPolicy`] when
 ///   `params.pseudonym_rotation` fails the §9.10.4.1 validity criterion.
-/// - [`ContextCreationError::InvalidSybilPolicy`] when `params.sybil_policy`
-///   fails the §9.3.1 validity rules.
 /// - [`ContextCreationError::TemplateValidationFailed`] when
 ///   `params.projection_policy` is set on an encrypted context (§18.11.2.1)
 ///   or the params differ from their template.
@@ -2097,7 +2084,7 @@ pub async fn import_context(
     // rather than message body.
     crate::logic::validate_consequence_rules_for_import(
         &export.snapshot.consequence_rules,
-        &export.snapshot.context_params.consequence_config,
+        &export.snapshot.context_params,
     )?;
     // The imported params pass every check that reads only `ContextParams`
     // (`params_validation::validate_params`, the template check excepted),
@@ -2922,7 +2909,7 @@ pub async fn restore_context(
 
     validate_consequence_rules_for_import(
         &ctx_snapshot.consequence_rules,
-        &ctx_snapshot.context_params.consequence_config,
+        &ctx_snapshot.context_params,
     )?;
     validate_context_params_for_import(&ctx_snapshot.context_params)?;
 
@@ -4319,34 +4306,6 @@ mod restore_reconcile_tests {
         restore_with(enc_snapshot, routing, None, ctx_id)
             .await
             .expect("routing agreeing with mode must restore Ok");
-    }
-
-    /// Restore refuses a persisted `sybil_policy` that breaks a §9.3.1
-    /// validity rule (a device-attestation max age one second above the
-    /// one-year maximum) with `ImportRejected`, the import path's refusal.
-    /// The reason names the sybil policy, so the refusal comes from this check
-    /// and not from the §5.13.3 binding check that runs after it.
-    /// `restore_succeeds_when_routing_agrees_with_mode` is the control: the
-    /// same harvested snapshot, unmodified, restores.
-    #[tokio::test]
-    async fn restore_rejects_invalid_policy() {
-        let ctx_id = "restore-case-invalid-sybil-policy";
-        let (mut enc_snapshot, _) = harvest_snapshot(ctx_id, false).await;
-        let routing = enc_snapshot.routing.clone();
-        enc_snapshot.context_params.sybil_policy =
-            Some(scp_protocol::trust::sybil::ContextSybilPolicy {
-                device_attestation_max_age_secs:
-                    scp_protocol::trust::sybil::MAX_DEVICE_ATTESTATION_MAX_AGE_SECS + 1,
-                ..scp_protocol::trust::sybil::ContextSybilPolicy::casual()
-            });
-        let result = restore_with(enc_snapshot, routing, None, ctx_id).await;
-        assert!(
-            matches!(
-                result,
-                Err(ContextError::ImportRejected { ref reason }) if reason.contains("sybil_policy")
-            ),
-            "an invalid restored sybil policy must fail closed with ImportRejected; got {result:?}"
-        );
     }
 
     /// An event log over `storage`, as production builds it.

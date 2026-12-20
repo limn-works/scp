@@ -10124,15 +10124,14 @@ public struct ContextParams {
      * the UDL surface with the full `ConsequenceRule` type tree (mirrors the
      * `aggregate_trust_input` JSON-string pattern). The string is parsed
      * inside `bridge_params_to_core` and validated against
-     * `consequence_config_json` before the manager is called.
+     * `allow_automatic_access_revocation` before the manager is called.
      */
     public var consequenceRulesJson: String?
     /**
-     * Optional consequence config as a JSON-encoded object (ADR-017, #1531).
-     * `None` means the default config (severe enforcement tiers gated to
-     * governance only).
+     * Whether a consequence rule may name `RevokeAccess` (spec 05
+     * §5.12.3.5, §7.3.7). `false` keeps revocation a governance action.
      */
-    public var consequenceConfigJson: String?
+    public var allowAutomaticAccessRevocation: Bool
     /**
      * The admission capability requirements as a JSON array of
      * `CapabilityRequirement` (spec §7.3.4.4). `None` means none.
@@ -10204,13 +10203,12 @@ public struct ContextParams {
          * the UDL surface with the full `ConsequenceRule` type tree (mirrors the
          * `aggregate_trust_input` JSON-string pattern). The string is parsed
          * inside `bridge_params_to_core` and validated against
-         * `consequence_config_json` before the manager is called.
+         * `allow_automatic_access_revocation` before the manager is called.
          */consequenceRulesJson: String?, 
         /**
-         * Optional consequence config as a JSON-encoded object (ADR-017, #1531).
-         * `None` means the default config (severe enforcement tiers gated to
-         * governance only).
-         */consequenceConfigJson: String?, 
+         * Whether a consequence rule may name `RevokeAccess` (spec 05
+         * §5.12.3.5, §7.3.7). `false` keeps revocation a governance action.
+         */allowAutomaticAccessRevocation: Bool, 
         /**
          * The admission capability requirements as a JSON array of
          * `CapabilityRequirement` (spec §7.3.4.4). `None` means none.
@@ -10235,7 +10233,7 @@ public struct ContextParams {
         self.sessionCap = sessionCap
         self.economicPolicy = economicPolicy
         self.consequenceRulesJson = consequenceRulesJson
-        self.consequenceConfigJson = consequenceConfigJson
+        self.allowAutomaticAccessRevocation = allowAutomaticAccessRevocation
         self.capabilityRequirementsJson = capabilityRequirementsJson
         self.pseudonymRotation = pseudonymRotation
     }
@@ -10287,7 +10285,7 @@ extension ContextParams: Equatable, Hashable {
         if lhs.consequenceRulesJson != rhs.consequenceRulesJson {
             return false
         }
-        if lhs.consequenceConfigJson != rhs.consequenceConfigJson {
+        if lhs.allowAutomaticAccessRevocation != rhs.allowAutomaticAccessRevocation {
             return false
         }
         if lhs.capabilityRequirementsJson != rhs.capabilityRequirementsJson {
@@ -10313,7 +10311,7 @@ extension ContextParams: Equatable, Hashable {
         hasher.combine(sessionCap)
         hasher.combine(economicPolicy)
         hasher.combine(consequenceRulesJson)
-        hasher.combine(consequenceConfigJson)
+        hasher.combine(allowAutomaticAccessRevocation)
         hasher.combine(capabilityRequirementsJson)
         hasher.combine(pseudonymRotation)
     }
@@ -10341,7 +10339,7 @@ public struct FfiConverterTypeContextParams: FfiConverterRustBuffer {
                 sessionCap: FfiConverterOptionUInt32.read(from: &buf), 
                 economicPolicy: FfiConverterOptionString.read(from: &buf), 
                 consequenceRulesJson: FfiConverterOptionString.read(from: &buf), 
-                consequenceConfigJson: FfiConverterOptionString.read(from: &buf), 
+                allowAutomaticAccessRevocation: FfiConverterBool.read(from: &buf), 
                 capabilityRequirementsJson: FfiConverterOptionString.read(from: &buf), 
                 pseudonymRotation: FfiConverterOptionTypePseudonymRotationPolicy.read(from: &buf)
         )
@@ -10361,7 +10359,7 @@ public struct FfiConverterTypeContextParams: FfiConverterRustBuffer {
         FfiConverterOptionUInt32.write(value.sessionCap, into: &buf)
         FfiConverterOptionString.write(value.economicPolicy, into: &buf)
         FfiConverterOptionString.write(value.consequenceRulesJson, into: &buf)
-        FfiConverterOptionString.write(value.consequenceConfigJson, into: &buf)
+        FfiConverterBool.write(value.allowAutomaticAccessRevocation, into: &buf)
         FfiConverterOptionString.write(value.capabilityRequirementsJson, into: &buf)
         FfiConverterOptionTypePseudonymRotationPolicy.write(value.pseudonymRotation, into: &buf)
     }

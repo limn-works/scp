@@ -42,7 +42,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import works.limn.scp.AssetEntry
 import works.limn.scp.BatchPublishResult
-import works.limn.scp.ConsequenceConfig
 import works.limn.scp.ConsequenceRule
 import works.limn.scp.DiscoveryBindings
 import works.limn.scp.DiscoveryBridge
@@ -63,7 +62,6 @@ import works.limn.scp.SyncBridge
 import works.limn.scp.auth.ScpIdBindings
 import works.limn.scp.auth.ScpIdBridge
 import works.limn.scp.checkProposalResponse
-import works.limn.scp.encodeConsequenceConfigJson
 import works.limn.scp.encodeConsequenceRulesJson
 import works.limn.scp.validateContentPath
 import works.limn.scp.validateDeployId
@@ -192,7 +190,7 @@ interface ContextBindings {
         identityHandle: Long,
         paramsJson: String,
         consequenceRulesJson: String? = null,
-        consequenceConfigJson: String? = null,
+        allowAutomaticAccessRevocation: Boolean = false,
     ): Long
 
     /**
@@ -1551,60 +1549,56 @@ class ContextBridge internal constructor(
      * @param consequenceRulesJson Optional JSON-encoded array of consequence
      *   rules (ADR-017, #1531). When non-null, parsed by the bridge into the
      *   stored `ContextParams.consequence_rules`.
-     * @param consequenceConfigJson Optional JSON-encoded
-     *   `ConsequenceConfig` document (ADR-017, #1531). When non-null, parsed
-     *   by the bridge into the stored `ContextParams.consequence_config`.
-     *   Defaults to the protocol default
-     *   (`allow_automatic_access_revocation = false`) when omitted.
+     * @param allowAutomaticAccessRevocation Whether a consequence rule may
+     *   name `RevokeAccess` (spec 05 §5.12.3.5); stored as
+     *   `ContextParams.allow_automatic_access_revocation`.
      * @return Opaque context handle.
      */
     suspend fun create(
         identityHandle: Long,
         paramsJson: String,
         consequenceRulesJson: String? = null,
-        consequenceConfigJson: String? = null,
+        allowAutomaticAccessRevocation: Boolean = false,
     ): Long =
         bridge.ffiCall {
             bindings.contextCreate(
                 identityHandle,
                 paramsJson,
                 consequenceRulesJson,
-                consequenceConfigJson,
+                allowAutomaticAccessRevocation,
             )
         }
 
     /**
-     * Create a new context using typed [ConsequenceRule] / [ConsequenceConfig]
-     * shapes (H15).
+     * Create a new context using typed [ConsequenceRule] shapes (H15).
      *
-     * Encodes the typed values to the Rust serde wire format internally via
-     * [encodeConsequenceRulesJson] / [encodeConsequenceConfigJson], then
+     * Encodes the typed rules to the Rust serde wire format internally via
+     * [encodeConsequenceRulesJson], then
      * delegates to the JSON-string overload above. This is the preferred
      * SDK entry point — call sites should not hand-roll JSON for consequence
      * rules.
      *
      * @param identityHandle Handle from identity create or load.
      * @param paramsJson JSON-encoded base context parameters (ceiling,
-     *   governance, etc). Consequence rules and config travel in the typed
-     *   parameters below, NOT in this JSON blob.
+     *   governance, etc). Consequence rules and the revocation opt-in travel
+     *   in the parameters below, NOT in this JSON blob.
      * @param consequenceRules Typed list of consequence rules; `null` omits.
-     * @param consequenceConfig Typed per-context config; `null` omits and the
-     *   protocol default applies (`allowAutomaticAccessRevocation = false`).
+     * @param allowAutomaticAccessRevocation Whether a consequence rule may
+     *   name `RevokeAccess` (spec 05 §5.12.3.5).
      * @return Opaque context handle.
      */
     suspend fun create(
         identityHandle: Long,
         paramsJson: String,
         consequenceRules: List<ConsequenceRule>?,
-        consequenceConfig: ConsequenceConfig?,
+        allowAutomaticAccessRevocation: Boolean,
     ): Long {
         val rulesJson = consequenceRules?.let { encodeConsequenceRulesJson(it) }
-        val configJson = consequenceConfig?.let { encodeConsequenceConfigJson(it) }
         return create(
             identityHandle = identityHandle,
             paramsJson = paramsJson,
             consequenceRulesJson = rulesJson,
-            consequenceConfigJson = configJson,
+            allowAutomaticAccessRevocation = allowAutomaticAccessRevocation,
         )
     }
 

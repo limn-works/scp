@@ -762,7 +762,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "ConsequenceRule::validate / validate_against_config (scp-protocol trust/consequence.rs) is invoked at every consequence-rule ingestion path: ContextParams construction in all three bridges, aggregate_trust_input across all four SDKs (consequenceRulesJson is parsed and validated). PyO3, NAPI, and UniFFI bridges all call validate_against_config when consequence rules are submitted. Error responses surface as ScpError::Validation."
+          "notes": "ConsequenceRule::validate / validate_against_params (scp-protocol trust/consequence.rs) is invoked at every consequence-rule ingestion path: ContextParams construction in all three bridges, aggregate_trust_input across all four SDKs (consequenceRulesJson is parsed and validated). PyO3, NAPI, and UniFFI bridges all call validate_against_params when consequence rules are submitted. Error responses surface as ScpError::Validation."
         },
         {
           "name": "evaluate_consequence_rules",

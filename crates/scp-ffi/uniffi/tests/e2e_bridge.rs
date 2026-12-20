@@ -73,7 +73,7 @@ fn full_capability_params() -> ContextParams {
         session_cap: None,
         economic_policy: None,
         consequence_rules_json: None,
-        consequence_config_json: None,
+        allow_automatic_access_revocation: false,
         capability_requirements_json: None,
         pseudonym_rotation: None,
     }
@@ -98,7 +98,7 @@ fn default_encrypted_params() -> ContextParams {
         session_cap: None,
         economic_policy: None,
         consequence_rules_json: None,
-        consequence_config_json: None,
+        allow_automatic_access_revocation: false,
         capability_requirements_json: None,
         pseudonym_rotation: None,
     }
@@ -434,7 +434,7 @@ async fn context_join_accepts_none_spending_ucan_jwt() {
 }
 
 /// C5 parity: `context_create` must thread `consequence_rules_json` and
-/// `consequence_config_json` from the bridge `ContextParams` Record through
+/// `allow_automatic_access_revocation` from the bridge `ContextParams` Record through
 /// to the stored `ContextParams` and fail closed when a `RevokeAccess` rule
 /// is declared without the matching opt-in flag.
 #[tokio::test]
@@ -460,16 +460,16 @@ async fn context_create_rejects_revoke_access_when_config_disallows() {
 
     let mut params = default_encrypted_params();
     params.consequence_rules_json = Some(bad_rules);
-    // consequence_config_json left None -> default disallows RevokeAccess.
+    // allow_automatic_access_revocation false -> RevokeAccess refused.
 
     let result = scp.context_create(alice, params).await;
     assert!(
         result.is_err(),
-        "RevokeAccess rule must be rejected when config.allow_automatic_access_revocation is false"
+        "RevokeAccess rule must be rejected when allow_automatic_access_revocation is false"
     );
 }
 
-/// C5 parity: when `consequence_config_json` opts in to
+/// C5 parity: when the params opt in to
 /// `allow_automatic_access_revocation`, the same rule must be accepted and
 /// the context creation must succeed.
 #[tokio::test]
@@ -492,14 +492,9 @@ async fn context_create_threads_consequence_rules_and_config() {
         }
     ])
     .to_string();
-    let config = serde_json::json!({
-        "allow_automatic_access_revocation": true
-    })
-    .to_string();
-
     let mut params = full_capability_params();
     params.consequence_rules_json = Some(rules);
-    params.consequence_config_json = Some(config);
+    params.allow_automatic_access_revocation = true;
 
     let handle = scp
         .context_create(alice, params)
@@ -1271,7 +1266,7 @@ async fn context_create_with_all_governance_models() {
             session_cap: None,
             economic_policy: None,
             consequence_rules_json: None,
-            consequence_config_json: None,
+            allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
         };
@@ -1315,7 +1310,7 @@ async fn context_create_with_all_memory_scopes() {
             session_cap: None,
             economic_policy: None,
             consequence_rules_json: None,
-            consequence_config_json: None,
+            allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
         };

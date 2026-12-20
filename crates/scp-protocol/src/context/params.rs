@@ -19,8 +19,6 @@ use crate::economy::EconomicPolicy;
 use crate::provenance::CounterpartyPolicy;
 use crate::trust::{CapabilityRequirements, RequireParticipation};
 
-pub use super::close::IncompleteVerificationPolicy;
-
 // ---------------------------------------------------------------------------
 // Capability (unified type from roles module)
 // ---------------------------------------------------------------------------
@@ -371,24 +369,6 @@ pub struct ProjectionPolicy {
 }
 
 // ---------------------------------------------------------------------------
-// MigrationSource (§5.11A.2)
-// ---------------------------------------------------------------------------
-
-/// Records the provenance of a context created via migration (§5.11A.2).
-///
-/// When a context is created as the destination of a migration, this struct
-/// records the source context ID and the governance proposal ID that
-/// authorized the migration. This provides provenance for why the destination
-/// exists.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MigrationSource {
-    /// The source context ID that this context was migrated from.
-    pub source_context_id: String,
-    /// The governance proposal ID (hex-encoded) that authorized the migration.
-    pub proposal_id: [u8; 32],
-}
-
-// ---------------------------------------------------------------------------
 // PublicMetadata
 // ---------------------------------------------------------------------------
 
@@ -489,37 +469,6 @@ fn filter_field<T>(visibility: FieldVisibility, value: Option<T>) -> Option<T> {
 // ContextParams
 // ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// ConsequenceConfig (B3 per-context opt-in)
-// ---------------------------------------------------------------------------
-
-/// Per-context configuration for automatic consequence-rule dispatch.
-///
-/// Controls which [`EnforcementSeverity`](crate::trust::consequence::EnforcementSeverity)
-/// tiers a [`ConsequenceRule`](crate::trust::consequence::ConsequenceRule)
-/// may reference. See ADR-017 and the Group B plan for the rationale.
-///
-/// Default: all flags `false`. Consequence rules may reference only the
-/// least-severe tiers (`SuspendCapability`, `SuspendAccess`) by default;
-/// cryptographic revocation and MLS ejection are governance-only unless the
-/// context explicitly opts in at creation time.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConsequenceConfig {
-    /// If `true`, consequence rules may reference
-    /// [`EnforcementSeverity::RevokeAccess`](crate::trust::consequence::EnforcementSeverity::RevokeAccess)
-    /// — i.e., automatic cryptographic revocation of a member's access keys.
-    ///
-    /// When `false` (the default), `RevokeAccess` is rejected at rule
-    /// validation time. It remains callable as an explicit governance action
-    /// regardless of this flag.
-    ///
-    /// `EnforcementSeverity::RemoveMember` is **never** allowed in a
-    /// consequence rule regardless of this flag. MLS ejection is permanent
-    /// and must always originate from a deliberate governance proposal.
-    #[serde(default)]
-    pub allow_automatic_access_revocation: bool,
-}
-
 /// Shortest [`PseudonymRotationPolicy::interval_secs`], in seconds (spec
 /// §9.18.11, §9.10.4.1 "Rotation policy, and where it lives").
 ///
@@ -603,7 +552,7 @@ impl PseudonymRotationPolicy {
 /// exactly. For explicit creation, the caller specifies all parameters directly.
 ///
 /// See ADR-008 in `.docs/adrs/phase-2.md` for the full specification.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextParams {
     /// Context processing mode: [`Encrypted`](ContextMode::Encrypted) (default)
     /// or [`Broadcast`](ContextMode::Broadcast). Immutable after creation.
@@ -668,15 +617,6 @@ pub struct ContextParams {
     #[serde(default)]
     pub projection_policy: Option<ProjectionPolicy>,
 
-    /// Whether this context should be published for discovery (§5.14.11).
-    ///
-    /// When `true` and the context is a broadcast context, the creator's DID
-    /// document will include an `SCPBroadcastContext` service entry advertising
-    /// this context. Encrypted context IDs MUST NOT be published (§9.10).
-    ///
-    /// Defaults to `false`.
-    #[serde(default)]
-    pub discoverable: bool,
     /// Maximum cross-context chain depth for provenance enforcement (spec §24.4).
     ///
     /// When `None`, the default of 8 hops applies (ADR-043). The u8 type
@@ -726,10 +666,7 @@ pub struct ContextParams {
     /// requirement gates on a raw count of authentic-but-self-issuable
     /// endorsements with NO issuer-independence / Sybil guarantee — an issuer is
     /// self-certifying, so a joining subject can mint endorsements from DIDs it
-    /// controls to clear the threshold. A context that needs Sybil-resistant
-    /// admission MUST instead configure `sybil_policy` (the independence-scored
-    /// threshold path), not rely on an `AttestationCount` participation
-    /// requirement.
+    /// controls to clear the threshold.
     #[serde(default)]
     pub participation_requirements: Vec<RequireParticipation>,
 
@@ -750,16 +687,6 @@ pub struct ContextParams {
     #[serde(default)]
     pub capability_requirements: CapabilityRequirements,
 
-    /// Policy for handling incomplete summary verification at window expiry.
-    ///
-    /// Only relevant for `MemoryScope::Summary` contexts. Determines whether
-    /// close proceeds or the window is extended when not all members have
-    /// verified. Defaults to [`IncompleteVerificationPolicy::Proceed`].
-    ///
-    /// See issue #365.
-    #[serde(default)]
-    pub incomplete_verification_policy: IncompleteVerificationPolicy,
-
     /// Minimum protocol version required to join this context (spec §13.4).
     ///
     /// Encoded as `(major, minor)`, e.g., `(1, 0)` for SCP/1.0. When set,
@@ -776,14 +703,6 @@ pub struct ContextParams {
     #[serde(default)]
     pub min_protocol_version: Option<(u8, u8)>,
 
-    /// Migration provenance (§5.11A.2).
-    ///
-    /// When this context was created as the destination of a migration, this
-    /// field records the source context ID and the governance proposal ID
-    /// that authorized the migration. `None` for non-migration contexts.
-    #[serde(default)]
-    pub migration_source: Option<MigrationSource>,
-
     /// Consequence rules declared at context creation (ADR-017, #1531).
     ///
     /// Visible before joining (part of the opt-in contract). Protocol-enforced,
@@ -791,26 +710,13 @@ pub struct ContextParams {
     #[serde(default)]
     pub consequence_rules: Vec<crate::trust::consequence::ConsequenceRule>,
 
-    /// Per-context configuration for consequence-rule enforcement severity
-    /// (Group B3 opt-in, ADR-017).
-    ///
-    /// Controls whether
-    /// [`EnforcementSeverity::RevokeAccess`](crate::trust::consequence::EnforcementSeverity::RevokeAccess)
-    /// may be referenced by automatic consequence rules. Defaults to
-    /// `allow_automatic_access_revocation = false`, meaning cryptographic
-    /// revocation is governance-only unless this context explicitly opts
-    /// in at creation time. `RemoveMember` is never allowed in a consequence
-    /// rule regardless of this configuration.
+    /// Whether a consequence rule may name
+    /// [`EnforcementSeverity::RevokeAccess`](crate::trust::consequence::EnforcementSeverity::RevokeAccess),
+    /// fixed at genesis (spec 05 §5.12.3.5, §7.3.7). `false` keeps
+    /// cryptographic revocation a governance action only. A consequence rule
+    /// never names `RemoveMember`, whatever this member says.
     #[serde(default)]
-    pub consequence_config: ConsequenceConfig,
-
-    /// Per-context Sybil resistance policy (spec §9.3, #1530).
-    ///
-    /// When `Some`, joining members are evaluated against the policy's trust
-    /// signal requirements. When `None` (the default), no Sybil resistance
-    /// check is performed — any valid DID can join.
-    #[serde(default)]
-    pub sybil_policy: Option<crate::trust::sybil::ContextSybilPolicy>,
+    pub allow_automatic_access_revocation: bool,
 
     /// Default per-stream credit window, in chunks, applied when an
     /// `OutletStreamOpen` does not declare an explicit `credit_window`
@@ -925,19 +831,15 @@ impl Default for ContextParams {
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             stream_window_default: default_stream_window_default(),
             stream_credit_stall_secs: default_stream_credit_stall_secs(),
             stream_cancel_ack_secs: default_stream_cancel_ack_secs(),
@@ -1167,19 +1069,15 @@ mod tests {
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             stream_window_default: 32,
             stream_credit_stall_secs: 30,
             stream_cancel_ack_secs: 5,
@@ -1402,19 +1300,15 @@ mod tests {
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             ..ContextParams::default()
         };
 
@@ -1467,19 +1361,15 @@ mod tests {
             }),
             metadata_visibility: MetadataVisibilityPolicy::default(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             ..ContextParams::default()
         };
 

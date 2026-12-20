@@ -18,9 +18,9 @@
 use crate::provenance::CounterpartyPolicy;
 
 use super::params::{
-    Capability, CeilingPolicy, ConsequenceConfig, ContextMode, ContextParams, FieldVisibility,
-    GovernanceModel, IncompleteVerificationPolicy, MemoryScope, MetadataVisibilityPolicy,
-    ProjectionPolicy, ProjectionRule, PromotionPolicy, TemplateId,
+    Capability, CeilingPolicy, ContextMode, ContextParams, FieldVisibility, GovernanceModel,
+    MemoryScope, MetadataVisibilityPolicy, ProjectionPolicy, ProjectionRule, PromotionPolicy,
+    TemplateId,
 };
 
 // ---------------------------------------------------------------------------
@@ -81,13 +81,6 @@ pub enum TemplateError {
     /// permitted. Projection is only meaningful for broadcast contexts.
     #[error("projection_policy is only valid for Broadcast contexts, but mode is Encrypted")]
     ProjectionPolicyOnEncrypted,
-
-    /// `sybil_policy` fails [`ContextSybilPolicy::validated`]
-    /// (`09-security-model.md` §9.3.1).
-    ///
-    /// [`ContextSybilPolicy::validated`]: crate::trust::sybil::ContextSybilPolicy::validated
-    #[error("invalid sybil_policy: {0}")]
-    InvalidSybilPolicy(#[from] crate::trust::sybil::SybilPolicyError),
 }
 
 // ---------------------------------------------------------------------------
@@ -317,19 +310,15 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             economic_policy: None,
             metadata_visibility: private_encrypted_visibility(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: crate::trust::CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             ..ContextParams::default()
         },
         TemplateId::BilateralPersistent => ContextParams {
@@ -346,19 +335,15 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             economic_policy: None,
             metadata_visibility: private_encrypted_visibility(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: crate::trust::CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             ..ContextParams::default()
         },
         TemplateId::Coordination => ContextParams {
@@ -375,19 +360,15 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             economic_policy: None,
             metadata_visibility: private_encrypted_visibility(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: crate::trust::CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             ..ContextParams::default()
         },
         TemplateId::GroupDiscussion => ContextParams {
@@ -404,19 +385,15 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             economic_policy: None,
             metadata_visibility: group_discussion_visibility(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: crate::trust::CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             ..ContextParams::default()
         },
         TemplateId::PublicBroadcast => ContextParams {
@@ -436,19 +413,15 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
                 default_rule: ProjectionRule::Public,
                 overrides: vec![],
             }),
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: crate::trust::CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             ..ContextParams::default()
         },
         TemplateId::GatedBroadcast => ContextParams {
@@ -468,19 +441,15 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
                 default_rule: ProjectionRule::Gated,
                 overrides: vec![],
             }),
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: crate::trust::CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             ..ContextParams::default()
         },
         TemplateId::OutletInterfaceTemplate => ContextParams {
@@ -497,19 +466,15 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: crate::trust::CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             ..ContextParams::default()
         },
         // Extends scp:template/outlet-interface -- same ceiling and governance,
@@ -528,19 +493,15 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             economic_policy: None,
             metadata_visibility: member_count_hidden_visibility(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: crate::trust::CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             ..ContextParams::default()
         },
         // Extends scp:template/gated-broadcast -- broadcast mode with gated
@@ -562,19 +523,15 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
                 default_rule: ProjectionRule::Gated,
                 overrides: vec![],
             }),
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: crate::trust::CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             ..ContextParams::default()
         },
         // Context: encrypted mode with messaging + outlet invocation
@@ -594,19 +551,15 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
             projection_policy: None,
-            discoverable: true,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: crate::trust::CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             ..ContextParams::default()
         },
     }
@@ -786,16 +739,6 @@ pub fn validate_against_template(params: &ContextParams) -> Result<(), TemplateE
     // Governance-gaps fields: metadata visibility and projection policy.
     validate_governance_gaps_fields(*template_id, params, &expected)?;
 
-    // Discoverable flag
-    if params.discoverable != expected.discoverable {
-        return Err(TemplateError::Mismatch {
-            template: *template_id,
-            field: "discoverable",
-            expected: format!("{}", expected.discoverable),
-            actual: format!("{}", params.discoverable),
-        });
-    }
-
     // TTL policy enforcement
     match ttl_policy(*template_id) {
         TtlPolicy::Required => {
@@ -829,21 +772,14 @@ pub fn validate_against_template(params: &ContextParams) -> Result<(), TemplateE
 /// Currently enforces:
 /// - `projection_policy` must be `None` for [`ContextMode::Encrypted`] contexts.
 ///   Projection is a broadcast-only feature (spec section 18.11.2.1).
-/// - `sybil_policy`, when present, passes
-///   [`ContextSybilPolicy::validated`](crate::trust::sybil::ContextSybilPolicy::validated)
-///   (spec section 9.3.1).
 ///
 /// # Errors
 ///
 /// Returns [`TemplateError::ProjectionPolicyOnEncrypted`] if `projection_policy`
-/// is `Some(_)` and `mode` is `Encrypted`, and
-/// [`TemplateError::InvalidSybilPolicy`] if `sybil_policy` fails validation.
+/// is `Some(_)` and `mode` is `Encrypted`.
 pub fn validate_context_params(params: &ContextParams) -> Result<(), TemplateError> {
     if params.mode == ContextMode::Encrypted && params.projection_policy.is_some() {
         return Err(TemplateError::ProjectionPolicyOnEncrypted);
-    }
-    if let Some(policy) = &params.sybil_policy {
-        policy.validated()?;
     }
     Ok(())
 }
@@ -2377,35 +2313,6 @@ mod tests {
             ..ContextParams::default()
         };
         assert!(validate_context_params(&params).is_ok());
-    }
-
-    /// A `sybil_policy` that fails §9.3.1 validation is refused; the same
-    /// params with a valid policy pass, so the policy is the only cause.
-    #[test]
-    fn validate_context_params_rejects_invalid_sybil_policy() {
-        use crate::trust::sybil::{ContextSybilPolicy, SybilPolicyError};
-        let valid = ContextParams {
-            mode: ContextMode::Encrypted,
-            sybil_policy: Some(ContextSybilPolicy::standard()),
-            ..ContextParams::default()
-        };
-        assert!(validate_context_params(&valid).is_ok());
-        let invalid = ContextParams {
-            sybil_policy: Some(ContextSybilPolicy {
-                device_attestation_max_age_secs: 31_536_001,
-                ..ContextSybilPolicy::standard()
-            }),
-            ..valid
-        };
-        assert!(matches!(
-            validate_context_params(&invalid),
-            Err(TemplateError::InvalidSybilPolicy(
-                SybilPolicyError::DeviceAttestationMaxAgeTooLarge {
-                    value: 31_536_001,
-                    ..
-                }
-            ))
-        ));
     }
 
     #[test]

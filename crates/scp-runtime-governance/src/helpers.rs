@@ -3821,11 +3821,7 @@ pub fn execute_propose_context_migration<'a>(
         let now = deps.clock.now_secs();
         let grace_period_end = now.saturating_add(grace_period_secs);
 
-        let mut dest_params = new_context_params.clone();
-        dest_params.migration_source = Some(scp_protocol::context::params::MigrationSource {
-            source_context_id: context_id.to_owned(),
-            proposal_id,
-        });
+        let dest_params = new_context_params.clone();
 
         // Reads via the cell's `Deref`; `transition_to` takes `&self`.
         require_active(&cell.handle)?;
@@ -4494,39 +4490,6 @@ fn actor_check_proposer_eligibility(
             "member participation below threshold — cannot propose governance actions (SCP-GOV-11020)"
                 .into(),
         ));
-    }
-
-    // Earned capacity enforcement (§9.3).
-    if let Some(sybil_policy) = cell.handle.params().sybil_policy.as_ref() {
-        let assessment = scp_runtime_core::context::shared::lifecycle::build_identity_assessment(
-            proposer_did,
-            cell.governance(),
-            now,
-        );
-        let (_level, capacity) =
-            scp_protocol::trust::sybil::evaluate_earned_capacity(&assessment, sybil_policy, now);
-
-        let window_secs = capacity.governance_proposal_window_secs;
-        let max_proposals = capacity.max_governance_proposals_per_window;
-        let window_start = now.saturating_sub(window_secs);
-
-        let mut view = cell.class_c_view();
-        let timestamps = view
-            .governance_class_c_mut()
-            .proposal_timestamps_mut()
-            .entry(proposer_did.to_string())
-            .or_default();
-
-        timestamps.retain(|&ts| ts > window_start);
-
-        #[allow(clippy::cast_possible_truncation)]
-        let recent_count = timestamps.len() as u32;
-        if recent_count >= max_proposals {
-            return Err(ContextError::PermissionDenied(format!(
-                "earned capacity limit reached: {recent_count}/{max_proposals} governance proposals \
-                 in {window_secs}s window (SCP-GOV-11030)"
-            )));
-        }
     }
 
     Ok(())

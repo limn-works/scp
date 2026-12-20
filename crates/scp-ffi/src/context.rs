@@ -519,10 +519,9 @@ pub struct PyContextParams {
     /// Optional consequence rules as a JSON string (ADR-017, #1531).
     /// When `None`, defaults to an empty list (no consequences).
     consequence_rules: Option<String>,
-    /// Optional consequence config as a JSON string (ADR-017, #1531).
-    /// When `None`, defaults to `ConsequenceConfig::default()` (all severe
-    /// enforcement tiers gated to governance only).
-    consequence_config: Option<String>,
+    /// Whether a consequence rule may name `RevokeAccess` (spec 05
+    /// §5.12.3.5, §7.3.7). `False` when the dict omits it.
+    allow_automatic_access_revocation: bool,
     /// The admission capability requirements as a JSON array of
     /// `CapabilityRequirement` (spec §7.3.4.4). When `None`, the context has
     /// none.
@@ -656,11 +655,11 @@ impl PyContextParams {
         self.consequence_rules.as_deref()
     }
 
-    /// Returns the consequence config as a JSON string, or `None` if the
-    /// context inherits the default config (ADR-017, #1531).
+    /// Returns whether a consequence rule may name `RevokeAccess` (spec 05
+    /// §5.12.3.5).
     #[getter]
-    fn consequence_config(&self) -> Option<&str> {
-        self.consequence_config.as_deref()
+    const fn allow_automatic_access_revocation(&self) -> bool {
+        self.allow_automatic_access_revocation
     }
 
     /// Returns the admission capability requirements as a JSON string, or
@@ -692,7 +691,7 @@ impl PyContextParams {
              promotion_policy='{}', template_id={:?}, economic_policy={:?}, \
              min_protocol_version={:?}, max_chain_depth={:?}, \
              max_nesting_depth={:?}, session_cap={:?}, \
-             consequence_rules={:?}, consequence_config={:?}, \
+             consequence_rules={:?}, allow_automatic_access_revocation={}, \
              capability_requirements={:?}, pseudonym_rotation={:?})",
             self.ceiling,
             self.roles,
@@ -710,7 +709,7 @@ impl PyContextParams {
             self.max_nesting_depth,
             self.session_cap,
             self.consequence_rules,
-            self.consequence_config,
+            self.allow_automatic_access_revocation,
             self.capability_requirements,
             self.pseudonym_rotation,
         )
@@ -1025,15 +1024,12 @@ impl PyContextParams {
             None => None,
         };
 
-        // consequence_config: Optional[str] (JSON string, default: None) -- ADR-017, #1531
-        let consequence_config: Option<String> = match dict.get_item("consequence_config")? {
-            Some(val) if val.is_none() => None,
-            Some(val) => {
-                let cc: String = val.extract()?;
-                Some(cc)
-            }
-            None => None,
-        };
+        // allow_automatic_access_revocation: bool (default: False) -- spec 05 §5.12.3.5
+        let allow_automatic_access_revocation: bool =
+            match dict.get_item("allow_automatic_access_revocation")? {
+                Some(val) => val.extract()?,
+                None => false,
+            };
 
         // capability_requirements: Optional[str] (JSON array, default: None) -- spec §7.3.4.4
         let capability_requirements: Option<String> =
@@ -1065,7 +1061,7 @@ impl PyContextParams {
             max_nesting_depth,
             session_cap,
             consequence_rules,
-            consequence_config,
+            allow_automatic_access_revocation,
             capability_requirements,
             pseudonym_rotation,
         })
@@ -1084,12 +1080,11 @@ impl PyContextParams {
     /// `PyContextParams` field and is not surfaced here, matching the forward
     /// path which fills those with defaults). Enum discriminants are rendered to
     /// their canonical bridge string form; capability sets to their user-facing
-    /// colon names; JSON-backed fields (economic policy, consequence rules/config)
+    /// colon names; JSON-backed fields (economic policy, consequence rules)
     /// to their serialized JSON strings.
     fn from_core_params(params: &scp_core::context::ContextParams) -> Self {
         use scp_core::context::params::{
-            CeilingPolicy, ConsequenceConfig, ContextMode, GovernanceModel, MemoryScope,
-            PromotionPolicy,
+            CeilingPolicy, ContextMode, GovernanceModel, MemoryScope, PromotionPolicy,
         };
 
         let mode = match params.mode {
@@ -1159,11 +1154,6 @@ impl PyContextParams {
         } else {
             serde_json::to_string(&params.consequence_rules).ok()
         };
-        let consequence_config = if params.consequence_config == ConsequenceConfig::default() {
-            None
-        } else {
-            serde_json::to_string(&params.consequence_config).ok()
-        };
         let capability_requirements = if params.capability_requirements.is_empty() {
             None
         } else {
@@ -1187,7 +1177,7 @@ impl PyContextParams {
             max_nesting_depth: params.max_nesting_depth,
             session_cap: params.session_cap,
             consequence_rules,
-            consequence_config,
+            allow_automatic_access_revocation: params.allow_automatic_access_revocation,
             capability_requirements,
             pseudonym_rotation: params.pseudonym_rotation,
         }
@@ -1732,7 +1722,7 @@ fn build_core_context_params(
         session_cap: py_params.session_cap,
         economic_policy_json: py_params.economic_policy.clone(),
         consequence_rules_json: py_params.consequence_rules.clone(),
-        consequence_config_json: py_params.consequence_config.clone(),
+        allow_automatic_access_revocation: py_params.allow_automatic_access_revocation,
         capability_requirements_json: py_params.capability_requirements.clone(),
         pseudonym_rotation: py_params.pseudonym_rotation,
         roles: py_params
@@ -8045,7 +8035,7 @@ mod tests {
             max_nesting_depth: None,
             session_cap: None,
             consequence_rules: None,
-            consequence_config: None,
+            allow_automatic_access_revocation: false,
             capability_requirements: None,
             pseudonym_rotation: None,
         }
@@ -10894,41 +10884,19 @@ class SlowAgreeCustody(P256Custody):
         );
     }
 
-    /// C5: `PyContextParams` must accept a `consequence_config` JSON string
-    /// and thread it into the core `ContextParams` instead of always falling
-    /// back to `ConsequenceConfig::default()`.
+    /// `PyContextParams.allow_automatic_access_revocation` reaches the core
+    /// `ContextParams`.
     #[test]
-    fn consequence_config_threaded_into_core_params() {
+    fn allow_automatic_access_revocation_threaded_into_core_params() {
         let p = PyContextParams {
-            consequence_config: Some(r#"{"allow_automatic_access_revocation":true}"#.to_owned()),
+            allow_automatic_access_revocation: true,
             ..default_params()
         };
 
         let core_params = super::build_core_context_params(&p)
-            .expect("build_core_context_params should accept a valid consequence_config");
+            .expect("build_core_context_params should accept the flag");
 
-        assert!(
-            core_params
-                .consequence_config
-                .allow_automatic_access_revocation,
-            "consequence_config.allow_automatic_access_revocation should round-trip true into core ContextParams"
-        );
-    }
-
-    /// C5: invalid `consequence_config` JSON must be rejected by
-    /// `build_core_context_params` with a clear error.
-    #[test]
-    fn consequence_config_invalid_json_rejected() {
-        let p = PyContextParams {
-            consequence_config: Some("not valid json".to_owned()),
-            ..default_params()
-        };
-
-        let result = super::build_core_context_params(&p);
-        assert!(
-            result.is_err(),
-            "invalid consequence_config JSON should be rejected at the bridge boundary"
-        );
+        assert!(core_params.allow_automatic_access_revocation);
     }
 
     /// C5: a `RevokeAccess` rule must be rejected by
@@ -10947,14 +10915,14 @@ class SlowAgreeCustody(P256Custody):
         }]"#;
         let p = PyContextParams {
             consequence_rules: Some(bad_rules.to_owned()),
-            // consequence_config left None -> default disallows RevokeAccess.
+            // allow_automatic_access_revocation false -> RevokeAccess refused.
             ..default_params()
         };
 
         let result = super::build_core_context_params(&p);
         assert!(
             result.is_err(),
-            "RevokeAccess rule must be rejected when consequence_config is missing or disallows it"
+            "RevokeAccess rule must be rejected when allow_automatic_access_revocation is false"
         );
     }
 
@@ -10971,21 +10939,16 @@ class SlowAgreeCustody(P256Custody):
             "threshold": 5,
             "window": { "secs": 3600, "nanos": 0 }
         }]"#;
-        let config = r#"{"allow_automatic_access_revocation":true}"#;
         let p = PyContextParams {
             consequence_rules: Some(rules.to_owned()),
-            consequence_config: Some(config.to_owned()),
+            allow_automatic_access_revocation: true,
             ..default_params()
         };
 
         let core_params = super::build_core_context_params(&p)
             .expect("RevokeAccess rule should be accepted when config opts in");
         assert_eq!(core_params.consequence_rules.len(), 1);
-        assert!(
-            core_params
-                .consequence_config
-                .allow_automatic_access_revocation
-        );
+        assert!(core_params.allow_automatic_access_revocation);
     }
 
     // -------------------------------------------------------------------
