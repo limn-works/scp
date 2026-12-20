@@ -6,7 +6,7 @@
 //! terms; the operator signs them. [`OutletRegistrationTerms::check`] holds
 //! every bound §5.4.1 and §5.4.2 set on the terms, and the constructors, the
 //! registration decoder and the registry all run it. The bounds a header
-//! carries the fields of are one function, [`check_carried`], which the header
+//! carries the fields of are one function, `check_carried`, which the header
 //! decoder runs too, so a header and a body never disagree on a bound.
 //!
 //! Constructors canonicalize and decoders refuse:
@@ -341,7 +341,7 @@ impl OutletRegistrationTerms {
 
     /// Every bound §5.4.1 and §5.4.2 set on the terms, in this order:
     ///
-    /// 1. the bounds a header carries the fields of, [`check_carried`]:
+    /// 1. the bounds a header carries the fields of, `check_carried`:
     ///    `outlet_id`'s grammar, `name`'s length, the declared capabilities,
     ///    the cost's size and the §5.4.2 Query cost floor;
     /// 2. `description` at most [`MAX_OUTLET_DESCRIPTION_BYTES`];
