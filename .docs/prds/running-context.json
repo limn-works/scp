@@ -772,7 +772,7 @@
       "description": "`05-contexts.md` §5.16.3 and §5.16.6 \"Founding region\": a `Found` start creates the MLS group under the derived group ID with the context leaf at index 0, attested under `\"#host\"`, and appends genesis, start record and founding Commit at positions 0, 1 and 2. The founding Commit Adds one leaf per genesis operator in ascending order and carries `MemberJoined` with the genesis roles; leaves 0 to F−1 carry `\"#ctx\"` author fields. The epoch-1 `0xFF02` extension takes the §5.16.6 value, and the join-time key is drawn and its hash committed. `09-security-model.md` §9.7.1 states the context-leaf attestation and spec 25 §25.37 the founding vectors, which this story generates from Rust. The founding step is internal to `context_start`, so no FFI, SDK or matrix item applies. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "The group ID is the derived one, and the context leaf is at index 0 with a `0xFF03` attestation naming `signing_key_id` `\"#host\"` and its `init_key` field carrying `leaf_encryption_key`.",
-        "Positions 0, 1 and 2 hold the genesis record, the start record and the founding Commit, and leaves 0 to F−1 carry `\"#ctx\"`, a zero `key_state_head`, a zero signature and `created_at_secs`.",
+        "The running context's log appends `scp_event_log::leaf::Event` values built by `Event::context_leaf`: positions 0, 1 and 2 hold the genesis record, the start record and the founding Commit, and leaves 0 to F−1 carry `\"#ctx\"`, a zero `key_state_head`, a zero signature and `created_at_secs`.",
         "The founding Commit Adds one leaf per genesis operator in ascending order and carries `MemberJoined` with the genesis roles.",
         "The epoch-1 extension equals the §5.16.6 value, and the join-time key is drawn and its hash committed.",
         "Rust generates the MLS messages, Welcome and GroupInfo for spec 25 Vectors 111 and 112, the founding item at position 2 replaces Vector 103's fixture, and a TTL-close notice vector comes from a real context-leaf Commit.",
@@ -788,7 +788,6 @@
         "RCTX-012",
         "RCTX-014",
         "RCTX-016",
-        "RCTX-060",
         "SCP-335"
       ],
       "sources": [
@@ -2601,9 +2600,9 @@
       ],
       "description": "`09-security-model.md` §9.5.2 \"Event\" and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"The leaf bound\" and step 1.6: `scp_event_log::leaf::Event` is the event-log leaf a running context appends, whose preimage is the `\"SCP-EVENT-V2:\"` preimage ending with `signing_key_id` and `key_state_head` (ADR-066 decisions 23 and 27), and whose wire form is the 9-element array. A leaf a context leaf authors carries `\"#ctx\"`, a zero `key_state_head` and a zero signature, and a party accepts it only by derivation or by inclusion under a committed log head. Received bytes decode to `leaf::ReceivedLeaf`, which becomes an `Event` only through a verification that consumes it; this story adds the derivation check, and SCP-335 adds `Event::member` and the member-leaf verification. Spec 25 §25.37 Vector 124 prints one context-leaf leaf. The leaf type is internal to the event log, so no FFI, SDK or matrix item applies. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "A running context's event-log leaf is an `scp_event_log::leaf::Event` whose preimage is the `\"SCP-EVENT-V2:\"` preimage of `09-security-model.md` §9.5.2, ending with `signing_key_id` and `key_state_head`, and the signature covers every field but itself (`event_v2_signature_covers_every_field`, `event_preimage_matches_spec_layout`); `encode` returns the leaf's bytes and `leaf_hash` returns SHA-256(0x00 ‖ those bytes), and neither returns a `Result` (`leaf_hash_prefixes_zero_byte`).",
+        "`scp_event_log::leaf::Event`'s preimage is the `\"SCP-EVENT-V2:\"` preimage of `09-security-model.md` §9.5.2, ending with `signing_key_id` and `key_state_head`, and the signature covers every field but itself (`event_v2_signature_covers_every_field`, `event_preimage_matches_spec_layout`); `encode` returns the leaf's bytes and `leaf_hash` returns SHA-256(0x00 ‖ those bytes), and neither returns a `Result` (`leaf_hash_prefixes_zero_byte`).",
         "A context-leaf leaf carries `SigningKeyId::Ctx` (`\"#ctx\"`), 32 zero bytes and 64 zero bytes, and verifies by derivation, not signature (`context_leaf_leaf_verifies_by_derivation`).",
-        "`leaf::Event::decode` returns a `leaf::ReceivedLeaf`, which is not an `Event`, and a decoded leaf becomes an `Event` only through a verification that consumes it, `ReceivedLeaf::verify_context_leaf` in this story (`received_leaf_becomes_event_only_through_verification`, and the `compile_fail` doctest on `leaf::Event` that passes a decoded leaf where an `Event` is required).",
+        "`leaf::ReceivedLeaf::decode` returns a `leaf::ReceivedLeaf`, which is not an `Event`, and a decoded leaf becomes an `Event` only through a verification that consumes it, `ReceivedLeaf::verify_context_leaf` in this story (`received_leaf_becomes_event_only_through_verification`, and the `compile_fail` doctest on `leaf::Event` that passes a decoded leaf where an `Event` is required).",
         "Spec 25 Vector 124 prints the preimage, canonical hash, bytes and leaf hash that `leaf::Event::context_leaf` produces from the inputs it prints (`context_leaf_vector_matches_spec`)."
       ],
       "actionItems": [

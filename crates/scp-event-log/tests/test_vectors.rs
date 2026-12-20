@@ -629,7 +629,7 @@ fn context_leaf_vector_matches_spec() {
 
     // A receiver decodes the printed bytes and verifies the leaf by derivation
     // from the same inputs, which returns the leaf the context built.
-    let received = leaf::Event::decode(&bytes).unwrap();
+    let received = leaf::ReceivedLeaf::decode(&bytes).unwrap();
     assert_eq!(received.leaf_hash(), leaf.leaf_hash());
     assert_eq!(received.verify_context_leaf(&inputs), Ok(leaf));
 }
