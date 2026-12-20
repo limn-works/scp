@@ -174,9 +174,13 @@ data class ToolDefinition(
     val description: String,
     val inputSchema: Map<String, Any>,
     val outputSchema: Map<String, Any>,
-    val operator: ByteArray,  // identifier
+    val operator: String,  // identifier text (03-identity.md §3.1)
+    val kind: OutletKind,  // Query or Action (§5.4.2)
+    val readsContext: Set<OutletReadArea>,  // areas the executor reads (§5.4.1)
+    val declaredCapabilities: List<String>,  // §5.3.1 names, no repeats
+    val messageCatalog: List<OutletMessageTemplate>,
+    val implementationHash: ByteArray,  // 32-byte SHA-256 (§5.4.1)
     val testVectors: List<TestVector>? = null,
-    val implementationHash: ByteArray? = null,
 )
 ```
 

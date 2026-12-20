@@ -239,9 +239,13 @@ public record ToolDefinition(
     string Description,
     Dictionary<string, object> InputSchema,
     Dictionary<string, object> OutputSchema,
-    byte[] Operator,
-    IReadOnlyList<TestVector>? TestVectors = null,
-    byte[]? ImplementationHash = null
+    string Operator,                              // identifier text (03-identity.md §3.1)
+    OutletKind Kind,                              // Query or Action (§5.4.2)
+    IReadOnlySet<OutletReadArea> ReadsContext,    // areas the executor reads (§5.4.1)
+    IReadOnlyList<string> DeclaredCapabilities,   // §5.3.1 names, no repeats
+    IReadOnlyList<OutletMessageTemplate> MessageCatalog,
+    byte[] ImplementationHash,                    // 32-byte SHA-256 (§5.4.1)
+    IReadOnlyList<TestVector>? TestVectors = null
 );
 
 public record TestVector(

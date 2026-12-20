@@ -292,7 +292,9 @@
         "Add the creation rejections and the `roles` rule.",
         "Add the tests the criteria name."
       ],
-      "blockedBy": [],
+      "blockedBy": [
+        "SCP-OUT-040"
+      ],
       "sources": [
         {
           "file": ".docs/specs/05-contexts.md",
